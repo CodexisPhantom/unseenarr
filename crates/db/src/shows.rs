@@ -195,8 +195,7 @@ pub async fn set_episodes_monitored(
         .col_expr(episodes::Column::Monitored, monitored.into())
         .filter(episodes::Column::Id.is_in(ids.iter().copied()))
         .exec(db)
-        .await?
-        ;
+        .await?;
     Ok(())
 }
 
