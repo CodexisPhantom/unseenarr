@@ -183,7 +183,8 @@ Created by migration `m0023_notifications`.
 `notification_deliveries` is the send queue. An event adds one row per enabled
 target that selected it; the scheduler task `notifications.deliver` sends the
 due rows. A failed send waits and tries again; the row is deleted after a
-success or after the third failed attempt.
+success or after the third failed attempt. A row whose target was disabled or deleted
+before the send is discarded, and so is a row whose URL cannot be decrypted.
 
 ## TV tables (M7)
 

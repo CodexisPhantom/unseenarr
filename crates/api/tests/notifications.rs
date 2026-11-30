@@ -456,6 +456,30 @@ async fn a_grab_an_import_and_a_failure_each_notify_the_target_once() {
 }
 
 #[tokio::test]
+async fn a_transport_error_does_not_store_the_target_url() {
+    let app = App::new().await;
+    // Port 1 is closed: the connection is refused.
+    app.add_target("http://127.0.0.1:1/hook/secret-token").await;
+
+    api::notifications::notify(
+        &app.state,
+        "grabbed",
+        json!({ "movieId": 1, "movieTitle": "Heat" }),
+    )
+    .await;
+    assert_eq!(api::notifications::deliver_pending(&app.state).await, 0);
+    let rows = notification_deliveries::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].attempts, 1);
+    let error = rows[0].last_error.as_deref().expect("the error is stored");
+    assert!(!error.contains("secret-token"), "{error}");
+    assert!(!error.contains("127.0.0.1"), "{error}");
+}
+
+#[tokio::test]
 async fn a_failed_delivery_is_retried_then_abandoned() {
     let hook = MockServer::start().await;
     Mock::given(method("POST"))

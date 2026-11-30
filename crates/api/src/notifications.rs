@@ -434,7 +434,9 @@ async fn deliver(
             .json(&body)
             .send()
             .await
-            .map_err(|error| error.to_string())
+            // The URL often carries a secret token: keep it out of the stored
+            // and logged error.
+            .map_err(|error| error.without_url().to_string())
             .and_then(|response| {
                 let status = response.status();
                 if status.is_success() {

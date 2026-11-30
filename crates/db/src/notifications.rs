@@ -211,6 +211,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn later_uses_the_same_timestamp_format_as_now() {
+        let (now, same, ahead) = (crate::now(), later(0), later(60));
+        assert_eq!(same.len(), now.len());
+        assert!(now.ends_with('Z') && same.ends_with('Z') && ahead.ends_with('Z'));
+        assert!(ahead > crate::now());
+    }
+
     #[tokio::test]
     async fn create_update_list_and_delete() {
         let (db, _dir) = temp_db().await;
