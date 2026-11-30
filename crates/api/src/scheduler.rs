@@ -131,7 +131,13 @@ impl Scheduler {
                 let movies = db::movies::list(&state.db)
                     .await
                     .map_err(|error| error.to_string())?;
-                if movies.is_empty() {
+                let monitored: Vec<_> = db::collections::list(&state.db)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .into_iter()
+                    .filter(|row| row.monitored)
+                    .collect();
+                if movies.is_empty() && monitored.is_empty() {
                     return Ok(None);
                 }
                 let provider = crate::tmdb::client(&state)
@@ -149,9 +155,18 @@ impl Scheduler {
                         }
                     }
                 }
-                match first_error {
-                    Some(error) => Err(format!("{failed} movie(s) failed to refresh: {error}")),
-                    None => Ok(None),
+                let collections =
+                    crate::collections::refresh_monitored(&state, provider.as_ref(), &monitored)
+                        .await;
+                match (first_error, collections) {
+                    (Some(error), Ok(())) => {
+                        Err(format!("{failed} movie(s) failed to refresh: {error}"))
+                    }
+                    (None, Err(error)) => Err(error),
+                    (Some(error), Err(collections)) => Err(format!(
+                        "{failed} movie(s) failed to refresh: {error}; {collections}"
+                    )),
+                    (None, Ok(())) => Ok(None),
                 }
             })
         });
