@@ -92,10 +92,18 @@ impl Poller {
             let observed = observe(state, client, &keys).await;
             for (index, key) in items {
                 let (row, current) = &kept[*index];
-                let observation: Observation = match &observed {
-                    None => Observation::Unreachable,
-                    Some(map) => map.get(key).cloned().unwrap_or(Observation::Missing),
+                let (observation, content_path): (Observation, Option<String>) = match &observed {
+                    None => (Observation::Unreachable, None),
+                    Some(map) => match map.get(key) {
+                        Some(observed) => (observed.observation.clone(), observed.path.clone()),
+                        None => (Observation::Missing, None),
+                    },
                 };
+                if row.download.content_path.is_none()
+                    && let Some(path) = &content_path
+                {
+                    db::downloads::set_content_path(&state.db, row.download.id, path).await?;
+                }
                 let seen_progress = match &observation {
                     Observation::Present { progress, .. } => *progress,
                     Observation::Missing | Observation::Unreachable => 0.0,
@@ -212,6 +220,13 @@ fn lookup_key(kind: &str, client_download_id: &str) -> String {
     }
 }
 
+/// What one client answer says about one download: the state machine's
+/// observation and, when the client names it, the release's path.
+struct Observed {
+    observation: Observation,
+    path: Option<String>,
+}
+
 /// One fetch of what `client` says about the wanted `keys`. `None` means the
 /// client did not answer; a `Some` map without a key means the item is
 /// missing from the client.
@@ -219,7 +234,7 @@ async fn observe(
     state: &AppState,
     client: &download_clients::Model,
     keys: &HashSet<String>,
-) -> Option<HashMap<String, Observation>> {
+) -> Option<HashMap<String, Observed>> {
     let connected = match connect(state, client) {
         Ok(connected) => connected,
         Err(_) => return None,
@@ -285,7 +300,13 @@ async fn observe(
                                     }),
                             },
                         };
-                        (torrent.hash.to_ascii_lowercase(), observation)
+                        (
+                            torrent.hash.to_ascii_lowercase(),
+                            Observed {
+                                observation,
+                                path: Some(torrent.content_path).filter(|path| !path.is_empty()),
+                            },
+                        )
                     })
                     .collect(),
             ),
@@ -319,7 +340,7 @@ async fn observe(
                             error: None,
                         },
                     };
-                    (slot.nzo_id, observation)
+                    (slot.nzo_id, Observed { observation, path: None })
                 })
                 .collect();
             if keys.iter().any(|key| !map.contains_key(key)) {
@@ -367,7 +388,13 @@ async fn observe(
                         }
                         _ => continue,
                     };
-                    map.insert(key.clone(), observation);
+                    map.insert(
+                        key.clone(),
+                        Observed {
+                            observation,
+                            path: Some(item.storage.clone()).filter(|path| !path.is_empty()),
+                        },
+                    );
                 }
             }
             Some(map)

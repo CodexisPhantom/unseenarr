@@ -29,6 +29,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0018ImportSources),
             Box::new(M0019ImportSourceOrderAndOptions),
             Box::new(M0020ProwlarrImportSources),
+            Box::new(M0021DownloadContentPath),
         ]
     }
 }
@@ -1158,6 +1159,27 @@ impl MigrationTrait for M0020ProwlarrImportSources {
         manager
             .get_connection()
             .execute_unprepared(M0020_UP)
+            .await?;
+        Ok(())
+    }
+}
+
+struct M0021DownloadContentPath;
+
+impl MigrationName for M0021DownloadContentPath {
+    fn name(&self) -> &str {
+        "m0021_download_content_path"
+    }
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0021DownloadContentPath {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .get_connection()
+            .execute_unprepared(
+                "ALTER TABLE downloads ADD COLUMN content_path text;",
+            )
             .await?;
         Ok(())
     }

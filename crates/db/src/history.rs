@@ -12,9 +12,27 @@ pub async fn record_grabbed(
     movie_id: i32,
     data: String,
 ) -> Result<history::Model, DbErr> {
+    record(db, movie_id, "grabbed", data).await
+}
+
+/// Records that a completed download was imported into the library.
+pub async fn record_imported(
+    db: &DatabaseConnection,
+    movie_id: i32,
+    data: String,
+) -> Result<history::Model, DbErr> {
+    record(db, movie_id, "imported", data).await
+}
+
+async fn record(
+    db: &DatabaseConnection,
+    movie_id: i32,
+    event: &str,
+    data: String,
+) -> Result<history::Model, DbErr> {
     history::ActiveModel {
         movie_id: Set(Some(movie_id)),
-        event: Set("grabbed".into()),
+        event: Set(event.into()),
         data: Set(data),
         created_at: Set(crate::now()),
         ..Default::default()
