@@ -446,3 +446,176 @@ pub async fn run(state: &AppState) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn movie_model(
+        minimum_availability: &str,
+        digital: Option<&str>,
+        physical: Option<&str>,
+        in_cinemas: Option<&str>,
+    ) -> movies::Model {
+        movies::Model {
+            id: 1,
+            tmdb_id: 1,
+            imdb_id: None,
+            title: "The Matrix".into(),
+            original_title: None,
+            sort_title: "matrix".into(),
+            year: 1999,
+            overview: None,
+            runtime: Some(136),
+            status: "released".into(),
+            in_cinemas: in_cinemas.map(str::to_owned),
+            digital_release: digital.map(str::to_owned),
+            physical_release: physical.map(str::to_owned),
+            poster_path: None,
+            collection_id: None,
+            root_folder_id: 1,
+            folder_name: "The Matrix (1999)".into(),
+            monitored: true,
+            minimum_availability: minimum_availability.into(),
+            language_profile_id: None,
+            added_at: "2020-01-01T00:00:00.000Z".into(),
+            updated_at: "2020-01-01T00:00:00.000Z".into(),
+        }
+    }
+
+    fn payload(guid: &str, title: &str, pub_date: Option<&str>) -> Payload {
+        let date = pub_date
+            .map(|date| format!("<pubDate>{date}</pubDate>"))
+            .unwrap_or_default();
+        let xml = format!(
+            r#"<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+<channel><item>
+<title>{title}</title>
+<guid>{guid}</guid>
+{date}
+<torznab:attr name="magneturl" value="magnet:?xt=urn:btih:aabb"/>
+</item></channel></rss>"#
+        );
+        Payload::Torrent(unseenarr_core::torznab::parse_feed(&xml).unwrap().remove(0))
+    }
+
+    fn guids(items: &[Payload]) -> Vec<&str> {
+        items.iter().map(Payload::guid).collect()
+    }
+
+    #[test]
+    fn availability_reached_follows_the_minimum_stage() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        assert!(availability_reached(
+            &movie_model("announced", None, None, None),
+            today
+        ));
+        assert!(!availability_reached(
+            &movie_model("released", Some("2026-12-01"), None, None),
+            today
+        ));
+        assert!(availability_reached(
+            &movie_model("released", Some("2026-01-01"), None, None),
+            today
+        ));
+        assert!(!availability_reached(
+            &movie_model("released", None, None, Some("2026-01-01")),
+            today
+        ));
+        assert!(!availability_reached(
+            &movie_model("inCinemas", None, None, Some("2026-12-01")),
+            today
+        ));
+        assert!(availability_reached(
+            &movie_model("inCinemas", None, None, Some("2026-01-01")),
+            today
+        ));
+    }
+
+    #[test]
+    fn matches_movie_compares_the_normalized_title_and_year() {
+        let movie = movie_model("released", Some("2020-01-01"), None, None);
+        assert!(matches_movie(
+            &movie,
+            &release::parse("The.Matrix.1999.1080p.BluRay.x264-GROUP")
+        ));
+        assert!(!matches_movie(
+            &movie,
+            &release::parse("The.Matrix.2003.1080p.BluRay.x264-GROUP")
+        ));
+        assert!(!matches_movie(
+            &movie,
+            &release::parse("The.Matrix.Reloaded.1999.1080p.BluRay.x264-GROUP")
+        ));
+    }
+
+    #[test]
+    fn new_items_stop_at_the_last_seen_guid() {
+        let items = vec![
+            payload(
+                "new",
+                "New.Movie.2020.1080p.BluRay",
+                Some("Mon, 30 Nov 2026 10:00:00 +0000"),
+            ),
+            payload(
+                "old",
+                "Old.Movie.2020.1080p.BluRay",
+                Some("Mon, 30 Nov 2026 09:00:00 +0000"),
+            ),
+            payload(
+                "older",
+                "Older.Movie.2020.1080p.BluRay",
+                Some("Mon, 30 Nov 2026 08:00:00 +0000"),
+            ),
+        ];
+        let fresh = new_items(items.clone(), Some("old"), Some("2026-11-30T09:00:00.000Z"));
+        assert_eq!(guids(&fresh), ["new"]);
+        assert_eq!(new_items(items, None, None).len(), 3);
+    }
+
+    #[test]
+    fn new_items_fall_back_to_the_timestamp_when_the_marker_rotated_out() {
+        let items = vec![
+            payload(
+                "new",
+                "New.Movie.2020.1080p.BluRay",
+                Some("Mon, 30 Nov 2026 10:00:00 +0000"),
+            ),
+            payload(
+                "old",
+                "Old.Movie.2020.1080p.BluRay",
+                Some("Mon, 30 Nov 2026 09:00:00 +0000"),
+            ),
+            payload(
+                "older",
+                "Older.Movie.2020.1080p.BluRay",
+                Some("Mon, 30 Nov 2026 08:00:00 +0000"),
+            ),
+        ];
+        let fresh = new_items(items, Some("gone"), Some("2026-11-30T09:00:00.000Z"));
+        assert_eq!(guids(&fresh), ["new"]);
+    }
+
+    #[test]
+    fn newest_uses_the_timestamp_or_the_first_undated_item() {
+        let dated = vec![
+            payload(
+                "later",
+                "Later.Movie.2020.1080p.BluRay",
+                Some("Mon, 30 Nov 2026 10:00:00 +0000"),
+            ),
+            payload(
+                "earlier",
+                "Earlier.Movie.2020.1080p.BluRay",
+                Some("Mon, 30 Nov 2026 09:00:00 +0000"),
+            ),
+        ];
+        assert_eq!(newest(&dated).unwrap().guid(), "later");
+
+        let undated = vec![
+            payload("first", "First.Movie.2020.1080p.BluRay", None),
+            payload("second", "Second.Movie.2020.1080p.BluRay", None),
+        ];
+        assert_eq!(newest(&undated).unwrap().guid(), "first");
+    }
+}
