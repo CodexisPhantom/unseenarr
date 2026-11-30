@@ -80,12 +80,12 @@ pub struct ApplyResult {
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncResult {
-    commit: String,
+    pub(crate) commit: String,
     changed: bool,
     added: usize,
     updated: usize,
     removed: usize,
-    applied: Vec<AppliedChange>,
+    pub(crate) applied: Vec<AppliedChange>,
 }
 
 fn failed(error: impl Debug) -> Problem {
@@ -263,13 +263,31 @@ async fn local_profile(
     })
 }
 
-fn applied_keys(row: &trash_guide_items::Model) -> Vec<String> {
+/// The score keys the stored snapshot was taken with; `fallback` when the row
+/// has no snapshot.
+fn applied_keys(row: &trash_guide_items::Model, fallback: &[String]) -> Vec<String> {
     row.applied_local
         .as_ref()
         .and_then(|value| value.get("formatScores"))
         .and_then(Value::as_object)
-        .map(|map| map.keys().cloned().collect())
-        .unwrap_or_default()
+        .map_or_else(|| fallback.to_vec(), |map| map.keys().cloned().collect())
+}
+
+/// The quality ids the stored snapshot was taken with; `fallback` when the row
+/// has no snapshot.
+fn applied_size_ids(row: &trash_guide_items::Model, fallback: &[i32]) -> Vec<i32> {
+    row.applied_local
+        .as_ref()
+        .and_then(Value::as_array)
+        .map_or_else(
+            || fallback.to_vec(),
+            |rows| {
+                rows.iter()
+                    .filter_map(|r| r.get("qualityId").and_then(Value::as_i64))
+                    .filter_map(|id| i32::try_from(id).ok())
+                    .collect()
+            },
+        )
 }
 
 fn size_ids(guide: &QualitySize) -> Vec<i32> {
@@ -316,7 +334,8 @@ async fn current_local(
             else {
                 return Ok(None);
             };
-            let snapshot = local_profile(state, &local, &applied_keys(row)).await?;
+            let guide_keys = guide_score_keys(row);
+            let snapshot = local_profile(state, &local, &applied_keys(row, &guide_keys)).await?;
             Ok(Some(json!(snapshot)))
         }
         Some(Kind::QualitySize) => {
@@ -326,10 +345,18 @@ async fn current_local(
             let defs = db::quality_definitions::list(&state.db)
                 .await
                 .map_err(failed)?;
-            Ok(Some(local_sizes(&defs, &size_ids(&guide))))
+            let ids = applied_size_ids(row, &size_ids(&guide));
+            Ok(Some(local_sizes(&defs, &ids)))
         }
         _ => Ok(None),
     }
+}
+
+/// Custom format trash ids a guide profile scores (before availability checks).
+fn guide_score_keys(row: &trash_guide_items::Model) -> Vec<String> {
+    serde_json::from_value::<GuideProfile>(row.data.clone())
+        .map(|guide| guide.format_items.into_values().collect())
+        .unwrap_or_default()
 }
 
 async fn state_of(
@@ -587,7 +614,7 @@ async fn plan_profile(
 
     if let Some(local) = &by_trash_id {
         if row.applied_at.is_some() {
-            let current = local_profile(state, local, &applied_keys(row)).await?;
+            let current = local_profile(state, local, &applied_keys(row, &keys)).await?;
             if edited(row, &json!(current)) {
                 planned.push(skip(row, keep, "changed_locally"));
                 return Ok(());
@@ -680,10 +707,13 @@ async fn plan_quality_size(
     }
     wanted.sort_by_key(|row| row.quality_id);
     let ids: Vec<i32> = wanted.iter().map(|row| row.quality_id).collect();
-    let current = local_sizes(&defs, &ids);
-    if edited(row, &current) {
-        return Ok(skip(row, keep, "changed_locally"));
+    if row.applied_at.is_some() {
+        let applied_ids = applied_size_ids(row, &ids);
+        if edited(row, &local_sizes(&defs, &applied_ids)) {
+            return Ok(skip(row, keep, "changed_locally"));
+        }
     }
+    let current = local_sizes(&defs, &ids);
     if current == json!(wanted) {
         return Ok(plan(
             row,
