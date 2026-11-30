@@ -65,6 +65,8 @@
 		onSettled: () => queryClient.invalidateQueries({ queryKey: ['backups'] })
 	}));
 
+	const busy = $derived(create.isPending || restore.isPending || remove.isPending);
+
 	async function download(id: string) {
 		downloading = id;
 		try {
@@ -112,10 +114,15 @@
 		}
 	});
 
+	/** An emptied number input binds as `null`: it is not a change. */
+	function changed(value: unknown, saved: number): value is number {
+		return typeof value === 'number' && Number.isFinite(value) && value !== saved;
+	}
+
 	const dirty = $derived(
 		settings.data
-			? draft.intervalHours !== settings.data.intervalHours ||
-					draft.retention !== settings.data.retention
+			? changed(draft.intervalHours, settings.data.intervalHours) ||
+					changed(draft.retention, settings.data.retention)
 			: false
 	);
 
@@ -133,9 +140,11 @@
 		const current = settings.data;
 		if (!current) return;
 		const patch: { intervalHours?: number; retention?: number } = {};
-		if (draft.intervalHours !== current.intervalHours) patch.intervalHours = draft.intervalHours;
-		if (draft.retention !== current.retention) patch.retention = draft.retention;
-		save.mutate(patch);
+		if (changed(draft.intervalHours, current.intervalHours)) {
+			patch.intervalHours = draft.intervalHours;
+		}
+		if (changed(draft.retention, current.retention)) patch.retention = draft.retention;
+		if (Object.keys(patch).length > 0) save.mutate(patch);
 	}
 </script>
 
@@ -200,10 +209,20 @@
 							>
 								Download
 							</Button>
-							<Button variant="outline" size="sm" onclick={() => (restoring = backup)}>
+							<Button
+								variant="outline"
+								size="sm"
+								disabled={busy}
+								onclick={() => (restoring = backup)}
+							>
 								Restore
 							</Button>
-							<Button variant="outline" size="sm" onclick={() => (deleting = backup)}>
+							<Button
+								variant="outline"
+								size="sm"
+								disabled={busy}
+								onclick={() => (deleting = backup)}
+							>
 								Delete
 							</Button>
 						</Table.Cell>
@@ -236,6 +255,7 @@
 						<Input
 							class="w-32"
 							type="number"
+							required
 							min={1}
 							max={8760}
 							bind:value={draft.intervalHours}
@@ -252,6 +272,7 @@
 						<Input
 							class="w-32"
 							type="number"
+							required
 							min={1}
 							max={100}
 							bind:value={draft.retention}
@@ -280,9 +301,9 @@
 		<AlertDialog.Header>
 			<AlertDialog.Title>Restore this backup?</AlertDialog.Title>
 			<AlertDialog.Description>
-				Unseenarr writes a safety copy of the current database now and replaces it with this backup
-				on the next restart. Changes made since the backup are lost. The backup must come from an
-				instance with the same secret.
+				On the next restart, Unseenarr moves the current database aside as a safety copy and
+				replaces it with this backup. Changes made since the backup are lost. The backup must come
+				from an instance with the same secret.
 			</AlertDialog.Description>
 		</AlertDialog.Header>
 		<AlertDialog.Footer>
