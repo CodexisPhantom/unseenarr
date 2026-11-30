@@ -102,7 +102,8 @@ pub struct Placement {
 }
 
 /// Whether a setting is on: the environment override wins over the table.
-async fn setting(state: &AppState, key: &str, default: bool) -> bool {
+/// Whether a setting is on: the environment override wins over the table.
+pub(crate) async fn setting(state: &AppState, key: &str, default: bool) -> bool {
     if let Some(value) = state.settings_overrides.get(key) {
         return !matches!(
             value.expose().trim().to_ascii_lowercase().as_str(),
@@ -114,6 +115,65 @@ async fn setting(state: &AppState, key: &str, default: bool) -> bool {
         .ok()
         .flatten()
         .unwrap_or(default)
+}
+
+/// Describes a download folder and a root folder on different filesystems,
+/// where hardlinks are impossible. None when every pair is compatible or a
+/// path cannot be checked yet.
+pub async fn filesystem_warning(state: &AppState) -> Option<String> {
+    let folders = db::root_folders::list(&state.db).await.ok()?;
+    let clients = db::download_clients::list(&state.db).await.ok()?;
+    let mut warnings = Vec::new();
+    for client in clients.iter().filter(|client| client.model.enabled) {
+        let Some(local) = client.model.local_path.as_deref() else {
+            continue;
+        };
+        let Some(download_device) = device(local) else {
+            continue;
+        };
+        for folder in &folders {
+            let Some(folder_device) = device(&folder.path) else {
+                continue;
+            };
+            if folder_device != download_device {
+                warnings.push(format!(
+                    "Download client {} writes to {}, which is on another filesystem than root folder {}. Hardlinks are impossible there and files are copied.",
+                    client.model.name, local, folder.path
+                ));
+            }
+        }
+    }
+    warnings.sort();
+    warnings.dedup();
+    (!warnings.is_empty()).then(|| warnings.join(" "))
+}
+
+/// The device of a path, found through its nearest existing ancestor so a
+/// download path that does not exist yet still answers.
+fn device(path: &str) -> Option<String> {
+    let mut probe = Path::new(path);
+    while !probe.exists() {
+        probe = probe.parent()?;
+    }
+    device_of(probe)
+}
+
+#[cfg(unix)]
+fn device_of(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path)
+        .ok()
+        .map(|metadata| format!("unix:{}", metadata.dev()))
+}
+
+#[cfg(windows)]
+fn device_of(path: &Path) -> Option<String> {
+    use std::path::Component;
+    let canonical = std::fs::canonicalize(path).ok()?;
+    match canonical.components().next()? {
+        Component::Prefix(prefix) => Some(format!("windows:{}", prefix.as_os_str().to_string_lossy())),
+        _ => None,
+    }
 }
 
 /// Imports every completed download. `Importing` rows are retried too, so a
