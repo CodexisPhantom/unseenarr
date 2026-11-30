@@ -354,6 +354,16 @@ fn app_router_passes_route_coverage() {
                 path: "/api/v1/logs/files/{name}".to_owned(),
                 access: Some(Access::Permission(Permission::SystemLogs)),
             },
+            RouteEntry {
+                method: Method::GET,
+                path: "/api/v1/tasks".to_owned(),
+                access: Some(Access::Permission(Permission::SystemTasks)),
+            },
+            RouteEntry {
+                method: Method::POST,
+                path: "/api/v1/tasks/{name}/run".to_owned(),
+                access: Some(Access::Permission(Permission::SystemTasks)),
+            },
             profiles(
                 Method::GET,
                 "/api/v1/quality-profiles",
