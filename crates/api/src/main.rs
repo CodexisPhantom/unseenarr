@@ -23,6 +23,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     api::logs::init_tracing(logs_dir.clone(), log_level, log_format);
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "unseenarr starting");
 
+    let backups_dir = data_dir.join("backups");
+    std::fs::create_dir_all(&backups_dir)?;
+    api::backups::apply_pending_restore(&data_dir).await?;
+
     let db = db::connect(&data_dir).await?;
     tracing::info!(data_dir = %data_dir.display(), "database ready");
 
@@ -39,7 +43,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let base_url = std::env::var("UNSEENARR_BASE_URL").ok();
     let state = api::AppState::new(db, &secret, base_url.as_deref())
         .await?
-        .with_logs_dir(logs_dir);
+        .with_logs_dir(logs_dir)
+        .with_backups_dir(backups_dir);
     api::logs::prune_expired_on_startup(&state).await;
     api::downloads::reconcile_on_startup(&state).await;
     let scheduler = api::scheduler::Scheduler::new(state.clone()).await?;
