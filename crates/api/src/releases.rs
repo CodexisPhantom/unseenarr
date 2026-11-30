@@ -283,8 +283,23 @@ pub async fn search_movie(
             .find(|profile| profile.is_primary)
             .or_else(|| movie.profiles.first())
             .ok_or_else(|| failed("movie has no quality profile"))?,
-    };
+    }
+    .clone();
 
+    let result = search_movie_profile(state, movie, &selected_profile).await?;
+    Ok(Json(result))
+}
+
+/// Queries all enabled indexers in parallel for releases of one movie profile,
+/// parses and scores each result, and caches the results so a grab can
+/// reference them by id.
+///
+/// The caller checks access; the scheduler uses this too.
+pub(crate) async fn search_movie_profile(
+    state: AppState,
+    movie: db::movies::Movie,
+    selected_profile: &db::movies::ProfileLink,
+) -> Result<MovieReleases, Problem> {
     let quality_profile_model = db::profiles::find(&state.db, selected_profile.quality_profile_id)
         .await
         .map_err(failed)?
@@ -699,11 +714,11 @@ pub async fn search_movie(
 
     state.search_cache.insert_batch(cache_entries);
 
-    Ok(Json(MovieReleases {
+    Ok(MovieReleases {
         movie_id: movie.model.id,
         movie_profile_id: selected_profile.id,
         quality_profile_id: selected_profile.quality_profile_id,
         releases,
         indexer_errors,
-    }))
+    })
 }

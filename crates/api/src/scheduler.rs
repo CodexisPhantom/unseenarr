@@ -156,6 +156,22 @@ impl Scheduler {
             })
         });
 
+        let missing_state = state.clone();
+        let missing: TaskHandler = Arc::new(move || {
+            let state = missing_state.clone();
+            Box::pin(async move {
+                let summary = crate::missing_search::run(&state).await?;
+                if summary.searched > 0 {
+                    tracing::info!(
+                        searched = summary.searched,
+                        grabbed = summary.grabbed,
+                        "missing search"
+                    );
+                }
+                Ok(None)
+            })
+        });
+
         Self::with_tasks(
             state,
             vec![
@@ -172,6 +188,15 @@ impl Scheduler {
                         default_seconds: DEFAULT_METADATA_REFRESH_HOURS,
                     },
                     metadata,
+                ),
+                Task::new(
+                    "movies.missing_search",
+                    Interval::Setting {
+                        key: crate::missing_search::MISSING_SEARCH_KEY,
+                        unit_seconds: 3600,
+                        default_seconds: crate::missing_search::DEFAULT_MISSING_SEARCH_HOURS,
+                    },
+                    missing,
                 ),
             ],
         )

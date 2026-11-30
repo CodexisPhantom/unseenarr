@@ -98,6 +98,17 @@ pub async fn grab_release(
         movie.model.root_folder_id,
     )
     .await?;
+    grab_cached(&state, &body.id).await.map(Json)
+}
+
+/// Grabs a cached release without an HTTP caller: the scheduler and the
+/// per-movie search use it. The id is consumed on success.
+pub(crate) async fn grab_cached(state: &AppState, id: &str) -> Result<Grabbed, Problem> {
+    let release = state.search_cache.get(id).ok_or_else(Problem::not_found)?;
+    let movie = db::movies::find(&state.db, release.movie_id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)?;
     if !release.accepted {
         return Err(Problem::validation(
             "id",
@@ -238,12 +249,12 @@ pub async fn grab_release(
         tracing::error!(%error, download_id = download.id, "could not record the grab");
     }
     // The grab is recorded, so the id is spent: only now is it dropped.
-    let _ = state.search_cache.remove(&body.id);
-    Ok(Json(Grabbed {
+    let _ = state.search_cache.remove(id);
+    Ok(Grabbed {
         download_id: download.id,
         download_client_id: client.model.id,
         client_download_id,
-    }))
+    })
 }
 
 /// The tag rule (docs/04-database.md): a client without tags serves every

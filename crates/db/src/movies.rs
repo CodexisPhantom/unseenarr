@@ -297,6 +297,42 @@ pub async fn find(db: &DatabaseConnection, id: i32) -> Result<Option<Movie>, DbE
     Ok(load(db, Scope::Movie(id)).await?.pop())
 }
 
+/// One wanted item: a profile of a monitored movie that has no file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Wanted {
+    pub movie: Movie,
+    pub profile: ProfileLink,
+}
+
+/// The first `limit` wanted items, by movie sort title and then profile order.
+///
+/// A wanted item is a profile without a file; whether the movie has reached
+/// its minimum availability is the caller's check, because it needs the date.
+pub async fn wanted(db: &DatabaseConnection, limit: usize) -> Result<Vec<Wanted>, DbErr> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut wanted = Vec::new();
+    for movie in load(db, Scope::Library).await? {
+        if !movie.model.monitored {
+            continue;
+        }
+        for profile in &movie.profiles {
+            if profile.file_id.is_some() {
+                continue;
+            }
+            wanted.push(Wanted {
+                movie: movie.clone(),
+                profile: profile.clone(),
+            });
+            if wanted.len() == limit {
+                return Ok(wanted);
+            }
+        }
+    }
+    Ok(wanted)
+}
+
 /// Loads one movie with its tags and profiles by TMDB id.
 pub async fn find_movie_by_tmdb_id(
     db: &DatabaseConnection,

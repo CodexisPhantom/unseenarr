@@ -14,7 +14,7 @@ This document explains the conventions. The compat APIs are in
 | Users, roles, API keys | `/users`, `/roles`, `/api-keys` | M1 |
 | Audit log | `/audit-log` | M1 |
 | Permission catalog | `/permissions` | M1 |
-| Movies | `/movies`, `/movies/lookup`, `/movies/{id}/profiles`, `/movies/{id}/files` | M2 |
+| Movies | `/movies`, `/movies/lookup`, `/movies/{id}/profiles`, `/movies/{id}/files`, `/movies/{id}/search` | M2, M5 |
 | Collections | `/collections` | M2 |
 | Root folders, tags | `/root-folders`, `/tags` | M2 |
 | Quality profiles, qualities | `/quality-profiles`, `/qualities` | M2 |

@@ -1,0 +1,398 @@
+//! Automatic search for missing monitored movies (issue #69,
+//! docs/06-state-machines.md).
+use api::{AppState, router};
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{Method, Request, StatusCode, header};
+use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
+use db::entities::{history, quality_profiles, root_folders};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tower::ServiceExt;
+use wiremock::matchers::{method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const HOST: &str = "unseenarr.test";
+const ORIGIN: &str = "http://unseenarr.test";
+const PASSWORD: &str = "correct horse";
+const KEY: &str = "indexer-key";
+const CATEGORY: &str = "unseenarr";
+const HASH: &str = "aaaabbbbccccddddeeeeffff0000111122223333";
+const MIB: u64 = 1024 * 1024;
+
+const JACKETT_CAPS: &str = include_str!("../../../fixtures/torznab/jackett_caps.xml");
+
+struct App {
+    router: Router,
+    state: AppState,
+    owner: String,
+    _dir: TempDir,
+}
+
+impl App {
+    async fn new() -> Self {
+        let (db, dir) = db::testing::temp_db().await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        let mut app = Self {
+            router: router(state.clone()),
+            state,
+            owner: String::new(),
+            _dir: dir,
+        };
+        let body = json!({ "name": "Owner", "email": "owner@example.com", "password": PASSWORD });
+        let (status, cookie, reply) = app
+            .send(Method::POST, "/api/v1/setup", None, Some(body))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+        app.owner = cookie.unwrap();
+        app
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Option<String>, Value) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, HOST)
+            .header(header::ORIGIN, ORIGIN);
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        let body = match body {
+            Some(body) => {
+                request = request.header(header::CONTENT_TYPE, "application/json");
+                Body::from(body.to_string())
+            }
+            None => Body::empty(),
+        };
+        let response = self
+            .router
+            .clone()
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let cookie = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .find(|cookie| cookie.contains("session_token="))
+            .map(|cookie| cookie.split(';').next().unwrap().to_owned());
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (
+            status,
+            cookie,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn owner(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let (status, _, body) = self.send(method, path, Some(&self.owner), body).await;
+        (status, body)
+    }
+
+    async fn add_indexer(&self, server: &MockServer) {
+        let (status, reply) = self
+            .owner(
+                Method::POST,
+                "/api/v1/indexers",
+                Some(json!({ "name": "Alpha", "url": server.uri(), "apiKey": KEY })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+    }
+
+    async fn add_client(&self, server: &MockServer) {
+        let (status, reply) = self
+            .owner(
+                Method::POST,
+                "/api/v1/download-clients",
+                Some(json!({
+                    "name": "Local",
+                    "url": server.uri(),
+                    "password": "good",
+                    "category": CATEGORY,
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+    }
+
+    /// A monitored movie with one profile and no file.
+    async fn seed_movie(&self, tmdb_id: i32, imdb_id: &str, title: &str, sort: &str, dates: Dates) {
+        let folder = match root_folders::Entity::find()
+            .one(&self.state.db)
+            .await
+            .unwrap()
+        {
+            Some(folder) => folder,
+            None => root_folders::ActiveModel {
+                path: Set("/movies".into()),
+                created_at: Set(db::now()),
+                ..Default::default()
+            }
+            .insert(&self.state.db)
+            .await
+            .unwrap(),
+        };
+        let profile = quality_profiles::Entity::find()
+            .one(&self.state.db)
+            .await
+            .unwrap()
+            .unwrap();
+        db::movies::create(
+            &self.state.db,
+            db::movies::NewMovie {
+                metadata: db::movies::Metadata {
+                    tmdb_id,
+                    imdb_id: Some(imdb_id.into()),
+                    title: title.into(),
+                    original_title: None,
+                    sort_title: sort.into(),
+                    year: 1999,
+                    overview: None,
+                    runtime: Some(136),
+                    status: "released".into(),
+                    in_cinemas: dates.in_cinemas,
+                    digital_release: dates.digital,
+                    physical_release: dates.physical,
+                    poster_path: None,
+                },
+                collection_id: None,
+                root_folder_id: folder.id,
+                folder_name: format!("{title} (1999)"),
+                monitored: true,
+                minimum_availability: dates.minimum.into(),
+            },
+            &[profile.id],
+            &[],
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[derive(Default)]
+struct Dates {
+    minimum: &'static str,
+    in_cinemas: Option<String>,
+    digital: Option<String>,
+    physical: Option<String>,
+}
+
+impl Dates {
+    fn released() -> Self {
+        Self {
+            minimum: "released",
+            physical: Some("2020-01-01".into()),
+            ..Self::default()
+        }
+    }
+}
+
+async fn mount_indexer(server: &MockServer, imdb_id: &str, items: u64) {
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .respond_with(xml(JACKETT_CAPS))
+        .mount(server)
+        .await;
+    let feed = torznab_feed();
+    Mock::given(method("GET"))
+        .and(query_param("t", "movie"))
+        .and(query_param("imdbid", imdb_id))
+        .respond_with(xml(&feed))
+        .expect(items)
+        .mount(server)
+        .await;
+}
+
+async fn mount_qbittorrent(server: &MockServer, adds: u64) {
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "SID=abc; path=/")
+                .set_body_string("Ok."),
+        )
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/categories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            CATEGORY: { "name": CATEGORY, "savePath": "/downloads" },
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .expect(adds)
+        .mount(server)
+        .await;
+}
+
+fn xml(body: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200)
+        .insert_header("content-type", "application/xml")
+        .set_body_string(body)
+}
+
+fn torznab_feed() -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>The.Matrix.1999.1080p.BluRay.x264-ALPHA</title>
+      <guid>alpha-bluray</guid>
+      <size>{size}</size>
+      <enclosure url="http://alpha.test/dl/bluray" length="{size}" type="application/x-bittorrent" />
+      <torznab:attr name="infohash" value="{HASH}" />
+      <torznab:attr name="seeders" value="50" />
+      <torznab:attr name="peers" value="60" />
+      <torznab:attr name="category" value="2000" />
+    </item>
+  </channel>
+</rss>
+"#,
+        size = 10_000 * MIB
+    )
+}
+
+async fn downloads(app: &App) -> Vec<db::entities::downloads::Model> {
+    db::entities::downloads::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_available_missing_movie_is_searched_and_grabbed() {
+    let indexer = MockServer::start().await;
+    mount_indexer(&indexer, "tt0133093", 1).await;
+    let client = MockServer::start().await;
+    mount_qbittorrent(&client, 1).await;
+    let app = App::new().await;
+    app.seed_movie(603, "tt0133093", "The Matrix", "matrix", Dates::released())
+        .await;
+    app.add_indexer(&indexer).await;
+    app.add_client(&client).await;
+    db::settings::set_i64(&app.state.db, api::missing_search::INDEXER_DELAY_KEY, 0)
+        .await
+        .unwrap();
+
+    let summary = api::missing_search::run(&app.state).await.unwrap();
+
+    assert_eq!(summary.searched, 1);
+    assert_eq!(summary.grabbed, 1);
+    let rows = downloads(&app).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, "queued");
+    assert_eq!(
+        rows[0].release_title,
+        "The.Matrix.1999.1080p.BluRay.x264-ALPHA"
+    );
+    let events = history::Entity::find().all(&app.state.db).await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event, "grabbed");
+}
+
+#[tokio::test]
+async fn a_movie_before_its_minimum_availability_is_skipped() {
+    let indexer = MockServer::start().await;
+    mount_indexer(&indexer, "tt0133093", 0).await;
+    let app = App::new().await;
+    app.seed_movie(
+        603,
+        "tt0133093",
+        "The Matrix",
+        "matrix",
+        Dates {
+            minimum: "released",
+            ..Dates::default()
+        },
+    )
+    .await;
+    app.add_indexer(&indexer).await;
+    db::settings::set_i64(&app.state.db, api::missing_search::INDEXER_DELAY_KEY, 0)
+        .await
+        .unwrap();
+
+    let summary = api::missing_search::run(&app.state).await.unwrap();
+
+    assert_eq!(summary, api::missing_search::SearchSummary::default());
+    assert!(downloads(&app).await.is_empty());
+}
+
+#[tokio::test]
+async fn the_run_limit_bounds_the_searched_items() {
+    let indexer = MockServer::start().await;
+    mount_indexer(&indexer, "tt0133093", 1).await;
+    mount_indexer(&indexer, "tt0234215", 0).await;
+    let client = MockServer::start().await;
+    mount_qbittorrent(&client, 1).await;
+    let app = App::new().await;
+    app.seed_movie(603, "tt0133093", "The Matrix", "matrix", Dates::released())
+        .await;
+    app.seed_movie(
+        604,
+        "tt0234215",
+        "The Matrix Reloaded",
+        "matrix reloaded",
+        Dates::released(),
+    )
+    .await;
+    app.add_indexer(&indexer).await;
+    app.add_client(&client).await;
+    db::settings::set_i64(&app.state.db, api::missing_search::INDEXER_DELAY_KEY, 0)
+        .await
+        .unwrap();
+    db::settings::set_i64(
+        &app.state.db,
+        api::missing_search::MISSING_SEARCH_LIMIT_KEY,
+        1,
+    )
+    .await
+    .unwrap();
+
+    let summary = api::missing_search::run(&app.state).await.unwrap();
+
+    assert_eq!(summary.searched, 1);
+    assert_eq!(downloads(&app).await.len(), 1);
+}
+
+#[tokio::test]
+async fn search_now_searches_one_movie() {
+    let indexer = MockServer::start().await;
+    mount_indexer(&indexer, "tt0133093", 1).await;
+    let client = MockServer::start().await;
+    mount_qbittorrent(&client, 1).await;
+    let app = App::new().await;
+    app.seed_movie(603, "tt0133093", "The Matrix", "matrix", Dates::released())
+        .await;
+    app.add_indexer(&indexer).await;
+    app.add_client(&client).await;
+    let movie = db::movies::find_by_tmdb_id(&app.state.db, 603)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/movies/{}/search", movie.id),
+            None,
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["searched"], 1);
+    assert_eq!(reply["grabbed"], 1);
+    assert_eq!(downloads(&app).await.len(), 1);
+}

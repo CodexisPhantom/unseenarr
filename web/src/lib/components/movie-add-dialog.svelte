@@ -34,6 +34,7 @@
 	let profileId = $state<number | null>(null);
 	let availability = $state('released');
 	let monitored = $state(true);
+	let searchOnAdd = $state(false);
 	let tagIds = $state<number[]>([]);
 	let failure = $state('');
 
@@ -51,6 +52,7 @@
 		);
 		availability = 'released';
 		monitored = true;
+		searchOnAdd = false;
 		tagIds = [];
 		failure = '';
 	});
@@ -68,6 +70,7 @@
 					qualityProfileIds: [profileId],
 					minimumAvailability: availability,
 					monitored,
+					searchOnAdd,
 					tags: tagIds
 				}
 			});
@@ -156,6 +159,10 @@
 			<div class="flex items-center justify-between gap-4">
 				<Label for="add-monitored">Monitored</Label>
 				<Switch id="add-monitored" bind:checked={monitored} />
+			</div>
+			<div class="flex items-center justify-between gap-4">
+				<Label for="add-search-on-add">Search when added</Label>
+				<Switch id="add-search-on-add" bind:checked={searchOnAdd} />
 			</div>
 			{#if tags.length > 0}
 				<fieldset class="grid gap-2">

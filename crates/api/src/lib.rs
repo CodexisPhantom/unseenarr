@@ -23,6 +23,7 @@ mod library;
 pub mod logs;
 mod lookup;
 mod me;
+pub mod missing_search;
 mod movies;
 mod naming_settings;
 mod owner;
@@ -461,6 +462,10 @@ pub fn routes() -> ApiRouter {
         .require(Permission::LibraryRead, routes!(movies::list_files))
         .require(Permission::LibraryDelete, routes!(movies::delete_file))
         .require(Permission::SearchRun, routes!(releases::search_movie))
+        .require(
+            Permission::SearchRun,
+            routes!(missing_search::search_movie_now),
+        )
         .require(Permission::ReleaseGrab, routes!(grab::grab_release))
         .require(
             Permission::LibraryRead,

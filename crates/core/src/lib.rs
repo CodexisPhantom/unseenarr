@@ -1,3 +1,4 @@
+pub mod availability;
 pub mod backfill;
 pub mod custom_format;
 pub mod download;

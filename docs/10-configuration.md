@@ -63,6 +63,8 @@ Settings. A missing row means the default below.
 | `trash.sync_interval_hours` | `24` | `settings:manage` |
 | `logs.retention_days` | `14` | `settings:manage` |
 | `search.minimum_seeders` | `1` | `settings:manage` |
+| `search.missing_run_limit` | `10` | `settings:manage` |
+| `search.missing_search_delay_ms` | `1000`; pause between two searches of a run | `settings:manage` |
 | `downloads.stalled_timeout_minutes` | `360`; `0` is off | `settings:manage` |
 | `tasks.rss_sync_interval_minutes` | `30` | `settings:manage` |
 | `tasks.missing_search_interval_hours` | `24` | `settings:manage` |
