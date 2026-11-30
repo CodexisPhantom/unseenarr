@@ -256,7 +256,11 @@ async fn the_built_in_tasks_are_registered() {
     let scheduler = Scheduler::new(state.clone()).await.unwrap();
     assert_eq!(
         scheduler.names(),
-        vec!["downloads.poll", "metadata.refresh"]
+        vec![
+            "downloads.poll",
+            "metadata.refresh",
+            "movies.missing_search"
+        ]
     );
     let rows = db::tasks::list(&state.db).await.unwrap();
     assert_eq!(rows.len(), 2);
