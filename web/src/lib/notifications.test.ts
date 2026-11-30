@@ -1,0 +1,137 @@
+import { describe, expect, it } from 'vitest';
+import {
+  createRequestBody,
+  draftOf,
+  draftProblem,
+  eventLabel,
+  isNotificationEvent,
+  isNotificationKind,
+  kindLabel,
+  NOTIFICATION_EVENTS,
+  NOTIFICATION_KINDS,
+  requestBody,
+  urlPlaceholder,
+  type Draft,
+  type NotificationTarget
+} from './notifications.js';
+
+const target: NotificationTarget = {
+  id: 3,
+  name: 'Ops',
+  kind: 'discord',
+  hasUrl: true,
+  urlMustBeReentered: false,
+  events: ['failed', 'bogus'],
+  enabled: false,
+  createdAt: '2026-01-01T00:00:00Z'
+};
+
+function valid(): Draft {
+  return {
+    name: 'Ops',
+    kind: 'webhook',
+    url: 'https://example.com/hook',
+    events: ['grabbed'],
+    enabled: true
+  };
+}
+
+describe('notifications', () => {
+  it('lists kinds and events', () => {
+    expect(NOTIFICATION_KINDS.map((kind) => kind.value)).toEqual(['webhook', 'discord']);
+    expect(NOTIFICATION_EVENTS.map((event) => event.value)).toEqual([
+      'grabbed',
+      'imported',
+      'failed'
+    ]);
+  });
+
+  it('recognizes kinds and events', () => {
+    expect(isNotificationKind('webhook')).toBe(true);
+    expect(isNotificationKind('discord')).toBe(true);
+    expect(isNotificationKind('email')).toBe(false);
+    expect(isNotificationEvent('grabbed')).toBe(true);
+    expect(isNotificationEvent('imported')).toBe(true);
+    expect(isNotificationEvent('failed')).toBe(true);
+    expect(isNotificationEvent('other')).toBe(false);
+  });
+
+  it('labels kinds and events, falling back to the raw value', () => {
+    expect(kindLabel('webhook')).toBe('Webhook');
+    expect(kindLabel('discord')).toBe('Discord');
+    expect(kindLabel('email')).toBe('email');
+    expect(eventLabel('grabbed')).toBe('Grabbed');
+    expect(eventLabel('imported')).toBe('Imported');
+    expect(eventLabel('failed')).toBe('Failed');
+    expect(eventLabel('other')).toBe('other');
+  });
+
+  it('gives a placeholder per kind', () => {
+    expect(urlPlaceholder('discord')).toBe('https://discord.com/api/webhooks/…');
+    expect(urlPlaceholder('webhook')).toBe('https://example.com/hooks/unseenarr');
+  });
+
+  it('starts a new draft with defaults', () => {
+    expect(draftOf(null)).toEqual({
+      name: '',
+      kind: 'webhook',
+      url: '',
+      events: ['grabbed', 'imported', 'failed'],
+      enabled: true
+    });
+  });
+
+  it('fills a draft from an existing target without the URL', () => {
+    expect(draftOf(target)).toEqual({
+      name: 'Ops',
+      kind: 'discord',
+      url: '',
+      events: ['failed'],
+      enabled: false
+    });
+  });
+
+  it('falls back to webhook for an unknown kind', () => {
+    expect(draftOf({ ...target, kind: 'email' }).kind).toBe('webhook');
+  });
+
+  it('reports each problem', () => {
+    expect(draftProblem({ ...valid(), name: '  ' }, false)).toBe('Enter a name.');
+    expect(draftProblem({ ...valid(), url: ' ' }, false)).toBe('Enter the URL.');
+    expect(draftProblem({ ...valid(), url: 'ftp://x' }, false)).toBe(
+      'The URL must start with http:// or https://.'
+    );
+    expect(draftProblem({ ...valid(), events: [] }, false)).toBe('Select at least one event.');
+    expect(draftProblem(valid(), false)).toBe('');
+  });
+
+  it('allows an empty URL when editing', () => {
+    expect(draftProblem({ ...valid(), url: '' }, true)).toBe('');
+    expect(draftProblem({ ...valid(), url: 'nope' }, true)).toBe(
+      'The URL must start with http:// or https://.'
+    );
+  });
+
+  it('omits a blank URL from the update body', () => {
+    expect(requestBody({ ...valid(), name: ' Ops ', url: '  ' })).toEqual({
+      name: 'Ops',
+      url: undefined,
+      events: ['grabbed'],
+      enabled: true
+    });
+  });
+
+  it('includes a typed URL in the update body', () => {
+    expect(requestBody({ ...valid(), url: ' https://a.test ' }).url).toBe('https://a.test');
+  });
+
+  it('adds kind and URL to the create body', () => {
+    expect(createRequestBody({ ...valid(), kind: 'discord', url: ' https://a.test ' })).toEqual({
+      name: 'Ops',
+      url: 'https://a.test',
+      events: ['grabbed'],
+      enabled: true,
+      kind: 'discord'
+    });
+  });
+});
