@@ -143,11 +143,14 @@ fn availability_reached(movie: &movies::Model, today: NaiveDate) -> bool {
             .as_deref()
             .and_then(parse_date)
             .is_some_and(|date| date <= today),
-        "released" => [movie.digital_release.as_deref(), movie.physical_release.as_deref()]
-            .into_iter()
-            .flatten()
-            .filter_map(parse_date)
-            .any(|date| date <= today),
+        "released" => [
+            movie.digital_release.as_deref(),
+            movie.physical_release.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(parse_date)
+        .any(|date| date <= today),
         // `announced`, `tba` and an unknown value are available at once.
         _ => true,
     }
@@ -164,9 +167,7 @@ fn normalize(title: &str) -> String {
 /// The title and year a parsed release name says, against the movie.
 fn matches_movie(movie: &movies::Model, parsed: &release::ParsedRelease) -> bool {
     normalize(&parsed.title) == normalize(&movie.title)
-        && parsed
-            .year
-            .is_none_or(|year| i32::from(year) == movie.year)
+        && parsed.year.is_none_or(|year| i32::from(year) == movie.year)
 }
 
 /// The items newer than the last one the indexer reported.
@@ -196,7 +197,10 @@ fn newest(items: &[Payload]) -> Option<&Payload> {
     items.iter().max_by_key(|item| item.published())
 }
 
-async fn fetch_feed(state: &AppState, indexer: &db::indexers::Indexer) -> Result<Vec<Payload>, String> {
+async fn fetch_feed(
+    state: &AppState,
+    indexer: &db::indexers::Indexer,
+) -> Result<Vec<Payload>, String> {
     let model = &indexer.model;
     let kind = model.kind.as_str();
     if !matches!(kind, TORZNAB | NEWZNAB) {
