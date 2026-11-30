@@ -1177,9 +1177,7 @@ impl MigrationTrait for M0021DownloadContentPath {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         manager
             .get_connection()
-            .execute_unprepared(
-                "ALTER TABLE downloads ADD COLUMN content_path text;",
-            )
+            .execute_unprepared("ALTER TABLE downloads ADD COLUMN content_path text;")
             .await?;
         Ok(())
     }

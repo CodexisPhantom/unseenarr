@@ -1,0 +1,1020 @@
+//! Importing completed downloads into the library (docs/09-filesystem.md,
+//! "Import").
+//!
+//! The importer is idempotent: it records the target file before the download
+//! leaves `Importing`, so a retry after any step finds the recorded file and
+//! does not place a second one.
+
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use better_auth::seaorm::sea_orm::DatabaseConnection;
+use db::entities::downloads;
+use unseenarr_core::library::{is_extras_folder, is_movie_video};
+use unseenarr_core::naming::{FileFacts, MovieFacts, NamingConfig, QualityFacts};
+use unseenarr_core::quality::Quality;
+
+use crate::AppState;
+
+/// Database setting: keep a hardlink to a torrent instead of copying.
+pub const USE_HARDLINKS: &str = "import.use_hardlinks";
+/// Database setting: skip the free-space check.
+pub const SKIP_FREE_SPACE_CHECK: &str = "import.skip_free_space_check";
+
+#[cfg(unix)]
+const CROSS_DEVICE_ERROR: i32 = 18;
+#[cfg(windows)]
+const CROSS_DEVICE_ERROR: i32 = 17;
+
+/// Why an import failed. The message is stored on the download row, so it
+/// names the path or disk problem.
+#[derive(Debug)]
+pub enum ImportError {
+    NotFound(String),
+    Invalid(String),
+    Failed(String),
+    Io(io::Error),
+}
+
+impl fmt::Display for ImportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(message) | Self::Invalid(message) | Self::Failed(message) => {
+                f.write_str(message)
+            }
+            Self::Io(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ImportError {}
+
+impl From<io::Error> for ImportError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+fn failed(error: impl fmt::Display) -> ImportError {
+    ImportError::Failed(error.to_string())
+}
+
+/// `MovieError` carries no message of its own yet.
+fn movie_failed(error: db::movies::MovieError) -> ImportError {
+    match error {
+        db::movies::MovieError::Db(error) => failed(error),
+        other => ImportError::Failed(format!("{other:?}")),
+    }
+}
+
+/// What one successful import placed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    pub movie_id: i32,
+    /// None when an earlier attempt recorded the file already.
+    pub file_id: Option<i32>,
+    pub target: Option<PathBuf>,
+    pub hardlinked: bool,
+    pub already: bool,
+}
+
+/// What one [`run_pending`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Summary {
+    pub imported: usize,
+    pub failed: usize,
+}
+
+/// The inputs of one import, with the settings resolved.
+pub(crate) struct Context<'a> {
+    pub(crate) db: &'a DatabaseConnection,
+    pub(crate) naming: NamingConfig,
+    pub(crate) use_hardlinks: bool,
+    pub(crate) skip_free_space: bool,
+}
+
+/// The hardlink outcome of one placement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placement {
+    pub hardlinked: bool,
+    pub cross_device: bool,
+}
+
+/// Whether a setting is on: the environment override wins over the table.
+async fn setting(state: &AppState, key: &str, default: bool) -> bool {
+    if let Some(value) = state.settings_overrides.get(key) {
+        return !matches!(
+            value.expose().trim().to_ascii_lowercase().as_str(),
+            "false" | "0" | "no"
+        );
+    }
+    db::settings::get_bool(&state.db, key)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(default)
+}
+
+/// Imports every completed download. `Importing` rows are retried too, so a
+/// crash in the middle of an import resumes on the next poll.
+pub async fn run_pending(state: &AppState) -> Summary {
+    let rows = match db::downloads::list_active(&state.db).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(%error, "could not list downloads to import");
+            return Summary {
+                imported: 0,
+                failed: 0,
+            };
+        }
+    };
+    let naming = crate::naming_settings::config(state).await.ok();
+    let use_hardlinks = setting(state, USE_HARDLINKS, true).await;
+    let skip_free_space = setting(state, SKIP_FREE_SPACE_CHECK, false).await;
+    let mut summary = Summary {
+        imported: 0,
+        failed: 0,
+    };
+    for row in rows {
+        if !matches!(row.download.state.as_str(), "completed" | "importing") {
+            continue;
+        }
+        if row.download.content_path.is_none() {
+            tracing::warn!(
+                download = row.download.id,
+                "completed download has no content path yet"
+            );
+            continue;
+        }
+        let library_id = db::root_folders::find(&state.db, row.movie_root_folder_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|folder| folder.library_id);
+        if row.download.state == "completed" {
+            let before = row.download.state.clone();
+            match db::downloads::advance(
+                &state.db,
+                row.download.id,
+                unseenarr_core::download::DownloadState::Importing,
+                None,
+            )
+            .await
+            {
+                Ok(Some((_, after))) => {
+                    publish_state(state, row.download.id, &before, &after.state, library_id);
+                }
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!(download = row.download.id, %error, "could not start import");
+                    continue;
+                }
+            }
+        }
+
+        let Some(naming) = naming.clone() else {
+            fail(
+                state,
+                row.download.id,
+                "the naming settings could not be read",
+                library_id,
+            )
+            .await;
+            summary.failed += 1;
+            continue;
+        };
+        let context = Context {
+            db: &state.db,
+            naming,
+            use_hardlinks,
+            skip_free_space,
+        };
+        match import_with(&context, row.download.id).await {
+            Ok(outcome) => {
+                let before = "importing".to_owned();
+                match db::downloads::advance(
+                    &state.db,
+                    row.download.id,
+                    unseenarr_core::download::DownloadState::Imported,
+                    None,
+                )
+                .await
+                {
+                    Ok(Some((_, after))) => {
+                        publish_state(state, row.download.id, &before, &after.state, library_id);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(download = row.download.id, %error, "could not finish import");
+                    }
+                }
+                match library_id {
+                    Some(library_id) => {
+                        state.publish_movie_changed_in_library(outcome.movie_id, library_id);
+                    }
+                    None => state.publish_movie_changed(outcome.movie_id),
+                }
+                tracing::info!(
+                    download = row.download.id,
+                    movie = outcome.movie_id,
+                    target = ?outcome.target,
+                    hardlinked = outcome.hardlinked,
+                    already = outcome.already,
+                    "download imported"
+                );
+                summary.imported += 1;
+            }
+            Err(error) => {
+                let message = error.to_string();
+                tracing::warn!(
+                    download = row.download.id,
+                    %error,
+                    "download import failed"
+                );
+                fail(state, row.download.id, &message, library_id).await;
+                summary.failed += 1;
+            }
+        }
+    }
+    summary
+}
+
+async fn fail(state: &AppState, download_id: i32, message: &str, library: Option<i32>) {
+    match db::downloads::advance(
+        &state.db,
+        download_id,
+        unseenarr_core::download::DownloadState::ImportFailed,
+        Some(message.to_owned()),
+    )
+    .await
+    {
+        Ok(Some((before, after))) => {
+            publish_state(state, download_id, &before.state, &after.state, library);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(download = download_id, %error, "could not record import failure");
+        }
+    }
+}
+
+fn publish_state(
+    state: &AppState,
+    download_id: i32,
+    before: &str,
+    after: &str,
+    library: Option<i32>,
+) {
+    match library {
+        Some(library_id) => {
+            state.publish_download_state_changed_in_library(download_id, before, after, library_id);
+        }
+        None => state.publish_download_state_changed(download_id, before, after),
+    }
+}
+
+/// Imports one download with the server's settings.
+pub async fn import_one(state: &AppState, download_id: i32) -> Result<Outcome, ImportError> {
+    let naming = crate::naming_settings::config(state)
+        .await
+        .map_err(|problem| ImportError::Failed(problem.detail.unwrap_or(problem.title)))?;
+    let context = Context {
+        db: &state.db,
+        naming,
+        use_hardlinks: setting(state, USE_HARDLINKS, true).await,
+        skip_free_space: setting(state, SKIP_FREE_SPACE_CHECK, false).await,
+    };
+    import_with(&context, download_id).await
+}
+
+/// Imports one download. Safe to call again for the same download.
+pub(crate) async fn import_with(
+    context: &Context<'_>,
+    download_id: i32,
+) -> Result<Outcome, ImportError> {
+    let download = db::downloads::find(context.db, download_id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(|| ImportError::NotFound(format!("download {download_id} does not exist")))?;
+    if download.state == "imported" {
+        return Ok(Outcome {
+            movie_id: download.movie_id.unwrap_or(0),
+            file_id: None,
+            target: None,
+            hardlinked: false,
+            already: true,
+        });
+    }
+    let movie_id = download
+        .movie_id
+        .ok_or_else(|| ImportError::Invalid("the download is not a movie download".to_owned()))?;
+    let profile_id = download
+        .movie_profile_id
+        .ok_or_else(|| ImportError::Invalid("the download has no movie profile".to_owned()))?;
+    let movie = db::movies::find(context.db, movie_id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(|| ImportError::NotFound(format!("movie {movie_id} does not exist")))?;
+    if !movie
+        .profiles
+        .iter()
+        .any(|profile| profile.id == profile_id)
+    {
+        return Err(ImportError::Invalid(format!(
+            "movie {movie_id} has no profile {profile_id}"
+        )));
+    }
+    let root = db::root_folders::find(context.db, movie.model.root_folder_id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(|| {
+            ImportError::NotFound(format!(
+                "root folder {} does not exist",
+                movie.model.root_folder_id
+            ))
+        })?;
+    let client = match download.download_client_id {
+        Some(id) => db::download_clients::find(context.db, id)
+            .await
+            .map_err(failed)?,
+        None => None,
+    };
+    let content_path = download
+        .content_path
+        .as_deref()
+        .ok_or_else(|| ImportError::Invalid("the download has no content path".to_owned()))?;
+    let content = crate::import_sources::local_path(
+        client
+            .as_ref()
+            .and_then(|client| client.model.remote_path.as_deref()),
+        client
+            .as_ref()
+            .and_then(|client| client.model.local_path.as_deref()),
+        content_path,
+    );
+    let source = find_source_video(Path::new(&content))?;
+
+    let movie_dir = Path::new(&root.path).join(&movie.model.folder_name);
+    let name = target_name(&context.naming, &movie.model, &download, &source);
+    let target = movie_dir.join(&name);
+    let relative = name.clone();
+    let files = db::movies::files_of(context.db, movie_id)
+        .await
+        .map_err(failed)?;
+    let existing = files
+        .iter()
+        .find(|file| same_name(&file.relative_path, &relative));
+
+    if let Some(existing) = existing {
+        if target.exists() {
+            if existing.movie_profile_id == Some(profile_id) {
+                return Ok(Outcome {
+                    movie_id,
+                    file_id: Some(existing.id),
+                    target: Some(target),
+                    hardlinked: false,
+                    already: true,
+                });
+            }
+            if existing.movie_profile_id.is_none() {
+                db::movies::set_managed_file(context.db, profile_id, Some(existing.id))
+                    .await
+                    .map_err(movie_failed)?;
+                if let Some(old) = files.iter().find(|file| {
+                    file.movie_profile_id == Some(profile_id) && file.id != existing.id
+                }) {
+                    remove_replaced(context.db, &root.path, &movie.model.folder_name, old).await;
+                }
+                return Ok(Outcome {
+                    movie_id,
+                    file_id: Some(existing.id),
+                    target: Some(target),
+                    hardlinked: false,
+                    already: true,
+                });
+            }
+            return Err(ImportError::Invalid(format!(
+                "the target {} already belongs to another profile of this movie",
+                target.display()
+            )));
+        }
+        return Err(ImportError::Invalid(format!(
+            "the recorded file {} is missing",
+            target.display()
+        )));
+    }
+
+    if let Some(found) = existing_target(&movie_dir, &name)? {
+        return Err(ImportError::Invalid(format!(
+            "the target {} already exists",
+            found.display()
+        )));
+    }
+    check_path(&target)?;
+    let size = std::fs::metadata(&source)
+        .map_err(|error| {
+            ImportError::Io(io::Error::new(
+                error.kind(),
+                format!("{}: {error}", source.display()),
+            ))
+        })?
+        .len();
+    if !context.skip_free_space {
+        check_free_space(&movie_dir, size)?;
+    }
+    std::fs::create_dir_all(&movie_dir).map_err(|error| {
+        ImportError::Io(io::Error::new(
+            error.kind(),
+            format!("{}: {error}", movie_dir.display()),
+        ))
+    })?;
+    let placement = place(&source, &target, context.use_hardlinks)?;
+
+    let inserted = db::movies::adopt_files(
+        context.db,
+        movie_id,
+        &[db::movies::NewFile {
+            relative_path: relative.clone(),
+            size: i64::try_from(size).unwrap_or(i64::MAX),
+            quality_id: download.quality_id,
+            languages: Vec::new(),
+        }],
+    )
+    .await
+    .map_err(movie_failed)?;
+    let file_id = match inserted.first().copied() {
+        Some(id) => id,
+        None => {
+            let files = db::movies::files_of(context.db, movie_id)
+                .await
+                .map_err(failed)?;
+            files
+                .into_iter()
+                .find(|file| file.relative_path == relative)
+                .map(|file| file.id)
+                .ok_or_else(|| {
+                    ImportError::Failed("the imported file could not be recorded".to_owned())
+                })?
+        }
+    };
+    let old = files
+        .iter()
+        .find(|file| file.movie_profile_id == Some(profile_id) && file.id != file_id)
+        .cloned();
+    db::movies::set_managed_file(context.db, profile_id, Some(file_id))
+        .await
+        .map_err(movie_failed)?;
+    if let Some(old) = old {
+        remove_replaced(context.db, &root.path, &movie.model.folder_name, &old).await;
+    }
+
+    let history = serde_json::json!({
+        "downloadId": download.id,
+        "clientDownloadId": download.client_download_id,
+        "sourcePath": content,
+        "relativePath": relative,
+        "qualityId": download.quality_id,
+        "size": size,
+        "hardlink": placement.hardlinked,
+    });
+    db::history::record_imported(context.db, movie_id, history.to_string())
+        .await
+        .map_err(failed)?;
+
+    Ok(Outcome {
+        movie_id,
+        file_id: Some(file_id),
+        target: Some(target),
+        hardlinked: placement.hardlinked,
+        already: false,
+    })
+}
+
+/// Removes the previous managed file of a profile after its replacement is
+/// recorded. Other profiles and unmanaged files are left alone.
+async fn remove_replaced(
+    db: &DatabaseConnection,
+    root: &str,
+    folder_name: &str,
+    old: &db::entities::movie_files::Model,
+) {
+    let path = Path::new(root).join(folder_name).join(&old.relative_path);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "could not remove the replaced file");
+            return;
+        }
+    }
+    if let Err(error) = db::movies::delete_file(db, old.id).await {
+        tracing::warn!(file = old.id, %error, "could not forget the replaced file");
+    }
+}
+
+/// Checks the platform path limit before anything is written.
+pub fn check_path(path: &Path) -> Result<(), ImportError> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let units = path.as_os_str().encode_wide().count();
+        if units > 259 {
+            return Err(ImportError::Invalid(format!(
+                "the target path is too long for Windows: {} characters",
+                units
+            )));
+        }
+        for component in path.components() {
+            if component.as_os_str().encode_wide().count() > 255 {
+                return Err(ImportError::Invalid(
+                    "a target path component is longer than 255 characters".to_owned(),
+                ));
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if path.as_os_str().as_bytes().len() > 4095 {
+            return Err(ImportError::Invalid(
+                "the target path is longer than 4095 bytes".to_owned(),
+            ));
+        }
+        for component in path.components() {
+            if component.as_os_str().as_bytes().len() > 255 {
+                return Err(ImportError::Invalid(
+                    "a target path component is longer than 255 bytes".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuses an import that cannot fit. The nearest existing ancestor of the
+/// movie folder is the filesystem the file lands on.
+pub fn check_free_space(movie_dir: &Path, size: u64) -> Result<(), ImportError> {
+    let mut probe = movie_dir;
+    while !probe.exists() {
+        match probe.parent() {
+            Some(parent) => probe = parent,
+            None => return Ok(()),
+        }
+    }
+    let available = fs4::available_space(probe).map_err(|error| {
+        ImportError::Io(io::Error::new(
+            error.kind(),
+            format!("{}: {error}", probe.display()),
+        ))
+    })?;
+    if available < size {
+        return Err(ImportError::Invalid(format!(
+            "not enough free space for {} bytes: {} available",
+            size, available
+        )));
+    }
+    Ok(())
+}
+
+/// Finds the largest non-sample video file of a completed download.
+pub fn find_source_video(content: &Path) -> Result<PathBuf, ImportError> {
+    let metadata = std::fs::metadata(content).map_err(|error| {
+        ImportError::Io(io::Error::new(
+            error.kind(),
+            format!("{}: {error}", content.display()),
+        ))
+    })?;
+    if metadata.is_file() {
+        let name = content.file_name().unwrap_or_default().to_string_lossy();
+        if is_movie_video(&name) && !is_sample(&name) {
+            return Ok(content.to_path_buf());
+        }
+        return Err(ImportError::Invalid(format!(
+            "{} is not a movie video file",
+            content.display()
+        )));
+    }
+    if !metadata.is_dir() {
+        return Err(ImportError::Invalid(format!(
+            "{} is neither a file nor a directory",
+            content.display()
+        )));
+    }
+    let mut best: Option<(u64, PathBuf)> = None;
+    walk_videos(content, &mut best)?;
+    best.map(|(_, path)| path).ok_or_else(|| {
+        ImportError::Invalid(format!("{} holds no movie video file", content.display()))
+    })
+}
+
+fn walk_videos(dir: &Path, best: &mut Option<(u64, PathBuf)>) -> Result<(), ImportError> {
+    for entry in std::fs::read_dir(dir).map_err(|error| {
+        ImportError::Io(io::Error::new(
+            error.kind(),
+            format!("{}: {error}", dir.display()),
+        ))
+    })? {
+        let entry = entry.map_err(ImportError::Io)?;
+        let file_type = entry.file_type().map_err(ImportError::Io)?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if file_type.is_dir() {
+            if !is_extras_folder(&name) {
+                walk_videos(&entry.path(), best)?;
+            }
+            continue;
+        }
+        if !file_type.is_file() || !is_movie_video(&name) || is_sample(&name) {
+            continue;
+        }
+        let size = entry.metadata().map_err(ImportError::Io)?.len();
+        if best.as_ref().is_none_or(|(current, _)| size > *current) {
+            *best = Some((size, entry.path()));
+        }
+    }
+    Ok(())
+}
+
+/// A sample is a file with a `sample` word in its name, like Radarr skips.
+pub fn is_sample(file_name: &str) -> bool {
+    file_name
+        .to_ascii_lowercase()
+        .split(|character: char| !character.is_ascii_alphanumeric() && character != '\'')
+        .any(|word| word == "sample")
+}
+
+/// The target file name from the naming template, with the source extension.
+pub fn target_name(
+    naming: &NamingConfig,
+    movie: &db::entities::movies::Model,
+    download: &downloads::Model,
+    source: &Path,
+) -> String {
+    let facts = MovieFacts {
+        title: movie.title.clone(),
+        original_title: movie.original_title.clone(),
+        year: movie.year,
+        collection: None,
+        imdb_id: movie.imdb_id.clone(),
+        tmdb_id: movie.tmdb_id,
+    };
+    let stem = source
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string());
+    let file = FileFacts {
+        quality: Quality::from_id(download.quality_id).map(|quality| QualityFacts {
+            title: quality.name().to_owned(),
+            version: 1,
+        }),
+        scene_name: Some(download.release_title.clone()),
+        original_file_name: stem,
+        ..Default::default()
+    };
+    let rendered = naming.movie_file(&facts, &file).trim().to_owned();
+    let base = if rendered.is_empty() {
+        format!("{} ({})", movie.title, movie.year)
+    } else {
+        rendered
+    };
+    let extension = source
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_else(|| "mkv".to_owned());
+    if base
+        .to_ascii_lowercase()
+        .ends_with(&format!(".{extension}"))
+    {
+        base
+    } else {
+        format!("{base}.{extension}")
+    }
+}
+
+fn same_name(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+fn existing_target(dir: &Path, name: &str) -> Result<Option<PathBuf>, ImportError> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(ImportError::Io(error)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(ImportError::Io)?;
+        if same_name(&entry.file_name().to_string_lossy(), name) {
+            return Ok(Some(entry.path()));
+        }
+    }
+    Ok(None)
+}
+
+fn is_cross_device(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(CROSS_DEVICE_ERROR)
+}
+
+/// Places `source` at `target`: a hardlink, or a copy when the filesystem
+/// refuses one across devices.
+pub fn place(source: &Path, target: &Path, use_hardlinks: bool) -> Result<Placement, ImportError> {
+    if use_hardlinks {
+        place_with(source, target, || std::fs::hard_link(source, target))
+    } else {
+        copy_into(source, target)
+    }
+}
+
+fn place_with(
+    source: &Path,
+    target: &Path,
+    hardlink: impl FnOnce() -> io::Result<()>,
+) -> Result<Placement, ImportError> {
+    match hardlink() {
+        Ok(()) => Ok(Placement {
+            hardlinked: true,
+            cross_device: false,
+        }),
+        Err(error) if is_cross_device(&error) => {
+            tracing::warn!(
+                source = %source.display(),
+                target = %target.display(),
+                "hardlink crosses filesystems; copying instead"
+            );
+            copy_into(source, target)
+        }
+        Err(error) => Err(ImportError::Io(error)),
+    }
+}
+
+fn copy_into(source: &Path, target: &Path) -> Result<Placement, ImportError> {
+    if let Err(error) = std::fs::copy(source, target) {
+        let _ = std::fs::remove_file(target);
+        return Err(ImportError::Io(error));
+    }
+    Ok(Placement {
+        hardlinked: false,
+        cross_device: true,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
+    use db::entities::{quality_profiles, root_folders};
+    use db::movies::{Metadata, NewMovie};
+    use db::testing::temp_db;
+
+    #[test]
+    fn a_hardlink_shares_the_inode() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("release.mkv");
+        let target = dir.path().join("library.mkv");
+        fs::write(&source, b"movie").unwrap();
+        let placement = place(&source, &target, true).unwrap();
+        assert!(placement.hardlinked);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                fs::metadata(&source).unwrap().ino(),
+                fs::metadata(&target).unwrap().ino()
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert!(same_file::is_same_file(&source, &target).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_cross_device_hardlink_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("release.mkv");
+        let target = dir.path().join("library.mkv");
+        fs::write(&source, b"movie").unwrap();
+        let placement = place_with(&source, &target, || {
+            Err(io::Error::from_raw_os_error(CROSS_DEVICE_ERROR))
+        })
+        .unwrap();
+        assert!(!placement.hardlinked);
+        assert!(placement.cross_device);
+        assert_eq!(fs::read(&target).unwrap(), b"movie");
+    }
+
+    #[test]
+    fn a_sample_is_skipped_and_the_largest_video_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("Movie.2020.1080p.mkv"), b"small").unwrap();
+        fs::write(dir.path().join("Movie.2020.2160p.mkv"), b"large-video").unwrap();
+        fs::write(dir.path().join("movie.sample.mkv"), b"sample").unwrap();
+        fs::create_dir(dir.path().join("Extras")).unwrap();
+        fs::write(dir.path().join("Extras").join("bigger.mkv"), b"extra").unwrap();
+        let found = find_source_video(dir.path()).unwrap();
+        assert_eq!(found.file_name().unwrap(), "Movie.2020.2160p.mkv");
+    }
+
+    #[test]
+    fn a_target_over_the_windows_limit_is_refused() {
+        let mut path = PathBuf::from("C:\\movies");
+        for _ in 0..12 {
+            path.push("a-rather-long-directory-name");
+        }
+        path.push("file.mkv");
+        #[cfg(windows)]
+        assert!(check_path(&path).is_err());
+        #[cfg(unix)]
+        assert!(check_path(&path).is_ok());
+    }
+
+    async fn seed(db: &DatabaseConnection, root: &Path, profiles: &[i32]) -> (i32, Vec<i32>) {
+        let folder = root_folders::ActiveModel {
+            path: Set(root.to_string_lossy().to_string()),
+            created_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let movie = db::movies::create(
+            db,
+            NewMovie {
+                metadata: Metadata {
+                    tmdb_id: 603,
+                    imdb_id: Some("tt0133093".into()),
+                    title: "The Matrix".into(),
+                    original_title: None,
+                    sort_title: "matrix".into(),
+                    year: 1999,
+                    overview: None,
+                    runtime: Some(136),
+                    status: "released".into(),
+                    in_cinemas: None,
+                    digital_release: None,
+                    physical_release: None,
+                    poster_path: None,
+                },
+                collection_id: None,
+                root_folder_id: folder.id,
+                folder_name: "The Matrix (1999)".into(),
+                monitored: true,
+                minimum_availability: "released".into(),
+            },
+            profiles,
+            &[],
+        )
+        .await
+        .unwrap();
+        let ids = movie.profiles.iter().map(|profile| profile.id).collect();
+        (movie.model.id, ids)
+    }
+
+    async fn quality_profile(db: &DatabaseConnection, name: &str) -> i32 {
+        quality_profiles::ActiveModel {
+            name: Set(name.into()),
+            upgrade_allowed: Set(true),
+            cutoff_quality_id: Set(31),
+            items: Set(serde_json::json!([])),
+            language: Set("english".into()),
+            min_format_score: Set(0),
+            cutoff_format_score: Set(0),
+            min_upgrade_format_score: Set(0),
+            trash_id: Set(None),
+            created_at: Set(db::now()),
+            updated_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap()
+        .id
+    }
+
+    async fn add_download(
+        db: &DatabaseConnection,
+        movie_id: i32,
+        profile_id: i32,
+        quality_id: i32,
+        content: &Path,
+    ) -> i32 {
+        let download = db::downloads::create(
+            db,
+            db::downloads::NewDownload {
+                movie_id,
+                movie_profile_id: Some(profile_id),
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "hash".into(),
+                release_title: "The.Matrix.1999.2160p.BluRay".into(),
+                quality_id,
+                custom_format_score: 0,
+                size: 10_000_000_000,
+                state: "completed".into(),
+            },
+        )
+        .await
+        .unwrap();
+        db::downloads::set_content_path(db, download.id, &content.to_string_lossy())
+            .await
+            .unwrap();
+        download.id
+    }
+
+    async fn context(db: &DatabaseConnection) -> Context<'_> {
+        Context {
+            db,
+            naming: NamingConfig::default(),
+            use_hardlinks: true,
+            skip_free_space: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_import_adds_no_file() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let first = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
+        let source = downloads.path().join("The.Matrix.1999.1080p.BluRay.mkv");
+        fs::write(&source, b"movie").unwrap();
+        let download_id = add_download(&db, movie_id, profiles[0], 7, &source).await;
+        let context = context(&db).await;
+
+        let first = import_with(&context, download_id).await.unwrap();
+        let second = import_with(&context, download_id).await.unwrap();
+        assert!(!first.already);
+        assert!(second.already);
+        let files = db::movies::files_of(&db, movie_id).await.unwrap();
+        assert_eq!(files.len(), 1);
+        let count = fs::read_dir(library.path().join("The Matrix (1999)"))
+            .unwrap()
+            .count();
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn an_existing_target_fails_instead_of_overwriting() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let first = quality_profile(&db, "First HD").await;
+        let second = quality_profile(&db, "Second").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
+        let movie = db::movies::add_profile(&db, movie_id, second)
+            .await
+            .unwrap();
+        let second_profile = movie
+            .profiles
+            .iter()
+            .find(|profile| profile.id != profiles[0])
+            .unwrap()
+            .id;
+        let source = downloads.path().join("The.Matrix.1999.1080p.BluRay.mkv");
+        fs::write(&source, b"movie").unwrap();
+        let one = add_download(&db, movie_id, profiles[0], 7, &source).await;
+        let two = add_download(&db, movie_id, second_profile, 7, &source).await;
+        let context = context(&db).await;
+
+        import_with(&context, one).await.unwrap();
+        let error = import_with(&context, two).await.unwrap_err();
+        assert!(error.to_string().contains("already"));
+        let files = db::movies::files_of(&db, movie_id).await.unwrap();
+        assert_eq!(files.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_second_profile_keeps_the_first_file() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let first = quality_profile(&db, "First HD").await;
+        let second = quality_profile(&db, "Second").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
+        let movie = db::movies::add_profile(&db, movie_id, second)
+            .await
+            .unwrap();
+        let second_profile = movie
+            .profiles
+            .iter()
+            .find(|profile| profile.id != profiles[0])
+            .unwrap()
+            .id;
+        let source_1080 = downloads.path().join("The.Matrix.1999.1080p.mkv");
+        let source_2160 = downloads.path().join("The.Matrix.1999.2160p.mkv");
+        fs::write(&source_1080, b"hd").unwrap();
+        fs::write(&source_2160, b"uhd").unwrap();
+        let one = add_download(&db, movie_id, profiles[0], 7, &source_1080).await;
+        let two = add_download(&db, movie_id, second_profile, 19, &source_2160).await;
+        let context = context(&db).await;
+
+        import_with(&context, one).await.unwrap();
+        import_with(&context, two).await.unwrap();
+        let files = db::movies::files_of(&db, movie_id).await.unwrap();
+        assert_eq!(files.len(), 2);
+        let dir = library.path().join("The Matrix (1999)");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        assert!(files.iter().all(|file| file.movie_profile_id.is_some()));
+    }
+}

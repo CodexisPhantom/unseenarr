@@ -15,6 +15,7 @@ pub mod events;
 mod grab;
 mod health;
 pub mod import_sources;
+pub mod importer;
 mod indexers;
 mod libraries;
 mod library;

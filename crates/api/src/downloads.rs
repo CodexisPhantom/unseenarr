@@ -316,7 +316,7 @@ async fn observe(
                 Err(_) => return None,
                 Ok(slots) => slots,
             };
-            let mut map: HashMap<String, Observation> = slots
+            let mut map: HashMap<String, Observed> = slots
                 .into_iter()
                 .map(|slot| {
                     let live = status_from_sab(&slot);
@@ -340,7 +340,13 @@ async fn observe(
                             error: None,
                         },
                     };
-                    (slot.nzo_id, Observed { observation, path: None })
+                    (
+                        slot.nzo_id,
+                        Observed {
+                            observation,
+                            path: None,
+                        },
+                    )
                 })
                 .collect();
             if keys.iter().any(|key| !map.contains_key(key)) {
@@ -452,6 +458,7 @@ pub fn spawn(state: AppState) {
                     false
                 }
             };
+            crate::importer::run_pending(&state).await;
             tokio::time::sleep(Duration::from_secs(if active { 5 } else { 60 })).await;
         }
     });
