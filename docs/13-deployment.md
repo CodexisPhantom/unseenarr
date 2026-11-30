@@ -118,6 +118,8 @@ The Docker image declares it as `HEALTHCHECK`.
 - A backup from a newer Unseenarr version is not supported: downgrades are not
   supported. The `unseenarr.db.before-restore-*` copy stays in
   `/config/backups` and can be copied back by hand once the version matches.
+  Delete old `unseenarr.db.before-restore-*` files by hand once the restore is
+  verified.
 - A backup holds the encrypted integration secrets. Restore it on an instance
   with the same generated secret file, otherwise those secrets must be entered
   again.

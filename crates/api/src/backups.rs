@@ -298,10 +298,17 @@ pub async fn apply_pending_restore(data_dir: &Path) -> io::Result<()> {
             return Ok(());
         }
     };
+    // Two phases: the marker changes name before the swap, so a marker that
+    // cannot be removed afterwards never replays the restore at a later start.
+    let applying = dir.join("restore-pending.applying");
+    if let Err(error) = tokio::fs::rename(&marker, &applying).await {
+        tracing::error!(%error, "rename restore marker, keeping the current database");
+        return Ok(());
+    }
     match restore(data_dir, &dir, &raw).await {
         Ok(id) => {
-            if let Err(error) = tokio::fs::remove_file(&marker).await {
-                tracing::warn!(%error, "remove restore marker");
+            if let Err(error) = tokio::fs::remove_file(&applying).await {
+                tracing::warn!(%error, "remove applied restore marker");
             }
             tracing::info!(%id, "database restored from backup");
         }
@@ -311,7 +318,7 @@ pub async fn apply_pending_restore(data_dir: &Path) -> io::Result<()> {
                 "restore-pending.failed-{}",
                 chrono::Utc::now().timestamp_millis()
             ));
-            if let Err(error) = tokio::fs::rename(&marker, &failed).await {
+            if let Err(error) = tokio::fs::rename(&applying, &failed).await {
                 tracing::error!(%error, "rename restore marker");
             }
         }

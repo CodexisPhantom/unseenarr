@@ -208,11 +208,12 @@ async fn a_backup_taken_during_activity_restores_to_a_working_instance() {
         let (db, stop, writes) = (db.clone(), stop.clone(), writes.clone());
         tokio::spawn(async move {
             while !stop.load(Ordering::SeqCst) {
-                // SQLITE_BUSY here still proves activity; ignore it.
-                if set_i64(&db, "test.activity", writes.fetch_add(1, Ordering::SeqCst))
-                    .await
-                    .is_err()
-                {
+                // Count a write only once it committed; a busy attempt is retried.
+                // This is the only writer, so load then store is race free.
+                let next = writes.load(Ordering::SeqCst);
+                if set_i64(&db, "test.activity", next).await.is_ok() {
+                    writes.store(next + 1, Ordering::SeqCst);
+                } else {
                     tokio::task::yield_now().await;
                 }
             }
@@ -247,6 +248,7 @@ async fn a_backup_taken_during_activity_restores_to_a_working_instance() {
         .await
         .unwrap();
     assert!(!app.backups_dir.join("restore-pending.json").exists());
+    assert!(!app.backups_dir.join("restore-pending.applying").exists());
     let db_path = app.dir.path().join("unseenarr.db");
     assert!(db::check_file(&db_path).await.unwrap());
 
