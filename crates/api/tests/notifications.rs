@@ -456,6 +456,96 @@ async fn a_grab_an_import_and_a_failure_each_notify_the_target_once() {
 }
 
 #[tokio::test]
+async fn a_failed_download_notifies_the_target() {
+    let hook = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&hook)
+        .await;
+    let client = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "SID=abc; path=/")
+                .set_body_string("Ok."),
+        )
+        .mount(&client)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/categories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            CATEGORY: { "name": CATEGORY, "savePath": "/downloads" },
+        })))
+        .mount(&client)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&client)
+        .await;
+
+    let app = App::new().await;
+    app.add_target(&format!("{}/hook", hook.uri())).await;
+    let library = tempfile::tempdir().unwrap();
+    let (movie_id, _) = app.seed_movie(library.path()).await;
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/download-clients",
+            Some(json!({
+                "name": "Local",
+                "url": client.uri(),
+                "password": "good",
+                "category": CATEGORY,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let download = db::downloads::create(
+        &app.state.db,
+        db::downloads::NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: reply["id"].as_i64().map(|id| id as i32),
+            client_download_id: HASH.into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 10_000_000_000,
+            state: "downloading".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut poller = api::downloads::Poller::new();
+    poller.poll(&app.state, 1000, 2).await.unwrap();
+    poller.poll(&app.state, 2000, 2).await.unwrap();
+    let row = db::downloads::find(&app.state.db, download.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, "failed");
+
+    assert_eq!(api::notifications::deliver_pending(&app.state).await, 1);
+    let requests = hook.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let body: Value = requests[0].body_json().unwrap();
+    assert_eq!(body["event"], "failed");
+    assert_eq!(body["movieTitle"], "The Matrix");
+    assert!(body["message"].as_str().is_some_and(|m| !m.is_empty()));
+    let left = notification_deliveries::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert!(left.is_empty());
+}
+
+#[tokio::test]
 async fn a_transport_error_does_not_store_the_target_url() {
     let app = App::new().await;
     // Port 1 is closed: the connection is refused.
@@ -475,6 +565,7 @@ async fn a_transport_error_does_not_store_the_target_url() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].attempts, 1);
     let error = rows[0].last_error.as_deref().expect("the error is stored");
+    assert!(error.contains("error sending request"), "{error}");
     assert!(!error.contains("secret-token"), "{error}");
     assert!(!error.contains("127.0.0.1"), "{error}");
 }
