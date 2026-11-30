@@ -77,6 +77,10 @@ pub struct AppState {
     pub http: unseenarr_core::http::OutboundClient,
     /// Tests point this at a mock server.
     pub tmdb_base_url: String,
+    /// Tests point this at a mock server.
+    pub opensubtitles_base_url: String,
+    /// The minimum delay between two OpenSubtitles calls; tests use zero.
+    pub subtitles_min_delay: std::time::Duration,
     /// Settings given as `UNSEENARR_SETTING_<KEY>`: they win over the table and
     /// cannot be changed through the API (docs/10-configuration.md).
     pub settings_overrides: db::settings::Overrides,
@@ -304,6 +308,8 @@ impl AppState {
             http: unseenarr_core::http::OutboundClient::new()
                 .map_err(|error| AuthError::internal(format!("build http client: {error}")))?,
             tmdb_base_url: unseenarr_core::tmdb::DEFAULT_BASE_URL.to_owned(),
+            opensubtitles_base_url: unseenarr_core::opensubtitles::DEFAULT_BASE_URL.to_owned(),
+            subtitles_min_delay: unseenarr_core::opensubtitles::DEFAULT_MIN_DELAY,
             settings_overrides: db::settings::Overrides::from_env(),
             logs_dir: std::env::temp_dir().join("unseenarr-logs-default"),
             search_cache: unseenarr_core::search::SearchCache::new(),
