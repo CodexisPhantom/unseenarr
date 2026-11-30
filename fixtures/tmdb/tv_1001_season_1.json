@@ -1,0 +1,7 @@
+{
+  "season_number": 1,
+  "episodes": [
+    { "id": 10011, "episode_number": 1, "name": "Pilot", "overview": "The pilot.", "air_date": "2020-01-01", "runtime": 45 },
+    { "id": 10012, "episode_number": 2, "name": "Second", "overview": "", "air_date": "2020-01-08", "runtime": 44 }
+  ]
+}
