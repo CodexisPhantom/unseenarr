@@ -21,6 +21,9 @@ pub struct Model {
     pub grabbed_at: String,
     pub completed_at: Option<String>,
     pub imported_at: Option<String>,
+    /// The file or folder of the completed release, as the download client
+    /// reported it. Imports read from here (docs/09-filesystem.md, "Import").
+    pub content_path: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

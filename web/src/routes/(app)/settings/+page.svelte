@@ -1,5 +1,6 @@
 <script lang="ts">
 	import DownloadClientsSection from '#lib/components/download-clients-section.svelte';
+	import ImportSection from '#lib/components/import-section.svelte';
 	import LibrariesSection from '#lib/components/libraries-section.svelte';
 	import ProxySection from '#lib/components/proxy-section.svelte';
 	import RootFoldersSection from '#lib/components/root-folders-section.svelte';
@@ -23,6 +24,9 @@
 	{/if}
 	{#if session.can('clients:read')}
 		<DownloadClientsSection />
+	{/if}
+	{#if session.can('settings:read')}
+		<ImportSection />
 	{/if}
 	<SecuritySection />
 </div>

@@ -42,6 +42,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_logs_dir(logs_dir);
     api::logs::prune_expired_on_startup(&state).await;
     api::downloads::reconcile_on_startup(&state).await;
+    if let Some(warning) = api::importer::filesystem_warning(&state).await {
+        tracing::warn!(warning = %warning, "downloads and library are on different filesystems");
+    }
+    let _ = api::importer::run_pending(&state).await;
     api::downloads::spawn(state.clone());
 
     let bind = std::env::var("UNSEENARR_BIND").unwrap_or("0.0.0.0:7979".into());

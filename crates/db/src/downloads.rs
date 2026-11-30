@@ -223,9 +223,31 @@ pub async fn advance(
     if path.contains(&DownloadState::Completed) && existing.completed_at.is_none() {
         active.completed_at = Set(Some(crate::now()));
     }
+    if next == DownloadState::Imported {
+        active.imported_at = Set(Some(crate::now()));
+    }
     let after = active.update(&txn).await?;
     txn.commit().await?;
     Ok(Some((existing, after)))
+}
+
+/// Stores the path of the completed release as the download client reports
+/// it. Idempotent: a blank path is ignored.
+pub async fn set_content_path(
+    db: &DatabaseConnection,
+    id: i32,
+    content_path: &str,
+) -> Result<(), DbErr> {
+    let content_path = content_path.trim();
+    if content_path.is_empty() {
+        return Ok(());
+    }
+    if let Some(existing) = downloads::Entity::find_by_id(id).one(db).await? {
+        let mut active: downloads::ActiveModel = existing.into();
+        active.content_path = Set(Some(content_path.to_owned()));
+        active.update(db).await?;
+    }
+    Ok(())
 }
 
 /// Lists blocklist rows for a movie, newest first.

@@ -104,7 +104,11 @@ fn trim_separators(path: &str) -> &str {
 
 /// The path on this machine for a path the source reports. The prefixes are
 /// the source's and the local one; a path outside the source prefix is kept.
-fn local_path(remote_path: Option<&str>, local_path: Option<&str>, path: &str) -> String {
+pub(crate) fn local_path(
+    remote_path: Option<&str>,
+    local_path: Option<&str>,
+    path: &str,
+) -> String {
     let (Some(remote), Some(local)) = (remote_path, local_path) else {
         return path.to_owned();
     };
