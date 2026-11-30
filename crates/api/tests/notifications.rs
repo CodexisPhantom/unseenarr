@@ -1,0 +1,508 @@
+//! Notification targets and their delivery (issue #109, docs/04-database.md).
+use std::fs;
+
+use api::{AppState, router};
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{Method, Request, StatusCode, header};
+use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
+use db::entities::{
+    notification_deliveries, quality_profiles, role_permissions, roles, root_folders, user_roles,
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tower::ServiceExt;
+use unseenarr_core::search::{CachedRelease, SearchCache};
+use wiremock::matchers::{body_string_contains, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const HOST: &str = "unseenarr.test";
+const ORIGIN: &str = "http://unseenarr.test";
+const PASSWORD: &str = "correct horse";
+const TARGETS: &str = "/api/v1/settings/notifications";
+const CATEGORY: &str = "unseenarr";
+const HASH: &str = "aaaabbbbccccddddeeeeffff0000111122223333";
+
+struct App {
+    router: Router,
+    state: AppState,
+    owner: String,
+    _dir: TempDir,
+}
+
+impl App {
+    async fn new() -> Self {
+        let (db, dir) = db::testing::temp_db().await;
+        let mut state = AppState::new(db, "test secret", None).await.unwrap();
+        state.search_cache = SearchCache::new();
+        let mut app = Self {
+            router: router(state.clone()),
+            state,
+            owner: String::new(),
+            _dir: dir,
+        };
+        let body = json!({ "name": "Owner", "email": "owner@example.com", "password": PASSWORD });
+        let (status, cookie, reply) = app
+            .send(Method::POST, "/api/v1/setup", None, Some(body))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+        app.owner = cookie.unwrap();
+        app
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Option<String>, Value) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, HOST)
+            .header(header::ORIGIN, ORIGIN);
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        let body = match body {
+            Some(body) => {
+                request = request.header(header::CONTENT_TYPE, "application/json");
+                Body::from(body.to_string())
+            }
+            None => Body::empty(),
+        };
+        let response = self
+            .router
+            .clone()
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let cookie = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .find(|cookie| cookie.contains("session_token="))
+            .map(|cookie| cookie.split(';').next().unwrap().to_owned());
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (
+            status,
+            cookie,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn owner(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let (status, _, body) = self.send(method, path, Some(&self.owner), body).await;
+        (status, body)
+    }
+
+    /// The cookie of a user whose role holds `permissions`.
+    async fn member(&self, email: &str, permissions: &[&str]) -> String {
+        self.state.policy.admit_next_signup();
+        let body = json!({ "name": "Member", "email": email, "password": PASSWORD });
+        let (status, cookie, reply) = self
+            .send(Method::POST, "/api/auth/sign-up/email", None, Some(body))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let user_id = reply["user"]["id"].as_str().unwrap().to_owned();
+        let role = roles::ActiveModel {
+            name: Set(format!("Role of {email}")),
+            is_owner: Set(false),
+            created_at: Set(db::now()),
+            updated_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap();
+        for permission in permissions {
+            role_permissions::ActiveModel {
+                role_id: Set(role.id),
+                permission: Set((*permission).into()),
+            }
+            .insert(&self.state.db)
+            .await
+            .unwrap();
+        }
+        user_roles::ActiveModel {
+            user_id: Set(user_id),
+            role_id: Set(role.id),
+            all_libraries: Set(true),
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap();
+        cookie.unwrap()
+    }
+
+    async fn add_target(&self, url: &str) -> Value {
+        let (status, reply) = self
+            .owner(
+                Method::POST,
+                TARGETS,
+                Some(json!({
+                    "name": "Hooks",
+                    "kind": "webhook",
+                    "url": url,
+                    "events": ["grabbed", "imported", "failed"],
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+        reply
+    }
+
+    async fn profile(&self, name: &str) -> i32 {
+        quality_profiles::ActiveModel {
+            name: Set(name.into()),
+            upgrade_allowed: Set(true),
+            cutoff_quality_id: Set(31),
+            items: Set(json!([])),
+            language: Set("english".into()),
+            min_format_score: Set(0),
+            cutoff_format_score: Set(0),
+            min_upgrade_format_score: Set(0),
+            trash_id: Set(None),
+            created_at: Set(db::now()),
+            updated_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap()
+        .id
+    }
+
+    /// A movie with three profiles: one to grab, one to import, one to fail.
+    async fn seed_movie(&self, library: &std::path::Path) -> (i32, Vec<i32>) {
+        let folder = root_folders::ActiveModel {
+            path: Set(library.to_string_lossy().to_string()),
+            created_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap();
+        let first = quality_profiles::Entity::find()
+            .one(&self.state.db)
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        let profiles = [
+            first,
+            self.profile("Import HD").await,
+            self.profile("Fail HD").await,
+        ];
+        let movie = db::movies::create(
+            &self.state.db,
+            db::movies::NewMovie {
+                metadata: db::movies::Metadata {
+                    tmdb_id: 603,
+                    imdb_id: Some("tt0133093".into()),
+                    title: "The Matrix".into(),
+                    original_title: None,
+                    sort_title: "matrix".into(),
+                    year: 1999,
+                    overview: None,
+                    runtime: Some(136),
+                    status: "released".into(),
+                    in_cinemas: None,
+                    digital_release: None,
+                    physical_release: None,
+                    poster_path: None,
+                },
+                collection_id: None,
+                root_folder_id: folder.id,
+                folder_name: "The Matrix (1999)".into(),
+                monitored: true,
+                minimum_availability: "released".into(),
+            },
+            &profiles,
+            &[],
+        )
+        .await
+        .unwrap();
+        let ids = movie.profiles.iter().map(|profile| profile.id).collect();
+        (movie.model.id, ids)
+    }
+
+    async fn add_completed(&self, movie_id: i32, profile_id: i32, hash: &str, content: &str) {
+        let download = db::downloads::create(
+            &self.state.db,
+            db::downloads::NewDownload {
+                movie_id,
+                movie_profile_id: Some(profile_id),
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: hash.into(),
+                release_title: "The.Matrix.1999.2160p.BluRay".into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 10_000_000_000,
+                state: "completed".into(),
+            },
+        )
+        .await
+        .unwrap();
+        db::downloads::set_content_path(&self.state.db, download.id, content)
+            .await
+            .unwrap();
+    }
+}
+
+async fn mount_qbittorrent(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "SID=abc; path=/")
+                .set_body_string("Ok."),
+        )
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/categories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            CATEGORY: { "name": CATEGORY, "savePath": "/downloads" },
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .and(body_string_contains(CATEGORY))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+fn cached_release(movie_id: i32, movie_profile_id: i32) -> CachedRelease {
+    CachedRelease {
+        movie_id,
+        movie_profile_id,
+        indexer_id: 1,
+        indexer_name: "Alpha".to_owned(),
+        guid: "guid:matrix".to_owned(),
+        title: "The.Matrix.1999.1080p.BluRay".to_owned(),
+        download_url: None,
+        magnet_url: Some(format!(
+            "magnet:?xt=urn:btih:{HASH}&dn=The.Matrix.1999.1080p.BluRay"
+        )),
+        info_hash: Some(HASH.to_owned()),
+        size: Some(4_000_000_000),
+        quality_id: 7,
+        custom_format_score: 0,
+        protocol: "torrent".to_owned(),
+        accepted: true,
+    }
+}
+
+#[tokio::test]
+async fn crud_needs_settings_permissions() {
+    let server = MockServer::start().await;
+    let app = App::new().await;
+    let url = format!("{}/hook", server.uri());
+
+    let (status, _, _) = app.send(Method::GET, TARGETS, None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let member = app.member("m@example.com", &["library:read"]).await;
+    let (status, _, _) = app.send(Method::GET, TARGETS, Some(&member), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let body = json!({ "name": "X", "url": url, "events": ["failed"] });
+    let (status, _, _) = app
+        .send(Method::POST, TARGETS, Some(&member), Some(body))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let created = app.add_target(&url).await;
+    assert_eq!(created["hasUrl"], true);
+    assert_eq!(created["urlMustBeReentered"], false);
+    assert!(created.get("url").is_none(), "the URL is never returned");
+    assert_eq!(created["events"], json!(["grabbed", "imported", "failed"]));
+    let id = created["id"].as_i64().unwrap();
+
+    let (status, list) = app.owner(Method::GET, TARGETS, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert!(list[0].get("url").is_none());
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            TARGETS,
+            Some(json!({ "name": "Hooks", "url": url, "events": ["failed"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "name_taken");
+    for body in [
+        json!({ "name": "A", "url": url, "events": ["deleted"] }),
+        json!({ "name": "A", "url": url, "events": [] }),
+        json!({ "name": "A", "kind": "email", "url": url, "events": ["failed"] }),
+        json!({ "name": "A", "url": "nonsense", "events": ["failed"] }),
+        json!({ "name": " ", "url": url, "events": ["failed"] }),
+    ] {
+        let (status, reply) = app.owner(Method::POST, TARGETS, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body} {reply}");
+    }
+
+    let one = format!("{TARGETS}/{id}");
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &one,
+            Some(json!({ "name": "Renamed", "events": ["failed"], "enabled": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["name"], "Renamed");
+    assert_eq!(reply["events"], json!(["failed"]));
+    assert_eq!(reply["enabled"], false);
+    assert_eq!(reply["hasUrl"], true, "the URL is kept");
+
+    let (status, _) = app.owner(Method::DELETE, &one, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = app.owner(Method::DELETE, &one, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, list) = app.owner(Method::GET, TARGETS, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list, json!([]));
+}
+
+#[tokio::test]
+async fn a_grab_an_import_and_a_failure_each_notify_the_target_once() {
+    let hook = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(3)
+        .mount(&hook)
+        .await;
+    let client = MockServer::start().await;
+    mount_qbittorrent(&client).await;
+
+    let app = App::new().await;
+    app.add_target(&format!("{}/hook", hook.uri())).await;
+    let library = tempfile::tempdir().unwrap();
+    let downloads = tempfile::tempdir().unwrap();
+    let (movie_id, profiles) = app.seed_movie(library.path()).await;
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/download-clients",
+            Some(json!({
+                "name": "Local",
+                "url": client.uri(),
+                "password": "good",
+                "category": CATEGORY,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+
+    app.state
+        .search_cache
+        .insert("rel1".into(), cached_release(movie_id, profiles[0]));
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": "rel1" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let source = downloads.path().join("The.Matrix.1999.1080p.BluRay.mkv");
+    fs::write(&source, b"movie").unwrap();
+    app.add_completed(movie_id, profiles[1], "good", &source.to_string_lossy())
+        .await;
+    let missing = downloads.path().join("missing.mkv");
+    app.add_completed(movie_id, profiles[2], "bad", &missing.to_string_lossy())
+        .await;
+    let summary = api::importer::run_pending(&app.state).await;
+    assert_eq!((summary.imported, summary.failed), (1, 1));
+
+    assert_eq!(api::notifications::deliver_pending(&app.state).await, 3);
+    let requests = hook.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 3);
+    let mut bodies: Vec<Value> = requests
+        .iter()
+        .map(|request| {
+            assert_eq!(request.method.as_str(), "POST");
+            assert_eq!(request.url.path(), "/hook");
+            request.body_json().unwrap()
+        })
+        .collect();
+    bodies.sort_by_key(|body| body["event"].as_str().unwrap().to_owned());
+    let events: Vec<_> = bodies
+        .iter()
+        .map(|body| body["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(events, ["failed", "grabbed", "imported"]);
+    let grabbed = &bodies[1];
+    assert_eq!(grabbed["movieTitle"], "The Matrix");
+    assert_eq!(grabbed["releaseTitle"], "The.Matrix.1999.1080p.BluRay");
+    assert!(bodies[0]["message"].as_str().is_some_and(|m| !m.is_empty()));
+    assert_eq!(bodies[2]["movieTitle"], "The Matrix");
+    let left = notification_deliveries::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert!(left.is_empty(), "sent deliveries leave the queue");
+}
+
+#[tokio::test]
+async fn a_failed_delivery_is_retried_then_abandoned() {
+    let hook = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(3)
+        .mount(&hook)
+        .await;
+    let app = App::new().await;
+    app.add_target(&format!("{}/hook", hook.uri())).await;
+
+    api::notifications::notify(
+        &app.state,
+        "grabbed",
+        json!({ "movieId": 1, "movieTitle": "Heat" }),
+    )
+    .await;
+    assert_eq!(api::notifications::deliver_pending(&app.state).await, 0);
+    assert_eq!(hook.received_requests().await.unwrap().len(), 1);
+    let rows = notification_deliveries::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].attempts, 1);
+    assert!(rows[0].last_error.as_deref().unwrap().contains("500"));
+
+    // The retry waits: nothing is due yet.
+    api::notifications::deliver_pending(&app.state).await;
+    assert_eq!(hook.received_requests().await.unwrap().len(), 1);
+
+    for _ in 0..2 {
+        let row = notification_deliveries::Entity::find()
+            .one(&app.state.db)
+            .await
+            .unwrap();
+        if let Some(row) = row {
+            let mut row: notification_deliveries::ActiveModel = row.into();
+            row.next_attempt_at = Set(db::now());
+            row.update(&app.state.db).await.unwrap();
+        }
+        api::notifications::deliver_pending(&app.state).await;
+    }
+    assert_eq!(hook.received_requests().await.unwrap().len(), 3);
+    let rows = notification_deliveries::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert!(rows.is_empty(), "the third failure abandons the delivery");
+}

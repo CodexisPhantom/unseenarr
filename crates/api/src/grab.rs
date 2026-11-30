@@ -237,6 +237,20 @@ pub async fn grab_release(
         // turn a successful grab into an error.
         tracing::error!(%error, download_id = download.id, "could not record the grab");
     }
+    crate::notifications::notify(
+        &state,
+        "grabbed",
+        serde_json::json!({
+            "movieId": release.movie_id,
+            "movieTitle": movie.model.title,
+            "downloadId": download.id,
+            "releaseTitle": release.title,
+            "indexerId": release.indexer_id,
+            "qualityId": release.quality_id,
+            "size": release.size,
+        }),
+    )
+    .await;
     // The grab is recorded, so the id is spent: only now is it dropped.
     let _ = state.search_cache.remove(&body.id);
     Ok(Json(Grabbed {

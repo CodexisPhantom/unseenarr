@@ -25,6 +25,7 @@ pub mod indexers;
 pub mod libraries;
 mod migration;
 pub mod movies;
+pub mod notifications;
 pub mod profiles;
 pub mod quality_definitions;
 pub mod roles;

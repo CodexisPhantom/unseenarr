@@ -288,6 +288,18 @@ pub async fn run_pending(state: &AppState) -> Summary {
                     already = outcome.already,
                     "download imported"
                 );
+                crate::notifications::notify(
+                    state,
+                    "imported",
+                    serde_json::json!({
+                        "movieId": outcome.movie_id,
+                        "movieTitle": row.movie_title,
+                        "downloadId": row.download.id,
+                        "releaseTitle": row.download.release_title,
+                        "hardlinked": outcome.hardlinked,
+                    }),
+                )
+                .await;
                 summary.imported += 1;
             }
             Err(error) => {
@@ -316,6 +328,17 @@ async fn fail(state: &AppState, download_id: i32, message: &str, library: Option
     {
         Ok(Some((before, after))) => {
             publish_state(state, download_id, &before.state, &after.state, library);
+            crate::notifications::notify(
+                state,
+                "failed",
+                serde_json::json!({
+                    "movieId": after.movie_id,
+                    "downloadId": download_id,
+                    "releaseTitle": after.release_title,
+                    "message": message,
+                }),
+            )
+            .await;
         }
         Ok(None) => {}
         Err(error) => {

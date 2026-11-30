@@ -128,6 +128,18 @@ impl Poller {
                     changed += 1;
                     if decision.state == DownloadState::Failed {
                         failed += 1;
+                        crate::notifications::notify(
+                            state,
+                            "failed",
+                            serde_json::json!({
+                                "movieId": after.movie_id,
+                                "movieTitle": row.movie_title,
+                                "downloadId": row.download.id,
+                                "releaseTitle": after.release_title,
+                                "message": decision.error.clone().unwrap_or_default(),
+                            }),
+                        )
+                        .await;
                     }
                     match library {
                         Some(library_id) => {
