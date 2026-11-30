@@ -34,6 +34,7 @@ pub mod settings;
 pub mod shows;
 pub mod subtitles;
 pub mod tags;
+pub mod tasks;
 pub mod testing;
 pub mod users;
 

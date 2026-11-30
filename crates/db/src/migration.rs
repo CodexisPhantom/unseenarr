@@ -29,6 +29,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0018ImportSources),
             Box::new(M0019ImportSourceOrderAndOptions),
             Box::new(M0020ProwlarrImportSources),
+            Box::new(M0021ScheduledTasks),
         ]
     }
 }
@@ -1158,6 +1159,36 @@ impl MigrationTrait for M0020ProwlarrImportSources {
         manager
             .get_connection()
             .execute_unprepared(M0020_UP)
+            .await?;
+        Ok(())
+    }
+}
+
+struct M0021ScheduledTasks;
+
+impl MigrationName for M0021ScheduledTasks {
+    fn name(&self) -> &str {
+        "m0021_scheduled_tasks"
+    }
+}
+
+/// The scheduler's last result per task (docs/04-database.md).
+const M0021_UP: &str = r#"
+CREATE TABLE scheduled_tasks (
+    name text PRIMARY KEY,
+    interval_seconds integer NOT NULL,
+    last_run_at text,
+    last_status text,
+    last_error text
+);
+"#;
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0021ScheduledTasks {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .get_connection()
+            .execute_unprepared(M0021_UP)
             .await?;
         Ok(())
     }
