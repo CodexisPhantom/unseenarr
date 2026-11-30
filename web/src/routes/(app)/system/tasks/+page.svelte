@@ -93,9 +93,10 @@
 						</Table.Cell>
 						<Table.Cell>
 							<Button
+								type="button"
 								size="sm"
 								variant="outline"
-								aria-label={`Run ${task.name} now`}
+								aria-label={running ? `${task.name} is running` : `Run ${task.name} now`}
 								disabled={running || (run.isPending && run.variables === task.name)}
 								onclick={() => run.mutate(task.name)}
 							>
