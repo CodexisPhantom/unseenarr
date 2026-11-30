@@ -468,6 +468,7 @@ fn app_router_passes_route_coverage() {
                 Permission::ImportRun
             ),
             profiles(Method::GET, "/api/v1/movies/lookup", Permission::LibraryAdd),
+            profiles(Method::GET, "/api/v1/shows/lookup", Permission::LibraryAdd),
             profiles(Method::GET, "/api/v1/movies", Permission::LibraryRead),
             profiles(Method::POST, "/api/v1/movies", Permission::LibraryAdd),
             profiles(Method::GET, "/api/v1/movies/{id}", Permission::LibraryRead),

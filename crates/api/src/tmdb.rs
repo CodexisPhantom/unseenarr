@@ -6,7 +6,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use db::settings::{SecretSetting, get_secret, get_string, set_secret, set_string};
 use serde::{Deserialize, Serialize};
-use unseenarr_core::metadata::{MetadataError, MetadataProvider};
+use unseenarr_core::metadata::{MetadataError, MetadataProvider, TvMetadataProvider};
 use unseenarr_core::tmdb::{DEFAULT_LANGUAGE, TmdbClient, is_valid_language};
 use utoipa::ToSchema;
 
@@ -68,8 +68,18 @@ async fn stored_key(state: &AppState) -> Result<Option<SecretSetting>, Problem> 
         .map_err(failed)
 }
 
-/// The provider for the stored key and language, or `tmdb_not_configured`.
+/// The movie provider for the stored key and language, or
+/// `tmdb_not_configured`.
 pub async fn client(state: &AppState) -> Result<Box<dyn MetadataProvider>, Problem> {
+    Ok(Box::new(tmdb_client(state).await?))
+}
+
+/// The TV provider for the stored key and language, or `tmdb_not_configured`.
+pub async fn tv_client(state: &AppState) -> Result<Box<dyn TvMetadataProvider>, Problem> {
+    Ok(Box::new(tmdb_client(state).await?))
+}
+
+async fn tmdb_client(state: &AppState) -> Result<TmdbClient, Problem> {
     let key = match stored_key(state).await? {
         Some(SecretSetting::Set(key)) => key,
         Some(SecretSetting::MustReenter) => {
@@ -83,12 +93,12 @@ pub async fn client(state: &AppState) -> Result<Box<dyn MetadataProvider>, Probl
             ));
         }
     };
-    Ok(Box::new(TmdbClient::new(
+    Ok(TmdbClient::new(
         state.http.clone(),
         &state.tmdb_base_url,
         key.expose(),
         &language(state).await?,
-    )))
+    ))
 }
 
 #[derive(Serialize, ToSchema)]
