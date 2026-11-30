@@ -364,8 +364,9 @@ struct RawShowDetails {
     show: RawShow,
     #[serde(default)]
     status: String,
+    /// Minutes per episode; often empty.
     #[serde(default)]
-    runtime: Option<u32>,
+    episode_run_time: Vec<u32>,
     #[serde(default)]
     networks: Vec<RawNamed>,
     #[serde(default)]
@@ -410,7 +411,10 @@ impl From<RawShowDetails> for ShowDetails {
                 .filter(|id| *id > 0),
             imdb_id: non_empty(ids.and_then(|ids| ids.imdb_id)),
             status: raw.status,
-            runtime_minutes: raw.runtime.filter(|minutes| *minutes > 0),
+            runtime_minutes: raw
+                .episode_run_time
+                .into_iter()
+                .find(|minutes| *minutes > 0),
             network: raw.networks.into_iter().next().map(|network| network.name),
             genres: raw.genres.into_iter().map(|genre| genre.name).collect(),
             seasons: raw

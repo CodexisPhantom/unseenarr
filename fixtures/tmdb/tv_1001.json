@@ -6,7 +6,7 @@
   "first_air_date": "2020-01-01",
   "poster_path": "/show1001.jpg",
   "status": "Returning Series",
-  "runtime": 45,
+  "episode_run_time": [45],
   "networks": [{ "id": 1, "name": "Test Network" }],
   "genres": [{ "id": 18, "name": "Drama" }],
   "external_ids": { "imdb_id": "tt1000001", "tvdb_id": 2001 },

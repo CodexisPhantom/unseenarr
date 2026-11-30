@@ -3150,7 +3150,7 @@
           {
             "name": "term",
             "in": "query",
-            "description": "Text to search for, `tmdb:123` or `imdb:tt0133093`.",
+            "description": "Text to search for, `tmdb:123`, `tvdb:123` or `imdb:tt0133093`.",
             "required": false,
             "schema": {
               "type": "string"
@@ -5728,7 +5728,7 @@
           {
             "name": "term",
             "in": "query",
-            "description": "Text to search for, `tmdb:123` or `imdb:tt0133093`.",
+            "description": "Text to search for, `tmdb:123`, `tvdb:123` or `imdb:tt0133093`.",
             "required": false,
             "schema": {
               "type": "string"

@@ -17,7 +17,7 @@ use crate::tmdb::{client, provider_error, tv_client};
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct LookupParams {
-    /// Text to search for, `tmdb:123` or `imdb:tt0133093`.
+    /// Text to search for, `tmdb:123`, `tvdb:123` or `imdb:tt0133093`.
     term: Option<String>,
 }
 
