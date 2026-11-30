@@ -608,6 +608,16 @@ fn app_router_passes_route_coverage() {
             ),
             profiles(
                 Method::GET,
+                "/api/v1/settings/import",
+                Permission::SettingsRead
+            ),
+            profiles(
+                Method::PUT,
+                "/api/v1/settings/import",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::GET,
                 "/api/v1/settings/proxy",
                 Permission::SettingsRead
             ),

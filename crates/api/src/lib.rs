@@ -14,7 +14,9 @@ pub mod error;
 pub mod events;
 mod grab;
 mod health;
+mod import_settings;
 pub mod import_sources;
+pub mod importer;
 mod indexers;
 mod libraries;
 mod library;
@@ -526,6 +528,14 @@ pub fn routes() -> ApiRouter {
         .require(
             Permission::SettingsManage,
             routes!(naming_settings::update_naming),
+        )
+        .require(
+            Permission::SettingsRead,
+            routes!(import_settings::get_import),
+        )
+        .require(
+            Permission::SettingsManage,
+            routes!(import_settings::update_import),
         )
         .require(Permission::SettingsRead, routes!(proxy::get_settings))
         .require(

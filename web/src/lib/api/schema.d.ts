@@ -1219,6 +1219,24 @@ export interface paths {
         patch: operations["update_root_folder"];
         trace?: never;
     };
+    "/api/v1/settings/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The import settings. */
+        get: operations["get_import"];
+        /** Changes the import settings. */
+        put: operations["update_import"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/settings/naming": {
         parameters: {
             query?: never;
@@ -1778,6 +1796,33 @@ export interface components {
         };
         /** @description One Radarr custom format object or an array of them. */
         ImportCustomFormatsRequest: components["schemas"]["RadarrCustomFormat"][] | components["schemas"]["RadarrCustomFormat"];
+        /** @description The import settings. */
+        ImportSettings: {
+            /**
+             * @description A download client and a root folder on different filesystems, where
+             *     hardlinks are impossible. None when every pair is compatible.
+             */
+            filesystemWarning?: string | null;
+            /**
+             * @description Fields set by an environment variable (`UNSEENARR_SETTING_...`). They are
+             *     read-only: a change is refused with 409 `setting_overridden`.
+             */
+            overridden: string[];
+            /** @description On: an import no longer refuses when the disk looks full. */
+            skipFreeSpaceCheck: boolean;
+            /**
+             * @description On: an imported file hardlinks to the download when both paths share a
+             *     filesystem, and copies when they do not.
+             */
+            useHardlinks: boolean;
+        };
+        /** @description A field that is absent keeps the stored value. */
+        ImportSettingsPatch: {
+            /** @description On: an import no longer refuses when the disk looks full. */
+            skipFreeSpaceCheck?: boolean | null;
+            /** @description Off: imported files are always copied. */
+            useHardlinks?: boolean | null;
+        };
         /** @description A configured import source. The API key is never returned. */
         ImportSource: {
             createdAt: string;
@@ -6951,6 +6996,77 @@ export interface operations {
             };
             /** @description Validation failed */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_import: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_import: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImportSettingsPatch"];
+            };
+        };
+        responses: {
+            /** @description The settings after the change */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The environment sets this setting */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

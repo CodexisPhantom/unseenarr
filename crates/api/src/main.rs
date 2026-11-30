@@ -45,6 +45,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let scheduler = api::scheduler::Scheduler::new(state.clone()).await?;
     let state = state.with_scheduler(scheduler.clone());
     scheduler.spawn();
+    if let Some(warning) = api::importer::filesystem_warning(&state).await {
+        tracing::warn!(warning = %warning, "downloads and library are on different filesystems");
+    }
 
     let bind = std::env::var("UNSEENARR_BIND").unwrap_or("0.0.0.0:7979".into());
     let listener = tokio::net::TcpListener::bind(&bind).await?;

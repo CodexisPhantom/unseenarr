@@ -29,7 +29,8 @@ impl MigratorTrait for Migrator {
             Box::new(M0018ImportSources),
             Box::new(M0019ImportSourceOrderAndOptions),
             Box::new(M0020ProwlarrImportSources),
-            Box::new(M0021ScheduledTasks),
+            Box::new(M0021DownloadContentPath),
+            Box::new(M0022ScheduledTasks),
         ]
     }
 }
@@ -1164,16 +1165,35 @@ impl MigrationTrait for M0020ProwlarrImportSources {
     }
 }
 
-struct M0021ScheduledTasks;
+struct M0021DownloadContentPath;
 
-impl MigrationName for M0021ScheduledTasks {
+impl MigrationName for M0021DownloadContentPath {
     fn name(&self) -> &str {
-        "m0021_scheduled_tasks"
+        "m0021_download_content_path"
+    }
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0021DownloadContentPath {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .get_connection()
+            .execute_unprepared("ALTER TABLE downloads ADD COLUMN content_path text;")
+            .await?;
+        Ok(())
+    }
+}
+
+struct M0022ScheduledTasks;
+
+impl MigrationName for M0022ScheduledTasks {
+    fn name(&self) -> &str {
+        "m0022_scheduled_tasks"
     }
 }
 
 /// The scheduler's last result per task (docs/04-database.md).
-const M0021_UP: &str = r#"
+const M0022_UP: &str = r#"
 CREATE TABLE scheduled_tasks (
     name text PRIMARY KEY,
     interval_seconds integer NOT NULL,
@@ -1184,11 +1204,11 @@ CREATE TABLE scheduled_tasks (
 "#;
 
 #[async_trait::async_trait]
-impl MigrationTrait for M0021ScheduledTasks {
+impl MigrationTrait for M0022ScheduledTasks {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         manager
             .get_connection()
-            .execute_unprepared(M0021_UP)
+            .execute_unprepared(M0022_UP)
             .await?;
         Ok(())
     }

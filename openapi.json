@@ -5091,6 +5091,88 @@
         "x-permission": "settings:manage"
       }
     },
+    "/api/v1/settings/import": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "The import settings.",
+        "operationId": "get_import",
+        "responses": {
+          "200": {
+            "description": "The settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:read"
+      },
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Changes the import settings.",
+        "operationId": "update_import",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportSettingsPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The settings after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The environment sets this setting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      }
+    },
     "/api/v1/settings/naming": {
       "get": {
         "tags": [
@@ -7198,6 +7280,59 @@
           }
         ],
         "description": "One Radarr custom format object or an array of them."
+      },
+      "ImportSettings": {
+        "type": "object",
+        "description": "The import settings.",
+        "required": [
+          "useHardlinks",
+          "skipFreeSpaceCheck",
+          "overridden"
+        ],
+        "properties": {
+          "filesystemWarning": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A download client and a root folder on different filesystems, where\nhardlinks are impossible. None when every pair is compatible."
+          },
+          "overridden": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Fields set by an environment variable (`UNSEENARR_SETTING_...`). They are\nread-only: a change is refused with 409 `setting_overridden`."
+          },
+          "skipFreeSpaceCheck": {
+            "type": "boolean",
+            "description": "On: an import no longer refuses when the disk looks full."
+          },
+          "useHardlinks": {
+            "type": "boolean",
+            "description": "On: an imported file hardlinks to the download when both paths share a\nfilesystem, and copies when they do not."
+          }
+        }
+      },
+      "ImportSettingsPatch": {
+        "type": "object",
+        "description": "A field that is absent keeps the stored value.",
+        "properties": {
+          "skipFreeSpaceCheck": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "On: an import no longer refuses when the disk looks full."
+          },
+          "useHardlinks": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Off: imported files are always copied."
+          }
+        }
       },
       "ImportSource": {
         "type": "object",

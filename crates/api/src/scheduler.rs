@@ -112,10 +112,10 @@ impl Scheduler {
             let poller = poller.clone();
             Box::pin(async move {
                 let mut poller = poller.lock().await;
-                let summary = poller
-                    .poll(&state, chrono::Utc::now().timestamp(), 2)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                let polled = poller.poll(&state, chrono::Utc::now().timestamp(), 2).await;
+                // Import finished downloads even when this poll failed.
+                crate::importer::run_pending(&state).await;
+                let summary = polled.map_err(|error| error.to_string())?;
                 Ok(Some(if summary.active {
                     DOWNLOAD_ACTIVE_SECONDS
                 } else {
