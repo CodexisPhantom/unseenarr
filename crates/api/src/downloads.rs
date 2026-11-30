@@ -6,7 +6,6 @@
 //! [`unseenarr_core::download`] decides every move.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
 
 use better_auth::seaorm::sea_orm::DbErr;
 use db::entities::download_clients;
@@ -410,22 +409,4 @@ pub async fn reconcile_on_startup(state: &AppState) {
             tracing::warn!(%error, "downloads reconcile on startup failed");
         }
     }
-}
-
-/// Polls every 5 s while downloads are active, every 60 s when idle.
-pub fn spawn(state: AppState) {
-    tokio::spawn(async move {
-        let mut poller = Poller::new();
-        loop {
-            let now = chrono::Utc::now().timestamp();
-            let active = match poller.poll(&state, now, 2).await {
-                Ok(summary) => summary.active,
-                Err(error) => {
-                    tracing::warn!(%error, "download poll failed");
-                    false
-                }
-            };
-            tokio::time::sleep(Duration::from_secs(if active { 5 } else { 60 })).await;
-        }
-    });
 }

@@ -1,0 +1,264 @@
+//! Periodic background work (issue #67, docs/04-database.md and
+//! docs/05-api.md).
+//!
+//! Each task has its own loop. A per-task mutex keeps the periodic run and a
+//! run-now request from overlapping; a run is spawned so a panic is caught as
+//! a [`tokio::task::JoinError`] and recorded as a failure instead of ending
+//! the loop.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use better_auth::seaorm::sea_orm::DbErr;
+use tokio::sync::{Mutex, OwnedMutexGuard};
+
+use crate::AppState;
+use crate::downloads::Poller;
+
+/// Setting for the metadata refresh interval (`docs/10-configuration.md`).
+pub const METADATA_REFRESH_KEY: &str = "tasks.metadata_refresh_interval_hours";
+/// Default metadata refresh interval, in hours.
+pub const DEFAULT_METADATA_REFRESH_HOURS: u64 = 24;
+
+const DOWNLOAD_ACTIVE_SECONDS: u64 = 5;
+const DOWNLOAD_IDLE_SECONDS: u64 = 60;
+
+/// What one run returns: `Ok(Some(seconds))` overrides the next interval,
+/// `Ok(None)` keeps the configured one, `Err` records the failure.
+pub type TaskFuture = Pin<Box<dyn Future<Output = Result<Option<u64>, String>> + Send + 'static>>;
+/// A run of a task, built fresh each time.
+pub type TaskHandler = Arc<dyn Fn() -> TaskFuture + Send + Sync>;
+
+/// Where a task's interval comes from.
+#[derive(Clone, Copy)]
+pub enum Interval {
+    /// A constant number of seconds.
+    Fixed(u64),
+    /// A whole-number setting, multiplied by `unit_seconds`.
+    Setting {
+        key: &'static str,
+        unit_seconds: u64,
+        default_seconds: u64,
+    },
+}
+
+impl Interval {
+    /// Reads the setting now, so a change applies from the next cycle.
+    async fn resolve(self, state: &AppState) -> u64 {
+        match self {
+            Self::Fixed(seconds) => seconds.max(1),
+            Self::Setting {
+                key,
+                unit_seconds,
+                default_seconds,
+            } => {
+                let value = if let Some(raw) = state.settings_overrides.get(key) {
+                    raw.expose().trim().parse::<i64>().ok()
+                } else {
+                    db::settings::get_i64(&state.db, key).await.ok().flatten()
+                };
+                let units = value.unwrap_or(default_seconds as i64).max(1) as u64;
+                units.saturating_mul(unit_seconds).max(1)
+            }
+        }
+    }
+}
+
+/// One registered task.
+#[derive(Clone)]
+pub struct Task {
+    name: String,
+    interval: Interval,
+    handler: TaskHandler,
+    lock: Arc<Mutex<()>>,
+    next_interval: Arc<AtomicU64>,
+}
+
+impl Task {
+    #[must_use]
+    pub fn new(name: impl Into<String>, interval: Interval, handler: TaskHandler) -> Self {
+        Self {
+            name: name.into(),
+            interval,
+            handler,
+            lock: Arc::new(Mutex::new(())),
+            next_interval: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerError {
+    Unknown,
+    Running,
+}
+
+pub struct Scheduler {
+    state: AppState,
+    tasks: Vec<Task>,
+}
+
+impl Scheduler {
+    /// Registers the built-in work: download polling and metadata refresh.
+    pub async fn new(state: AppState) -> Result<Arc<Self>, DbErr> {
+        let poller = Arc::new(Mutex::new(Poller::new()));
+        let download_state = state.clone();
+        let download: TaskHandler = Arc::new(move || {
+            let state = download_state.clone();
+            let poller = poller.clone();
+            Box::pin(async move {
+                let mut poller = poller.lock().await;
+                let summary = poller
+                    .poll(&state, chrono::Utc::now().timestamp(), 2)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok(Some(if summary.active {
+                    DOWNLOAD_ACTIVE_SECONDS
+                } else {
+                    DOWNLOAD_IDLE_SECONDS
+                }))
+            })
+        });
+
+        let metadata_state = state.clone();
+        let metadata: TaskHandler = Arc::new(move || {
+            let state = metadata_state.clone();
+            Box::pin(async move {
+                let movies = db::movies::list(&state.db)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if movies.is_empty() {
+                    return Ok(None);
+                }
+                let provider = crate::tmdb::client(&state)
+                    .await
+                    .map_err(|problem| problem.title)?;
+                let mut failed = 0usize;
+                let mut first_error = None;
+                for movie in movies {
+                    if let Err(error) =
+                        db::movies::refresh(&state.db, provider.as_ref(), movie.model.id).await
+                    {
+                        failed += 1;
+                        if first_error.is_none() {
+                            first_error = Some(format!("{error:?}"));
+                        }
+                    }
+                }
+                match first_error {
+                    Some(error) => Err(format!("{failed} movie(s) failed to refresh: {error}")),
+                    None => Ok(None),
+                }
+            })
+        });
+
+        Self::with_tasks(
+            state,
+            vec![
+                Task::new(
+                    "downloads.poll",
+                    Interval::Fixed(DOWNLOAD_IDLE_SECONDS),
+                    download,
+                ),
+                Task::new(
+                    "metadata.refresh",
+                    Interval::Setting {
+                        key: METADATA_REFRESH_KEY,
+                        unit_seconds: 3600,
+                        default_seconds: DEFAULT_METADATA_REFRESH_HOURS,
+                    },
+                    metadata,
+                ),
+            ],
+        )
+        .await
+    }
+
+    /// Registers an arbitrary task set. Tests use it to inject a task.
+    pub async fn with_tasks(state: AppState, tasks: Vec<Task>) -> Result<Arc<Self>, DbErr> {
+        for task in &tasks {
+            let interval = task.interval.resolve(&state).await;
+            db::tasks::upsert(&state.db, &task.name, interval).await?;
+        }
+        Ok(Arc::new(Self { state, tasks }))
+    }
+
+    /// The registered task names, in registration order.
+    #[must_use]
+    pub fn names(&self) -> Vec<&str> {
+        self.tasks.iter().map(|task| task.name.as_str()).collect()
+    }
+
+    /// Starts one loop per task. Each loop runs once immediately, then sleeps.
+    pub fn spawn(self: &Arc<Self>) {
+        for task in &self.tasks {
+            tokio::spawn(task_loop(self.clone(), task.clone()));
+        }
+    }
+
+    /// Starts one run now without waiting for it. The caller is told when the
+    /// task is unknown or already running.
+    pub fn trigger(&self, name: &str) -> Result<(), TriggerError> {
+        let Some(task) = self.tasks.iter().find(|task| task.name == name) else {
+            return Err(TriggerError::Unknown);
+        };
+        let Ok(guard) = task.lock.clone().try_lock_owned() else {
+            return Err(TriggerError::Running);
+        };
+        let state = self.state.clone();
+        let task = task.clone();
+        tokio::spawn(async move {
+            run_task(state, task, guard).await;
+        });
+        Ok(())
+    }
+}
+
+async fn task_loop(scheduler: Arc<Scheduler>, task: Task) {
+    loop {
+        if let Ok(guard) = task.lock.clone().try_lock_owned() {
+            run_task(scheduler.state.clone(), task.clone(), guard).await;
+        }
+        let adaptive = task.next_interval.swap(0, Ordering::SeqCst);
+        let interval = if adaptive > 0 {
+            adaptive
+        } else {
+            task.interval.resolve(&scheduler.state).await
+        };
+        if let Err(error) = db::tasks::set_interval(&scheduler.state.db, &task.name, interval).await
+        {
+            tracing::warn!(%error, task = %task.name, "store task interval failed");
+        }
+        tokio::time::sleep(Duration::from_secs(interval.max(1))).await;
+    }
+}
+
+async fn run_task(state: AppState, task: Task, guard: OwnedMutexGuard<()>) {
+    let _guard = guard;
+    if let Err(error) = db::tasks::mark_running(&state.db, &task.name, &db::now()).await {
+        tracing::warn!(%error, task = %task.name, "mark task running failed");
+    }
+    state.publish_task_status(&task.name, "running");
+
+    let future = (task.handler)();
+    let (status, error, next) = match tokio::spawn(future).await {
+        Ok(Ok(next)) => ("ok", None, next),
+        Ok(Err(message)) => ("failed", Some(message), None),
+        Err(join) => ("failed", Some(format!("task panicked: {join}")), None),
+    };
+    if let Some(interval) = next {
+        task.next_interval.store(interval.max(1), Ordering::SeqCst);
+    }
+    if let Some(message) = &error {
+        tracing::warn!(task = %task.name, %message, "scheduled task failed");
+    }
+    if let Err(write_error) =
+        db::tasks::mark_finished(&state.db, &task.name, status, error.as_deref()).await
+    {
+        tracing::warn!(%write_error, task = %task.name, "store task result failed");
+    }
+    state.publish_task_status(&task.name, status);
+}
