@@ -29,6 +29,7 @@ pub mod quality_profiles;
 pub mod role_permissions;
 pub mod roles;
 pub mod root_folders;
+pub mod scheduled_tasks;
 pub mod seasons;
 pub mod shows;
 pub mod subtitles;

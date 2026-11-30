@@ -35,17 +35,20 @@ mod radarr_movies;
 mod releases;
 mod roles;
 mod root_folders;
+pub mod scheduler;
 pub mod setup;
 pub mod sonarr;
 mod sonarr_episodes;
 mod sonarr_series;
 mod subtitles;
 mod tags;
+mod tasks;
 mod tmdb;
 mod users;
 mod web;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::FromRef;
@@ -88,6 +91,8 @@ pub struct AppState {
     pub(crate) import_runs: import_sources::RunSet,
     /// UTC ISO 8601 timestamp recorded when the server state was created.
     pub started_at: String,
+    /// The background task runner, when this state serves the application.
+    pub scheduler: Option<Arc<scheduler::Scheduler>>,
 }
 
 impl AppState {
@@ -305,7 +310,15 @@ impl AppState {
             grabs: grab::ProfileLocks::default(),
             import_runs: import_sources::RunSet::default(),
             started_at: db::now(),
+            scheduler: None,
         })
+    }
+
+    /// Attaches the scheduler that run-now requests go through.
+    #[must_use]
+    pub fn with_scheduler(mut self, scheduler: Arc<scheduler::Scheduler>) -> Self {
+        self.scheduler = Some(scheduler);
+        self
     }
 
     /// Sets the directory used for reading and downloading daily log files.
@@ -372,6 +385,7 @@ pub fn routes() -> ApiRouter {
         .require(Permission::SystemAudit, routes!(audit::list))
         .require(Permission::SystemLogs, routes!(logs::list))
         .require(Permission::SystemLogs, routes!(logs::download))
+        .require(Permission::SystemTasks, routes!(tasks::list, tasks::run))
         .require(Permission::ProfilesRead, routes!(profiles::list_profiles))
         .require(
             Permission::ProfilesManage,
