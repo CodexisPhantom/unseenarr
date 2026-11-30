@@ -13,6 +13,8 @@ const SHOW: &str = include_str!("../../../fixtures/tmdb/tv_1001.json");
 const SEASON_1: &str = include_str!("../../../fixtures/tmdb/tv_1001_season_1.json");
 const SEASON_1_REFRESHED: &str =
     include_str!("../../../fixtures/tmdb/tv_1001_season_1_refreshed.json");
+const SEASON_1_RENUMBERED: &str =
+    include_str!("../../../fixtures/tmdb/tv_1001_season_1_renumbered.json");
 const SEASON_2: &str = include_str!("../../../fixtures/tmdb/tv_1001_season_2.json");
 
 fn json(body: &str) -> ResponseTemplate {
@@ -129,4 +131,30 @@ async fn refresh_adds_a_newly_aired_episode() {
     assert_eq!(third.title, "Third");
     assert_eq!(third.air_date.as_deref(), Some("2020-01-15"));
     assert!(third.monitored);
+}
+
+#[tokio::test]
+async fn refresh_survives_renumbered_episode_ids() {
+    let server = MockServer::start().await;
+    mount_show(&server).await;
+    let (db, _dir) = temp_db().await;
+    let client = tmdb(&server);
+    let show = create_show(&db, &client).await;
+
+    Mock::given(method("GET"))
+        .and(path("/3/tv/1001/season/1"))
+        .respond_with(json(SEASON_1_RENUMBERED))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    db::shows::refresh(&db, &client, show.id).await.unwrap();
+
+    let episodes = db::shows::episodes_of_season(&db, show.id, 1)
+        .await
+        .unwrap();
+    assert_eq!(episodes.len(), 2);
+    assert_eq!(episodes[0].title, "Second");
+    assert_eq!(episodes[0].tmdb_id, Some(10012));
+    assert_eq!(episodes[1].title, "Pilot");
+    assert_eq!(episodes[1].tmdb_id, Some(10011));
 }

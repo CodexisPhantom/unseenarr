@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use sea_orm::sea_query::{Query, SelectStatement};
+use sea_orm::sea_query::{Expr, Query, SelectStatement};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
     Set, TransactionTrait,
@@ -571,6 +571,14 @@ pub async fn refresh(
         .map(|episode| ((episode.season_number, episode.episode_number), episode))
         .collect();
 
+    // `episodes.tmdb_id` is unique and the provider may renumber episodes, so
+    // clear the stored ids first. The loop below sets the current ones.
+    episodes::Entity::update_many()
+        .col_expr(episodes::Column::TmdbId, Expr::value(Option::<i32>::None))
+        .filter(episodes::Column::ShowId.eq(id))
+        .exec(&txn)
+        .await?;
+
     for season in &meta.seasons {
         let season_monitored = match season_flags.get(&season.season_number) {
             Some(monitored) => *monitored,
@@ -595,9 +603,7 @@ pub async fn refresh(
                     row.title = Set(episode.title.clone());
                     row.overview = Set(episode.overview.clone());
                     row.air_date = Set(episode.air_date.clone());
-                    row.air_date_utc = Set(None);
                     row.runtime = Set(episode.runtime);
-                    row.absolute_number = Set(None);
                     row.tmdb_id = Set(Some(episode.tmdb_id));
                     row.updated_at = Set(now.clone());
                     row.update(&txn).await?;
