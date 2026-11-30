@@ -583,6 +583,21 @@ fn app_router_passes_route_coverage() {
             ),
             profiles(
                 Method::GET,
+                "/api/v1/trash-guides",
+                Permission::ProfilesRead
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/trash-guides/apply",
+                Permission::ProfilesManage
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/trash-guides/sync",
+                Permission::SystemTasks
+            ),
+            profiles(
+                Method::GET,
                 "/api/v1/settings/tmdb",
                 Permission::SettingsRead
             ),

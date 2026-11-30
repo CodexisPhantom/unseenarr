@@ -184,6 +184,7 @@ dependencies = [
  "utoipa",
  "utoipa-axum",
  "wiremock",
+ "zip",
 ]
 
 [[package]]
