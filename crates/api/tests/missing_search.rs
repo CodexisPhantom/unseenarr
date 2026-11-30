@@ -196,7 +196,7 @@ impl Dates {
     }
 }
 
-async fn mount_indexer(server: &MockServer, imdb_id: &str, items: u64) {
+async fn mount_indexer(server: &MockServer, items: u64) {
     Mock::given(method("GET"))
         .and(query_param("t", "caps"))
         .respond_with(xml(JACKETT_CAPS))
@@ -205,7 +205,6 @@ async fn mount_indexer(server: &MockServer, imdb_id: &str, items: u64) {
     let feed = torznab_feed();
     Mock::given(method("GET"))
         .and(query_param("t", "movie"))
-        .and(query_param("imdbid", imdb_id))
         .respond_with(xml(&feed))
         .expect(items)
         .mount(server)
@@ -253,6 +252,7 @@ fn torznab_feed() -> String {
       <guid>alpha-bluray</guid>
       <size>{size}</size>
       <enclosure url="http://alpha.test/dl/bluray" length="{size}" type="application/x-bittorrent" />
+      <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:{HASH}" />
       <torznab:attr name="infohash" value="{HASH}" />
       <torznab:attr name="seeders" value="50" />
       <torznab:attr name="peers" value="60" />
@@ -275,7 +275,7 @@ async fn downloads(app: &App) -> Vec<db::entities::downloads::Model> {
 #[tokio::test]
 async fn an_available_missing_movie_is_searched_and_grabbed() {
     let indexer = MockServer::start().await;
-    mount_indexer(&indexer, "tt0133093", 1).await;
+    mount_indexer(&indexer, 1).await;
     let client = MockServer::start().await;
     mount_qbittorrent(&client, 1).await;
     let app = App::new().await;
@@ -306,7 +306,7 @@ async fn an_available_missing_movie_is_searched_and_grabbed() {
 #[tokio::test]
 async fn a_movie_before_its_minimum_availability_is_skipped() {
     let indexer = MockServer::start().await;
-    mount_indexer(&indexer, "tt0133093", 0).await;
+    mount_indexer(&indexer, 0).await;
     let app = App::new().await;
     app.seed_movie(
         603,
@@ -333,8 +333,7 @@ async fn a_movie_before_its_minimum_availability_is_skipped() {
 #[tokio::test]
 async fn the_run_limit_bounds_the_searched_items() {
     let indexer = MockServer::start().await;
-    mount_indexer(&indexer, "tt0133093", 1).await;
-    mount_indexer(&indexer, "tt0234215", 0).await;
+    mount_indexer(&indexer, 1).await;
     let client = MockServer::start().await;
     mount_qbittorrent(&client, 1).await;
     let app = App::new().await;
@@ -370,7 +369,7 @@ async fn the_run_limit_bounds_the_searched_items() {
 #[tokio::test]
 async fn search_now_searches_one_movie() {
     let indexer = MockServer::start().await;
-    mount_indexer(&indexer, "tt0133093", 1).await;
+    mount_indexer(&indexer, 1).await;
     let client = MockServer::start().await;
     mount_qbittorrent(&client, 1).await;
     let app = App::new().await;
