@@ -171,7 +171,9 @@ fn device_of(path: &Path) -> Option<String> {
     use std::path::Component;
     let canonical = std::fs::canonicalize(path).ok()?;
     match canonical.components().next()? {
-        Component::Prefix(prefix) => Some(format!("windows:{}", prefix.as_os_str().to_string_lossy())),
+        Component::Prefix(prefix) => {
+            Some(format!("windows:{}", prefix.as_os_str().to_string_lossy()))
+        }
         _ => None,
     }
 }

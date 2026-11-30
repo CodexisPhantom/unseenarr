@@ -103,7 +103,10 @@ pub async fn update_import(
     ip: ClientIp,
     Json(body): Json<ImportSettingsPatch>,
 ) -> Result<Json<ImportSettings>, Problem> {
-    let sent = [body.use_hardlinks.is_some(), body.skip_free_space_check.is_some()];
+    let sent = [
+        body.use_hardlinks.is_some(),
+        body.skip_free_space_check.is_some(),
+    ];
     for ((_, key), sent) in FIELDS.iter().zip(sent) {
         if sent && state.settings_overrides.contains(key) {
             return Err(overridden(key));
