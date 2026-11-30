@@ -868,6 +868,7 @@ async fn fetch(state: &AppState, wanted: Vec<db::subtitles::Wanted>) -> Result<F
     let minimum = minimum_score(state).await;
     let exclude = exclude_machine_translated(state).await;
     let mut hashes: HashMap<i32, Option<String>> = HashMap::new();
+    let mut first_error: Option<String> = None;
     for item in wanted {
         let video = video_path(state, &item).await?;
         let hash = match hashes.get(&item.file.id) {
@@ -915,6 +916,7 @@ async fn fetch(state: &AppState, wanted: Vec<db::subtitles::Wanted>) -> Result<F
                     "subtitle search failed"
                 );
                 summary.failed += 1;
+                first_error.get_or_insert_with(|| format!("{error}"));
                 continue;
             }
         };
@@ -957,6 +959,7 @@ async fn fetch(state: &AppState, wanted: Vec<db::subtitles::Wanted>) -> Result<F
                     "subtitle download failed"
                 );
                 summary.failed += 1;
+                first_error.get_or_insert_with(|| format!("{error}"));
                 continue;
             }
         };
@@ -1001,7 +1004,11 @@ async fn fetch(state: &AppState, wanted: Vec<db::subtitles::Wanted>) -> Result<F
         }
     }
     if summary.failed > 0 {
-        return Err(format!("{} subtitle(s) failed", summary.failed));
+        return Err(format!(
+            "{} subtitle(s) failed: {}",
+            summary.failed,
+            first_error.unwrap_or_default()
+        ));
     }
     Ok(summary)
 }

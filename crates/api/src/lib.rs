@@ -40,7 +40,7 @@ pub mod setup;
 pub mod sonarr;
 mod sonarr_episodes;
 mod sonarr_series;
-mod subtitles;
+pub mod subtitles;
 mod tags;
 mod tasks;
 mod tmdb;

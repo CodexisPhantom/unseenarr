@@ -438,10 +438,8 @@ pub fn hash_file(path: &Path) -> io::Result<Option<String>> {
     for offset in [0, size - CHUNK as u64] {
         file.seek(SeekFrom::Start(offset))?;
         file.read_exact(&mut buffer)?;
-        for word in buffer.chunks_exact(8) {
-            let mut bytes = [0u8; 8];
-            bytes.copy_from_slice(word);
-            sum = sum.wrapping_add(u64::from_le_bytes(bytes));
+        for word in buffer.as_chunks::<8>().0 {
+            sum = sum.wrapping_add(u64::from_le_bytes(*word));
         }
     }
     Ok(Some(format!("{sum:016x}")))
