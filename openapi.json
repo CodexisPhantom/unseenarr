@@ -3978,8 +3978,8 @@
             }
           }
         },
-        "x-owner-only": true,
-        "x-permission": "authenticated"
+        "x-permission": "authenticated",
+        "x-owner-only": true
       }
     },
     "/api/v1/permissions": {
@@ -5867,6 +5867,104 @@
           }
         },
         "x-permission": "library:edit"
+      }
+    },
+    "/api/v1/tasks": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Every scheduled task and its last result.",
+        "operationId": "list",
+        "responses": {
+          "200": {
+            "description": "The registered tasks",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TaskStatus"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing `system:tasks`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "system:tasks"
+      }
+    },
+    "/api/v1/tasks/{name}/run": {
+      "post": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Starts a task now and returns without waiting for it.",
+        "operationId": "run",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Task name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "The task started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskStatus"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing `system:tasks`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such task",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The task is running already",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "system:tasks"
       }
     },
     "/api/v1/users": {
@@ -10164,6 +10262,40 @@
           "label": {
             "type": "string",
             "description": "Lower case letters, digits and `-`. Upper case is lowered."
+          }
+        }
+      },
+      "TaskStatus": {
+        "type": "object",
+        "required": [
+          "name",
+          "intervalSeconds"
+        ],
+        "properties": {
+          "intervalSeconds": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "lastError": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lastRunAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lastStatus": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
           }
         }
       },
