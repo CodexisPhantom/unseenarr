@@ -156,6 +156,24 @@ impl Scheduler {
             })
         });
 
+        let trash_state = state.clone();
+        let trash: TaskHandler = Arc::new(move || {
+            let state = trash_state.clone();
+            Box::pin(async move {
+                let result = crate::trash_guides::run_sync(&state)
+                    .await
+                    .map_err(|problem| problem.title)?;
+                if !result.applied.is_empty() {
+                    tracing::info!(
+                        applied = result.applied.len(),
+                        commit = %result.commit,
+                        "trash guides applied"
+                    );
+                }
+                Ok(None)
+            })
+        });
+
         Self::with_tasks(
             state,
             vec![
@@ -172,6 +190,15 @@ impl Scheduler {
                         default_seconds: DEFAULT_METADATA_REFRESH_HOURS,
                     },
                     metadata,
+                ),
+                Task::new(
+                    crate::trash_guides::SYNC_TASK,
+                    Interval::Setting {
+                        key: crate::trash_guides::SYNC_INTERVAL_KEY,
+                        unit_seconds: 3600,
+                        default_seconds: 24,
+                    },
+                    trash,
                 ),
             ],
         )

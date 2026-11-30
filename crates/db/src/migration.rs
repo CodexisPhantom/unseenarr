@@ -31,6 +31,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0020ProwlarrImportSources),
             Box::new(M0021DownloadContentPath),
             Box::new(M0022ScheduledTasks),
+            Box::new(M0023TrashGuideItems),
         ]
     }
 }
@@ -1209,6 +1210,44 @@ impl MigrationTrait for M0022ScheduledTasks {
         manager
             .get_connection()
             .execute_unprepared(M0022_UP)
+            .await?;
+        Ok(())
+    }
+}
+
+struct M0023TrashGuideItems;
+
+impl MigrationName for M0023TrashGuideItems {
+    fn name(&self) -> &str {
+        "m0023_trash_guide_items"
+    }
+}
+
+/// The local copy of the TRaSH guide data (docs/04-database.md).
+const M0023_UP: &str = r#"
+CREATE TABLE trash_guide_items (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    kind text NOT NULL,
+    trash_id text NOT NULL,
+    name text NOT NULL,
+    description text,
+    data json NOT NULL,
+    guide_commit text NOT NULL,
+    keep_in_sync boolean NOT NULL DEFAULT FALSE,
+    applied_at text,
+    applied_data_hash text,
+    applied_local json,
+    updated_at text NOT NULL
+);
+CREATE UNIQUE INDEX trash_guide_items_kind_trash_id ON trash_guide_items (kind, trash_id);
+"#;
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0023TrashGuideItems {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .get_connection()
+            .execute_unprepared(M0023_UP)
             .await?;
         Ok(())
     }

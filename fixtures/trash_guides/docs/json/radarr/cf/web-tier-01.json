@@ -1,0 +1,10 @@
+{
+  "trash_id": "c20f169ef63c5f40c2def54abaf4438e",
+  "trash_scores": { "default": 1700, "sqp-4-ma-hybrid": 30 },
+  "name": "WEB Tier 01",
+  "includeCustomFormatWhenRenaming": false,
+  "specifications": [
+    { "name": "ABBIE", "implementation": "ReleaseGroupSpecification", "negate": false, "required": false, "fields": { "value": "^(ABBIE)$" } },
+    { "name": "AJP69", "implementation": "ReleaseGroupSpecification", "negate": false, "required": false, "fields": { "value": "^(AJP69)$" } }
+  ]
+}

@@ -123,6 +123,28 @@ pub async fn find(
     quality_profiles::Entity::find_by_id(id).one(db).await
 }
 
+pub async fn find_by_trash_id(
+    db: &DatabaseConnection,
+    trash_id: &str,
+) -> Result<Option<quality_profiles::Model>, DbErr> {
+    quality_profiles::Entity::find()
+        .filter(quality_profiles::Column::TrashId.eq(trash_id))
+        .one(db)
+        .await
+}
+
+/// Records the TRaSH guide id a profile was created from.
+pub async fn set_trash_id(db: &DatabaseConnection, id: i32, trash_id: &str) -> Result<(), DbErr> {
+    quality_profiles::ActiveModel {
+        id: Set(id),
+        trash_id: Set(Some(trash_id.to_owned())),
+        ..Default::default()
+    }
+    .update(db)
+    .await?;
+    Ok(())
+}
+
 /// Every custom format ordered by name, with the score assigned by `profile_id`
 /// (defaulting to `0`).
 pub async fn format_scores(

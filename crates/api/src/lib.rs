@@ -44,6 +44,7 @@ mod subtitles;
 mod tags;
 mod tasks;
 mod tmdb;
+mod trash_guides;
 mod users;
 mod web;
 
@@ -93,6 +94,10 @@ pub struct AppState {
     pub started_at: String,
     /// The background task runner, when this state serves the application.
     pub scheduler: Option<Arc<scheduler::Scheduler>>,
+    /// Where the TRaSH guide data is downloaded from. Tests point this at a mock.
+    pub trash_source: unseenarr_core::trash::Source,
+    /// Serializes syncs from the scheduled task and the sync endpoint.
+    pub(crate) trash_sync: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
@@ -311,7 +316,16 @@ impl AppState {
             import_runs: import_sources::RunSet::default(),
             started_at: db::now(),
             scheduler: None,
+            trash_source: unseenarr_core::trash::Source::default(),
+            trash_sync: Arc::new(tokio::sync::Mutex::new(())),
         })
+    }
+
+    /// Sets where the TRaSH guide data is downloaded from.
+    #[must_use]
+    pub fn with_trash_source(mut self, source: unseenarr_core::trash::Source) -> Self {
+        self.trash_source = source;
+        self
     }
 
     /// Attaches the scheduler that run-now requests go through.
@@ -519,6 +533,9 @@ pub fn routes() -> ApiRouter {
             Permission::ProfilesManage,
             routes!(quality_definitions::update_definition),
         )
+        .require(Permission::ProfilesRead, routes!(trash_guides::list))
+        .require(Permission::ProfilesManage, routes!(trash_guides::apply))
+        .require(Permission::SystemTasks, routes!(trash_guides::sync_now))
         .require(Permission::SettingsRead, routes!(tmdb::get_settings))
         .require(Permission::SettingsManage, routes!(tmdb::update_settings))
         .require(

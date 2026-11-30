@@ -49,6 +49,16 @@ pub async fn find(
     custom_formats::Entity::find_by_id(id).one(db).await
 }
 
+pub async fn find_by_trash_id(
+    db: &DatabaseConnection,
+    trash_id: &str,
+) -> Result<Option<custom_formats::Model>, DbErr> {
+    custom_formats::Entity::find()
+        .filter(custom_formats::Column::TrashId.eq(trash_id))
+        .one(db)
+        .await
+}
+
 pub async fn find_by_name(
     db: &DatabaseConnection,
     name: &str,

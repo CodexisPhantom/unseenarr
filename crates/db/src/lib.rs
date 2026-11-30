@@ -36,6 +36,7 @@ pub mod subtitles;
 pub mod tags;
 pub mod tasks;
 pub mod testing;
+pub mod trash_guides;
 pub mod users;
 
 pub use sea_orm::DatabaseConnection;

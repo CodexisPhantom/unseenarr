@@ -34,6 +34,7 @@ pub mod seasons;
 pub mod shows;
 pub mod subtitles;
 pub mod tags;
+pub mod trash_guide_items;
 pub mod user_permission_libraries;
 pub mod user_permissions;
 pub mod user_role_libraries;
