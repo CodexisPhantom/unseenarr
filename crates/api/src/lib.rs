@@ -35,6 +35,7 @@ mod radarr_movies;
 mod releases;
 mod roles;
 mod root_folders;
+pub mod rss;
 pub mod scheduler;
 pub mod setup;
 pub mod sonarr;

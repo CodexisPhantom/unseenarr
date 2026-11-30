@@ -138,7 +138,7 @@ fn parse_date(value: &str) -> Option<NaiveDate> {
 /// Whether the movie reached its minimum availability (docs/06).
 fn availability_reached(movie: &movies::Model, today: NaiveDate) -> bool {
     match movie.minimum_availability.as_str() {
-        "inCinemas" | "in_cinemas" | "inCinemas" => movie
+        "inCinemas" | "in_cinemas" => movie
             .in_cinemas
             .as_deref()
             .and_then(parse_date)
