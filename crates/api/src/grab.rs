@@ -152,7 +152,7 @@ pub(crate) async fn grab_cached(state: &AppState, id: &str) -> Result<Grabbed, P
         .or_else(|| release.download_url.clone())
         .ok_or_else(|| Problem::validation("id", "the release has no download link"))?;
     let category = client.model.category.clone();
-    let connected = connect(&state, &client.model)?;
+    let connected = connect(state, &client.model)?;
     let client_download_id = match &connected {
         ConnectedClient::Qbittorrent(qbittorrent) => {
             match qbittorrent.add(&category, &url).await.map_err(qb_error)? {

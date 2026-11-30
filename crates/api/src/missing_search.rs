@@ -165,10 +165,10 @@ fn today() -> String {
 }
 
 async fn setting_i64(state: &AppState, key: &str, default: i64) -> i64 {
-    if let Some(raw) = state.settings_overrides.get(key) {
-        if let Ok(value) = raw.expose().trim().parse::<i64>() {
-            return value;
-        }
+    if let Some(raw) = state.settings_overrides.get(key)
+        && let Ok(value) = raw.expose().trim().parse::<i64>()
+    {
+        return value;
     }
     db::settings::get_i64(&state.db, key)
         .await
