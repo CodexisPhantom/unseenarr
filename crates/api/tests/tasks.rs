@@ -91,6 +91,34 @@ async fn owner_cookie(router: &Router) -> String {
         .expect("setup sets a session cookie")
 }
 
+async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_for_status(
+    state: &AppState,
+    name: &str,
+    status: &str,
+) -> db::entities::scheduled_tasks::Model {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(row) = db::tasks::find(&state.db, name).await.unwrap()
+            && row.last_status.as_deref() == Some(status)
+        {
+            return row;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {name} to report {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_second_task_runs_repeatedly_without_overlapping() {
     let (state, _dir) = temp_state().await;
@@ -126,19 +154,10 @@ async fn one_second_task_runs_repeatedly_without_overlapping() {
     let state = state.with_scheduler(scheduler.clone());
     scheduler.spawn();
 
-    tokio::time::sleep(Duration::from_millis(3500)).await;
-
-    assert!(
-        runs.load(Ordering::SeqCst) >= 2,
-        "task ran {} times",
-        runs.load(Ordering::SeqCst)
-    );
+    wait_until("two runs", || runs.load(Ordering::SeqCst) >= 2).await;
     assert_eq!(most.load(Ordering::SeqCst), 1, "runs overlapped");
-    let row = db::tasks::find(&state.db, "test.loop")
-        .await
-        .unwrap()
-        .expect("task row exists");
-    assert_eq!(row.last_status.as_deref(), Some("ok"));
+    let row = wait_for_status(&state, "test.loop", "ok").await;
+    assert_eq!(row.last_error, None);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -168,18 +187,8 @@ async fn a_panicking_task_is_failed_and_runs_again() {
     let state = state.with_scheduler(scheduler.clone());
     scheduler.spawn();
 
-    tokio::time::sleep(Duration::from_millis(2500)).await;
-
-    assert!(
-        runs.load(Ordering::SeqCst) >= 2,
-        "task ran {} times",
-        runs.load(Ordering::SeqCst)
-    );
-    let row = db::tasks::find(&state.db, "test.panic")
-        .await
-        .unwrap()
-        .expect("task row exists");
-    assert_eq!(row.last_status.as_deref(), Some("failed"));
+    wait_until("two runs", || runs.load(Ordering::SeqCst) >= 2).await;
+    let row = wait_for_status(&state, "test.panic", "failed").await;
     assert!(
         row.last_error
             .as_deref()
@@ -208,7 +217,6 @@ async fn run_now_returns_at_once_and_rejects_an_overlap() {
     let router = router(state);
     let cookie = owner_cookie(&router).await;
 
-    let started = Instant::now();
     let (status, body) = send(
         &router,
         Method::POST,
@@ -219,11 +227,12 @@ async fn run_now_returns_at_once_and_rejects_an_overlap() {
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body["name"], "test.slow");
+    assert_eq!(body["lastStatus"], "running", "{body}");
     assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "run-now took {:?}",
-        started.elapsed()
+        body["lastRunAt"].as_str().is_some_and(|at| !at.is_empty()),
+        "{body}"
     );
+    assert!(body["lastError"].is_null(), "{body}");
 
     let (status, body) = send(
         &router,

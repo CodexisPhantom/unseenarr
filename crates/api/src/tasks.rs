@@ -73,7 +73,7 @@ pub async fn run(
     AxumPath(name): AxumPath<String>,
 ) -> Result<(StatusCode, Json<TaskStatus>), Problem> {
     let scheduler = state.scheduler.as_ref().ok_or_else(Problem::internal)?;
-    match scheduler.trigger(&name) {
+    match scheduler.trigger(&name).await {
         Ok(()) => {}
         Err(TriggerError::Unknown) => return Err(Problem::not_found()),
         Err(TriggerError::Running) => {
@@ -82,6 +82,7 @@ pub async fn run(
                 "The task is running already.",
             ));
         }
+        Err(TriggerError::Storage) => return Err(Problem::internal()),
     }
     let row = db::tasks::find(&state.db, &name)
         .await

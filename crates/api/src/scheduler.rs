@@ -94,6 +94,7 @@ impl Task {
 pub enum TriggerError {
     Unknown,
     Running,
+    Storage,
 }
 
 pub struct Scheduler {
@@ -199,15 +200,21 @@ impl Scheduler {
         }
     }
 
-    /// Starts one run now without waiting for it. The caller is told when the
-    /// task is unknown or already running.
-    pub fn trigger(&self, name: &str) -> Result<(), TriggerError> {
+    /// Starts one run now without waiting for it. The task is marked running
+    /// before this returns, so a status read straight after cannot show the
+    /// previous result.
+    pub async fn trigger(&self, name: &str) -> Result<(), TriggerError> {
         let Some(task) = self.tasks.iter().find(|task| task.name == name) else {
             return Err(TriggerError::Unknown);
         };
         let Ok(guard) = task.lock.clone().try_lock_owned() else {
             return Err(TriggerError::Running);
         };
+        if let Err(error) = db::tasks::mark_running(&self.state.db, &task.name, &db::now()).await {
+            tracing::warn!(%error, task = %task.name, "mark task running failed");
+            return Err(TriggerError::Storage);
+        }
+        self.state.publish_task_status(&task.name, "running");
         let state = self.state.clone();
         let task = task.clone();
         tokio::spawn(async move {
