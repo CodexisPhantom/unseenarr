@@ -6,7 +6,7 @@
 //! does not place a second one.
 
 use std::fmt;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use better_auth::seaorm::sea_orm::DatabaseConnection;
@@ -60,6 +60,10 @@ fn failed(error: impl fmt::Display) -> ImportError {
     ImportError::Failed(error.to_string())
 }
 
+fn join_failed(error: tokio::task::JoinError) -> ImportError {
+    ImportError::Failed(format!("the import task failed: {error}"))
+}
+
 /// `MovieError` carries no message of its own yet.
 fn movie_failed(error: db::movies::MovieError) -> ImportError {
     match error {
@@ -102,7 +106,6 @@ pub struct Placement {
 }
 
 /// Whether a setting is on: the environment override wins over the table.
-/// Whether a setting is on: the environment override wins over the table.
 pub(crate) async fn setting(state: &AppState, key: &str, default: bool) -> bool {
     if let Some(value) = state.settings_overrides.get(key) {
         return !matches!(
@@ -137,8 +140,8 @@ pub async fn filesystem_warning(state: &AppState) -> Option<String> {
             };
             if folder_device != download_device {
                 warnings.push(format!(
-                    "Download client {} writes to {}, which is on another filesystem than root folder {}. Hardlinks are impossible there and files are copied.",
-                    client.model.name, local, folder.path
+                    "{} uses a different filesystem from root folder {}. Files are copied because hardlinks cannot cross filesystems.",
+                    local, folder.path
                 ));
             }
         }
@@ -415,11 +418,13 @@ pub(crate) async fn import_with(
             .and_then(|client| client.model.local_path.as_deref()),
         content_path,
     );
-    let source = find_source_video(Path::new(&content))?;
+    let scan = content.clone();
+    let source = tokio::task::spawn_blocking(move || find_source_video(Path::new(&scan)))
+        .await
+        .map_err(join_failed)??;
 
     let movie_dir = Path::new(&root.path).join(&movie.model.folder_name);
     let name = target_name(&context.naming, &movie.model, &download, &source);
-    let target = movie_dir.join(&name);
     let relative = name.clone();
     let files = db::movies::files_of(context.db, movie_id)
         .await
@@ -429,6 +434,7 @@ pub(crate) async fn import_with(
         .find(|file| same_name(&file.relative_path, &relative));
 
     if let Some(existing) = existing {
+        let target = movie_dir.join(&existing.relative_path);
         if target.exists() {
             if existing.movie_profile_id == Some(profile_id) {
                 return Ok(Outcome {
@@ -467,31 +473,68 @@ pub(crate) async fn import_with(
         )));
     }
 
-    if let Some(found) = existing_target(&movie_dir, &name)? {
-        return Err(ImportError::Invalid(format!(
-            "the target {} already exists",
-            found.display()
-        )));
-    }
-    check_path(&target)?;
-    let size = std::fs::metadata(&source)
-        .map_err(|error| {
-            ImportError::Io(io::Error::new(
-                error.kind(),
-                format!("{}: {error}", source.display()),
-            ))
-        })?
-        .len();
-    if !context.skip_free_space {
-        check_free_space(&movie_dir, size)?;
-    }
-    std::fs::create_dir_all(&movie_dir).map_err(|error| {
-        ImportError::Io(io::Error::new(
-            error.kind(),
-            format!("{}: {error}", movie_dir.display()),
+    let source_for_placement = source.clone();
+    let movie_dir_for_placement = movie_dir.clone();
+    let name_for_placement = name.clone();
+    let target_for_placement = movie_dir.join(&name);
+    let use_hardlinks = context.use_hardlinks;
+    let skip_free_space = context.skip_free_space;
+    let (size, placement, target) = tokio::task::spawn_blocking(move || {
+        let mut target = target_for_placement;
+        let mut placement = None;
+        if let Some(found) = existing_target(&movie_dir_for_placement, &name_for_placement)? {
+            if !same_placement(&source_for_placement, &found) {
+                return Err(ImportError::Invalid(format!(
+                    "the target {} already exists",
+                    found.display()
+                )));
+            }
+            target = found;
+            placement = Some(Placement {
+                hardlinked: is_hardlink(&source_for_placement, &target),
+                cross_device: false,
+            });
+        }
+        check_path(&target)?;
+        let size = std::fs::metadata(&source_for_placement)
+            .map_err(|error| {
+                ImportError::Io(io::Error::new(
+                    error.kind(),
+                    format!("{}: {error}", source_for_placement.display()),
+                ))
+            })?
+            .len();
+        if placement.is_none() {
+            std::fs::create_dir_all(&movie_dir_for_placement).map_err(|error| {
+                ImportError::Io(io::Error::new(
+                    error.kind(),
+                    format!("{}: {error}", movie_dir_for_placement.display()),
+                ))
+            })?;
+            placement = Some(place_checked(
+                &source_for_placement,
+                &target,
+                &movie_dir_for_placement,
+                size,
+                use_hardlinks,
+                skip_free_space,
+            )?);
+        }
+        Ok((
+            size,
+            placement.unwrap_or(Placement {
+                hardlinked: false,
+                cross_device: false,
+            }),
+            target,
         ))
-    })?;
-    let placement = place(&source, &target, context.use_hardlinks)?;
+    })
+    .await
+    .map_err(join_failed)??;
+    let relative = target
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or(relative);
 
     let inserted = db::movies::adopt_files(
         context.db,
@@ -562,9 +605,14 @@ async fn remove_replaced(
     old: &db::entities::movie_files::Model,
 ) {
     let path = Path::new(root).join(folder_name).join(&old.relative_path);
-    match std::fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+    let removal = path.clone();
+    match tokio::task::spawn_blocking(move || std::fs::remove_file(&removal)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {}
+        Ok(Err(error)) => {
+            tracing::warn!(path = %path.display(), %error, "could not remove the replaced file");
+            return;
+        }
         Err(error) => {
             tracing::warn!(path = %path.display(), %error, "could not remove the replaced file");
             return;
@@ -785,6 +833,83 @@ pub fn place(source: &Path, target: &Path, use_hardlinks: bool) -> Result<Placem
     }
 }
 
+/// Places the file, checking free space only when a copy is written: a
+/// hardlink takes no space of its own.
+fn place_checked(
+    source: &Path,
+    target: &Path,
+    movie_dir: &Path,
+    size: u64,
+    use_hardlinks: bool,
+    skip_free_space: bool,
+) -> Result<Placement, ImportError> {
+    if !use_hardlinks {
+        if !skip_free_space {
+            check_free_space(movie_dir, size)?;
+        }
+        return copy_into(source, target);
+    }
+    match std::fs::hard_link(source, target) {
+        Ok(()) => Ok(Placement {
+            hardlinked: true,
+            cross_device: false,
+        }),
+        Err(error) if is_cross_device(&error) => {
+            tracing::warn!(
+                source = %source.display(),
+                target = %target.display(),
+                "hardlink crosses filesystems; copying instead"
+            );
+            if !skip_free_space {
+                check_free_space(movie_dir, size)?;
+            }
+            copy_into(source, target)
+        }
+        Err(error) => Err(ImportError::Io(error)),
+    }
+}
+
+/// Whether a target already on disk is this source placed by an earlier
+/// attempt whose database write did not finish. A foreign file of the same
+/// size is not enough: the first bytes must match too.
+fn same_placement(source: &Path, target: &Path) -> bool {
+    if is_hardlink(source, target) {
+        return true;
+    }
+    let (Ok(source_meta), Ok(target_meta)) = (std::fs::metadata(source), std::fs::metadata(target))
+    else {
+        return false;
+    };
+    if source_meta.len() != target_meta.len() {
+        return false;
+    }
+    fn prefix(path: &Path) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take(8192)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+    match (prefix(source), prefix(target)) {
+        (Ok(source), Ok(target)) => source == target,
+        _ => false,
+    }
+}
+
+#[cfg(unix)]
+fn is_hardlink(source: &Path, target: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(source), std::fs::metadata(target)) {
+        (Ok(source), Ok(target)) => source.dev() == target.dev() && source.ino() == target.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn is_hardlink(source: &Path, target: &Path) -> bool {
+    same_file::is_same_file(source, target).unwrap_or(false)
+}
+
 fn place_with(
     source: &Path,
     target: &Path,
@@ -863,6 +988,20 @@ mod tests {
         assert!(!placement.hardlinked);
         assert!(placement.cross_device);
         assert_eq!(fs::read(&target).unwrap(), b"movie");
+    }
+
+    #[test]
+    fn a_hardlink_does_not_need_free_space_but_a_copy_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("release.mkv");
+        let target = dir.path().join("library.mkv");
+        fs::write(&source, b"movie").unwrap();
+        let linked = place_checked(&source, &target, dir.path(), u64::MAX, true, false);
+        assert!(linked.unwrap().hardlinked);
+        let other = dir.path().join("copy.mkv");
+        let copied = place_checked(&source, &other, dir.path(), u64::MAX, false, false);
+        assert!(matches!(copied, Err(ImportError::Invalid(_))));
+        assert!(!other.exists());
     }
 
     #[test]
@@ -990,6 +1129,34 @@ mod tests {
             use_hardlinks: true,
             skip_free_space: true,
         }
+    }
+
+    #[tokio::test]
+    async fn an_orphaned_target_is_recorded_instead_of_refused() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let first = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
+        let source = downloads.path().join("The.Matrix.1999.1080p.BluRay.mkv");
+        fs::write(&source, b"movie").unwrap();
+        let download_id = add_download(&db, movie_id, profiles[0], 7, &source).await;
+        let context = context(&db).await;
+
+        let placed = import_with(&context, download_id).await.unwrap();
+        db::movies::delete_file(&db, placed.file_id.unwrap())
+            .await
+            .unwrap();
+
+        let retry = import_with(&context, download_id).await.unwrap();
+        assert!(!retry.already);
+        assert_eq!(retry.target, placed.target);
+        let files = db::movies::files_of(&db, movie_id).await.unwrap();
+        assert_eq!(files.len(), 1);
+        let count = fs::read_dir(library.path().join("The Matrix (1999)"))
+            .unwrap()
+            .count();
+        assert_eq!(count, 1);
     }
 
     #[tokio::test]
