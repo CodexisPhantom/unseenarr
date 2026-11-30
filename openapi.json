@@ -285,7 +285,7 @@
           "system"
         ],
         "summary": "The backups, newest first.",
-        "operationId": "list",
+        "operationId": "list_backups",
         "responses": {
           "200": {
             "description": "The backups",
@@ -315,7 +315,7 @@
           "system"
         ],
         "summary": "Takes a backup now.",
-        "operationId": "create",
+        "operationId": "create_backup",
         "responses": {
           "201": {
             "description": "The new backup",
@@ -357,7 +357,7 @@
           "system"
         ],
         "summary": "Downloads a backup file.",
-        "operationId": "download",
+        "operationId": "download_backup",
         "parameters": [
           {
             "name": "id",
@@ -423,7 +423,7 @@
           "system"
         ],
         "summary": "Deletes a backup.",
-        "operationId": "delete",
+        "operationId": "delete_backup",
         "parameters": [
           {
             "name": "id",
@@ -478,7 +478,7 @@
         "tags": [
           "system"
         ],
-        "summary": "Stages a restore from a backup. The restore happens at the next start.\nA safety copy of the current database is written first.",
+        "summary": "Stages a restore from a backup. The restore happens at the next start.\nThe start moves the current database aside as a safety copy first.",
         "operationId": "restore_backup",
         "parameters": [
           {
@@ -5364,7 +5364,7 @@
           "settings"
         ],
         "summary": "The backup settings.",
-        "operationId": "get_settings",
+        "operationId": "get_backup_settings",
         "responses": {
           "200": {
             "description": "The settings",
@@ -5394,7 +5394,7 @@
           "settings"
         ],
         "summary": "Changes the backup settings.",
-        "operationId": "update_settings",
+        "operationId": "update_backup_settings",
         "requestBody": {
           "content": {
             "application/json": {

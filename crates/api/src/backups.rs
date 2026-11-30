@@ -198,12 +198,35 @@ async fn retention(state: &AppState) -> i64 {
 async fn prune(state: &AppState) -> io::Result<()> {
     let keep = retention(state).await as usize;
     let ids = list_ids(&state.backups_dir).await?;
+    // The staged restore must survive until the next start.
+    let staged = pending(&state.backups_dir).await;
     for id in expired(&ids, keep) {
+        if staged.as_ref() == Some(id) {
+            continue;
+        }
         if let Err(error) = tokio::fs::remove_file(state.backups_dir.join(id)).await {
             tracing::warn!(%error, %id, "prune backup failed");
         }
     }
+    remove_stale_partials(&state.backups_dir).await;
     Ok(())
+}
+
+/// Removes `.db.partial` files a crash left behind. The caller holds `LOCK`,
+/// so none of them is being written.
+async fn remove_stale_partials(dir: &Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("unseenarr-")
+            && name.ends_with(".db.partial")
+            && let Err(error) = tokio::fs::remove_file(entry.path()).await
+        {
+            tracing::warn!(%error, %name, "remove stale partial backup failed");
+        }
+    }
 }
 
 async fn create_locked(state: &AppState) -> Result<BackupInfo, Problem> {
@@ -314,24 +337,65 @@ async fn restore(data_dir: &Path, dir: &Path, raw: &[u8]) -> io::Result<String> 
         let _ = tokio::fs::remove_file(&staged).await;
         return Err(error);
     }
-    for stale in [
-        format!("{DB_FILE}-wal"),
-        format!("{DB_FILE}-shm"),
-        format!("{DB_FILE}-journal"),
-    ] {
-        match tokio::fs::remove_file(data_dir.join(stale)).await {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
+    if let Err(error) = swap_in(data_dir, dir, &staged, &timestamp()).await {
+        let _ = tokio::fs::remove_file(&staged).await;
+        return Err(error);
+    }
+    Ok(marker.id)
+}
+
+/// The database file and the files SQLite keeps beside it.
+const SIDECARS: [&str; 4] = ["", "-wal", "-shm", "-journal"];
+
+/// Moves the live database and its sidecars into `dir` as
+/// `unseenarr.db.before-restore-<stamp><suffix>`. Returns the moves made. A
+/// failed move puts the earlier ones back.
+async fn set_aside(
+    data_dir: &Path,
+    dir: &Path,
+    stamp: &str,
+) -> io::Result<Vec<(PathBuf, PathBuf)>> {
+    let mut moved = Vec::new();
+    for suffix in SIDECARS {
+        let from = data_dir.join(format!("{DB_FILE}{suffix}"));
+        let to = dir.join(format!("{DB_FILE}.before-restore-{stamp}{suffix}"));
+        match tokio::fs::rename(&from, &to).await {
+            Ok(()) => moved.push((from, to)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                roll_back(&moved).await;
+                return Err(error);
+            }
         }
     }
-    tokio::fs::rename(&staged, data_dir.join(DB_FILE)).await?;
-    Ok(marker.id)
+    Ok(moved)
+}
+
+/// Undoes [`set_aside`].
+async fn roll_back(moved: &[(PathBuf, PathBuf)]) {
+    for (from, to) in moved.iter().rev() {
+        if let Err(error) = tokio::fs::rename(to, from).await {
+            tracing::error!(%error, path = %from.display(), "put the database file back failed");
+        }
+    }
+}
+
+/// Sets the live database aside, then renames `staged` into its place. A
+/// failure leaves the live database, WAL included, where it was.
+async fn swap_in(data_dir: &Path, dir: &Path, staged: &Path, stamp: &str) -> io::Result<()> {
+    let moved = set_aside(data_dir, dir, stamp).await?;
+    if let Err(error) = tokio::fs::rename(staged, data_dir.join(DB_FILE)).await {
+        roll_back(&moved).await;
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// The backups, newest first.
 #[utoipa::path(
     get,
     path = "/api/v1/backups",
+    operation_id = "list_backups",
     tag = "system",
     responses(
         (status = 200, description = "The backups", body = BackupList),
@@ -359,6 +423,7 @@ pub async fn list(
 #[utoipa::path(
     post,
     path = "/api/v1/backups",
+    operation_id = "create_backup",
     tag = "system",
     responses(
         (status = 201, description = "The new backup", body = BackupInfo),
@@ -381,6 +446,7 @@ pub async fn create(
 #[utoipa::path(
     get,
     path = "/api/v1/backups/{id}",
+    operation_id = "download_backup",
     tag = "system",
     params(("id" = String, Path, description = "Backup file name (`unseenarr-<timestamp>.db`)")),
     responses(
@@ -429,6 +495,7 @@ pub async fn download(
 #[utoipa::path(
     delete,
     path = "/api/v1/backups/{id}",
+    operation_id = "delete_backup",
     tag = "system",
     params(("id" = String, Path, description = "Backup file name")),
     responses(
@@ -468,10 +535,11 @@ pub async fn delete(
 }
 
 /// Stages a restore from a backup. The restore happens at the next start.
-/// A safety copy of the current database is written first.
+/// The start moves the current database aside as a safety copy first.
 #[utoipa::path(
     post,
     path = "/api/v1/backups/{id}/restore",
+    operation_id = "restore_backup",
     tag = "system",
     params(("id" = String, Path, description = "Backup file name")),
     responses(
@@ -501,11 +569,6 @@ pub async fn restore_backup(
             "id",
             "is not a valid Unseenarr database backup",
         ));
-    }
-    let safety = dir.join(format!("pre-restore-{}.db", timestamp()));
-    if let Err(error) = db::vacuum_into(&state.db, &safety).await {
-        let _ = tokio::fs::remove_file(&safety).await;
-        return Err(failed(error));
     }
     let staged = dir.join(format!("{MARKER}.tmp"));
     let body = serde_json::to_vec(&Marker { id: id.clone() }).map_err(failed)?;
@@ -549,6 +612,7 @@ fn overridden(key: &str) -> Problem {
 #[utoipa::path(
     get,
     path = "/api/v1/settings/backup",
+    operation_id = "get_backup_settings",
     tag = "settings",
     responses(
         (status = 200, description = "The settings", body = BackupSettings),
@@ -566,6 +630,7 @@ pub async fn get_settings(
 #[utoipa::path(
     put,
     path = "/api/v1/settings/backup",
+    operation_id = "update_backup_settings",
     tag = "settings",
     request_body = BackupSettingsPatch,
     responses(
@@ -668,5 +733,66 @@ mod tests {
                 "unseenarr-2026-11-30T12-00-00-000Z.db"
             ]
         );
+    }
+
+    fn live_set(data: &Path) {
+        for suffix in SIDECARS {
+            std::fs::write(data.join(format!("{DB_FILE}{suffix}")), suffix).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn swap_in_keeps_the_old_set_beside_the_new_database() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let dir = data.join("backups");
+        std::fs::create_dir_all(&dir).unwrap();
+        live_set(data);
+        let staged = data.join(format!("{DB_FILE}.restoring"));
+        std::fs::write(&staged, "new").unwrap();
+
+        swap_in(data, &dir, &staged, "T").await.unwrap();
+
+        assert_eq!(std::fs::read_to_string(data.join(DB_FILE)).unwrap(), "new");
+        for suffix in ["-wal", "-shm", "-journal"] {
+            assert!(!data.join(format!("{DB_FILE}{suffix}")).exists());
+        }
+        for suffix in SIDECARS {
+            let aside = dir.join(format!("{DB_FILE}.before-restore-T{suffix}"));
+            assert_eq!(std::fs::read_to_string(aside).unwrap(), suffix);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_final_rename_puts_the_live_set_back() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let dir = data.join("backups");
+        std::fs::create_dir_all(&dir).unwrap();
+        live_set(data);
+        // The staged file is missing, so the final rename fails.
+        let missing = data.join("missing.restoring");
+
+        assert!(swap_in(data, &dir, &missing, "T").await.is_err());
+
+        for suffix in SIDECARS {
+            let live = data.join(format!("{DB_FILE}{suffix}"));
+            assert_eq!(std::fs::read_to_string(live).unwrap(), suffix);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn stale_partials_are_removed_and_other_files_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let partial = dir
+            .path()
+            .join("unseenarr-2026-11-30T15-00-00-000Z.db.partial");
+        let other = dir.path().join("notes.partial");
+        std::fs::write(&partial, b"x").unwrap();
+        std::fs::write(&other, b"x").unwrap();
+        remove_stale_partials(dir.path()).await;
+        assert!(!partial.exists());
+        assert!(other.exists());
     }
 }

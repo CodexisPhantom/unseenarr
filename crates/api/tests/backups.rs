@@ -196,7 +196,7 @@ async fn tick() {
     tokio::time::sleep(Duration::from_millis(5)).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_backup_taken_during_activity_restores_to_a_working_instance() {
     let app = App::new().await;
     let db = app.state.db.clone();
@@ -221,10 +221,16 @@ async fn a_backup_taken_during_activity_restores_to_a_working_instance() {
     while writes.load(Ordering::SeqCst) < 5 {
         tokio::task::yield_now().await;
     }
+    let writes_before = writes.load(Ordering::SeqCst);
     let id = app.backup().await;
+    let writes_after = writes.load(Ordering::SeqCst);
     stop.store(true, Ordering::SeqCst);
     writer.await.unwrap();
-    assert!(writes.load(Ordering::SeqCst) >= 5);
+    assert!(
+        writes_after > writes_before,
+        "the writer was idle during the backup"
+    );
+    let produced = writes.load(Ordering::SeqCst);
 
     set_string(&db, "test.marker", "after").await.unwrap();
     let (status, body) = app
@@ -234,13 +240,6 @@ async fn a_backup_taken_during_activity_restores_to_a_working_instance() {
     assert_eq!(body["id"], id);
     let (_, list) = app.owner(Method::GET, "/api/v1/backups", None).await;
     assert_eq!(list["pendingRestore"], id);
-    // The safety copy of the live database sits next to the backups.
-    let safety: Vec<_> = std::fs::read_dir(&app.backups_dir)
-        .unwrap()
-        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-        .filter(|name| name.starts_with("pre-restore-"))
-        .collect();
-    assert_eq!(safety.len(), 1);
 
     // Restart: close the pool, swap the file in, open again.
     db.clone().close().await.unwrap();
@@ -251,6 +250,38 @@ async fn a_backup_taken_during_activity_restores_to_a_working_instance() {
     let db_path = app.dir.path().join("unseenarr.db");
     assert!(db::check_file(&db_path).await.unwrap());
 
+    // The start moved the live database aside as the safety copy.
+    let aside: Vec<PathBuf> = std::fs::read_dir(&app.backups_dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("unseenarr.db.before-restore-")
+        })
+        .map(|entry| entry.path())
+        .collect();
+    let safety = aside
+        .iter()
+        .find(|path| {
+            let name = path.to_string_lossy();
+            !["-wal", "-shm", "-journal"]
+                .iter()
+                .any(|suffix| name.ends_with(suffix))
+        })
+        .expect("a safety copy of the live database");
+    assert!(db::check_file(safety).await.unwrap());
+    // It holds the state from before the restore.
+    let inspect = tempfile::tempdir().unwrap();
+    std::fs::copy(safety, inspect.path().join("unseenarr.db")).unwrap();
+    let old = db::connect(inspect.path()).await.unwrap();
+    assert_eq!(
+        get_string(&old, "test.marker").await.unwrap().as_deref(),
+        Some("after")
+    );
+    old.close().await.unwrap();
+
     let restored = db::connect(app.dir.path()).await.unwrap();
     assert_eq!(
         get_string(&restored, "test.marker")
@@ -258,6 +289,14 @@ async fn a_backup_taken_during_activity_restores_to_a_working_instance() {
             .unwrap()
             .as_deref(),
         Some("before")
+    );
+    let activity = db::settings::get_i64(&restored, "test.activity")
+        .await
+        .unwrap()
+        .expect("the writer's value is in the snapshot");
+    assert!(
+        (0..produced).contains(&activity),
+        "{activity} of {produced}"
     );
     let state = AppState::new(restored, "test secret", None)
         .await
@@ -587,4 +626,41 @@ async fn an_environment_override_wins_and_refuses_changes() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn prune_keeps_the_staged_restore_and_removes_stale_partials() {
+    let app = App::new().await;
+    set_i64(&app.state.db, "backups.retention", 1)
+        .await
+        .unwrap();
+    let older = app.backup().await;
+    tick().await;
+    let newer = app.backup().await;
+    // Retention 1 already pruned the older one: stage the newer, then add
+    // two more so the staged one falls out of the window.
+    assert_ne!(older, newer);
+    let (status, body) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/backups/{newer}/restore"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let stale = app
+        .backups_dir
+        .join("unseenarr-2020-01-01T00-00-00-000Z.db.partial");
+    std::fs::write(&stale, b"crash").unwrap();
+    tick().await;
+    let _third = app.backup().await;
+    tick().await;
+    let _fourth = app.backup().await;
+
+    assert!(app.backups_dir.join(&newer).exists());
+    assert!(!stale.exists());
+    let marker = std::fs::read_to_string(app.backups_dir.join("restore-pending.json")).unwrap();
+    assert!(marker.contains(&newer));
+    let (_, list) = app.owner(Method::GET, "/api/v1/backups", None).await;
+    assert_eq!(list["pendingRestore"], newer);
 }
