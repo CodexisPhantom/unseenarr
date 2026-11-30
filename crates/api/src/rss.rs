@@ -121,6 +121,17 @@ struct Candidate {
     payload: Payload,
 }
 
+/// One indexer's new items and the marker to store after the run.
+struct Fetched {
+    indexer_id: i32,
+    indexer_name: String,
+    indexer_priority: i32,
+    indexer_tags: Vec<i32>,
+    payloads: Vec<Payload>,
+    /// The newest item of the feed, when the feed was not empty.
+    marker: Option<(String, Option<String>)>,
+}
+
 fn format_timestamp(value: DateTime<Utc>) -> String {
     value.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
@@ -235,129 +246,112 @@ async fn fetch_feed(
     }
 }
 
-/// Fetches one indexer, grabs the best new release of every matched movie,
-/// and moves the last seen marker. Returns the number of grabs.
-async fn sync_indexer(
+/// Fetches one indexer and keeps only the items newer than its last seen one.
+async fn fetch_indexer(
     state: &AppState,
     indexer: &db::indexers::Indexer,
-    movies: &[&db::movies::Movie],
-) -> Result<usize, String> {
+) -> Result<Fetched, String> {
     let items = fetch_feed(state, indexer).await?;
     let Some(newest) = newest(&items) else {
-        return Ok(0);
+        return Ok(Fetched {
+            indexer_id: indexer.model.id,
+            indexer_name: indexer.model.name.clone(),
+            indexer_priority: indexer.model.priority,
+            indexer_tags: indexer.tags.clone(),
+            payloads: Vec::new(),
+            marker: None,
+        });
     };
-    let newest_guid = newest.guid().to_owned();
-    let newest_at = newest.published().map(format_timestamp);
-
-    let mut by_movie: HashMap<i32, Vec<Candidate>> = HashMap::new();
-    for payload in new_items(
+    let marker = (
+        newest.guid().to_owned(),
+        newest.published().map(format_timestamp),
+    );
+    let payloads = new_items(
         items,
         indexer.model.rss_last_seen_guid.as_deref(),
         indexer.model.rss_last_seen_at.as_deref(),
-    ) {
-        let parsed = release::parse(payload.title());
-        for movie in movies {
-            if !matches_movie(&movie.model, &parsed) {
-                continue;
-            }
-            by_movie.entry(movie.model.id).or_default().push(Candidate {
-                indexer_id: indexer.model.id,
-                indexer_name: indexer.model.name.clone(),
-                indexer_priority: indexer.model.priority,
-                indexer_tags: indexer.tags.clone(),
-                payload: payload.clone(),
-            });
+    );
+    Ok(Fetched {
+        indexer_id: indexer.model.id,
+        indexer_name: indexer.model.name.clone(),
+        indexer_priority: indexer.model.priority,
+        indexer_tags: indexer.tags.clone(),
+        payloads,
+        marker: Some(marker),
+    })
+}
+
+/// Scores the candidates of one movie and grabs the best accepted release.
+async fn grab_movie(
+    state: &AppState,
+    movie: &db::movies::Movie,
+    candidates: &[Candidate],
+    now: DateTime<Utc>,
+) -> Result<bool, String> {
+    let input = scoring_input(state, movie, None)
+        .await
+        .map_err(|problem| problem.detail.unwrap_or(problem.title))?;
+    let context = scoring::Context {
+        movie: scoring::Movie {
+            title: &movie.model.title,
+            year: u16::try_from(movie.model.year).ok(),
+            runtime_minutes: movie
+                .model
+                .runtime
+                .and_then(|minutes| u32::try_from(minutes).ok()),
+            original_language: None,
+            tags: &movie.tags,
+        },
+        profile: &input.profile,
+        upgrade_allowed: input.upgrade_allowed,
+        size_limits: &input.size_limits,
+        custom_formats: &input.scored_formats,
+        existing: input.existing,
+        protocol_preference: ProtocolPreference::None,
+        retention_days: None,
+        now: Some(now),
+    };
+    let ranked = scoring::rank_entries(
+        &context,
+        candidates.iter().map(|candidate| {
+            let entry = scoring::Candidate {
+                release: candidate.payload.release_ref(),
+                indexer_priority: candidate.indexer_priority,
+                indexer_tags: &candidate.indexer_tags,
+            };
+            (candidate, entry)
+        }),
+    );
+    let Some((best, decision)) = ranked.into_iter().find(|(_, decision)| decision.accepted())
+    else {
+        return Ok(false);
+    };
+    let cached = best.payload.cached(
+        movie.model.id,
+        input.movie_profile_id,
+        best.indexer_id,
+        &best.indexer_name,
+        decision.quality.id(),
+        decision.custom_format_score(),
+    );
+    match send_to_client(state, &cached).await {
+        Ok(download) => {
+            tracing::info!(
+                movie_id = movie.model.id,
+                download_id = download.download_id,
+                "RSS sync grabbed a release"
+            );
+            Ok(true)
+        }
+        Err(problem) => {
+            tracing::warn!(
+                movie_id = movie.model.id,
+                error = %problem.title,
+                "RSS sync could not grab the release"
+            );
+            Ok(false)
         }
     }
-
-    let now = Utc::now();
-    let mut grabbed = 0usize;
-    for (movie_id, candidates) in by_movie {
-        let Some(movie) = movies.iter().find(|movie| movie.model.id == movie_id) else {
-            continue;
-        };
-        let input = match scoring_input(state, movie, None).await {
-            Ok(input) => input,
-            Err(problem) => {
-                tracing::warn!(
-                    movie_id,
-                    error = %problem.title,
-                    "RSS sync cannot score the movie"
-                );
-                continue;
-            }
-        };
-        let context = scoring::Context {
-            movie: scoring::Movie {
-                title: &movie.model.title,
-                year: u16::try_from(movie.model.year).ok(),
-                runtime_minutes: movie
-                    .model
-                    .runtime
-                    .and_then(|minutes| u32::try_from(minutes).ok()),
-                original_language: None,
-                tags: &movie.tags,
-            },
-            profile: &input.profile,
-            upgrade_allowed: input.upgrade_allowed,
-            size_limits: &input.size_limits,
-            custom_formats: &input.scored_formats,
-            existing: input.existing,
-            protocol_preference: ProtocolPreference::None,
-            retention_days: None,
-            now: Some(now),
-        };
-        let ranked = scoring::rank_entries(
-            &context,
-            candidates.iter().map(|candidate| {
-                let entry = scoring::Candidate {
-                    release: candidate.payload.release_ref(),
-                    indexer_priority: candidate.indexer_priority,
-                    indexer_tags: &candidate.indexer_tags,
-                };
-                (candidate, entry)
-            }),
-        );
-        let Some((best, decision)) = ranked.into_iter().find(|(_, decision)| decision.accepted())
-        else {
-            continue;
-        };
-        let cached = best.payload.cached(
-            movie.model.id,
-            input.movie_profile_id,
-            best.indexer_id,
-            &best.indexer_name,
-            decision.quality.id(),
-            decision.custom_format_score(),
-        );
-        match send_to_client(state, &cached).await {
-            Ok(grabbed_download) => {
-                tracing::info!(
-                    movie_id = movie.model.id,
-                    download_id = grabbed_download.download_id,
-                    "RSS sync grabbed a release"
-                );
-                grabbed += 1;
-            }
-            Err(problem) => {
-                tracing::warn!(
-                    movie_id = movie.model.id,
-                    error = %problem.title,
-                    "RSS sync could not grab the release"
-                );
-            }
-        }
-    }
-
-    db::indexers::set_rss_last_seen(
-        &state.db,
-        indexer.model.id,
-        &newest_guid,
-        newest_at.as_deref(),
-    )
-    .await
-    .map_err(|error| error.to_string())?;
-    Ok(grabbed)
 }
 
 /// One RSS sync run: every enabled indexer against every wanted movie.
@@ -383,11 +377,11 @@ pub async fn run(state: &AppState) -> Result<(), String> {
         return Ok(());
     }
 
+    let mut fetched = Vec::with_capacity(indexers.len());
     let mut failures = Vec::new();
-    let mut grabbed = 0usize;
     for indexer in &indexers {
-        match sync_indexer(state, indexer, &wanted).await {
-            Ok(count) => grabbed += count,
+        match fetch_indexer(state, indexer).await {
+            Ok(feed) => fetched.push(feed),
             Err(message) => {
                 tracing::warn!(
                     indexer = %indexer.model.name,
@@ -398,6 +392,51 @@ pub async fn run(state: &AppState) -> Result<(), String> {
             }
         }
     }
+
+    // Every indexer's items compete together, so the best release of a movie
+    // wins whatever indexer returned it.
+    let mut by_movie: HashMap<i32, Vec<Candidate>> = HashMap::new();
+    for feed in &fetched {
+        for payload in &feed.payloads {
+            let parsed = release::parse(payload.title());
+            for movie in &wanted {
+                if !matches_movie(&movie.model, &parsed) {
+                    continue;
+                }
+                by_movie.entry(movie.model.id).or_default().push(Candidate {
+                    indexer_id: feed.indexer_id,
+                    indexer_name: feed.indexer_name.clone(),
+                    indexer_priority: feed.indexer_priority,
+                    indexer_tags: feed.indexer_tags.clone(),
+                    payload: payload.clone(),
+                });
+            }
+        }
+    }
+
+    let now = Utc::now();
+    let mut grabbed = 0usize;
+    for (movie_id, candidates) in by_movie {
+        let Some(movie) = wanted.iter().find(|movie| movie.model.id == movie_id) else {
+            continue;
+        };
+        match grab_movie(state, movie, &candidates, now).await {
+            Ok(true) => grabbed += 1,
+            Ok(false) => {}
+            Err(message) => {
+                tracing::warn!(movie_id, %message, "RSS sync cannot score the movie");
+            }
+        }
+    }
+
+    for feed in &fetched {
+        if let Some((guid, at)) = &feed.marker {
+            db::indexers::set_rss_last_seen(&state.db, feed.indexer_id, guid, at.as_deref())
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+    }
+
     if grabbed > 0 {
         tracing::info!(grabbed, "RSS sync finished");
     }
