@@ -13,6 +13,7 @@ use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use unseenarr_core::permission::Permission;
+use unseenarr_core::search::CachedRelease;
 use utoipa::ToSchema;
 
 use crate::AppState;
@@ -98,6 +99,23 @@ pub async fn grab_release(
         movie.model.root_folder_id,
     )
     .await?;
+    let grabbed = send_to_client(&state, &release).await?;
+    // The grab is recorded, so the id is spent: only now is it dropped.
+    let _ = state.search_cache.remove(&body.id);
+    Ok(Json(grabbed))
+}
+
+/// Sends an accepted cached release of a movie to the download client that
+/// serves it, and records the download as `queued`. The manual grab and the
+/// RSS sync share it.
+pub(crate) async fn send_to_client(
+    state: &AppState,
+    release: &CachedRelease,
+) -> Result<Grabbed, Problem> {
+    let movie = db::movies::find(&state.db, release.movie_id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)?;
     if !release.accepted {
         return Err(Problem::validation(
             "id",
@@ -141,7 +159,7 @@ pub async fn grab_release(
         .or_else(|| release.download_url.clone())
         .ok_or_else(|| Problem::validation("id", "the release has no download link"))?;
     let category = client.model.category.clone();
-    let connected = connect(&state, &client.model)?;
+    let connected = connect(state, &client.model)?;
     let client_download_id = match &connected {
         ConnectedClient::Qbittorrent(qbittorrent) => {
             match qbittorrent.add(&category, &url).await.map_err(qb_error)? {
@@ -237,13 +255,11 @@ pub async fn grab_release(
         // turn a successful grab into an error.
         tracing::error!(%error, download_id = download.id, "could not record the grab");
     }
-    // The grab is recorded, so the id is spent: only now is it dropped.
-    let _ = state.search_cache.remove(&body.id);
-    Ok(Json(Grabbed {
+    Ok(Grabbed {
         download_id: download.id,
         download_client_id: client.model.id,
         client_download_id,
-    }))
+    })
 }
 
 /// The tag rule (docs/04-database.md): a client without tags serves every
