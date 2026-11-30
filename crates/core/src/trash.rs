@@ -13,6 +13,8 @@ pub const QUALITY_PROFILE: &str = "quality_profile";
 pub const QUALITY_SIZE: &str = "quality_size";
 
 const BASE: &str = "docs/json/radarr/";
+/// The largest guide file read from an archive.
+const MAX_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -241,9 +243,17 @@ fn build(kind: Kind, file: &str, bytes: &[u8]) -> Result<Item, String> {
     })
 }
 
-fn sorted(mut items: Vec<Item>) -> Vec<Item> {
-    items.sort_by(|a, b| (a.kind.as_str(), &a.name).cmp(&(b.kind.as_str(), &b.name)));
-    items
+fn sorted(mut items: Vec<Item>) -> Result<Vec<Item>, String> {
+    items.sort_by(|a, b| {
+        (a.kind.as_str(), &a.name, &a.trash_id).cmp(&(b.kind.as_str(), &b.name, &b.trash_id))
+    });
+    let mut seen = std::collections::HashSet::new();
+    for item in &items {
+        if !seen.insert((item.kind.as_str(), item.trash_id.as_str())) {
+            return Err(format!("duplicate trash_id {}", item.trash_id));
+        }
+    }
+    Ok(items)
 }
 
 /// Parses a GitHub archive of the TRaSH-Guides repository (zip).
@@ -259,17 +269,27 @@ pub fn parse_archive(bytes: &[u8]) -> Result<Vec<Item>, String> {
             continue;
         }
         let name = entry.name().replace('\\', "/");
-        let Some(at) = name.find(BASE) else { continue };
-        let Some(kind) = classify(&name[at..]) else {
+        // The first path component is the archive root.
+        let Some((_, relative)) = name.split_once('/') else {
             continue;
         };
+        let Some(kind) = classify(relative) else {
+            continue;
+        };
+        if entry.size() > MAX_ENTRY_BYTES {
+            return Err(format!("{name}: file is too large"));
+        }
         let mut buf = Vec::new();
-        entry
+        (&mut entry)
+            .take(MAX_ENTRY_BYTES + 1)
             .read_to_end(&mut buf)
             .map_err(|e| format!("{name}: {e}"))?;
+        if buf.len() as u64 > MAX_ENTRY_BYTES {
+            return Err(format!("{name}: file is too large"));
+        }
         items.push(build(kind, &name, &buf)?);
     }
-    Ok(sorted(items))
+    sorted(items)
 }
 
 /// Parses a local copy of the guide folder (root contains `docs/json/radarr/...`).
@@ -288,7 +308,7 @@ pub fn parse_dir(root: &Path) -> Result<Vec<Item>, String> {
             items.push(build(kind, &file, &bytes)?);
         }
     }
-    Ok(sorted(items))
+    sorted(items)
 }
 
 #[cfg(test)]
@@ -350,6 +370,17 @@ mod tests {
         assert_eq!(items[0].kind, Kind::CustomFormat);
         let empty = zip_of(&[("Guides-master/README.md", "x")]);
         assert!(parse_archive(&empty).unwrap().is_empty());
+    }
+
+    #[test]
+    fn duplicate_trash_id_is_error() {
+        let cf = r#"{"trash_id":"a","name":"A","specifications":[]}"#;
+        let bytes = zip_of(&[
+            ("Guides-master/docs/json/radarr/cf/a.json", cf),
+            ("Guides-master/docs/json/radarr/cf/b.json", cf),
+        ]);
+        let error = parse_archive(&bytes).unwrap_err();
+        assert!(error.contains("duplicate trash_id a"));
     }
 
     #[test]

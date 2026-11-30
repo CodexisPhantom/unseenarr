@@ -55,11 +55,7 @@ pub async fn find(
 
 /// Makes the table match `items`: adds new rows, updates changed ones and
 /// removes rows the guide dropped, unless they were applied.
-pub async fn sync(
-    db: &DatabaseConnection,
-    _commit: &str,
-    items: Vec<Values>,
-) -> Result<Counts, DbErr> {
+pub async fn sync(db: &DatabaseConnection, items: Vec<Values>) -> Result<Counts, DbErr> {
     let txn = db.begin().await?;
     let mut counts = Counts::default();
     let now = crate::now();
@@ -186,7 +182,7 @@ mod tests {
             value("a", serde_json::json!({"v": 1})),
             value("b", serde_json::json!({"v": 1})),
         ];
-        let first = sync(&db, "c1", items.clone()).await.unwrap();
+        let first = sync(&db, items.clone()).await.unwrap();
         assert_eq!(
             first,
             Counts {
@@ -195,7 +191,7 @@ mod tests {
                 removed: 0
             }
         );
-        let second = sync(&db, "c1", items).await.unwrap();
+        let second = sync(&db, items).await.unwrap();
         assert!(!second.changed());
         assert_eq!(list(&db).await.unwrap().len(), 2);
     }
@@ -203,12 +199,12 @@ mod tests {
     #[tokio::test]
     async fn sync_updates_changed_data() {
         let (db, _dir) = temp_db().await;
-        sync(&db, "c1", vec![value("a", serde_json::json!({"v": 1}))])
+        sync(&db, vec![value("a", serde_json::json!({"v": 1}))])
             .await
             .unwrap();
         let mut next = value("a", serde_json::json!({"v": 2}));
         next.guide_commit = "c2".to_owned();
-        let counts = sync(&db, "c2", vec![next]).await.unwrap();
+        let counts = sync(&db, vec![next]).await.unwrap();
         assert_eq!(
             counts,
             Counts {
@@ -227,7 +223,6 @@ mod tests {
         let (db, _dir) = temp_db().await;
         sync(
             &db,
-            "c1",
             vec![
                 value("a", serde_json::json!({})),
                 value("b", serde_json::json!({})),
@@ -239,7 +234,7 @@ mod tests {
         mark_applied(&db, a.id, true, "h", serde_json::json!({}))
             .await
             .unwrap();
-        let counts = sync(&db, "c2", Vec::new()).await.unwrap();
+        let counts = sync(&db, Vec::new()).await.unwrap();
         assert_eq!(counts.removed, 1);
         let rows = list(&db).await.unwrap();
         assert_eq!(rows.len(), 1);

@@ -91,7 +91,8 @@ Applying is a plan followed by an execution: the plan lists `create`,
 `update` and `skip` changes and is returned unchanged for a dry run. Applying a
 custom format creates or updates it; applying a quality profile creates the
 custom formats it references when they are missing and sets their scores;
-applying a quality size overwrites the listed quality definitions. An applied
+applying a quality size overwrites the listed quality definitions. The custom formats a profile apply creates inherit the
+profile's keep-in-sync flag. An applied
 item can be kept in sync: the task re-applies it when the guide changed, and an
 item whose local copy no longer equals the snapshot taken at apply time is
 reported as `changed_locally` and never overwritten.

@@ -26,6 +26,8 @@ pub const SYNC_TASK: &str = "trash.sync";
 pub const SYNC_INTERVAL_KEY: &str = "trash.sync_interval_hours";
 const ETAG_KEY: &str = "trash.etag";
 const COMMIT_KEY: &str = "trash.commit";
+/// The largest guide archive downloaded.
+const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -359,6 +361,41 @@ fn guide_score_keys(row: &trash_guide_items::Model) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn format_map(
+    guide: &GuideProfile,
+    cf_rows: &HashMap<String, &trash_guide_items::Model>,
+) -> HashMap<String, GuideCustomFormat> {
+    guide
+        .format_items
+        .values()
+        .filter_map(|trash_id| {
+            let item = cf_rows.get(trash_id)?;
+            let format = serde_json::from_value(item.data.clone()).ok()?;
+            Some((trash_id.clone(), format))
+        })
+        .collect()
+}
+
+/// The hash that tells whether the guide changed for this item. A profile
+/// hashes its full snapshot, so a score change in a referenced custom format
+/// counts as a change of the profile.
+async fn guide_hash(state: &AppState, row: &trash_guide_items::Model) -> Result<String, Problem> {
+    if row.kind == trash::QUALITY_PROFILE
+        && let Ok(guide) = serde_json::from_value::<GuideProfile>(row.data.clone())
+    {
+        let rows = db::trash_guides::list(&state.db).await.map_err(failed)?;
+        let cf_rows: HashMap<String, &trash_guide_items::Model> = rows
+            .iter()
+            .filter(|item| item.kind == trash::CUSTOM_FORMAT)
+            .map(|item| (item.trash_id.clone(), item))
+            .collect();
+        if let Ok(snapshot) = guide_profile(&guide, &format_map(&guide, &cf_rows)) {
+            return Ok(trash::hash(&json!(snapshot)));
+        }
+    }
+    Ok(trash::hash(&row.data))
+}
+
 async fn state_of(
     state: &AppState,
     row: &trash_guide_items::Model,
@@ -370,7 +407,7 @@ async fn state_of(
         Some(current) if row.applied_local.as_ref() == Some(&current) => {}
         _ => return Ok("changed_locally"),
     }
-    if row.applied_data_hash.as_deref() != Some(trash::hash(&row.data).as_str()) {
+    if row.applied_data_hash.as_deref() != Some(guide_hash(state, row).await?.as_str()) {
         Ok("update_available")
     } else if row.keep_in_sync {
         Ok("synced")
@@ -539,15 +576,7 @@ async fn plan_profile(
         invalid(planned);
         return Ok(());
     };
-    let formats: HashMap<String, GuideCustomFormat> = guide
-        .format_items
-        .values()
-        .filter_map(|trash_id| {
-            let item = cf_rows.get(trash_id)?;
-            let format = serde_json::from_value(item.data.clone()).ok()?;
-            Some((trash_id.clone(), format))
-        })
-        .collect();
+    let formats = format_map(&guide, cf_rows);
     let Ok(mut snapshot) = guide_profile(&guide, &formats) else {
         invalid(planned);
         return Ok(());
@@ -580,6 +609,9 @@ async fn plan_profile(
             return Ok(());
         }
     }
+
+    // Taken before the retain: it must equal `guide_hash`.
+    let full_hash = trash::hash(&json!(snapshot));
 
     // Create the referenced custom formats that are missing.
     let mut exists = HashSet::new();
@@ -622,18 +654,20 @@ async fn plan_profile(
         }
         let current = local_profile(state, local, &keys).await?;
         if current == snapshot {
-            planned.push(plan(
+            let mut item = plan(
                 row,
                 keep,
                 "skip",
                 Some("unchanged"),
                 Operation::None,
                 Some(json!(current)),
-            ));
+            );
+            item.data_hash = full_hash;
+            planned.push(item);
             return Ok(());
         }
     }
-    planned.push(plan(
+    let mut item = plan(
         row,
         keep,
         if by_trash_id.is_some() {
@@ -657,7 +691,9 @@ async fn plan_profile(
             },
         },
         None,
-    ));
+    );
+    item.data_hash = full_hash;
+    planned.push(item);
     Ok(())
 }
 
@@ -953,7 +989,12 @@ pub async fn apply(
     let planned = plan_items(&state, &body.items).await?;
     let changes: Vec<AppliedChange> = planned.iter().map(|p| p.change.clone()).collect();
     if !body.dry_run {
-        execute(&state, planned).await?;
+        if let Err(problem) = execute(&state, planned).await {
+            let event = Event::new("trash_guide.apply_failed")
+                .data(json!({ "items": body.items, "changes": changes, "code": problem.code }));
+            record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+            return Err(problem);
+        }
         let event = Event::new("trash_guide.applied")
             .data(json!({ "items": body.items, "changes": changes }));
         record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
@@ -1030,6 +1071,9 @@ pub(crate) async fn run_sync(state: &AppState) -> Result<SyncResult, Problem> {
         .and_then(Value::as_str)
         .ok_or_else(|| unavailable("the commit has no sha"))?
         .to_owned();
+    if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(unavailable("the commit sha is invalid"));
+    }
 
     let empty = db::trash_guides::list(&state.db)
         .await
@@ -1048,7 +1092,7 @@ pub(crate) async fn run_sync(state: &AppState) -> Result<SyncResult, Problem> {
         "{}/{commit}",
         state.trash_source.archive.trim_end_matches('/')
     );
-    let response = state
+    let mut response = state
         .http
         .get(&url)
         .map_err(unavailable)?
@@ -1059,10 +1103,22 @@ pub(crate) async fn run_sync(state: &AppState) -> Result<SyncResult, Problem> {
     if !response.status().is_success() {
         return Err(unavailable(format!("archive: {}", response.status())));
     }
-    let bytes = response.bytes().await.map_err(unavailable)?;
-    let items = trash::parse_archive(&bytes).map_err(failed)?;
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_ARCHIVE_BYTES)
+    {
+        return Err(unavailable("the guide archive is too large"));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(unavailable)? {
+        if (bytes.len() + chunk.len()) as u64 > MAX_ARCHIVE_BYTES {
+            return Err(unavailable("the guide archive is too large"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let items = trash::parse_archive(&bytes).map_err(unavailable)?;
     if items.is_empty() {
-        return Err(failed("the guide archive holds no items"));
+        return Err(unavailable("the guide archive holds no items"));
     }
     let values = items
         .into_iter()
@@ -1075,7 +1131,7 @@ pub(crate) async fn run_sync(state: &AppState) -> Result<SyncResult, Problem> {
             guide_commit: commit.clone(),
         })
         .collect();
-    let counts = db::trash_guides::sync(&state.db, &commit, values)
+    let counts = db::trash_guides::sync(&state.db, values)
         .await
         .map_err(failed)?;
     if let Some(etag) = &new_etag {

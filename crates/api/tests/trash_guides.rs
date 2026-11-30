@@ -237,7 +237,13 @@ async fn get(app: &App, path: &str) -> Value {
 
 async fn synced_app() -> (App, MockServer) {
     let server = MockServer::start().await;
-    mount_guide(&server, "c1", "\"v1\"", zip_fixture(&[])).await;
+    mount_guide(
+        &server,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "\"v1\"",
+        zip_fixture(&[]),
+    )
+    .await;
     let app = App::new(source(&server)).await;
     sync(&app).await;
     (app, server)
@@ -258,7 +264,13 @@ fn state_of(items: &Value, trash_id: &str) -> String {
 #[tokio::test]
 async fn sync_stores_every_item_and_a_second_sync_changes_nothing() {
     let server = MockServer::start().await;
-    mount_guide(&server, "c1", "\"v1\"", zip_fixture(&[])).await;
+    mount_guide(
+        &server,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "\"v1\"",
+        zip_fixture(&[]),
+    )
+    .await;
     let app = App::new(source(&server)).await;
 
     let first = sync(&app).await;
@@ -401,7 +413,13 @@ async fn a_guide_update_changes_a_synced_format_and_the_sync_lists_it() {
     })
     .to_string();
     let archive = zip_fixture(&[("docs/json/radarr/cf/hdr.json", updated.as_bytes())]);
-    mount_guide(&server, "c2", "\"v2\"", archive).await;
+    mount_guide(
+        &server,
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "\"v2\"",
+        archive,
+    )
+    .await;
 
     let result = sync(&app).await;
     assert_eq!(result["changed"], true);
