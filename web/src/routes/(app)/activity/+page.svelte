@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
-	import { createQuery } from '@tanstack/svelte-query';
+	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
 	import NoAccess from '#lib/components/no-access.svelte';
 	import QueueRemoveDialog from '#lib/components/queue-remove-dialog.svelte';
@@ -11,6 +11,7 @@
 	import {
 		formatEta,
 		formatSpeed,
+		failureReasonLabel,
 		progressPercent,
 		stateBadgeVariant,
 		stateLabel,
@@ -29,6 +30,20 @@
 			const { data, error } = await api.GET('/api/v1/queue');
 			if (!data) throw new Error(error?.detail ?? 'The activity queue could not be loaded.');
 			return data;
+		}
+	}));
+
+	const queryClient = useQueryClient();
+	const retry = createMutation(() => ({
+		mutationFn: async (item: QueueItem) => {
+			const { data, error } = await api.POST('/api/v1/queue/{id}/retry', {
+				params: { path: { id: item.id } }
+			});
+			if (!data) throw new Error(error?.detail ?? 'The import could not be retried.');
+			return data;
+		},
+		onSuccess: async () => {
+			await queryClient.invalidateQueries({ queryKey: ['queue'] });
 		}
 	}));
 
@@ -58,6 +73,10 @@
 			{/if}
 		</h1>
 	</div>
+
+	{#if retry.isError}
+		<p role="alert" class="mt-4 text-destructive">{retry.error.message}</p>
+	{/if}
 
 	{#if queue.isPending}
 		<p class="mt-4 text-muted-foreground">Loading…</p>
@@ -131,10 +150,29 @@
 									{item.error}
 								</p>
 							{/if}
+							{#if item.failureReason}
+								<p class="mt-1 max-w-xs text-xs text-muted-foreground">
+									{failureReasonLabel(item.failureReason)}
+								</p>
+							{/if}
 						</Table.Cell>
 						{#if manage}
 							<Table.Cell class="text-end">
-								<Button variant="outline" size="sm" onclick={() => openRemove(item)}>Remove</Button>
+								<div class="flex items-center justify-end gap-2">
+									{#if item.state === 'importFailed'}
+										<Button
+											variant="outline"
+											size="sm"
+											disabled={retry.isPending}
+											onclick={() => retry.mutate(item)}
+										>
+											Retry
+										</Button>
+									{/if}
+									<Button variant="outline" size="sm" onclick={() => openRemove(item)}>
+										Remove
+									</Button>
+								</div>
 							</Table.Cell>
 						{/if}
 					</Table.Row>

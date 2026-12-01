@@ -219,11 +219,11 @@ impl App {
             &self.state.db,
             NewMovie {
                 metadata: Metadata {
-                    tmdb_id: 604,
+                    tmdb_id: 900_000 + folder.id,
                     imdb_id: None,
-                    title: "The Matrix Reloaded".into(),
+                    title: format!("The Matrix Reloaded {}", folder.id),
                     original_title: None,
-                    sort_title: "matrix reloaded".into(),
+                    sort_title: format!("matrix reloaded {}", folder.id),
                     year: 2003,
                     overview: None,
                     runtime: Some(138),
@@ -666,4 +666,133 @@ fn every_failure_reason_has_a_code_and_a_readable_message() {
         "pathMissing"
     );
     assert_eq!(FailureReason::of("something else").code(), "other");
+}
+
+#[tokio::test]
+async fn match_points_a_failed_download_at_another_movie_and_imports_it() {
+    let app = App::new().await;
+    let wrong = tempfile::tempdir().unwrap();
+    let right = tempfile::tempdir().unwrap();
+    let (wrong_movie, wrong_profile) = app.seed_movie_in(&wrong.path().to_string_lossy()).await;
+    let (right_movie, _) = app.seed_movie_in(&right.path().to_string_lossy()).await;
+    let source = wrong.path().join("Some.Other.Movie.2019.1080p.mkv");
+    let download = db::downloads::create(
+        &app.state.db,
+        NewDownload {
+            movie_id: wrong_movie,
+            movie_profile_id: Some(wrong_profile),
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "wrong-match".into(),
+            release_title: "Some.Other.Movie.2019.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 5,
+            state: "completed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::downloads::set_content_path(&app.state.db, download.id, &source.to_string_lossy())
+        .await
+        .unwrap();
+
+    let summary = api::importer::run_pending(&app.state).await;
+    assert_eq!((summary.imported, summary.failed), (0, 1));
+    std::fs::write(&source, b"movie").unwrap();
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/queue/{}/match", download.id),
+            Some(json!({ "movieId": right_movie })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["state"], "imported", "{reply}");
+
+    let after = db::downloads::find(&app.state.db, download.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.movie_id, Some(right_movie));
+
+    let (status, queue) = app.owner(Method::GET, "/api/v1/queue", None).await;
+    assert_eq!(status, StatusCode::OK, "{queue}");
+    assert!(
+        !queue
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == download.id),
+        "the imported download leaves the queue: {queue}"
+    );
+}
+
+#[tokio::test]
+async fn match_needs_queue_manage() {
+    let app = App::new().await;
+    let movie_id = app.seed_movie().await;
+    let download = db::downloads::create(
+        &app.state.db,
+        NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "failed-import".into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 1,
+            state: "importFailed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let reader = app.member("reader@example.com", &["queue:read"]).await;
+
+    let (status, _, body) = app
+        .send(
+            Method::POST,
+            &format!("/api/v1/queue/{}/match", download.id),
+            Some(&reader),
+            Some(json!({ "movieId": movie_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["requiredPermission"], "queue:manage");
+}
+
+#[tokio::test]
+async fn match_refuses_a_download_that_did_not_fail_to_import() {
+    let app = App::new().await;
+    let movie_id = app.seed_movie().await;
+    let download = db::downloads::create(
+        &app.state.db,
+        NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "still-downloading".into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 10_000_000_000,
+            state: "downloading".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let (status, body) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/queue/{}/match", download.id),
+            Some(json!({ "movieId": movie_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "not_import_failed");
 }

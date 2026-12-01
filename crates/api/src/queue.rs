@@ -437,6 +437,18 @@ pub async fn retry_queue_item(
         .data(json!({ "releaseTitle": download.release_title }));
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
 
+    rerun_import(&state, &download, &movie.model.title, library_id).await
+}
+
+/// Advances a failed import back to `importing` and runs it again. Shared by
+/// the retry and the manual match endpoints so both record the same outcome.
+async fn rerun_import(
+    state: &AppState,
+    download: &db::entities::downloads::Model,
+    movie_title: &str,
+    library_id: i32,
+) -> Result<Json<RetryResult>, Problem> {
+    let id = download.id;
     // `ImportFailed -> Importing` is the only step the state machine allows
     // here; the import ends in `Imported` or `ImportFailed` again.
     let Some((before, _)) = db::downloads::advance(
@@ -455,15 +467,8 @@ pub async fn retry_queue_item(
     };
     state.publish_download_state_changed_in_library(id, &before.state, "importing", library_id);
 
-    let plan = crate::importer::Plan::load(&state).await;
-    crate::importer::attempt(
-        &state,
-        &plan,
-        &download,
-        &movie.model.title,
-        Some(library_id),
-    )
-    .await;
+    let plan = crate::importer::Plan::load(state).await;
+    crate::importer::attempt(state, &plan, download, movie_title, Some(library_id)).await;
 
     let after = db::downloads::find(&state.db, id)
         .await
@@ -480,4 +485,95 @@ pub async fn retry_queue_item(
         error: after.error,
         failure_reason,
     }))
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchQueueItem {
+    /// Movie the download's files belong to.
+    pub movie_id: i32,
+}
+
+/// Points a failed download at another movie and retries the import. Only
+/// `importFailed` rows can be matched.
+#[utoipa::path(
+    post,
+    path = "/api/v1/queue/{id}/match",
+    tag = "queue",
+    params(
+        ("id" = i32, Path, description = "Download id"),
+    ),
+    request_body = MatchQueueItem,
+    responses(
+        (status = 200, description = "The import ran again", body = RetryResult),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such download or movie", body = Problem),
+        (status = 409, description = "The download is not in `importFailed`", body = Problem),
+    )
+)]
+pub async fn match_queue_item(
+    caller: Require<QueueManage>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Path(id): Path<i32>,
+    Json(body): Json<MatchQueueItem>,
+) -> Result<Json<RetryResult>, Problem> {
+    let download = db::downloads::find(&state.db, id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)?;
+    if download.state != "importFailed" {
+        return Err(Problem::conflict(
+            "not_import_failed",
+            "Only a download whose import failed can be matched",
+        ));
+    }
+    let current_movie_id = download.movie_id.ok_or_else(Problem::not_found)?;
+    let current = db::movies::find(&state.db, current_movie_id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)?;
+    ensure_root_folder_access(
+        &state,
+        &caller,
+        Permission::QueueManage,
+        current.model.root_folder_id,
+    )
+    .await?;
+    let movie = db::movies::find(&state.db, body.movie_id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)?;
+    let library_id = ensure_root_folder_access(
+        &state,
+        &caller,
+        Permission::QueueManage,
+        movie.model.root_folder_id,
+    )
+    .await?;
+    let Some(profile_id) = movie.profiles.first().map(|profile| profile.id) else {
+        return Err(Problem::conflict(
+            "no_profile",
+            "The movie has no quality profile",
+        ));
+    };
+
+    db::downloads::set_movie(&state.db, id, movie.model.id, profile_id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)?;
+    let event = Event::new("queue.matched")
+        .target("download", id)
+        .data(json!({
+            "releaseTitle": download.release_title,
+            "fromMovieId": current_movie_id,
+            "movieId": movie.model.id,
+        }));
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+
+    let matched = db::downloads::find(&state.db, id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)?;
+    rerun_import(&state, &matched, &movie.model.title, library_id).await
 }

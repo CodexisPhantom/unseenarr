@@ -1190,6 +1190,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/queue/{id}/match": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Points a failed download at another movie and retries the import. Only
+         *     `importFailed` rows can be matched.
+         */
+        post: operations["match_queue_item"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/queue/{id}/retry": {
         parameters: {
             query?: never;
@@ -2862,6 +2882,10 @@ export interface components {
             minUpgradeFormatScore?: number | null;
             name?: string | null;
             upgradeAllowed?: boolean | null;
+        };
+        MatchQueueItem: {
+            /** Format: int32 */
+            movieId: number;
         };
         QueueItem: {
             /** Format: int32 */
@@ -7129,6 +7153,60 @@ export interface operations {
             };
             /** @description Permission denied */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    match_queue_item: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Download id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MatchQueueItem"];
+            };
+        };
+        responses: {
+            /** @description The import ran again */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RetryResult"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such download or movie */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The download is not in `importFailed` */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

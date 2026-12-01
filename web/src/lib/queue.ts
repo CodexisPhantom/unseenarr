@@ -99,6 +99,20 @@ export function patchQueueProgress(
 	return changed ? next : [...items];
 }
 
+const FAILURE_REASON_LABELS: Record<string, string> = {
+	pathMissing: 'The download’s source path is missing',
+	diskFull: 'Not enough free space to import the download',
+	collision: 'Another file already exists at the target path',
+	noVideo: 'The download holds no movie video file',
+	other: 'The import failed'
+};
+
+/** Readable text for a stored import failure reason code, or null when none. */
+export function failureReasonLabel(reason: string | null | undefined): string | null {
+	if (!reason) return null;
+	return FAILURE_REASON_LABELS[reason] ?? FAILURE_REASON_LABELS.other;
+}
+
 /** Active downloads belonging to a single movie. */
 export function downloadsForMovie(items: readonly QueueItem[], movieId: number): QueueItem[] {
 	return items.filter((item) => item.movieId === movieId);

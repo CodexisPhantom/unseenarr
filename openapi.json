@@ -4299,8 +4299,8 @@
             }
           }
         },
-        "x-owner-only": true,
-        "x-permission": "authenticated"
+        "x-permission": "authenticated",
+        "x-owner-only": true
       }
     },
     "/api/v1/permissions": {
@@ -4841,6 +4841,80 @@
           },
           "502": {
             "description": "The download client refused or failed the delete",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "queue:manage"
+      }
+    },
+    "/api/v1/queue/{id}/match": {
+      "post": {
+        "tags": [
+          "queue"
+        ],
+        "summary": "Points a failed download at another movie and retries the import. Only\n`importFailed` rows can be matched.",
+        "operationId": "match_queue_item",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Download id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MatchQueueItem"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The import ran again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetryResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such download or movie",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The download is not in `importFailed`",
             "content": {
               "application/json": {
                 "schema": {
@@ -8962,6 +9036,19 @@
             "format": "int32",
             "description": "Configured log retention window in days (`logs.retention_days`).",
             "minimum": 0
+          }
+        }
+      },
+      "MatchQueueItem": {
+        "type": "object",
+        "required": [
+          "movieId"
+        ],
+        "properties": {
+          "movieId": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Movie the download's files belong to."
           }
         }
       },

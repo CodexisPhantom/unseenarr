@@ -670,6 +670,7 @@ pub fn routes() -> ApiRouter {
             Permission::QueueManage,
             routes!(queue::remove_queue_item, queue::retry_queue_item),
         )
+        .require(Permission::QueueManage, routes!(queue::match_queue_item))
 }
 
 /// Every Radarr v3 compatibility route, registered once with its permission.

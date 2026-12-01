@@ -149,6 +149,25 @@ pub async fn list_active(db: &DatabaseConnection) -> Result<Vec<QueuedDownload>,
         .collect())
 }
 
+/// Points a download at another movie and one of its profiles. The caller
+/// decides when a download may be reassigned. `show_id` is cleared so the
+/// one-of movie/show constraint still holds.
+pub async fn set_movie(
+    db: &DatabaseConnection,
+    id: i32,
+    movie_id: i32,
+    movie_profile_id: i32,
+) -> Result<Option<downloads::Model>, DbErr> {
+    let Some(existing) = downloads::Entity::find_by_id(id).one(db).await? else {
+        return Ok(None);
+    };
+    let mut active: downloads::ActiveModel = existing.into();
+    active.movie_id = Set(Some(movie_id));
+    active.show_id = Set(None);
+    active.movie_profile_id = Set(Some(movie_profile_id));
+    Ok(Some(active.update(db).await?))
+}
+
 /// Marks a download as `removed` and optionally adds its release to `blocklist`
 /// in one transaction. Returns the previous model, or `None` if not found or
 /// already in a final state.
