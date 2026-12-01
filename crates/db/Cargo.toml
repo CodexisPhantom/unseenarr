@@ -21,6 +21,7 @@ tempfile.workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 tokio.workspace = true
+wiremock = { workspace = true }
 
 [lints]
 workspace = true

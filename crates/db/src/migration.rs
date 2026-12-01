@@ -31,6 +31,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0020ProwlarrImportSources),
             Box::new(M0021DownloadContentPath),
             Box::new(M0022ScheduledTasks),
+            Box::new(M0023IndexerRssLastSeen),
         ]
     }
 }
@@ -1209,6 +1210,32 @@ impl MigrationTrait for M0022ScheduledTasks {
         manager
             .get_connection()
             .execute_unprepared(M0022_UP)
+            .await?;
+        Ok(())
+    }
+}
+
+struct M0023IndexerRssLastSeen;
+
+impl MigrationName for M0023IndexerRssLastSeen {
+    fn name(&self) -> &str {
+        "m0023_indexer_rss_last_seen"
+    }
+}
+
+/// The newest item of an indexer's RSS feed, so the next sync sees only newer
+/// items (issue #68).
+const M0023_UP: &str = r#"
+ALTER TABLE indexers ADD COLUMN rss_last_seen_guid text;
+ALTER TABLE indexers ADD COLUMN rss_last_seen_at text;
+"#;
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0023IndexerRssLastSeen {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .get_connection()
+            .execute_unprepared(M0023_UP)
             .await?;
         Ok(())
     }

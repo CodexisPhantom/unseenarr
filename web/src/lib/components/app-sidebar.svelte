@@ -1,5 +1,6 @@
 <script lang="ts">
 	import ActivityIcon from '@lucide/svelte/icons/activity';
+	import ClockIcon from '@lucide/svelte/icons/clock';
 	import FileCodeIcon from '@lucide/svelte/icons/file-code';
 	import ImportIcon from '@lucide/svelte/icons/folder-input';
 	import LayersIcon from '@lucide/svelte/icons/layers';
@@ -34,7 +35,8 @@
 		'settings/indexers': SearchIcon,
 		users: UsersIcon,
 		roles: ShieldIcon,
-		system: ServerIcon
+		system: ServerIcon,
+		'system/tasks': ClockIcon
 	} as const;
 
 	// Presentation only: hidden entries still answer 403 from the API.
