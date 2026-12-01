@@ -66,6 +66,7 @@
 			<p class="mt-4 text-destructive" role="alert">{run.error.message}</p>
 		{/if}
 		<Table.Root class="mt-4">
+			<Table.Caption class="sr-only">Scheduled tasks</Table.Caption>
 			<Table.Header>
 				<Table.Row>
 					<Table.Head>Task</Table.Head>
