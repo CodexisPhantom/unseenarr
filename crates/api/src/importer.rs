@@ -269,8 +269,22 @@ pub async fn run_pending(state: &AppState) -> Summary {
                 {
                     Ok(Some((_, after))) => {
                         publish_state(state, row.download.id, &before, &after.state, library_id);
+                        crate::notifications::notify(
+                            state,
+                            "imported",
+                            serde_json::json!({
+                                "movieId": outcome.movie_id,
+                                "movieTitle": row.movie_title,
+                                "downloadId": row.download.id,
+                                "releaseTitle": row.download.release_title,
+                                "hardlinked": outcome.hardlinked,
+                            }),
+                        )
+                        .await;
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        tracing::warn!(download = row.download.id, "could not finish import");
+                    }
                     Err(error) => {
                         tracing::warn!(download = row.download.id, %error, "could not finish import");
                     }
@@ -289,18 +303,6 @@ pub async fn run_pending(state: &AppState) -> Summary {
                     already = outcome.already,
                     "download imported"
                 );
-                crate::notifications::notify(
-                    state,
-                    "imported",
-                    serde_json::json!({
-                        "movieId": outcome.movie_id,
-                        "movieTitle": row.movie_title,
-                        "downloadId": row.download.id,
-                        "releaseTitle": row.download.release_title,
-                        "hardlinked": outcome.hardlinked,
-                    }),
-                )
-                .await;
                 summary.imported += 1;
             }
             Err(error) => {
