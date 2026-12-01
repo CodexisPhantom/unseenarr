@@ -977,6 +977,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/movies/{id}/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Searches the missing profiles of one movie now. */
+        post: operations["search_movie_now"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/movies/{id}/subtitles": {
         parameters: {
             query?: never;
@@ -2532,6 +2549,8 @@ export interface components {
             qualityProfileIds: number[];
             /** Format: int32 */
             rootFolderId: number;
+            /** @description Search for the movie at once after adding it. Default `false`. */
+            searchOnAdd?: boolean;
             tags?: number[];
             /** Format: int32 */
             tmdbId: number;
@@ -3086,6 +3105,19 @@ export interface components {
              */
             libraryIds?: number[] | null;
             permission: components["schemas"]["Permission"];
+        };
+        /** @description What one search did. */
+        SearchSummary: {
+            /**
+             * Format: int32
+             * @description Releases sent to a download client.
+             */
+            grabbed: number;
+            /**
+             * Format: int32
+             * @description Wanted items searched.
+             */
+            searched: number;
         };
         SetupRequest: {
             email: string;
@@ -6506,6 +6538,47 @@ export interface operations {
             };
             /** @description Invalid profileId */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    search_movie_now: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Movie id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description How many profiles were searched and grabbed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SearchSummary"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such movie */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

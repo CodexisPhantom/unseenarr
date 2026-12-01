@@ -389,7 +389,21 @@ pub async fn search_movie(
     )
     .await?;
 
-    let scoring_input = scoring_input(&state, &movie, params.profile_id).await?;
+    let result = search_movie_profile(state, movie, params.profile_id).await?;
+    Ok(Json(result))
+}
+
+/// Queries all enabled indexers in parallel for releases of one movie profile
+/// (the given one, else the primary), parses and scores each result, and
+/// caches the results so a grab can reference them by id.
+///
+/// The caller checks access; the scheduler uses this too.
+pub(crate) async fn search_movie_profile(
+    state: AppState,
+    movie: db::movies::Movie,
+    profile_id: Option<i32>,
+) -> Result<MovieReleases, Problem> {
+    let scoring_input = scoring_input(&state, &movie, profile_id).await?;
 
     let enabled_indexers: Vec<_> = db::indexers::list(&state.db)
         .await
@@ -733,11 +747,11 @@ pub async fn search_movie(
 
     state.search_cache.insert_batch(cache_entries);
 
-    Ok(Json(MovieReleases {
+    Ok(MovieReleases {
         movie_id: movie.model.id,
         movie_profile_id: scoring_input.movie_profile_id,
         quality_profile_id: scoring_input.quality_profile_id,
         releases,
         indexer_errors,
-    }))
+    })
 }

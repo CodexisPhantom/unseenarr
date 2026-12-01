@@ -99,10 +99,17 @@ pub async fn grab_release(
         movie.model.root_folder_id,
     )
     .await?;
-    let grabbed = send_to_client(&state, &release).await?;
+    grab_cached(&state, &body.id).await.map(Json)
+}
+
+/// Grabs a cached release without an HTTP caller: the scheduler and the
+/// per-movie search use it. The id is consumed on success.
+pub(crate) async fn grab_cached(state: &AppState, id: &str) -> Result<Grabbed, Problem> {
+    let release = state.search_cache.get(id).ok_or_else(Problem::not_found)?;
+    let grabbed = send_to_client(state, &release).await?;
     // The grab is recorded, so the id is spent: only now is it dropped.
-    let _ = state.search_cache.remove(&body.id);
-    Ok(Json(grabbed))
+    let _ = state.search_cache.remove(id);
+    Ok(grabbed)
 }
 
 /// Sends an accepted cached release of a movie to the download client that

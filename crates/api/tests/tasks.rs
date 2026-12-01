@@ -263,20 +263,23 @@ async fn the_built_in_tasks_are_registered() {
             "subtitles.search",
             "backups.create",
             "notifications.deliver",
-            "trash.sync"
+            "trash.sync",
+            "movies.missing_search"
         ]
     );
     let rows = db::tasks::list(&state.db).await.unwrap();
-    assert_eq!(rows.len(), 7);
+    assert_eq!(rows.len(), 8);
     assert_eq!(rows[0].name, "backups.create");
     assert_eq!(rows[1].name, "downloads.poll");
     assert_eq!(rows[2].name, "metadata.refresh");
-    assert_eq!(rows[3].name, "notifications.deliver");
-    assert_eq!(rows[4].name, "rss.sync");
-    assert_eq!(rows[5].name, "subtitles.search");
-    assert_eq!(rows[6].name, "trash.sync");
+    assert_eq!(rows[3].name, "movies.missing_search");
+    assert_eq!(rows[4].name, "notifications.deliver");
+    assert_eq!(rows[5].name, "rss.sync");
+    assert_eq!(rows[6].name, "subtitles.search");
+    assert_eq!(rows[7].name, "trash.sync");
     assert!(rows[0].interval_seconds >= 3600);
     assert!(rows[2].interval_seconds >= 3600);
-    assert_eq!(rows[4].interval_seconds, 1800);
-    assert!(rows[6].interval_seconds >= 3600);
+    assert!(rows[3].interval_seconds >= 3600);
+    assert_eq!(rows[5].interval_seconds, 1800);
+    assert!(rows[7].interval_seconds >= 3600);
 }

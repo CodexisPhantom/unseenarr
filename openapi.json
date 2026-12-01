@@ -4075,6 +4075,60 @@
         "x-permission": "search:run"
       }
     },
+    "/api/v1/movies/{id}/search": {
+      "post": {
+        "tags": [
+          "movies"
+        ],
+        "summary": "Searches the missing profiles of one movie now.",
+        "operationId": "search_movie_now",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Movie id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "How many profiles were searched and grabbed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SearchSummary"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such movie",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "search:run"
+      }
+    },
     "/api/v1/movies/{id}/subtitles": {
       "get": {
         "tags": [
@@ -9769,6 +9823,10 @@
             "type": "integer",
             "format": "int32"
           },
+          "searchOnAdd": {
+            "type": "boolean",
+            "description": "Search for the movie at once after adding it. Default `false`."
+          },
           "tags": {
             "type": "array",
             "items": {
@@ -11356,6 +11414,28 @@
           },
           "permission": {
             "$ref": "#/components/schemas/Permission"
+          }
+        }
+      },
+      "SearchSummary": {
+        "type": "object",
+        "description": "What one search did.",
+        "required": [
+          "searched",
+          "grabbed"
+        ],
+        "properties": {
+          "grabbed": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Releases sent to a download client.",
+            "minimum": 0
+          },
+          "searched": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Wanted items searched.",
+            "minimum": 0
           }
         }
       },

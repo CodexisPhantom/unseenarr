@@ -526,6 +526,11 @@ fn app_router_passes_route_coverage() {
             ),
             profiles(
                 Method::POST,
+                "/api/v1/movies/{id}/search",
+                Permission::SearchRun
+            ),
+            profiles(
+                Method::POST,
                 "/api/v1/releases/grab",
                 Permission::ReleaseGrab
             ),
