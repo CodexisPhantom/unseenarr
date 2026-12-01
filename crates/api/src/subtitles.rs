@@ -830,6 +830,10 @@ pub(crate) async fn provider(state: &AppState) -> Result<OpenSubtitlesClient, St
     .with_quota(stored_quota(state).await))
 }
 
+/// One fetch at a time. Two overlapping fetches would each start from the same
+/// stored quota, spend it twice and write the same temporary file.
+static FETCH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// What one fetch did.
 #[derive(Debug, Default)]
 pub struct Fetch {
@@ -841,6 +845,7 @@ pub struct Fetch {
 /// after an import. Stops when the quota is used up or the provider refuses
 /// the credentials.
 pub async fn fetch_movie(state: &AppState, movie_id: i32) -> Result<Fetch, String> {
+    let _running = FETCH_LOCK.lock().await;
     let wanted = db::subtitles::wanted(&state.db)
         .await
         .map_err(|error| format!("could not list wanted subtitles: {error}"))?
@@ -853,6 +858,7 @@ pub async fn fetch_movie(state: &AppState, movie_id: i32) -> Result<Fetch, Strin
 /// Searches and downloads every wanted subtitle. Used by the schedule. Stops
 /// when the quota is used up or the provider refuses the credentials.
 pub async fn fetch_wanted(state: &AppState) -> Result<Fetch, String> {
+    let _running = FETCH_LOCK.lock().await;
     let wanted = db::subtitles::wanted(&state.db)
         .await
         .map_err(|error| format!("could not list wanted subtitles: {error}"))?;
@@ -870,17 +876,24 @@ async fn fetch(state: &AppState, wanted: Vec<db::subtitles::Wanted>) -> Result<F
     let mut hashes: HashMap<i32, Option<String>> = HashMap::new();
     let mut first_error: Option<String> = None;
     for item in wanted {
-        let video = video_path(state, &item).await?;
+        let Some(video) = video_path(state, &item).await? else {
+            continue;
+        };
+        if !tokio::fs::try_exists(&video).await.unwrap_or(false) {
+            tracing::warn!(
+                movie = item.movie.id,
+                file = %item.file.relative_path,
+                "skipping subtitles, the video file is missing"
+            );
+            continue;
+        }
         let hash = match hashes.get(&item.file.id) {
             Some(hash) => hash.clone(),
             None => {
-                let computed = match video.clone() {
-                    Some(path) => tokio::task::spawn_blocking(move || hash_file(&path))
-                        .await
-                        .map_err(|error| error.to_string())?
-                        .map_err(|error| error.to_string())?,
-                    None => None,
-                };
+                let computed = tokio::task::spawn_blocking(move || hash_file(&video))
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .map_err(|error| error.to_string())?;
                 hashes.insert(item.file.id, computed.clone());
                 computed
             }
@@ -978,6 +991,7 @@ async fn fetch(state: &AppState, wanted: Vec<db::subtitles::Wanted>) -> Result<F
             continue;
         };
         let bytes = downloaded.bytes;
+        let written_path = target.clone();
         let written = tokio::task::spawn_blocking(move || write_subtitle(&target, &bytes))
             .await
             .map_err(|error| error.to_string())?
@@ -997,8 +1011,16 @@ async fn fetch(state: &AppState, wanted: Vec<db::subtitles::Wanted>) -> Result<F
                 score,
             },
         )
-        .await
-        .map_err(|error| format!("could not record the subtitle: {error}"))?;
+        .await;
+        let recorded = match recorded {
+            Ok(recorded) => recorded,
+            Err(error) => {
+                if let Err(remove) = tokio::fs::remove_file(&written_path).await {
+                    tracing::warn!(%remove, "could not remove a subtitle that has no row");
+                }
+                return Err(format!("could not record the subtitle: {error}"));
+            }
+        };
         if recorded {
             summary.downloaded += 1;
         }
