@@ -139,26 +139,46 @@ impl Scheduler {
                 let movies = db::movies::list(&state.db)
                     .await
                     .map_err(|error| error.to_string())?;
-                if movies.is_empty() {
+                let shows = db::shows::list_continuing(&state.db)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if movies.is_empty() && shows.is_empty() {
                     return Ok(None);
                 }
-                let provider = crate::tmdb::client(&state)
-                    .await
-                    .map_err(|problem| problem.title)?;
                 let mut failed = 0usize;
                 let mut first_error = None;
-                for movie in movies {
-                    if let Err(error) =
-                        db::movies::refresh(&state.db, provider.as_ref(), movie.model.id).await
-                    {
-                        failed += 1;
-                        if first_error.is_none() {
-                            first_error = Some(format!("{error:?}"));
+                if !movies.is_empty() {
+                    let provider = crate::tmdb::client(&state)
+                        .await
+                        .map_err(|problem| problem.title)?;
+                    for movie in movies {
+                        if let Err(error) =
+                            db::movies::refresh(&state.db, provider.as_ref(), movie.model.id).await
+                        {
+                            failed += 1;
+                            if first_error.is_none() {
+                                first_error = Some(format!("{error:?}"));
+                            }
+                        }
+                    }
+                }
+                if !shows.is_empty() {
+                    let provider = crate::tmdb::tv_client(&state)
+                        .await
+                        .map_err(|problem| problem.title)?;
+                    for show in shows {
+                        if let Err(error) =
+                            db::shows::refresh(&state.db, provider.as_ref(), show.id).await
+                        {
+                            failed += 1;
+                            if first_error.is_none() {
+                                first_error = Some(format!("{error:?}"));
+                            }
                         }
                     }
                 }
                 match first_error {
-                    Some(error) => Err(format!("{failed} movie(s) failed to refresh: {error}")),
+                    Some(error) => Err(format!("{failed} item(s) failed to refresh: {error}")),
                     None => Ok(None),
                 }
             })

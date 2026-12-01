@@ -452,6 +452,7 @@ pub fn routes() -> ApiRouter {
         )
         .require(Permission::ImportRun, routes!(import_sources::run_source))
         .require(Permission::LibraryAdd, routes!(lookup::lookup))
+        .require(Permission::LibraryAdd, routes!(lookup::lookup_shows))
         .require(Permission::LibraryRead, routes!(movies::list_movies))
         .require(Permission::LibraryAdd, routes!(movies::create_movie))
         .require(Permission::LibraryRead, routes!(movies::get_movie))

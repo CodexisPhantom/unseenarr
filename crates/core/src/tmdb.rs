@@ -13,8 +13,9 @@ use serde::de::DeserializeOwned;
 
 use crate::http::OutboundClient;
 use crate::metadata::{
-    Collection, CollectionRef, MetadataError, MetadataProvider, MovieDetails, MovieSummary,
-    ReleaseDate, ReleaseKind,
+    Collection, CollectionRef, EpisodeDetails, MetadataError, MetadataProvider, MovieDetails,
+    MovieSummary, ReleaseDate, ReleaseKind, SeasonDetails, SeasonSummary, ShowDetails, ShowSummary,
+    TvMetadataProvider,
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://api.themoviedb.org";
@@ -318,6 +319,212 @@ impl MetadataProvider for TmdbClient {
     }
 }
 
+/// TMDB sends "" for an unknown date or id.
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.filter(|value| !value.is_empty())
+}
+
+#[derive(Deserialize)]
+struct RawShow {
+    id: i32,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    original_name: String,
+    #[serde(default)]
+    overview: Option<String>,
+    #[serde(default)]
+    first_air_date: Option<String>,
+    #[serde(default)]
+    poster_path: Option<String>,
+}
+
+impl From<RawShow> for ShowSummary {
+    fn from(raw: RawShow) -> Self {
+        Self {
+            tmdb_id: raw.id,
+            title: raw.name,
+            original_title: raw.original_name,
+            overview: raw.overview.unwrap_or_default(),
+            first_air_date: non_empty(raw.first_air_date),
+            poster_path: raw.poster_path,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct FindShowResponse {
+    #[serde(default)]
+    tv_results: Vec<RawShow>,
+}
+
+#[derive(Deserialize)]
+struct RawShowDetails {
+    #[serde(flatten)]
+    show: RawShow,
+    #[serde(default)]
+    status: String,
+    /// Minutes per episode; often empty.
+    #[serde(default)]
+    episode_run_time: Vec<u32>,
+    #[serde(default)]
+    networks: Vec<RawNamed>,
+    #[serde(default)]
+    genres: Vec<RawNamed>,
+    #[serde(default)]
+    external_ids: Option<RawShowIds>,
+    #[serde(default)]
+    seasons: Vec<RawSeasonSummary>,
+}
+
+#[derive(Deserialize)]
+struct RawShowIds {
+    #[serde(default)]
+    imdb_id: Option<String>,
+    #[serde(default)]
+    tvdb_id: Option<i32>,
+}
+
+#[derive(Deserialize)]
+struct RawSeasonSummary {
+    season_number: i32,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    overview: Option<String>,
+    #[serde(default)]
+    air_date: Option<String>,
+    #[serde(default)]
+    poster_path: Option<String>,
+    #[serde(default)]
+    episode_count: u32,
+}
+
+impl From<RawShowDetails> for ShowDetails {
+    fn from(raw: RawShowDetails) -> Self {
+        let ids = raw.external_ids;
+        Self {
+            summary: raw.show.into(),
+            tvdb_id: ids
+                .as_ref()
+                .and_then(|ids| ids.tvdb_id)
+                .filter(|id| *id > 0),
+            imdb_id: non_empty(ids.and_then(|ids| ids.imdb_id)),
+            status: raw.status,
+            runtime_minutes: raw
+                .episode_run_time
+                .into_iter()
+                .find(|minutes| *minutes > 0),
+            network: raw.networks.into_iter().next().map(|network| network.name),
+            genres: raw.genres.into_iter().map(|genre| genre.name).collect(),
+            seasons: raw
+                .seasons
+                .into_iter()
+                .map(|season| SeasonSummary {
+                    season_number: season.season_number,
+                    title: season.name,
+                    overview: season.overview.unwrap_or_default(),
+                    air_date: non_empty(season.air_date),
+                    poster_path: season.poster_path,
+                    episode_count: season.episode_count,
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RawSeason {
+    season_number: i32,
+    #[serde(default)]
+    episodes: Vec<RawEpisode>,
+}
+
+#[derive(Deserialize)]
+struct RawEpisode {
+    id: i32,
+    episode_number: i32,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    overview: Option<String>,
+    #[serde(default)]
+    air_date: Option<String>,
+    #[serde(default)]
+    runtime: Option<u32>,
+}
+
+#[async_trait]
+impl TvMetadataProvider for TmdbClient {
+    async fn search_shows(&self, term: &str) -> Result<Vec<ShowSummary>, MetadataError> {
+        let page: Results<RawShow> = self
+            .get(
+                "/3/search/tv",
+                &[("query", term), ("include_adult", "false")],
+            )
+            .await?;
+        Ok(page.results.into_iter().map(Into::into).collect())
+    }
+
+    async fn find_shows_by_imdb_id(
+        &self,
+        imdb_id: &str,
+    ) -> Result<Vec<ShowSummary>, MetadataError> {
+        let found: FindShowResponse = self
+            .get(
+                &format!("/3/find/{imdb_id}"),
+                &[("external_source", "imdb_id")],
+            )
+            .await?;
+        Ok(found.tv_results.into_iter().map(Into::into).collect())
+    }
+
+    async fn find_shows_by_tvdb_id(&self, tvdb_id: i32) -> Result<Vec<ShowSummary>, MetadataError> {
+        let found: FindShowResponse = self
+            .get(
+                &format!("/3/find/{tvdb_id}"),
+                &[("external_source", "tvdb_id")],
+            )
+            .await?;
+        Ok(found.tv_results.into_iter().map(Into::into).collect())
+    }
+
+    async fn show_details(&self, tmdb_id: i32) -> Result<ShowDetails, MetadataError> {
+        let raw: RawShowDetails = self
+            .get(
+                &format!("/3/tv/{tmdb_id}"),
+                &[("append_to_response", "external_ids")],
+            )
+            .await?;
+        Ok(raw.into())
+    }
+
+    async fn season(
+        &self,
+        tmdb_id: i32,
+        season_number: i32,
+    ) -> Result<SeasonDetails, MetadataError> {
+        let raw: RawSeason = self
+            .get(&format!("/3/tv/{tmdb_id}/season/{season_number}"), &[])
+            .await?;
+        Ok(SeasonDetails {
+            season_number: raw.season_number,
+            episodes: raw
+                .episodes
+                .into_iter()
+                .map(|episode| EpisodeDetails {
+                    tmdb_id: episode.id,
+                    episode_number: episode.episode_number,
+                    title: episode.name,
+                    overview: episode.overview.unwrap_or_default(),
+                    air_date: non_empty(episode.air_date),
+                    runtime_minutes: episode.runtime.filter(|minutes| *minutes > 0),
+                })
+                .collect(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use wiremock::matchers::{header, method, path, query_param};
@@ -332,6 +539,10 @@ mod tests {
     const COLLECTION: &str = include_str!("../../../fixtures/tmdb/collection_2344.json");
     const INVALID_KEY: &str = include_str!("../../../fixtures/tmdb/error_invalid_key.json");
     const NOT_FOUND: &str = include_str!("../../../fixtures/tmdb/error_not_found.json");
+    const TV_SEARCH: &str = include_str!("../../../fixtures/tmdb/tv_search.json");
+    const TV: &str = include_str!("../../../fixtures/tmdb/tv_1001.json");
+    const TV_SEASON_1: &str = include_str!("../../../fixtures/tmdb/tv_1001_season_1.json");
+    const FIND_TV: &str = include_str!("../../../fixtures/tmdb/find_tv.json");
 
     const KEY: &str = "0123456789abcdef0123456789abcdef";
 
@@ -341,6 +552,106 @@ mod tests {
 
     fn client(server: &MockServer) -> TmdbClient {
         TmdbClient::new(OutboundClient::new().unwrap(), &server.uri(), KEY, "fr-FR")
+    }
+
+    #[tokio::test]
+    async fn search_shows_reads_names_and_dates() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/3/search/tv"))
+            .and(query_param("query", "test"))
+            .and(query_param("include_adult", "false"))
+            .respond_with(json(TV_SEARCH))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let found = client(&server).search_shows("test").await.unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].tmdb_id, 1001);
+        assert_eq!(found[0].title, "Test Show");
+        assert_eq!(found[0].year(), Some(2020));
+        assert_eq!(found[1].first_air_date, None);
+        assert_eq!(found[1].overview, "");
+    }
+
+    #[tokio::test]
+    async fn show_details_carry_ids_network_status_and_seasons() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/3/tv/1001"))
+            .and(query_param("append_to_response", "external_ids"))
+            .respond_with(json(TV))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let details = client(&server).show_details(1001).await.unwrap();
+        assert_eq!(details.summary.original_title, "Test Show (Original)");
+        assert_eq!(details.tvdb_id, Some(2001));
+        assert_eq!(details.imdb_id.as_deref(), Some("tt1000001"));
+        assert_eq!(details.runtime_minutes, Some(45));
+        assert_eq!(details.network.as_deref(), Some("Test Network"));
+        assert_eq!(details.genres, ["Drama"]);
+        assert_eq!(details.show_status(), "continuing");
+        assert_eq!(details.seasons.len(), 2);
+        assert_eq!(details.seasons[0].season_number, 1);
+        assert_eq!(details.seasons[0].episode_count, 2);
+        assert_eq!(details.seasons[1].air_date.as_deref(), Some("2021-01-01"));
+    }
+
+    #[test]
+    fn show_status_maps_the_tmdb_words() {
+        let raw = |status: &str| -> ShowDetails {
+            serde_json::from_str::<RawShowDetails>(&format!(r#"{{"id":1,"status":"{status}"}}"#))
+                .unwrap()
+                .into()
+        };
+        for (tmdb, status) in [
+            ("Returning Series", "continuing"),
+            ("Ended", "ended"),
+            ("Canceled", "ended"),
+            ("In Production", "upcoming"),
+            ("", "upcoming"),
+        ] {
+            assert_eq!(raw(tmdb).show_status(), status, "{tmdb}");
+        }
+    }
+
+    #[tokio::test]
+    async fn season_lists_episodes_with_air_dates() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/3/tv/1001/season/1"))
+            .respond_with(json(TV_SEASON_1))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let season = client(&server).season(1001, 1).await.unwrap();
+        assert_eq!(season.season_number, 1);
+        assert_eq!(season.episodes.len(), 2);
+        assert_eq!(season.episodes[0].tmdb_id, 10011);
+        assert_eq!(season.episodes[0].title, "Pilot");
+        assert_eq!(season.episodes[0].air_date.as_deref(), Some("2020-01-01"));
+        assert_eq!(season.episodes[1].overview, "");
+        assert_eq!(season.episodes[1].runtime_minutes, Some(44));
+    }
+
+    #[tokio::test]
+    async fn find_shows_by_tvdb_id_names_the_external_source() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/3/find/2001"))
+            .and(query_param("external_source", "tvdb_id"))
+            .respond_with(json(FIND_TV))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let found = client(&server).find_shows_by_tvdb_id(2001).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].tmdb_id, 1001);
     }
 
     #[tokio::test]

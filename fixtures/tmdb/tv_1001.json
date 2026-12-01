@@ -1,0 +1,31 @@
+{
+  "id": 1001,
+  "name": "Test Show",
+  "original_name": "Test Show (Original)",
+  "overview": "A show for tests.",
+  "first_air_date": "2020-01-01",
+  "poster_path": "/show1001.jpg",
+  "status": "Returning Series",
+  "episode_run_time": [45],
+  "networks": [{ "id": 1, "name": "Test Network" }],
+  "genres": [{ "id": 18, "name": "Drama" }],
+  "external_ids": { "imdb_id": "tt1000001", "tvdb_id": 2001 },
+  "seasons": [
+    {
+      "season_number": 1,
+      "name": "Season 1",
+      "overview": "The first season.",
+      "air_date": "2020-01-01",
+      "poster_path": "/s1.jpg",
+      "episode_count": 2
+    },
+    {
+      "season_number": 2,
+      "name": "Season 2",
+      "overview": "The second season.",
+      "air_date": "2021-01-01",
+      "poster_path": "/s2.jpg",
+      "episode_count": 1
+    }
+  ]
+}

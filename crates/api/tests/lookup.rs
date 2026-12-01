@@ -229,6 +229,66 @@ async fn lookup_by_imdb_id_returns_the_fixture_movie() {
     assert_eq!(reply[0]["imdbId"], "tt0133093");
 }
 
+const TV_SEARCH: &str = include_str!("../../../fixtures/tmdb/tv_search.json");
+const TV: &str = include_str!("../../../fixtures/tmdb/tv_1001.json");
+const FIND_TV: &str = include_str!("../../../fixtures/tmdb/find_tv.json");
+
+async fn lookup_shows(app: &App, term: &str) -> (StatusCode, Value) {
+    let uri = format!(
+        "/api/v1/shows/lookup?term={}",
+        term.replace(':', "%3A").replace(' ', "%20")
+    );
+    app.owner(Method::GET, &uri, None).await
+}
+
+#[tokio::test]
+async fn show_lookup_by_text_returns_the_fixture_results() {
+    let server = MockServer::start().await;
+    let app = configured(&server, "/3/search/tv", json_body(TV_SEARCH, 200), 1).await;
+
+    let (status, reply) = lookup_shows(&app, "test").await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let results = reply.as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["tmdbId"], 1001);
+    assert_eq!(results[0]["title"], "Test Show");
+    assert_eq!(results[0]["year"], 2020);
+    assert_eq!(results[1]["firstAirDate"], Value::Null);
+}
+
+#[tokio::test]
+async fn show_lookup_by_tmdb_id_returns_ids_and_status() {
+    let server = MockServer::start().await;
+    let app = configured(&server, "/3/tv/1001", json_body(TV, 200), 1).await;
+
+    let (status, reply) = lookup_shows(&app, "tmdb:1001").await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply.as_array().unwrap().len(), 1);
+    assert_eq!(reply[0]["tvdbId"], 2001);
+    assert_eq!(reply[0]["imdbId"], "tt1000001");
+    assert_eq!(reply[0]["status"], "continuing");
+}
+
+#[tokio::test]
+async fn show_lookup_by_tvdb_id_finds_the_show() {
+    let server = MockServer::start().await;
+    let app = configured(&server, "/3/find/2001", json_body(FIND_TV, 200), 1).await;
+
+    let (status, reply) = lookup_shows(&app, "tvdb:2001").await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply.as_array().unwrap().len(), 1);
+    assert_eq!(reply[0]["tvdbId"], 2001);
+    assert_eq!(reply[0]["tmdbId"], 1001);
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests[0]
+            .url
+            .query()
+            .unwrap()
+            .contains("external_source=tvdb_id")
+    );
+}
+
 #[tokio::test]
 async fn an_id_that_matches_nothing_gives_an_empty_list() {
     let server = MockServer::start().await;

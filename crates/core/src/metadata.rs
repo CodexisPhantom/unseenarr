@@ -161,6 +161,96 @@ pub trait MetadataProvider: Send + Sync {
     async fn collection(&self, tmdb_id: i32) -> Result<Collection, MetadataError>;
 }
 
+/// A show as a search lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShowSummary {
+    pub tmdb_id: i32,
+    pub title: String,
+    pub original_title: String,
+    pub overview: String,
+    /// `YYYY-MM-DD`, absent when the show has no date yet.
+    pub first_air_date: Option<String>,
+    /// Path on the provider's image host; the browser loads the image.
+    pub poster_path: Option<String>,
+}
+
+impl ShowSummary {
+    pub fn year(&self) -> Option<i32> {
+        self.first_air_date.as_deref()?.get(..4)?.parse().ok()
+    }
+}
+
+/// One season as the show lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeasonSummary {
+    /// 0 is the specials.
+    pub season_number: i32,
+    pub title: String,
+    pub overview: String,
+    pub air_date: Option<String>,
+    pub poster_path: Option<String>,
+    pub episode_count: u32,
+}
+
+/// One show with its external ids and season list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShowDetails {
+    pub summary: ShowSummary,
+    pub tvdb_id: Option<i32>,
+    pub imdb_id: Option<String>,
+    pub status: String,
+    pub runtime_minutes: Option<u32>,
+    pub network: Option<String>,
+    pub genres: Vec<String>,
+    pub seasons: Vec<SeasonSummary>,
+}
+
+impl ShowDetails {
+    /// The status as the library stores it: `continuing`, `ended` or
+    /// `upcoming`.
+    pub fn show_status(&self) -> &'static str {
+        match self.status.as_str() {
+            "Returning Series" => "continuing",
+            "Ended" | "Canceled" => "ended",
+            _ => "upcoming",
+        }
+    }
+}
+
+/// One episode of a season.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpisodeDetails {
+    pub tmdb_id: i32,
+    pub episode_number: i32,
+    pub title: String,
+    pub overview: String,
+    pub air_date: Option<String>,
+    pub runtime_minutes: Option<u32>,
+}
+
+/// One season with its episodes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeasonDetails {
+    pub season_number: i32,
+    pub episodes: Vec<EpisodeDetails>,
+}
+
+#[async_trait]
+pub trait TvMetadataProvider: Send + Sync {
+    async fn search_shows(&self, term: &str) -> Result<Vec<ShowSummary>, MetadataError>;
+    /// Shows that carry this IMDb id; empty when none does.
+    async fn find_shows_by_imdb_id(&self, imdb_id: &str)
+    -> Result<Vec<ShowSummary>, MetadataError>;
+    /// Shows that carry this TheTVDB id; empty when none does.
+    async fn find_shows_by_tvdb_id(&self, tvdb_id: i32) -> Result<Vec<ShowSummary>, MetadataError>;
+    async fn show_details(&self, tmdb_id: i32) -> Result<ShowDetails, MetadataError>;
+    async fn season(
+        &self,
+        tmdb_id: i32,
+        season_number: i32,
+    ) -> Result<SeasonDetails, MetadataError>;
+}
+
 /// What the user typed into a lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LookupTerm {
@@ -168,6 +258,7 @@ pub enum LookupTerm {
     Tmdb(i32),
     /// Lower case, `tt` and digits.
     Imdb(String),
+    Tvdb(i32),
 }
 
 /// A lookup term that is empty or has a malformed id.
@@ -176,6 +267,7 @@ pub enum TermError {
     Empty,
     TmdbId,
     ImdbId,
+    TvdbId,
 }
 
 impl fmt::Display for TermError {
@@ -184,6 +276,7 @@ impl fmt::Display for TermError {
             Self::Empty => "must not be empty",
             Self::TmdbId => "needs a number after `tmdb:`, for example `tmdb:603`",
             Self::ImdbId => "needs an id like `tt0133093` after `imdb:`",
+            Self::TvdbId => "needs a number after `tvdb:`, for example `tvdb:81189`",
         })
     }
 }
@@ -214,6 +307,10 @@ pub fn parse_term(term: &str) -> Result<LookupTerm, TermError> {
         } else {
             Err(TermError::ImdbId)
         };
+    }
+    if let Some(id) = prefixed("tvdb:") {
+        let id = id.parse::<i32>().ok().filter(|id| *id > 0);
+        return id.map(LookupTerm::Tvdb).ok_or(TermError::TvdbId);
     }
     Ok(LookupTerm::Text(term.to_owned()))
 }
@@ -308,6 +405,12 @@ mod tests {
             ("imdb:123", Err(TermError::ImdbId)),
             ("imdb:tt", Err(TermError::ImdbId)),
             ("imdb:ttabc", Err(TermError::ImdbId)),
+            ("tvdb:81189", Ok(LookupTerm::Tvdb(81189))),
+            ("TVDB: 81189", Ok(LookupTerm::Tvdb(81189))),
+            ("tvdb:", Err(TermError::TvdbId)),
+            ("tvdb:abc", Err(TermError::TvdbId)),
+            ("tvdb:0", Err(TermError::TvdbId)),
+            ("tvdb:-4", Err(TermError::TvdbId)),
         ] {
             assert_eq!(parse_term(input), expected, "{input:?}");
         }
