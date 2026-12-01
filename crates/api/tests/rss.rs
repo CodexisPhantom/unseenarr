@@ -250,6 +250,64 @@ async fn a_wanted_movie_is_grabbed_once_and_the_same_feed_grabs_nothing_next_tim
 }
 
 #[tokio::test]
+async fn a_failed_client_grab_keeps_the_feed_marker_for_the_next_run() {
+    let torznab = MockServer::start().await;
+    mount_torznab(
+        &torznab,
+        feed(&[(
+            "The.Matrix.1999.1080p.BluRay.x264-GROUP",
+            "guid-matrix",
+            "Mon, 30 Nov 2026 10:00:00 +0000",
+        )]),
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "SID=abc; path=/")
+                .set_body_string("Ok."),
+        )
+        .mount(&qbittorrent)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/categories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            CATEGORY: { "name": CATEGORY, "savePath": "/downloads" },
+        })))
+        .mount(&qbittorrent)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(1)
+        .mount(&qbittorrent)
+        .await;
+
+    let fixture = Fixture::new().await;
+    fixture
+        .seed_movie("The Matrix", 1999, true, Some("1999-03-31"))
+        .await;
+    fixture.add_indexer(&torznab).await;
+    fixture.add_client(&qbittorrent).await;
+
+    api::rss::run(&fixture.state).await.unwrap();
+    assert_eq!(fixture.download_count().await, 0);
+    let indexer = db::indexers::list(&fixture.state.db)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(indexer.model.rss_last_seen_guid, None);
+
+    qbittorrent.reset().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+    api::rss::run(&fixture.state).await.unwrap();
+    assert_eq!(fixture.download_count().await, 1);
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
 async fn unmonitored_movies_and_movies_before_minimum_availability_are_ignored() {
     let torznab = MockServer::start().await;
     mount_torznab(

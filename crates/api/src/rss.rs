@@ -287,7 +287,7 @@ async fn grab_movie(
     movie: &db::movies::Movie,
     candidates: &[Candidate],
     now: DateTime<Utc>,
-) -> Result<bool, String> {
+) -> Result<(bool, Option<i32>), String> {
     let input = scoring_input(state, movie, None)
         .await
         .map_err(|problem| problem.detail.unwrap_or(problem.title))?;
@@ -324,7 +324,7 @@ async fn grab_movie(
     );
     let Some((best, decision)) = ranked.into_iter().find(|(_, decision)| decision.accepted())
     else {
-        return Ok(false);
+        return Ok((false, None));
     };
     let cached = best.payload.cached(
         movie.model.id,
@@ -341,7 +341,7 @@ async fn grab_movie(
                 download_id = download.download_id,
                 "RSS sync grabbed a release"
             );
-            Ok(true)
+            Ok((true, None))
         }
         Err(problem) => {
             tracing::warn!(
@@ -349,7 +349,14 @@ async fn grab_movie(
                 error = %problem.title,
                 "RSS sync could not grab the release"
             );
-            Ok(false)
+            let retry_indexer = (problem.code == "client_unavailable"
+                || (problem.status >= 500
+                    && !matches!(
+                        problem.code.as_str(),
+                        "client_credentials_rejected" | "client_api_key_rejected"
+                    )))
+            .then_some(best.indexer_id);
+            Ok((false, retry_indexer))
         }
     }
 }
@@ -416,13 +423,17 @@ pub async fn run(state: &AppState) -> Result<(), String> {
 
     let now = Utc::now();
     let mut grabbed = 0usize;
+    let mut retry_indexers = std::collections::HashSet::new();
     for (movie_id, candidates) in by_movie {
         let Some(movie) = wanted.iter().find(|movie| movie.model.id == movie_id) else {
             continue;
         };
         match grab_movie(state, movie, &candidates, now).await {
-            Ok(true) => grabbed += 1,
-            Ok(false) => {}
+            Ok((true, _)) => grabbed += 1,
+            Ok((false, Some(indexer_id))) => {
+                retry_indexers.insert(indexer_id);
+            }
+            Ok((false, None)) => {}
             Err(message) => {
                 tracing::warn!(movie_id, %message, "RSS sync cannot score the movie");
             }
@@ -430,7 +441,9 @@ pub async fn run(state: &AppState) -> Result<(), String> {
     }
 
     for feed in &fetched {
-        if let Some((guid, at)) = &feed.marker {
+        if let Some((guid, at)) = &feed.marker
+            && !retry_indexers.contains(&feed.indexer_id)
+        {
             db::indexers::set_rss_last_seen(&state.db, feed.indexer_id, guid, at.as_deref())
                 .await
                 .map_err(|error| error.to_string())?;
