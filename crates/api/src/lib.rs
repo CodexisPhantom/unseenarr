@@ -4,6 +4,7 @@ pub mod access;
 mod api_keys;
 pub mod audit;
 pub mod auth;
+pub mod backups;
 pub mod base_path;
 mod collections;
 pub mod compat;
@@ -87,6 +88,8 @@ pub struct AppState {
     pub settings_overrides: db::settings::Overrides,
     /// Directory holding daily JSONL log files (`unseenarr-YYYY-MM-DD.log`).
     pub logs_dir: PathBuf,
+    /// Directory holding database backups (`unseenarr-<timestamp>.db`).
+    pub backups_dir: PathBuf,
     /// Short-lived cache of manual search results, keyed by release id, so
     /// grab requests can look up a searched release without re-querying.
     pub search_cache: unseenarr_core::search::SearchCache,
@@ -313,6 +316,7 @@ impl AppState {
             subtitles_min_delay: unseenarr_core::opensubtitles::DEFAULT_MIN_DELAY,
             settings_overrides: db::settings::Overrides::from_env(),
             logs_dir: std::env::temp_dir().join("unseenarr-logs-default"),
+            backups_dir: std::env::temp_dir().join("unseenarr-backups-default"),
             search_cache: unseenarr_core::search::SearchCache::new(),
             grabs: grab::ProfileLocks::default(),
             import_runs: import_sources::RunSet::default(),
@@ -332,6 +336,13 @@ impl AppState {
     #[must_use]
     pub fn with_logs_dir(mut self, dir: PathBuf) -> Self {
         self.logs_dir = dir;
+        self
+    }
+
+    /// Sets the directory that holds database backups.
+    #[must_use]
+    pub fn with_backups_dir(mut self, dir: PathBuf) -> Self {
+        self.backups_dir = dir;
         self
     }
 }
@@ -393,6 +404,15 @@ pub fn routes() -> ApiRouter {
         .require(Permission::SystemLogs, routes!(logs::list))
         .require(Permission::SystemLogs, routes!(logs::download))
         .require(Permission::SystemTasks, routes!(tasks::list, tasks::run))
+        .require(
+            Permission::SystemBackup,
+            routes!(backups::list, backups::create),
+        )
+        .require(Permission::SystemBackup, routes!(backups::download))
+        .require(
+            Permission::SystemBackup,
+            routes!(backups::delete, backups::restore_backup),
+        )
         .require(Permission::ProfilesRead, routes!(profiles::list_profiles))
         .require(
             Permission::ProfilesManage,
@@ -544,6 +564,11 @@ pub fn routes() -> ApiRouter {
         .require(
             Permission::SettingsManage,
             routes!(import_settings::update_import),
+        )
+        .require(Permission::SettingsRead, routes!(backups::get_settings))
+        .require(
+            Permission::SettingsManage,
+            routes!(backups::update_settings),
         )
         .require(Permission::SettingsRead, routes!(proxy::get_settings))
         .require(

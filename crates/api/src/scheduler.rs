@@ -223,6 +223,12 @@ impl Scheduler {
             })
         });
 
+        let backup_state = state.clone();
+        let backup: TaskHandler = Arc::new(move || {
+            let state = backup_state.clone();
+            Box::pin(async move { crate::backups::run_scheduled(&state).await })
+        });
+
         Self::with_tasks(
             state,
             vec![
@@ -257,6 +263,15 @@ impl Scheduler {
                         default_seconds: DEFAULT_SUBTITLE_SEARCH_HOURS,
                     },
                     subtitles,
+                ),
+                Task::new(
+                    "backups.create",
+                    Interval::Setting {
+                        key: crate::backups::INTERVAL_KEY,
+                        unit_seconds: 3600,
+                        default_seconds: 24,
+                    },
+                    backup,
                 ),
             ],
         )

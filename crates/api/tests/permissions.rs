@@ -364,6 +364,23 @@ fn app_router_passes_route_coverage() {
                 path: "/api/v1/tasks/{name}/run".to_owned(),
                 access: Some(Access::Permission(Permission::SystemTasks)),
             },
+            profiles(Method::GET, "/api/v1/backups", Permission::SystemBackup),
+            profiles(Method::POST, "/api/v1/backups", Permission::SystemBackup),
+            profiles(
+                Method::GET,
+                "/api/v1/backups/{id}",
+                Permission::SystemBackup
+            ),
+            profiles(
+                Method::DELETE,
+                "/api/v1/backups/{id}",
+                Permission::SystemBackup
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/backups/{id}/restore",
+                Permission::SystemBackup
+            ),
             profiles(
                 Method::GET,
                 "/api/v1/quality-profiles",
@@ -615,6 +632,16 @@ fn app_router_passes_route_coverage() {
             profiles(
                 Method::PUT,
                 "/api/v1/settings/import",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::GET,
+                "/api/v1/settings/backup",
+                Permission::SettingsRead
+            ),
+            profiles(
+                Method::PUT,
+                "/api/v1/settings/backup",
                 Permission::SettingsManage
             ),
             profiles(

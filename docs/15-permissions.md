@@ -158,7 +158,8 @@ The generated OpenAPI document is authoritative. This table is the plan.
 | `GET /events` | authenticated; events filtered per permission |
 | `GET /tasks`, `POST /tasks/{name}/run` | `system:tasks` |
 | `GET /logs` | `system:logs` |
-| `POST /backups`, `GET /backups/{id}` | `system:backup` |
+| `GET/POST /backups`, `GET/DELETE /backups/{id}`, `POST /backups/{id}/restore` | `system:backup` |
+| `GET/PUT /settings/backup` | `settings:read` / `settings:manage` |
 | `/radarr/api/v3/*` | see [14-compatibility.md](14-compatibility.md) |
 
 `GET /roles` for the user form: a user with `users:manage` but not
