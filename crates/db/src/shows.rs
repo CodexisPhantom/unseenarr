@@ -658,6 +658,28 @@ pub async fn refresh(
         }
     }
 
+    let listed_seasons: std::collections::HashSet<i32> = meta
+        .seasons
+        .iter()
+        .map(|season| season.season_number)
+        .collect();
+    for season_number in season_flags.keys().copied().collect::<Vec<_>>() {
+        if listed_seasons.contains(&season_number) {
+            continue;
+        }
+        let has_episode = episodes::Entity::find()
+            .filter(episodes::Column::ShowId.eq(id))
+            .filter(episodes::Column::SeasonNumber.eq(season_number))
+            .one(&txn)
+            .await?
+            .is_some();
+        if !has_episode {
+            seasons::Entity::delete_by_id((id, season_number))
+                .exec(&txn)
+                .await?;
+        }
+    }
+
     let mut show: shows::ActiveModel = current.into();
     show.title = Set(meta.title);
     show.original_title = Set(meta.original_title);
@@ -682,6 +704,53 @@ mod tests {
     use super::*;
     use crate::entities::{downloads, movies, root_folders};
     use crate::testing::temp_db;
+    use unseenarr_core::metadata::{
+        EpisodeDetails, MetadataError, SeasonDetails, ShowDetails, ShowSummary, TvMetadataProvider,
+    };
+
+    struct RefreshProvider;
+
+    #[async_trait::async_trait]
+    impl TvMetadataProvider for RefreshProvider {
+        async fn search_shows(&self, _: &str) -> Result<Vec<ShowSummary>, MetadataError> {
+            Ok(Vec::new())
+        }
+
+        async fn find_shows_by_imdb_id(&self, _: &str) -> Result<Vec<ShowSummary>, MetadataError> {
+            Ok(Vec::new())
+        }
+
+        async fn find_shows_by_tvdb_id(&self, _: i32) -> Result<Vec<ShowSummary>, MetadataError> {
+            Ok(Vec::new())
+        }
+
+        async fn show_details(&self, _: i32) -> Result<ShowDetails, MetadataError> {
+            Ok(ShowDetails {
+                summary: ShowSummary {
+                    tmdb_id: 10,
+                    title: "alpha".into(),
+                    original_title: "alpha".into(),
+                    overview: String::new(),
+                    first_air_date: Some("2020-01-01".into()),
+                    poster_path: None,
+                },
+                tvdb_id: None,
+                imdb_id: None,
+                status: "Ended".into(),
+                runtime_minutes: None,
+                network: None,
+                genres: Vec::new(),
+                seasons: Vec::new(),
+            })
+        }
+
+        async fn season(&self, _: i32, _: i32) -> Result<SeasonDetails, MetadataError> {
+            Ok(SeasonDetails {
+                season_number: 1,
+                episodes: Vec::<EpisodeDetails>::new(),
+            })
+        }
+    }
 
     const NOW: &str = "2026-11-24T10:00:00.000Z";
 
@@ -876,6 +945,29 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_removes_empty_unlisted_seasons_and_keeps_seasons_with_files() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let id = show(&db, None, Some(10), "alpha", root).await;
+        season(&db, id, 1, true).await;
+        season(&db, id, 2, true).await;
+        let episode_id = episode(&db, id, 2, 1, true).await;
+        let file_id = file(&db, id, "S02E01.mkv").await;
+        link_file(&db, file_id, episode_id).await;
+
+        refresh(&db, &RefreshProvider, id).await.unwrap();
+
+        let seasons = seasons_of(&db, id).await.unwrap();
+        assert_eq!(
+            seasons
+                .iter()
+                .map(|season| season.season_number)
+                .collect::<Vec<_>>(),
+            [2]
         );
     }
 
