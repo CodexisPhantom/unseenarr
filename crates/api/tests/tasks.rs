@@ -263,8 +263,9 @@ async fn the_built_in_tasks_are_registered() {
         ]
     );
     let rows = db::tasks::list(&state.db).await.unwrap();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3);
     assert_eq!(rows[0].name, "downloads.poll");
     assert_eq!(rows[1].name, "metadata.refresh");
+    assert_eq!(rows[2].name, "movies.missing_search");
     assert!(rows[1].interval_seconds >= 3600);
 }
