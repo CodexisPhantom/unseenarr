@@ -536,6 +536,35 @@ async fn the_default_profile_setting_must_name_a_profile() {
         .await;
     assert_eq!(reply["defaultProfileId"], pid);
 
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/subtitles",
+            Some(json!({ "minimumScore": 70 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["defaultProfileId"], pid);
+
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/subtitles",
+            Some(json!({ "defaultProfileId": null })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["defaultProfileId"], Value::Null);
+
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/subtitles",
+            Some(json!({ "defaultProfileId": pid })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
     // Deleting the default profile clears the default.
     app.owner(
         Method::DELETE,
@@ -776,6 +805,13 @@ async fn an_imported_movie_gets_a_subtitle_in_each_wanted_language() {
 
     let summary = api::importer::run_pending(&state).await;
     assert_eq!(summary.imported, 1, "{summary:?}");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while downloads_requested(&server).await < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the post-import subtitle fetch completes");
 
     // The import replaced the adopted file: its name is the subtitle base.
     let files = db::movies::files_of(&state.db, id as i32).await.unwrap();

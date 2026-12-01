@@ -288,15 +288,15 @@ pub async fn run_pending(state: &AppState) -> Summary {
                     already = outcome.already,
                     "download imported"
                 );
-                // A subtitle is fetched once the file is in place. A failure
-                // is logged: the import itself succeeded.
-                if let Err(error) = crate::subtitles::fetch_movie(state, outcome.movie_id).await {
-                    tracing::warn!(
-                        movie = outcome.movie_id,
-                        %error,
-                        "subtitle fetch after import"
-                    );
-                }
+                // The fetch lock may be held by the scheduled fetch, so it
+                // must not hold up the import loop.
+                let state = state.clone();
+                let movie_id = outcome.movie_id;
+                tokio::spawn(async move {
+                    if let Err(error) = crate::subtitles::fetch_movie(&state, movie_id).await {
+                        tracing::warn!(movie = movie_id, %error, "subtitle fetch after import");
+                    }
+                });
                 summary.imported += 1;
             }
             Err(error) => {

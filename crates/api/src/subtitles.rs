@@ -14,6 +14,7 @@ use db::entities::{language_profiles, movie_files, movies, subtitles};
 use db::secret::Secret;
 use db::settings::{SecretSetting, get_bool, get_i64, get_secret, get_string};
 use db::subtitles::{Found, ProfileError, Values};
+use serde::Deserializer;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use unseenarr_core::opensubtitles::{OpenSubtitlesClient, hash_file};
@@ -319,7 +320,9 @@ pub struct SubtitleSettings {
 #[serde(rename_all = "camelCase")]
 pub struct SubtitleSettingsPatch {
     /// `null` clears the default profile.
-    default_profile_id: Option<i32>,
+    #[serde(default, deserialize_with = "nullable_profile_id")]
+    #[schema(value_type = Option<i32>, nullable = true)]
+    default_profile_id: Option<Option<i32>>,
     /// 0 to 100. Absent keeps the stored value.
     minimum_score: Option<i32>,
     /// Absent keeps the stored value.
@@ -330,6 +333,13 @@ pub struct SubtitleSettingsPatch {
     username: Option<String>,
     /// A new password. Absent keeps the stored one.
     password: Option<String>,
+}
+
+/// Tells an absent field from a `null` one.
+fn nullable_profile_id<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<i32>>, D::Error> {
+    Option::<i32>::deserialize(deserializer).map(Some)
 }
 
 /// The settings as the API returns them.
@@ -391,15 +401,16 @@ pub async fn update_settings(
 ) -> Result<Json<SubtitleSettings>, Problem> {
     let before = settings_view(&state).await?;
     match body.default_profile_id {
-        Some(id) => {
+        Some(Some(id)) => {
             check_profile(&state, id, "defaultProfileId").await?;
             db::settings::set_i64(&state.db, db::subtitles::DEFAULT_PROFILE_KEY, id.into())
                 .await
                 .map_err(failed)?;
         }
-        None => db::settings::remove(&state.db, db::subtitles::DEFAULT_PROFILE_KEY)
+        Some(None) => db::settings::remove(&state.db, db::subtitles::DEFAULT_PROFILE_KEY)
             .await
             .map_err(failed)?,
+        None => {}
     }
     if let Some(score) = body.minimum_score {
         if !(0..=100).contains(&score) {
