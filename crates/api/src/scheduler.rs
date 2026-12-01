@@ -164,6 +164,12 @@ impl Scheduler {
             })
         });
 
+        let rss_state = state.clone();
+        let rss: TaskHandler = Arc::new(move || {
+            let state = rss_state.clone();
+            Box::pin(async move { crate::rss::run(&state).await.map(|()| None) })
+        });
+
         Self::with_tasks(
             state,
             vec![
@@ -180,6 +186,15 @@ impl Scheduler {
                         default_seconds: DEFAULT_METADATA_REFRESH_HOURS,
                     },
                     metadata,
+                ),
+                Task::new(
+                    "rss.sync",
+                    Interval::Setting {
+                        key: crate::rss::RSS_SYNC_KEY,
+                        unit_seconds: 60,
+                        default_seconds: crate::rss::DEFAULT_RSS_SYNC_MINUTES,
+                    },
+                    rss,
                 ),
             ],
         )
