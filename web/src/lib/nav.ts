@@ -29,7 +29,8 @@ export const navEntries: readonly NavEntry[] = [
 		title: 'System',
 		path: 'system',
 		anyOf: ['system:tasks', 'system:logs', 'system:backup', 'system:audit']
-	}
+	},
+	{ title: 'Tasks', path: 'system/tasks', anyOf: ['system:tasks'] }
 ];
 
 /**
