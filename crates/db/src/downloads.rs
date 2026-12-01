@@ -188,6 +188,59 @@ pub async fn mark_removed(
     Ok(Some(existing))
 }
 
+/// Moves a download to `failed`, records `error` with it, and adds its release
+/// to `blocklist` in one transaction. `Ok(None)` when the row is gone, is
+/// already failed, or the move is not allowed; otherwise the row before and
+/// after.
+pub async fn fail_and_blocklist(
+    db: &DatabaseConnection,
+    id: i32,
+    error: Option<String>,
+    reason: &str,
+) -> Result<Option<(downloads::Model, downloads::Model)>, DbErr> {
+    let txn = db.begin().await?;
+    let Some(existing) = downloads::Entity::find_by_id(id).one(&txn).await? else {
+        return Ok(None);
+    };
+    let Some(current) = DownloadState::parse(&existing.state) else {
+        return Err(DbErr::Custom(format!(
+            "download {id} has an unreadable state"
+        )));
+    };
+    let next = DownloadState::Failed;
+    if current == next {
+        return Ok(None);
+    }
+    let Ok(path) = transition(current, next) else {
+        return Ok(None);
+    };
+    // One write is one step.
+    if path.len() != 1 {
+        return Ok(None);
+    }
+    let mut active: downloads::ActiveModel = existing.clone().into();
+    active.state = Set(next.as_str().to_owned());
+    active.error = Set(error);
+    let after = active.update(&txn).await?;
+
+    // TODO(#91): blocklist TV releases once `blocklist` can target a show.
+    if let Some(movie_id) = existing.movie_id {
+        blocklist::ActiveModel {
+            movie_id: Set(movie_id),
+            release_title: Set(existing.release_title.clone()),
+            indexer_id: Set(existing.indexer_id),
+            reason: Set(reason.to_owned()),
+            created_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(&txn)
+        .await?;
+    }
+
+    txn.commit().await?;
+    Ok(Some((existing, after)))
+}
+
 /// Moves a download to `next` along the steps the state machine allows and
 /// records `error` with it. `Ok(None)` when the row is gone, is already in
 /// `next`, or the move is not allowed; otherwise the row before and after.
