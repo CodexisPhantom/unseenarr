@@ -31,7 +31,8 @@ impl MigratorTrait for Migrator {
             Box::new(M0020ProwlarrImportSources),
             Box::new(M0021DownloadContentPath),
             Box::new(M0022ScheduledTasks),
-            Box::new(M0023Notifications),
+            Box::new(M0023IndexerRssLastSeen),
+            Box::new(M0024Notifications),
         ]
     }
 }
@@ -1215,16 +1216,42 @@ impl MigrationTrait for M0022ScheduledTasks {
     }
 }
 
-struct M0023Notifications;
+struct M0023IndexerRssLastSeen;
 
-impl MigrationName for M0023Notifications {
+impl MigrationName for M0023IndexerRssLastSeen {
     fn name(&self) -> &str {
-        "m0023_notifications"
+        "m0023_indexer_rss_last_seen"
+    }
+}
+
+/// The newest item of an indexer's RSS feed, so the next sync sees only newer
+/// items (issue #68).
+const M0023_UP: &str = r#"
+ALTER TABLE indexers ADD COLUMN rss_last_seen_guid text;
+ALTER TABLE indexers ADD COLUMN rss_last_seen_at text;
+"#;
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0023IndexerRssLastSeen {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .get_connection()
+            .execute_unprepared(M0023_UP)
+            .await?;
+        Ok(())
+    }
+}
+
+struct M0024Notifications;
+
+impl MigrationName for M0024Notifications {
+    fn name(&self) -> &str {
+        "m0024_notifications"
     }
 }
 
 /// Notification targets and their delivery queue (docs/04-database.md).
-const M0023_UP: &str = r#"
+const M0024_UP: &str = r#"
 CREATE TABLE notification_targets (
     id integer PRIMARY KEY AUTOINCREMENT,
     name text NOT NULL,
@@ -1250,11 +1277,11 @@ CREATE INDEX notification_deliveries_due_idx ON notification_deliveries (next_at
 "#;
 
 #[async_trait::async_trait]
-impl MigrationTrait for M0023Notifications {
+impl MigrationTrait for M0024Notifications {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         manager
             .get_connection()
-            .execute_unprepared(M0023_UP)
+            .execute_unprepared(M0024_UP)
             .await?;
         Ok(())
     }

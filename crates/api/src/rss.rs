@@ -1,0 +1,634 @@
+//! RSS sync (issue #68, docs/08-integrations.md).
+//!
+//! Fetches the latest items of every enabled indexer, keeps only the items
+//! newer than the last one seen for that indexer, matches them to monitored
+//! movies by title and year, scores them against the movie's profile, and
+//! grabs the best accepted release of each movie.
+
+use std::collections::HashMap;
+
+use chrono::{DateTime, NaiveDate, Utc};
+use db::entities::movies;
+use db::secret::decrypt;
+use unseenarr_core::newznab::{NewznabClient, NzbRelease};
+use unseenarr_core::release;
+use unseenarr_core::scoring::{self, ProtocolPreference, ReleaseRef};
+use unseenarr_core::search::CachedRelease;
+use unseenarr_core::torznab::{Release as TorznabRelease, TorznabClient};
+
+use crate::AppState;
+use crate::grab::send_to_client;
+use crate::proxy::indexer_client;
+use crate::releases::scoring_input;
+
+/// Setting for the RSS sync interval (`docs/10-configuration.md`).
+pub const RSS_SYNC_KEY: &str = "tasks.rss_sync_interval_minutes";
+/// Default RSS sync interval, in minutes.
+pub const DEFAULT_RSS_SYNC_MINUTES: u64 = 30;
+
+/// Supported indexer kinds.
+const TORZNAB: &str = "torznab";
+const NEWZNAB: &str = "newznab";
+
+/// One item of an indexer's latest-releases feed.
+#[derive(Debug, Clone)]
+enum Payload {
+    Torrent(TorznabRelease),
+    Usenet(NzbRelease),
+}
+
+impl Payload {
+    fn release_ref(&self) -> ReleaseRef<'_> {
+        match self {
+            Self::Torrent(release) => release.into(),
+            Self::Usenet(release) => release.into(),
+        }
+    }
+
+    fn guid(&self) -> &str {
+        match self {
+            Self::Torrent(release) => &release.guid,
+            Self::Usenet(release) => &release.guid,
+        }
+    }
+
+    fn title(&self) -> &str {
+        match self {
+            Self::Torrent(release) => &release.title,
+            Self::Usenet(release) => &release.title,
+        }
+    }
+
+    fn published(&self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Torrent(release) => release.published,
+            Self::Usenet(release) => release.posted_at(),
+        }
+    }
+
+    /// The cache entry a grab needs.
+    fn cached(
+        &self,
+        movie_id: i32,
+        movie_profile_id: i32,
+        indexer_id: i32,
+        indexer_name: &str,
+        quality_id: i32,
+        custom_format_score: i32,
+    ) -> CachedRelease {
+        let (download_url, magnet_url, info_hash, size, protocol) = match self {
+            Self::Torrent(release) => (
+                release.download_url.clone(),
+                release.magnet_url.clone(),
+                release.info_hash.clone(),
+                release.size,
+                "torrent",
+            ),
+            Self::Usenet(release) => (
+                Some(release.download_url.clone()),
+                None,
+                None,
+                release.size,
+                "usenet",
+            ),
+        };
+        CachedRelease {
+            movie_id,
+            movie_profile_id,
+            indexer_id,
+            indexer_name: indexer_name.to_owned(),
+            guid: self.guid().to_owned(),
+            title: self.title().to_owned(),
+            download_url,
+            magnet_url,
+            info_hash,
+            size,
+            quality_id,
+            custom_format_score,
+            protocol: protocol.to_owned(),
+            accepted: true,
+        }
+    }
+}
+
+/// A feed item with the facts of the indexer that returned it.
+#[derive(Debug, Clone)]
+struct Candidate {
+    indexer_id: i32,
+    indexer_name: String,
+    indexer_priority: i32,
+    indexer_tags: Vec<i32>,
+    payload: Payload,
+}
+
+/// One indexer's new items and the marker to store after the run.
+struct Fetched {
+    indexer_id: i32,
+    indexer_name: String,
+    indexer_priority: i32,
+    indexer_tags: Vec<i32>,
+    payloads: Vec<Payload>,
+    /// The newest item of the feed, when the feed was not empty.
+    marker: Option<(String, Option<String>)>,
+}
+
+fn format_timestamp(value: DateTime<Utc>) -> String {
+    value.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
+
+fn parse_timestamp(value: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|value| value.with_timezone(&Utc))
+}
+
+fn parse_date(value: &str) -> Option<NaiveDate> {
+    NaiveDate::parse_from_str(value.get(..10)?, "%Y-%m-%d").ok()
+}
+
+/// Whether the movie reached its minimum availability (docs/06).
+fn availability_reached(movie: &movies::Model, today: NaiveDate) -> bool {
+    match movie.minimum_availability.as_str() {
+        "inCinemas" | "in_cinemas" => movie
+            .in_cinemas
+            .as_deref()
+            .and_then(parse_date)
+            .is_some_and(|date| date <= today),
+        "released" => [
+            movie.digital_release.as_deref(),
+            movie.physical_release.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(parse_date)
+        .any(|date| date <= today),
+        // `announced`, `tba` and an unknown value are available at once.
+        _ => true,
+    }
+}
+
+fn normalize(title: &str) -> String {
+    title
+        .chars()
+        .filter(|character| character.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// The title and year a parsed release name says, against the movie.
+fn matches_movie(movie: &movies::Model, parsed: &release::ParsedRelease) -> bool {
+    normalize(&parsed.title) == normalize(&movie.title)
+        && parsed.year.is_none_or(|year| i32::from(year) == movie.year)
+}
+
+/// The items newer than the last one the indexer reported.
+fn new_items(items: Vec<Payload>, last_guid: Option<&str>, last_at: Option<&str>) -> Vec<Payload> {
+    let Some(last_guid) = last_guid else {
+        return items;
+    };
+    if let Some(position) = items.iter().position(|item| item.guid() == last_guid) {
+        return items.into_iter().take(position).collect();
+    }
+    // The last seen item rotated out of the feed: fall back to its timestamp.
+    let Some(last_at) = last_at.and_then(parse_timestamp) else {
+        return items;
+    };
+    items
+        .into_iter()
+        .filter(|item| item.published().is_none_or(|published| published > last_at))
+        .collect()
+}
+
+/// The item that becomes the new last seen marker: the newest by timestamp,
+/// or the first one when the feed has no timestamps.
+fn newest(items: &[Payload]) -> Option<&Payload> {
+    if items.iter().all(|item| item.published().is_none()) {
+        return items.first();
+    }
+    items.iter().max_by_key(|item| item.published())
+}
+
+async fn fetch_feed(
+    state: &AppState,
+    indexer: &db::indexers::Indexer,
+) -> Result<Vec<Payload>, String> {
+    let model = &indexer.model;
+    let kind = model.kind.as_str();
+    if !matches!(kind, TORZNAB | NEWZNAB) {
+        return Err(format!("unsupported indexer kind `{kind}`"));
+    }
+    let api_key = decrypt(&state.secrets, &model.api_key)
+        .map_err(|_| "The stored API key cannot be read; enter it again".to_owned())?;
+    let categories: Vec<i32> = serde_json::from_value(model.categories.clone())
+        .map_err(|_| "The stored categories could not be read".to_owned())?;
+    let http = indexer_client(state, model.use_proxy)
+        .await
+        .map_err(|problem| problem.detail.unwrap_or(problem.title))?;
+    match kind {
+        NEWZNAB => {
+            let client = NewznabClient::new(http, &model.url, api_key.expose());
+            let caps = client.caps().await.map_err(|error| error.to_string())?;
+            client
+                .rss(&caps, &categories)
+                .await
+                .map_err(|error| error.to_string())
+                .map(|items| items.into_iter().map(Payload::Usenet).collect())
+        }
+        _ => {
+            let client = TorznabClient::new(http, &model.url, api_key.expose());
+            let caps = client.caps().await.map_err(|error| error.to_string())?;
+            client
+                .latest(&caps, &categories)
+                .await
+                .map_err(|error| error.to_string())
+                .map(|items| items.into_iter().map(Payload::Torrent).collect())
+        }
+    }
+}
+
+/// Fetches one indexer and keeps only the items newer than its last seen one.
+async fn fetch_indexer(
+    state: &AppState,
+    indexer: &db::indexers::Indexer,
+) -> Result<Fetched, String> {
+    let items = fetch_feed(state, indexer).await?;
+    let Some(newest) = newest(&items) else {
+        return Ok(Fetched {
+            indexer_id: indexer.model.id,
+            indexer_name: indexer.model.name.clone(),
+            indexer_priority: indexer.model.priority,
+            indexer_tags: indexer.tags.clone(),
+            payloads: Vec::new(),
+            marker: None,
+        });
+    };
+    let marker = (
+        newest.guid().to_owned(),
+        newest.published().map(format_timestamp),
+    );
+    let payloads = new_items(
+        items,
+        indexer.model.rss_last_seen_guid.as_deref(),
+        indexer.model.rss_last_seen_at.as_deref(),
+    );
+    Ok(Fetched {
+        indexer_id: indexer.model.id,
+        indexer_name: indexer.model.name.clone(),
+        indexer_priority: indexer.model.priority,
+        indexer_tags: indexer.tags.clone(),
+        payloads,
+        marker: Some(marker),
+    })
+}
+
+/// Scores the candidates of one movie and grabs the best accepted release.
+async fn grab_movie(
+    state: &AppState,
+    movie: &db::movies::Movie,
+    candidates: &[Candidate],
+    now: DateTime<Utc>,
+) -> Result<(bool, Option<i32>), String> {
+    let input = scoring_input(state, movie, None)
+        .await
+        .map_err(|problem| problem.detail.unwrap_or(problem.title))?;
+    let context = scoring::Context {
+        movie: scoring::Movie {
+            title: &movie.model.title,
+            year: u16::try_from(movie.model.year).ok(),
+            runtime_minutes: movie
+                .model
+                .runtime
+                .and_then(|minutes| u32::try_from(minutes).ok()),
+            original_language: None,
+            tags: &movie.tags,
+        },
+        profile: &input.profile,
+        upgrade_allowed: input.upgrade_allowed,
+        size_limits: &input.size_limits,
+        custom_formats: &input.scored_formats,
+        existing: input.existing,
+        protocol_preference: ProtocolPreference::None,
+        retention_days: None,
+        now: Some(now),
+    };
+    let ranked = scoring::rank_entries(
+        &context,
+        candidates.iter().map(|candidate| {
+            let entry = scoring::Candidate {
+                release: candidate.payload.release_ref(),
+                indexer_priority: candidate.indexer_priority,
+                indexer_tags: &candidate.indexer_tags,
+            };
+            (candidate, entry)
+        }),
+    );
+    let Some((best, decision)) = ranked.into_iter().find(|(_, decision)| decision.accepted())
+    else {
+        return Ok((false, None));
+    };
+    let cached = best.payload.cached(
+        movie.model.id,
+        input.movie_profile_id,
+        best.indexer_id,
+        &best.indexer_name,
+        decision.quality.id(),
+        decision.custom_format_score(),
+    );
+    match send_to_client(state, &cached).await {
+        Ok(download) => {
+            tracing::info!(
+                movie_id = movie.model.id,
+                download_id = download.download_id,
+                "RSS sync grabbed a release"
+            );
+            Ok((true, None))
+        }
+        Err(problem) => {
+            tracing::warn!(
+                movie_id = movie.model.id,
+                error = %problem.title,
+                "RSS sync could not grab the release"
+            );
+            let retry_indexer = (problem.code == "client_unavailable"
+                || (problem.status >= 500
+                    && !matches!(
+                        problem.code.as_str(),
+                        "client_credentials_rejected" | "client_api_key_rejected"
+                    )))
+            .then_some(best.indexer_id);
+            Ok((false, retry_indexer))
+        }
+    }
+}
+
+/// One RSS sync run: every enabled indexer against every wanted movie.
+pub async fn run(state: &AppState) -> Result<(), String> {
+    let movies = db::movies::list(&state.db)
+        .await
+        .map_err(|error| error.to_string())?;
+    let today = Utc::now().date_naive();
+    let wanted: Vec<&db::movies::Movie> = movies
+        .iter()
+        .filter(|movie| movie.model.monitored && availability_reached(&movie.model, today))
+        .collect();
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let indexers: Vec<_> = db::indexers::list(&state.db)
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .filter(|indexer| indexer.model.enabled)
+        .collect();
+    if indexers.is_empty() {
+        return Ok(());
+    }
+
+    let mut fetched = Vec::with_capacity(indexers.len());
+    let mut failures = Vec::new();
+    for indexer in &indexers {
+        match fetch_indexer(state, indexer).await {
+            Ok(feed) => fetched.push(feed),
+            Err(message) => {
+                tracing::warn!(
+                    indexer = %indexer.model.name,
+                    %message,
+                    "RSS sync failed for the indexer"
+                );
+                failures.push(format!("{}: {message}", indexer.model.name));
+            }
+        }
+    }
+
+    // Every indexer's items compete together, so the best release of a movie
+    // wins whatever indexer returned it.
+    let mut by_movie: HashMap<i32, Vec<Candidate>> = HashMap::new();
+    for feed in &fetched {
+        for payload in &feed.payloads {
+            let parsed = release::parse(payload.title());
+            for movie in &wanted {
+                if !matches_movie(&movie.model, &parsed) {
+                    continue;
+                }
+                by_movie.entry(movie.model.id).or_default().push(Candidate {
+                    indexer_id: feed.indexer_id,
+                    indexer_name: feed.indexer_name.clone(),
+                    indexer_priority: feed.indexer_priority,
+                    indexer_tags: feed.indexer_tags.clone(),
+                    payload: payload.clone(),
+                });
+            }
+        }
+    }
+
+    let now = Utc::now();
+    let mut grabbed = 0usize;
+    let mut retry_indexers = std::collections::HashSet::new();
+    for (movie_id, candidates) in by_movie {
+        let Some(movie) = wanted.iter().find(|movie| movie.model.id == movie_id) else {
+            continue;
+        };
+        match grab_movie(state, movie, &candidates, now).await {
+            Ok((true, _)) => grabbed += 1,
+            Ok((false, Some(indexer_id))) => {
+                retry_indexers.insert(indexer_id);
+            }
+            Ok((false, None)) => {}
+            Err(message) => {
+                tracing::warn!(movie_id, %message, "RSS sync cannot score the movie");
+            }
+        }
+    }
+
+    for feed in &fetched {
+        if let Some((guid, at)) = &feed.marker
+            && !retry_indexers.contains(&feed.indexer_id)
+        {
+            db::indexers::set_rss_last_seen(&state.db, feed.indexer_id, guid, at.as_deref())
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+    }
+
+    if grabbed > 0 {
+        tracing::info!(grabbed, "RSS sync finished");
+    }
+    // One failing indexer does not fail the run; every one failing does.
+    if failures.len() == indexers.len() {
+        return Err(failures.join("; "));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn movie_model(
+        minimum_availability: &str,
+        digital: Option<&str>,
+        physical: Option<&str>,
+        in_cinemas: Option<&str>,
+    ) -> movies::Model {
+        movies::Model {
+            id: 1,
+            tmdb_id: 1,
+            imdb_id: None,
+            title: "The Matrix".into(),
+            original_title: None,
+            sort_title: "matrix".into(),
+            year: 1999,
+            overview: None,
+            runtime: Some(136),
+            status: "released".into(),
+            in_cinemas: in_cinemas.map(str::to_owned),
+            digital_release: digital.map(str::to_owned),
+            physical_release: physical.map(str::to_owned),
+            poster_path: None,
+            collection_id: None,
+            root_folder_id: 1,
+            folder_name: "The Matrix (1999)".into(),
+            monitored: true,
+            minimum_availability: minimum_availability.into(),
+            language_profile_id: None,
+            added_at: "2020-01-01T00:00:00.000Z".into(),
+            updated_at: "2020-01-01T00:00:00.000Z".into(),
+        }
+    }
+
+    fn payload(guid: &str, title: &str, pub_date: Option<&str>) -> Payload {
+        let date = pub_date
+            .map(|date| format!("<pubDate>{date}</pubDate>"))
+            .unwrap_or_default();
+        let xml = format!(
+            r#"<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+<channel><item>
+<title>{title}</title>
+<guid>{guid}</guid>
+{date}
+<torznab:attr name="magneturl" value="magnet:?xt=urn:btih:aabb"/>
+</item></channel></rss>"#
+        );
+        Payload::Torrent(unseenarr_core::torznab::parse_feed(&xml).unwrap().remove(0))
+    }
+
+    fn guids(items: &[Payload]) -> Vec<&str> {
+        items.iter().map(Payload::guid).collect()
+    }
+
+    #[test]
+    fn availability_reached_follows_the_minimum_stage() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        assert!(availability_reached(
+            &movie_model("announced", None, None, None),
+            today
+        ));
+        assert!(!availability_reached(
+            &movie_model("released", Some("2026-12-01"), None, None),
+            today
+        ));
+        assert!(availability_reached(
+            &movie_model("released", Some("2026-01-01"), None, None),
+            today
+        ));
+        assert!(!availability_reached(
+            &movie_model("released", None, None, Some("2026-01-01")),
+            today
+        ));
+        assert!(!availability_reached(
+            &movie_model("inCinemas", None, None, Some("2026-12-01")),
+            today
+        ));
+        assert!(availability_reached(
+            &movie_model("inCinemas", None, None, Some("2026-01-01")),
+            today
+        ));
+    }
+
+    #[test]
+    fn matches_movie_compares_the_normalized_title_and_year() {
+        let movie = movie_model("released", Some("2020-01-01"), None, None);
+        assert!(matches_movie(
+            &movie,
+            &release::parse("The.Matrix.1999.1080p.BluRay.x264-GROUP")
+        ));
+        assert!(!matches_movie(
+            &movie,
+            &release::parse("The.Matrix.2003.1080p.BluRay.x264-GROUP")
+        ));
+        assert!(!matches_movie(
+            &movie,
+            &release::parse("The.Matrix.Reloaded.1999.1080p.BluRay.x264-GROUP")
+        ));
+    }
+
+    #[test]
+    fn new_items_stop_at_the_last_seen_guid() {
+        let items = vec![
+            payload(
+                "new",
+                "New.Movie.2020.1080p.BluRay",
+                Some("Mon, 30 Nov 2026 10:00:00 +0000"),
+            ),
+            payload(
+                "old",
+                "Old.Movie.2020.1080p.BluRay",
+                Some("Mon, 30 Nov 2026 09:00:00 +0000"),
+            ),
+            payload(
+                "older",
+                "Older.Movie.2020.1080p.BluRay",
+                Some("Mon, 30 Nov 2026 08:00:00 +0000"),
+            ),
+        ];
+        let fresh = new_items(items.clone(), Some("old"), Some("2026-11-30T09:00:00.000Z"));
+        assert_eq!(guids(&fresh), ["new"]);
+        assert_eq!(new_items(items, None, None).len(), 3);
+    }
+
+    #[test]
+    fn new_items_fall_back_to_the_timestamp_when_the_marker_rotated_out() {
+        let items = vec![
+            payload(
+                "new",
+                "New.Movie.2020.1080p.BluRay",
+                Some("Mon, 30 Nov 2026 10:00:00 +0000"),
+            ),
+            payload(
+                "old",
+                "Old.Movie.2020.1080p.BluRay",
+                Some("Mon, 30 Nov 2026 09:00:00 +0000"),
+            ),
+            payload(
+                "older",
+                "Older.Movie.2020.1080p.BluRay",
+                Some("Mon, 30 Nov 2026 08:00:00 +0000"),
+            ),
+        ];
+        let fresh = new_items(items, Some("gone"), Some("2026-11-30T09:00:00.000Z"));
+        assert_eq!(guids(&fresh), ["new"]);
+    }
+
+    #[test]
+    fn newest_uses_the_timestamp_or_the_first_undated_item() {
+        let dated = vec![
+            payload(
+                "later",
+                "Later.Movie.2020.1080p.BluRay",
+                Some("Mon, 30 Nov 2026 10:00:00 +0000"),
+            ),
+            payload(
+                "earlier",
+                "Earlier.Movie.2020.1080p.BluRay",
+                Some("Mon, 30 Nov 2026 09:00:00 +0000"),
+            ),
+        ];
+        assert_eq!(newest(&dated).unwrap().guid(), "later");
+
+        let undated = vec![
+            payload("first", "First.Movie.2020.1080p.BluRay", None),
+            payload("second", "Second.Movie.2020.1080p.BluRay", None),
+        ];
+        assert_eq!(newest(&undated).unwrap().guid(), "first");
+    }
+}

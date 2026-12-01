@@ -1,13 +1,18 @@
 //! Basic show, season, episode and episode file queries (docs/04-database.md, "TV tables (M7)").
 
-use sea_orm::sea_query::{Query, SelectStatement};
+use std::collections::HashMap;
+
+use sea_orm::sea_query::{Expr, Query, SelectStatement};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    Set,
+    Set, TransactionTrait,
 };
+use unseenarr_core::metadata::{MetadataError, TvMetadataProvider};
+use unseenarr_core::naming;
 
+use crate::downloads::FINAL_STATES;
 use crate::entities::{
-    download_episodes, episode_file_episodes, episode_files, episodes, seasons, shows,
+    download_episodes, downloads, episode_file_episodes, episode_files, episodes, seasons, shows,
 };
 
 /// Loads one show by id.
@@ -314,11 +319,438 @@ pub async fn episodes_of_download(
         .await
 }
 
+/// A show with its seasons and episodes, as the metadata provider lists them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Metadata {
+    pub tmdb_id: i32,
+    pub tvdb_id: Option<i32>,
+    pub imdb_id: Option<String>,
+    pub title: String,
+    pub original_title: Option<String>,
+    pub sort_title: String,
+    pub year: i32,
+    pub overview: Option<String>,
+    pub runtime: Option<i32>,
+    pub status: String,
+    pub network: Option<String>,
+    pub poster_path: Option<String>,
+    pub seasons: Vec<SeasonMetadata>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeasonMetadata {
+    pub season_number: i32,
+    pub episodes: Vec<EpisodeMetadata>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpisodeMetadata {
+    pub tmdb_id: i32,
+    pub episode_number: i32,
+    pub title: String,
+    pub overview: Option<String>,
+    pub air_date: Option<String>,
+    pub runtime: Option<i32>,
+}
+
+/// What a caller sets on a new show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewShow {
+    pub metadata: Metadata,
+    pub root_folder_id: i32,
+    pub folder_name: String,
+    pub monitored: bool,
+    pub monitor_new_items: String,
+}
+
+#[derive(Debug)]
+pub enum ShowError {
+    NotFound,
+    /// The provider has no first air date for the show, so there is no year.
+    NoYear,
+    /// The show has no TMDB id, so there is nothing to refresh from.
+    NoTmdbId,
+    /// The show is in the library already.
+    TmdbTaken,
+    Provider(MetadataError),
+    Db(DbErr),
+}
+
+impl From<DbErr> for ShowError {
+    fn from(error: DbErr) -> Self {
+        Self::Db(error)
+    }
+}
+
+impl From<MetadataError> for ShowError {
+    fn from(error: MetadataError) -> Self {
+        Self::Provider(error)
+    }
+}
+
+fn some(text: &str) -> Option<String> {
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+fn minutes(value: Option<u32>) -> Result<Option<i32>, ShowError> {
+    value
+        .map(|minutes| {
+            i32::try_from(minutes).map_err(|_| {
+                ShowError::Provider(MetadataError::Unavailable("runtime out of range".into()))
+            })
+        })
+        .transpose()
+}
+
+impl Metadata {
+    /// Reads the show and every season it lists from the provider.
+    pub async fn fetch(provider: &dyn TvMetadataProvider, tmdb_id: i32) -> Result<Self, ShowError> {
+        let details = provider.show_details(tmdb_id).await?;
+        let summary = &details.summary;
+        let year = summary.year().ok_or(ShowError::NoYear)?;
+        let mut seasons = Vec::new();
+        for listed in &details.seasons {
+            let season = provider.season(tmdb_id, listed.season_number).await?;
+            let mut episodes = Vec::new();
+            for episode in season.episodes {
+                episodes.push(EpisodeMetadata {
+                    tmdb_id: episode.tmdb_id,
+                    episode_number: episode.episode_number,
+                    title: episode.title,
+                    overview: some(&episode.overview),
+                    air_date: episode.air_date.filter(|date| !date.is_empty()),
+                    runtime: minutes(episode.runtime_minutes)?,
+                });
+            }
+            episodes.sort_by_key(|episode| episode.episode_number);
+            seasons.push(SeasonMetadata {
+                season_number: listed.season_number,
+                episodes,
+            });
+        }
+        seasons.sort_by_key(|season| season.season_number);
+        Ok(Self {
+            tmdb_id: summary.tmdb_id,
+            tvdb_id: details.tvdb_id,
+            imdb_id: details.imdb_id.clone(),
+            title: summary.title.clone(),
+            original_title: some(&summary.original_title),
+            sort_title: naming::sort_title(&summary.title),
+            year,
+            overview: some(&summary.overview),
+            runtime: minutes(details.runtime_minutes)?,
+            status: details.show_status().to_owned(),
+            network: details.network.clone(),
+            poster_path: summary.poster_path.clone(),
+            seasons,
+        })
+    }
+}
+
+fn new_season_monitored(monitor_new_items: &str, season_number: i32) -> bool {
+    monitor_new_items == "all" && season_number != 0
+}
+
+fn new_episode(
+    show_id: i32,
+    season_number: i32,
+    episode: &EpisodeMetadata,
+    monitored: bool,
+    now: &str,
+) -> episodes::ActiveModel {
+    episodes::ActiveModel {
+        show_id: Set(show_id),
+        season_number: Set(season_number),
+        episode_number: Set(episode.episode_number),
+        title: Set(episode.title.clone()),
+        overview: Set(episode.overview.clone()),
+        air_date: Set(episode.air_date.clone()),
+        runtime: Set(episode.runtime),
+        tmdb_id: Set(Some(episode.tmdb_id)),
+        monitored: Set(monitored),
+        added_at: Set(now.to_owned()),
+        updated_at: Set(now.to_owned()),
+        ..Default::default()
+    }
+}
+
+/// Adds a show with its seasons and episodes in one transaction.
+pub async fn create(db: &DatabaseConnection, new: NewShow) -> Result<shows::Model, ShowError> {
+    if find_by_tmdb_id(db, new.metadata.tmdb_id).await?.is_some() {
+        return Err(ShowError::TmdbTaken);
+    }
+    let now = crate::now();
+    let mut meta = new.metadata;
+    let seasons = std::mem::take(&mut meta.seasons);
+    let txn = db.begin().await?;
+    let show = shows::ActiveModel {
+        tvdb_id: Set(meta.tvdb_id),
+        tmdb_id: Set(Some(meta.tmdb_id)),
+        imdb_id: Set(meta.imdb_id),
+        metadata_provider: Set("tmdb".into()),
+        title: Set(meta.title),
+        original_title: Set(meta.original_title),
+        sort_title: Set(meta.sort_title),
+        year: Set(meta.year),
+        overview: Set(meta.overview),
+        runtime: Set(meta.runtime),
+        status: Set(meta.status),
+        series_type: Set("standard".into()),
+        network: Set(meta.network),
+        poster_path: Set(meta.poster_path),
+        season_folder: Set(true),
+        root_folder_id: Set(new.root_folder_id),
+        folder_name: Set(new.folder_name),
+        monitored: Set(new.monitored),
+        monitor_new_items: Set(new.monitor_new_items.clone()),
+        refreshed_at: Set(None),
+        added_at: Set(now.clone()),
+        updated_at: Set(now.clone()),
+        ..Default::default()
+    }
+    .insert(&txn)
+    .await?;
+    for season in &seasons {
+        let monitored = new_season_monitored(&new.monitor_new_items, season.season_number);
+        // The season row comes first: episodes reference it.
+        seasons::ActiveModel {
+            show_id: Set(show.id),
+            season_number: Set(season.season_number),
+            monitored: Set(monitored),
+        }
+        .insert(&txn)
+        .await?;
+        for episode in &season.episodes {
+            new_episode(show.id, season.season_number, episode, monitored, &now)
+                .insert(&txn)
+                .await?;
+        }
+    }
+    txn.commit().await?;
+    Ok(show)
+}
+
+/// Every show that is still airing, by sort title then id.
+pub async fn list_continuing(db: &DatabaseConnection) -> Result<Vec<shows::Model>, DbErr> {
+    shows::Entity::find()
+        .filter(shows::Column::Status.eq("continuing"))
+        .order_by_asc(shows::Column::SortTitle)
+        .order_by_asc(shows::Column::Id)
+        .all(db)
+        .await
+}
+
+/// Fetches the show again and stores the new metadata. Monitoring flags of
+/// stored seasons and episodes stay. An episode the provider dropped is
+/// deleted, unless it has a file or an active download: then it is only
+/// unmonitored.
+pub async fn refresh(
+    db: &DatabaseConnection,
+    provider: &dyn TvMetadataProvider,
+    id: i32,
+) -> Result<shows::Model, ShowError> {
+    let current = find(db, id).await?.ok_or(ShowError::NotFound)?;
+    let tmdb_id = current.tmdb_id.ok_or(ShowError::NoTmdbId)?;
+    let meta = Metadata::fetch(provider, tmdb_id).await?;
+    let now = crate::now();
+    let monitor_all = current.monitor_new_items == "all";
+
+    let txn = db.begin().await?;
+    let mut season_flags: HashMap<i32, bool> = seasons::Entity::find()
+        .filter(seasons::Column::ShowId.eq(id))
+        .all(&txn)
+        .await?
+        .into_iter()
+        .map(|season| (season.season_number, season.monitored))
+        .collect();
+    let mut stored: HashMap<(i32, i32), episodes::Model> = episodes::Entity::find()
+        .filter(episodes::Column::ShowId.eq(id))
+        .all(&txn)
+        .await?
+        .into_iter()
+        .map(|episode| ((episode.season_number, episode.episode_number), episode))
+        .collect();
+
+    // `episodes.tmdb_id` is unique and the provider may renumber episodes, so
+    // clear the stored ids first. The loop below sets the current ones.
+    episodes::Entity::update_many()
+        .col_expr(episodes::Column::TmdbId, Expr::value(Option::<i32>::None))
+        .filter(episodes::Column::ShowId.eq(id))
+        .exec(&txn)
+        .await?;
+
+    for season in &meta.seasons {
+        let season_monitored = match season_flags.get(&season.season_number) {
+            Some(monitored) => *monitored,
+            None => {
+                let monitored =
+                    new_season_monitored(&current.monitor_new_items, season.season_number);
+                seasons::ActiveModel {
+                    show_id: Set(id),
+                    season_number: Set(season.season_number),
+                    monitored: Set(monitored),
+                }
+                .insert(&txn)
+                .await?;
+                season_flags.insert(season.season_number, monitored);
+                monitored
+            }
+        };
+        for episode in &season.episodes {
+            match stored.remove(&(season.season_number, episode.episode_number)) {
+                Some(row) => {
+                    let mut row: episodes::ActiveModel = row.into();
+                    row.title = Set(episode.title.clone());
+                    row.overview = Set(episode.overview.clone());
+                    row.air_date = Set(episode.air_date.clone());
+                    row.runtime = Set(episode.runtime);
+                    row.tmdb_id = Set(Some(episode.tmdb_id));
+                    row.updated_at = Set(now.clone());
+                    row.update(&txn).await?;
+                }
+                None => {
+                    let monitored = monitor_all && season_monitored;
+                    new_episode(id, season.season_number, episode, monitored, &now)
+                        .insert(&txn)
+                        .await?;
+                }
+            }
+        }
+    }
+
+    // What is left in `stored` is gone from the provider.
+    let active_downloads = Query::select()
+        .column(downloads::Column::Id)
+        .from(downloads::Entity)
+        .and_where(downloads::Column::State.is_not_in(FINAL_STATES.iter().copied()))
+        .to_owned();
+    let gone: Vec<i32> = stored.values().map(|episode| episode.id).collect();
+    for episode_id in gone {
+        let has_file = episode_file_episodes::Entity::find()
+            .filter(episode_file_episodes::Column::EpisodeId.eq(episode_id))
+            .one(&txn)
+            .await?
+            .is_some();
+        let has_download = download_episodes::Entity::find()
+            .filter(download_episodes::Column::EpisodeId.eq(episode_id))
+            .filter(download_episodes::Column::DownloadId.in_subquery(active_downloads.clone()))
+            .one(&txn)
+            .await?
+            .is_some();
+        if has_file || has_download {
+            episodes::ActiveModel {
+                id: Set(episode_id),
+                monitored: Set(false),
+                updated_at: Set(now.clone()),
+                ..Default::default()
+            }
+            .update(&txn)
+            .await?;
+        } else {
+            // Finished downloads still link the episode; drop the links first.
+            download_episodes::Entity::delete_many()
+                .filter(download_episodes::Column::EpisodeId.eq(episode_id))
+                .exec(&txn)
+                .await?;
+            episodes::Entity::delete_by_id(episode_id)
+                .exec(&txn)
+                .await?;
+        }
+    }
+
+    let listed_seasons: std::collections::HashSet<i32> = meta
+        .seasons
+        .iter()
+        .map(|season| season.season_number)
+        .collect();
+    for season_number in season_flags.keys().copied().collect::<Vec<_>>() {
+        if listed_seasons.contains(&season_number) {
+            continue;
+        }
+        let has_episode = episodes::Entity::find()
+            .filter(episodes::Column::ShowId.eq(id))
+            .filter(episodes::Column::SeasonNumber.eq(season_number))
+            .one(&txn)
+            .await?
+            .is_some();
+        if !has_episode {
+            seasons::Entity::delete_by_id((id, season_number))
+                .exec(&txn)
+                .await?;
+        }
+    }
+
+    let mut show: shows::ActiveModel = current.into();
+    show.title = Set(meta.title);
+    show.original_title = Set(meta.original_title);
+    show.sort_title = Set(meta.sort_title);
+    show.year = Set(meta.year);
+    show.overview = Set(meta.overview);
+    show.runtime = Set(meta.runtime);
+    show.status = Set(meta.status);
+    show.network = Set(meta.network);
+    show.poster_path = Set(meta.poster_path);
+    show.tvdb_id = Set(meta.tvdb_id);
+    show.imdb_id = Set(meta.imdb_id);
+    show.refreshed_at = Set(Some(now.clone()));
+    show.updated_at = Set(now);
+    let show = show.update(&txn).await?;
+    txn.commit().await?;
+    Ok(show)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::entities::{downloads, movies, root_folders};
     use crate::testing::temp_db;
+    use unseenarr_core::metadata::{
+        EpisodeDetails, MetadataError, SeasonDetails, ShowDetails, ShowSummary, TvMetadataProvider,
+    };
+
+    struct RefreshProvider;
+
+    #[async_trait::async_trait]
+    impl TvMetadataProvider for RefreshProvider {
+        async fn search_shows(&self, _: &str) -> Result<Vec<ShowSummary>, MetadataError> {
+            Ok(Vec::new())
+        }
+
+        async fn find_shows_by_imdb_id(&self, _: &str) -> Result<Vec<ShowSummary>, MetadataError> {
+            Ok(Vec::new())
+        }
+
+        async fn find_shows_by_tvdb_id(&self, _: i32) -> Result<Vec<ShowSummary>, MetadataError> {
+            Ok(Vec::new())
+        }
+
+        async fn show_details(&self, _: i32) -> Result<ShowDetails, MetadataError> {
+            Ok(ShowDetails {
+                summary: ShowSummary {
+                    tmdb_id: 10,
+                    title: "alpha".into(),
+                    original_title: "alpha".into(),
+                    overview: String::new(),
+                    first_air_date: Some("2020-01-01".into()),
+                    poster_path: None,
+                },
+                tvdb_id: None,
+                imdb_id: None,
+                status: "Ended".into(),
+                runtime_minutes: None,
+                network: None,
+                genres: Vec::new(),
+                seasons: Vec::new(),
+            })
+        }
+
+        async fn season(&self, _: i32, _: i32) -> Result<SeasonDetails, MetadataError> {
+            Ok(SeasonDetails {
+                season_number: 1,
+                episodes: Vec::<EpisodeDetails>::new(),
+            })
+        }
+    }
 
     const NOW: &str = "2026-11-24T10:00:00.000Z";
 
@@ -513,6 +945,29 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_removes_empty_unlisted_seasons_and_keeps_seasons_with_files() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let id = show(&db, None, Some(10), "alpha", root).await;
+        season(&db, id, 1, true).await;
+        season(&db, id, 2, true).await;
+        let episode_id = episode(&db, id, 2, 1, true).await;
+        let file_id = file(&db, id, "S02E01.mkv").await;
+        link_file(&db, file_id, episode_id).await;
+
+        refresh(&db, &RefreshProvider, id).await.unwrap();
+
+        let seasons = seasons_of(&db, id).await.unwrap();
+        assert_eq!(
+            seasons
+                .iter()
+                .map(|season| season.season_number)
+                .collect::<Vec<_>>(),
+            [2]
         );
     }
 

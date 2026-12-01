@@ -235,43 +235,26 @@ fn existing_file_decision_info(
     }
 }
 
-/// Queries all enabled indexers in parallel for releases of a movie, parses
-/// and scores each result against one of the movie's quality profiles, and
-/// caches the results so a grab can reference them by id.
-#[utoipa::path(
-    get,
-    path = "/api/v1/movies/{id}/releases",
-    tag = "releases",
-    params(
-        ("id" = i32, Path, description = "Movie id"),
-        SearchParams,
-    ),
-    responses(
-        (status = 200, description = "Scored releases and per-indexer errors", body = MovieReleases),
-        (status = 403, description = "Permission denied", body = Problem),
-        (status = 404, description = "No such movie", body = Problem),
-        (status = 422, description = "Invalid profileId", body = Problem),
-    )
-)]
-pub async fn search_movie(
-    caller: Require<SearchRun>,
-    State(state): State<AppState>,
-    Path(id): Path<i32>,
-    Query(params): Query<SearchParams>,
-) -> Result<Json<MovieReleases>, Problem> {
-    let movie = db::movies::find(&state.db, id)
-        .await
-        .map_err(failed)?
-        .ok_or_else(Problem::not_found)?;
-    ensure_root_folder_access(
-        &state,
-        &caller,
-        Permission::SearchRun,
-        movie.model.root_folder_id,
-    )
-    .await?;
+/// The profile facts a release is judged against, shared by the manual search
+/// and the RSS sync.
+pub(crate) struct ScoringInput {
+    pub movie_profile_id: i32,
+    pub quality_profile_id: i32,
+    pub profile: Profile,
+    pub upgrade_allowed: bool,
+    pub scored_formats: Vec<ScoredFormat>,
+    pub size_limits: HashMap<Quality, SizeLimits>,
+    pub existing: Option<scoring::Existing>,
+}
 
-    let selected_profile = match params.profile_id {
+/// Resolves the movie profile (the given one, else the primary), its quality
+/// profile, custom formats, size limits and existing file.
+pub(crate) async fn scoring_input(
+    state: &AppState,
+    movie: &db::movies::Movie,
+    profile_id: Option<i32>,
+) -> Result<ScoringInput, Problem> {
+    let selected_profile = match profile_id {
         Some(profile_id) => movie
             .profiles
             .iter()
@@ -289,9 +272,11 @@ pub async fn search_movie(
         .await
         .map_err(failed)?
         .ok_or_else(|| failed("movie profile references missing quality profile"))?;
+    let quality_profile_id = quality_profile_model.id;
+    let upgrade_allowed = quality_profile_model.upgrade_allowed;
     let profile_items: Vec<Item> =
         serde_json::from_value(quality_profile_model.items).map_err(failed)?;
-    let scoring_profile = Profile {
+    let profile = Profile {
         name: quality_profile_model.name,
         items: profile_items,
         cutoff_quality_id: quality_profile_model.cutoff_quality_id,
@@ -302,7 +287,7 @@ pub async fn search_movie(
     };
 
     let scored_formats: Vec<ScoredFormat> =
-        db::profiles::scored_custom_formats(&state.db, quality_profile_model.id)
+        db::profiles::scored_custom_formats(&state.db, quality_profile_id)
             .await
             .map_err(failed)?
             .into_iter()
@@ -356,6 +341,55 @@ pub async fn search_movie(
             .map(|file| existing_file_decision_info(&file, movie.model.year, &scored_formats)),
         None => None,
     };
+
+    Ok(ScoringInput {
+        movie_profile_id: selected_profile.id,
+        quality_profile_id,
+        profile,
+        upgrade_allowed,
+        scored_formats,
+        size_limits,
+        existing,
+    })
+}
+
+/// Queries all enabled indexers in parallel for releases of a movie, parses
+/// and scores each result against one of the movie's quality profiles, and
+/// caches the results so a grab can reference them by id.
+#[utoipa::path(
+    get,
+    path = "/api/v1/movies/{id}/releases",
+    tag = "releases",
+    params(
+        ("id" = i32, Path, description = "Movie id"),
+        SearchParams,
+    ),
+    responses(
+        (status = 200, description = "Scored releases and per-indexer errors", body = MovieReleases),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such movie", body = Problem),
+        (status = 422, description = "Invalid profileId", body = Problem),
+    )
+)]
+pub async fn search_movie(
+    caller: Require<SearchRun>,
+    State(state): State<AppState>,
+    Path(id): Path<i32>,
+    Query(params): Query<SearchParams>,
+) -> Result<Json<MovieReleases>, Problem> {
+    let movie = db::movies::find(&state.db, id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)?;
+    ensure_root_folder_access(
+        &state,
+        &caller,
+        Permission::SearchRun,
+        movie.model.root_folder_id,
+    )
+    .await?;
+
+    let scoring_input = scoring_input(&state, &movie, params.profile_id).await?;
 
     let enabled_indexers: Vec<_> = db::indexers::list(&state.db)
         .await
@@ -563,11 +597,11 @@ pub async fn search_movie(
             original_language: None,
             tags: &movie.tags,
         },
-        profile: &scoring_profile,
-        upgrade_allowed: quality_profile_model.upgrade_allowed,
-        size_limits: &size_limits,
-        custom_formats: &scored_formats,
-        existing,
+        profile: &scoring_input.profile,
+        upgrade_allowed: scoring_input.upgrade_allowed,
+        size_limits: &scoring_input.size_limits,
+        custom_formats: &scoring_input.scored_formats,
+        existing: scoring_input.existing,
         protocol_preference: ProtocolPreference::None,
         retention_days: None,
         now: Some(now),
@@ -655,7 +689,7 @@ pub async fn search_movie(
             release_id.clone(),
             CachedRelease {
                 movie_id: movie.model.id,
-                movie_profile_id: selected_profile.id,
+                movie_profile_id: scoring_input.movie_profile_id,
                 indexer_id: fetched_item.indexer_id,
                 indexer_name: fetched_item.indexer_name.clone(),
                 guid: raw.guid().to_owned(),
@@ -701,8 +735,8 @@ pub async fn search_movie(
 
     Ok(Json(MovieReleases {
         movie_id: movie.model.id,
-        movie_profile_id: selected_profile.id,
-        quality_profile_id: selected_profile.quality_profile_id,
+        movie_profile_id: scoring_input.movie_profile_id,
+        quality_profile_id: scoring_input.quality_profile_id,
         releases,
         indexer_errors,
     }))
