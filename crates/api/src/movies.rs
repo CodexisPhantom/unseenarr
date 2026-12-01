@@ -445,15 +445,19 @@ pub async fn create_movie(
         .data(json!({ "title": created.model.title, "tmdbId": created.model.tmdb_id }));
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     state.publish_movie_changed_in_library(created.model.id, root.library_id);
-    if body.search_on_add
-        && created.model.monitored
-        && let Err(problem) = crate::missing_search::search_movie(&state, &created).await
-    {
-        tracing::warn!(
-            movie_id = created.model.id,
-            detail = %problem.title,
-            "search on add failed"
-        );
+    if body.search_on_add && created.model.monitored {
+        // Indexers can be slow or down. The response must not wait for them.
+        let state = state.clone();
+        let created = created.clone();
+        tokio::spawn(async move {
+            if let Err(problem) = crate::missing_search::search_movie(&state, &created).await {
+                tracing::warn!(
+                    movie_id = created.model.id,
+                    detail = %problem.title,
+                    "search on add failed"
+                );
+            }
+        });
     }
     Ok((StatusCode::CREATED, Json(created.into())))
 }
