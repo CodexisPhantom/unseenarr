@@ -96,6 +96,7 @@ pub(crate) struct Context<'a> {
     pub(crate) naming: NamingConfig,
     pub(crate) use_hardlinks: bool,
     pub(crate) skip_free_space: bool,
+    pub(crate) recycle_bin: Option<PathBuf>,
 }
 
 /// The hardlink outcome of one placement.
@@ -255,6 +256,7 @@ pub async fn run_pending(state: &AppState) -> Summary {
             naming,
             use_hardlinks,
             skip_free_space,
+            recycle_bin: crate::recycle_bin::path(state).await,
         };
         match import_with(&context, row.download.id).await {
             Ok(outcome) => {
@@ -398,6 +400,7 @@ pub async fn import_one(state: &AppState, download_id: i32) -> Result<Outcome, I
         naming,
         use_hardlinks: setting(state, USE_HARDLINKS, true).await,
         skip_free_space: setting(state, SKIP_FREE_SPACE_CHECK, false).await,
+        recycle_bin: crate::recycle_bin::path(state).await,
     };
     import_with(&context, download_id).await
 }
@@ -501,7 +504,14 @@ pub(crate) async fn import_with(
                 if let Some(old) = files.iter().find(|file| {
                     file.movie_profile_id == Some(profile_id) && file.id != existing.id
                 }) {
-                    remove_replaced(context.db, &root.path, &movie.model.folder_name, old).await;
+                    remove_replaced(
+                        context.db,
+                        &root.path,
+                        &movie.model.folder_name,
+                        old,
+                        context.recycle_bin.as_deref(),
+                    )
+                    .await;
                 }
                 return Ok(Outcome {
                     movie_id,
@@ -620,7 +630,14 @@ pub(crate) async fn import_with(
         .await
         .map_err(movie_failed)?;
     if let Some(old) = old {
-        remove_replaced(context.db, &root.path, &movie.model.folder_name, &old).await;
+        remove_replaced(
+            context.db,
+            &root.path,
+            &movie.model.folder_name,
+            &old,
+            context.recycle_bin.as_deref(),
+        )
+        .await;
     }
 
     let history = serde_json::json!({
@@ -646,16 +663,29 @@ pub(crate) async fn import_with(
 }
 
 /// Removes the previous managed file of a profile after its replacement is
-/// recorded. Other profiles and unmanaged files are left alone.
+/// recorded, moving it into the recycle bin when one is configured. Other
+/// profiles and unmanaged files are left alone.
 async fn remove_replaced(
     db: &DatabaseConnection,
     root: &str,
     folder_name: &str,
     old: &db::entities::movie_files::Model,
+    bin: Option<&Path>,
 ) {
     let path = Path::new(root).join(folder_name).join(&old.relative_path);
-    let removal = path.clone();
-    match tokio::task::spawn_blocking(move || std::fs::remove_file(&removal)).await {
+    let transfer = path.clone();
+    let removed = match bin {
+        Some(bin) => {
+            let bin = bin.to_path_buf();
+            let relative = old.relative_path.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::recycle_bin::move_into(&bin, &transfer, &relative, chrono::Utc::now())
+            })
+            .await
+        }
+        None => tokio::task::spawn_blocking(move || std::fs::remove_file(&transfer)).await,
+    };
+    match removed {
         Ok(Ok(())) => {}
         Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {}
         Ok(Err(error)) => {
@@ -1177,6 +1207,7 @@ mod tests {
             naming: NamingConfig::default(),
             use_hardlinks: true,
             skip_free_space: true,
+            recycle_bin: None,
         }
     }
 

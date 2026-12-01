@@ -4299,8 +4299,8 @@
             }
           }
         },
-        "x-owner-only": true,
-        "x-permission": "authenticated"
+        "x-permission": "authenticated",
+        "x-owner-only": true
       }
     },
     "/api/v1/permissions": {
@@ -6106,6 +6106,98 @@
           },
           "502": {
             "description": "The request through the proxy failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      }
+    },
+    "/api/v1/settings/recycle-bin": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "The recycle bin settings.",
+        "operationId": "get_recycle_bin",
+        "responses": {
+          "200": {
+            "description": "The settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecycleBinSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:read"
+      },
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Changes the recycle bin settings.",
+        "operationId": "update_recycle_bin",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecycleBinPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The settings after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecycleBinSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The environment sets this setting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
             "content": {
               "application/json": {
                 "schema": {
@@ -10829,6 +10921,68 @@
             "items": {
               "$ref": "#/components/schemas/CustomFormatSpecification"
             }
+          }
+        }
+      },
+      "RecycleBinPatch": {
+        "type": "object",
+        "description": "A field that is absent keeps the stored value.",
+        "properties": {
+          "cleanupIntervalHours": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How often the cleanup task runs, in hours."
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The recycle bin folder. Empty turns the bin off."
+          },
+          "retentionDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How long a discarded file is kept, in days."
+          }
+        }
+      },
+      "RecycleBinSettings": {
+        "type": "object",
+        "description": "The recycle bin settings.",
+        "required": [
+          "path",
+          "retentionDays",
+          "cleanupIntervalHours",
+          "overridden"
+        ],
+        "properties": {
+          "cleanupIntervalHours": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How often the cleanup task runs, in hours."
+          },
+          "overridden": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Fields set by an environment variable (`UNSEENARR_SETTING_...`). They are\nread-only: a change is refused with 409 `setting_overridden`."
+          },
+          "path": {
+            "type": "string",
+            "description": "The recycle bin folder. Empty means off: files are deleted as before."
+          },
+          "retentionDays": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How long a discarded file is kept, in days."
           }
         }
       },

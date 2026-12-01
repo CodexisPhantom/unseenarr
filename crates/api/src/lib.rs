@@ -35,6 +35,7 @@ mod quality_definitions;
 mod queue;
 pub mod radarr;
 mod radarr_movies;
+mod recycle_bin;
 mod releases;
 mod roles;
 mod root_folders;
@@ -587,6 +588,14 @@ pub fn routes() -> ApiRouter {
         .require(
             Permission::SettingsManage,
             routes!(import_settings::update_import),
+        )
+        .require(
+            Permission::SettingsRead,
+            routes!(recycle_bin::get_recycle_bin),
+        )
+        .require(
+            Permission::SettingsManage,
+            routes!(recycle_bin::update_recycle_bin),
         )
         .require(Permission::SettingsRead, routes!(backups::get_settings))
         .require(
