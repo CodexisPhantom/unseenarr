@@ -46,7 +46,7 @@ impl InFlightGuard {
     fn claim(profile_id: i32) -> Option<Self> {
         let in_flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
         let mut in_flight = in_flight.lock().unwrap_or_else(|error| error.into_inner());
-        in_flight.insert(profile_id).then_some(Self(profile_id))
+        in_flight.insert(profile_id).then(|| Self(profile_id))
     }
 }
 
