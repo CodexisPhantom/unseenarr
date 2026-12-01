@@ -1,0 +1,9 @@
+{
+  "trash_id": "aed34b9f60ee115dfa7918b742336277",
+  "type": "movie",
+  "qualities": [
+    { "quality": "WEBDL-1080p", "min": 12.5, "preferred": 1999, "max": 2000 },
+    { "quality": "Bluray-1080p", "min": 50.8, "preferred": 1999, "max": 2000 },
+    { "quality": "Remux-2160p", "min": 187.4, "preferred": 1999, "max": 2000 }
+  ]
+}

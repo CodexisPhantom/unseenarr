@@ -171,6 +171,21 @@ Episode subtitles: `subtitles` also has `episode_file_id` (see
 is set; unique(`episode_file_id`, `language`, `kind`) sits next to the movie
 key.
 
+## Notification tables (M11)
+
+Created by migration `m0024_notifications`.
+
+| Table | Columns | Keys and constraints |
+|---|---|---|
+| `notification_targets` | `id` int PK, `name` text, `kind` text (`webhook`, `discord`), `url` text (encrypted, write-only), `events` json (list of `grabbed`, `imported`, `failed`), `enabled` bool default true, `created_at` | unique(`name`) |
+| `notification_deliveries` | `id` int PK, `target_id` int FK cascade, `event` text, `payload` json, `attempts` int default 0, `next_attempt_at`, `last_error` text null, `created_at` | index(`next_attempt_at`) |
+
+`notification_deliveries` is the send queue. An event adds one row per enabled
+target that selected it; the scheduler task `notifications.deliver` sends the
+due rows. A failed send waits and tries again; the row is deleted after a
+success or after the third failed attempt. A row whose target was disabled or deleted
+before the send is discarded, and so is a row whose URL cannot be decrypted.
+
 ## TV tables (M7)
 
 Designed in the TV design. Created by #86, not before. The shape follows the
@@ -273,7 +288,7 @@ whatever episodes the release covers.
 | `settings` | `key` text PK, `value` json, `updated_at` | |
 | `scheduled_tasks` | `name` text PK, `interval_seconds` int, `last_run_at` null, `last_status` null, `last_error` null | |
 | `import_sources` | `id` int PK, `kind` text (`radarr` or `prowlarr`), `name`, `url`, `api_key` (secret), `target_quality_profile_id` int null FK set null, `remote_path` null, `local_path` null, `last_import_at` null, `created_at`, `updated_at` | unique(`url`), both path columns set or both null |
-| `trash_guide_items` | `id` int PK, `kind` text (`custom_format`, `cf_group`, `quality_profile`, `quality_size`), `trash_id` text, `name`, `data` json, `guide_commit` text, `updated_at` | unique(`kind`, `trash_id`) |
+| `trash_guide_items` | `id` int PK, `kind` text (`custom_format`, `cf_group`, `quality_profile`, `quality_size`), `trash_id` text, `name`, `description` text null, `data` json, `guide_commit` text, `keep_in_sync` bool default false, `applied_at` text null, `applied_data_hash` text null, `applied_local` json null, `updated_at` | unique(`kind`, `trash_id`) |
 | `import_map` | `source_id` int FK cascade, `resource` text, `source_resource_id` int, `local_id` int | PK(`source_id`, `resource`, `source_resource_id`) |
 
 `import_map` makes instance import safe to re-run. `trash_guide_items` is a

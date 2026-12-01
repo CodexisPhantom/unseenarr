@@ -25,6 +25,7 @@ pub mod indexers;
 pub mod libraries;
 mod migration;
 pub mod movies;
+pub mod notifications;
 pub mod profiles;
 pub mod quality_definitions;
 pub mod roles;
@@ -36,6 +37,7 @@ pub mod subtitles;
 pub mod tags;
 pub mod tasks;
 pub mod testing;
+pub mod trash_guides;
 pub mod users;
 
 pub use sea_orm::DatabaseConnection;
@@ -84,11 +86,106 @@ async fn open(data_dir: &Path) -> Result<DatabaseConnection, DbErr> {
     Ok(SqlxSqliteConnector::from_sqlx_sqlite_pool(pool))
 }
 
+/// Writes a consistent copy of the live database to `destination` with
+/// `VACUUM INTO`. The file must not exist yet. Safe while other connections
+/// write: the copy is one read transaction.
+pub async fn vacuum_into(db: &DatabaseConnection, destination: &Path) -> Result<(), DbErr> {
+    let path = destination.to_string_lossy().into_owned();
+    db.execute_raw(Statement::from_sql_and_values(
+        db.get_database_backend(),
+        "VACUUM INTO ?",
+        [path.into()],
+    ))
+    .await?;
+    Ok(())
+}
+
+/// Whether `path` is a SQLite database that passes `PRAGMA integrity_check`
+/// and holds an Unseenarr schema (a `movies` table). Opens the file read-only.
+/// Returns an error when the file cannot be opened or read as SQLite.
+pub async fn check_file(path: &Path) -> Result<bool, DbErr> {
+    let to_err = |error: sea_orm::sqlx::Error| DbErr::Conn(RuntimeErr::SqlxError(error.into()));
+    let options = SqliteConnectOptions::new().filename(path).read_only(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .map_err(to_err)?;
+    let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone());
+    let backend = db.get_database_backend();
+    let result = async {
+        let rows = db
+            .query_all_raw(Statement::from_string(backend, "PRAGMA integrity_check"))
+            .await?;
+        let mut ok = !rows.is_empty();
+        for row in &rows {
+            if row.try_get_by_index::<String>(0)? != "ok" {
+                ok = false;
+            }
+        }
+        if !ok {
+            return Ok(false);
+        }
+        let movies = db
+            .query_one_raw(Statement::from_string(
+                backend,
+                "SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'movies'",
+            ))
+            .await?;
+        Ok(movies.is_some())
+    }
+    .await;
+    pool.close().await;
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use sea_orm::{ConnectionTrait, Statement};
 
     use super::*;
+
+    #[tokio::test]
+    async fn vacuum_into_copies_a_database_that_checks_out() {
+        let (db, dir) = testing::temp_db().await;
+        let copy = dir.path().join("it's a 'copy'.db");
+        vacuum_into(&db, &copy).await.unwrap();
+        assert!(check_file(&copy).await.unwrap());
+        // The destination exists now: VACUUM INTO refuses to overwrite it.
+        assert!(vacuum_into(&db, &copy).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn check_file_rejects_files_that_are_not_an_unseenarr_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let garbage = dir.path().join("garbage.db");
+        std::fs::write(&garbage, b"this is not a sqlite database at all, just text").unwrap();
+        assert!(!matches!(check_file(&garbage).await, Ok(true)));
+        let empty = dir.path().join("empty.db");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(!matches!(check_file(&empty).await, Ok(true)));
+        // Valid SQLite, wrong schema.
+        let other = dir.path().join("other.db");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&other)
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        let other_db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
+        other_db
+            .execute_raw(Statement::from_string(
+                other_db.get_database_backend(),
+                "CREATE TABLE t (a INTEGER)".to_owned(),
+            ))
+            .await
+            .unwrap();
+        other_db.close().await.unwrap();
+        assert!(!check_file(&other).await.unwrap());
+    }
 
     async fn tables(db: &DatabaseConnection) -> Vec<String> {
         let rows = db

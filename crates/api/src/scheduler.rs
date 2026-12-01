@@ -17,11 +17,24 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::AppState;
 use crate::downloads::Poller;
+use crate::notifications::DELIVERY_INTERVAL_SECONDS;
 
 /// Setting for the metadata refresh interval (`docs/10-configuration.md`).
 pub const METADATA_REFRESH_KEY: &str = "tasks.metadata_refresh_interval_hours";
 /// Default metadata refresh interval, in hours.
 pub const DEFAULT_METADATA_REFRESH_HOURS: u64 = 24;
+/// Setting for the RSS sync interval (`docs/10-configuration.md`, issue #68).
+pub const RSS_SYNC_INTERVAL_KEY: &str = "tasks.rss_sync_interval_minutes";
+/// Default RSS sync interval, in minutes.
+pub const DEFAULT_RSS_SYNC_MINUTES: u64 = 30;
+/// Setting for the missing search interval (`docs/10-configuration.md`, issue #69).
+pub const MISSING_SEARCH_INTERVAL_KEY: &str = "tasks.missing_search_interval_hours";
+/// Default missing search interval, in hours.
+pub const DEFAULT_MISSING_SEARCH_HOURS: u64 = 24;
+/// Setting for the subtitle search interval (`docs/10-configuration.md`).
+pub const SUBTITLE_SEARCH_KEY: &str = "tasks.subtitle_search_interval_hours";
+/// Default subtitle search interval, in hours.
+pub const DEFAULT_SUBTITLE_SEARCH_HOURS: u64 = 24;
 
 const DOWNLOAD_ACTIVE_SECONDS: u64 = 5;
 const DOWNLOAD_IDLE_SECONDS: u64 = 60;
@@ -103,7 +116,9 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
-    /// Registers the built-in work: download polling and metadata refresh.
+    /// Registers the built-in work: download polling, metadata refresh and
+    /// Registers the built-in work: download polling, metadata refresh, RSS
+    /// sync, subtitle search, backups and notification delivery.
     pub async fn new(state: AppState) -> Result<Arc<Self>, DbErr> {
         let poller = Arc::new(Mutex::new(Poller::new()));
         let download_state = state.clone();
@@ -131,28 +146,115 @@ impl Scheduler {
                 let movies = db::movies::list(&state.db)
                     .await
                     .map_err(|error| error.to_string())?;
-                if movies.is_empty() {
+                let monitored: Vec<_> = db::collections::list(&state.db)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .into_iter()
+                    .filter(|row| row.monitored)
+                    .collect();
+                let shows = db::shows::list_continuing(&state.db)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if movies.is_empty() && monitored.is_empty() && shows.is_empty() {
                     return Ok(None);
                 }
-                let provider = crate::tmdb::client(&state)
-                    .await
-                    .map_err(|problem| problem.title)?;
                 let mut failed = 0usize;
                 let mut first_error = None;
-                for movie in movies {
-                    if let Err(error) =
-                        db::movies::refresh(&state.db, provider.as_ref(), movie.model.id).await
-                    {
-                        failed += 1;
-                        if first_error.is_none() {
-                            first_error = Some(format!("{error:?}"));
+                let mut collections: Result<(), String> = Ok(());
+                if !movies.is_empty() || !monitored.is_empty() {
+                    let provider = crate::tmdb::client(&state)
+                        .await
+                        .map_err(|problem| problem.title)?;
+                    for movie in movies {
+                        if let Err(error) =
+                            db::movies::refresh(&state.db, provider.as_ref(), movie.model.id).await
+                        {
+                            failed += 1;
+                            if first_error.is_none() {
+                                first_error = Some(format!("{error:?}"));
+                            }
+                        }
+                    }
+                    collections = crate::collections::refresh_monitored(
+                        &state,
+                        provider.as_ref(),
+                        &monitored,
+                    )
+                    .await;
+                }
+                if !shows.is_empty() {
+                    let provider = crate::tmdb::tv_client(&state)
+                        .await
+                        .map_err(|problem| problem.title)?;
+                    for show in shows {
+                        if let Err(error) =
+                            db::shows::refresh(&state.db, provider.as_ref(), show.id).await
+                        {
+                            failed += 1;
+                            if first_error.is_none() {
+                                first_error = Some(format!("{error:?}"));
+                            }
                         }
                     }
                 }
-                match first_error {
-                    Some(error) => Err(format!("{failed} movie(s) failed to refresh: {error}")),
-                    None => Ok(None),
+                match (first_error, collections) {
+                    (Some(error), Ok(())) => {
+                        Err(format!("{failed} item(s) failed to refresh: {error}"))
+                    }
+                    (None, Err(error)) => Err(error),
+                    (Some(error), Err(collections)) => Err(format!(
+                        "{failed} item(s) failed to refresh: {error}; {collections}"
+                    )),
+                    (None, Ok(())) => Ok(None),
                 }
+            })
+        });
+
+        let rss_state = state.clone();
+        let rss: TaskHandler = Arc::new(move || {
+            let state = rss_state.clone();
+            Box::pin(async move { crate::rss::run(&state).await.map(|()| None) })
+        });
+
+        let subtitles_state = state.clone();
+        let subtitles: TaskHandler = Arc::new(move || {
+            let state = subtitles_state.clone();
+            Box::pin(async move {
+                crate::subtitles::fetch_wanted(&state).await?;
+                Ok(None)
+            })
+        });
+
+        let backup_state = state.clone();
+        let backup: TaskHandler = Arc::new(move || {
+            let state = backup_state.clone();
+            Box::pin(async move { crate::backups::run_scheduled(&state).await })
+        });
+
+        let deliver_state = state.clone();
+        let deliver: TaskHandler = Arc::new(move || {
+            let state = deliver_state.clone();
+            Box::pin(async move {
+                crate::notifications::deliver_pending(&state).await;
+                Ok(None)
+            })
+        });
+
+        let trash_state = state.clone();
+        let trash: TaskHandler = Arc::new(move || {
+            let state = trash_state.clone();
+            Box::pin(async move {
+                let result = crate::trash_guides::run_sync(&state)
+                    .await
+                    .map_err(|problem| problem.title)?;
+                if !result.applied.is_empty() {
+                    tracing::info!(
+                        applied = result.applied.len(),
+                        commit = %result.commit,
+                        "trash guides applied"
+                    );
+                }
+                Ok(None)
             })
         });
 
@@ -188,6 +290,47 @@ impl Scheduler {
                         default_seconds: DEFAULT_METADATA_REFRESH_HOURS,
                     },
                     metadata,
+                ),
+                Task::new(
+                    "rss.sync",
+                    Interval::Setting {
+                        key: crate::rss::RSS_SYNC_KEY,
+                        unit_seconds: 60,
+                        default_seconds: crate::rss::DEFAULT_RSS_SYNC_MINUTES,
+                    },
+                    rss,
+                ),
+                Task::new(
+                    "subtitles.search",
+                    Interval::Setting {
+                        key: SUBTITLE_SEARCH_KEY,
+                        unit_seconds: 3600,
+                        default_seconds: DEFAULT_SUBTITLE_SEARCH_HOURS,
+                    },
+                    subtitles,
+                ),
+                Task::new(
+                    "backups.create",
+                    Interval::Setting {
+                        key: crate::backups::INTERVAL_KEY,
+                        unit_seconds: 3600,
+                        default_seconds: 24,
+                    },
+                    backup,
+                ),
+                Task::new(
+                    "notifications.deliver",
+                    Interval::Fixed(DELIVERY_INTERVAL_SECONDS),
+                    deliver,
+                ),
+                Task::new(
+                    crate::trash_guides::SYNC_TASK,
+                    Interval::Setting {
+                        key: crate::trash_guides::SYNC_INTERVAL_KEY,
+                        unit_seconds: 3600,
+                        default_seconds: 24,
+                    },
+                    trash,
                 ),
                 Task::new(
                     "movies.missing_search",

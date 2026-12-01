@@ -244,6 +244,11 @@ impl OutboundClient {
         self.request(Method::GET, url)
     }
 
+    /// [`Self::request`] with `POST`.
+    pub fn post(&self, url: &str) -> Result<RequestBuilder, UrlError> {
+        self.request(Method::POST, url)
+    }
+
     /// Starts a request, or refuses the URL before anything is sent.
     pub fn request(&self, method: Method, url: &str) -> Result<RequestBuilder, UrlError> {
         let url = Url::parse(url).map_err(|_| UrlError::Invalid)?;
@@ -437,6 +442,12 @@ mod tests {
                 .is_err()
         );
         assert!(client.request(Method::GET, "nonsense").is_err());
+    }
+
+    #[tokio::test]
+    async fn post_refuses_a_blocked_literal() {
+        let client = OutboundClient::new().unwrap();
+        assert!(client.post("http://169.254.169.254/hook").is_err());
     }
 
     #[tokio::test]

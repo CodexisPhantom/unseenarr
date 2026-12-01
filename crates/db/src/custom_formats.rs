@@ -1,8 +1,8 @@
 //! Custom formats and their quality profile scores (docs/04-database.md).
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    Set, SqlErr, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
+    QueryFilter, QueryOrder, Set, SqlErr, TransactionTrait,
 };
 
 use crate::entities::{custom_formats, quality_profile_custom_formats};
@@ -35,7 +35,7 @@ impl From<DbErr> for CustomFormatError {
 }
 
 /// Every custom format, ordered by name.
-pub async fn list(db: &DatabaseConnection) -> Result<Vec<custom_formats::Model>, DbErr> {
+pub async fn list(db: &impl ConnectionTrait) -> Result<Vec<custom_formats::Model>, DbErr> {
     custom_formats::Entity::find()
         .order_by_asc(custom_formats::Column::Name)
         .all(db)
@@ -43,14 +43,24 @@ pub async fn list(db: &DatabaseConnection) -> Result<Vec<custom_formats::Model>,
 }
 
 pub async fn find(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     id: i32,
 ) -> Result<Option<custom_formats::Model>, DbErr> {
     custom_formats::Entity::find_by_id(id).one(db).await
 }
 
+pub async fn find_by_trash_id(
+    db: &impl ConnectionTrait,
+    trash_id: &str,
+) -> Result<Option<custom_formats::Model>, DbErr> {
+    custom_formats::Entity::find()
+        .filter(custom_formats::Column::TrashId.eq(trash_id))
+        .one(db)
+        .await
+}
+
 pub async fn find_by_name(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     name: &str,
 ) -> Result<Option<custom_formats::Model>, DbErr> {
     custom_formats::Entity::find()
@@ -60,7 +70,7 @@ pub async fn find_by_name(
 }
 
 pub async fn create(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     values: Values,
 ) -> Result<custom_formats::Model, CustomFormatError> {
     let now = crate::now();
@@ -107,7 +117,7 @@ pub async fn create_many(
 
 /// Replaces every editable field of a custom format.
 pub async fn update(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     id: i32,
     values: Values,
 ) -> Result<custom_formats::Model, CustomFormatError> {

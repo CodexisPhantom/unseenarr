@@ -1,0 +1,160 @@
+//! The TV metadata flow against a mocked TMDB: fetch, create and refresh.
+
+use db::entities::{root_folders, shows};
+use db::shows::{Metadata, NewShow};
+use db::testing::temp_db;
+use sea_orm::{ActiveModelTrait, DatabaseConnection, Set};
+use unseenarr_core::http::OutboundClient;
+use unseenarr_core::tmdb::TmdbClient;
+use wiremock::matchers::{method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const SHOW: &str = include_str!("../../../fixtures/tmdb/tv_1001.json");
+const SEASON_1: &str = include_str!("../../../fixtures/tmdb/tv_1001_season_1.json");
+const SEASON_1_REFRESHED: &str =
+    include_str!("../../../fixtures/tmdb/tv_1001_season_1_refreshed.json");
+const SEASON_1_RENUMBERED: &str =
+    include_str!("../../../fixtures/tmdb/tv_1001_season_1_renumbered.json");
+const SEASON_2: &str = include_str!("../../../fixtures/tmdb/tv_1001_season_2.json");
+
+fn json(body: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_raw(body.as_bytes().to_vec(), "application/json")
+}
+
+async fn mount(server: &MockServer, route: &str, body: &str) {
+    Mock::given(method("GET"))
+        .and(path(route))
+        .respond_with(json(body))
+        .mount(server)
+        .await;
+}
+
+async fn mount_show(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/3/tv/1001"))
+        .and(query_param("append_to_response", "external_ids"))
+        .respond_with(json(SHOW))
+        .mount(server)
+        .await;
+    mount(server, "/3/tv/1001/season/1", SEASON_1).await;
+    mount(server, "/3/tv/1001/season/2", SEASON_2).await;
+}
+
+fn tmdb(server: &MockServer) -> TmdbClient {
+    TmdbClient::new(
+        OutboundClient::new().unwrap(),
+        &server.uri(),
+        "key",
+        "en-US",
+    )
+}
+
+async fn root_folder(db: &DatabaseConnection) -> i32 {
+    root_folders::ActiveModel {
+        path: Set("/shows".into()),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap()
+    .id
+}
+
+async fn create_show(db: &DatabaseConnection, client: &TmdbClient) -> shows::Model {
+    let metadata = Metadata::fetch(client, 1001).await.unwrap();
+    let root_folder_id = root_folder(db).await;
+    db::shows::create(
+        db,
+        NewShow {
+            metadata,
+            root_folder_id,
+            folder_name: "Test Show (2020)".into(),
+            monitored: true,
+            monitor_new_items: "all".into(),
+        },
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn fixture_creates_the_right_seasons_and_episodes() {
+    let server = MockServer::start().await;
+    mount_show(&server).await;
+    let (db, _dir) = temp_db().await;
+
+    let show = create_show(&db, &tmdb(&server)).await;
+    assert_eq!(show.tvdb_id, Some(2001));
+    assert_eq!(show.imdb_id.as_deref(), Some("tt1000001"));
+    assert_eq!(show.status, "continuing");
+
+    let seasons = db::shows::seasons_of(&db, show.id).await.unwrap();
+    let numbers: Vec<i32> = seasons.iter().map(|season| season.season_number).collect();
+    assert_eq!(numbers, [1, 2]);
+
+    let episodes = db::shows::episodes_of(&db, show.id).await.unwrap();
+    assert_eq!(episodes.len(), 3);
+    assert_eq!(episodes[0].air_date.as_deref(), Some("2020-01-01"));
+    assert_eq!(episodes[1].title, "Second");
+    assert_eq!(episodes[1].air_date.as_deref(), Some("2020-01-08"));
+    assert_eq!(episodes[2].season_number, 2);
+    assert_eq!(episodes[2].title, "Return");
+    assert!(episodes.iter().all(|episode| episode.monitored));
+}
+
+#[tokio::test]
+async fn refresh_adds_a_newly_aired_episode() {
+    let server = MockServer::start().await;
+    mount_show(&server).await;
+    let (db, _dir) = temp_db().await;
+    let client = tmdb(&server);
+    let show = create_show(&db, &client).await;
+    assert_eq!(show.refreshed_at, None);
+
+    // The first matching mock answers, so this one needs a higher priority.
+    Mock::given(method("GET"))
+        .and(path("/3/tv/1001/season/1"))
+        .respond_with(json(SEASON_1_REFRESHED))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let refreshed = db::shows::refresh(&db, &client, show.id).await.unwrap();
+    assert!(refreshed.refreshed_at.is_some());
+
+    let episodes = db::shows::episodes_of(&db, show.id).await.unwrap();
+    assert_eq!(episodes.len(), 4);
+    let third = episodes
+        .iter()
+        .find(|episode| episode.season_number == 1 && episode.episode_number == 3)
+        .unwrap();
+    assert_eq!(third.title, "Third");
+    assert_eq!(third.air_date.as_deref(), Some("2020-01-15"));
+    assert!(third.monitored);
+}
+
+#[tokio::test]
+async fn refresh_survives_renumbered_episode_ids() {
+    let server = MockServer::start().await;
+    mount_show(&server).await;
+    let (db, _dir) = temp_db().await;
+    let client = tmdb(&server);
+    let show = create_show(&db, &client).await;
+
+    Mock::given(method("GET"))
+        .and(path("/3/tv/1001/season/1"))
+        .respond_with(json(SEASON_1_RENUMBERED))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    db::shows::refresh(&db, &client, show.id).await.unwrap();
+
+    let episodes = db::shows::episodes_of_season(&db, show.id, 1)
+        .await
+        .unwrap();
+    assert_eq!(episodes.len(), 2);
+    assert_eq!(episodes[0].title, "Second");
+    assert_eq!(episodes[0].tmdb_id, Some(10012));
+    assert_eq!(episodes[1].title, "Pilot");
+    assert_eq!(episodes[1].tmdb_id, Some(10011));
+}

@@ -1,0 +1,426 @@
+//! The TRaSH guide data: parsing of the published JSON files (issue #130).
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub const CUSTOM_FORMAT: &str = "custom_format";
+pub const CF_GROUP: &str = "cf_group";
+pub const QUALITY_PROFILE: &str = "quality_profile";
+pub const QUALITY_SIZE: &str = "quality_size";
+
+const BASE: &str = "docs/json/radarr/";
+/// The largest guide file read from an archive.
+const MAX_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    CustomFormat,
+    CfGroup,
+    QualityProfile,
+    QualitySize,
+}
+
+impl Kind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CustomFormat => CUSTOM_FORMAT,
+            Self::CfGroup => CF_GROUP,
+            Self::QualityProfile => QUALITY_PROFILE,
+            Self::QualitySize => QUALITY_SIZE,
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            CUSTOM_FORMAT => Some(Self::CustomFormat),
+            CF_GROUP => Some(Self::CfGroup),
+            QUALITY_PROFILE => Some(Self::QualityProfile),
+            QUALITY_SIZE => Some(Self::QualitySize),
+            _ => None,
+        }
+    }
+
+    /// The folder under `docs/json/radarr/` that holds this kind.
+    const fn folder(self) -> &'static str {
+        match self {
+            Self::CustomFormat => "cf",
+            Self::CfGroup => "cf-groups",
+            Self::QualityProfile => "quality-profiles",
+            Self::QualitySize => "quality-size",
+        }
+    }
+
+    const ALL: [Self; 4] = [
+        Self::CustomFormat,
+        Self::CfGroup,
+        Self::QualityProfile,
+        Self::QualitySize,
+    ];
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    pub kind: Kind,
+    pub trash_id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub data: serde_json::Value,
+}
+
+/// Where the guide is downloaded from. `archive` is the base URL; `{archive}/{sha}`
+/// is one commit's zip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    pub commits: String,
+    pub archive: String,
+}
+
+impl Default for Source {
+    fn default() -> Self {
+        Self {
+            commits: "https://api.github.com/repos/TRaSH-Guides/Guides/commits/master".to_owned(),
+            archive: "https://codeload.github.com/TRaSH-Guides/Guides/zip".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct GuideCustomFormat {
+    pub trash_id: String,
+    #[serde(default)]
+    pub trash_scores: BTreeMap<String, i32>,
+    #[serde(flatten)]
+    pub format: crate::custom_format::CustomFormat,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GroupFormat {
+    pub name: String,
+    pub trash_id: String,
+    #[serde(default)]
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GroupProfiles {
+    #[serde(default)]
+    pub include: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CustomFormatGroup {
+    pub trash_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub trash_description: Option<String>,
+    #[serde(default)]
+    pub custom_formats: Vec<GroupFormat>,
+    #[serde(default)]
+    pub quality_profiles: Option<GroupProfiles>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GuideProfile {
+    pub trash_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub trash_description: Option<String>,
+    #[serde(default, rename = "upgradeAllowed")]
+    pub upgrade_allowed: bool,
+    pub cutoff: String,
+    #[serde(default, rename = "minFormatScore")]
+    pub min_format_score: i32,
+    #[serde(default, rename = "cutoffFormatScore")]
+    pub cutoff_format_score: i32,
+    #[serde(default = "default_min_upgrade", rename = "minUpgradeFormatScore")]
+    pub min_upgrade_format_score: i32,
+    #[serde(default)]
+    pub language: String,
+    #[serde(default)]
+    pub items: Vec<GuideProfileItem>,
+    #[serde(default, rename = "formatItems")]
+    pub format_items: BTreeMap<String, String>,
+}
+
+fn default_min_upgrade() -> i32 {
+    1
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GuideProfileItem {
+    pub name: String,
+    #[serde(default)]
+    pub allowed: bool,
+    #[serde(default)]
+    pub items: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct QualitySize {
+    pub trash_id: String,
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub qualities: Vec<QualitySizeEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct QualitySizeEntry {
+    pub quality: String,
+    pub min: f64,
+    #[serde(default)]
+    pub preferred: Option<f64>,
+    #[serde(default)]
+    pub max: Option<f64>,
+}
+
+/// SHA-256 of the canonical JSON bytes of `value`, lowercase hex.
+pub fn hash(value: &serde_json::Value) -> String {
+    let bytes = serde_json::to_vec(&canonical(value)).unwrap_or_default();
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Copy of `value` with object keys sorted, whatever the map implementation.
+fn canonical(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let sorted: BTreeMap<&String, serde_json::Value> =
+                map.iter().map(|(k, v)| (k, canonical(v))).collect();
+            serde_json::Value::Object(sorted.into_iter().map(|(k, v)| (k.clone(), v)).collect())
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(canonical).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Maps a path relative to the guide root to its kind. Subfolders are ignored.
+fn classify(path: &str) -> Option<Kind> {
+    let rest = path.strip_prefix(BASE)?;
+    let (folder, file) = rest.split_once('/')?;
+    if file.contains('/') || !file.ends_with(".json") {
+        return None;
+    }
+    Kind::ALL.into_iter().find(|k| k.folder() == folder)
+}
+
+fn build(kind: Kind, file: &str, bytes: &[u8]) -> Result<Item, String> {
+    let data: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("{file}: {e}"))?;
+    let text = |key: &str| data.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+    let trash_id = text("trash_id").ok_or_else(|| format!("{file}: missing trash_id"))?;
+    let stem = Path::new(file)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    let (name, description) = match kind {
+        Kind::QualitySize => (stem, None),
+        Kind::CustomFormat => (
+            text("name").ok_or_else(|| format!("{file}: missing name"))?,
+            None,
+        ),
+        Kind::CfGroup | Kind::QualityProfile => (
+            text("name").ok_or_else(|| format!("{file}: missing name"))?,
+            text("trash_description"),
+        ),
+    };
+    Ok(Item {
+        kind,
+        trash_id,
+        name,
+        description,
+        data,
+    })
+}
+
+fn sorted(mut items: Vec<Item>) -> Result<Vec<Item>, String> {
+    items.sort_by(|a, b| {
+        (a.kind.as_str(), &a.name, &a.trash_id).cmp(&(b.kind.as_str(), &b.name, &b.trash_id))
+    });
+    let mut seen = std::collections::HashSet::new();
+    for item in &items {
+        if !seen.insert((item.kind.as_str(), item.trash_id.as_str())) {
+            return Err(format!("duplicate trash_id {}", item.trash_id));
+        }
+    }
+    Ok(items)
+}
+
+/// Parses a GitHub archive of the TRaSH-Guides repository (zip).
+pub fn parse_archive(bytes: &[u8]) -> Result<Vec<Item>, String> {
+    parse_archive_with_budget(bytes, MAX_ARCHIVE_ENTRIES_BYTES)
+}
+
+fn parse_archive_with_budget(bytes: &[u8], budget: u64) -> Result<Vec<Item>, String> {
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|e| format!("invalid guide archive: {e}"))?;
+    let mut items = Vec::new();
+    let mut total = 0u64;
+    for i in 0..zip.len() {
+        let mut entry = zip
+            .by_index(i)
+            .map_err(|e| format!("invalid guide archive: {e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry.name().replace('\\', "/");
+        // The first path component is the archive root.
+        let Some((_, relative)) = name.split_once('/') else {
+            continue;
+        };
+        let Some(kind) = classify(relative) else {
+            continue;
+        };
+        if entry.size() > MAX_ENTRY_BYTES {
+            return Err(format!("{name}: file is too large"));
+        }
+        let remaining = budget.saturating_sub(total);
+        if remaining == 0 {
+            return Err(format!("{name}: archive contents are too large"));
+        }
+        let mut buf = Vec::new();
+        (&mut entry)
+            .take(MAX_ENTRY_BYTES.min(remaining) + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("{name}: {e}"))?;
+        if buf.len() as u64 > MAX_ENTRY_BYTES || buf.len() as u64 > remaining {
+            return Err(format!("{name}: file is too large"));
+        }
+        total += buf.len() as u64;
+        items.push(build(kind, &name, &buf)?);
+    }
+    sorted(items)
+}
+
+/// Parses a local copy of the guide folder (root contains `docs/json/radarr/...`).
+pub fn parse_dir(root: &Path) -> Result<Vec<Item>, String> {
+    let mut items = Vec::new();
+    for kind in Kind::ALL {
+        let dir = root.join(BASE).join(kind.folder());
+        let entries = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        for entry in entries {
+            let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
+            if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let file = path.display().to_string();
+            let bytes = std::fs::read(&path).map_err(|e| format!("{file}: {e}"))?;
+            items.push(build(kind, &file, &bytes)?);
+        }
+    }
+    sorted(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/trash_guides");
+
+    fn count(items: &[Item], kind: Kind) -> usize {
+        items.iter().filter(|i| i.kind == kind).count()
+    }
+
+    #[test]
+    fn parses_fixture_dir() {
+        let items = parse_dir(Path::new(FIXTURES)).unwrap();
+        assert_eq!(items.len(), 6);
+        assert_eq!(count(&items, Kind::CustomFormat), 3);
+        assert_eq!(count(&items, Kind::CfGroup), 1);
+        assert_eq!(count(&items, Kind::QualityProfile), 1);
+        assert_eq!(count(&items, Kind::QualitySize), 1);
+        assert!(items.iter().all(|i| !i.trash_id.is_empty()));
+        let hdr = items.iter().find(|i| i.name == "HDR").unwrap();
+        let parsed: GuideCustomFormat = serde_json::from_value(hdr.data.clone()).unwrap();
+        assert_eq!(parsed.format.specifications.len(), 7);
+        let size = items.iter().find(|i| i.kind == Kind::QualitySize).unwrap();
+        assert_eq!(size.name, "movie");
+        assert!(size.description.is_none());
+    }
+
+    #[test]
+    fn missing_dir_is_error() {
+        assert!(parse_dir(Path::new(FIXTURES).join("nope").as_path()).is_err());
+    }
+
+    fn zip_of(entries: &[(&str, &str)]) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, body) in entries {
+            writer.start_file(*name, options).unwrap();
+            writer.write_all(body.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn parses_archive() {
+        let hdr =
+            std::fs::read_to_string(format!("{FIXTURES}/docs/json/radarr/cf/hdr.json")).unwrap();
+        let bytes = zip_of(&[
+            ("Guides-master/docs/json/radarr/cf/hdr.json", &hdr),
+            ("Guides-master/docs/json/radarr/cf/sub/x.json", "{}"),
+            ("Guides-master/docs/json/radarr/naming/a.json", "{}"),
+        ]);
+        let items = parse_archive(&bytes).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, Kind::CustomFormat);
+        let empty = zip_of(&[("Guides-master/README.md", "x")]);
+        assert!(parse_archive(&empty).unwrap().is_empty());
+    }
+
+    #[test]
+    fn archive_respects_cumulative_decompressed_budget() {
+        let item = r#"{"trash_id":"a","name":"A","specifications":[]}"#;
+        let bytes = zip_of(&[
+            ("Guides-master/docs/json/radarr/cf/a.json", item),
+            ("Guides-master/docs/json/radarr/cf/b.json", item),
+        ]);
+        assert!(parse_archive_with_budget(&bytes, item.len() as u64 + 1).is_err());
+    }
+
+    #[test]
+    fn duplicate_trash_id_is_error() {
+        let cf = r#"{"trash_id":"a","name":"A","specifications":[]}"#;
+        let bytes = zip_of(&[
+            ("Guides-master/docs/json/radarr/cf/a.json", cf),
+            ("Guides-master/docs/json/radarr/cf/b.json", cf),
+        ]);
+        let error = parse_archive(&bytes).unwrap_err();
+        assert!(error.contains("duplicate trash_id a"));
+    }
+
+    #[test]
+    fn hash_is_stable() {
+        let a = serde_json::json!({"a": 1, "b": [1, 2]});
+        let b = serde_json::json!({"b": [1, 2], "a": 1});
+        assert_eq!(hash(&a), hash(&b));
+        assert_ne!(hash(&a), hash(&serde_json::json!({"a": 2})));
+        assert_eq!(hash(&a).len(), 64);
+    }
+
+    #[test]
+    fn parses_profile() {
+        let text = std::fs::read_to_string(format!(
+            "{FIXTURES}/docs/json/radarr/quality-profiles/hd-bluray-web.json"
+        ))
+        .unwrap();
+        let profile: GuideProfile = serde_json::from_str(&text).unwrap();
+        assert_eq!(profile.format_items.len(), 3);
+        assert_eq!(profile.min_upgrade_format_score, 1);
+    }
+}

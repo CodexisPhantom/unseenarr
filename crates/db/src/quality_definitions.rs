@@ -2,7 +2,7 @@
 //! are seeded by a migration; there is one per Radarr quality and none is
 //! created or deleted afterwards.
 
-use sea_orm::{ActiveModelTrait, DatabaseConnection, DbErr, EntityTrait, QueryOrder, Set};
+use sea_orm::{ActiveModelTrait, ConnectionTrait, DbErr, EntityTrait, QueryOrder, Set};
 
 use crate::entities::quality_definitions;
 
@@ -16,7 +16,7 @@ pub struct Values {
 }
 
 /// Every definition, by quality id. The caller orders them.
-pub async fn list(db: &DatabaseConnection) -> Result<Vec<quality_definitions::Model>, DbErr> {
+pub async fn list(db: &impl ConnectionTrait) -> Result<Vec<quality_definitions::Model>, DbErr> {
     quality_definitions::Entity::find()
         .order_by_asc(quality_definitions::Column::QualityId)
         .all(db)
@@ -24,7 +24,7 @@ pub async fn list(db: &DatabaseConnection) -> Result<Vec<quality_definitions::Mo
 }
 
 pub async fn find(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     quality_id: i32,
 ) -> Result<Option<quality_definitions::Model>, DbErr> {
     quality_definitions::Entity::find_by_id(quality_id)
@@ -34,7 +34,7 @@ pub async fn find(
 
 /// Replaces the values of one definition. `None` when there is no such row.
 pub async fn update(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     quality_id: i32,
     values: Values,
 ) -> Result<Option<quality_definitions::Model>, DbErr> {

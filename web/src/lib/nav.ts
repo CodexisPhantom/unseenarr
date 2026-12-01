@@ -23,13 +23,15 @@ export const navEntries: readonly NavEntry[] = [
 	{ title: 'Quality sizes', path: 'settings/quality-sizes', anyOf: ['profiles:read'] },
 	{ title: 'Custom formats', path: 'settings/custom-formats', anyOf: ['profiles:read'] },
 	{ title: 'Indexers', path: 'settings/indexers', anyOf: ['indexers:read'] },
+	{ title: 'Notifications', path: 'settings/notifications', anyOf: ['settings:read'] },
 	{ title: 'Users', path: 'users', anyOf: ['users:manage'] },
 	{ title: 'Roles', path: 'roles', anyOf: ['roles:manage'] },
 	{
 		title: 'System',
 		path: 'system',
 		anyOf: ['system:tasks', 'system:logs', 'system:backup', 'system:audit']
-	}
+	},
+	{ title: 'Tasks', path: 'system/tasks', anyOf: ['system:tasks'] }
 ];
 
 /**

@@ -13,6 +13,7 @@ use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use unseenarr_core::permission::Permission;
+use unseenarr_core::search::CachedRelease;
 use utoipa::ToSchema;
 
 use crate::AppState;
@@ -105,6 +106,19 @@ pub async fn grab_release(
 /// per-movie search use it. The id is consumed on success.
 pub(crate) async fn grab_cached(state: &AppState, id: &str) -> Result<Grabbed, Problem> {
     let release = state.search_cache.get(id).ok_or_else(Problem::not_found)?;
+    let grabbed = send_to_client(state, &release).await?;
+    // The grab is recorded, so the id is spent: only now is it dropped.
+    let _ = state.search_cache.remove(id);
+    Ok(grabbed)
+}
+
+/// Sends an accepted cached release of a movie to the download client that
+/// serves it, and records the download as `queued`. The manual grab and the
+/// RSS sync share it.
+pub(crate) async fn send_to_client(
+    state: &AppState,
+    release: &CachedRelease,
+) -> Result<Grabbed, Problem> {
     let movie = db::movies::find(&state.db, release.movie_id)
         .await
         .map_err(failed)?
@@ -248,8 +262,20 @@ pub(crate) async fn grab_cached(state: &AppState, id: &str) -> Result<Grabbed, P
         // turn a successful grab into an error.
         tracing::error!(%error, download_id = download.id, "could not record the grab");
     }
-    // The grab is recorded, so the id is spent: only now is it dropped.
-    let _ = state.search_cache.remove(id);
+    crate::notifications::notify(
+        state,
+        "grabbed",
+        serde_json::json!({
+            "movieId": release.movie_id,
+            "movieTitle": movie.model.title,
+            "downloadId": download.id,
+            "releaseTitle": release.title,
+            "indexerId": release.indexer_id,
+            "qualityId": release.quality_id,
+            "size": release.size,
+        }),
+    )
+    .await;
     Ok(Grabbed {
         download_id: download.id,
         download_client_id: client.model.id,

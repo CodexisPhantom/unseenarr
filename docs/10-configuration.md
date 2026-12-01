@@ -62,6 +62,7 @@ Settings. A missing row means the default below.
 | `proxy.bypass_local` | `true` | `settings:manage` |
 | `trash.sync_interval_hours` | `24` | `settings:manage` |
 | `logs.retention_days` | `14` | `settings:manage` |
+| `backups.retention` | `7` | `settings:manage` |
 | `search.minimum_seeders` | `1` | `settings:manage` |
 | `search.missing_run_limit` | `10` | `settings:manage` |
 | `search.missing_search_delay_ms` | `1000`; pause between two searches of a run | `settings:manage` |
@@ -69,6 +70,7 @@ Settings. A missing row means the default below.
 | `tasks.rss_sync_interval_minutes` | `30` | `settings:manage` |
 | `tasks.missing_search_interval_hours` | `24` | `settings:manage` |
 | `tasks.metadata_refresh_interval_hours` | `24` | `settings:manage` |
+| `tasks.backup_interval_hours` | `24` | `settings:manage` |
 | `auth.session_days` | `30` | `settings:manage` |
 | `subtitles.default_profile_id` | none | `subtitles:manage` |
 | `subtitles.minimum_score` | `60` | `settings:manage` |

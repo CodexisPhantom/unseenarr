@@ -1,0 +1,12 @@
+{
+  "name": "[HDR Formats] HDR",
+  "trash_id": "ef20e67b95a381fb3bc6d1f06ea24f46",
+  "trash_description": "All users with HDR-capable equipment should add the HDR custom format.",
+  "default": "true",
+  "custom_formats": [
+    { "name": "HDR", "trash_id": "493b6d1dbec3c3364c59d7607f7e3405", "required": true }
+  ],
+  "quality_profiles": {
+    "include": { "HD Bluray + WEB": "d1d67249d3890e49bc12e275d989a7e9" }
+  }
+}

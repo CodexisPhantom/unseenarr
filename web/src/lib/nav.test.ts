@@ -15,6 +15,11 @@ describe('entryFor', () => {
 		expect(entry?.anyOf).toEqual(['indexers:read']);
 	});
 
+	it('lists the notifications page for settings:read only', () => {
+		const entry = navEntries.find((candidate) => candidate.path === 'settings/notifications');
+		expect(entry?.anyOf).toEqual(['settings:read']);
+	});
+
 	it('guards the collections pages with library:read', () => {
 		expect(entryFor('collections')?.title).toBe('Collections');
 		expect(entryFor('collections')?.anyOf).toEqual(['library:read']);
@@ -23,6 +28,12 @@ describe('entryFor', () => {
 
 	it('guards the import page with import:run', () => {
 		expect(entryFor('import')?.anyOf).toEqual(['import:run']);
+	});
+
+	it('lists the tasks page for system:tasks only', () => {
+		const entry = navEntries.find((e) => e.path === 'system/tasks');
+		expect(entry).toBeDefined();
+		expect(entry?.anyOf).toEqual(['system:tasks']);
 	});
 
 	it('needs no permission for the home page and unknown pages', () => {

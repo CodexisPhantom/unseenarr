@@ -24,6 +24,7 @@ rand.workspace = true
 rust-embed.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sea-orm.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 tokio-util = { version = "0.7", features = ["io"] }
@@ -37,6 +38,7 @@ utoipa-axum.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 wiremock.workspace = true
+zip.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

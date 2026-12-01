@@ -116,7 +116,7 @@ pub async fn run(state: &AppState) -> Result<SearchSummary, String> {
             tokio::time::sleep(Duration::from_millis(delay)).await;
         }
         summary.searched += 1;
-        match search_movie_profile(state.clone(), movie.clone(), &item.profile).await {
+        match search_movie_profile(state.clone(), movie.clone(), Some(item.profile.id)).await {
             Ok(found) => summary.grabbed += grab_best(state, &found.releases).await,
             Err(problem) => {
                 tracing::warn!(
@@ -163,7 +163,7 @@ pub(crate) async fn search_movie(
             continue;
         }
         summary.searched += 1;
-        let found = search_movie_profile(state.clone(), movie.clone(), profile).await?;
+        let found = search_movie_profile(state.clone(), movie.clone(), Some(profile.id)).await?;
         summary.grabbed += grab_best(state, &found.releases).await;
     }
     Ok(summary)

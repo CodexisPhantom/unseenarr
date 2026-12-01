@@ -364,6 +364,23 @@ fn app_router_passes_route_coverage() {
                 path: "/api/v1/tasks/{name}/run".to_owned(),
                 access: Some(Access::Permission(Permission::SystemTasks)),
             },
+            profiles(Method::GET, "/api/v1/backups", Permission::SystemBackup),
+            profiles(Method::POST, "/api/v1/backups", Permission::SystemBackup),
+            profiles(
+                Method::GET,
+                "/api/v1/backups/{id}",
+                Permission::SystemBackup
+            ),
+            profiles(
+                Method::DELETE,
+                "/api/v1/backups/{id}",
+                Permission::SystemBackup
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/backups/{id}/restore",
+                Permission::SystemBackup
+            ),
             profiles(
                 Method::GET,
                 "/api/v1/quality-profiles",
@@ -468,6 +485,7 @@ fn app_router_passes_route_coverage() {
                 Permission::ImportRun
             ),
             profiles(Method::GET, "/api/v1/movies/lookup", Permission::LibraryAdd),
+            profiles(Method::GET, "/api/v1/shows/lookup", Permission::LibraryAdd),
             profiles(Method::GET, "/api/v1/movies", Permission::LibraryRead),
             profiles(Method::POST, "/api/v1/movies", Permission::LibraryAdd),
             profiles(Method::GET, "/api/v1/movies/{id}", Permission::LibraryRead),
@@ -588,6 +606,21 @@ fn app_router_passes_route_coverage() {
             ),
             profiles(
                 Method::GET,
+                "/api/v1/trash-guides",
+                Permission::ProfilesRead
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/trash-guides/apply",
+                Permission::ProfilesManage
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/trash-guides/sync",
+                Permission::SystemTasks
+            ),
+            profiles(
+                Method::GET,
                 "/api/v1/settings/tmdb",
                 Permission::SettingsRead
             ),
@@ -619,6 +652,36 @@ fn app_router_passes_route_coverage() {
             profiles(
                 Method::PUT,
                 "/api/v1/settings/import",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::GET,
+                "/api/v1/settings/backup",
+                Permission::SettingsRead
+            ),
+            profiles(
+                Method::PUT,
+                "/api/v1/settings/backup",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::GET,
+                "/api/v1/settings/notifications",
+                Permission::SettingsRead
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/settings/notifications",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::DELETE,
+                "/api/v1/settings/notifications/{id}",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::PATCH,
+                "/api/v1/settings/notifications/{id}",
                 Permission::SettingsManage
             ),
             profiles(

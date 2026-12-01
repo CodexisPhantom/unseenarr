@@ -242,6 +242,7 @@ pub async fn run_pending(state: &AppState) -> Summary {
             fail(
                 state,
                 row.download.id,
+                &row.movie_title,
                 "the naming settings could not be read",
                 library_id,
             )
@@ -268,8 +269,22 @@ pub async fn run_pending(state: &AppState) -> Summary {
                 {
                     Ok(Some((_, after))) => {
                         publish_state(state, row.download.id, &before, &after.state, library_id);
+                        crate::notifications::notify(
+                            state,
+                            "imported",
+                            serde_json::json!({
+                                "movieId": outcome.movie_id,
+                                "movieTitle": row.movie_title,
+                                "downloadId": row.download.id,
+                                "releaseTitle": row.download.release_title,
+                                "hardlinked": outcome.hardlinked,
+                            }),
+                        )
+                        .await;
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        tracing::warn!(download = row.download.id, "could not finish import");
+                    }
                     Err(error) => {
                         tracing::warn!(download = row.download.id, %error, "could not finish import");
                     }
@@ -288,6 +303,15 @@ pub async fn run_pending(state: &AppState) -> Summary {
                     already = outcome.already,
                     "download imported"
                 );
+                // The fetch lock may be held by the scheduled fetch, so it
+                // must not hold up the import loop.
+                let state = state.clone();
+                let movie_id = outcome.movie_id;
+                tokio::spawn(async move {
+                    if let Err(error) = crate::subtitles::fetch_movie(&state, movie_id).await {
+                        tracing::warn!(movie = movie_id, %error, "subtitle fetch after import");
+                    }
+                });
                 summary.imported += 1;
             }
             Err(error) => {
@@ -297,7 +321,14 @@ pub async fn run_pending(state: &AppState) -> Summary {
                     %error,
                     "download import failed"
                 );
-                fail(state, row.download.id, &message, library_id).await;
+                fail(
+                    state,
+                    row.download.id,
+                    &row.movie_title,
+                    &message,
+                    library_id,
+                )
+                .await;
                 summary.failed += 1;
             }
         }
@@ -305,7 +336,13 @@ pub async fn run_pending(state: &AppState) -> Summary {
     summary
 }
 
-async fn fail(state: &AppState, download_id: i32, message: &str, library: Option<i32>) {
+async fn fail(
+    state: &AppState,
+    download_id: i32,
+    movie_title: &str,
+    message: &str,
+    library: Option<i32>,
+) {
     match db::downloads::advance(
         &state.db,
         download_id,
@@ -316,6 +353,18 @@ async fn fail(state: &AppState, download_id: i32, message: &str, library: Option
     {
         Ok(Some((before, after))) => {
             publish_state(state, download_id, &before.state, &after.state, library);
+            crate::notifications::notify(
+                state,
+                "failed",
+                serde_json::json!({
+                    "movieId": after.movie_id,
+                    "movieTitle": movie_title,
+                    "downloadId": download_id,
+                    "releaseTitle": after.release_title,
+                    "message": message,
+                }),
+            )
+            .await;
         }
         Ok(None) => {}
         Err(error) => {

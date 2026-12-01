@@ -109,7 +109,7 @@ async fn replace_format_scores(
 }
 
 /// Every profile, by name.
-pub async fn list(db: &DatabaseConnection) -> Result<Vec<quality_profiles::Model>, DbErr> {
+pub async fn list(db: &impl ConnectionTrait) -> Result<Vec<quality_profiles::Model>, DbErr> {
     quality_profiles::Entity::find()
         .order_by_asc(quality_profiles::Column::Name)
         .all(db)
@@ -123,10 +123,32 @@ pub async fn find(
     quality_profiles::Entity::find_by_id(id).one(db).await
 }
 
+pub async fn find_by_trash_id(
+    db: &impl ConnectionTrait,
+    trash_id: &str,
+) -> Result<Option<quality_profiles::Model>, DbErr> {
+    quality_profiles::Entity::find()
+        .filter(quality_profiles::Column::TrashId.eq(trash_id))
+        .one(db)
+        .await
+}
+
+/// Records the TRaSH guide id a profile was created from.
+pub async fn set_trash_id(db: &impl ConnectionTrait, id: i32, trash_id: &str) -> Result<(), DbErr> {
+    quality_profiles::ActiveModel {
+        id: Set(id),
+        trash_id: Set(Some(trash_id.to_owned())),
+        ..Default::default()
+    }
+    .update(db)
+    .await?;
+    Ok(())
+}
+
 /// Every custom format ordered by name, with the score assigned by `profile_id`
 /// (defaulting to `0`).
 pub async fn format_scores(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     profile_id: i32,
 ) -> Result<Vec<ProfileFormatScore>, DbErr> {
     let mut map = format_scores_for_profiles(db, &[profile_id]).await?;
@@ -136,7 +158,7 @@ pub async fn format_scores(
 /// Loads [`format_scores`] for many profiles in two queries (all custom formats
 /// and all score rows for the given profiles).
 pub async fn format_scores_for_profiles(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     profile_ids: &[i32],
 ) -> Result<HashMap<i32, Vec<ProfileFormatScore>>, DbErr> {
     if profile_ids.is_empty() {
@@ -263,6 +285,56 @@ pub async fn update(
     let updated = profile.update(&txn).await?;
     replace_format_scores(&txn, id, &values.format_scores).await?;
     txn.commit().await?;
+    Ok(updated)
+}
+
+/// Creates a profile using a caller-owned transaction.
+pub async fn create_in(
+    db: &impl ConnectionTrait,
+    values: Values,
+) -> Result<quality_profiles::Model, ProfileError> {
+    let now = crate::now();
+    let created = quality_profiles::ActiveModel {
+        name: Set(values.name),
+        upgrade_allowed: Set(values.upgrade_allowed),
+        cutoff_quality_id: Set(values.cutoff_quality_id),
+        items: Set(values.items),
+        language: Set(values.language),
+        min_format_score: Set(values.min_format_score),
+        cutoff_format_score: Set(values.cutoff_format_score),
+        min_upgrade_format_score: Set(values.min_upgrade_format_score),
+        created_at: Set(now.clone()),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db)
+    .await?;
+    replace_format_scores(db, created.id, &values.format_scores).await?;
+    Ok(created)
+}
+
+/// Updates a profile using a caller-owned transaction.
+pub async fn update_in(
+    db: &impl ConnectionTrait,
+    id: i32,
+    values: Values,
+) -> Result<quality_profiles::Model, ProfileError> {
+    let mut profile: quality_profiles::ActiveModel = quality_profiles::Entity::find_by_id(id)
+        .one(db)
+        .await?
+        .ok_or(ProfileError::NotFound)?
+        .into();
+    profile.name = Set(values.name);
+    profile.upgrade_allowed = Set(values.upgrade_allowed);
+    profile.cutoff_quality_id = Set(values.cutoff_quality_id);
+    profile.items = Set(values.items);
+    profile.language = Set(values.language);
+    profile.min_format_score = Set(values.min_format_score);
+    profile.cutoff_format_score = Set(values.cutoff_format_score);
+    profile.min_upgrade_format_score = Set(values.min_upgrade_format_score);
+    profile.updated_at = Set(crate::now());
+    let updated = profile.update(db).await?;
+    replace_format_scores(db, id, &values.format_scores).await?;
     Ok(updated)
 }
 

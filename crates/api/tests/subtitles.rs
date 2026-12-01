@@ -3,12 +3,14 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
+use db::downloads::NewDownload;
 use db::entities::{role_permissions, roles, user_roles};
 use serde_json::{Value, json};
 use std::fs;
+use std::time::Duration;
 use tempfile::TempDir;
 use tower::ServiceExt;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const HOST: &str = "unseenarr.test";
@@ -534,6 +536,35 @@ async fn the_default_profile_setting_must_name_a_profile() {
         .await;
     assert_eq!(reply["defaultProfileId"], pid);
 
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/subtitles",
+            Some(json!({ "minimumScore": 70 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["defaultProfileId"], pid);
+
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/subtitles",
+            Some(json!({ "defaultProfileId": null })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["defaultProfileId"], Value::Null);
+
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/subtitles",
+            Some(json!({ "defaultProfileId": pid })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
     // Deleting the default profile clears the default.
     app.owner(
         Method::DELETE,
@@ -594,4 +625,238 @@ async fn reading_needs_library_read_and_writing_needs_subtitles_manage() {
         )
         .await;
     assert_eq!(status, StatusCode::CREATED);
+}
+
+const SEARCH: &str = include_str!("../../../fixtures/opensubtitles/search.json");
+/// A search answer for `pt-BR` whose candidate has a file: the shared
+/// `search.json` has none for that language.
+const SEARCH_PT_BR: &str = r#"{
+  "total_pages": 1,
+  "total_count": 1,
+  "per_page": 50,
+  "page": 1,
+  "data": [{
+    "id": "7100",
+    "attributes": {
+      "language": "pt-BR",
+      "download_count": 500,
+      "hearing_impaired": false,
+      "ratings": 8.0,
+      "from_trusted": true,
+      "foreign_parts_only": false,
+      "ai_translated": false,
+      "machine_translated": false,
+      "release": "The.Matrix.1999.1080p.BluRay.x264-GROUP",
+      "moviehash_match": true,
+      "files": [{ "file_id": 90004 }]
+    }
+  }]
+}"#;
+const LOGIN: &str = include_str!("../../../fixtures/opensubtitles/login.json");
+const DOWNLOAD: &str = include_str!("../../../fixtures/opensubtitles/download.json");
+const DOWNLOAD_LAST: &str = include_str!("../../../fixtures/opensubtitles/download_last.json");
+const SUBTITLE_FILE: &[u8] = include_bytes!("../../../fixtures/opensubtitles/subtitle.srt");
+
+/// Mounts the OpenSubtitles answers: a search per language, each download id
+/// with `download_body`, and the linked file.
+async fn mount_opensubtitles(server: &MockServer, download_body: &str, ids: &[u64]) {
+    for (language, body) in [("en", SEARCH), ("pt-BR", SEARCH_PT_BR)] {
+        Mock::given(method("GET"))
+            .and(path("/subtitles"))
+            .and(wiremock::matchers::query_param("languages", language))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/json"))
+            .mount(server)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .and(path("/login"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(LOGIN.as_bytes().to_vec(), "application/json"),
+        )
+        .mount(server)
+        .await;
+    for id in ids {
+        let body = download_body.replace("{{base}}", &server.uri());
+        Mock::given(method("POST"))
+            .and(path("/download"))
+            .and(body_json(json!({ "file_id": id })))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/json"))
+            .mount(server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path(
+            "/files/90001/The.Matrix.1999.1080p.BluRay.x264-GROUP.srt",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(SUBTITLE_FILE))
+        .mount(server)
+        .await;
+}
+
+/// The OpenSubtitles settings, with the default score lowered so the
+/// fixtures' candidates qualify.
+async fn opensubtitles_settings(lib: &Library) {
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/subtitles",
+            Some(json!({
+                "minimumScore": 40,
+                "excludeMachineTranslated": false,
+                "apiKey": "key-123",
+                "username": "neo",
+                "password": "pa&ss",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+}
+
+/// An English and a Brazilian Portuguese profile on the movie, and the state
+/// pointed at the mock server with no delay.
+async fn want_two_languages(lib: &Library, movie: i64, server: &MockServer) -> AppState {
+    let (status, created) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/language-profiles",
+            Some(json!({
+                "name": "English and Portuguese",
+                "items": [
+                    { "language": "en", "kind": "normal" },
+                    { "language": "pt-BR", "kind": "normal" },
+                ],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let profile = created["id"].as_i64().unwrap();
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::PUT,
+            &format!("/api/v1/movies/{movie}/language-profile"),
+            Some(json!({ "languageProfileId": profile })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    opensubtitles_settings(lib).await;
+
+    let mut state = lib.app.state.clone();
+    state.opensubtitles_base_url = server.uri();
+    state.subtitles_min_delay = Duration::ZERO;
+    state
+}
+
+async fn downloads_requested(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| request.method.as_str() == "POST" && request.url.path() == "/download")
+        .count()
+}
+
+#[tokio::test]
+async fn an_imported_movie_gets_a_subtitle_in_each_wanted_language() {
+    let server = MockServer::start().await;
+    let lib = library(&server, &[VIDEO]).await;
+    let id = adopt(&lib).await;
+    let state = want_two_languages(&lib, id, &server).await;
+    mount_opensubtitles(&server, DOWNLOAD, &[90001, 90004]).await;
+
+    // A completed download whose target is the file the movie has already:
+    // the import records it as present and the subtitle fetch runs after.
+    let movie = db::movies::find(&state.db, id as i32)
+        .await
+        .unwrap()
+        .unwrap();
+    let profile = movie
+        .profiles
+        .first()
+        .expect("the adopted movie has a profile");
+    let source = tempfile::tempdir().unwrap();
+    let video = source
+        .path()
+        .join("The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv");
+    fs::write(&video, "x").unwrap();
+    let download = db::downloads::create(
+        &state.db,
+        NewDownload {
+            movie_id: id as i32,
+            movie_profile_id: Some(profile.id),
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "subtitle-test".into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: lib.hd as i32,
+            custom_format_score: 0,
+            size: 1,
+            state: "completed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::downloads::set_content_path(&state.db, download.id, video.to_str().unwrap())
+        .await
+        .unwrap();
+
+    let summary = api::importer::run_pending(&state).await;
+    assert_eq!(summary.imported, 1, "{summary:?}");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while downloads_requested(&server).await < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the post-import subtitle fetch completes");
+
+    // The import replaced the adopted file: its name is the subtitle base.
+    let files = db::movies::files_of(&state.db, id as i32).await.unwrap();
+    assert_eq!(files.len(), 1, "{files:?}");
+    let base = files[0]
+        .relative_path
+        .strip_suffix(".mkv")
+        .expect("the video keeps its extension")
+        .to_owned();
+    let (status, reply) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/movies/{id}/subtitles"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        listed(&reply),
+        [
+            format!("en/normal/{base}.en.srt"),
+            format!("pt-BR/normal/{base}.pt-BR.srt"),
+        ]
+    );
+    for subtitle in reply["subtitles"].as_array().unwrap() {
+        assert_eq!(subtitle["provider"], "opensubtitles");
+    }
+    for name in [format!("{base}.en.srt"), format!("{base}.pt-BR.srt")] {
+        let path = lib.movie_dir.join(name);
+        assert_eq!(fs::read(path).unwrap(), SUBTITLE_FILE);
+    }
+}
+
+#[tokio::test]
+async fn the_scheduled_task_never_exceeds_the_download_quota() {
+    let server = MockServer::start().await;
+    let lib = library(&server, &[VIDEO]).await;
+    let id = adopt(&lib).await;
+    let state = want_two_languages(&lib, id, &server).await;
+    // The last download answer says no unit is left until 2099.
+    mount_opensubtitles(&server, DOWNLOAD_LAST, &[90001, 90004]).await;
+
+    let first = api::subtitles::fetch_wanted(&state).await.unwrap();
+    assert_eq!((first.downloaded, first.failed), (1, 0));
+    assert_eq!(downloads_requested(&server).await, 1);
+
+    // The quota is used up, so the next run downloads nothing at all.
+    let second = api::subtitles::fetch_wanted(&state).await.unwrap();
+    assert_eq!(second.downloaded, 0);
+    assert_eq!(downloads_requested(&server).await, 1);
 }

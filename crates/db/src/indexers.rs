@@ -171,6 +171,23 @@ pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<(), IndexerError
     Ok(())
 }
 
+/// Records the newest RSS item an indexer returned (issue #68).
+pub async fn set_rss_last_seen(
+    db: &DatabaseConnection,
+    id: i32,
+    guid: &str,
+    published_at: Option<&str>,
+) -> Result<(), DbErr> {
+    let Some(row) = find(db, id).await? else {
+        return Ok(());
+    };
+    let mut active: indexers::ActiveModel = row.model.into();
+    active.rss_last_seen_guid = Set(Some(guid.to_owned()));
+    active.rss_last_seen_at = Set(published_at.map(str::to_owned));
+    active.update(db).await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

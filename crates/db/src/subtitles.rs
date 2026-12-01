@@ -150,6 +150,118 @@ pub async fn set_movie_profile(
         > 0)
 }
 
+/// A subtitle that a movie file still needs.
+#[derive(Debug, Clone)]
+pub struct Wanted {
+    pub movie: movies::Model,
+    pub file: movie_files::Model,
+    pub language: String,
+    pub kind: Kind,
+}
+
+/// Every subtitle still wanted (docs/03-domain-model.md, "Subtitles (M10)"):
+/// a monitored movie with a language profile, whose video file has no
+/// subtitle for a profile item. Only the items up to the cutoff are looked
+/// for.
+pub async fn wanted(db: &DatabaseConnection) -> Result<Vec<Wanted>, DbErr> {
+    let rows = movies::Entity::find()
+        .filter(movies::Column::Monitored.eq(true))
+        .filter(movies::Column::LanguageProfileId.is_not_null())
+        .order_by_asc(movies::Column::Id)
+        .all(db)
+        .await?;
+    let mut wanted = Vec::new();
+    for movie in rows {
+        let Some(profile_id) = movie.language_profile_id else {
+            continue;
+        };
+        let Some(profile) = find_profile(db, profile_id).await? else {
+            continue;
+        };
+        let items: Vec<unseenarr_core::subtitle::Item> =
+            serde_json::from_value(profile.items).unwrap_or_default();
+        let items = match profile.cutoff {
+            Some(cutoff) => items
+                .get(..usize::try_from(cutoff).unwrap_or(0).saturating_add(1))
+                .unwrap_or_default(),
+            None => items.as_slice(),
+        };
+        if items.is_empty() {
+            continue;
+        }
+        let files: Vec<movie_files::Model> = movie_files::Entity::find()
+            .filter(movie_files::Column::MovieId.eq(movie.id))
+            .order_by_asc(movie_files::Column::Id)
+            .all(db)
+            .await?;
+        let have: HashSet<(i32, String, String)> = of_movie(db, movie.id)
+            .await?
+            .into_iter()
+            .map(|row| (row.movie_file_id, row.language, row.kind))
+            .collect();
+        for file in files {
+            for item in items {
+                let key = (
+                    file.id,
+                    item.language.clone(),
+                    item.kind.as_str().to_owned(),
+                );
+                if !have.contains(&key) {
+                    wanted.push(Wanted {
+                        movie: movie.clone(),
+                        file: file.clone(),
+                        language: item.language.clone(),
+                        kind: item.kind,
+                    });
+                }
+            }
+        }
+    }
+    Ok(wanted)
+}
+
+/// A subtitle that a provider delivered.
+#[derive(Debug, Clone)]
+pub struct Downloaded {
+    pub movie_file_id: i32,
+    pub language: String,
+    pub kind: Kind,
+    /// Relative to the movie folder, with `/` between the parts.
+    pub relative_path: String,
+    /// The provider's name, such as `opensubtitles`.
+    pub provider: String,
+    pub provider_id: String,
+    pub score: i32,
+}
+
+/// Records a downloaded subtitle. `false` when the file already has one for
+/// that language and kind, which a concurrent run may have added.
+pub async fn insert_provider(
+    db: &DatabaseConnection,
+    downloaded: Downloaded,
+) -> Result<bool, DbErr> {
+    let inserted = subtitles::ActiveModel {
+        movie_file_id: Set(downloaded.movie_file_id),
+        language: Set(downloaded.language),
+        kind: Set(downloaded.kind.as_str().to_owned()),
+        relative_path: Set(downloaded.relative_path),
+        provider: Set(Some(downloaded.provider)),
+        provider_id: Set(Some(downloaded.provider_id)),
+        score: Set(Some(downloaded.score)),
+        added_at: Set(crate::now()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await;
+    match inserted {
+        Ok(_) => Ok(true),
+        Err(error) if matches!(error.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) => {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Every subtitle of every file of a movie, by file, language and kind.
 pub async fn of_movie(
     db: &DatabaseConnection,
@@ -418,6 +530,75 @@ mod tests {
                 ("es".to_owned(), None),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn wanted_lists_the_profile_items_a_file_lacks() {
+        let (db, _dir) = temp_db().await;
+        let (movie, file) = movie_with_file(&db).await;
+        let profile = create_profile(
+            &db,
+            Values {
+                name: "English and Portuguese".to_owned(),
+                items: json!([
+                    { "language": "en", "kind": "normal" },
+                    { "language": "pt-BR", "kind": "normal" },
+                ]),
+                cutoff: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            set_movie_profile(&db, movie, Some(profile.id))
+                .await
+                .unwrap()
+        );
+
+        let listed = wanted(&db).await.unwrap();
+        let pairs: Vec<_> = listed
+            .iter()
+            .map(|w| (w.movie.id, w.file.id, w.language.as_str(), w.kind))
+            .collect();
+        assert_eq!(
+            pairs,
+            [(1, 1, "en", Kind::Normal), (1, 1, "pt-BR", Kind::Normal)]
+        );
+
+        // One arrives: only the other is still wanted, and a second insert
+        // for the same language and kind is refused.
+        let downloaded = Downloaded {
+            movie_file_id: file,
+            language: "en".to_owned(),
+            kind: Kind::Normal,
+            relative_path: "The Matrix.en.srt".to_owned(),
+            provider: "opensubtitles".to_owned(),
+            provider_id: "7001".to_owned(),
+            score: 70,
+        };
+        assert!(insert_provider(&db, downloaded.clone()).await.unwrap());
+        assert!(!insert_provider(&db, downloaded).await.unwrap());
+        let listed = wanted(&db).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].language, "pt-BR");
+        assert_eq!(listed[0].kind, Kind::Normal);
+
+        // A cutoff stops the search after the item it names.
+        update_profile(
+            &db,
+            profile.id,
+            Values {
+                name: "English and Portuguese".to_owned(),
+                items: json!([
+                    { "language": "en", "kind": "normal" },
+                    { "language": "pt-BR", "kind": "normal" },
+                ]),
+                cutoff: Some(0),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(wanted(&db).await.unwrap().is_empty());
     }
 
     #[tokio::test]
