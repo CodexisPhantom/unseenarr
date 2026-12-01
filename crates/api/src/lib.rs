@@ -26,6 +26,7 @@ mod lookup;
 mod me;
 mod movies;
 mod naming_settings;
+pub mod notifications;
 mod owner;
 mod profiles;
 mod proxy;
@@ -569,6 +570,18 @@ pub fn routes() -> ApiRouter {
         .require(
             Permission::SettingsManage,
             routes!(backups::update_settings),
+        )
+        .require(
+            Permission::SettingsRead,
+            routes!(notifications::list_targets),
+        )
+        .require(
+            Permission::SettingsManage,
+            routes!(
+                notifications::create_target,
+                notifications::update_target,
+                notifications::delete_target
+            ),
         )
         .require(Permission::SettingsRead, routes!(proxy::get_settings))
         .require(

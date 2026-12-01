@@ -32,6 +32,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0021DownloadContentPath),
             Box::new(M0022ScheduledTasks),
             Box::new(M0023IndexerRssLastSeen),
+            Box::new(M0024Notifications),
         ]
     }
 }
@@ -1236,6 +1237,51 @@ impl MigrationTrait for M0023IndexerRssLastSeen {
         manager
             .get_connection()
             .execute_unprepared(M0023_UP)
+            .await?;
+        Ok(())
+    }
+}
+
+struct M0024Notifications;
+
+impl MigrationName for M0024Notifications {
+    fn name(&self) -> &str {
+        "m0024_notifications"
+    }
+}
+
+/// Notification targets and their delivery queue (docs/04-database.md).
+const M0024_UP: &str = r#"
+CREATE TABLE notification_targets (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    name text NOT NULL,
+    kind text NOT NULL,
+    url text NOT NULL,
+    events json NOT NULL,
+    enabled integer NOT NULL DEFAULT 1,
+    created_at text NOT NULL
+);
+CREATE UNIQUE INDEX notification_targets_name_idx ON notification_targets (name);
+
+CREATE TABLE notification_deliveries (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    target_id integer NOT NULL REFERENCES notification_targets (id) ON DELETE CASCADE,
+    event text NOT NULL,
+    payload json NOT NULL,
+    attempts integer NOT NULL DEFAULT 0,
+    next_attempt_at text NOT NULL,
+    last_error text,
+    created_at text NOT NULL
+);
+CREATE INDEX notification_deliveries_due_idx ON notification_deliveries (next_attempt_at);
+"#;
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0024Notifications {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .get_connection()
+            .execute_unprepared(M0024_UP)
             .await?;
         Ok(())
     }

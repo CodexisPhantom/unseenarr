@@ -17,6 +17,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::AppState;
 use crate::downloads::Poller;
+use crate::notifications::DELIVERY_INTERVAL_SECONDS;
 
 /// Setting for the metadata refresh interval (`docs/10-configuration.md`).
 pub const METADATA_REFRESH_KEY: &str = "tasks.metadata_refresh_interval_hours";
@@ -116,7 +117,8 @@ pub struct Scheduler {
 
 impl Scheduler {
     /// Registers the built-in work: download polling, metadata refresh and
-    /// the subtitle search.
+    /// Registers the built-in work: download polling, metadata refresh, RSS
+    /// sync, subtitle search, backups and notification delivery.
     pub async fn new(state: AppState) -> Result<Arc<Self>, DbErr> {
         let poller = Arc::new(Mutex::new(Poller::new()));
         let download_state = state.clone();
@@ -229,6 +231,15 @@ impl Scheduler {
             Box::pin(async move { crate::backups::run_scheduled(&state).await })
         });
 
+        let deliver_state = state.clone();
+        let deliver: TaskHandler = Arc::new(move || {
+            let state = deliver_state.clone();
+            Box::pin(async move {
+                crate::notifications::deliver_pending(&state).await;
+                Ok(None)
+            })
+        });
+
         Self::with_tasks(
             state,
             vec![
@@ -272,6 +283,11 @@ impl Scheduler {
                         default_seconds: 24,
                     },
                     backup,
+                ),
+                Task::new(
+                    "notifications.deliver",
+                    Interval::Fixed(DELIVERY_INTERVAL_SECONDS),
+                    deliver,
                 ),
             ],
         )

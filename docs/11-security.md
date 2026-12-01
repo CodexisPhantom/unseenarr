@@ -137,7 +137,8 @@ Action names are `area.verb`: `auth.sign_in`, `auth.sign_in_failed`,
 `user.deleted`, `user.permissions_changed`, `owner.transferred`, `role.created`, `role.updated`,
 `role.deleted`, `quality_profile.created`, `quality_profile.updated`,
 `quality_profile.deleted`, `root_folder.created`, `root_folder.deleted`,
-`setting.updated`, `api_key.created`, `api_key.revoked`. A failed sign-in names
+`setting.updated`, `api_key.created`, `api_key.revoked`,
+`notification.created`, `notification.updated`, `notification.deleted`. A failed sign-in names
 the email that was tried and no user. The address is the peer of the
 connection; `UNSEENARR_TRUSTED_PROXIES` is not read yet. Nothing in the app
 updates or deletes a row; retention is still open (docs/04).

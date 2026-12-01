@@ -261,17 +261,19 @@ async fn the_built_in_tasks_are_registered() {
             "metadata.refresh",
             "rss.sync",
             "subtitles.search",
-            "backups.create"
+            "backups.create",
+            "notifications.deliver"
         ]
     );
     let rows = db::tasks::list(&state.db).await.unwrap();
-    assert_eq!(rows.len(), 5);
+    assert_eq!(rows.len(), 6);
     assert_eq!(rows[0].name, "backups.create");
     assert_eq!(rows[1].name, "downloads.poll");
     assert_eq!(rows[2].name, "metadata.refresh");
-    assert_eq!(rows[3].name, "rss.sync");
-    assert_eq!(rows[4].name, "subtitles.search");
+    assert_eq!(rows[3].name, "notifications.deliver");
+    assert_eq!(rows[4].name, "rss.sync");
+    assert_eq!(rows[5].name, "subtitles.search");
     assert!(rows[0].interval_seconds >= 3600);
     assert!(rows[2].interval_seconds >= 3600);
-    assert_eq!(rows[3].interval_seconds, 1800);
+    assert_eq!(rows[4].interval_seconds, 1800);
 }

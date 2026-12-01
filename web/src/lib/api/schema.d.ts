@@ -1346,6 +1346,45 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/settings/notifications": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Every notification target, ordered by name. */
+        get: operations["list_targets"];
+        put?: never;
+        /** Adds a notification target. The URL is stored encrypted. */
+        post: operations["create_target"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/settings/notifications/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Deletes a notification target and its pending deliveries. */
+        delete: operations["delete_target"];
+        options?: never;
+        head?: never;
+        /**
+         * Changes a notification target. A request without `url` keeps the stored
+         *     URL. The kind cannot change.
+         */
+        patch: operations["update_target"];
+        trace?: never;
+    };
     "/api/v1/settings/proxy": {
         parameters: {
             query?: never;
@@ -2416,6 +2455,16 @@ export interface components {
             /** Format: int32 */
             qualityProfileId: number;
         };
+        NewNotificationTarget: {
+            enabled?: boolean;
+            /** @description At least one of `grabbed`, `imported` and `failed`. */
+            events: string[];
+            /** @description `webhook` or `discord`. Defaults to `webhook`. */
+            kind?: string;
+            name: string;
+            /** @description Stored encrypted and never returned. */
+            url: string;
+        };
         NewQualityProfile: {
             /** Format: int32 */
             cutoff: number;
@@ -2482,6 +2531,28 @@ export interface components {
             /** @description Scoped role assignments. When provided, takes precedence over `roleIds`. */
             roleAssignments?: components["schemas"]["RoleAssignment"][] | null;
             roleIds?: number[];
+        };
+        NotificationTarget: {
+            createdAt: string;
+            enabled: boolean;
+            /** @description `grabbed`, `imported` and `failed`. */
+            events: string[];
+            /** @description The URL itself is never returned. */
+            hasUrl: boolean;
+            /** Format: int32 */
+            id: number;
+            /** @description `webhook` or `discord`. */
+            kind: string;
+            name: string;
+            /** @description A URL is stored but cannot be decrypted: enter it again. */
+            urlMustBeReentered: boolean;
+        };
+        NotificationTargetPatch: {
+            enabled?: boolean | null;
+            events?: string[] | null;
+            name?: string | null;
+            /** @description Absent keeps the stored URL. */
+            url?: string | null;
         };
         ParsedReleaseSummary: {
             edition?: string | null;
@@ -7643,6 +7714,188 @@ export interface operations {
                 };
             };
             /** @description A template has an unknown token */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_targets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The notification targets */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationTarget"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    create_target: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewNotificationTarget"];
+            };
+        };
+        responses: {
+            /** @description The new target */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationTarget"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The name is taken */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_target: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Notification target id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such target */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_target: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Notification target id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NotificationTargetPatch"];
+            };
+        };
+        responses: {
+            /** @description The changed target */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationTarget"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such target */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The name is taken */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
             422: {
                 headers: {
                     [name: string]: unknown;

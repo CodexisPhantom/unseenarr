@@ -646,6 +646,26 @@ fn app_router_passes_route_coverage() {
             ),
             profiles(
                 Method::GET,
+                "/api/v1/settings/notifications",
+                Permission::SettingsRead
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/settings/notifications",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::DELETE,
+                "/api/v1/settings/notifications/{id}",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::PATCH,
+                "/api/v1/settings/notifications/{id}",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::GET,
                 "/api/v1/settings/proxy",
                 Permission::SettingsRead
             ),

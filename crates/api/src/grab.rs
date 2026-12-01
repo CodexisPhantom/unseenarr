@@ -255,6 +255,20 @@ pub(crate) async fn send_to_client(
         // turn a successful grab into an error.
         tracing::error!(%error, download_id = download.id, "could not record the grab");
     }
+    crate::notifications::notify(
+        state,
+        "grabbed",
+        serde_json::json!({
+            "movieId": release.movie_id,
+            "movieTitle": movie.model.title,
+            "downloadId": download.id,
+            "releaseTitle": release.title,
+            "indexerId": release.indexer_id,
+            "qualityId": release.quality_id,
+            "size": release.size,
+        }),
+    )
+    .await;
     Ok(Grabbed {
         download_id: download.id,
         download_client_id: client.model.id,
