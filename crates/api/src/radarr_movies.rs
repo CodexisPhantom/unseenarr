@@ -303,7 +303,7 @@ pub async fn lookup_movie(
 
     let tmdb_id = match term {
         LookupTerm::Tmdb(tmdb_id) => tmdb_id,
-        LookupTerm::Text(_) | LookupTerm::Imdb(_) => {
+        LookupTerm::Text(_) | LookupTerm::Imdb(_) | LookupTerm::Tvdb(_) => {
             tracing::warn!(
                 method = "GET",
                 path = "/radarr/api/v3/movie/lookup",

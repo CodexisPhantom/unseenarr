@@ -1390,7 +1390,10 @@ export interface paths {
         };
         /** The subtitle settings. */
         get: operations["get_settings"];
-        /** Changes the subtitle settings. `null` clears the default profile. */
+        /**
+         * Changes the subtitle settings. `null` clears the default profile; an
+         *     absent field keeps its stored value.
+         */
         put: operations["update_settings"];
         post?: never;
         delete?: never;
@@ -2981,13 +2984,47 @@ export interface components {
          * @enum {string}
          */
         SubtitleKind: "normal" | "hi" | "forced";
+        /** @description The subtitle settings (docs/10-configuration.md). */
         SubtitleSettings: {
+            /** @description A key is stored but cannot be decrypted: enter it again. */
+            apiKeyMustBeReentered: boolean;
             /**
              * Format: int32
              * @description The language profile of a new movie. Absent: new movies want no
              *     subtitles.
              */
             defaultProfileId?: number | null;
+            /** @description Machine and AI translated subtitles are not downloaded. */
+            excludeMachineTranslated: boolean;
+            /** @description An API key is stored and readable. */
+            hasApiKey: boolean;
+            /** @description An OpenSubtitles username and password are stored. */
+            hasCredentials: boolean;
+            /**
+             * Format: int32
+             * @description The lowest score a candidate may have to be downloaded.
+             */
+            minimumScore: number;
+        };
+        SubtitleSettingsPatch: {
+            /** @description A new key. Absent keeps the stored one. */
+            apiKey?: string | null;
+            /**
+             * Format: int32
+             * @description `null` clears the default profile.
+             */
+            defaultProfileId?: number | null;
+            /** @description Absent keeps the stored value. */
+            excludeMachineTranslated?: boolean | null;
+            /**
+             * Format: int32
+             * @description 0 to 100. Absent keeps the stored value.
+             */
+            minimumScore?: number | null;
+            /** @description A new password. Absent keeps the stored one. */
+            password?: string | null;
+            /** @description A new username. Absent keeps the stored one. */
+            username?: string | null;
         };
         Tag: {
             /** Format: int32 */
@@ -7794,7 +7831,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["SubtitleSettings"];
+                "application/json": components["schemas"]["SubtitleSettingsPatch"];
             };
         };
         responses: {
