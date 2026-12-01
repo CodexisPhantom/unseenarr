@@ -13,6 +13,9 @@
 //! delay between them.
 
 use std::fmt;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::Path;
 use std::sync::{Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -418,6 +421,28 @@ fn extension(file_name: Option<&str>) -> String {
                 && extension.bytes().all(|b| b.is_ascii_alphanumeric())
         })
         .unwrap_or_else(|| "srt".to_owned())
+}
+
+/// The OpenSubtitles hash of a video file: the sum of the 64-bit little-endian
+/// words of its first and last 64 KiB, plus its size, as 16 hex digits. `None`
+/// for a file under 128 KiB, which no video is.
+pub fn hash_file(path: &Path) -> io::Result<Option<String>> {
+    const CHUNK: usize = 64 * 1024;
+    let mut file = File::open(path)?;
+    let size = file.metadata()?.len();
+    if size < 2 * CHUNK as u64 {
+        return Ok(None);
+    }
+    let mut sum = size;
+    let mut buffer = [0u8; CHUNK];
+    for offset in [0, size - CHUNK as u64] {
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut buffer)?;
+        for word in buffer.as_chunks::<8>().0 {
+            sum = sum.wrapping_add(u64::from_le_bytes(*word));
+        }
+    }
+    Ok(Some(format!("{sum:016x}")))
 }
 
 #[async_trait]
@@ -1093,5 +1118,23 @@ mod tests {
         );
         let shown = format!("{client:?}");
         assert!(!shown.contains("key-123") && !shown.contains("hunter2") && !shown.contains("neo"));
+    }
+
+    #[test]
+    fn the_hash_is_the_sum_of_the_words_and_the_size() {
+        let path = std::env::temp_dir().join(format!(
+            "unseenarr-subtitle-hash-{}.bin",
+            std::process::id()
+        ));
+        // 128 KiB of zeros: only the size adds to the sum.
+        std::fs::write(&path, vec![0u8; 128 * 1024]).unwrap();
+        assert_eq!(
+            hash_file(&path).unwrap().as_deref(),
+            Some("0000000000020000")
+        );
+        // Too small to hold the two chunks: no hash.
+        std::fs::write(&path, b"short").unwrap();
+        assert_eq!(hash_file(&path).unwrap(), None);
+        std::fs::remove_file(&path).unwrap();
     }
 }

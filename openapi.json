@@ -5516,13 +5516,13 @@
         "tags": [
           "settings"
         ],
-        "summary": "Changes the subtitle settings. `null` clears the default profile.",
+        "summary": "Changes the subtitle settings. `null` clears the default profile; an\nabsent field keeps its stored value.",
         "operationId": "update_settings",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/SubtitleSettings"
+                "$ref": "#/components/schemas/SubtitleSettingsPatch"
               }
             }
           },
@@ -10504,7 +10504,19 @@
       },
       "SubtitleSettings": {
         "type": "object",
+        "description": "The subtitle settings (docs/10-configuration.md).",
+        "required": [
+          "minimumScore",
+          "excludeMachineTranslated",
+          "hasApiKey",
+          "apiKeyMustBeReentered",
+          "hasCredentials"
+        ],
         "properties": {
+          "apiKeyMustBeReentered": {
+            "type": "boolean",
+            "description": "A key is stored but cannot be decrypted: enter it again."
+          },
           "defaultProfileId": {
             "type": [
               "integer",
@@ -10512,6 +10524,72 @@
             ],
             "format": "int32",
             "description": "The language profile of a new movie. Absent: new movies want no\nsubtitles."
+          },
+          "excludeMachineTranslated": {
+            "type": "boolean",
+            "description": "Machine and AI translated subtitles are not downloaded."
+          },
+          "hasApiKey": {
+            "type": "boolean",
+            "description": "An API key is stored and readable."
+          },
+          "hasCredentials": {
+            "type": "boolean",
+            "description": "An OpenSubtitles username and password are stored."
+          },
+          "minimumScore": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The lowest score a candidate may have to be downloaded."
+          }
+        }
+      },
+      "SubtitleSettingsPatch": {
+        "type": "object",
+        "properties": {
+          "apiKey": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A new key. Absent keeps the stored one."
+          },
+          "defaultProfileId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "`null` clears the default profile."
+          },
+          "excludeMachineTranslated": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Absent keeps the stored value."
+          },
+          "minimumScore": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "0 to 100. Absent keeps the stored value."
+          },
+          "password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A new password. Absent keeps the stored one."
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A new username. Absent keeps the stored one."
           }
         }
       },

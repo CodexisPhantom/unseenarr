@@ -11,7 +11,13 @@ use crate::secret::{self, Secret, SecretKey};
 
 /// Setting keys that hold a secret. [`set_secret`] and [`get_secret`] refuse
 /// every other key.
-pub const SECRET_KEYS: &[&str] = &["tmdb.api_key", "proxy.url"];
+pub const SECRET_KEYS: &[&str] = &[
+    "tmdb.api_key",
+    "proxy.url",
+    "subtitles.opensubtitles.api_key",
+    "subtitles.opensubtitles.username",
+    "subtitles.opensubtitles.password",
+];
 
 /// Settings given in the environment. `UNSEENARR_SETTING_<KEY>` wins over the
 /// table, where `<KEY>` is the setting key in upper case with `.` written as

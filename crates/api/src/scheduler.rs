@@ -30,6 +30,10 @@ pub const DEFAULT_RSS_SYNC_MINUTES: u64 = 30;
 pub const MISSING_SEARCH_INTERVAL_KEY: &str = "tasks.missing_search_interval_hours";
 /// Default missing search interval, in hours.
 pub const DEFAULT_MISSING_SEARCH_HOURS: u64 = 24;
+/// Setting for the subtitle search interval (`docs/10-configuration.md`).
+pub const SUBTITLE_SEARCH_KEY: &str = "tasks.subtitle_search_interval_hours";
+/// Default subtitle search interval, in hours.
+pub const DEFAULT_SUBTITLE_SEARCH_HOURS: u64 = 24;
 
 const DOWNLOAD_ACTIVE_SECONDS: u64 = 5;
 const DOWNLOAD_IDLE_SECONDS: u64 = 60;
@@ -111,7 +115,8 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
-    /// Registers the built-in work: download polling and metadata refresh.
+    /// Registers the built-in work: download polling, metadata refresh and
+    /// the subtitle search.
     pub async fn new(state: AppState) -> Result<Arc<Self>, DbErr> {
         let poller = Arc::new(Mutex::new(Poller::new()));
         let download_state = state.clone();
@@ -209,6 +214,15 @@ impl Scheduler {
             Box::pin(async move { crate::rss::run(&state).await.map(|()| None) })
         });
 
+        let subtitles_state = state.clone();
+        let subtitles: TaskHandler = Arc::new(move || {
+            let state = subtitles_state.clone();
+            Box::pin(async move {
+                crate::subtitles::fetch_wanted(&state).await?;
+                Ok(None)
+            })
+        });
+
         Self::with_tasks(
             state,
             vec![
@@ -234,6 +248,15 @@ impl Scheduler {
                         default_seconds: crate::rss::DEFAULT_RSS_SYNC_MINUTES,
                     },
                     rss,
+                ),
+                Task::new(
+                    "subtitles.search",
+                    Interval::Setting {
+                        key: SUBTITLE_SEARCH_KEY,
+                        unit_seconds: 3600,
+                        default_seconds: DEFAULT_SUBTITLE_SEARCH_HOURS,
+                    },
+                    subtitles,
                 ),
             ],
         )
