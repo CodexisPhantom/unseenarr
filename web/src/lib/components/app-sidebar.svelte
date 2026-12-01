@@ -1,10 +1,7 @@
 <script lang="ts">
 	import ActivityIcon from '@lucide/svelte/icons/activity';
-<<<<<<< HEAD
 	import BellIcon from '@lucide/svelte/icons/bell';
-=======
 	import ClockIcon from '@lucide/svelte/icons/clock';
->>>>>>> origin/main
 	import FileCodeIcon from '@lucide/svelte/icons/file-code';
 	import ImportIcon from '@lucide/svelte/icons/folder-input';
 	import LayersIcon from '@lucide/svelte/icons/layers';
