@@ -6,6 +6,8 @@
 //! its minimum availability, and grabs the best accepted release of each
 //! profile. `POST /api/v1/movies/{id}/search` runs the same path for one movie.
 
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use axum::Json;
@@ -35,6 +37,26 @@ pub const DEFAULT_MISSING_SEARCH_LIMIT: i64 = 10;
 pub const INDEXER_DELAY_KEY: &str = "search.missing_search_delay_ms";
 /// Default pause between two wanted items, in milliseconds.
 pub const DEFAULT_INDEXER_DELAY_MS: i64 = 1000;
+
+static IN_FLIGHT: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
+
+struct InFlightGuard(i32);
+
+impl InFlightGuard {
+    fn claim(profile_id: i32) -> Option<Self> {
+        let in_flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+        let mut in_flight = in_flight.lock().unwrap_or_else(|error| error.into_inner());
+        in_flight.insert(profile_id).then_some(Self(profile_id))
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let in_flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+        let mut in_flight = in_flight.lock().unwrap_or_else(|error| error.into_inner());
+        in_flight.remove(&self.0);
+    }
+}
 
 /// What one search did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, ToSchema)]
@@ -81,6 +103,9 @@ pub async fn run(state: &AppState) -> Result<SearchSummary, String> {
         ) {
             continue;
         }
+        let Some(_guard) = InFlightGuard::claim(item.profile.id) else {
+            continue;
+        };
         if db::downloads::has_active_for_profile(&state.db, item.profile.id)
             .await
             .map_err(|error| error.to_string())?
@@ -128,6 +153,9 @@ pub(crate) async fn search_movie(
         .iter()
         .filter(|profile| profile.file_id.is_none())
     {
+        let Some(_guard) = InFlightGuard::claim(profile.id) else {
+            continue;
+        };
         if db::downloads::has_active_for_profile(&state.db, profile.id)
             .await
             .map_err(internal)?
@@ -180,6 +208,19 @@ async fn setting_i64(state: &AppState, key: &str, default: i64) -> i64 {
 fn internal(error: impl std::fmt::Display) -> Problem {
     tracing::error!(%error, "missing search");
     Problem::internal()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::InFlightGuard;
+
+    #[test]
+    fn profile_can_only_be_claimed_once_until_guard_drops() {
+        let first = InFlightGuard::claim(i32::MIN).expect("first claim should succeed");
+        assert!(InFlightGuard::claim(i32::MIN).is_none());
+        drop(first);
+        assert!(InFlightGuard::claim(i32::MIN).is_some());
+    }
 }
 
 /// Searches the missing profiles of one movie now.

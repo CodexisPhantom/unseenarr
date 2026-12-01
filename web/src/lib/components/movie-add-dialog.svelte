@@ -70,7 +70,7 @@
 					qualityProfileIds: [profileId],
 					minimumAvailability: availability,
 					monitored,
-					searchOnAdd,
+					searchOnAdd: monitored && searchOnAdd,
 					tags: tagIds
 				}
 			});
@@ -162,8 +162,11 @@
 			</div>
 			<div class="flex items-center justify-between gap-4">
 				<Label for="add-search-on-add">Search when added</Label>
-				<Switch id="add-search-on-add" bind:checked={searchOnAdd} />
+				<Switch id="add-search-on-add" bind:checked={searchOnAdd} disabled={!monitored} />
 			</div>
+			{#if !monitored}
+				<p class="text-sm text-muted-foreground">Search on add needs a monitored movie.</p>
+			{/if}
 			{#if tags.length > 0}
 				<fieldset class="grid gap-2">
 					<legend class="mb-1 text-sm font-medium">Tags</legend>
