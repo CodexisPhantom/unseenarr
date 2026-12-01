@@ -1,3 +1,4 @@
+use api::scheduler::Scheduler;
 use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -5,6 +6,7 @@ use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
 use db::entities::{role_permissions, roles, user_roles};
 use serde_json::{Value, json};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tower::ServiceExt;
 use wiremock::matchers::{method, path};
@@ -212,8 +214,15 @@ async fn tmdb_movie(server: &MockServer, id: i64, body: String) {
 /// The collection fixture with a third part that TMDB has not announced,
 /// and the three movies.
 async fn tmdb_collection(server: &MockServer) {
+    tmdb_collection_with(server, &[]).await;
+}
+
+/// The collection fixture with every part in `extra` added, and one movie
+/// mock per part. A part is `(tmdb id, title, release date)` and is released.
+async fn tmdb_collection_with(server: &MockServer, extra: &[(i64, &str, &str)]) {
     let mut collection: Value = serde_json::from_str(COLLECTION).unwrap();
-    collection["parts"].as_array_mut().unwrap().push(json!({
+    let parts = collection["parts"].as_array_mut().unwrap();
+    parts.push(json!({
         "id": 605,
         "title": "The Matrix Resurrections",
         "original_title": "The Matrix Resurrections",
@@ -221,6 +230,16 @@ async fn tmdb_collection(server: &MockServer) {
         "poster_path": null,
         "release_date": "2031-01-01",
     }));
+    for (id, title, date) in extra {
+        parts.push(json!({
+            "id": id,
+            "title": title,
+            "original_title": title,
+            "overview": "",
+            "poster_path": null,
+            "release_date": date,
+        }));
+    }
     Mock::given(method("GET"))
         .and(path("/3/collection/2344"))
         .respond_with(json_body(&collection.to_string(), 200))
@@ -231,6 +250,24 @@ async fn tmdb_collection(server: &MockServer) {
     tmdb_movie(server, 604, reloaded).await;
     let unannounced = movie_json(605, "The Matrix Resurrections", "2031-01-01", "");
     tmdb_movie(server, 605, unannounced).await;
+    for (id, title, date) in extra {
+        tmdb_movie(server, *id, movie_json(*id, title, date, "Released")).await;
+    }
+}
+
+/// Waits until the task's last run has a status.
+async fn wait_for_task(state: &AppState, name: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let row = db::tasks::find(&state.db, name).await.unwrap().unwrap();
+        match row.last_status.as_deref() {
+            Some("ok") => return,
+            Some("failed") => panic!("{name} failed: {:?}", row.last_error),
+            _ => {}
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {name}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 async fn add_movie(lib: &Library, tmdb_id: i64) -> Value {
@@ -519,4 +556,78 @@ async fn reading_needs_library_read_and_changing_needs_library_edit() {
             .await;
         assert_eq!(status, edit, "PATCH");
     }
+}
+
+#[tokio::test]
+async fn refresh_adds_new_movies_of_a_monitored_collection() {
+    let server = MockServer::start().await;
+    tmdb_collection(&server).await;
+    let lib = library(&server).await;
+    let movie = add_movie(&lib, 603).await;
+    let collection_id = movie["collectionId"].clone();
+    let url = format!("{COLLECTIONS}/{collection_id}");
+    let (status, patched) = lib
+        .app
+        .owner(
+            Method::PATCH,
+            &url,
+            Some(json!({
+                "monitored": true,
+                "rootFolderId": lib.root,
+                "qualityProfileId": lib.hd,
+                "minimumAvailability": "inCinemas",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+
+    // TMDB announces a fourth part after the collection was monitored.
+    server.reset().await;
+    tmdb_collection_with(
+        &server,
+        &[(606, "The Matrix Resurrections Part Two", "2028-04-01")],
+    )
+    .await;
+
+    let scheduler = Scheduler::new(lib.app.state.clone()).await.unwrap();
+    scheduler.trigger("metadata.refresh").await.unwrap();
+    wait_for_task(&lib.app.state, "metadata.refresh").await;
+
+    let (_, movies) = lib.app.owner(Method::GET, MOVIES, None).await;
+    let movies = movies.as_array().unwrap();
+    assert_eq!(movies.len(), 3, "{movies:?}");
+    let added = movies
+        .iter()
+        .find(|movie| movie["tmdbId"] == 606)
+        .expect("the new movie is in the library");
+    assert_eq!(added["collectionId"], collection_id);
+    assert_eq!(added["rootFolderId"], lib.root);
+    assert_eq!(added["minimumAvailability"], "inCinemas");
+    assert_eq!(added["monitored"], true);
+    assert_eq!(added["profiles"][0]["qualityProfileId"], lib.hd);
+
+    // The task recorded the addition in the history.
+    let (_, audit) = lib.app.owner(Method::GET, "/api/v1/audit-log", None).await;
+    let created = audit["items"].as_array().unwrap().iter().find(|entry| {
+        entry["action"] == "movie.created"
+            && entry["actorName"] == "system"
+            && entry["data"]["tmdbId"] == 606
+    });
+    assert!(created.is_some(), "{audit}");
+}
+
+#[tokio::test]
+async fn refresh_an_unmonitored_collection_adds_nothing() {
+    let server = MockServer::start().await;
+    tmdb_collection(&server).await;
+    let lib = library(&server).await;
+    let movie = add_movie(&lib, 603).await;
+    assert!(movie["collectionId"].is_i64());
+
+    let scheduler = Scheduler::new(lib.app.state.clone()).await.unwrap();
+    scheduler.trigger("metadata.refresh").await.unwrap();
+    wait_for_task(&lib.app.state, "metadata.refresh").await;
+
+    let (_, movies) = lib.app.owner(Method::GET, MOVIES, None).await;
+    assert_eq!(movies.as_array().unwrap().len(), 1, "{movies}");
 }

@@ -139,15 +139,22 @@ impl Scheduler {
                 let movies = db::movies::list(&state.db)
                     .await
                     .map_err(|error| error.to_string())?;
+                let monitored: Vec<_> = db::collections::list(&state.db)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .into_iter()
+                    .filter(|row| row.monitored)
+                    .collect();
                 let shows = db::shows::list_continuing(&state.db)
                     .await
                     .map_err(|error| error.to_string())?;
-                if movies.is_empty() && shows.is_empty() {
+                if movies.is_empty() && monitored.is_empty() && shows.is_empty() {
                     return Ok(None);
                 }
                 let mut failed = 0usize;
                 let mut first_error = None;
-                if !movies.is_empty() {
+                let mut collections: Result<(), String> = Ok(());
+                if !movies.is_empty() || !monitored.is_empty() {
                     let provider = crate::tmdb::client(&state)
                         .await
                         .map_err(|problem| problem.title)?;
@@ -161,6 +168,12 @@ impl Scheduler {
                             }
                         }
                     }
+                    collections = crate::collections::refresh_monitored(
+                        &state,
+                        provider.as_ref(),
+                        &monitored,
+                    )
+                    .await;
                 }
                 if !shows.is_empty() {
                     let provider = crate::tmdb::tv_client(&state)
@@ -177,9 +190,15 @@ impl Scheduler {
                         }
                     }
                 }
-                match first_error {
-                    Some(error) => Err(format!("{failed} item(s) failed to refresh: {error}")),
-                    None => Ok(None),
+                match (first_error, collections) {
+                    (Some(error), Ok(())) => {
+                        Err(format!("{failed} item(s) failed to refresh: {error}"))
+                    }
+                    (None, Err(error)) => Err(error),
+                    (Some(error), Err(collections)) => Err(format!(
+                        "{failed} item(s) failed to refresh: {error}; {collections}"
+                    )),
+                    (None, Ok(())) => Ok(None),
                 }
             })
         });
