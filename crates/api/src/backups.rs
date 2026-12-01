@@ -31,6 +31,7 @@ const DEFAULT_INTERVAL_HOURS: i64 = 24;
 const DEFAULT_RETENTION: i64 = 7;
 
 const MARKER: &str = "restore-pending.json";
+const MAX_MARKER_SIZE: u64 = 64 * 1024;
 const DB_FILE: &str = "unseenarr.db";
 
 /// Serializes create, delete and restore, so a scheduled run and a request
@@ -289,7 +290,23 @@ pub async fn run_scheduled(state: &AppState) -> Result<Option<u64>, String> {
 /// place, so the application always starts.
 pub async fn apply_pending_restore(data_dir: &Path) -> io::Result<()> {
     let dir = data_dir.join("backups");
+    recover_applying_restore(data_dir, &dir).await?;
     let marker = marker_path(&dir);
+    let metadata = match tokio::fs::metadata(&marker).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            tracing::error!(%error, "read restore marker metadata");
+            return Ok(());
+        }
+    };
+    if metadata.len() > MAX_MARKER_SIZE {
+        tracing::error!(size = metadata.len(), "restore marker exceeds size limit");
+        if let Err(error) = tokio::fs::remove_file(&marker).await {
+            tracing::error!(%error, "remove oversized restore marker");
+        }
+        return Ok(());
+    }
     let raw = match tokio::fs::read(&marker).await {
         Ok(raw) => raw,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -323,6 +340,43 @@ pub async fn apply_pending_restore(data_dir: &Path) -> io::Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+async fn recover_applying_restore(data_dir: &Path, dir: &Path) -> io::Result<()> {
+    let applying = dir.join("restore-pending.applying");
+    if !is_file(&applying).await {
+        return Ok(());
+    }
+    let live = data_dir.join(DB_FILE);
+    let staged = data_dir.join(format!("{DB_FILE}.restoring"));
+
+    // Keep the applying marker until the staged file is live; after a crash,
+    // retry the staged rename or restore a saved live copy if the swap had begun.
+    if is_file(&staged).await {
+        if is_file(&live).await {
+            set_aside(data_dir, dir, &timestamp()).await?;
+        }
+        tokio::fs::rename(&staged, &live).await?;
+    } else if !is_file(&live).await {
+        let mut entries = tokio::fs::read_dir(dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let name = entry.file_name();
+            if name
+                .to_string_lossy()
+                .starts_with(&format!("{DB_FILE}.before-restore-"))
+            {
+                tokio::fs::rename(entry.path(), &live).await?;
+                break;
+            }
+        }
+        if !is_file(&live).await {
+            return Err(io::Error::other(
+                "no database available to recover interrupted restore",
+            ));
+        }
+    }
+    tokio::fs::remove_file(applying).await?;
     Ok(())
 }
 
@@ -746,6 +800,58 @@ mod tests {
         for suffix in SIDECARS {
             std::fs::write(data.join(format!("{DB_FILE}{suffix}")), suffix).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn recovers_applying_marker_when_live_database_is_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let dir = data.join("backups");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("restore-pending.applying"), b"{}").unwrap();
+        std::fs::write(data.join(format!("{DB_FILE}.restoring")), b"restored").unwrap();
+
+        recover_applying_restore(data, &dir).await.unwrap();
+
+        assert_eq!(std::fs::read(data.join(DB_FILE)).unwrap(), b"restored");
+        assert!(!data.join("restore-pending.applying").exists());
+    }
+
+    #[tokio::test]
+    async fn recovers_applying_marker_with_live_and_staged_databases() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let dir = data.join("backups");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("restore-pending.applying"), b"{}").unwrap();
+        std::fs::write(data.join(DB_FILE), b"old").unwrap();
+        std::fs::write(data.join(format!("{DB_FILE}.restoring")), b"restored").unwrap();
+
+        recover_applying_restore(data, &dir).await.unwrap();
+
+        assert_eq!(std::fs::read(data.join(DB_FILE)).unwrap(), b"restored");
+        assert!(!data.join(format!("{DB_FILE}.restoring")).exists());
+        assert!(!dir.join("restore-pending.applying").exists());
+        assert!(std::fs::read_dir(&dir).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&format!("{DB_FILE}.before-restore-"))
+        }));
+    }
+
+    #[tokio::test]
+    async fn oversized_restore_marker_is_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let dir = data.join("backups");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(marker_path(&dir), vec![b'x'; MAX_MARKER_SIZE as usize + 1]).unwrap();
+
+        apply_pending_restore(data).await.unwrap();
+
+        assert!(!marker_path(&dir).exists());
     }
 
     #[tokio::test]
