@@ -8373,9 +8373,14 @@
         "required": [
           "useHardlinks",
           "skipFreeSpaceCheck",
+          "extraFileExtensions",
           "overridden"
         ],
         "properties": {
+          "extraFileExtensions": {
+            "type": "string",
+            "description": "Comma separated extensions of the files imported next to a video\n(`srt,ass`). Empty: no sidecar file is imported."
+          },
           "filesystemWarning": {
             "type": [
               "string",
@@ -8404,6 +8409,13 @@
         "type": "object",
         "description": "A field that is absent keeps the stored value.",
         "properties": {
+          "extraFileExtensions": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Comma separated extensions of the files imported next to a video\n(`srt,ass`). Empty: no sidecar file is imported."
+          },
           "skipFreeSpaceCheck": {
             "type": [
               "boolean",
