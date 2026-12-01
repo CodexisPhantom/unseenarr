@@ -66,6 +66,37 @@ does not apply to it; the check on the URL itself still does.
 | Failure | Keep the stored copy; report the error on the task |
 | Mock | A small copy of the guide folder as fixtures |
 
+The guide repository publishes one JSON file per item below
+`docs/json/radarr/`:
+
+| Folder | Kind | Fields used |
+|---|---|---|
+| `cf/` | `custom_format` | `trash_id`, `name`, `trash_scores` (quality profile trash id or `default` to an integer score), `includeCustomFormatWhenRenaming`, `specifications` (each with `name`, `implementation`, `negate`, `required` and `fields` as a map of field name to value) |
+| `cf-groups/` | `cf_group` | `trash_id`, `name`, `trash_description`, `custom_formats` (`name`, `trash_id`, `required`), `quality_profiles.include` (profile name to profile trash id) |
+| `quality-profiles/` | `quality_profile` | `trash_id`, `name`, `trash_description`, `upgradeAllowed`, `cutoff` (quality or group name), `minFormatScore`, `cutoffFormatScore`, `minUpgradeFormatScore`, `language`, `items` (quality name, `allowed`, optional nested `items` for a group), `formatItems` (format name to custom format trash id) |
+| `quality-size/` | `quality_size` | `trash_id`, `type`, `qualities` (quality name, `min`, `preferred`, `max` in megabytes per minute). The file has no `name`; the file stem is the stored name |
+
+Groups are browse-only in this version: applying one would write scores into
+profiles, and those scores belong to the profile apply.
+
+Sync sends one conditional request to
+`https://api.github.com/repos/TRaSH-Guides/Guides/commits/master` with the
+stored ETag; `304 Not Modified` ends the sync. A new commit downloads
+`https://codeload.github.com/TRaSH-Guides/Guides/zip/{sha}` once. The codeload
+archive does not answer `If-None-Match`, so the conditional request is on the
+commits endpoint. Every item is stored in `trash_guide_items` with its kind,
+trash id, name, description, raw JSON and the guide commit.
+
+Applying is a plan followed by an execution: the plan lists `create`,
+`update` and `skip` changes and is returned unchanged for a dry run. Applying a
+custom format creates or updates it; applying a quality profile creates the
+custom formats it references when they are missing and sets their scores;
+applying a quality size overwrites the listed quality definitions. The custom formats a profile apply creates inherit the
+profile's keep-in-sync flag. An applied
+item can be kept in sync: the task re-applies it when the guide changed, and an
+item whose local copy no longer equals the snapshot taken at apply time is
+reported as `changed_locally` and never overwritten.
+
 ## Newznab (M9)
 
 | | |

@@ -1,0 +1,1298 @@
+//! TRaSH guides: browse, apply and sync (docs/08-integrations.md, issue #130).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Debug;
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use db::custom_formats::CustomFormatError;
+use db::entities::{custom_formats, trash_guide_items};
+use db::profiles::{FormatScore, ProfileError};
+use sea_orm::{ConnectionTrait, TransactionTrait};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use unseenarr_core::custom_format::{CustomFormat, Specification};
+use unseenarr_core::profile::{self as core_profile, GROUP_ID_MIN, Item};
+use unseenarr_core::quality::{Quality, SizeLimits};
+use unseenarr_core::trash::{self, GuideCustomFormat, GuideProfile, Kind, QualitySize};
+use utoipa::ToSchema;
+
+use crate::AppState;
+use crate::access::{ProfilesManage, ProfilesRead, Require, SystemTasks};
+use crate::audit::{Actor, ClientIp, Event, record};
+use crate::error::Problem;
+
+pub const SYNC_TASK: &str = "trash.sync";
+pub const SYNC_INTERVAL_KEY: &str = "trash.sync_interval_hours";
+const ETAG_KEY: &str = "trash.etag";
+const COMMIT_KEY: &str = "trash.commit";
+/// The largest guide archive downloaded.
+const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GuideItem {
+    id: i32,
+    kind: String,
+    trash_id: String,
+    name: String,
+    description: Option<String>,
+    /// `not_applied`, `applied`, `synced`, `update_available` or `changed_locally`.
+    state: String,
+    keep_in_sync: bool,
+    guide_commit: String,
+    updated_at: String,
+}
+
+#[derive(Deserialize, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyItem {
+    kind: String,
+    trash_id: String,
+    #[serde(default)]
+    keep_in_sync: bool,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyRequest {
+    items: Vec<ApplyItem>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Serialize, Clone, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AppliedChange {
+    kind: String,
+    trash_id: String,
+    name: String,
+    /// `create`, `update` or `skip`.
+    action: String,
+    reason: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyResult {
+    dry_run: bool,
+    changes: Vec<AppliedChange>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncResult {
+    pub(crate) commit: String,
+    changed: bool,
+    added: usize,
+    updated: usize,
+    removed: usize,
+    pub(crate) applied: Vec<AppliedChange>,
+}
+
+fn failed(error: impl Debug) -> Problem {
+    tracing::error!(error = ?error, "trash guides");
+    Problem::internal()
+}
+
+fn unavailable(detail: impl ToString) -> Problem {
+    let mut problem = Problem::new(
+        StatusCode::BAD_GATEWAY,
+        "trash_guides_unavailable",
+        "The TRaSH guide download failed",
+    );
+    problem.detail = Some(detail.to_string());
+    problem
+}
+
+// ---------------------------------------------------------------------------
+// Snapshots
+
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct ProfileSnapshot {
+    name: String,
+    upgrade_allowed: bool,
+    cutoff: i32,
+    items: Vec<Item>,
+    language: String,
+    min_format_score: i32,
+    cutoff_format_score: i32,
+    min_upgrade_format_score: i32,
+    /// Custom format trash id to score.
+    format_scores: BTreeMap<String, i32>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SizeRow {
+    quality_id: i32,
+    min: f64,
+    preferred: Option<f64>,
+    max: Option<f64>,
+}
+
+fn quality_by_name(name: &str) -> Option<Quality> {
+    Quality::ALL
+        .iter()
+        .copied()
+        .find(|quality| quality.name().eq_ignore_ascii_case(name.trim()))
+}
+
+fn cf_snapshot(row: &custom_formats::Model) -> Value {
+    let Ok(specifications) =
+        serde_json::from_value::<Vec<Specification>>(row.specifications.clone())
+    else {
+        return Value::Null;
+    };
+    serde_json::to_value(CustomFormat {
+        include_custom_format_when_renaming: row.include_when_renaming,
+        name: row.name.clone(),
+        specifications,
+    })
+    .unwrap_or(Value::Null)
+}
+
+fn guide_profile(
+    guide: &GuideProfile,
+    formats: &HashMap<String, GuideCustomFormat>,
+) -> Result<ProfileSnapshot, String> {
+    let mut items = Vec::new();
+    let mut next_group = GROUP_ID_MIN;
+    let mut cutoff = None;
+    for entry in &guide.items {
+        match &entry.items {
+            Some(members) => {
+                let quality_ids = members
+                    .iter()
+                    .map(|name| {
+                        quality_by_name(name)
+                            .map(|quality| quality.id())
+                            .ok_or_else(|| format!("unknown quality {name}"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let id = next_group;
+                next_group += 1;
+                if entry.name == guide.cutoff {
+                    cutoff = Some(id);
+                }
+                items.push(Item::Group {
+                    id,
+                    name: entry.name.clone(),
+                    quality_ids,
+                    allowed: entry.allowed,
+                });
+            }
+            None => {
+                let quality = quality_by_name(&entry.name)
+                    .ok_or_else(|| format!("unknown quality {}", entry.name))?;
+                if entry.name == guide.cutoff {
+                    cutoff = Some(quality.id());
+                }
+                items.push(Item::Quality {
+                    quality_id: quality.id(),
+                    allowed: entry.allowed,
+                });
+            }
+        }
+    }
+    let cutoff = cutoff.ok_or("cutoff is not an item of the profile")?;
+    let language = if guide.language.eq_ignore_ascii_case("original") {
+        core_profile::LANGUAGE_ORIGINAL
+    } else {
+        core_profile::LANGUAGE_ANY
+    };
+    let mut format_scores = BTreeMap::new();
+    for trash_id in guide.format_items.values() {
+        if let Some(format) = formats.get(trash_id) {
+            let score = format
+                .trash_scores
+                .get(&guide.trash_id)
+                .or_else(|| format.trash_scores.get("default"))
+                .copied()
+                .unwrap_or(0);
+            format_scores.insert(trash_id.clone(), score);
+        }
+    }
+    Ok(ProfileSnapshot {
+        name: guide.name.clone(),
+        upgrade_allowed: guide.upgrade_allowed,
+        cutoff,
+        items,
+        language: language.to_owned(),
+        min_format_score: guide.min_format_score,
+        cutoff_format_score: guide.cutoff_format_score,
+        min_upgrade_format_score: guide.min_upgrade_format_score,
+        format_scores,
+    })
+}
+
+async fn local_profile(
+    db_conn: &impl ConnectionTrait,
+    row: &db::entities::quality_profiles::Model,
+    keys: &[String],
+) -> Result<ProfileSnapshot, Problem> {
+    let items: Vec<Item> = serde_json::from_value(row.items.clone()).map_err(failed)?;
+    let formats = db::custom_formats::list(db_conn).await.map_err(failed)?;
+    let scores = db::profiles::format_scores(db_conn, row.id)
+        .await
+        .map_err(failed)?;
+    let format_scores = keys
+        .iter()
+        .map(|key| {
+            let score = formats
+                .iter()
+                .find(|format| format.trash_id.as_deref() == Some(key.as_str()))
+                .and_then(|format| {
+                    scores
+                        .iter()
+                        .find(|score| score.custom_format_id == format.id)
+                })
+                .map_or(0, |score| score.score);
+            (key.clone(), score)
+        })
+        .collect();
+    Ok(ProfileSnapshot {
+        name: row.name.clone(),
+        upgrade_allowed: row.upgrade_allowed,
+        cutoff: row.cutoff_quality_id,
+        items,
+        language: row.language.clone(),
+        min_format_score: row.min_format_score,
+        cutoff_format_score: row.cutoff_format_score,
+        min_upgrade_format_score: row.min_upgrade_format_score,
+        format_scores,
+    })
+}
+
+/// The score keys the stored snapshot was taken with; `fallback` when the row
+/// has no snapshot.
+fn applied_keys(row: &trash_guide_items::Model, fallback: &[String]) -> Vec<String> {
+    row.applied_local
+        .as_ref()
+        .and_then(|value| value.get("formatScores"))
+        .and_then(Value::as_object)
+        .map_or_else(|| fallback.to_vec(), |map| map.keys().cloned().collect())
+}
+
+/// The quality ids the stored snapshot was taken with; `fallback` when the row
+/// has no snapshot.
+fn applied_size_ids(row: &trash_guide_items::Model, fallback: &[i32]) -> Vec<i32> {
+    row.applied_local
+        .as_ref()
+        .and_then(Value::as_array)
+        .map_or_else(
+            || fallback.to_vec(),
+            |rows| {
+                rows.iter()
+                    .filter_map(|r| r.get("qualityId").and_then(Value::as_i64))
+                    .filter_map(|id| i32::try_from(id).ok())
+                    .collect()
+            },
+        )
+}
+
+fn size_ids(guide: &QualitySize) -> Vec<i32> {
+    guide
+        .qualities
+        .iter()
+        .filter_map(|entry| quality_by_name(&entry.quality))
+        .map(|quality| quality.id())
+        .collect()
+}
+
+fn local_sizes(defs: &[db::entities::quality_definitions::Model], ids: &[i32]) -> Value {
+    let mut rows: Vec<SizeRow> = defs
+        .iter()
+        .filter(|def| ids.contains(&def.quality_id))
+        .map(|def| SizeRow {
+            quality_id: def.quality_id,
+            min: def.min_size,
+            preferred: def.preferred_size,
+            max: def.max_size,
+        })
+        .collect();
+    rows.sort_by_key(|row| row.quality_id);
+    json!(rows)
+}
+
+/// The local object's snapshot, or `None` when the object is gone.
+async fn current_local(
+    state: &AppState,
+    row: &trash_guide_items::Model,
+) -> Result<Option<Value>, Problem> {
+    match Kind::parse(&row.kind) {
+        Some(Kind::CustomFormat) => Ok(db::custom_formats::find_by_trash_id(
+            &state.db,
+            &row.trash_id,
+        )
+        .await
+        .map_err(failed)?
+        .map(|local| cf_snapshot(&local))),
+        Some(Kind::QualityProfile) => {
+            let Some(local) = db::profiles::find_by_trash_id(&state.db, &row.trash_id)
+                .await
+                .map_err(failed)?
+            else {
+                return Ok(None);
+            };
+            let guide_keys = guide_score_keys(row);
+            let snapshot =
+                local_profile(&state.db, &local, &applied_keys(row, &guide_keys)).await?;
+            Ok(Some(json!(snapshot)))
+        }
+        Some(Kind::QualitySize) => {
+            let Ok(guide) = serde_json::from_value::<QualitySize>(row.data.clone()) else {
+                return Ok(None);
+            };
+            let defs = db::quality_definitions::list(&state.db)
+                .await
+                .map_err(failed)?;
+            let ids = applied_size_ids(row, &size_ids(&guide));
+            Ok(Some(local_sizes(&defs, &ids)))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Custom format trash ids a guide profile scores (before availability checks).
+fn guide_score_keys(row: &trash_guide_items::Model) -> Vec<String> {
+    serde_json::from_value::<GuideProfile>(row.data.clone())
+        .map(|guide| guide.format_items.into_values().collect())
+        .unwrap_or_default()
+}
+
+fn format_map(
+    guide: &GuideProfile,
+    cf_rows: &HashMap<String, &trash_guide_items::Model>,
+) -> HashMap<String, GuideCustomFormat> {
+    guide
+        .format_items
+        .values()
+        .filter_map(|trash_id| {
+            let item = cf_rows.get(trash_id)?;
+            let format = serde_json::from_value(item.data.clone()).ok()?;
+            Some((trash_id.clone(), format))
+        })
+        .collect()
+}
+
+/// The hash that tells whether the guide changed for this item. A profile
+/// hashes its full snapshot, so a score change in a referenced custom format
+/// counts as a change of the profile.
+async fn guide_hash(state: &AppState, row: &trash_guide_items::Model) -> Result<String, Problem> {
+    if row.kind == trash::QUALITY_PROFILE
+        && let Ok(guide) = serde_json::from_value::<GuideProfile>(row.data.clone())
+    {
+        let rows = db::trash_guides::list(&state.db).await.map_err(failed)?;
+        let cf_rows: HashMap<String, &trash_guide_items::Model> = rows
+            .iter()
+            .filter(|item| item.kind == trash::CUSTOM_FORMAT)
+            .map(|item| (item.trash_id.clone(), item))
+            .collect();
+        if let Ok(snapshot) = guide_profile(&guide, &format_map(&guide, &cf_rows)) {
+            return Ok(trash::hash(&json!(snapshot)));
+        }
+    }
+    Ok(trash::hash(&row.data))
+}
+
+async fn state_of(
+    state: &AppState,
+    row: &trash_guide_items::Model,
+) -> Result<&'static str, Problem> {
+    if row.applied_at.is_none() || row.kind == trash::CF_GROUP {
+        return Ok("not_applied");
+    }
+    match current_local(state, row).await? {
+        Some(current) if row.applied_local.as_ref() == Some(&current) => {}
+        _ => return Ok("changed_locally"),
+    }
+    if row.applied_data_hash.as_deref() != Some(guide_hash(state, row).await?.as_str()) {
+        Ok("update_available")
+    } else if row.keep_in_sync {
+        Ok("synced")
+    } else {
+        Ok("applied")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Planning
+
+enum Operation {
+    None,
+    CustomFormat {
+        id: Option<i32>,
+        values: db::custom_formats::Values,
+    },
+    Profile {
+        id: Option<i32>,
+        values: ProfileValues,
+    },
+    QualitySize {
+        rows: Vec<(i32, db::quality_definitions::Values)>,
+    },
+}
+
+struct ProfileValues {
+    name: String,
+    upgrade_allowed: bool,
+    cutoff: i32,
+    items: Vec<Item>,
+    language: String,
+    min_format_score: i32,
+    cutoff_format_score: i32,
+    min_upgrade_format_score: i32,
+    scores: BTreeMap<String, i32>,
+}
+
+struct Planned {
+    change: AppliedChange,
+    operation: Operation,
+    keep_in_sync: bool,
+    /// The stored item row.
+    item_id: i32,
+    data_hash: String,
+    /// Set for an `unchanged` skip: the item is only marked applied with this
+    /// snapshot of the local object.
+    unchanged: Option<Value>,
+}
+
+fn plan(
+    row: &trash_guide_items::Model,
+    keep_in_sync: bool,
+    action: &str,
+    reason: Option<&str>,
+    operation: Operation,
+    unchanged: Option<Value>,
+) -> Planned {
+    Planned {
+        change: AppliedChange {
+            kind: row.kind.clone(),
+            trash_id: row.trash_id.clone(),
+            name: row.name.clone(),
+            action: action.to_owned(),
+            reason: reason.map(str::to_owned),
+        },
+        operation,
+        keep_in_sync,
+        item_id: row.id,
+        data_hash: trash::hash(&row.data),
+        unchanged,
+    }
+}
+
+fn skip(row: &trash_guide_items::Model, keep: bool, reason: &str) -> Planned {
+    plan(row, keep, "skip", Some(reason), Operation::None, None)
+}
+
+/// A stored item that was applied and whose local object no longer matches.
+fn edited(row: &trash_guide_items::Model, current: &Value) -> bool {
+    row.applied_at.is_some() && row.applied_local.as_ref() != Some(current)
+}
+
+async fn plan_custom_format(
+    state: &AppState,
+    row: &trash_guide_items::Model,
+    keep: bool,
+) -> Result<Planned, Problem> {
+    let Ok(guide) = serde_json::from_value::<GuideCustomFormat>(row.data.clone()) else {
+        return Ok(skip(row, keep, "invalid_guide_item"));
+    };
+    if guide.format.validate().is_err() {
+        return Ok(skip(row, keep, "invalid_guide_item"));
+    }
+    let local = db::custom_formats::find_by_trash_id(&state.db, &row.trash_id)
+        .await
+        .map_err(failed)?;
+    let Some(local) = local else {
+        let taken = db::custom_formats::find_by_name(&state.db, &guide.format.name)
+            .await
+            .map_err(failed)?;
+        if taken.is_some() {
+            return Ok(skip(row, keep, "name_taken"));
+        }
+        return Ok(plan(
+            row,
+            keep,
+            "create",
+            None,
+            Operation::CustomFormat {
+                id: None,
+                values: cf_values(row, &guide)?,
+            },
+            None,
+        ));
+    };
+    let current = cf_snapshot(&local);
+    if edited(row, &current) {
+        return Ok(skip(row, keep, "changed_locally"));
+    }
+    if current == serde_json::to_value(&guide.format).map_err(failed)? {
+        return Ok(plan(
+            row,
+            keep,
+            "skip",
+            Some("unchanged"),
+            Operation::None,
+            Some(current),
+        ));
+    }
+    Ok(plan(
+        row,
+        keep,
+        "update",
+        None,
+        Operation::CustomFormat {
+            id: Some(local.id),
+            values: cf_values(row, &guide)?,
+        },
+        None,
+    ))
+}
+
+fn cf_values(
+    row: &trash_guide_items::Model,
+    guide: &GuideCustomFormat,
+) -> Result<db::custom_formats::Values, Problem> {
+    Ok(db::custom_formats::Values {
+        name: guide.format.name.clone(),
+        include_when_renaming: guide.format.include_custom_format_when_renaming,
+        specifications: serde_json::to_value(&guide.format.specifications).map_err(failed)?,
+        trash_id: Some(row.trash_id.clone()),
+        trash_synced: true,
+    })
+}
+
+async fn plan_profile(
+    state: &AppState,
+    row: &trash_guide_items::Model,
+    keep: bool,
+    cf_rows: &HashMap<String, &trash_guide_items::Model>,
+    planned: &mut Vec<Planned>,
+) -> Result<(), Problem> {
+    let invalid = |planned: &mut Vec<Planned>| planned.push(skip(row, keep, "invalid_guide_item"));
+    let Ok(guide) = serde_json::from_value::<GuideProfile>(row.data.clone()) else {
+        invalid(planned);
+        return Ok(());
+    };
+    let formats = format_map(&guide, cf_rows);
+    let Ok(mut snapshot) = guide_profile(&guide, &formats) else {
+        invalid(planned);
+        return Ok(());
+    };
+    let valid = core_profile::validate(&core_profile::Profile {
+        name: snapshot.name.clone(),
+        items: snapshot.items.clone(),
+        cutoff_quality_id: snapshot.cutoff,
+        language: snapshot.language.clone(),
+        min_format_score: snapshot.min_format_score,
+        cutoff_format_score: snapshot.cutoff_format_score,
+        min_upgrade_format_score: snapshot.min_upgrade_format_score,
+    });
+    if valid.is_err() {
+        invalid(planned);
+        return Ok(());
+    }
+
+    let by_trash_id = db::profiles::find_by_trash_id(&state.db, &row.trash_id)
+        .await
+        .map_err(failed)?;
+    if by_trash_id.is_none() {
+        let taken = db::profiles::list(&state.db)
+            .await
+            .map_err(failed)?
+            .into_iter()
+            .any(|profile| profile.name == snapshot.name);
+        if taken {
+            planned.push(skip(row, keep, "name_taken"));
+            return Ok(());
+        }
+    }
+
+    // Taken before the retain: it must equal `guide_hash`.
+    let full_hash = trash::hash(&json!(snapshot));
+
+    // Create the referenced custom formats that are missing.
+    let mut exists = HashSet::new();
+    for trash_id in snapshot.format_scores.keys() {
+        let local = db::custom_formats::find_by_trash_id(&state.db, trash_id)
+            .await
+            .map_err(failed)?;
+        if local.is_some() {
+            exists.insert(trash_id.clone());
+            continue;
+        }
+        let already = planned
+            .iter()
+            .find(|p| p.change.kind == trash::CUSTOM_FORMAT && &p.change.trash_id == trash_id);
+        if already.is_none() {
+            let Some(item) = cf_rows.get(trash_id) else {
+                continue;
+            };
+            planned.push(plan_custom_format(state, item, keep).await?);
+        }
+        let creates = planned.iter().any(|p| {
+            p.change.kind == trash::CUSTOM_FORMAT
+                && &p.change.trash_id == trash_id
+                && matches!(p.operation, Operation::CustomFormat { .. })
+        });
+        if creates {
+            exists.insert(trash_id.clone());
+        }
+    }
+    snapshot.format_scores.retain(|key, _| exists.contains(key));
+    let keys: Vec<String> = snapshot.format_scores.keys().cloned().collect();
+
+    if let Some(local) = &by_trash_id {
+        if row.applied_at.is_some() {
+            let current = local_profile(&state.db, local, &applied_keys(row, &keys)).await?;
+            if edited(row, &json!(current)) {
+                planned.push(skip(row, keep, "changed_locally"));
+                return Ok(());
+            }
+        }
+        let current = local_profile(&state.db, local, &keys).await?;
+        if current == snapshot {
+            let mut item = plan(
+                row,
+                keep,
+                "skip",
+                Some("unchanged"),
+                Operation::None,
+                Some(json!(current)),
+            );
+            item.data_hash = full_hash;
+            planned.push(item);
+            return Ok(());
+        }
+    }
+    let mut item = plan(
+        row,
+        keep,
+        if by_trash_id.is_some() {
+            "update"
+        } else {
+            "create"
+        },
+        None,
+        Operation::Profile {
+            id: by_trash_id.map(|local| local.id),
+            values: ProfileValues {
+                name: snapshot.name,
+                upgrade_allowed: snapshot.upgrade_allowed,
+                cutoff: snapshot.cutoff,
+                items: snapshot.items,
+                language: snapshot.language,
+                min_format_score: snapshot.min_format_score,
+                cutoff_format_score: snapshot.cutoff_format_score,
+                min_upgrade_format_score: snapshot.min_upgrade_format_score,
+                scores: snapshot.format_scores,
+            },
+        },
+        None,
+    );
+    item.data_hash = full_hash;
+    planned.push(item);
+    Ok(())
+}
+
+async fn plan_quality_size(
+    state: &AppState,
+    row: &trash_guide_items::Model,
+    keep: bool,
+) -> Result<Planned, Problem> {
+    let Ok(guide) = serde_json::from_value::<QualitySize>(row.data.clone()) else {
+        return Ok(skip(row, keep, "invalid_guide_item"));
+    };
+    let defs = db::quality_definitions::list(&state.db)
+        .await
+        .map_err(failed)?;
+    let mut rows = Vec::new();
+    let mut wanted = Vec::new();
+    for entry in &guide.qualities {
+        let Some(quality) = quality_by_name(&entry.quality) else {
+            continue;
+        };
+        let limits = SizeLimits {
+            min: entry.min,
+            preferred: entry.preferred,
+            max: entry.max,
+        };
+        if limits.validate().is_err() {
+            return Ok(skip(row, keep, "invalid_guide_item"));
+        }
+        let Some(def) = defs.iter().find(|def| def.quality_id == quality.id()) else {
+            continue;
+        };
+        wanted.push(SizeRow {
+            quality_id: def.quality_id,
+            min: entry.min,
+            preferred: entry.preferred,
+            max: entry.max,
+        });
+        rows.push((
+            def.quality_id,
+            db::quality_definitions::Values {
+                title: def.title.clone(),
+                min_size: entry.min,
+                preferred_size: entry.preferred,
+                max_size: entry.max,
+            },
+        ));
+    }
+    wanted.sort_by_key(|row| row.quality_id);
+    let ids: Vec<i32> = wanted.iter().map(|row| row.quality_id).collect();
+    if row.applied_at.is_some() {
+        let applied_ids = applied_size_ids(row, &ids);
+        if edited(row, &local_sizes(&defs, &applied_ids)) {
+            return Ok(skip(row, keep, "changed_locally"));
+        }
+    }
+    let current = local_sizes(&defs, &ids);
+    if current == json!(wanted) {
+        return Ok(plan(
+            row,
+            keep,
+            "skip",
+            Some("unchanged"),
+            Operation::None,
+            Some(current),
+        ));
+    }
+    Ok(plan(
+        row,
+        keep,
+        "update",
+        None,
+        Operation::QualitySize { rows },
+        None,
+    ))
+}
+
+fn rank(kind: Kind) -> u8 {
+    match kind {
+        Kind::CustomFormat => 0,
+        Kind::QualityProfile => 1,
+        Kind::QualitySize => 2,
+        Kind::CfGroup => 3,
+    }
+}
+
+async fn plan_items(state: &AppState, items: &[ApplyItem]) -> Result<Vec<Planned>, Problem> {
+    let rows = db::trash_guides::list(&state.db).await.map_err(failed)?;
+    let cf_rows: HashMap<String, &trash_guide_items::Model> = rows
+        .iter()
+        .filter(|row| row.kind == trash::CUSTOM_FORMAT)
+        .map(|row| (row.trash_id.clone(), row))
+        .collect();
+    let mut requested = Vec::new();
+    for item in items {
+        let kind = Kind::parse(&item.kind)
+            .ok_or_else(|| Problem::validation("kind", "is not a guide item kind"))?;
+        let row = rows
+            .iter()
+            .find(|row| row.kind == item.kind && row.trash_id == item.trash_id)
+            .ok_or_else(Problem::not_found)?;
+        requested.push((kind, row, item.keep_in_sync));
+    }
+    requested.sort_by_key(|(kind, _, _)| rank(*kind));
+
+    let mut planned: Vec<Planned> = Vec::new();
+    for (kind, row, keep) in requested {
+        match kind {
+            Kind::CustomFormat => {
+                let seen = planned.iter().any(|p| {
+                    p.change.kind == trash::CUSTOM_FORMAT && p.change.trash_id == row.trash_id
+                });
+                if !seen {
+                    planned.push(plan_custom_format(state, row, keep).await?);
+                }
+            }
+            Kind::QualityProfile => plan_profile(state, row, keep, &cf_rows, &mut planned).await?,
+            Kind::QualitySize => planned.push(plan_quality_size(state, row, keep).await?),
+            Kind::CfGroup => planned.push(skip(row, keep, "browse_only")),
+        }
+    }
+    Ok(planned)
+}
+
+// ---------------------------------------------------------------------------
+// Execution
+
+fn cf_error(error: CustomFormatError) -> Problem {
+    match error {
+        CustomFormatError::NameTaken => {
+            Problem::conflict("name_taken", "A custom format has this name")
+        }
+        other => failed(other),
+    }
+}
+
+fn profile_error(error: ProfileError) -> Problem {
+    match error {
+        ProfileError::NameTaken => {
+            Problem::conflict("name_taken", "A quality profile has this name")
+        }
+        other => failed(other),
+    }
+}
+
+async fn execute(state: &AppState, planned: Vec<Planned>) -> Result<(), Problem> {
+    execute_transaction(&state.db, planned).await
+}
+
+async fn execute_transaction(
+    db_conn: &db::DatabaseConnection,
+    planned: Vec<Planned>,
+) -> Result<(), Problem> {
+    let txn = db_conn.begin().await.map_err(failed)?;
+    execute_in(&txn, planned).await?;
+    txn.commit().await.map_err(failed)
+}
+
+async fn execute_in(db_conn: &impl ConnectionTrait, planned: Vec<Planned>) -> Result<(), Problem> {
+    for item in planned {
+        let snapshot = match item.operation {
+            Operation::None => match item.unchanged {
+                Some(snapshot) => snapshot,
+                None => continue,
+            },
+            Operation::CustomFormat { id, values } => {
+                let trash_id = item.change.trash_id.clone();
+                match id {
+                    None => db::custom_formats::create(db_conn, values).await.map(drop),
+                    Some(id) => db::custom_formats::update(db_conn, id, values)
+                        .await
+                        .map(drop),
+                }
+                .map_err(cf_error)?;
+                let local = db::custom_formats::find_by_trash_id(db_conn, &trash_id)
+                    .await
+                    .map_err(failed)?
+                    .ok_or_else(Problem::internal)?;
+                cf_snapshot(&local)
+            }
+            Operation::Profile { id, values } => {
+                let mut format_scores = Vec::new();
+                for (trash_id, score) in &values.scores {
+                    if let Some(format) = db::custom_formats::find_by_trash_id(db_conn, trash_id)
+                        .await
+                        .map_err(failed)?
+                    {
+                        format_scores.push(FormatScore {
+                            custom_format_id: format.id,
+                            score: *score,
+                        });
+                    }
+                }
+                let keys: Vec<String> = values.scores.keys().cloned().collect();
+                let stored = db::profiles::Values {
+                    name: values.name,
+                    upgrade_allowed: values.upgrade_allowed,
+                    cutoff_quality_id: values.cutoff,
+                    items: serde_json::to_value(&values.items).map_err(failed)?,
+                    language: values.language,
+                    min_format_score: values.min_format_score,
+                    cutoff_format_score: values.cutoff_format_score,
+                    min_upgrade_format_score: values.min_upgrade_format_score,
+                    format_scores,
+                };
+                let saved = match id {
+                    None => db::profiles::create_in(db_conn, stored).await,
+                    Some(id) => db::profiles::update_in(db_conn, id, stored).await,
+                }
+                .map_err(profile_error)?;
+                db::profiles::set_trash_id(db_conn, saved.id, &item.change.trash_id)
+                    .await
+                    .map_err(failed)?;
+                let local = db::profiles::find_by_trash_id(db_conn, &item.change.trash_id)
+                    .await
+                    .map_err(failed)?
+                    .ok_or_else(Problem::internal)?;
+                json!(local_profile(db_conn, &local, &keys).await?)
+            }
+            Operation::QualitySize { rows } => {
+                let ids: Vec<i32> = rows.iter().map(|(id, _)| *id).collect();
+                for (id, values) in rows {
+                    db::quality_definitions::update(db_conn, id, values)
+                        .await
+                        .map_err(failed)?;
+                }
+                let defs = db::quality_definitions::list(db_conn)
+                    .await
+                    .map_err(failed)?;
+                local_sizes(&defs, &ids)
+            }
+        };
+        db::trash_guides::mark_applied(
+            db_conn,
+            item.item_id,
+            item.keep_in_sync,
+            &item.data_hash,
+            snapshot,
+        )
+        .await
+        .map_err(failed)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use db::testing::temp_db;
+
+    #[tokio::test]
+    async fn apply_rolls_back_earlier_changes_when_a_later_change_fails() {
+        let (db_conn, _dir) = temp_db().await;
+        let values = |name: &str| db::profiles::Values {
+            name: name.to_owned(),
+            upgrade_allowed: false,
+            cutoff_quality_id: 7,
+            items: json!([]),
+            language: "any".to_owned(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_format_score: 1,
+            format_scores: Vec::new(),
+        };
+        db::profiles::create(&db_conn, values("Taken"))
+            .await
+            .unwrap();
+        db::trash_guides::sync(
+            &db_conn,
+            vec![
+                db::trash_guides::Values {
+                    kind: Kind::CustomFormat,
+                    trash_id: "cf".to_owned(),
+                    name: "Format".to_owned(),
+                    description: None,
+                    data: json!({}),
+                    guide_commit: "c".to_owned(),
+                },
+                db::trash_guides::Values {
+                    kind: Kind::QualityProfile,
+                    trash_id: "profile".to_owned(),
+                    name: "Taken".to_owned(),
+                    description: None,
+                    data: json!({}),
+                    guide_commit: "c".to_owned(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        let rows = db::trash_guides::list(&db_conn).await.unwrap();
+        let cf = rows.iter().find(|row| row.trash_id == "cf").unwrap();
+        let profile = rows.iter().find(|row| row.trash_id == "profile").unwrap();
+        let planned = vec![
+            plan(
+                cf,
+                false,
+                "create",
+                None,
+                Operation::CustomFormat {
+                    id: None,
+                    values: db::custom_formats::Values {
+                        name: "Format".to_owned(),
+                        include_when_renaming: false,
+                        specifications: json!([]),
+                        trash_id: Some("cf".to_owned()),
+                        trash_synced: true,
+                    },
+                },
+                None,
+            ),
+            plan(
+                profile,
+                false,
+                "create",
+                None,
+                Operation::Profile {
+                    id: None,
+                    values: ProfileValues {
+                        name: "Taken".to_owned(),
+                        upgrade_allowed: false,
+                        cutoff: 7,
+                        items: Vec::new(),
+                        language: "any".to_owned(),
+                        min_format_score: 0,
+                        cutoff_format_score: 0,
+                        min_upgrade_format_score: 1,
+                        scores: BTreeMap::new(),
+                    },
+                },
+                None,
+            ),
+        ];
+
+        assert!(execute_transaction(&db_conn, planned).await.is_err());
+        assert!(
+            db::custom_formats::find_by_trash_id(&db_conn, "cf")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db::trash_guides::find(&db_conn, "custom_format", "cf")
+                .await
+                .unwrap()
+                .unwrap()
+                .applied_at
+                .is_none()
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+
+/// Lists the stored guide items with their apply state.
+#[utoipa::path(
+    get,
+    path = "/api/v1/trash-guides",
+    tag = "trash-guides",
+    responses(
+        (status = 200, description = "Guide items", body = Vec<GuideItem>),
+        (status = 403, description = "Permission denied", body = Problem),
+    )
+)]
+pub async fn list(
+    _: Require<ProfilesRead>,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<GuideItem>>, Problem> {
+    let rows = db::trash_guides::list(&state.db).await.map_err(failed)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let item_state = state_of(&state, &row).await?;
+        out.push(GuideItem {
+            id: row.id,
+            kind: row.kind,
+            trash_id: row.trash_id,
+            name: row.name,
+            description: row.description,
+            state: item_state.to_owned(),
+            keep_in_sync: row.keep_in_sync,
+            guide_commit: row.guide_commit,
+            updated_at: row.updated_at,
+        });
+    }
+    Ok(Json(out))
+}
+
+/// Plans and applies guide items; `dryRun` returns the plan only.
+#[utoipa::path(
+    post,
+    path = "/api/v1/trash-guides/apply",
+    tag = "trash-guides",
+    request_body = ApplyRequest,
+    responses(
+        (status = 200, description = "The changes", body = ApplyResult),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such guide item", body = Problem),
+        (status = 409, description = "A name is taken", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
+    )
+)]
+pub async fn apply(
+    caller: Require<ProfilesManage>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Json(body): Json<ApplyRequest>,
+) -> Result<Json<ApplyResult>, Problem> {
+    if body.items.is_empty() {
+        return Err(Problem::validation("items", "must not be empty"));
+    }
+    let planned = plan_items(&state, &body.items).await?;
+    let changes: Vec<AppliedChange> = planned.iter().map(|p| p.change.clone()).collect();
+    if !body.dry_run {
+        if let Err(problem) = execute(&state, planned).await {
+            let event = Event::new("trash_guide.apply_failed")
+                .data(json!({ "items": body.items, "changes": changes, "code": problem.code }));
+            record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+            return Err(problem);
+        }
+        let event = Event::new("trash_guide.applied")
+            .data(json!({ "items": body.items, "changes": changes }));
+        record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    }
+    Ok(Json(ApplyResult {
+        dry_run: body.dry_run,
+        changes,
+    }))
+}
+
+/// Downloads the guide when it changed and re-applies kept-in-sync items.
+#[utoipa::path(
+    post,
+    path = "/api/v1/trash-guides/sync",
+    tag = "trash-guides",
+    responses(
+        (status = 200, description = "The sync result", body = SyncResult),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 502, description = "The guide download failed", body = Problem),
+    )
+)]
+pub async fn sync_now(
+    _: Require<SystemTasks>,
+    State(state): State<AppState>,
+) -> Result<Json<SyncResult>, Problem> {
+    run_sync(&state).await.map(Json)
+}
+
+// ---------------------------------------------------------------------------
+// Sync
+
+pub(crate) async fn run_sync(state: &AppState) -> Result<SyncResult, Problem> {
+    let _guard = state.trash_sync.lock().await;
+    let etag = db::settings::get_string(&state.db, ETAG_KEY)
+        .await
+        .map_err(failed)?;
+    let stored_commit = db::settings::get_string(&state.db, COMMIT_KEY)
+        .await
+        .map_err(failed)?;
+    let unchanged = |commit: Option<String>| SyncResult {
+        commit: commit.unwrap_or_default(),
+        changed: false,
+        added: 0,
+        updated: 0,
+        removed: 0,
+        applied: Vec::new(),
+    };
+
+    let mut request = state
+        .http
+        .get(&state.trash_source.commits)
+        .map_err(unavailable)?
+        .header("User-Agent", "unseenarr")
+        .header("Accept", "application/vnd.github+json");
+    if let Some(etag) = &etag {
+        request = request.header("If-None-Match", etag.as_str());
+    }
+    let response = request.send().await.map_err(unavailable)?;
+    if response.status().as_u16() == 304 {
+        return Ok(unchanged(stored_commit));
+    }
+    if !response.status().is_success() {
+        return Err(unavailable(format!("commits: {}", response.status())));
+    }
+    let new_etag = response
+        .headers()
+        .get("etag")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let body = response.bytes().await.map_err(unavailable)?;
+    let body: Value = serde_json::from_slice(&body).map_err(unavailable)?;
+    let commit = body
+        .get("sha")
+        .and_then(Value::as_str)
+        .ok_or_else(|| unavailable("the commit has no sha"))?
+        .to_owned();
+    if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(unavailable("the commit sha is invalid"));
+    }
+
+    let empty = db::trash_guides::list(&state.db)
+        .await
+        .map_err(failed)?
+        .is_empty();
+    if stored_commit.as_deref() == Some(commit.as_str()) && !empty {
+        if let Some(etag) = &new_etag {
+            db::settings::set_string(&state.db, ETAG_KEY, etag)
+                .await
+                .map_err(failed)?;
+        }
+        return Ok(unchanged(Some(commit)));
+    }
+
+    let url = format!(
+        "{}/{commit}",
+        state.trash_source.archive.trim_end_matches('/')
+    );
+    let mut response = state
+        .http
+        .get(&url)
+        .map_err(unavailable)?
+        .header("User-Agent", "unseenarr")
+        .send()
+        .await
+        .map_err(unavailable)?;
+    if !response.status().is_success() {
+        return Err(unavailable(format!("archive: {}", response.status())));
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_ARCHIVE_BYTES)
+    {
+        return Err(unavailable("the guide archive is too large"));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(unavailable)? {
+        if (bytes.len() + chunk.len()) as u64 > MAX_ARCHIVE_BYTES {
+            return Err(unavailable("the guide archive is too large"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let items = trash::parse_archive(&bytes).map_err(unavailable)?;
+    if items.is_empty() {
+        return Err(unavailable("the guide archive holds no items"));
+    }
+    let values = items
+        .into_iter()
+        .map(|item| db::trash_guides::Values {
+            kind: item.kind,
+            trash_id: item.trash_id,
+            name: item.name,
+            description: item.description,
+            data: item.data,
+            guide_commit: commit.clone(),
+        })
+        .collect();
+    let counts = db::trash_guides::sync(&state.db, values)
+        .await
+        .map_err(failed)?;
+    if let Some(etag) = &new_etag {
+        db::settings::set_string(&state.db, ETAG_KEY, etag)
+            .await
+            .map_err(failed)?;
+    }
+    db::settings::set_string(&state.db, COMMIT_KEY, &commit)
+        .await
+        .map_err(failed)?;
+
+    // Re-apply the items kept in sync whose guide data changed.
+    let mut applied = Vec::new();
+    let rows = db::trash_guides::list(&state.db).await.map_err(failed)?;
+    for row in rows {
+        if !row.keep_in_sync
+            || row.applied_at.is_none()
+            || state_of(state, &row).await? != "update_available"
+        {
+            continue;
+        }
+        let item = ApplyItem {
+            kind: row.kind.clone(),
+            trash_id: row.trash_id.clone(),
+            keep_in_sync: true,
+        };
+        let planned = plan_items(state, std::slice::from_ref(&item)).await?;
+        applied.extend(
+            planned
+                .iter()
+                .filter(|p| p.change.action != "skip")
+                .map(|p| p.change.clone()),
+        );
+        execute(state, planned).await?;
+    }
+    Ok(SyncResult {
+        commit,
+        changed: counts.changed() || !applied.is_empty(),
+        added: counts.added,
+        updated: counts.updated,
+        removed: counts.removed,
+        applied,
+    })
+}

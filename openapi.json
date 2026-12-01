@@ -6708,6 +6708,155 @@
         "x-permission": "system:tasks"
       }
     },
+    "/api/v1/trash-guides": {
+      "get": {
+        "tags": [
+          "trash-guides"
+        ],
+        "summary": "Lists the stored guide items with their apply state.",
+        "operationId": "list",
+        "responses": {
+          "200": {
+            "description": "Guide items",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/GuideItem"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "profiles:read"
+      }
+    },
+    "/api/v1/trash-guides/apply": {
+      "post": {
+        "tags": [
+          "trash-guides"
+        ],
+        "summary": "Plans and applies guide items; `dryRun` returns the plan only.",
+        "operationId": "apply",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApplyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The changes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApplyResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such guide item",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A name is taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "profiles:manage"
+      }
+    },
+    "/api/v1/trash-guides/sync": {
+      "post": {
+        "tags": [
+          "trash-guides"
+        ],
+        "summary": "Downloads the guide when it changed and re-applies kept-in-sync items.",
+        "operationId": "sync_now",
+        "responses": {
+          "200": {
+            "description": "The sync result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The guide download failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "system:tasks"
+      }
+    },
     "/api/v1/users": {
       "get": {
         "tags": [
@@ -7183,6 +7332,89 @@
           },
           "userName": {
             "type": "string"
+          }
+        }
+      },
+      "AppliedChange": {
+        "type": "object",
+        "required": [
+          "kind",
+          "trashId",
+          "name",
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "`create`, `update` or `skip`."
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "trashId": {
+            "type": "string"
+          }
+        }
+      },
+      "ApplyItem": {
+        "type": "object",
+        "required": [
+          "kind",
+          "trashId"
+        ],
+        "properties": {
+          "keepInSync": {
+            "type": "boolean"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "trashId": {
+            "type": "string"
+          }
+        }
+      },
+      "ApplyRequest": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "dryRun": {
+            "type": "boolean"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ApplyItem"
+            }
+          }
+        }
+      },
+      "ApplyResult": {
+        "type": "object",
+        "required": [
+          "dryRun",
+          "changes"
+        ],
+        "properties": {
+          "changes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AppliedChange"
+            }
+          },
+          "dryRun": {
+            "type": "boolean"
           }
         }
       },
@@ -8001,6 +8233,53 @@
           "downloadId": {
             "type": "integer",
             "format": "int32"
+          }
+        }
+      },
+      "GuideItem": {
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "trashId",
+          "name",
+          "state",
+          "keepInSync",
+          "guideCommit",
+          "updatedAt"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "guideCommit": {
+            "type": "string"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "keepInSync": {
+            "type": "boolean"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "description": "`not_applied`, `applied`, `synced`, `update_available` or `changed_locally`."
+          },
+          "trashId": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "string"
           }
         }
       },
@@ -11378,6 +11657,43 @@
               "null"
             ],
             "description": "A new username. Absent keeps the stored one."
+          }
+        }
+      },
+      "SyncResult": {
+        "type": "object",
+        "required": [
+          "commit",
+          "changed",
+          "added",
+          "updated",
+          "removed",
+          "applied"
+        ],
+        "properties": {
+          "added": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "applied": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AppliedChange"
+            }
+          },
+          "changed": {
+            "type": "boolean"
+          },
+          "commit": {
+            "type": "string"
+          },
+          "removed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "updated": {
+            "type": "integer",
+            "minimum": 0
           }
         }
       },

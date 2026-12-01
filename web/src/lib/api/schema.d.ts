@@ -1550,6 +1550,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/trash-guides": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists the stored guide items with their apply state. */
+        get: operations["list"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/trash-guides/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Plans and applies guide items; `dryRun` returns the plan only. */
+        post: operations["apply"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/trash-guides/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Downloads the guide when it changed and re-applies kept-in-sync items. */
+        post: operations["sync_now"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/users": {
         parameters: {
             query?: never;
@@ -1672,6 +1723,27 @@ export interface components {
             prefix: string;
             userId: string;
             userName: string;
+        };
+        AppliedChange: {
+            /** @description `create`, `update` or `skip`. */
+            action: string;
+            kind: string;
+            name: string;
+            reason?: string | null;
+            trashId: string;
+        };
+        ApplyItem: {
+            keepInSync?: boolean;
+            kind: string;
+            trashId: string;
+        };
+        ApplyRequest: {
+            dryRun?: boolean;
+            items: components["schemas"]["ApplyItem"][];
+        };
+        ApplyResult: {
+            changes: components["schemas"]["AppliedChange"][];
+            dryRun: boolean;
         };
         AuditEntry: {
             /** @description For example `role.updated`. */
@@ -1944,6 +2016,19 @@ export interface components {
             downloadClientId: number;
             /** Format: int32 */
             downloadId: number;
+        };
+        GuideItem: {
+            description?: string | null;
+            guideCommit: string;
+            /** Format: int32 */
+            id: number;
+            keepInSync: boolean;
+            kind: string;
+            name: string;
+            /** @description `not_applied`, `applied`, `synced`, `update_available` or `changed_locally`. */
+            state: string;
+            trashId: string;
+            updatedAt: string;
         };
         Health: {
             database: components["schemas"]["DatabaseStatus"];
@@ -3096,6 +3181,14 @@ export interface components {
             password?: string | null;
             /** @description A new username. Absent keeps the stored one. */
             username?: string | null;
+        };
+        SyncResult: {
+            added: number;
+            applied: components["schemas"]["AppliedChange"][];
+            changed: boolean;
+            commit: string;
+            removed: number;
+            updated: number;
         };
         Tag: {
             /** Format: int32 */
@@ -8511,6 +8604,133 @@ export interface operations {
             };
             /** @description The task is running already */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Guide items */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GuideItem"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    apply: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApplyRequest"];
+            };
+        };
+        responses: {
+            /** @description The changes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApplyResult"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such guide item */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A name is taken */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    sync_now: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The sync result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SyncResult"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The guide download failed */
+            502: {
                 headers: {
                     [name: string]: unknown;
                 };
