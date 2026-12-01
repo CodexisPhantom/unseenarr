@@ -198,6 +198,57 @@ impl App {
         assert_eq!(status, StatusCode::CREATED, "{body}");
         body["id"].as_i64().unwrap() as i32
     }
+
+    /// Seeds a root folder at `path` and a monitored movie with one profile, so
+    /// an import writes into a temporary directory.
+    async fn seed_movie_in(&self, path: &str) -> (i32, i32) {
+        let folder = root_folders::ActiveModel {
+            path: Set(path.into()),
+            created_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap();
+        let profile = quality_profiles::Entity::find()
+            .one(&self.state.db)
+            .await
+            .unwrap()
+            .unwrap();
+        let movie = db::movies::create(
+            &self.state.db,
+            NewMovie {
+                metadata: Metadata {
+                    tmdb_id: 604,
+                    imdb_id: None,
+                    title: "The Matrix Reloaded".into(),
+                    original_title: None,
+                    sort_title: "matrix reloaded".into(),
+                    year: 2003,
+                    overview: None,
+                    runtime: Some(138),
+                    status: "released".into(),
+                    in_cinemas: None,
+                    digital_release: None,
+                    physical_release: None,
+                    poster_path: None,
+                },
+                collection_id: None,
+                root_folder_id: folder.id,
+                folder_name: "The Matrix Reloaded (2003)".into(),
+                monitored: true,
+                minimum_availability: "released".into(),
+            },
+            &[profile.id],
+            &[],
+        )
+        .await
+        .unwrap();
+        (
+            movie.model.id,
+            movie.profiles.first().map(|profile| profile.id).unwrap(),
+        )
+    }
 }
 
 async fn mount_qb_login(server: &MockServer) {
@@ -443,4 +494,176 @@ async fn delete_queue_item_can_skip_client_and_blocklist() {
         .await
         .unwrap();
     assert!(blocked.is_empty());
+}
+
+#[tokio::test]
+async fn retry_imports_a_download_after_its_source_path_appears() {
+    let app = App::new().await;
+    let library = tempfile::tempdir().unwrap();
+    let (movie_id, profile_id) = app.seed_movie_in(&library.path().to_string_lossy()).await;
+    let source = library.path().join("The.Matrix.Reloaded.2003.1080p.mkv");
+    let download = db::downloads::create(
+        &app.state.db,
+        NewDownload {
+            movie_id,
+            movie_profile_id: Some(profile_id),
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "failed-import".into(),
+            release_title: "The.Matrix.Reloaded.2003.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 5,
+            state: "completed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::downloads::set_content_path(&app.state.db, download.id, &source.to_string_lossy())
+        .await
+        .unwrap();
+
+    let summary = api::importer::run_pending(&app.state).await;
+    assert_eq!((summary.imported, summary.failed), (0, 1));
+
+    let (status, queue) = app.owner(Method::GET, "/api/v1/queue", None).await;
+    assert_eq!(status, StatusCode::OK, "{queue}");
+    let item = queue
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == download.id)
+        .expect("failed download in the queue");
+    assert_eq!(item["state"], "importFailed");
+    assert_eq!(item["failureReason"], "pathMissing");
+    assert!(
+        item["error"]
+            .as_str()
+            .is_some_and(|error| !error.is_empty()),
+        "{item}"
+    );
+
+    std::fs::write(&source, b"movie").unwrap();
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/queue/{}/retry", download.id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["state"], "imported", "{reply}");
+    assert!(reply["error"].is_null(), "{reply}");
+    assert!(reply["failureReason"].is_null(), "{reply}");
+
+    let after = db::downloads::find(&app.state.db, download.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.state, "imported");
+    assert!(after.error.is_none());
+}
+
+#[tokio::test]
+async fn retry_refuses_a_download_that_did_not_fail_to_import() {
+    let app = App::new().await;
+    let movie_id = app.seed_movie().await;
+    let download = db::downloads::create(
+        &app.state.db,
+        NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "still-downloading".into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 10_000_000_000,
+            state: "downloading".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let (status, body) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/queue/{}/retry", download.id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "not_import_failed");
+
+    let (status, body) = app
+        .owner(Method::POST, "/api/v1/queue/9999/retry", None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+#[tokio::test]
+async fn retry_needs_queue_manage() {
+    let app = App::new().await;
+    let movie_id = app.seed_movie().await;
+    let download = db::downloads::create(
+        &app.state.db,
+        NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "failed-import".into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 1,
+            state: "importFailed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let reader = app.member("reader@example.com", &["queue:read"]).await;
+
+    let (status, _, body) = app
+        .send(
+            Method::POST,
+            &format!("/api/v1/queue/{}/retry", download.id),
+            Some(&reader),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["requiredPermission"], "queue:manage");
+}
+
+#[test]
+fn every_failure_reason_has_a_code_and_a_readable_message() {
+    use api::importer::FailureReason;
+
+    for reason in FailureReason::ALL {
+        assert!(!reason.code().is_empty());
+        assert!(!reason.message().is_empty());
+    }
+    assert_eq!(
+        FailureReason::of("not enough free space for 5 bytes: 0 available").code(),
+        "diskFull"
+    );
+    assert_eq!(
+        FailureReason::of("the target /movies/a.mkv already exists").code(),
+        "collision"
+    );
+    assert_eq!(
+        FailureReason::of("/downloads/x holds no movie video file").code(),
+        "noVideo"
+    );
+    assert_eq!(
+        FailureReason::of("/downloads/x: No such file or directory (os error 2)").code(),
+        "pathMissing"
+    );
+    assert_eq!(
+        FailureReason::of("The system cannot find the file specified. (os error 2)").code(),
+        "pathMissing"
+    );
+    assert_eq!(FailureReason::of("something else").code(), "other");
 }

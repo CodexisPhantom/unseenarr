@@ -47,6 +47,9 @@ pub struct QueueItem {
     /// `queued`, `downloading`, `paused`, `completed`, `importing`, `importFailed`.
     pub state: String,
     pub error: Option<String>,
+    /// Stable code for a failed import: `pathMissing`, `diskFull`,
+    /// `collision`, `noVideo` or `other`. Null unless the import failed.
+    pub failure_reason: Option<String>,
     pub grabbed_at: String,
 }
 
@@ -240,6 +243,21 @@ pub async fn list_queue(
                 None => (default_progress, 0, None, dl.state),
             };
 
+            let failure = (effective_state == "importFailed").then(|| {
+                let reason =
+                    crate::importer::FailureReason::of(dl.error.as_deref().unwrap_or_default());
+                (
+                    reason.code().to_owned(),
+                    dl.error
+                        .clone()
+                        .unwrap_or_else(|| reason.message().to_owned()),
+                )
+            });
+            let (error, failure_reason) = match failure {
+                Some((reason, error)) => (Some(error), Some(reason)),
+                None => (dl.error, None),
+            };
+
             QueueItem {
                 id: dl.id,
                 movie_id: row.movie_id,
@@ -256,7 +274,8 @@ pub async fn list_queue(
                 speed,
                 eta,
                 state: effective_state,
-                error: dl.error,
+                error,
+                failure_reason,
                 grabbed_at: dl.grabbed_at,
             }
         })
@@ -353,4 +372,112 @@ pub async fn remove_queue_item(
     state.publish_download_state_changed_in_library(id, &previous.state, "removed", library_id);
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// What a manual import retry did.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RetryResult {
+    pub id: i32,
+    /// `imported` or `importFailed`.
+    pub state: String,
+    pub error: Option<String>,
+    /// Stable code for a failed import: `pathMissing`, `diskFull`,
+    /// `collision`, `noVideo` or `other`.
+    pub failure_reason: Option<String>,
+}
+
+/// Retries the import of a download that failed. Only `importFailed` rows can be
+/// retried; the import runs again and ends in `imported` or `importFailed`.
+#[utoipa::path(
+    post,
+    path = "/api/v1/queue/{id}/retry",
+    tag = "queue",
+    params(
+        ("id" = i32, Path, description = "Download id"),
+    ),
+    responses(
+        (status = 200, description = "The import ran again", body = RetryResult),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such download", body = Problem),
+        (status = 409, description = "The download is not in `importFailed`", body = Problem),
+    )
+)]
+pub async fn retry_queue_item(
+    caller: Require<QueueManage>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Path(id): Path<i32>,
+) -> Result<Json<RetryResult>, Problem> {
+    let download = db::downloads::find(&state.db, id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)?;
+    if download.state != "importFailed" {
+        return Err(Problem::conflict(
+            "not_import_failed",
+            "Only a download whose import failed can be retried",
+        ));
+    }
+    let movie_id = download.movie_id.ok_or_else(Problem::not_found)?;
+    let movie = db::movies::find(&state.db, movie_id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)?;
+    let library_id = ensure_root_folder_access(
+        &state,
+        &caller,
+        Permission::QueueManage,
+        movie.model.root_folder_id,
+    )
+    .await?;
+
+    let event = Event::new("queue.retried")
+        .target("download", id)
+        .data(json!({ "releaseTitle": download.release_title }));
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+
+    // `ImportFailed -> Importing` is the only step the state machine allows
+    // here; the import ends in `Imported` or `ImportFailed` again.
+    let Some((before, _)) = db::downloads::advance(
+        &state.db,
+        id,
+        unseenarr_core::download::DownloadState::Importing,
+        None,
+    )
+    .await
+    .map_err(failed)?
+    else {
+        return Err(Problem::conflict(
+            "not_import_failed",
+            "The download is no longer waiting to be imported",
+        ));
+    };
+    state.publish_download_state_changed_in_library(id, &before.state, "importing", library_id);
+
+    let plan = crate::importer::Plan::load(&state).await;
+    crate::importer::attempt(
+        &state,
+        &plan,
+        &download,
+        &movie.model.title,
+        Some(library_id),
+    )
+    .await;
+
+    let after = db::downloads::find(&state.db, id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)?;
+    let failure_reason = (after.state == "importFailed").then(|| {
+        crate::importer::FailureReason::of(after.error.as_deref().unwrap_or_default())
+            .code()
+            .to_owned()
+    });
+    Ok(Json(RetryResult {
+        id,
+        state: after.state,
+        error: after.error,
+        failure_reason,
+    }))
 }
