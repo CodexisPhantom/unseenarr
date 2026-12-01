@@ -22,6 +22,14 @@ use crate::downloads::Poller;
 pub const METADATA_REFRESH_KEY: &str = "tasks.metadata_refresh_interval_hours";
 /// Default metadata refresh interval, in hours.
 pub const DEFAULT_METADATA_REFRESH_HOURS: u64 = 24;
+/// Setting for the RSS sync interval (`docs/10-configuration.md`, issue #68).
+pub const RSS_SYNC_INTERVAL_KEY: &str = "tasks.rss_sync_interval_minutes";
+/// Default RSS sync interval, in minutes.
+pub const DEFAULT_RSS_SYNC_MINUTES: u64 = 30;
+/// Setting for the missing search interval (`docs/10-configuration.md`, issue #69).
+pub const MISSING_SEARCH_INTERVAL_KEY: &str = "tasks.missing_search_interval_hours";
+/// Default missing search interval, in hours.
+pub const DEFAULT_MISSING_SEARCH_HOURS: u64 = 24;
 
 const DOWNLOAD_ACTIVE_SECONDS: u64 = 5;
 const DOWNLOAD_IDLE_SECONDS: u64 = 60;
@@ -137,38 +145,68 @@ impl Scheduler {
                     .into_iter()
                     .filter(|row| row.monitored)
                     .collect();
-                if movies.is_empty() && monitored.is_empty() {
+                let shows = db::shows::list_continuing(&state.db)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if movies.is_empty() && monitored.is_empty() && shows.is_empty() {
                     return Ok(None);
                 }
-                let provider = crate::tmdb::client(&state)
-                    .await
-                    .map_err(|problem| problem.title)?;
                 let mut failed = 0usize;
                 let mut first_error = None;
-                for movie in movies {
-                    if let Err(error) =
-                        db::movies::refresh(&state.db, provider.as_ref(), movie.model.id).await
-                    {
-                        failed += 1;
-                        if first_error.is_none() {
-                            first_error = Some(format!("{error:?}"));
+                let mut collections: Result<(), String> = Ok(());
+                if !movies.is_empty() || !monitored.is_empty() {
+                    let provider = crate::tmdb::client(&state)
+                        .await
+                        .map_err(|problem| problem.title)?;
+                    for movie in movies {
+                        if let Err(error) =
+                            db::movies::refresh(&state.db, provider.as_ref(), movie.model.id).await
+                        {
+                            failed += 1;
+                            if first_error.is_none() {
+                                first_error = Some(format!("{error:?}"));
+                            }
+                        }
+                    }
+                    collections = crate::collections::refresh_monitored(
+                        &state,
+                        provider.as_ref(),
+                        &monitored,
+                    )
+                    .await;
+                }
+                if !shows.is_empty() {
+                    let provider = crate::tmdb::tv_client(&state)
+                        .await
+                        .map_err(|problem| problem.title)?;
+                    for show in shows {
+                        if let Err(error) =
+                            db::shows::refresh(&state.db, provider.as_ref(), show.id).await
+                        {
+                            failed += 1;
+                            if first_error.is_none() {
+                                first_error = Some(format!("{error:?}"));
+                            }
                         }
                     }
                 }
-                let collections =
-                    crate::collections::refresh_monitored(&state, provider.as_ref(), &monitored)
-                        .await;
                 match (first_error, collections) {
                     (Some(error), Ok(())) => {
-                        Err(format!("{failed} movie(s) failed to refresh: {error}"))
+                        Err(format!("{failed} item(s) failed to refresh: {error}"))
                     }
                     (None, Err(error)) => Err(error),
                     (Some(error), Err(collections)) => Err(format!(
-                        "{failed} movie(s) failed to refresh: {error}; {collections}"
+                        "{failed} item(s) failed to refresh: {error}; {collections}"
                     )),
                     (None, Ok(())) => Ok(None),
                 }
             })
+        });
+
+        let rss_state = state.clone();
+        let rss: TaskHandler = Arc::new(move || {
+            let state = rss_state.clone();
+            Box::pin(async move { crate::rss::run(&state).await.map(|()| None) })
         });
 
         Self::with_tasks(
@@ -187,6 +225,15 @@ impl Scheduler {
                         default_seconds: DEFAULT_METADATA_REFRESH_HOURS,
                     },
                     metadata,
+                ),
+                Task::new(
+                    "rss.sync",
+                    Interval::Setting {
+                        key: crate::rss::RSS_SYNC_KEY,
+                        unit_seconds: 60,
+                        default_seconds: crate::rss::DEFAULT_RSS_SYNC_MINUTES,
+                    },
+                    rss,
                 ),
             ],
         )

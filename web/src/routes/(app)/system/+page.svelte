@@ -16,8 +16,11 @@
 
 <h1 class="text-2xl font-semibold">System</h1>
 
-{#if session.can('system:logs') || session.can('system:audit')}
+{#if session.can('system:tasks') || session.can('system:logs') || session.can('system:audit')}
 	<nav class="mt-2 flex flex-wrap gap-4 text-sm">
+		{#if session.can('system:tasks')}
+			<a class="underline" href={resolve('system/tasks')}>Tasks</a>
+		{/if}
 		{#if session.can('system:logs')}
 			<a class="underline" href={resolve('system/logs')}>Logs</a>
 		{/if}

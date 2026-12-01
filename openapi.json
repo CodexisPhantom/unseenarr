@@ -3150,7 +3150,7 @@
           {
             "name": "term",
             "in": "query",
-            "description": "Text to search for, `tmdb:123` or `imdb:tt0133093`.",
+            "description": "Text to search for, `tmdb:123`, `tvdb:123` or `imdb:tt0133093`.",
             "required": false,
             "schema": {
               "type": "string"
@@ -3978,8 +3978,8 @@
             }
           }
         },
-        "x-permission": "authenticated",
-        "x-owner-only": true
+        "x-owner-only": true,
+        "x-permission": "authenticated"
       }
     },
     "/api/v1/permissions": {
@@ -5715,6 +5715,82 @@
           }
         },
         "x-permission": "public"
+      }
+    },
+    "/api/v1/shows/lookup": {
+      "get": {
+        "tags": [
+          "shows"
+        ],
+        "summary": "Finds shows on TMDB by title, TMDB id (`tmdb:1396`), IMDb id\n(`imdb:tt0903747`) or TVDB id (`tvdb:81189`). An id that matches nothing\ngives an empty list.",
+        "operationId": "lookup_shows",
+        "parameters": [
+          {
+            "name": "term",
+            "in": "query",
+            "description": "Text to search for, `tmdb:123`, `tvdb:123` or `imdb:tt0133093`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The matches",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ShowLookup"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The TMDB key is not set (`tmdb_not_configured`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The term is empty or malformed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "TMDB failed or refused the key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:add"
       }
     },
     "/api/v1/tags": {
@@ -10264,6 +10340,73 @@
           },
           "name": {
             "type": "string"
+          }
+        }
+      },
+      "ShowLookup": {
+        "type": "object",
+        "required": [
+          "tmdbId",
+          "title",
+          "originalTitle",
+          "overview"
+        ],
+        "properties": {
+          "firstAirDate": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`YYYY-MM-DD`."
+          },
+          "imdbId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Known for `tmdb:` details and `imdb:` lookups, not for a text search."
+          },
+          "originalTitle": {
+            "type": "string"
+          },
+          "overview": {
+            "type": "string"
+          },
+          "posterPath": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Path on TMDB's image host; the browser loads the image."
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`continuing`, `ended` or `upcoming`, for a `tmdb:` lookup."
+          },
+          "title": {
+            "type": "string"
+          },
+          "tmdbId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "tvdbId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Known for `tmdb:` details and `tvdb:` lookups, not for a text search."
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
           }
         }
       },
