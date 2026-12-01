@@ -3,8 +3,8 @@
 use std::collections::HashSet;
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
+    QueryFilter, QueryOrder, Set, TransactionTrait,
 };
 
 use crate::entities::trash_guide_items;
@@ -123,7 +123,7 @@ pub async fn sync(db: &DatabaseConnection, items: Vec<Values>) -> Result<Counts,
 }
 
 pub async fn mark_applied(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     id: i32,
     keep_in_sync: bool,
     applied_data_hash: &str,

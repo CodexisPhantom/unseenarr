@@ -9,6 +9,7 @@ use axum::http::StatusCode;
 use db::custom_formats::CustomFormatError;
 use db::entities::{custom_formats, trash_guide_items};
 use db::profiles::{FormatScore, ProfileError};
+use sea_orm::{ConnectionTrait, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use unseenarr_core::custom_format::{CustomFormat, Specification};
@@ -228,13 +229,13 @@ fn guide_profile(
 }
 
 async fn local_profile(
-    state: &AppState,
+    db_conn: &impl ConnectionTrait,
     row: &db::entities::quality_profiles::Model,
     keys: &[String],
 ) -> Result<ProfileSnapshot, Problem> {
     let items: Vec<Item> = serde_json::from_value(row.items.clone()).map_err(failed)?;
-    let formats = db::custom_formats::list(&state.db).await.map_err(failed)?;
-    let scores = db::profiles::format_scores(&state.db, row.id)
+    let formats = db::custom_formats::list(db_conn).await.map_err(failed)?;
+    let scores = db::profiles::format_scores(db_conn, row.id)
         .await
         .map_err(failed)?;
     let format_scores = keys
@@ -337,7 +338,8 @@ async fn current_local(
                 return Ok(None);
             };
             let guide_keys = guide_score_keys(row);
-            let snapshot = local_profile(state, &local, &applied_keys(row, &guide_keys)).await?;
+            let snapshot =
+                local_profile(&state.db, &local, &applied_keys(row, &guide_keys)).await?;
             Ok(Some(json!(snapshot)))
         }
         Some(Kind::QualitySize) => {
@@ -646,13 +648,13 @@ async fn plan_profile(
 
     if let Some(local) = &by_trash_id {
         if row.applied_at.is_some() {
-            let current = local_profile(state, local, &applied_keys(row, &keys)).await?;
+            let current = local_profile(&state.db, local, &applied_keys(row, &keys)).await?;
             if edited(row, &json!(current)) {
                 planned.push(skip(row, keep, "changed_locally"));
                 return Ok(());
             }
         }
-        let current = local_profile(state, local, &keys).await?;
+        let current = local_profile(&state.db, local, &keys).await?;
         if current == snapshot {
             let mut item = plan(
                 row,
@@ -839,6 +841,19 @@ fn profile_error(error: ProfileError) -> Problem {
 }
 
 async fn execute(state: &AppState, planned: Vec<Planned>) -> Result<(), Problem> {
+    execute_transaction(&state.db, planned).await
+}
+
+async fn execute_transaction(
+    db_conn: &db::DatabaseConnection,
+    planned: Vec<Planned>,
+) -> Result<(), Problem> {
+    let txn = db_conn.begin().await.map_err(failed)?;
+    execute_in(&txn, planned).await?;
+    txn.commit().await.map_err(failed)
+}
+
+async fn execute_in(db_conn: &impl ConnectionTrait, planned: Vec<Planned>) -> Result<(), Problem> {
     for item in planned {
         let snapshot = match item.operation {
             Operation::None => match item.unchanged {
@@ -848,15 +863,13 @@ async fn execute(state: &AppState, planned: Vec<Planned>) -> Result<(), Problem>
             Operation::CustomFormat { id, values } => {
                 let trash_id = item.change.trash_id.clone();
                 match id {
-                    None => db::custom_formats::create(&state.db, values)
-                        .await
-                        .map(drop),
-                    Some(id) => db::custom_formats::update(&state.db, id, values)
+                    None => db::custom_formats::create(db_conn, values).await.map(drop),
+                    Some(id) => db::custom_formats::update(db_conn, id, values)
                         .await
                         .map(drop),
                 }
                 .map_err(cf_error)?;
-                let local = db::custom_formats::find_by_trash_id(&state.db, &trash_id)
+                let local = db::custom_formats::find_by_trash_id(db_conn, &trash_id)
                     .await
                     .map_err(failed)?
                     .ok_or_else(Problem::internal)?;
@@ -865,7 +878,7 @@ async fn execute(state: &AppState, planned: Vec<Planned>) -> Result<(), Problem>
             Operation::Profile { id, values } => {
                 let mut format_scores = Vec::new();
                 for (trash_id, score) in &values.scores {
-                    if let Some(format) = db::custom_formats::find_by_trash_id(&state.db, trash_id)
+                    if let Some(format) = db::custom_formats::find_by_trash_id(db_conn, trash_id)
                         .await
                         .map_err(failed)?
                     {
@@ -888,34 +901,34 @@ async fn execute(state: &AppState, planned: Vec<Planned>) -> Result<(), Problem>
                     format_scores,
                 };
                 let saved = match id {
-                    None => db::profiles::create(&state.db, stored).await,
-                    Some(id) => db::profiles::update(&state.db, id, stored).await,
+                    None => db::profiles::create_in(db_conn, stored).await,
+                    Some(id) => db::profiles::update_in(db_conn, id, stored).await,
                 }
                 .map_err(profile_error)?;
-                db::profiles::set_trash_id(&state.db, saved.id, &item.change.trash_id)
+                db::profiles::set_trash_id(db_conn, saved.id, &item.change.trash_id)
                     .await
                     .map_err(failed)?;
-                let local = db::profiles::find_by_trash_id(&state.db, &item.change.trash_id)
+                let local = db::profiles::find_by_trash_id(db_conn, &item.change.trash_id)
                     .await
                     .map_err(failed)?
                     .ok_or_else(Problem::internal)?;
-                json!(local_profile(state, &local, &keys).await?)
+                json!(local_profile(db_conn, &local, &keys).await?)
             }
             Operation::QualitySize { rows } => {
                 let ids: Vec<i32> = rows.iter().map(|(id, _)| *id).collect();
                 for (id, values) in rows {
-                    db::quality_definitions::update(&state.db, id, values)
+                    db::quality_definitions::update(db_conn, id, values)
                         .await
                         .map_err(failed)?;
                 }
-                let defs = db::quality_definitions::list(&state.db)
+                let defs = db::quality_definitions::list(db_conn)
                     .await
                     .map_err(failed)?;
                 local_sizes(&defs, &ids)
             }
         };
         db::trash_guides::mark_applied(
-            &state.db,
+            db_conn,
             item.item_id,
             item.keep_in_sync,
             &item.data_hash,
@@ -925,6 +938,113 @@ async fn execute(state: &AppState, planned: Vec<Planned>) -> Result<(), Problem>
         .map_err(failed)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use db::testing::temp_db;
+
+    #[tokio::test]
+    async fn apply_rolls_back_earlier_changes_when_a_later_change_fails() {
+        let (db_conn, _dir) = temp_db().await;
+        let values = |name: &str| db::profiles::Values {
+            name: name.to_owned(),
+            upgrade_allowed: false,
+            cutoff_quality_id: 7,
+            items: json!([]),
+            language: "any".to_owned(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_format_score: 1,
+            format_scores: Vec::new(),
+        };
+        db::profiles::create(&db_conn, values("Taken"))
+            .await
+            .unwrap();
+        db::trash_guides::sync(
+            &db_conn,
+            vec![
+                db::trash_guides::Values {
+                    kind: Kind::CustomFormat,
+                    trash_id: "cf".to_owned(),
+                    name: "Format".to_owned(),
+                    description: None,
+                    data: json!({}),
+                    guide_commit: "c".to_owned(),
+                },
+                db::trash_guides::Values {
+                    kind: Kind::QualityProfile,
+                    trash_id: "profile".to_owned(),
+                    name: "Taken".to_owned(),
+                    description: None,
+                    data: json!({}),
+                    guide_commit: "c".to_owned(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        let rows = db::trash_guides::list(&db_conn).await.unwrap();
+        let cf = rows.iter().find(|row| row.trash_id == "cf").unwrap();
+        let profile = rows.iter().find(|row| row.trash_id == "profile").unwrap();
+        let planned = vec![
+            plan(
+                cf,
+                false,
+                "create",
+                None,
+                Operation::CustomFormat {
+                    id: None,
+                    values: db::custom_formats::Values {
+                        name: "Format".to_owned(),
+                        include_when_renaming: false,
+                        specifications: json!([]),
+                        trash_id: Some("cf".to_owned()),
+                        trash_synced: true,
+                    },
+                },
+                None,
+            ),
+            plan(
+                profile,
+                false,
+                "create",
+                None,
+                Operation::Profile {
+                    id: None,
+                    values: ProfileValues {
+                        name: "Taken".to_owned(),
+                        upgrade_allowed: false,
+                        cutoff: 7,
+                        items: Vec::new(),
+                        language: "any".to_owned(),
+                        min_format_score: 0,
+                        cutoff_format_score: 0,
+                        min_upgrade_format_score: 1,
+                        scores: BTreeMap::new(),
+                    },
+                },
+                None,
+            ),
+        ];
+
+        assert!(execute_transaction(&db_conn, planned).await.is_err());
+        assert!(
+            db::custom_formats::find_by_trash_id(&db_conn, "cf")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db::trash_guides::find(&db_conn, "custom_format", "cf")
+                .await
+                .unwrap()
+                .unwrap()
+                .applied_at
+                .is_none()
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

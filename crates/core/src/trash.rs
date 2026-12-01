@@ -15,6 +15,7 @@ pub const QUALITY_SIZE: &str = "quality_size";
 const BASE: &str = "docs/json/radarr/";
 /// The largest guide file read from an archive.
 const MAX_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -258,9 +259,14 @@ fn sorted(mut items: Vec<Item>) -> Result<Vec<Item>, String> {
 
 /// Parses a GitHub archive of the TRaSH-Guides repository (zip).
 pub fn parse_archive(bytes: &[u8]) -> Result<Vec<Item>, String> {
+    parse_archive_with_budget(bytes, MAX_ARCHIVE_ENTRIES_BYTES)
+}
+
+fn parse_archive_with_budget(bytes: &[u8], budget: u64) -> Result<Vec<Item>, String> {
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|e| format!("invalid guide archive: {e}"))?;
     let mut items = Vec::new();
+    let mut total = 0u64;
     for i in 0..zip.len() {
         let mut entry = zip
             .by_index(i)
@@ -279,14 +285,19 @@ pub fn parse_archive(bytes: &[u8]) -> Result<Vec<Item>, String> {
         if entry.size() > MAX_ENTRY_BYTES {
             return Err(format!("{name}: file is too large"));
         }
+        let remaining = budget.saturating_sub(total);
+        if remaining == 0 {
+            return Err(format!("{name}: archive contents are too large"));
+        }
         let mut buf = Vec::new();
         (&mut entry)
-            .take(MAX_ENTRY_BYTES + 1)
+            .take(MAX_ENTRY_BYTES.min(remaining) + 1)
             .read_to_end(&mut buf)
             .map_err(|e| format!("{name}: {e}"))?;
-        if buf.len() as u64 > MAX_ENTRY_BYTES {
+        if buf.len() as u64 > MAX_ENTRY_BYTES || buf.len() as u64 > remaining {
             return Err(format!("{name}: file is too large"));
         }
+        total += buf.len() as u64;
         items.push(build(kind, &name, &buf)?);
     }
     sorted(items)
@@ -370,6 +381,16 @@ mod tests {
         assert_eq!(items[0].kind, Kind::CustomFormat);
         let empty = zip_of(&[("Guides-master/README.md", "x")]);
         assert!(parse_archive(&empty).unwrap().is_empty());
+    }
+
+    #[test]
+    fn archive_respects_cumulative_decompressed_budget() {
+        let item = r#"{"trash_id":"a","name":"A","specifications":[]}"#;
+        let bytes = zip_of(&[
+            ("Guides-master/docs/json/radarr/cf/a.json", item),
+            ("Guides-master/docs/json/radarr/cf/b.json", item),
+        ]);
+        assert!(parse_archive_with_budget(&bytes, item.len() as u64 + 1).is_err());
     }
 
     #[test]
