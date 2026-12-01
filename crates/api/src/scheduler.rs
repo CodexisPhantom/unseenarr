@@ -23,6 +23,14 @@ use crate::notifications::DELIVERY_INTERVAL_SECONDS;
 pub const METADATA_REFRESH_KEY: &str = "tasks.metadata_refresh_interval_hours";
 /// Default metadata refresh interval, in hours.
 pub const DEFAULT_METADATA_REFRESH_HOURS: u64 = 24;
+/// Setting for the RSS sync interval (`docs/10-configuration.md`, issue #68).
+pub const RSS_SYNC_INTERVAL_KEY: &str = "tasks.rss_sync_interval_minutes";
+/// Default RSS sync interval, in minutes.
+pub const DEFAULT_RSS_SYNC_MINUTES: u64 = 30;
+/// Setting for the missing search interval (`docs/10-configuration.md`, issue #69).
+pub const MISSING_SEARCH_INTERVAL_KEY: &str = "tasks.missing_search_interval_hours";
+/// Default missing search interval, in hours.
+pub const DEFAULT_MISSING_SEARCH_HOURS: u64 = 24;
 
 const DOWNLOAD_ACTIVE_SECONDS: u64 = 5;
 const DOWNLOAD_IDLE_SECONDS: u64 = 60;

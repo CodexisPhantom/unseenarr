@@ -30,6 +30,12 @@ describe('entryFor', () => {
 		expect(entryFor('import')?.anyOf).toEqual(['import:run']);
 	});
 
+	it('lists the tasks page for system:tasks only', () => {
+		const entry = navEntries.find((e) => e.path === 'system/tasks');
+		expect(entry).toBeDefined();
+		expect(entry?.anyOf).toEqual(['system:tasks']);
+	});
+
 	it('needs no permission for the home page and unknown pages', () => {
 		expect(entryFor('')).toBeUndefined();
 		expect(entryFor('nope')).toBeUndefined();
