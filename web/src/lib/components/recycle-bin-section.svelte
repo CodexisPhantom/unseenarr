@@ -1,0 +1,126 @@
+<script lang="ts">
+	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
+	import { api } from '#lib/api/client.js';
+	import { Badge } from '#lib/components/ui/badge/index.js';
+	import { Button } from '#lib/components/ui/button/index.js';
+	import { Input } from '#lib/components/ui/input/index.js';
+	import { Label } from '#lib/components/ui/label/index.js';
+	import { session } from '#lib/session.svelte.js';
+
+	const manage = $derived(session.can('settings:manage'));
+
+	const settings = createQuery(() => ({
+		queryKey: ['recycle-bin-settings'],
+		queryFn: async () => {
+			const { data, error } = await api.GET('/api/v1/settings/recycle-bin');
+			if (!data) throw new Error(error?.detail ?? 'The recycle bin settings could not be loaded.');
+			return data;
+		}
+	}));
+
+	let draft = $state({ path: '', retentionDays: 7, cleanupIntervalHours: 24 });
+	let failure = $state('');
+
+	$effect(() => {
+		if (settings.data) {
+			draft = {
+				path: settings.data.path,
+				retentionDays: settings.data.retentionDays,
+				cleanupIntervalHours: settings.data.cleanupIntervalHours
+			};
+		}
+	});
+
+	const dirty = $derived(
+		settings.data
+			? draft.path !== settings.data.path ||
+					draft.retentionDays !== settings.data.retentionDays ||
+					draft.cleanupIntervalHours !== settings.data.cleanupIntervalHours
+			: false
+	);
+
+	const queryClient = useQueryClient();
+	const save = createMutation(() => ({
+		mutationFn: async (patch: {
+			path?: string;
+			retentionDays?: number;
+			cleanupIntervalHours?: number;
+		}) => {
+			const { error } = await api.PUT('/api/v1/settings/recycle-bin', { body: patch });
+			if (error) throw new Error(error.detail ?? error.title);
+		},
+		onSuccess: () => (failure = ''),
+		onError: (error) => (failure = error.message),
+		onSettled: () => queryClient.invalidateQueries({ queryKey: ['recycle-bin-settings'] })
+	}));
+</script>
+
+<section aria-labelledby="recycle-bin-title">
+	<h2 id="recycle-bin-title" class="text-lg font-semibold">Recycle bin</h2>
+	<p class="mt-1 text-sm text-muted-foreground">
+		Replaced and deleted files move into this folder instead of being erased. Leave it empty to
+		delete them as before.
+	</p>
+
+	{#if settings.isPending}
+		<p class="mt-4 text-muted-foreground">Loading…</p>
+	{:else if settings.isError}
+		<p class="mt-4 text-destructive">{settings.error.message}</p>
+	{:else}
+		{@const current = settings.data}
+		<form
+			class="mt-4 grid max-w-xl gap-4"
+			onsubmit={(event) => {
+				event.preventDefault();
+				save.mutate(draft);
+			}}
+		>
+			<div class="grid gap-2">
+				<Label for="recycle-bin-path">Folder</Label>
+				<Input
+					id="recycle-bin-path"
+					placeholder="Empty: delete files"
+					disabled={!manage || current.overridden.includes('path')}
+					bind:value={draft.path}
+				/>
+				{#if current.overridden.includes('path')}
+					<Badge variant="secondary">Set by an environment variable</Badge>
+				{/if}
+			</div>
+			<div class="grid gap-2">
+				<Label for="recycle-bin-retention">Keep for, in days</Label>
+				<Input
+					id="recycle-bin-retention"
+					type="number"
+					min="1"
+					max="3650"
+					disabled={!manage || current.overridden.includes('retentionDays')}
+					bind:value={draft.retentionDays}
+				/>
+				{#if current.overridden.includes('retentionDays')}
+					<Badge variant="secondary">Set by an environment variable</Badge>
+				{/if}
+			</div>
+			<div class="grid gap-2">
+				<Label for="recycle-bin-cleanup">Cleanup interval, in hours</Label>
+				<Input
+					id="recycle-bin-cleanup"
+					type="number"
+					min="1"
+					max="8760"
+					disabled={!manage || current.overridden.includes('cleanupIntervalHours')}
+					bind:value={draft.cleanupIntervalHours}
+				/>
+				{#if current.overridden.includes('cleanupIntervalHours')}
+					<Badge variant="secondary">Set by an environment variable</Badge>
+				{/if}
+			</div>
+			{#if failure}
+				<p role="alert" class="text-sm text-destructive">{failure}</p>
+			{/if}
+			{#if manage}
+				<Button type="submit" disabled={!dirty || save.isPending}>Save</Button>
+			{/if}
+		</form>
+	{/if}
+</section>
