@@ -103,10 +103,27 @@ The Docker image declares it as `HEALTHCHECK`.
 
 ## Backup and restore
 
-- Manual: stop the container, copy `/config`.
-- Online: `system:backup` triggers a consistent SQLite backup (`VACUUM INTO`).
-  UI and schedule come in M11.
-- Restore: stop, replace `unseenarr.db`, start.
+- Online: `system:backup` creates a consistent SQLite backup with `VACUUM INTO`
+  in `/config/backups/unseenarr-<timestamp>.db`. The System > Backups page
+  creates one now, lists and downloads backups, and stages a restore. Backups
+  run on a schedule (`tasks.backup_interval_hours`, default 24) and older ones
+  are deleted beyond `backups.retention` (default 7). These two are editable on
+  the page by `settings:manage`.
+- Restore: choose a backup on the page. Unseenarr validates it and records the
+  choice in `/config/backups/restore-pending.json`. On the next start it moves
+  the live database and its WAL files into `/config/backups` as
+  `unseenarr.db.before-restore-<timestamp>` (a safety copy), puts the backup in
+  place of `unseenarr.db` before opening it, and removes the marker. A failed
+  restore keeps the current database and renames the marker aside.
+- A backup from a newer Unseenarr version is not supported: downgrades are not
+  supported. The `unseenarr.db.before-restore-*` copy stays in
+  `/config/backups` and can be copied back by hand once the version matches.
+  Delete old `unseenarr.db.before-restore-*` files by hand once the restore is
+  verified.
+- A backup holds the encrypted integration secrets. Restore it on an instance
+  with the same generated secret file, otherwise those secrets must be entered
+  again.
+- Manual: stop the container and copy `/config`.
 
 ## Running next to an existing Radarr, then switching
 

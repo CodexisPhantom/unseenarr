@@ -279,6 +279,273 @@
         "x-permission": "system:audit"
       }
     },
+    "/api/v1/backups": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "The backups, newest first.",
+        "operationId": "list_backups",
+        "responses": {
+          "200": {
+            "description": "The backups",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupList"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "system:backup"
+      },
+      "post": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Takes a backup now.",
+        "operationId": "create_backup",
+        "responses": {
+          "201": {
+            "description": "The new backup",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupInfo"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A backup with this timestamp exists",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "system:backup"
+      }
+    },
+    "/api/v1/backups/{id}": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Downloads a backup file.",
+        "operationId": "download_backup",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Backup file name (`unseenarr-<timestamp>.db`)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The backup file",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid backup id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Backup not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "system:backup"
+      },
+      "delete": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Deletes a backup.",
+        "operationId": "delete_backup",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Backup file name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "400": {
+            "description": "Invalid backup id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Backup not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "system:backup"
+      }
+    },
+    "/api/v1/backups/{id}/restore": {
+      "post": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Stages a restore from a backup. The restore happens at the next start.\nThe start moves the current database aside as a safety copy first.",
+        "operationId": "restore_backup",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Backup file name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "The restore is staged for the next start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupInfo"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid backup id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Backup not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The backup fails its integrity check",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "system:backup"
+      }
+    },
     "/api/v1/collections": {
       "get": {
         "tags": [
@@ -3150,7 +3417,7 @@
           {
             "name": "term",
             "in": "query",
-            "description": "Text to search for, `tmdb:123` or `imdb:tt0133093`.",
+            "description": "Text to search for, `tmdb:123`, `tvdb:123` or `imdb:tt0133093`.",
             "required": false,
             "schema": {
               "type": "string"
@@ -3978,8 +4245,8 @@
             }
           }
         },
-        "x-permission": "authenticated",
-        "x-owner-only": true
+        "x-owner-only": true,
+        "x-permission": "authenticated"
       }
     },
     "/api/v1/permissions": {
@@ -5091,6 +5358,98 @@
         "x-permission": "settings:manage"
       }
     },
+    "/api/v1/settings/backup": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "The backup settings.",
+        "operationId": "get_backup_settings",
+        "responses": {
+          "200": {
+            "description": "The settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:read"
+      },
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Changes the backup settings.",
+        "operationId": "update_backup_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BackupSettingsPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The settings after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The environment sets this setting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A value is out of range",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      }
+    },
     "/api/v1/settings/import": {
       "get": {
         "tags": [
@@ -5317,6 +5676,230 @@
         "x-permission": "settings:read"
       }
     },
+    "/api/v1/settings/notifications": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Every notification target, ordered by name.",
+        "operationId": "list_targets",
+        "responses": {
+          "200": {
+            "description": "The notification targets",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/NotificationTarget"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:read"
+      },
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Adds a notification target. The URL is stored encrypted.",
+        "operationId": "create_target",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewNotificationTarget"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The new target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationTarget"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name is taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      }
+    },
+    "/api/v1/settings/notifications/{id}": {
+      "delete": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Deletes a notification target and its pending deliveries.",
+        "operationId": "delete_target",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Notification target id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      },
+      "patch": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Changes a notification target. A request without `url` keeps the stored\nURL. The kind cannot change.",
+        "operationId": "update_target",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Notification target id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NotificationTargetPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The changed target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationTarget"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name is taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      }
+    },
     "/api/v1/settings/proxy": {
       "get": {
         "tags": [
@@ -5516,13 +6099,13 @@
         "tags": [
           "settings"
         ],
-        "summary": "Changes the subtitle settings. `null` clears the default profile.",
+        "summary": "Changes the subtitle settings. `null` clears the default profile; an\nabsent field keeps its stored value.",
         "operationId": "update_settings",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/SubtitleSettings"
+                "$ref": "#/components/schemas/SubtitleSettingsPatch"
               }
             }
           },
@@ -5715,6 +6298,82 @@
           }
         },
         "x-permission": "public"
+      }
+    },
+    "/api/v1/shows/lookup": {
+      "get": {
+        "tags": [
+          "shows"
+        ],
+        "summary": "Finds shows on TMDB by title, TMDB id (`tmdb:1396`), IMDb id\n(`imdb:tt0903747`) or TVDB id (`tvdb:81189`). An id that matches nothing\ngives an empty list.",
+        "operationId": "lookup_shows",
+        "parameters": [
+          {
+            "name": "term",
+            "in": "query",
+            "description": "Text to search for, `tmdb:123`, `tvdb:123` or `imdb:tt0133093`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The matches",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ShowLookup"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The TMDB key is not set (`tmdb_not_configured`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The term is empty or malformed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "TMDB failed or refused the key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:add"
       }
     },
     "/api/v1/tags": {
@@ -6852,6 +7511,100 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "BackupInfo": {
+        "type": "object",
+        "description": "One backup file.",
+        "required": [
+          "id",
+          "sizeBytes",
+          "createdAt"
+        ],
+        "properties": {
+          "createdAt": {
+            "type": "string",
+            "description": "When the file was written (RFC 3339, UTC)."
+          },
+          "id": {
+            "type": "string",
+            "description": "The file name, `unseenarr-<UTC timestamp>.db`."
+          },
+          "sizeBytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "BackupList": {
+        "type": "object",
+        "description": "The backups, newest first.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BackupInfo"
+            }
+          },
+          "pendingRestore": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The backup the next start restores, when one is staged."
+          }
+        }
+      },
+      "BackupSettings": {
+        "type": "object",
+        "description": "The backup settings.",
+        "required": [
+          "intervalHours",
+          "retention",
+          "overridden"
+        ],
+        "properties": {
+          "intervalHours": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Hours between scheduled backups (1 to 8760)."
+          },
+          "overridden": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Fields set by an environment variable (`UNSEENARR_SETTING_...`). They are\nread-only: a change is refused with 409 `setting_overridden`."
+          },
+          "retention": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Scheduled and manual backups kept; older ones are deleted (1 to 100)."
+          }
+        }
+      },
+      "BackupSettingsPatch": {
+        "type": "object",
+        "description": "A field that is absent keeps the stored value.",
+        "properties": {
+          "intervalHours": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "retention": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
           }
         }
       },
@@ -9041,6 +9794,37 @@
           }
         }
       },
+      "NewNotificationTarget": {
+        "type": "object",
+        "required": [
+          "name",
+          "url",
+          "events"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "At least one of `grabbed`, `imported` and `failed`."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`webhook` or `discord`. Defaults to `webhook`."
+          },
+          "name": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string",
+            "description": "Stored encrypted and never returned."
+          }
+        }
+      },
       "NewQualityProfile": {
         "type": "object",
         "required": [
@@ -9226,6 +10010,86 @@
               "type": "integer",
               "format": "int32"
             }
+          }
+        }
+      },
+      "NotificationTarget": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "hasUrl",
+          "urlMustBeReentered",
+          "events",
+          "enabled",
+          "createdAt"
+        ],
+        "properties": {
+          "createdAt": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "`grabbed`, `imported` and `failed`."
+          },
+          "hasUrl": {
+            "type": "boolean",
+            "description": "The URL itself is never returned."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`webhook` or `discord`."
+          },
+          "name": {
+            "type": "string"
+          },
+          "urlMustBeReentered": {
+            "type": "boolean",
+            "description": "A URL is stored but cannot be decrypted: enter it again."
+          }
+        }
+      },
+      "NotificationTargetPatch": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "events": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Absent keeps the stored URL."
           }
         }
       },
@@ -10546,6 +11410,73 @@
           }
         }
       },
+      "ShowLookup": {
+        "type": "object",
+        "required": [
+          "tmdbId",
+          "title",
+          "originalTitle",
+          "overview"
+        ],
+        "properties": {
+          "firstAirDate": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`YYYY-MM-DD`."
+          },
+          "imdbId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Known for `tmdb:` details and `imdb:` lookups, not for a text search."
+          },
+          "originalTitle": {
+            "type": "string"
+          },
+          "overview": {
+            "type": "string"
+          },
+          "posterPath": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Path on TMDB's image host; the browser loads the image."
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`continuing`, `ended` or `upcoming`, for a `tmdb:` lookup."
+          },
+          "title": {
+            "type": "string"
+          },
+          "tmdbId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "tvdbId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Known for `tmdb:` details and `tvdb:` lookups, not for a text search."
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          }
+        }
+      },
       "SourceOrder": {
         "type": "object",
         "description": "The order the sources are listed and run in, first to last.",
@@ -10640,7 +11571,19 @@
       },
       "SubtitleSettings": {
         "type": "object",
+        "description": "The subtitle settings (docs/10-configuration.md).",
+        "required": [
+          "minimumScore",
+          "excludeMachineTranslated",
+          "hasApiKey",
+          "apiKeyMustBeReentered",
+          "hasCredentials"
+        ],
         "properties": {
+          "apiKeyMustBeReentered": {
+            "type": "boolean",
+            "description": "A key is stored but cannot be decrypted: enter it again."
+          },
           "defaultProfileId": {
             "type": [
               "integer",
@@ -10648,6 +11591,72 @@
             ],
             "format": "int32",
             "description": "The language profile of a new movie. Absent: new movies want no\nsubtitles."
+          },
+          "excludeMachineTranslated": {
+            "type": "boolean",
+            "description": "Machine and AI translated subtitles are not downloaded."
+          },
+          "hasApiKey": {
+            "type": "boolean",
+            "description": "An API key is stored and readable."
+          },
+          "hasCredentials": {
+            "type": "boolean",
+            "description": "An OpenSubtitles username and password are stored."
+          },
+          "minimumScore": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The lowest score a candidate may have to be downloaded."
+          }
+        }
+      },
+      "SubtitleSettingsPatch": {
+        "type": "object",
+        "properties": {
+          "apiKey": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A new key. Absent keeps the stored one."
+          },
+          "defaultProfileId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "`null` clears the default profile."
+          },
+          "excludeMachineTranslated": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Absent keeps the stored value."
+          },
+          "minimumScore": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "0 to 100. Absent keeps the stored value."
+          },
+          "password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A new password. Absent keeps the stored one."
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A new username. Absent keeps the stored one."
           }
         }
       },

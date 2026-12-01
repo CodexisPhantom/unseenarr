@@ -23,6 +23,8 @@ pub mod movie_files;
 pub mod movie_profiles;
 pub mod movie_tags;
 pub mod movies;
+pub mod notification_deliveries;
+pub mod notification_targets;
 pub mod quality_definitions;
 pub mod quality_profile_custom_formats;
 pub mod quality_profiles;

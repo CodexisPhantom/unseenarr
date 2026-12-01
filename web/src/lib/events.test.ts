@@ -127,7 +127,7 @@ describe('events', () => {
 		expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['movies'] });
 		expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['movie', 42] });
 
-		source.emitEvent('task.status', { taskName: 'rss_sync', status: 'running' });
+		source.emitEvent('task.status', { name: 'rss_sync', status: 'running' });
 		expect(invalidateQueries).toHaveBeenLastCalledWith({ queryKey: ['tasks'] });
 
 		source.emitEvent('permissions.changed', {});

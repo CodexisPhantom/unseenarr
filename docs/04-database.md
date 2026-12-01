@@ -171,6 +171,21 @@ Episode subtitles: `subtitles` also has `episode_file_id` (see
 is set; unique(`episode_file_id`, `language`, `kind`) sits next to the movie
 key.
 
+## Notification tables (M11)
+
+Created by migration `m0024_notifications`.
+
+| Table | Columns | Keys and constraints |
+|---|---|---|
+| `notification_targets` | `id` int PK, `name` text, `kind` text (`webhook`, `discord`), `url` text (encrypted, write-only), `events` json (list of `grabbed`, `imported`, `failed`), `enabled` bool default true, `created_at` | unique(`name`) |
+| `notification_deliveries` | `id` int PK, `target_id` int FK cascade, `event` text, `payload` json, `attempts` int default 0, `next_attempt_at`, `last_error` text null, `created_at` | index(`next_attempt_at`) |
+
+`notification_deliveries` is the send queue. An event adds one row per enabled
+target that selected it; the scheduler task `notifications.deliver` sends the
+due rows. A failed send waits and tries again; the row is deleted after a
+success or after the third failed attempt. A row whose target was disabled or deleted
+before the send is discarded, and so is a row whose URL cannot be decrypted.
+
 ## TV tables (M7)
 
 Designed in the TV design. Created by #86, not before. The shape follows the

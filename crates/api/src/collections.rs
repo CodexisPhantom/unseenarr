@@ -274,7 +274,7 @@ pub async fn get_collection(
 /// Adds the listed movies that are not in the library, with the defaults of
 /// the collection. Movies that TMDB has not dated or announced yet, or that
 /// it canceled, wait for a later run.
-async fn add_missing(
+pub(crate) async fn add_missing(
     state: &AppState,
     provider: &dyn MetadataProvider,
     row: &collections::Model,
@@ -339,6 +339,44 @@ async fn add_missing(
         }
     }
     Ok(())
+}
+
+/// Re-reads each monitored collection and adds the movies that are not in
+/// the library, with the defaults of the collection (issue #129). An
+/// unmonitored collection adds nothing.
+pub(crate) async fn refresh_monitored(
+    state: &AppState,
+    provider: &dyn MetadataProvider,
+    monitored: &[collections::Model],
+) -> Result<(), String> {
+    let actor = Actor::unknown("system");
+    let ip = ClientIp::default();
+    let mut failed = 0usize;
+    let mut first_error = None;
+    for row in monitored {
+        let listed = match provider.collection(row.tmdb_id).await {
+            Ok(collection) => collection.movies,
+            // TMDB dropped the collection: its movies stay as they are.
+            Err(MetadataError::NotFound) => continue,
+            Err(error) => {
+                failed += 1;
+                if first_error.is_none() {
+                    first_error = Some(format!("{error:?}"));
+                }
+                continue;
+            }
+        };
+        if let Err(error) = add_missing(state, provider, row, &listed, &actor, &ip).await {
+            failed += 1;
+            if first_error.is_none() {
+                first_error = Some(format!("{error:?}"));
+            }
+        }
+    }
+    match first_error {
+        Some(error) => Err(format!("{failed} collection(s) failed to refresh: {error}")),
+        None => Ok(()),
+    }
 }
 
 /// Changes the monitored state and the defaults of a collection. Setting

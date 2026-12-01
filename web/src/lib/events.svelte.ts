@@ -31,7 +31,7 @@ export function movieUpdatedQueryKeys(payload: MovieUpdatedEvent): QueryKey[] {
 }
 
 export interface TaskStatusEvent {
-	taskName: string;
+	name: string;
 	status: string;
 }
 
