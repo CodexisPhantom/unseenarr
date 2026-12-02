@@ -97,6 +97,7 @@
 					disabled={!manage || current.overridden.includes('retentionDays')}
 					bind:value={draft.retentionDays}
 				/>
+				<p class="text-sm text-muted-foreground">Files in the bin are permanently deleted after this many days</p>
 				{#if current.overridden.includes('retentionDays')}
 					<Badge variant="secondary">Set by an environment variable</Badge>
 				{/if}

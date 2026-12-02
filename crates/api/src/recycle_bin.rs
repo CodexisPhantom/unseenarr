@@ -100,30 +100,6 @@ fn relative_target(relative: &str, source: &Path) -> PathBuf {
     target
 }
 
-/// Keeps two discards with the same relative path in the same second apart.
-fn unique(mut target: PathBuf) -> PathBuf {
-    if !target.exists() {
-        return target;
-    }
-    let parent = target.parent().map(Path::to_path_buf).unwrap_or_default();
-    let stem = target
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "file".to_owned());
-    let extension = target
-        .extension()
-        .map(|extension| format!(".{}", extension.to_string_lossy()))
-        .unwrap_or_default();
-    for number in 1u32.. {
-        let candidate = parent.join(format!("{stem} ({number}){extension}"));
-        if !candidate.exists() {
-            target = candidate;
-            break;
-        }
-    }
-    target
-}
-
 /// Moves `source` into `bin` under a timestamp directory. A cross-device
 /// rename falls back to copy and remove for a file; a folder cannot be copied
 /// this way, so the error is returned and the source stays in place.
@@ -134,7 +110,17 @@ pub(crate) fn move_into(
     now: DateTime<Utc>,
 ) -> io::Result<()> {
     let stamp = now.format(STAMP_FORMAT).to_string();
-    let target = unique(bin.join(stamp).join(relative_target(relative, source)));
+    let mut stamp_dir = bin.join(&stamp);
+    for number in 1u32.. {
+        match std::fs::create_dir(&stamp_dir) {
+            Ok(()) => break,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                stamp_dir = bin.join(format!("{stamp}-{number}"));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let target = stamp_dir.join(relative_target(relative, source));
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -145,7 +131,14 @@ pub(crate) fn move_into(
                 return Err(rename_error);
             }
             std::fs::copy(source, &target)?;
-            std::fs::remove_file(source)
+            if let Err(error) = std::fs::remove_file(source) {
+                let _ = std::fs::remove_file(&target);
+                return Err(io::Error::other(format!(
+                    "could not remove source {}: {error}",
+                    source.display()
+                )));
+            }
+            Ok(())
         }
     }
 }
@@ -161,6 +154,20 @@ pub(crate) fn discard_with(bin: Option<&Path>, source: &Path, relative: &str) ->
 /// Discards a file or folder according to the current settings.
 pub async fn discard(state: &AppState, source: PathBuf, relative: &str) -> io::Result<()> {
     let bin = path(state).await;
+    if let Some(bin) = &bin {
+        let roots = db::root_folders::list(&state.db)
+            .await
+            .map_err(io::Error::other)?;
+        if roots
+            .iter()
+            .any(|root| paths_overlap(bin, Path::new(&root.path)))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "recycle bin path overlaps a library root folder",
+            ));
+        }
+    }
     let relative = relative.to_owned();
     tokio::task::spawn_blocking(move || discard_with(bin.as_deref(), &source, &relative))
         .await
@@ -176,17 +183,31 @@ pub(crate) fn cleanup_dir(bin: &Path, retention_days: i64, now: DateTime<Utc>) -
         Ok(entries) => entries,
     };
     let cutoff = now - Duration::days(retention_days.max(0));
+    let mut failures = 0;
     for entry in entries {
-        let Ok(entry) = entry else { continue };
-        let Ok(kind) = entry.file_type() else {
-            continue;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => {
+                failures += 1;
+                continue;
+            }
+        };
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(_) => {
+                failures += 1;
+                continue;
+            }
         };
         if !kind.is_dir() {
             continue;
         }
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let Ok(stamp) = NaiveDateTime::parse_from_str(&name, STAMP_FORMAT) else {
+        let stamp_name = name
+            .split_once('-')
+            .map_or(name.as_ref(), |(stamp, _)| stamp);
+        let Ok(stamp) = NaiveDateTime::parse_from_str(stamp_name, STAMP_FORMAT) else {
             continue;
         };
         if stamp >= cutoff.naive_utc() {
@@ -195,7 +216,13 @@ pub(crate) fn cleanup_dir(bin: &Path, retention_days: i64, now: DateTime<Utc>) -
         let path = entry.path();
         if let Err(error) = std::fs::remove_dir_all(&path) {
             tracing::warn!(path = %path.display(), %error, "could not clean the recycle bin");
+            failures += 1;
         }
+    }
+    if failures > 0 {
+        return Err(io::Error::other(format!(
+            "could not remove {failures} recycle bin entries"
+        )));
     }
     Ok(())
 }
@@ -282,6 +309,41 @@ fn check_path(value: &str) -> Result<(), Problem> {
     Ok(())
 }
 
+fn paths_overlap(left: &Path, right: &Path) -> bool {
+    let normalize = |path: &Path| {
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        path.components().collect::<Vec<_>>()
+    };
+    let left = normalize(left);
+    let right = normalize(right);
+    let left = left
+        .iter()
+        .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+        .collect::<Vec<_>>();
+    let right = right
+        .iter()
+        .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+        .collect::<Vec<_>>();
+    left.starts_with(&right) || right.starts_with(&left)
+}
+
+async fn check_root_overlap(state: &AppState, value: &str) -> Result<(), Problem> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    let roots = db::root_folders::list(&state.db).await.map_err(failed)?;
+    if roots
+        .iter()
+        .any(|root| paths_overlap(Path::new(value), Path::new(&root.path)))
+    {
+        return Err(Problem::validation(
+            "path",
+            "must not overlap a library root folder",
+        ));
+    }
+    Ok(())
+}
+
 fn check_range(field: &str, value: i64, low: i64, high: i64) -> Result<(), Problem> {
     if !(low..=high).contains(&value) {
         return Err(Problem::validation(
@@ -342,6 +404,7 @@ pub async fn update_recycle_bin(
     let path = body.path.as_deref().map(str::trim).map(str::to_owned);
     if let Some(value) = &path {
         check_path(value)?;
+        check_root_overlap(&state, value).await?;
     }
     if let Some(value) = body.retention_days {
         check_range("retentionDays", value, 1, 3650)?;
@@ -410,6 +473,55 @@ mod tests {
         assert_eq!(stamps.len(), 1);
         let target = stamps[0].path().join("The Movie (2020)").join("movie.mkv");
         assert_eq!(std::fs::read(&target).unwrap(), b"movie");
+    }
+
+    #[test]
+    fn concurrent_discards_reserve_distinct_timestamp_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let now = Utc::now();
+        let handles: Vec<_> = (0..2)
+            .map(|n| {
+                let bin = bin.clone();
+                let dir = dir.path().to_path_buf();
+                std::thread::spawn(move || {
+                    let source = dir.join(format!("source-{n}"));
+                    std::fs::write(&source, [n as u8]).unwrap();
+                    move_into(&bin, &source, "Movie/movie.mkv", now).unwrap();
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let count = std::fs::read_dir(bin)
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|entry| entry.path().join("Movie/movie.mkv").exists())
+            .count();
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn overlapping_paths_are_rejected_and_siblings_are_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(paths_overlap(&root.join("bin"), &root));
+        assert!(paths_overlap(&root, &root));
+        assert!(paths_overlap(&root.parent().unwrap().join("bin"), &root));
+        assert!(!paths_overlap(&dir.path().join("other"), &root));
+    }
+
+    #[test]
+    fn cleanup_reports_entries_that_could_not_be_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = (Utc::now() - Duration::days(9))
+            .format(STAMP_FORMAT)
+            .to_string();
+        std::fs::write(dir.path().join(old), b"not a directory").unwrap();
+        let error = cleanup_dir(dir.path(), 7, Utc::now()).unwrap_err();
+        assert!(error.to_string().contains("could not remove 1"));
     }
 
     #[test]
