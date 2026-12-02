@@ -83,6 +83,8 @@ pub struct Outcome {
     pub target: Option<PathBuf>,
     pub hardlinked: bool,
     pub already: bool,
+    /// Sidecars left untouched because their destination already existed.
+    pub skipped_sidecars: Vec<PathBuf>,
 }
 
 /// What one [`run_pending`] did.
@@ -450,6 +452,7 @@ pub(crate) async fn import_with(
             target: None,
             hardlinked: false,
             already: true,
+            skipped_sidecars: Vec::new(),
         });
     }
     let movie_id = download
@@ -524,6 +527,7 @@ pub(crate) async fn import_with(
                     target: Some(target),
                     hardlinked: false,
                     already: true,
+                    skipped_sidecars: Vec::new(),
                 });
             }
             if existing.movie_profile_id.is_none() {
@@ -549,6 +553,7 @@ pub(crate) async fn import_with(
                     target: Some(target),
                     hardlinked: false,
                     already: true,
+                    skipped_sidecars: Vec::new(),
                 });
             }
             return Err(ImportError::Invalid(format!(
@@ -623,11 +628,12 @@ pub(crate) async fn import_with(
     let sidecar_source = source.clone();
     let sidecar_target = target.clone();
     let extensions = context.extra_file_extensions.clone();
-    let placed_sidecars = tokio::task::spawn_blocking(move || {
+    let sidecar_result = tokio::task::spawn_blocking(move || {
         import_sidecars(&sidecar_source, &sidecar_target, &extensions, use_hardlinks)
     })
     .await
     .map_err(join_failed)??;
+    let (placed_sidecars, skipped_sidecars) = sidecar_result;
     let relative = target
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
@@ -698,6 +704,7 @@ pub(crate) async fn import_with(
         target: Some(target),
         hardlinked: placement.hardlinked,
         already: false,
+        skipped_sidecars,
     })
 }
 
@@ -754,24 +761,27 @@ fn import_sidecars(
     target: &Path,
     extensions: &[String],
     use_hardlinks: bool,
-) -> Result<Vec<PathBuf>, ImportError> {
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), ImportError> {
     let mut placed = Vec::new();
+    let mut skipped = Vec::new();
     let (Some(dir), Some(source_stem), Some(target_stem)) =
         (source.parent(), source.file_stem(), target.file_stem())
     else {
-        return Ok(placed);
+        return Ok((placed, skipped));
     };
     let target_stem = target_stem.to_string_lossy();
     for (path, suffix) in sidecars(dir, &source_stem.to_string_lossy(), extensions)? {
         let destination = target.with_file_name(format!("{target_stem}{suffix}"));
         if destination.exists() {
+            tracing::warn!(source = %path.display(), destination = %destination.display(), "skipped sidecar because the destination already exists");
+            skipped.push(destination);
             continue;
         }
         check_path(&destination)?;
         place(&path, &destination, use_hardlinks)?;
         placed.push(destination);
     }
-    Ok(placed)
+    Ok((placed, skipped))
 }
 
 /// Removes the previous managed file of a profile after its replacement is
@@ -800,6 +810,23 @@ async fn remove_replaced(
         };
         for (sidecar, _) in sidecars(dir, &stem.to_string_lossy(), &extensions)? {
             if keep.contains(&sidecar) {
+                continue;
+            }
+            // Only remove sidecars that were placed as hardlinks. A regular
+            // matching file may have been added by the user and is unmanaged.
+            let metadata = match std::fs::metadata(&sidecar) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(ImportError::Io(error)),
+            };
+            #[cfg(unix)]
+            let imported = {
+                use std::os::unix::fs::MetadataExt;
+                metadata.nlink() > 1
+            };
+            #[cfg(windows)]
+            let imported = metadata.file_type().is_file() && metadata.permissions().readonly();
+            if !imported {
                 continue;
             }
             match std::fs::remove_file(&sidecar) {
@@ -1464,15 +1491,35 @@ mod tests {
         let context = context(&db).await;
 
         import_with(&context, one).await.unwrap();
-        import_with(&context, two).await.unwrap();
         let dir = library.path().join("The Matrix (1999)");
+        fs::write(
+            dir.join("The Matrix (1999) Bluray-1080p.fr.srt"),
+            b"hand placed",
+        )
+        .unwrap();
+        import_with(&context, two).await.unwrap();
         assert_eq!(
             names(&dir),
             [
+                "The Matrix (1999) Bluray-1080p.fr.srt",
                 "The Matrix (1999) Bluray-2160p.en.srt",
                 "The Matrix (1999) Bluray-2160p.mkv"
             ]
         );
+    }
+
+    #[test]
+    fn a_colliding_sidecar_is_preserved_and_reported() {
+        let downloads = tempfile::tempdir().unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let source = sidecar_fixture(downloads.path());
+        let target = library.path().join("Movie.mkv");
+        let collision = library.path().join("Movie.en.srt");
+        fs::write(&collision, b"foreign").unwrap();
+        let (placed, skipped) = import_sidecars(&source, &target, &["srt".into()], false).unwrap();
+        assert!(placed.is_empty());
+        assert_eq!(skipped, [collision.clone()]);
+        assert_eq!(fs::read(collision).unwrap(), b"foreign");
     }
 
     #[tokio::test]
