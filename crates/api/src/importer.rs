@@ -1006,18 +1006,26 @@ fn move_into(source: &Path, target: &Path) -> Result<Placement, ImportError> {
                 target = %target.display(),
                 "move crosses filesystems; copying then removing the source"
             );
-            let placement = copy_into(source, target)?;
-            if let Err(error) = std::fs::remove_file(source) {
-                tracing::warn!(
-                    source = %source.display(),
-                    %error,
-                    "the moved source could not be removed"
-                );
-            }
-            Ok(placement)
+            copy_then_remove(source, target, |path| std::fs::remove_file(path))
         }
         Err(error) => Err(ImportError::Io(error)),
     }
+}
+
+fn copy_then_remove(
+    source: &Path,
+    target: &Path,
+    remove_source: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<Placement, ImportError> {
+    let placement = copy_into(source, target)?;
+    if let Err(error) = remove_source(source) {
+        let _ = std::fs::remove_file(target);
+        return Err(ImportError::Failed(format!(
+            "could not remove moved source {}: {error}",
+            source.display()
+        )));
+    }
+    Ok(placement)
 }
 
 fn copy_into(source: &Path, target: &Path) -> Result<Placement, ImportError> {
@@ -1076,6 +1084,36 @@ mod tests {
         assert!(!placement.hardlinked);
         assert!(placement.cross_device);
         assert_eq!(fs::read(&target).unwrap(), b"movie");
+    }
+
+    #[test]
+    fn a_cross_device_move_copies_then_removes_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("release.mkv");
+        let target = dir.path().join("library.mkv");
+        fs::write(&source, b"movie").unwrap();
+        let placement = copy_then_remove(&source, &target, |path| fs::remove_file(path)).unwrap();
+        assert!(placement.cross_device);
+        assert!(!source.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"movie");
+    }
+
+    #[test]
+    fn a_cross_device_move_rolls_back_when_source_removal_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("release.mkv");
+        let target = dir.path().join("library.mkv");
+        fs::write(&source, b"movie").unwrap();
+        let result = copy_then_remove(&source, &target, |_| {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "read-only"))
+        });
+        let Err(ImportError::Failed(message)) = result else {
+            panic!("expected a readable move failure");
+        };
+        assert!(message.contains(source.to_string_lossy().as_ref()));
+        assert!(message.contains("read-only"));
+        assert!(source.exists());
+        assert!(!target.exists());
     }
 
     #[test]
