@@ -537,15 +537,8 @@ pub(crate) async fn import_with(
                 if let Some(old) = files.iter().find(|file| {
                     file.movie_profile_id == Some(profile_id) && file.id != existing.id
                 }) {
-                    remove_replaced(
-                        context.db,
-                        &root.path,
-                        &movie.model.folder_name,
-                        old,
-                        &context.extra_file_extensions,
-                        &[],
-                    )
-                    .await;
+                    remove_replaced(context.db, &root.path, &movie.model.folder_name, old, &[])
+                        .await;
                 }
                 return Ok(Outcome {
                     movie_id,
@@ -679,7 +672,6 @@ pub(crate) async fn import_with(
             &root.path,
             &movie.model.folder_name,
             &old,
-            &context.extra_file_extensions,
             &placed_sidecars,
         )
         .await;
@@ -693,6 +685,11 @@ pub(crate) async fn import_with(
         "qualityId": download.quality_id,
         "size": size,
         "hardlink": placement.hardlinked,
+        "sidecars": placed_sidecars
+            .iter()
+            .filter_map(|path| path.file_name())
+            .map(|name| name.to_string_lossy())
+            .collect::<Vec<_>>(),
     });
     db::history::record_imported(context.db, movie_id, history.to_string())
         .await
@@ -785,19 +782,43 @@ fn import_sidecars(
 }
 
 /// Removes the previous managed file of a profile after its replacement is
-/// recorded, with the sidecar files next to it. Other profiles and unmanaged
-/// files are left alone.
+/// recorded, with the sidecar files the importer placed for it (kept in the
+/// import history). Other profiles and files a user added are left alone.
 async fn remove_replaced(
     db: &DatabaseConnection,
     root: &str,
     folder_name: &str,
     old: &db::entities::movie_files::Model,
-    extensions: &[String],
     keep: &[PathBuf],
 ) {
     let path = Path::new(root).join(folder_name).join(&old.relative_path);
     let removal = path.clone();
-    let extensions = extensions.to_vec();
+    let mut owned: Vec<String> = Vec::new();
+    {
+        let movie_id = old.movie_id;
+        match db::history::imported(db, movie_id).await {
+            Ok(entries) => {
+                for entry in entries {
+                    let Ok(data) = serde_json::from_str::<serde_json::Value>(&entry.data) else {
+                        continue;
+                    };
+                    if data["relativePath"].as_str() != Some(old.relative_path.as_str()) {
+                        continue;
+                    }
+                    owned.extend(
+                        data["sidecars"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|name| name.as_str().map(str::to_owned)),
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!(movie = movie_id, %error, "could not read the import history");
+            }
+        }
+    }
     let keep = keep.to_vec();
     let removed = tokio::task::spawn_blocking(move || {
         match std::fs::remove_file(&removal) {
@@ -805,28 +826,12 @@ async fn remove_replaced(
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(ImportError::Io(error)),
         }
-        let Some((dir, stem)) = removal.parent().zip(removal.file_stem()) else {
+        let Some(dir) = removal.parent() else {
             return Ok(());
         };
-        for (sidecar, _) in sidecars(dir, &stem.to_string_lossy(), &extensions)? {
+        for name in owned {
+            let sidecar = dir.join(name);
             if keep.contains(&sidecar) {
-                continue;
-            }
-            // Only remove sidecars that were placed as hardlinks. A regular
-            // matching file may have been added by the user and is unmanaged.
-            let metadata = match std::fs::metadata(&sidecar) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(ImportError::Io(error)),
-            };
-            #[cfg(unix)]
-            let imported = {
-                use std::os::unix::fs::MetadataExt;
-                metadata.nlink() > 1
-            };
-            #[cfg(windows)]
-            let imported = metadata.file_type().is_file() && metadata.permissions().readonly();
-            if !imported {
                 continue;
             }
             match std::fs::remove_file(&sidecar) {
@@ -1518,7 +1523,7 @@ mod tests {
         fs::write(&collision, b"foreign").unwrap();
         let (placed, skipped) = import_sidecars(&source, &target, &["srt".into()], false).unwrap();
         assert!(placed.is_empty());
-        assert_eq!(skipped, [collision.clone()]);
+        assert_eq!(skipped, std::slice::from_ref(&collision));
         assert_eq!(fs::read(collision).unwrap(), b"foreign");
     }
 
