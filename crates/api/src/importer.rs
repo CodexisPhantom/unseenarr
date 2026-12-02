@@ -59,16 +59,18 @@ pub enum FailureReason {
     DiskFull,
     Collision,
     NoVideo,
+    NoMatch,
     Other,
 }
 
 impl FailureReason {
     /// Every reason, for the message table and its test.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::PathMissing,
         Self::DiskFull,
         Self::Collision,
         Self::NoVideo,
+        Self::NoMatch,
         Self::Other,
     ];
 
@@ -79,6 +81,7 @@ impl FailureReason {
             Self::DiskFull => "diskFull",
             Self::Collision => "collision",
             Self::NoVideo => "noVideo",
+            Self::NoMatch => "noMatch",
             Self::Other => "other",
         }
     }
@@ -90,6 +93,7 @@ impl FailureReason {
             Self::DiskFull => "there is not enough free space to import the download",
             Self::Collision => "a different file already exists at the target path",
             Self::NoVideo => "the download holds no movie video file",
+            Self::NoMatch => "no file in the download matched a movie",
             Self::Other => "the import failed",
         }
     }
@@ -102,6 +106,8 @@ impl FailureReason {
             Self::DiskFull
         } else if error.contains("already exists") {
             Self::Collision
+        } else if error.contains("no match") {
+            Self::NoMatch
         } else if has(&[
             "no movie video file",
             "not a movie video file",
@@ -160,6 +166,31 @@ pub struct Outcome {
 pub struct Summary {
     pub imported: usize,
     pub failed: usize,
+}
+
+pub(crate) struct ImportClaim<'a> {
+    state: &'a AppState,
+    id: i32,
+}
+
+impl<'a> ImportClaim<'a> {
+    pub(crate) fn try_new(state: &'a AppState, id: i32) -> Option<Self> {
+        let mut active = state
+            .import_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        active.insert(id).then_some(Self { state, id })
+    }
+}
+
+impl Drop for ImportClaim<'_> {
+    fn drop(&mut self) {
+        self.state
+            .import_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
 }
 
 /// The inputs of one import, with the settings resolved.
@@ -282,6 +313,9 @@ pub async fn run_pending(state: &AppState) -> Summary {
             );
             continue;
         }
+        let Some(_claim) = ImportClaim::try_new(state, row.download.id) else {
+            continue;
+        };
         let library_id = db::root_folders::find(&state.db, row.movie_root_folder_id)
             .await
             .ok()

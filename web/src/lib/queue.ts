@@ -104,6 +104,7 @@ const FAILURE_REASON_LABELS: Record<string, string> = {
 	diskFull: 'Not enough free space to import the download',
 	collision: 'Another file already exists at the target path',
 	noVideo: 'The download holds no movie video file',
+	noMatch: 'No file in the download matched a movie',
 	other: 'The import failed'
 };
 

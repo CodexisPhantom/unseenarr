@@ -42,7 +42,7 @@
 			if (!data) throw new Error(error?.detail ?? 'The import could not be retried.');
 			return data;
 		},
-		onSuccess: async () => {
+		onSettled: async () => {
 			await queryClient.invalidateQueries({ queryKey: ['queue'] });
 		}
 	}));

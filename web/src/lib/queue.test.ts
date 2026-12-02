@@ -14,7 +14,7 @@ import {
 
 describe('failureReasonLabel', () => {
 	it('names every reason code', () => {
-		for (const reason of ['pathMissing', 'diskFull', 'collision', 'noVideo', 'other']) {
+		for (const reason of ['pathMissing', 'diskFull', 'collision', 'noVideo', 'noMatch', 'other']) {
 			expect(failureReasonLabel(reason)).toBeTruthy();
 		}
 	});

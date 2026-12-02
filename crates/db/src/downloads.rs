@@ -250,6 +250,33 @@ pub async fn advance(
     Ok(Some((existing, after)))
 }
 
+/// Atomically claims an import retry. Only one caller can move a failed row
+/// back to `importing`; a concurrent retry or poll receives `None`.
+pub async fn claim_import_retry(
+    db: &DatabaseConnection,
+    id: i32,
+) -> Result<Option<(downloads::Model, downloads::Model)>, DbErr> {
+    use sea_orm::sea_query::Expr;
+
+    let Some(before) = find(db, id).await? else {
+        return Ok(None);
+    };
+    let result = downloads::Entity::update_many()
+        .col_expr(downloads::Column::State, Expr::value("importing"))
+        .col_expr(downloads::Column::Error, Expr::value(None::<String>))
+        .filter(downloads::Column::Id.eq(id))
+        .filter(downloads::Column::State.eq("importFailed"))
+        .exec(db)
+        .await?;
+    if result.rows_affected == 0 {
+        return Ok(None);
+    }
+    let after = find(db, id)
+        .await?
+        .ok_or(DbErr::RecordNotFound("download".into()))?;
+    Ok(Some((before, after)))
+}
+
 /// Stores the path of the completed release as the download client reports
 /// it. Idempotent: a blank path is ignored.
 pub async fn set_content_path(

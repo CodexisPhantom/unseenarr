@@ -565,6 +565,63 @@ async fn retry_imports_a_download_after_its_source_path_appears() {
 }
 
 #[tokio::test]
+async fn two_concurrent_retries_import_once() {
+    let app = App::new().await;
+    let library = tempfile::tempdir().unwrap();
+    let (movie_id, profile_id) = app.seed_movie_in(&library.path().to_string_lossy()).await;
+    let source = library.path().join("The.Matrix.Reloaded.2003.1080p.mkv");
+    let download = db::downloads::create(
+        &app.state.db,
+        NewDownload {
+            movie_id,
+            movie_profile_id: Some(profile_id),
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "racing-retry".into(),
+            release_title: "The.Matrix.Reloaded.2003.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 5,
+            state: "completed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::downloads::set_content_path(&app.state.db, download.id, &source.to_string_lossy())
+        .await
+        .unwrap();
+    let summary = api::importer::run_pending(&app.state).await;
+    assert_eq!((summary.imported, summary.failed), (0, 1));
+    std::fs::write(&source, b"movie").unwrap();
+
+    let uri = format!("/api/v1/queue/{}/retry", download.id);
+    let ((first, first_body), (second, second_body)) = tokio::join!(
+        app.owner(Method::POST, &uri, None),
+        app.owner(Method::POST, &uri, None)
+    );
+    let mut statuses = [first, second];
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [StatusCode::OK, StatusCode::CONFLICT],
+        "{first_body} {second_body}"
+    );
+    let loser = if first == StatusCode::CONFLICT {
+        &first_body
+    } else {
+        &second_body
+    };
+    assert_eq!(loser["code"], "not_import_failed", "{loser}");
+
+    let after = db::downloads::find(&app.state.db, download.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.state, "imported");
+    assert!(after.error.is_none());
+}
+
+#[tokio::test]
 async fn retry_refuses_a_download_that_did_not_fail_to_import() {
     let app = App::new().await;
     let movie_id = app.seed_movie().await;
@@ -664,6 +721,10 @@ fn every_failure_reason_has_a_code_and_a_readable_message() {
     assert_eq!(
         FailureReason::of("The system cannot find the file specified. (os error 2)").code(),
         "pathMissing"
+    );
+    assert_eq!(
+        FailureReason::of("no match for the download in the library").code(),
+        "noMatch"
     );
     assert_eq!(FailureReason::of("something else").code(), "other");
 }

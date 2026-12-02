@@ -449,16 +449,16 @@ async fn rerun_import(
     library_id: i32,
 ) -> Result<Json<RetryResult>, Problem> {
     let id = download.id;
-    // `ImportFailed -> Importing` is the only step the state machine allows
-    // here; the import ends in `Imported` or `ImportFailed` again.
-    let Some((before, _)) = db::downloads::advance(
-        &state.db,
-        id,
-        unseenarr_core::download::DownloadState::Importing,
-        None,
-    )
-    .await
-    .map_err(failed)?
+    let _claim = crate::importer::ImportClaim::try_new(state, id).ok_or_else(|| {
+        Problem::conflict(
+            "not_import_failed",
+            "The download import is already in progress",
+        )
+    })?;
+    // The conditional update arbitrates retries against one another.
+    let Some((before, _)) = db::downloads::claim_import_retry(&state.db, id)
+        .await
+        .map_err(failed)?
     else {
         return Err(Problem::conflict(
             "not_import_failed",
