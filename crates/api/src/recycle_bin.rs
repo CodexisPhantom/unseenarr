@@ -109,6 +109,7 @@ pub(crate) fn move_into(
     relative: &str,
     now: DateTime<Utc>,
 ) -> io::Result<()> {
+    std::fs::create_dir_all(bin)?;
     let stamp = now.format(STAMP_FORMAT).to_string();
     let mut stamp_dir = bin.join(&stamp);
     for number in 1u32.. {
@@ -192,16 +193,6 @@ pub(crate) fn cleanup_dir(bin: &Path, retention_days: i64, now: DateTime<Utc>) -
                 continue;
             }
         };
-        let kind = match entry.file_type() {
-            Ok(kind) => kind,
-            Err(_) => {
-                failures += 1;
-                continue;
-            }
-        };
-        if !kind.is_dir() {
-            continue;
-        }
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let stamp_name = name
@@ -311,19 +302,30 @@ fn check_path(value: &str) -> Result<(), Problem> {
 
 fn paths_overlap(left: &Path, right: &Path) -> bool {
     let normalize = |path: &Path| {
-        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        path.components().collect::<Vec<_>>()
+        // Resolve the deepest existing ancestor so a bin that does not exist
+        // yet compares in the same form as an existing root folder.
+        let mut tail = Vec::new();
+        let mut base = path;
+        let mut resolved = loop {
+            if let Ok(found) = std::fs::canonicalize(base) {
+                break found;
+            }
+            match (base.parent(), base.file_name()) {
+                (Some(parent), Some(name)) => {
+                    tail.push(name.to_owned());
+                    base = parent;
+                }
+                _ => break path.to_path_buf(),
+            }
+        };
+        resolved.extend(tail.iter().rev());
+        resolved
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+            .collect::<Vec<_>>()
     };
     let left = normalize(left);
     let right = normalize(right);
-    let left = left
-        .iter()
-        .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
-        .collect::<Vec<_>>();
-    let right = right
-        .iter()
-        .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
-        .collect::<Vec<_>>();
     left.starts_with(&right) || right.starts_with(&left)
 }
 
@@ -509,7 +511,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         assert!(paths_overlap(&root.join("bin"), &root));
         assert!(paths_overlap(&root, &root));
-        assert!(paths_overlap(&root.parent().unwrap().join("bin"), &root));
+        assert!(paths_overlap(root.parent().unwrap(), &root));
         assert!(!paths_overlap(&dir.path().join("other"), &root));
     }
 
