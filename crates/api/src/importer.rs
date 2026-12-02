@@ -179,7 +179,7 @@ impl<'a> ImportClaim<'a> {
             .import_in_flight
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        active.insert(id).then_some(Self { state, id })
+        active.insert(id).then(|| Self { state, id })
     }
 }
 
