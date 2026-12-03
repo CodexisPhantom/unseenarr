@@ -1477,6 +1477,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/settings/recycle-bin": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The recycle bin settings. */
+        get: operations["get_recycle_bin"];
+        /** Changes the recycle bin settings. */
+        put: operations["update_recycle_bin"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/settings/subtitles": {
         parameters: {
             query?: never;
@@ -1531,6 +1549,27 @@ export interface paths {
          *     no user exists, 409 after.
          */
         post: operations["create"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/shows/lookup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Finds shows on TMDB by title, TMDB id (`tmdb:1396`), IMDb id
+         *     (`imdb:tt0903747`) or TVDB id (`tvdb:81189`). An id that matches nothing
+         *     gives an empty list.
+         */
+        get: operations["lookup_shows"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2960,6 +2999,41 @@ export interface components {
             name: string;
             specifications?: components["schemas"]["CustomFormatSpecification"][];
         };
+        /** @description A field that is absent keeps the stored value. */
+        RecycleBinPatch: {
+            /**
+             * Format: int64
+             * @description How often the cleanup task runs, in hours.
+             */
+            cleanupIntervalHours?: number | null;
+            /** @description The recycle bin folder. Empty turns the bin off. */
+            path?: string | null;
+            /**
+             * Format: int64
+             * @description How long a discarded file is kept, in days.
+             */
+            retentionDays?: number | null;
+        };
+        /** @description The recycle bin settings. */
+        RecycleBinSettings: {
+            /**
+             * Format: int64
+             * @description How often the cleanup task runs, in hours.
+             */
+            cleanupIntervalHours: number;
+            /**
+             * @description Fields set by an environment variable (`UNSEENARR_SETTING_...`). They are
+             *     read-only: a change is refused with 409 `setting_overridden`.
+             */
+            overridden: string[];
+            /** @description The recycle bin folder. Empty means off: files are deleted as before. */
+            path: string;
+            /**
+             * Format: int64
+             * @description How long a discarded file is kept, in days.
+             */
+            retentionDays: number;
+        };
         /** @description One parsed and scored release returned from a manual search. */
         Release: {
             accepted: boolean;
@@ -3204,6 +3278,28 @@ export interface components {
             email: string;
             id: string;
             name: string;
+        };
+        ShowLookup: {
+            /** @description `YYYY-MM-DD`. */
+            firstAirDate?: string | null;
+            /** @description Known for `tmdb:` details and `imdb:` lookups, not for a text search. */
+            imdbId?: string | null;
+            originalTitle: string;
+            overview: string;
+            /** @description Path on TMDB's image host; the browser loads the image. */
+            posterPath?: string | null;
+            /** @description `continuing`, `ended` or `upcoming`, for a `tmdb:` lookup. */
+            status?: string | null;
+            title: string;
+            /** Format: int32 */
+            tmdbId: number;
+            /**
+             * Format: int32
+             * @description Known for `tmdb:` details and `tvdb:` lookups, not for a text search.
+             */
+            tvdbId?: number | null;
+            /** Format: int32 */
+            year?: number | null;
         };
         /** @description The order the sources are listed and run in, first to last. */
         SourceOrder: {
@@ -6120,7 +6216,7 @@ export interface operations {
     lookup: {
         parameters: {
             query?: {
-                /** @description Text to search for, `tmdb:123` or `imdb:tt0133093`. */
+                /** @description Text to search for, `tmdb:123`, `tvdb:123` or `imdb:tt0133093`. */
                 term?: string;
             };
             header?: never;
@@ -8387,6 +8483,86 @@ export interface operations {
             };
         };
     };
+    get_recycle_bin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecycleBinSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_recycle_bin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecycleBinPatch"];
+            };
+        };
+        responses: {
+            /** @description The settings after the change */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecycleBinSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The environment sets this setting */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     get_settings: {
         parameters: {
             query?: never;
@@ -8582,6 +8758,65 @@ export interface operations {
             };
             /** @description The library refused the name, email or password */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    lookup_shows: {
+        parameters: {
+            query?: {
+                /** @description Text to search for, `tmdb:123`, `tvdb:123` or `imdb:tt0133093`. */
+                term?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The matches */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ShowLookup"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The TMDB key is not set (`tmdb_not_configured`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The term is empty or malformed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description TMDB failed or refused the key */
+            502: {
                 headers: {
                     [name: string]: unknown;
                 };

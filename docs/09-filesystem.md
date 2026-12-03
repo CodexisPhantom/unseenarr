@@ -372,6 +372,9 @@ byte-identical, which is the test of #92.
 
 ## Decisions (2026-11-15)
 
-- Recycle bin: not in V1. Replaced files are deleted. Planned for M11.
+- Recycle bin: set an absolute folder under Settings. Replaced and deleted
+  files move to `<bin>/<UTC timestamp>/<relative path>`, and the cleanup task
+  deletes timestamp folders older than the retention (7 days by default). An
+  empty setting keeps the old behaviour: files are deleted.
 - Extra files: sidecar subtitles only, in V1.
 - Case-insensitive and Windows filesystems: supported.

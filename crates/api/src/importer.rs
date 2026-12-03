@@ -203,6 +203,7 @@ pub(crate) struct Context<'a> {
     pub(crate) naming: NamingConfig,
     pub(crate) use_hardlinks: bool,
     pub(crate) skip_free_space: bool,
+    pub(crate) recycle_bin: Option<PathBuf>,
     pub(crate) extra_file_extensions: Vec<String>,
 }
 
@@ -388,6 +389,7 @@ pub(crate) struct Plan {
     use_hardlinks: bool,
     skip_free_space: bool,
     extra_file_extensions: Vec<String>,
+    recycle_bin: Option<PathBuf>,
 }
 
 impl Plan {
@@ -397,6 +399,7 @@ impl Plan {
             use_hardlinks: setting(state, USE_HARDLINKS, true).await,
             skip_free_space: setting(state, SKIP_FREE_SPACE_CHECK, false).await,
             extra_file_extensions: extra_file_extensions(state).await,
+            recycle_bin: crate::recycle_bin::path(state).await,
         }
     }
 }
@@ -428,6 +431,7 @@ pub(crate) async fn attempt(
         use_hardlinks: plan.use_hardlinks,
         skip_free_space: plan.skip_free_space,
         extra_file_extensions: plan.extra_file_extensions.clone(),
+        recycle_bin: plan.recycle_bin.clone(),
     };
     match import_with(&context, download.id).await {
         Ok(outcome) => {
@@ -558,6 +562,7 @@ pub async fn import_one(state: &AppState, download_id: i32) -> Result<Outcome, I
         naming,
         use_hardlinks: setting(state, USE_HARDLINKS, true).await,
         skip_free_space: setting(state, SKIP_FREE_SPACE_CHECK, false).await,
+        recycle_bin: crate::recycle_bin::path(state).await,
         extra_file_extensions: extra_file_extensions(state).await,
     };
     import_with(&context, download_id).await
@@ -664,8 +669,15 @@ pub(crate) async fn import_with(
                 if let Some(old) = files.iter().find(|file| {
                     file.movie_profile_id == Some(profile_id) && file.id != existing.id
                 }) {
-                    remove_replaced(context.db, &root.path, &movie.model.folder_name, old, &[])
-                        .await;
+                    remove_replaced(
+                        context.db,
+                        &root.path,
+                        &movie.model.folder_name,
+                        old,
+                        &[],
+                        context.recycle_bin.as_deref(),
+                    )
+                    .await;
                 }
                 return Ok(Outcome {
                     movie_id,
@@ -806,6 +818,7 @@ pub(crate) async fn import_with(
             &movie.model.folder_name,
             &old,
             &placed_sidecars,
+            context.recycle_bin.as_deref(),
         )
         .await;
     }
@@ -915,14 +928,16 @@ fn import_sidecars(
 }
 
 /// Removes the previous managed file of a profile after its replacement is
-/// recorded, with the sidecar files the importer placed for it (kept in the
-/// import history). Other profiles and files a user added are left alone.
+/// recorded, moving it into the recycle bin when one is configured, with the
+/// sidecar files the importer placed for it (kept in the import history).
+/// Other profiles and files a user added are left alone.
 async fn remove_replaced(
     db: &DatabaseConnection,
     root: &str,
     folder_name: &str,
     old: &db::entities::movie_files::Model,
     keep: &[PathBuf],
+    bin: Option<&Path>,
 ) {
     let path = Path::new(root).join(folder_name).join(&old.relative_path);
     let removal = path.clone();
@@ -953,25 +968,25 @@ async fn remove_replaced(
         }
     }
     let keep = keep.to_vec();
-    let removed = tokio::task::spawn_blocking(move || {
-        match std::fs::remove_file(&removal) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(ImportError::Io(error)),
-        }
+    let bin = bin.map(Path::to_path_buf);
+    let relative = old.relative_path.clone();
+    let removed = tokio::task::spawn_blocking(move || -> Result<(), ImportError> {
+        crate::recycle_bin::discard_with(bin.as_deref(), &removal, &relative)
+            .map_err(ImportError::Io)?;
         let Some(dir) = removal.parent() else {
             return Ok(());
         };
         for name in owned {
-            let sidecar = dir.join(name);
-            if keep.contains(&sidecar) {
+            let sidecar = dir.join(&name);
+            if keep.contains(&sidecar) || !sidecar.exists() {
                 continue;
             }
-            match std::fs::remove_file(&sidecar) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(ImportError::Io(error)),
-            }
+            let sidecar_relative = Path::new(&relative)
+                .with_file_name(&name)
+                .to_string_lossy()
+                .into_owned();
+            crate::recycle_bin::discard_with(bin.as_deref(), &sidecar, &sidecar_relative)
+                .map_err(ImportError::Io)?;
         }
         Ok(())
     })
@@ -1574,6 +1589,7 @@ mod tests {
             naming: NamingConfig::default(),
             use_hardlinks: true,
             skip_free_space: true,
+            recycle_bin: None,
             extra_file_extensions: parse_extensions("srt,ass,ssa,sub,idx"),
         }
     }

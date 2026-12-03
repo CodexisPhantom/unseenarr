@@ -539,20 +539,6 @@ pub(crate) async fn root_path(state: &AppState, movie: &movies::Model) -> Result
         .path)
 }
 
-/// Runs a disk removal off the async workers. A path that is already gone
-/// counts as removed.
-async fn remove_on_disk(
-    job: impl FnOnce() -> std::io::Result<()> + Send + 'static,
-) -> Result<(), Problem> {
-    let result = tokio::task::spawn_blocking(move || match job() {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
-    })
-    .await
-    .map_err(failed)?;
-    result.map_err(failed)
-}
-
 /// Removes a movie from the library. With `deleteFiles=true` the movie's
 /// folder is deleted from disk too; by default the folder stays untouched.
 #[utoipa::path(
@@ -586,7 +572,9 @@ pub async fn delete_movie(
         let root = root_path(&state, &movie).await?;
         let dir = movie_dir(&root, &movie.folder_name)
             .ok_or_else(|| failed(format!("unsafe folder name {:?}", movie.folder_name)))?;
-        remove_on_disk(move || std::fs::remove_dir_all(dir)).await?;
+        crate::recycle_bin::discard(&state, dir, &movie.folder_name)
+            .await
+            .map_err(failed)?;
     }
     db::movies::delete(&state.db, id)
         .await
@@ -749,7 +737,9 @@ pub async fn delete_file(
     let path = movie_dir(&root, &movie.folder_name)
         .and_then(|dir| movie_file_path(&dir, &file.relative_path))
         .ok_or_else(|| failed(format!("unsafe file path {:?}", file.relative_path)))?;
-    remove_on_disk(move || std::fs::remove_file(path)).await?;
+    crate::recycle_bin::discard(&state, path, &file.relative_path)
+        .await
+        .map_err(failed)?;
     db::movies::delete_file(&state.db, fid)
         .await
         .map_err(failed)?;
