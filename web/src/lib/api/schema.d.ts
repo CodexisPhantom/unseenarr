@@ -2097,6 +2097,11 @@ export interface components {
         /** @description The import settings. */
         ImportSettings: {
             /**
+             * @description Comma separated extensions of the files imported next to a video
+             *     (`srt,ass`). Empty: no sidecar file is imported.
+             */
+            extraFileExtensions: string;
+            /**
              * @description A download client and a root folder on different filesystems, where
              *     hardlinks are impossible. None when every pair is compatible.
              */
@@ -2116,6 +2121,11 @@ export interface components {
         };
         /** @description A field that is absent keeps the stored value. */
         ImportSettingsPatch: {
+            /**
+             * @description Comma separated extensions of the files imported next to a video
+             *     (`srt,ass`). Empty: no sidecar file is imported.
+             */
+            extraFileExtensions?: string | null;
             /** @description On: an import no longer refuses when the disk looks full. */
             skipFreeSpaceCheck?: boolean | null;
             /** @description Off: imported files are always copied. */
