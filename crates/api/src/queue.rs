@@ -97,7 +97,10 @@ fn map_sab_state(raw: &str) -> Option<&'static str> {
     match raw {
         "Paused" => Some("paused"),
         "Queued" => Some("queued"),
-        "Downloading" | "Fetching" | "Grabbing" => Some("downloading"),
+        "Downloading" | "Fetching" | "Grabbing" | "Verifying" | "Repairing" | "Extracting"
+        | "QuickCheck" | "Moving" | "Running" | "Unpacking" | "Postprocessing" => {
+            Some("downloading")
+        }
         _ => None,
     }
 }

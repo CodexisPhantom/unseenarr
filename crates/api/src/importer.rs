@@ -693,6 +693,11 @@ pub(crate) async fn import_with(
     let target_for_placement = movie_dir.join(&name);
     let use_hardlinks = context.use_hardlinks;
     let skip_free_space = context.skip_free_space;
+    // Usenet clients keep the release in their own folder and never seed, so
+    // the import moves it. Torrents keep seeding: hardlink or copy.
+    let move_source = client
+        .as_ref()
+        .is_some_and(|client| client.model.kind == "sabnzbd");
     let (size, placement, target) = tokio::task::spawn_blocking(move || {
         let mut target = target_for_placement;
         let mut placement = None;
@@ -732,6 +737,7 @@ pub(crate) async fn import_with(
                 size,
                 use_hardlinks,
                 skip_free_space,
+                move_source,
             )?);
         }
         Ok((
@@ -1203,7 +1209,7 @@ pub fn place(source: &Path, target: &Path, use_hardlinks: bool) -> Result<Placem
 }
 
 /// Places the file, checking free space only when a copy is written: a
-/// hardlink takes no space of its own.
+/// hardlink takes no space of its own, and so does a rename.
 fn place_checked(
     source: &Path,
     target: &Path,
@@ -1211,7 +1217,11 @@ fn place_checked(
     size: u64,
     use_hardlinks: bool,
     skip_free_space: bool,
+    move_source: bool,
 ) -> Result<Placement, ImportError> {
+    if move_source {
+        return move_into(source, target);
+    }
     if !use_hardlinks {
         if !skip_free_space {
             check_free_space(movie_dir, size)?;
@@ -1301,6 +1311,43 @@ fn place_with(
     }
 }
 
+/// Moves `source` to `target`: a rename, or a copy followed by removing the
+/// source when the filesystems differ. Usenet clients keep the data in their
+/// own folder and have no seeding duty, so the import takes the file.
+fn move_into(source: &Path, target: &Path) -> Result<Placement, ImportError> {
+    match std::fs::rename(source, target) {
+        Ok(()) => Ok(Placement {
+            hardlinked: false,
+            cross_device: false,
+        }),
+        Err(error) if is_cross_device(&error) => {
+            tracing::warn!(
+                source = %source.display(),
+                target = %target.display(),
+                "move crosses filesystems; copying then removing the source"
+            );
+            copy_then_remove(source, target, |path| std::fs::remove_file(path))
+        }
+        Err(error) => Err(ImportError::Io(error)),
+    }
+}
+
+fn copy_then_remove(
+    source: &Path,
+    target: &Path,
+    remove_source: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<Placement, ImportError> {
+    let placement = copy_into(source, target)?;
+    if let Err(error) = remove_source(source) {
+        let _ = std::fs::remove_file(target);
+        return Err(ImportError::Failed(format!(
+            "could not remove moved source {}: {error}",
+            source.display()
+        )));
+    }
+    Ok(placement)
+}
+
 fn copy_into(source: &Path, target: &Path) -> Result<Placement, ImportError> {
     if let Err(error) = std::fs::copy(source, target) {
         let _ = std::fs::remove_file(target);
@@ -1318,7 +1365,7 @@ mod tests {
     use std::fs;
 
     use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
-    use db::entities::{quality_profiles, root_folders};
+    use db::entities::{download_clients, quality_profiles, root_folders};
     use db::movies::{Metadata, NewMovie};
     use db::testing::temp_db;
 
@@ -1360,15 +1407,45 @@ mod tests {
     }
 
     #[test]
+    fn a_cross_device_move_copies_then_removes_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("release.mkv");
+        let target = dir.path().join("library.mkv");
+        fs::write(&source, b"movie").unwrap();
+        let placement = copy_then_remove(&source, &target, |path| fs::remove_file(path)).unwrap();
+        assert!(placement.cross_device);
+        assert!(!source.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"movie");
+    }
+
+    #[test]
+    fn a_cross_device_move_rolls_back_when_source_removal_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("release.mkv");
+        let target = dir.path().join("library.mkv");
+        fs::write(&source, b"movie").unwrap();
+        let result = copy_then_remove(&source, &target, |_| {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "read-only"))
+        });
+        let Err(ImportError::Failed(message)) = result else {
+            panic!("expected a readable move failure");
+        };
+        assert!(message.contains(source.to_string_lossy().as_ref()));
+        assert!(message.contains("read-only"));
+        assert!(source.exists());
+        assert!(!target.exists());
+    }
+
+    #[test]
     fn a_hardlink_does_not_need_free_space_but_a_copy_does() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("release.mkv");
         let target = dir.path().join("library.mkv");
         fs::write(&source, b"movie").unwrap();
-        let linked = place_checked(&source, &target, dir.path(), u64::MAX, true, false);
+        let linked = place_checked(&source, &target, dir.path(), u64::MAX, true, false, false);
         assert!(linked.unwrap().hardlinked);
         let other = dir.path().join("copy.mkv");
-        let copied = place_checked(&source, &other, dir.path(), u64::MAX, false, false);
+        let copied = place_checked(&source, &other, dir.path(), u64::MAX, false, false, false);
         assert!(matches!(copied, Err(ImportError::Invalid(_))));
         assert!(!other.exists());
     }
@@ -1499,6 +1576,61 @@ mod tests {
             skip_free_space: true,
             extra_file_extensions: parse_extensions("srt,ass,ssa,sub,idx"),
         }
+    }
+
+    async fn sab_client(db: &DatabaseConnection) -> i32 {
+        download_clients::ActiveModel {
+            name: Set("SABnzbd".into()),
+            kind: Set("sabnzbd".into()),
+            url: Set("http://sab.local".into()),
+            category: Set("unseenarr".into()),
+            enabled: Set(true),
+            created_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap()
+        .id
+    }
+
+    #[tokio::test]
+    async fn a_usenet_download_is_moved_into_the_library() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let profile = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[profile]).await;
+        let client = sab_client(&db).await;
+        let source = downloads.path().join("The.Matrix.1999.1080p.BluRay.mkv");
+        fs::write(&source, b"movie").unwrap();
+        let download = db::downloads::create(
+            &db,
+            db::downloads::NewDownload {
+                movie_id,
+                movie_profile_id: Some(profiles[0]),
+                indexer_id: None,
+                download_client_id: Some(client),
+                client_download_id: "SABnzbd_nzo_done".into(),
+                release_title: "The.Matrix.1999.1080p.BluRay".into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 10_000_000_000,
+                state: "completed".into(),
+            },
+        )
+        .await
+        .unwrap();
+        db::downloads::set_content_path(&db, download.id, &source.to_string_lossy())
+            .await
+            .unwrap();
+        let context = context(&db).await;
+
+        let placed = import_with(&context, download.id).await.unwrap();
+
+        let target = placed.target.unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"movie");
+        assert!(!source.exists(), "the usenet source is moved, not kept");
     }
 
     #[test]
