@@ -42,7 +42,7 @@ stateDiagram-v2
   Paused --> Downloading
   Downloading --> Completed: client reports complete
   Completed --> Importing
-  Importing --> Imported: hardlink or copy done
+  Importing --> Imported: hardlink, copy or move done
   Importing --> ImportFailed: path missing, no match, disk full
   ImportFailed --> Importing: manual retry
   Downloading --> Failed: error, or stalled past the limit
@@ -53,6 +53,12 @@ stateDiagram-v2
   Downloading --> Removed: removed by user
   Removed --> [*]
 ```
+
+A SABnzbd job in a post-processing status (`Repairing`, `Extracting`, `Verifying`, `Unpacking`, `Moving`, …) is still `Downloading`, not a lost item.
+
+Torrents import by hardlink, or by copy across filesystems, so they keep seeding. Usenet (SABnzbd) imports by move: the client's copy is removed once the library file is in place.
+
+A failed Usenet item is blocklisted and the movie is searched again, so the next best release is grabbed without a manual retry.
 
 ## Retries
 

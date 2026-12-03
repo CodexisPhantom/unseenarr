@@ -803,6 +803,16 @@ fn app_router_passes_route_coverage() {
                 "/api/v1/queue/{id}",
                 Permission::QueueManage
             ),
+            profiles(
+                Method::POST,
+                "/api/v1/queue/{id}/retry",
+                Permission::QueueManage
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/queue/{id}/match",
+                Permission::QueueManage
+            ),
         ]
     );
 

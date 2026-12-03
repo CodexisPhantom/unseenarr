@@ -21,6 +21,8 @@ use crate::AppState;
 pub const USE_HARDLINKS: &str = "import.use_hardlinks";
 /// Database setting: skip the free-space check.
 pub const SKIP_FREE_SPACE_CHECK: &str = "import.skip_free_space_check";
+/// Database setting: extensions of the sidecar files imported with a video.
+pub const EXTRA_FILE_EXTENSIONS: &str = "import.extra_file_extensions";
 
 #[cfg(unix)]
 const CROSS_DEVICE_ERROR: i32 = 18;
@@ -49,6 +51,84 @@ impl fmt::Display for ImportError {
 }
 
 impl std::error::Error for ImportError {}
+
+/// Why an import failed, as a stable code the API and the web UI switch on.
+/// The stored `downloads.error` message stays readable; the code is derived
+/// from it, so a row written before the codes existed still classifies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureReason {
+    PathMissing,
+    DiskFull,
+    Collision,
+    NoVideo,
+    NoMatch,
+    Other,
+}
+
+impl FailureReason {
+    /// Every reason, for the message table and its test.
+    pub const ALL: [Self; 6] = [
+        Self::PathMissing,
+        Self::DiskFull,
+        Self::Collision,
+        Self::NoVideo,
+        Self::NoMatch,
+        Self::Other,
+    ];
+
+    /// Stable machine-readable code.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::PathMissing => "pathMissing",
+            Self::DiskFull => "diskFull",
+            Self::Collision => "collision",
+            Self::NoVideo => "noVideo",
+            Self::NoMatch => "noMatch",
+            Self::Other => "other",
+        }
+    }
+
+    /// Readable message, used when a row carries no stored error.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::PathMissing => "the download's source path is missing",
+            Self::DiskFull => "there is not enough free space to import the download",
+            Self::Collision => "a different file already exists at the target path",
+            Self::NoVideo => "the download holds no movie video file",
+            Self::NoMatch => "no file in the download matched a movie",
+            Self::Other => "the import failed",
+        }
+    }
+
+    /// Classifies a stored `downloads.error` message.
+    pub fn of(error: &str) -> Self {
+        let error = error.to_ascii_lowercase();
+        let has = |needles: &[&str]| needles.iter().any(|needle| error.contains(needle));
+        if error.contains("not enough free space") {
+            Self::DiskFull
+        } else if error.contains("already exists") {
+            Self::Collision
+        } else if error.contains("no match") {
+            Self::NoMatch
+        } else if has(&[
+            "no movie video file",
+            "not a movie video file",
+            "neither a file nor a directory",
+        ]) {
+            Self::NoVideo
+        } else if has(&[
+            "does not exist",
+            "no such file",
+            "cannot find the file",
+            "cannot find the path",
+            "is missing",
+        ]) {
+            Self::PathMissing
+        } else {
+            Self::Other
+        }
+    }
+}
 
 impl From<io::Error> for ImportError {
     fn from(error: io::Error) -> Self {
@@ -81,6 +161,8 @@ pub struct Outcome {
     pub target: Option<PathBuf>,
     pub hardlinked: bool,
     pub already: bool,
+    /// Sidecars left untouched because their destination already existed.
+    pub skipped_sidecars: Vec<PathBuf>,
 }
 
 /// What one [`run_pending`] did.
@@ -90,6 +172,31 @@ pub struct Summary {
     pub failed: usize,
 }
 
+pub(crate) struct ImportClaim<'a> {
+    state: &'a AppState,
+    id: i32,
+}
+
+impl<'a> ImportClaim<'a> {
+    pub(crate) fn try_new(state: &'a AppState, id: i32) -> Option<Self> {
+        let mut active = state
+            .import_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        active.insert(id).then(|| Self { state, id })
+    }
+}
+
+impl Drop for ImportClaim<'_> {
+    fn drop(&mut self) {
+        self.state
+            .import_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
+}
+
 /// The inputs of one import, with the settings resolved.
 pub(crate) struct Context<'a> {
     pub(crate) db: &'a DatabaseConnection,
@@ -97,6 +204,7 @@ pub(crate) struct Context<'a> {
     pub(crate) use_hardlinks: bool,
     pub(crate) skip_free_space: bool,
     pub(crate) recycle_bin: Option<PathBuf>,
+    pub(crate) extra_file_extensions: Vec<String>,
 }
 
 /// The hardlink outcome of one placement.
@@ -119,6 +227,32 @@ pub(crate) async fn setting(state: &AppState, key: &str, default: bool) -> bool 
         .ok()
         .flatten()
         .unwrap_or(default)
+}
+
+/// Splits a comma separated extension list: trimmed, lowercase, no leading
+/// dot, no empty or repeated entries.
+pub(crate) fn parse_extensions(raw: &str) -> Vec<String> {
+    let mut extensions: Vec<String> = Vec::new();
+    for token in raw.split(',') {
+        let token = token.trim().trim_start_matches('.').to_ascii_lowercase();
+        if !token.is_empty() && !extensions.contains(&token) {
+            extensions.push(token);
+        }
+    }
+    extensions
+}
+
+/// The extensions of the sidecar files to import: the environment override
+/// wins over the table, and subtitles are the default.
+pub(crate) async fn extra_file_extensions(state: &AppState) -> Vec<String> {
+    let raw = match state.settings_overrides.get(EXTRA_FILE_EXTENSIONS) {
+        Some(value) => Some(value.expose().to_owned()),
+        None => db::settings::get_string(&state.db, EXTRA_FILE_EXTENSIONS)
+            .await
+            .ok()
+            .flatten(),
+    };
+    parse_extensions(&raw.unwrap_or_else(|| unseenarr_core::subtitle::EXTENSIONS.join(",")))
 }
 
 /// Describes a download folder and a root folder on different filesystems,
@@ -195,9 +329,7 @@ pub async fn run_pending(state: &AppState) -> Summary {
             };
         }
     };
-    let naming = crate::naming_settings::config(state).await.ok();
-    let use_hardlinks = setting(state, USE_HARDLINKS, true).await;
-    let skip_free_space = setting(state, SKIP_FREE_SPACE_CHECK, false).await;
+    let plan = Plan::load(state).await;
     let mut summary = Summary {
         imported: 0,
         failed: 0,
@@ -213,6 +345,9 @@ pub async fn run_pending(state: &AppState) -> Summary {
             );
             continue;
         }
+        let Some(_claim) = ImportClaim::try_new(state, row.download.id) else {
+            continue;
+        };
         let library_id = db::root_folders::find(&state.db, row.movie_root_folder_id)
             .await
             .ok()
@@ -239,103 +374,130 @@ pub async fn run_pending(state: &AppState) -> Summary {
             }
         }
 
-        let Some(naming) = naming.clone() else {
-            fail(
-                state,
-                row.download.id,
-                &row.movie_title,
-                "the naming settings could not be read",
-                library_id,
-            )
-            .await;
+        if attempt(state, &plan, &row.download, &row.movie_title, library_id).await {
+            summary.imported += 1;
+        } else {
             summary.failed += 1;
-            continue;
-        };
-        let context = Context {
-            db: &state.db,
-            naming,
-            use_hardlinks,
-            skip_free_space,
-            recycle_bin: crate::recycle_bin::path(state).await,
-        };
-        match import_with(&context, row.download.id).await {
-            Ok(outcome) => {
-                let before = "importing".to_owned();
-                match db::downloads::advance(
-                    &state.db,
-                    row.download.id,
-                    unseenarr_core::download::DownloadState::Imported,
-                    None,
-                )
-                .await
-                {
-                    Ok(Some((_, after))) => {
-                        publish_state(state, row.download.id, &before, &after.state, library_id);
-                        crate::notifications::notify(
-                            state,
-                            "imported",
-                            serde_json::json!({
-                                "movieId": outcome.movie_id,
-                                "movieTitle": row.movie_title,
-                                "downloadId": row.download.id,
-                                "releaseTitle": row.download.release_title,
-                                "hardlinked": outcome.hardlinked,
-                            }),
-                        )
-                        .await;
-                    }
-                    Ok(None) => {
-                        tracing::warn!(download = row.download.id, "could not finish import");
-                    }
-                    Err(error) => {
-                        tracing::warn!(download = row.download.id, %error, "could not finish import");
-                    }
-                }
-                match library_id {
-                    Some(library_id) => {
-                        state.publish_movie_changed_in_library(outcome.movie_id, library_id);
-                    }
-                    None => state.publish_movie_changed(outcome.movie_id),
-                }
-                tracing::info!(
-                    download = row.download.id,
-                    movie = outcome.movie_id,
-                    target = ?outcome.target,
-                    hardlinked = outcome.hardlinked,
-                    already = outcome.already,
-                    "download imported"
-                );
-                // The fetch lock may be held by the scheduled fetch, so it
-                // must not hold up the import loop.
-                let state = state.clone();
-                let movie_id = outcome.movie_id;
-                tokio::spawn(async move {
-                    if let Err(error) = crate::subtitles::fetch_movie(&state, movie_id).await {
-                        tracing::warn!(movie = movie_id, %error, "subtitle fetch after import");
-                    }
-                });
-                summary.imported += 1;
-            }
-            Err(error) => {
-                let message = error.to_string();
-                tracing::warn!(
-                    download = row.download.id,
-                    %error,
-                    "download import failed"
-                );
-                fail(
-                    state,
-                    row.download.id,
-                    &row.movie_title,
-                    &message,
-                    library_id,
-                )
-                .await;
-                summary.failed += 1;
-            }
         }
     }
     summary
+}
+
+/// The importer's settings, read once per run.
+pub(crate) struct Plan {
+    naming: Option<NamingConfig>,
+    use_hardlinks: bool,
+    skip_free_space: bool,
+    extra_file_extensions: Vec<String>,
+    recycle_bin: Option<PathBuf>,
+}
+
+impl Plan {
+    pub(crate) async fn load(state: &AppState) -> Self {
+        Self {
+            naming: crate::naming_settings::config(state).await.ok(),
+            use_hardlinks: setting(state, USE_HARDLINKS, true).await,
+            skip_free_space: setting(state, SKIP_FREE_SPACE_CHECK, false).await,
+            extra_file_extensions: extra_file_extensions(state).await,
+            recycle_bin: crate::recycle_bin::path(state).await,
+        }
+    }
+}
+
+/// Imports an `Importing` download and records the outcome: `Imported` with its
+/// notifications, or `ImportFailed` with the error. The poll loop and the
+/// manual retry both end here, so a retry lands in the same state.
+pub(crate) async fn attempt(
+    state: &AppState,
+    plan: &Plan,
+    download: &downloads::Model,
+    movie_title: &str,
+    library_id: Option<i32>,
+) -> bool {
+    let Some(naming) = plan.naming.clone() else {
+        fail(
+            state,
+            download.id,
+            movie_title,
+            "the naming settings could not be read",
+            library_id,
+        )
+        .await;
+        return false;
+    };
+    let context = Context {
+        db: &state.db,
+        naming,
+        use_hardlinks: plan.use_hardlinks,
+        skip_free_space: plan.skip_free_space,
+        extra_file_extensions: plan.extra_file_extensions.clone(),
+        recycle_bin: plan.recycle_bin.clone(),
+    };
+    match import_with(&context, download.id).await {
+        Ok(outcome) => {
+            let before = "importing".to_owned();
+            match db::downloads::advance(
+                &state.db,
+                download.id,
+                unseenarr_core::download::DownloadState::Imported,
+                None,
+            )
+            .await
+            {
+                Ok(Some((_, after))) => {
+                    publish_state(state, download.id, &before, &after.state, library_id);
+                    crate::notifications::notify(
+                        state,
+                        "imported",
+                        serde_json::json!({
+                            "movieId": outcome.movie_id,
+                            "movieTitle": movie_title,
+                            "downloadId": download.id,
+                            "releaseTitle": download.release_title,
+                            "hardlinked": outcome.hardlinked,
+                        }),
+                    )
+                    .await;
+                }
+                Ok(None) => {
+                    tracing::warn!(download = download.id, "could not finish import");
+                }
+                Err(error) => {
+                    tracing::warn!(download = download.id, %error, "could not finish import");
+                }
+            }
+            match library_id {
+                Some(library_id) => {
+                    state.publish_movie_changed_in_library(outcome.movie_id, library_id);
+                }
+                None => state.publish_movie_changed(outcome.movie_id),
+            }
+            tracing::info!(
+                download = download.id,
+                movie = outcome.movie_id,
+                target = ?outcome.target,
+                hardlinked = outcome.hardlinked,
+                already = outcome.already,
+                "download imported"
+            );
+            // The fetch lock may be held by the scheduled fetch, so it
+            // must not hold up the import loop.
+            let state = state.clone();
+            let movie_id = outcome.movie_id;
+            tokio::spawn(async move {
+                if let Err(error) = crate::subtitles::fetch_movie(&state, movie_id).await {
+                    tracing::warn!(movie = movie_id, %error, "subtitle fetch after import");
+                }
+            });
+            true
+        }
+        Err(error) => {
+            let message = error.to_string();
+            tracing::warn!(download = download.id, %error, "download import failed");
+            fail(state, download.id, movie_title, &message, library_id).await;
+            false
+        }
+    }
 }
 
 async fn fail(
@@ -401,6 +563,7 @@ pub async fn import_one(state: &AppState, download_id: i32) -> Result<Outcome, I
         use_hardlinks: setting(state, USE_HARDLINKS, true).await,
         skip_free_space: setting(state, SKIP_FREE_SPACE_CHECK, false).await,
         recycle_bin: crate::recycle_bin::path(state).await,
+        extra_file_extensions: extra_file_extensions(state).await,
     };
     import_with(&context, download_id).await
 }
@@ -421,6 +584,7 @@ pub(crate) async fn import_with(
             target: None,
             hardlinked: false,
             already: true,
+            skipped_sidecars: Vec::new(),
         });
     }
     let movie_id = download
@@ -495,6 +659,7 @@ pub(crate) async fn import_with(
                     target: Some(target),
                     hardlinked: false,
                     already: true,
+                    skipped_sidecars: Vec::new(),
                 });
             }
             if existing.movie_profile_id.is_none() {
@@ -509,6 +674,7 @@ pub(crate) async fn import_with(
                         &root.path,
                         &movie.model.folder_name,
                         old,
+                        &[],
                         context.recycle_bin.as_deref(),
                     )
                     .await;
@@ -519,6 +685,7 @@ pub(crate) async fn import_with(
                     target: Some(target),
                     hardlinked: false,
                     already: true,
+                    skipped_sidecars: Vec::new(),
                 });
             }
             return Err(ImportError::Invalid(format!(
@@ -538,6 +705,11 @@ pub(crate) async fn import_with(
     let target_for_placement = movie_dir.join(&name);
     let use_hardlinks = context.use_hardlinks;
     let skip_free_space = context.skip_free_space;
+    // Usenet clients keep the release in their own folder and never seed, so
+    // the import moves it. Torrents keep seeding: hardlink or copy.
+    let move_source = client
+        .as_ref()
+        .is_some_and(|client| client.model.kind == "sabnzbd");
     let (size, placement, target) = tokio::task::spawn_blocking(move || {
         let mut target = target_for_placement;
         let mut placement = None;
@@ -577,6 +749,7 @@ pub(crate) async fn import_with(
                 size,
                 use_hardlinks,
                 skip_free_space,
+                move_source,
             )?);
         }
         Ok((
@@ -590,6 +763,15 @@ pub(crate) async fn import_with(
     })
     .await
     .map_err(join_failed)??;
+    let sidecar_source = source.clone();
+    let sidecar_target = target.clone();
+    let extensions = context.extra_file_extensions.clone();
+    let sidecar_result = tokio::task::spawn_blocking(move || {
+        import_sidecars(&sidecar_source, &sidecar_target, &extensions, use_hardlinks)
+    })
+    .await
+    .map_err(join_failed)??;
+    let (placed_sidecars, skipped_sidecars) = sidecar_result;
     let relative = target
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
@@ -635,6 +817,7 @@ pub(crate) async fn import_with(
             &root.path,
             &movie.model.folder_name,
             &old,
+            &placed_sidecars,
             context.recycle_bin.as_deref(),
         )
         .await;
@@ -648,6 +831,11 @@ pub(crate) async fn import_with(
         "qualityId": download.quality_id,
         "size": size,
         "hardlink": placement.hardlinked,
+        "sidecars": placed_sidecars
+            .iter()
+            .filter_map(|path| path.file_name())
+            .map(|name| name.to_string_lossy())
+            .collect::<Vec<_>>(),
     });
     db::history::record_imported(context.db, movie_id, history.to_string())
         .await
@@ -659,35 +847,152 @@ pub(crate) async fn import_with(
         target: Some(target),
         hardlinked: placement.hardlinked,
         already: false,
+        skipped_sidecars,
     })
 }
 
+/// The files next to a video named `<stem>.<anything>.<extension>` with an
+/// extension of the list, as their path and the suffix from the end of the
+/// stem onward (`.en.srt`). The folder is not searched recursively.
+fn sidecars(
+    dir: &Path,
+    stem: &str,
+    extensions: &[String],
+) -> Result<Vec<(PathBuf, String)>, ImportError> {
+    let mut found = Vec::new();
+    if extensions.is_empty() {
+        return Ok(found);
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(found),
+        Err(error) => {
+            return Err(ImportError::Io(io::Error::new(
+                error.kind(),
+                format!("{}: {error}", dir.display()),
+            )));
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(ImportError::Io)?;
+        if !entry.file_type().map_err(ImportError::Io)?.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(prefix) = name.get(..stem.len()) else {
+            continue;
+        };
+        let suffix = &name[stem.len()..];
+        if !prefix.eq_ignore_ascii_case(stem) || !suffix.starts_with('.') {
+            continue;
+        }
+        let extension = suffix.rsplit('.').next().unwrap_or_default();
+        if extensions
+            .iter()
+            .any(|wanted| wanted.eq_ignore_ascii_case(extension))
+        {
+            found.push((entry.path(), suffix.to_owned()));
+        }
+    }
+    Ok(found)
+}
+
+/// Places the sidecar files of the source video next to the target video.
+/// A destination that exists is left alone. Returns the files it placed.
+fn import_sidecars(
+    source: &Path,
+    target: &Path,
+    extensions: &[String],
+    use_hardlinks: bool,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), ImportError> {
+    let mut placed = Vec::new();
+    let mut skipped = Vec::new();
+    let (Some(dir), Some(source_stem), Some(target_stem)) =
+        (source.parent(), source.file_stem(), target.file_stem())
+    else {
+        return Ok((placed, skipped));
+    };
+    let target_stem = target_stem.to_string_lossy();
+    for (path, suffix) in sidecars(dir, &source_stem.to_string_lossy(), extensions)? {
+        let destination = target.with_file_name(format!("{target_stem}{suffix}"));
+        if destination.exists() {
+            tracing::warn!(source = %path.display(), destination = %destination.display(), "skipped sidecar because the destination already exists");
+            skipped.push(destination);
+            continue;
+        }
+        check_path(&destination)?;
+        place(&path, &destination, use_hardlinks)?;
+        placed.push(destination);
+    }
+    Ok((placed, skipped))
+}
+
 /// Removes the previous managed file of a profile after its replacement is
-/// recorded, moving it into the recycle bin when one is configured. Other
-/// profiles and unmanaged files are left alone.
+/// recorded, moving it into the recycle bin when one is configured, with the
+/// sidecar files the importer placed for it (kept in the import history).
+/// Other profiles and files a user added are left alone.
 async fn remove_replaced(
     db: &DatabaseConnection,
     root: &str,
     folder_name: &str,
     old: &db::entities::movie_files::Model,
+    keep: &[PathBuf],
     bin: Option<&Path>,
 ) {
     let path = Path::new(root).join(folder_name).join(&old.relative_path);
-    let transfer = path.clone();
-    let removed = match bin {
-        Some(bin) => {
-            let bin = bin.to_path_buf();
-            let relative = old.relative_path.clone();
-            tokio::task::spawn_blocking(move || {
-                crate::recycle_bin::move_into(&bin, &transfer, &relative, chrono::Utc::now())
-            })
-            .await
+    let removal = path.clone();
+    let mut owned: Vec<String> = Vec::new();
+    {
+        let movie_id = old.movie_id;
+        match db::history::imported(db, movie_id).await {
+            Ok(entries) => {
+                for entry in entries {
+                    let Ok(data) = serde_json::from_str::<serde_json::Value>(&entry.data) else {
+                        continue;
+                    };
+                    if data["relativePath"].as_str() != Some(old.relative_path.as_str()) {
+                        continue;
+                    }
+                    owned.extend(
+                        data["sidecars"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|name| name.as_str().map(str::to_owned)),
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!(movie = movie_id, %error, "could not read the import history");
+            }
         }
-        None => tokio::task::spawn_blocking(move || std::fs::remove_file(&transfer)).await,
-    };
+    }
+    let keep = keep.to_vec();
+    let bin = bin.map(Path::to_path_buf);
+    let relative = old.relative_path.clone();
+    let removed = tokio::task::spawn_blocking(move || -> Result<(), ImportError> {
+        crate::recycle_bin::discard_with(bin.as_deref(), &removal, &relative)
+            .map_err(ImportError::Io)?;
+        let Some(dir) = removal.parent() else {
+            return Ok(());
+        };
+        for name in owned {
+            let sidecar = dir.join(&name);
+            if keep.contains(&sidecar) || !sidecar.exists() {
+                continue;
+            }
+            let sidecar_relative = Path::new(&relative)
+                .with_file_name(&name)
+                .to_string_lossy()
+                .into_owned();
+            crate::recycle_bin::discard_with(bin.as_deref(), &sidecar, &sidecar_relative)
+                .map_err(ImportError::Io)?;
+        }
+        Ok(())
+    })
+    .await;
     match removed {
         Ok(Ok(())) => {}
-        Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {}
         Ok(Err(error)) => {
             tracing::warn!(path = %path.display(), %error, "could not remove the replaced file");
             return;
@@ -769,6 +1074,12 @@ pub fn check_free_space(movie_dir: &Path, size: u64) -> Result<(), ImportError> 
 /// Finds the largest non-sample video file of a completed download.
 pub fn find_source_video(content: &Path) -> Result<PathBuf, ImportError> {
     let metadata = std::fs::metadata(content).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            return ImportError::NotFound(format!(
+                "the source {} does not exist",
+                content.display()
+            ));
+        }
         ImportError::Io(io::Error::new(
             error.kind(),
             format!("{}: {error}", content.display()),
@@ -913,7 +1224,7 @@ pub fn place(source: &Path, target: &Path, use_hardlinks: bool) -> Result<Placem
 }
 
 /// Places the file, checking free space only when a copy is written: a
-/// hardlink takes no space of its own.
+/// hardlink takes no space of its own, and so does a rename.
 fn place_checked(
     source: &Path,
     target: &Path,
@@ -921,7 +1232,11 @@ fn place_checked(
     size: u64,
     use_hardlinks: bool,
     skip_free_space: bool,
+    move_source: bool,
 ) -> Result<Placement, ImportError> {
+    if move_source {
+        return move_into(source, target);
+    }
     if !use_hardlinks {
         if !skip_free_space {
             check_free_space(movie_dir, size)?;
@@ -1011,6 +1326,43 @@ fn place_with(
     }
 }
 
+/// Moves `source` to `target`: a rename, or a copy followed by removing the
+/// source when the filesystems differ. Usenet clients keep the data in their
+/// own folder and have no seeding duty, so the import takes the file.
+fn move_into(source: &Path, target: &Path) -> Result<Placement, ImportError> {
+    match std::fs::rename(source, target) {
+        Ok(()) => Ok(Placement {
+            hardlinked: false,
+            cross_device: false,
+        }),
+        Err(error) if is_cross_device(&error) => {
+            tracing::warn!(
+                source = %source.display(),
+                target = %target.display(),
+                "move crosses filesystems; copying then removing the source"
+            );
+            copy_then_remove(source, target, |path| std::fs::remove_file(path))
+        }
+        Err(error) => Err(ImportError::Io(error)),
+    }
+}
+
+fn copy_then_remove(
+    source: &Path,
+    target: &Path,
+    remove_source: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<Placement, ImportError> {
+    let placement = copy_into(source, target)?;
+    if let Err(error) = remove_source(source) {
+        let _ = std::fs::remove_file(target);
+        return Err(ImportError::Failed(format!(
+            "could not remove moved source {}: {error}",
+            source.display()
+        )));
+    }
+    Ok(placement)
+}
+
 fn copy_into(source: &Path, target: &Path) -> Result<Placement, ImportError> {
     if let Err(error) = std::fs::copy(source, target) {
         let _ = std::fs::remove_file(target);
@@ -1028,7 +1380,7 @@ mod tests {
     use std::fs;
 
     use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
-    use db::entities::{quality_profiles, root_folders};
+    use db::entities::{download_clients, quality_profiles, root_folders};
     use db::movies::{Metadata, NewMovie};
     use db::testing::temp_db;
 
@@ -1070,15 +1422,45 @@ mod tests {
     }
 
     #[test]
+    fn a_cross_device_move_copies_then_removes_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("release.mkv");
+        let target = dir.path().join("library.mkv");
+        fs::write(&source, b"movie").unwrap();
+        let placement = copy_then_remove(&source, &target, |path| fs::remove_file(path)).unwrap();
+        assert!(placement.cross_device);
+        assert!(!source.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"movie");
+    }
+
+    #[test]
+    fn a_cross_device_move_rolls_back_when_source_removal_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("release.mkv");
+        let target = dir.path().join("library.mkv");
+        fs::write(&source, b"movie").unwrap();
+        let result = copy_then_remove(&source, &target, |_| {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "read-only"))
+        });
+        let Err(ImportError::Failed(message)) = result else {
+            panic!("expected a readable move failure");
+        };
+        assert!(message.contains(source.to_string_lossy().as_ref()));
+        assert!(message.contains("read-only"));
+        assert!(source.exists());
+        assert!(!target.exists());
+    }
+
+    #[test]
     fn a_hardlink_does_not_need_free_space_but_a_copy_does() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("release.mkv");
         let target = dir.path().join("library.mkv");
         fs::write(&source, b"movie").unwrap();
-        let linked = place_checked(&source, &target, dir.path(), u64::MAX, true, false);
+        let linked = place_checked(&source, &target, dir.path(), u64::MAX, true, false, false);
         assert!(linked.unwrap().hardlinked);
         let other = dir.path().join("copy.mkv");
-        let copied = place_checked(&source, &other, dir.path(), u64::MAX, false, false);
+        let copied = place_checked(&source, &other, dir.path(), u64::MAX, false, false, false);
         assert!(matches!(copied, Err(ImportError::Invalid(_))));
         assert!(!other.exists());
     }
@@ -1208,7 +1590,222 @@ mod tests {
             use_hardlinks: true,
             skip_free_space: true,
             recycle_bin: None,
+            extra_file_extensions: parse_extensions("srt,ass,ssa,sub,idx"),
         }
+    }
+
+    async fn sab_client(db: &DatabaseConnection) -> i32 {
+        download_clients::ActiveModel {
+            name: Set("SABnzbd".into()),
+            kind: Set("sabnzbd".into()),
+            url: Set("http://sab.local".into()),
+            category: Set("unseenarr".into()),
+            enabled: Set(true),
+            created_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap()
+        .id
+    }
+
+    #[tokio::test]
+    async fn a_usenet_download_is_moved_into_the_library() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let profile = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[profile]).await;
+        let client = sab_client(&db).await;
+        let source = downloads.path().join("The.Matrix.1999.1080p.BluRay.mkv");
+        fs::write(&source, b"movie").unwrap();
+        let download = db::downloads::create(
+            &db,
+            db::downloads::NewDownload {
+                movie_id,
+                movie_profile_id: Some(profiles[0]),
+                indexer_id: None,
+                download_client_id: Some(client),
+                client_download_id: "SABnzbd_nzo_done".into(),
+                release_title: "The.Matrix.1999.1080p.BluRay".into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 10_000_000_000,
+                state: "completed".into(),
+            },
+        )
+        .await
+        .unwrap();
+        db::downloads::set_content_path(&db, download.id, &source.to_string_lossy())
+            .await
+            .unwrap();
+        let context = context(&db).await;
+
+        let placed = import_with(&context, download.id).await.unwrap();
+
+        let target = placed.target.unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"movie");
+        assert!(!source.exists(), "the usenet source is moved, not kept");
+    }
+
+    #[test]
+    fn extensions_are_normalized() {
+        assert_eq!(parse_extensions(" SRT, .ass,,srt "), ["srt", "ass"]);
+    }
+
+    #[test]
+    fn a_sidecar_without_a_language_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("Movie.2020.1080p.mkv"), b"movie").unwrap();
+        fs::write(dir.path().join("Movie.2020.1080p.srt"), b"plain").unwrap();
+        fs::write(dir.path().join("Movie.2020.1080p.en.srt"), b"english").unwrap();
+        fs::write(dir.path().join("Movie.2020.1080p.nfo"), b"info").unwrap();
+        let extensions = parse_extensions("srt,ass,ssa,sub,idx");
+
+        let mut suffixes: Vec<String> = sidecars(dir.path(), "Movie.2020.1080p", &extensions)
+            .unwrap()
+            .into_iter()
+            .map(|(_, suffix)| suffix)
+            .collect();
+        suffixes.sort();
+        assert_eq!(suffixes, [".en.srt", ".srt"]);
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn sidecar_fixture(downloads: &Path) -> PathBuf {
+        let source = downloads.join("The.Matrix.1999.1080p.BluRay.mkv");
+        fs::write(&source, b"movie").unwrap();
+        fs::write(
+            downloads.join("The.Matrix.1999.1080p.BluRay.en.srt"),
+            b"english",
+        )
+        .unwrap();
+        fs::write(downloads.join("The.Matrix.1999.1080p.BluRay.nfo"), b"info").unwrap();
+        fs::create_dir(downloads.join("Subs")).unwrap();
+        fs::write(
+            downloads
+                .join("Subs")
+                .join("The.Matrix.1999.1080p.BluRay.de.srt"),
+            b"german",
+        )
+        .unwrap();
+        source
+    }
+
+    #[tokio::test]
+    async fn a_sidecar_subtitle_is_imported_with_the_video() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let first = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
+        let source = sidecar_fixture(downloads.path());
+        let download_id = add_download(&db, movie_id, profiles[0], 7, &source).await;
+        let context = context(&db).await;
+
+        import_with(&context, download_id).await.unwrap();
+        let dir = library.path().join("The Matrix (1999)");
+        let video = names(&dir)
+            .into_iter()
+            .find(|name| name.ends_with(".mkv"))
+            .unwrap();
+        assert_eq!(video, "The Matrix (1999) Bluray-1080p.mkv");
+        assert_eq!(
+            names(&dir),
+            [
+                "The Matrix (1999) Bluray-1080p.en.srt",
+                "The Matrix (1999) Bluray-1080p.mkv"
+            ]
+        );
+        assert_eq!(
+            fs::read(dir.join("The Matrix (1999) Bluray-1080p.en.srt")).unwrap(),
+            b"english"
+        );
+        let files = db::movies::files_of(&db, movie_id).await.unwrap();
+        assert_eq!(files.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn no_extension_imports_no_sidecar() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let first = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
+        let source = sidecar_fixture(downloads.path());
+        let download_id = add_download(&db, movie_id, profiles[0], 7, &source).await;
+        let mut context = context(&db).await;
+        context.extra_file_extensions = Vec::new();
+
+        import_with(&context, download_id).await.unwrap();
+        let dir = library.path().join("The Matrix (1999)");
+        assert_eq!(names(&dir), ["The Matrix (1999) Bluray-1080p.mkv"]);
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_removes_the_old_sidecar() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let first = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
+        let old_source = downloads.path().join("The.Matrix.1999.1080p.BluRay.mkv");
+        fs::write(&old_source, b"hd").unwrap();
+        fs::write(
+            downloads.path().join("The.Matrix.1999.1080p.BluRay.en.srt"),
+            b"old",
+        )
+        .unwrap();
+        let new_source = downloads.path().join("The.Matrix.1999.2160p.BluRay.mkv");
+        fs::write(&new_source, b"uhd").unwrap();
+        fs::write(
+            downloads.path().join("The.Matrix.1999.2160p.BluRay.en.srt"),
+            b"new",
+        )
+        .unwrap();
+        let one = add_download(&db, movie_id, profiles[0], 7, &old_source).await;
+        let two = add_download(&db, movie_id, profiles[0], 19, &new_source).await;
+        let context = context(&db).await;
+
+        import_with(&context, one).await.unwrap();
+        let dir = library.path().join("The Matrix (1999)");
+        fs::write(
+            dir.join("The Matrix (1999) Bluray-1080p.fr.srt"),
+            b"hand placed",
+        )
+        .unwrap();
+        import_with(&context, two).await.unwrap();
+        assert_eq!(
+            names(&dir),
+            [
+                "The Matrix (1999) Bluray-1080p.fr.srt",
+                "The Matrix (1999) Bluray-2160p.en.srt",
+                "The Matrix (1999) Bluray-2160p.mkv"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_colliding_sidecar_is_preserved_and_reported() {
+        let downloads = tempfile::tempdir().unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let source = sidecar_fixture(downloads.path());
+        let target = library.path().join("Movie.mkv");
+        let collision = library.path().join("Movie.en.srt");
+        fs::write(&collision, b"foreign").unwrap();
+        let (placed, skipped) = import_sidecars(&source, &target, &["srt".into()], false).unwrap();
+        assert!(placed.is_empty());
+        assert_eq!(skipped, std::slice::from_ref(&collision));
+        assert_eq!(fs::read(collision).unwrap(), b"foreign");
     }
 
     #[tokio::test]
