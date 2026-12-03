@@ -21,6 +21,8 @@ use crate::AppState;
 pub const USE_HARDLINKS: &str = "import.use_hardlinks";
 /// Database setting: skip the free-space check.
 pub const SKIP_FREE_SPACE_CHECK: &str = "import.skip_free_space_check";
+/// Database setting: extensions of the sidecar files imported with a video.
+pub const EXTRA_FILE_EXTENSIONS: &str = "import.extra_file_extensions";
 
 #[cfg(unix)]
 const CROSS_DEVICE_ERROR: i32 = 18;
@@ -81,6 +83,8 @@ pub struct Outcome {
     pub target: Option<PathBuf>,
     pub hardlinked: bool,
     pub already: bool,
+    /// Sidecars left untouched because their destination already existed.
+    pub skipped_sidecars: Vec<PathBuf>,
 }
 
 /// What one [`run_pending`] did.
@@ -96,6 +100,7 @@ pub(crate) struct Context<'a> {
     pub(crate) naming: NamingConfig,
     pub(crate) use_hardlinks: bool,
     pub(crate) skip_free_space: bool,
+    pub(crate) extra_file_extensions: Vec<String>,
 }
 
 /// The hardlink outcome of one placement.
@@ -118,6 +123,32 @@ pub(crate) async fn setting(state: &AppState, key: &str, default: bool) -> bool 
         .ok()
         .flatten()
         .unwrap_or(default)
+}
+
+/// Splits a comma separated extension list: trimmed, lowercase, no leading
+/// dot, no empty or repeated entries.
+pub(crate) fn parse_extensions(raw: &str) -> Vec<String> {
+    let mut extensions: Vec<String> = Vec::new();
+    for token in raw.split(',') {
+        let token = token.trim().trim_start_matches('.').to_ascii_lowercase();
+        if !token.is_empty() && !extensions.contains(&token) {
+            extensions.push(token);
+        }
+    }
+    extensions
+}
+
+/// The extensions of the sidecar files to import: the environment override
+/// wins over the table, and subtitles are the default.
+pub(crate) async fn extra_file_extensions(state: &AppState) -> Vec<String> {
+    let raw = match state.settings_overrides.get(EXTRA_FILE_EXTENSIONS) {
+        Some(value) => Some(value.expose().to_owned()),
+        None => db::settings::get_string(&state.db, EXTRA_FILE_EXTENSIONS)
+            .await
+            .ok()
+            .flatten(),
+    };
+    parse_extensions(&raw.unwrap_or_else(|| unseenarr_core::subtitle::EXTENSIONS.join(",")))
 }
 
 /// Describes a download folder and a root folder on different filesystems,
@@ -197,6 +228,7 @@ pub async fn run_pending(state: &AppState) -> Summary {
     let naming = crate::naming_settings::config(state).await.ok();
     let use_hardlinks = setting(state, USE_HARDLINKS, true).await;
     let skip_free_space = setting(state, SKIP_FREE_SPACE_CHECK, false).await;
+    let extra_file_extensions = extra_file_extensions(state).await;
     let mut summary = Summary {
         imported: 0,
         failed: 0,
@@ -255,6 +287,7 @@ pub async fn run_pending(state: &AppState) -> Summary {
             naming,
             use_hardlinks,
             skip_free_space,
+            extra_file_extensions: extra_file_extensions.clone(),
         };
         match import_with(&context, row.download.id).await {
             Ok(outcome) => {
@@ -398,6 +431,7 @@ pub async fn import_one(state: &AppState, download_id: i32) -> Result<Outcome, I
         naming,
         use_hardlinks: setting(state, USE_HARDLINKS, true).await,
         skip_free_space: setting(state, SKIP_FREE_SPACE_CHECK, false).await,
+        extra_file_extensions: extra_file_extensions(state).await,
     };
     import_with(&context, download_id).await
 }
@@ -418,6 +452,7 @@ pub(crate) async fn import_with(
             target: None,
             hardlinked: false,
             already: true,
+            skipped_sidecars: Vec::new(),
         });
     }
     let movie_id = download
@@ -492,6 +527,7 @@ pub(crate) async fn import_with(
                     target: Some(target),
                     hardlinked: false,
                     already: true,
+                    skipped_sidecars: Vec::new(),
                 });
             }
             if existing.movie_profile_id.is_none() {
@@ -501,7 +537,8 @@ pub(crate) async fn import_with(
                 if let Some(old) = files.iter().find(|file| {
                     file.movie_profile_id == Some(profile_id) && file.id != existing.id
                 }) {
-                    remove_replaced(context.db, &root.path, &movie.model.folder_name, old).await;
+                    remove_replaced(context.db, &root.path, &movie.model.folder_name, old, &[])
+                        .await;
                 }
                 return Ok(Outcome {
                     movie_id,
@@ -509,6 +546,7 @@ pub(crate) async fn import_with(
                     target: Some(target),
                     hardlinked: false,
                     already: true,
+                    skipped_sidecars: Vec::new(),
                 });
             }
             return Err(ImportError::Invalid(format!(
@@ -580,6 +618,15 @@ pub(crate) async fn import_with(
     })
     .await
     .map_err(join_failed)??;
+    let sidecar_source = source.clone();
+    let sidecar_target = target.clone();
+    let extensions = context.extra_file_extensions.clone();
+    let sidecar_result = tokio::task::spawn_blocking(move || {
+        import_sidecars(&sidecar_source, &sidecar_target, &extensions, use_hardlinks)
+    })
+    .await
+    .map_err(join_failed)??;
+    let (placed_sidecars, skipped_sidecars) = sidecar_result;
     let relative = target
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
@@ -620,7 +667,14 @@ pub(crate) async fn import_with(
         .await
         .map_err(movie_failed)?;
     if let Some(old) = old {
-        remove_replaced(context.db, &root.path, &movie.model.folder_name, &old).await;
+        remove_replaced(
+            context.db,
+            &root.path,
+            &movie.model.folder_name,
+            &old,
+            &placed_sidecars,
+        )
+        .await;
     }
 
     let history = serde_json::json!({
@@ -631,6 +685,11 @@ pub(crate) async fn import_with(
         "qualityId": download.quality_id,
         "size": size,
         "hardlink": placement.hardlinked,
+        "sidecars": placed_sidecars
+            .iter()
+            .filter_map(|path| path.file_name())
+            .map(|name| name.to_string_lossy())
+            .collect::<Vec<_>>(),
     });
     db::history::record_imported(context.db, movie_id, history.to_string())
         .await
@@ -642,22 +701,150 @@ pub(crate) async fn import_with(
         target: Some(target),
         hardlinked: placement.hardlinked,
         already: false,
+        skipped_sidecars,
     })
 }
 
+/// The files next to a video named `<stem>.<anything>.<extension>` with an
+/// extension of the list, as their path and the suffix from the end of the
+/// stem onward (`.en.srt`). The folder is not searched recursively.
+fn sidecars(
+    dir: &Path,
+    stem: &str,
+    extensions: &[String],
+) -> Result<Vec<(PathBuf, String)>, ImportError> {
+    let mut found = Vec::new();
+    if extensions.is_empty() {
+        return Ok(found);
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(found),
+        Err(error) => {
+            return Err(ImportError::Io(io::Error::new(
+                error.kind(),
+                format!("{}: {error}", dir.display()),
+            )));
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(ImportError::Io)?;
+        if !entry.file_type().map_err(ImportError::Io)?.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(prefix) = name.get(..stem.len()) else {
+            continue;
+        };
+        let suffix = &name[stem.len()..];
+        if !prefix.eq_ignore_ascii_case(stem) || !suffix.starts_with('.') {
+            continue;
+        }
+        let extension = suffix.rsplit('.').next().unwrap_or_default();
+        if extensions
+            .iter()
+            .any(|wanted| wanted.eq_ignore_ascii_case(extension))
+        {
+            found.push((entry.path(), suffix.to_owned()));
+        }
+    }
+    Ok(found)
+}
+
+/// Places the sidecar files of the source video next to the target video.
+/// A destination that exists is left alone. Returns the files it placed.
+fn import_sidecars(
+    source: &Path,
+    target: &Path,
+    extensions: &[String],
+    use_hardlinks: bool,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), ImportError> {
+    let mut placed = Vec::new();
+    let mut skipped = Vec::new();
+    let (Some(dir), Some(source_stem), Some(target_stem)) =
+        (source.parent(), source.file_stem(), target.file_stem())
+    else {
+        return Ok((placed, skipped));
+    };
+    let target_stem = target_stem.to_string_lossy();
+    for (path, suffix) in sidecars(dir, &source_stem.to_string_lossy(), extensions)? {
+        let destination = target.with_file_name(format!("{target_stem}{suffix}"));
+        if destination.exists() {
+            tracing::warn!(source = %path.display(), destination = %destination.display(), "skipped sidecar because the destination already exists");
+            skipped.push(destination);
+            continue;
+        }
+        check_path(&destination)?;
+        place(&path, &destination, use_hardlinks)?;
+        placed.push(destination);
+    }
+    Ok((placed, skipped))
+}
+
 /// Removes the previous managed file of a profile after its replacement is
-/// recorded. Other profiles and unmanaged files are left alone.
+/// recorded, with the sidecar files the importer placed for it (kept in the
+/// import history). Other profiles and files a user added are left alone.
 async fn remove_replaced(
     db: &DatabaseConnection,
     root: &str,
     folder_name: &str,
     old: &db::entities::movie_files::Model,
+    keep: &[PathBuf],
 ) {
     let path = Path::new(root).join(folder_name).join(&old.relative_path);
     let removal = path.clone();
-    match tokio::task::spawn_blocking(move || std::fs::remove_file(&removal)).await {
+    let mut owned: Vec<String> = Vec::new();
+    {
+        let movie_id = old.movie_id;
+        match db::history::imported(db, movie_id).await {
+            Ok(entries) => {
+                for entry in entries {
+                    let Ok(data) = serde_json::from_str::<serde_json::Value>(&entry.data) else {
+                        continue;
+                    };
+                    if data["relativePath"].as_str() != Some(old.relative_path.as_str()) {
+                        continue;
+                    }
+                    owned.extend(
+                        data["sidecars"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|name| name.as_str().map(str::to_owned)),
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!(movie = movie_id, %error, "could not read the import history");
+            }
+        }
+    }
+    let keep = keep.to_vec();
+    let removed = tokio::task::spawn_blocking(move || {
+        match std::fs::remove_file(&removal) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(ImportError::Io(error)),
+        }
+        let Some(dir) = removal.parent() else {
+            return Ok(());
+        };
+        for name in owned {
+            let sidecar = dir.join(name);
+            if keep.contains(&sidecar) {
+                continue;
+            }
+            match std::fs::remove_file(&sidecar) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(ImportError::Io(error)),
+            }
+        }
+        Ok(())
+    })
+    .await;
+    match removed {
         Ok(Ok(())) => {}
-        Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {}
         Ok(Err(error)) => {
             tracing::warn!(path = %path.display(), %error, "could not remove the replaced file");
             return;
@@ -1177,7 +1364,167 @@ mod tests {
             naming: NamingConfig::default(),
             use_hardlinks: true,
             skip_free_space: true,
+            extra_file_extensions: parse_extensions("srt,ass,ssa,sub,idx"),
         }
+    }
+
+    #[test]
+    fn extensions_are_normalized() {
+        assert_eq!(parse_extensions(" SRT, .ass,,srt "), ["srt", "ass"]);
+    }
+
+    #[test]
+    fn a_sidecar_without_a_language_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("Movie.2020.1080p.mkv"), b"movie").unwrap();
+        fs::write(dir.path().join("Movie.2020.1080p.srt"), b"plain").unwrap();
+        fs::write(dir.path().join("Movie.2020.1080p.en.srt"), b"english").unwrap();
+        fs::write(dir.path().join("Movie.2020.1080p.nfo"), b"info").unwrap();
+        let extensions = parse_extensions("srt,ass,ssa,sub,idx");
+
+        let mut suffixes: Vec<String> = sidecars(dir.path(), "Movie.2020.1080p", &extensions)
+            .unwrap()
+            .into_iter()
+            .map(|(_, suffix)| suffix)
+            .collect();
+        suffixes.sort();
+        assert_eq!(suffixes, [".en.srt", ".srt"]);
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn sidecar_fixture(downloads: &Path) -> PathBuf {
+        let source = downloads.join("The.Matrix.1999.1080p.BluRay.mkv");
+        fs::write(&source, b"movie").unwrap();
+        fs::write(
+            downloads.join("The.Matrix.1999.1080p.BluRay.en.srt"),
+            b"english",
+        )
+        .unwrap();
+        fs::write(downloads.join("The.Matrix.1999.1080p.BluRay.nfo"), b"info").unwrap();
+        fs::create_dir(downloads.join("Subs")).unwrap();
+        fs::write(
+            downloads
+                .join("Subs")
+                .join("The.Matrix.1999.1080p.BluRay.de.srt"),
+            b"german",
+        )
+        .unwrap();
+        source
+    }
+
+    #[tokio::test]
+    async fn a_sidecar_subtitle_is_imported_with_the_video() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let first = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
+        let source = sidecar_fixture(downloads.path());
+        let download_id = add_download(&db, movie_id, profiles[0], 7, &source).await;
+        let context = context(&db).await;
+
+        import_with(&context, download_id).await.unwrap();
+        let dir = library.path().join("The Matrix (1999)");
+        let video = names(&dir)
+            .into_iter()
+            .find(|name| name.ends_with(".mkv"))
+            .unwrap();
+        assert_eq!(video, "The Matrix (1999) Bluray-1080p.mkv");
+        assert_eq!(
+            names(&dir),
+            [
+                "The Matrix (1999) Bluray-1080p.en.srt",
+                "The Matrix (1999) Bluray-1080p.mkv"
+            ]
+        );
+        assert_eq!(
+            fs::read(dir.join("The Matrix (1999) Bluray-1080p.en.srt")).unwrap(),
+            b"english"
+        );
+        let files = db::movies::files_of(&db, movie_id).await.unwrap();
+        assert_eq!(files.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn no_extension_imports_no_sidecar() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let first = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
+        let source = sidecar_fixture(downloads.path());
+        let download_id = add_download(&db, movie_id, profiles[0], 7, &source).await;
+        let mut context = context(&db).await;
+        context.extra_file_extensions = Vec::new();
+
+        import_with(&context, download_id).await.unwrap();
+        let dir = library.path().join("The Matrix (1999)");
+        assert_eq!(names(&dir), ["The Matrix (1999) Bluray-1080p.mkv"]);
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_removes_the_old_sidecar() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let first = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
+        let old_source = downloads.path().join("The.Matrix.1999.1080p.BluRay.mkv");
+        fs::write(&old_source, b"hd").unwrap();
+        fs::write(
+            downloads.path().join("The.Matrix.1999.1080p.BluRay.en.srt"),
+            b"old",
+        )
+        .unwrap();
+        let new_source = downloads.path().join("The.Matrix.1999.2160p.BluRay.mkv");
+        fs::write(&new_source, b"uhd").unwrap();
+        fs::write(
+            downloads.path().join("The.Matrix.1999.2160p.BluRay.en.srt"),
+            b"new",
+        )
+        .unwrap();
+        let one = add_download(&db, movie_id, profiles[0], 7, &old_source).await;
+        let two = add_download(&db, movie_id, profiles[0], 19, &new_source).await;
+        let context = context(&db).await;
+
+        import_with(&context, one).await.unwrap();
+        let dir = library.path().join("The Matrix (1999)");
+        fs::write(
+            dir.join("The Matrix (1999) Bluray-1080p.fr.srt"),
+            b"hand placed",
+        )
+        .unwrap();
+        import_with(&context, two).await.unwrap();
+        assert_eq!(
+            names(&dir),
+            [
+                "The Matrix (1999) Bluray-1080p.fr.srt",
+                "The Matrix (1999) Bluray-2160p.en.srt",
+                "The Matrix (1999) Bluray-2160p.mkv"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_colliding_sidecar_is_preserved_and_reported() {
+        let downloads = tempfile::tempdir().unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let source = sidecar_fixture(downloads.path());
+        let target = library.path().join("Movie.mkv");
+        let collision = library.path().join("Movie.en.srt");
+        fs::write(&collision, b"foreign").unwrap();
+        let (placed, skipped) = import_sidecars(&source, &target, &["srt".into()], false).unwrap();
+        assert!(placed.is_empty());
+        assert_eq!(skipped, std::slice::from_ref(&collision));
+        assert_eq!(fs::read(collision).unwrap(), b"foreign");
     }
 
     #[tokio::test]
