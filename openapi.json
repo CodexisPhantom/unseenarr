@@ -4299,8 +4299,8 @@
             }
           }
         },
-        "x-owner-only": true,
-        "x-permission": "authenticated"
+        "x-permission": "authenticated",
+        "x-owner-only": true
       }
     },
     "/api/v1/permissions": {
@@ -4841,6 +4841,144 @@
           },
           "502": {
             "description": "The download client refused or failed the delete",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "queue:manage"
+      }
+    },
+    "/api/v1/queue/{id}/match": {
+      "post": {
+        "tags": [
+          "queue"
+        ],
+        "summary": "Points a failed download at another movie and retries the import. Only\n`importFailed` rows can be matched.",
+        "operationId": "match_queue_item",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Download id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MatchQueueItem"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The import ran again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetryResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such download or movie",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The download is not in `importFailed`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "queue:manage"
+      }
+    },
+    "/api/v1/queue/{id}/retry": {
+      "post": {
+        "tags": [
+          "queue"
+        ],
+        "summary": "Retries the import of a download that failed. Only `importFailed` rows can be\nretried; the import runs again and ends in `imported` or `importFailed`.",
+        "operationId": "retry_queue_item",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Download id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The import ran again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetryResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such download",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The download is not in `importFailed`",
             "content": {
               "application/json": {
                 "schema": {
@@ -8913,6 +9051,19 @@
           }
         }
       },
+      "MatchQueueItem": {
+        "type": "object",
+        "required": [
+          "movieId"
+        ],
+        "properties": {
+          "movieId": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Movie the download's files belong to."
+          }
+        }
+      },
       "MatchedCustomFormat": {
         "type": "object",
         "required": [
@@ -10771,6 +10922,13 @@
             "format": "int64",
             "description": "Estimated seconds remaining, or null when unknown."
           },
+          "failureReason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stable code for a failed import: `pathMissing`, `diskFull`,\n`collision`, `noVideo` or `other`. Null unless the import failed."
+          },
           "grabbedAt": {
             "type": "string"
           },
@@ -11116,6 +11274,37 @@
           },
           "tags": {
             "$ref": "#/components/schemas/Counts"
+          }
+        }
+      },
+      "RetryResult": {
+        "type": "object",
+        "description": "What a manual import retry did.",
+        "required": [
+          "id",
+          "state"
+        ],
+        "properties": {
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "failureReason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stable code for a failed import: `pathMissing`, `diskFull`,\n`collision`, `noVideo` or `other`."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "state": {
+            "type": "string",
+            "description": "`imported` or `importFailed`."
           }
         }
       },

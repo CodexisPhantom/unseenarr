@@ -52,6 +52,84 @@ impl fmt::Display for ImportError {
 
 impl std::error::Error for ImportError {}
 
+/// Why an import failed, as a stable code the API and the web UI switch on.
+/// The stored `downloads.error` message stays readable; the code is derived
+/// from it, so a row written before the codes existed still classifies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureReason {
+    PathMissing,
+    DiskFull,
+    Collision,
+    NoVideo,
+    NoMatch,
+    Other,
+}
+
+impl FailureReason {
+    /// Every reason, for the message table and its test.
+    pub const ALL: [Self; 6] = [
+        Self::PathMissing,
+        Self::DiskFull,
+        Self::Collision,
+        Self::NoVideo,
+        Self::NoMatch,
+        Self::Other,
+    ];
+
+    /// Stable machine-readable code.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::PathMissing => "pathMissing",
+            Self::DiskFull => "diskFull",
+            Self::Collision => "collision",
+            Self::NoVideo => "noVideo",
+            Self::NoMatch => "noMatch",
+            Self::Other => "other",
+        }
+    }
+
+    /// Readable message, used when a row carries no stored error.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::PathMissing => "the download's source path is missing",
+            Self::DiskFull => "there is not enough free space to import the download",
+            Self::Collision => "a different file already exists at the target path",
+            Self::NoVideo => "the download holds no movie video file",
+            Self::NoMatch => "no file in the download matched a movie",
+            Self::Other => "the import failed",
+        }
+    }
+
+    /// Classifies a stored `downloads.error` message.
+    pub fn of(error: &str) -> Self {
+        let error = error.to_ascii_lowercase();
+        let has = |needles: &[&str]| needles.iter().any(|needle| error.contains(needle));
+        if error.contains("not enough free space") {
+            Self::DiskFull
+        } else if error.contains("already exists") {
+            Self::Collision
+        } else if error.contains("no match") {
+            Self::NoMatch
+        } else if has(&[
+            "no movie video file",
+            "not a movie video file",
+            "neither a file nor a directory",
+        ]) {
+            Self::NoVideo
+        } else if has(&[
+            "does not exist",
+            "no such file",
+            "cannot find the file",
+            "cannot find the path",
+            "is missing",
+        ]) {
+            Self::PathMissing
+        } else {
+            Self::Other
+        }
+    }
+}
+
 impl From<io::Error> for ImportError {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
@@ -92,6 +170,31 @@ pub struct Outcome {
 pub struct Summary {
     pub imported: usize,
     pub failed: usize,
+}
+
+pub(crate) struct ImportClaim<'a> {
+    state: &'a AppState,
+    id: i32,
+}
+
+impl<'a> ImportClaim<'a> {
+    pub(crate) fn try_new(state: &'a AppState, id: i32) -> Option<Self> {
+        let mut active = state
+            .import_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        active.insert(id).then(|| Self { state, id })
+    }
+}
+
+impl Drop for ImportClaim<'_> {
+    fn drop(&mut self) {
+        self.state
+            .import_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
 }
 
 /// The inputs of one import, with the settings resolved.
@@ -225,10 +328,7 @@ pub async fn run_pending(state: &AppState) -> Summary {
             };
         }
     };
-    let naming = crate::naming_settings::config(state).await.ok();
-    let use_hardlinks = setting(state, USE_HARDLINKS, true).await;
-    let skip_free_space = setting(state, SKIP_FREE_SPACE_CHECK, false).await;
-    let extra_file_extensions = extra_file_extensions(state).await;
+    let plan = Plan::load(state).await;
     let mut summary = Summary {
         imported: 0,
         failed: 0,
@@ -244,6 +344,9 @@ pub async fn run_pending(state: &AppState) -> Summary {
             );
             continue;
         }
+        let Some(_claim) = ImportClaim::try_new(state, row.download.id) else {
+            continue;
+        };
         let library_id = db::root_folders::find(&state.db, row.movie_root_folder_id)
             .await
             .ok()
@@ -270,103 +373,127 @@ pub async fn run_pending(state: &AppState) -> Summary {
             }
         }
 
-        let Some(naming) = naming.clone() else {
-            fail(
-                state,
-                row.download.id,
-                &row.movie_title,
-                "the naming settings could not be read",
-                library_id,
-            )
-            .await;
+        if attempt(state, &plan, &row.download, &row.movie_title, library_id).await {
+            summary.imported += 1;
+        } else {
             summary.failed += 1;
-            continue;
-        };
-        let context = Context {
-            db: &state.db,
-            naming,
-            use_hardlinks,
-            skip_free_space,
-            extra_file_extensions: extra_file_extensions.clone(),
-        };
-        match import_with(&context, row.download.id).await {
-            Ok(outcome) => {
-                let before = "importing".to_owned();
-                match db::downloads::advance(
-                    &state.db,
-                    row.download.id,
-                    unseenarr_core::download::DownloadState::Imported,
-                    None,
-                )
-                .await
-                {
-                    Ok(Some((_, after))) => {
-                        publish_state(state, row.download.id, &before, &after.state, library_id);
-                        crate::notifications::notify(
-                            state,
-                            "imported",
-                            serde_json::json!({
-                                "movieId": outcome.movie_id,
-                                "movieTitle": row.movie_title,
-                                "downloadId": row.download.id,
-                                "releaseTitle": row.download.release_title,
-                                "hardlinked": outcome.hardlinked,
-                            }),
-                        )
-                        .await;
-                    }
-                    Ok(None) => {
-                        tracing::warn!(download = row.download.id, "could not finish import");
-                    }
-                    Err(error) => {
-                        tracing::warn!(download = row.download.id, %error, "could not finish import");
-                    }
-                }
-                match library_id {
-                    Some(library_id) => {
-                        state.publish_movie_changed_in_library(outcome.movie_id, library_id);
-                    }
-                    None => state.publish_movie_changed(outcome.movie_id),
-                }
-                tracing::info!(
-                    download = row.download.id,
-                    movie = outcome.movie_id,
-                    target = ?outcome.target,
-                    hardlinked = outcome.hardlinked,
-                    already = outcome.already,
-                    "download imported"
-                );
-                // The fetch lock may be held by the scheduled fetch, so it
-                // must not hold up the import loop.
-                let state = state.clone();
-                let movie_id = outcome.movie_id;
-                tokio::spawn(async move {
-                    if let Err(error) = crate::subtitles::fetch_movie(&state, movie_id).await {
-                        tracing::warn!(movie = movie_id, %error, "subtitle fetch after import");
-                    }
-                });
-                summary.imported += 1;
-            }
-            Err(error) => {
-                let message = error.to_string();
-                tracing::warn!(
-                    download = row.download.id,
-                    %error,
-                    "download import failed"
-                );
-                fail(
-                    state,
-                    row.download.id,
-                    &row.movie_title,
-                    &message,
-                    library_id,
-                )
-                .await;
-                summary.failed += 1;
-            }
         }
     }
     summary
+}
+
+/// The importer's settings, read once per run.
+pub(crate) struct Plan {
+    naming: Option<NamingConfig>,
+    use_hardlinks: bool,
+    skip_free_space: bool,
+    extra_file_extensions: Vec<String>,
+}
+
+impl Plan {
+    pub(crate) async fn load(state: &AppState) -> Self {
+        Self {
+            naming: crate::naming_settings::config(state).await.ok(),
+            use_hardlinks: setting(state, USE_HARDLINKS, true).await,
+            skip_free_space: setting(state, SKIP_FREE_SPACE_CHECK, false).await,
+            extra_file_extensions: extra_file_extensions(state).await,
+        }
+    }
+}
+
+/// Imports an `Importing` download and records the outcome: `Imported` with its
+/// notifications, or `ImportFailed` with the error. The poll loop and the
+/// manual retry both end here, so a retry lands in the same state.
+pub(crate) async fn attempt(
+    state: &AppState,
+    plan: &Plan,
+    download: &downloads::Model,
+    movie_title: &str,
+    library_id: Option<i32>,
+) -> bool {
+    let Some(naming) = plan.naming.clone() else {
+        fail(
+            state,
+            download.id,
+            movie_title,
+            "the naming settings could not be read",
+            library_id,
+        )
+        .await;
+        return false;
+    };
+    let context = Context {
+        db: &state.db,
+        naming,
+        use_hardlinks: plan.use_hardlinks,
+        skip_free_space: plan.skip_free_space,
+        extra_file_extensions: plan.extra_file_extensions.clone(),
+    };
+    match import_with(&context, download.id).await {
+        Ok(outcome) => {
+            let before = "importing".to_owned();
+            match db::downloads::advance(
+                &state.db,
+                download.id,
+                unseenarr_core::download::DownloadState::Imported,
+                None,
+            )
+            .await
+            {
+                Ok(Some((_, after))) => {
+                    publish_state(state, download.id, &before, &after.state, library_id);
+                    crate::notifications::notify(
+                        state,
+                        "imported",
+                        serde_json::json!({
+                            "movieId": outcome.movie_id,
+                            "movieTitle": movie_title,
+                            "downloadId": download.id,
+                            "releaseTitle": download.release_title,
+                            "hardlinked": outcome.hardlinked,
+                        }),
+                    )
+                    .await;
+                }
+                Ok(None) => {
+                    tracing::warn!(download = download.id, "could not finish import");
+                }
+                Err(error) => {
+                    tracing::warn!(download = download.id, %error, "could not finish import");
+                }
+            }
+            match library_id {
+                Some(library_id) => {
+                    state.publish_movie_changed_in_library(outcome.movie_id, library_id);
+                }
+                None => state.publish_movie_changed(outcome.movie_id),
+            }
+            tracing::info!(
+                download = download.id,
+                movie = outcome.movie_id,
+                target = ?outcome.target,
+                hardlinked = outcome.hardlinked,
+                already = outcome.already,
+                "download imported"
+            );
+            // The fetch lock may be held by the scheduled fetch, so it
+            // must not hold up the import loop.
+            let state = state.clone();
+            let movie_id = outcome.movie_id;
+            tokio::spawn(async move {
+                if let Err(error) = crate::subtitles::fetch_movie(&state, movie_id).await {
+                    tracing::warn!(movie = movie_id, %error, "subtitle fetch after import");
+                }
+            });
+            true
+        }
+        Err(error) => {
+            let message = error.to_string();
+            tracing::warn!(download = download.id, %error, "download import failed");
+            fail(state, download.id, movie_title, &message, library_id).await;
+            false
+        }
+    }
 }
 
 async fn fail(
@@ -926,6 +1053,12 @@ pub fn check_free_space(movie_dir: &Path, size: u64) -> Result<(), ImportError> 
 /// Finds the largest non-sample video file of a completed download.
 pub fn find_source_video(content: &Path) -> Result<PathBuf, ImportError> {
     let metadata = std::fs::metadata(content).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            return ImportError::NotFound(format!(
+                "the source {} does not exist",
+                content.display()
+            ));
+        }
         ImportError::Io(io::Error::new(
             error.kind(),
             format!("{}: {error}", content.display()),

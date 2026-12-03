@@ -1190,6 +1190,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/queue/{id}/match": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Points a failed download at another movie and retries the import. Only
+         *     `importFailed` rows can be matched.
+         */
+        post: operations["match_queue_item"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/queue/{id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Retries the import of a download that failed. Only `importFailed` rows can be
+         *     retried; the import runs again and ends in `imported` or `importFailed`.
+         */
+        post: operations["retry_queue_item"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/releases/grab": {
         parameters: {
             query?: never;
@@ -2853,6 +2893,10 @@ export interface components {
             name?: string | null;
             upgradeAllowed?: boolean | null;
         };
+        MatchQueueItem: {
+            /** Format: int32 */
+            movieId: number;
+        };
         QueueItem: {
             /** Format: int32 */
             customFormatScore: number;
@@ -2865,6 +2909,11 @@ export interface components {
              * @description Estimated seconds remaining, or null when unknown.
              */
             eta?: number | null;
+            /**
+             * @description Stable code for a failed import: `pathMissing`, `diskFull`,
+             *     `collision`, `noVideo` or `other`. Null unless the import failed.
+             */
+            failureReason?: string | null;
             grabbedAt: string;
             /** Format: int32 */
             id: number;
@@ -2891,6 +2940,18 @@ export interface components {
              */
             speed: number;
             /** @description `queued`, `downloading`, `paused`, `completed`, `importing`, `importFailed`. */
+            state: string;
+        };
+        RetryResult: {
+            error?: string | null;
+            /**
+             * @description Stable code for a failed import: `pathMissing`, `diskFull`,
+             *     `collision`, `noVideo` or `other`.
+             */
+            failureReason?: string | null;
+            /** Format: int32 */
+            id: number;
+            /** @description `imported` or `importFailed`. */
             state: string;
         };
         /** @description Custom format in Radarr's import/export JSON shape (without database ids). */
@@ -7102,6 +7163,110 @@ export interface operations {
             };
             /** @description Permission denied */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    match_queue_item: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Download id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MatchQueueItem"];
+            };
+        };
+        responses: {
+            /** @description The import ran again */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RetryResult"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such download or movie */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The download is not in `importFailed` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    retry_queue_item: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Download id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The import ran again */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RetryResult"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such download */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The download is not in `importFailed` */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
