@@ -4299,8 +4299,8 @@
             }
           }
         },
-        "x-owner-only": true,
-        "x-permission": "authenticated"
+        "x-permission": "authenticated",
+        "x-owner-only": true
       }
     },
     "/api/v1/permissions": {
@@ -4841,6 +4841,144 @@
           },
           "502": {
             "description": "The download client refused or failed the delete",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "queue:manage"
+      }
+    },
+    "/api/v1/queue/{id}/match": {
+      "post": {
+        "tags": [
+          "queue"
+        ],
+        "summary": "Points a failed download at another movie and retries the import. Only\n`importFailed` rows can be matched.",
+        "operationId": "match_queue_item",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Download id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MatchQueueItem"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The import ran again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetryResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such download or movie",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The download is not in `importFailed`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "queue:manage"
+      }
+    },
+    "/api/v1/queue/{id}/retry": {
+      "post": {
+        "tags": [
+          "queue"
+        ],
+        "summary": "Retries the import of a download that failed. Only `importFailed` rows can be\nretried; the import runs again and ends in `imported` or `importFailed`.",
+        "operationId": "retry_queue_item",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Download id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The import ran again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetryResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such download",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The download is not in `importFailed`",
             "content": {
               "application/json": {
                 "schema": {
@@ -6106,6 +6244,98 @@
           },
           "502": {
             "description": "The request through the proxy failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      }
+    },
+    "/api/v1/settings/recycle-bin": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "The recycle bin settings.",
+        "operationId": "get_recycle_bin",
+        "responses": {
+          "200": {
+            "description": "The settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecycleBinSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:read"
+      },
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Changes the recycle bin settings.",
+        "operationId": "update_recycle_bin",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecycleBinPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The settings after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecycleBinSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The environment sets this setting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
             "content": {
               "application/json": {
                 "schema": {
@@ -8373,9 +8603,14 @@
         "required": [
           "useHardlinks",
           "skipFreeSpaceCheck",
+          "extraFileExtensions",
           "overridden"
         ],
         "properties": {
+          "extraFileExtensions": {
+            "type": "string",
+            "description": "Comma separated extensions of the files imported next to a video\n(`srt,ass`). Empty: no sidecar file is imported."
+          },
           "filesystemWarning": {
             "type": [
               "string",
@@ -8404,6 +8639,13 @@
         "type": "object",
         "description": "A field that is absent keeps the stored value.",
         "properties": {
+          "extraFileExtensions": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Comma separated extensions of the files imported next to a video\n(`srt,ass`). Empty: no sidecar file is imported."
+          },
           "skipFreeSpaceCheck": {
             "type": [
               "boolean",
@@ -8898,6 +9140,19 @@
             "format": "int32",
             "description": "Configured log retention window in days (`logs.retention_days`).",
             "minimum": 0
+          }
+        }
+      },
+      "MatchQueueItem": {
+        "type": "object",
+        "required": [
+          "movieId"
+        ],
+        "properties": {
+          "movieId": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Movie the download's files belong to."
           }
         }
       },
@@ -10759,6 +11014,13 @@
             "format": "int64",
             "description": "Estimated seconds remaining, or null when unknown."
           },
+          "failureReason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stable code for a failed import: `pathMissing`, `diskFull`,\n`collision`, `noVideo` or `other`. Null unless the import failed."
+          },
           "grabbedAt": {
             "type": "string"
           },
@@ -10829,6 +11091,68 @@
             "items": {
               "$ref": "#/components/schemas/CustomFormatSpecification"
             }
+          }
+        }
+      },
+      "RecycleBinPatch": {
+        "type": "object",
+        "description": "A field that is absent keeps the stored value.",
+        "properties": {
+          "cleanupIntervalHours": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How often the cleanup task runs, in hours."
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The recycle bin folder. Empty turns the bin off."
+          },
+          "retentionDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How long a discarded file is kept, in days."
+          }
+        }
+      },
+      "RecycleBinSettings": {
+        "type": "object",
+        "description": "The recycle bin settings.",
+        "required": [
+          "path",
+          "retentionDays",
+          "cleanupIntervalHours",
+          "overridden"
+        ],
+        "properties": {
+          "cleanupIntervalHours": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How often the cleanup task runs, in hours."
+          },
+          "overridden": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Fields set by an environment variable (`UNSEENARR_SETTING_...`). They are\nread-only: a change is refused with 409 `setting_overridden`."
+          },
+          "path": {
+            "type": "string",
+            "description": "The recycle bin folder. Empty means off: files are deleted as before."
+          },
+          "retentionDays": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How long a discarded file is kept, in days."
           }
         }
       },
@@ -11104,6 +11428,37 @@
           },
           "tags": {
             "$ref": "#/components/schemas/Counts"
+          }
+        }
+      },
+      "RetryResult": {
+        "type": "object",
+        "description": "What a manual import retry did.",
+        "required": [
+          "id",
+          "state"
+        ],
+        "properties": {
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "failureReason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stable code for a failed import: `pathMissing`, `diskFull`,\n`collision`, `noVideo` or `other`."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "state": {
+            "type": "string",
+            "description": "`imported` or `importFailed`."
           }
         }
       },
