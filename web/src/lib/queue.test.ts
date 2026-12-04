@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
 	downloadBadgeLabel,
 	downloadsForMovie,
+	failureReasonLabel,
 	formatEta,
 	formatSpeed,
 	patchQueueProgress,
@@ -10,6 +11,23 @@ import {
 	stateLabel,
 	type QueueItem
 } from './queue.js';
+
+describe('failureReasonLabel', () => {
+	it('names every reason code', () => {
+		for (const reason of ['pathMissing', 'diskFull', 'collision', 'noVideo', 'noMatch', 'other']) {
+			expect(failureReasonLabel(reason)).toBeTruthy();
+		}
+	});
+
+	it('falls back to the generic text for an unknown code', () => {
+		expect(failureReasonLabel('somethingElse')).toBe('The import failed');
+	});
+
+	it('returns null when the download carries no reason', () => {
+		expect(failureReasonLabel(null)).toBeNull();
+		expect(failureReasonLabel(undefined)).toBeNull();
+	});
+});
 
 function sampleItem(overrides: Partial<QueueItem> = {}): QueueItem {
 	return {
