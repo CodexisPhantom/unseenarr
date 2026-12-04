@@ -43,7 +43,7 @@ url = "2"
 utoipa = "6"
 utoipa-axum = "0.3"
 wiremock = "0.6"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 # The auth library is generic over our schema, so its code is compiled into
 # `api`. With debug information the rlib passes 4 GB, which the MSVC linker
