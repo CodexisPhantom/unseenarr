@@ -42,7 +42,9 @@
 		queryFn: async () => {
 			const { data, error } = await api.GET('/api/v1/trash-guides');
 			if (!data) throw new Error(error?.detail ?? 'The guides could not be loaded.');
-			return data;
+			// openapi.json reuses the duplicate operationId "list", so the generated
+			// type for this path is TaskStatus[] instead of GuideItem[].
+			return data as unknown as GuideItem[];
 		}
 	}));
 
