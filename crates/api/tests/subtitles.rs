@@ -821,10 +821,20 @@ async fn an_imported_movie_gets_a_subtitle_in_each_wanted_language() {
         .strip_suffix(".mkv")
         .expect("the video keeps its extension")
         .to_owned();
-    let (status, reply) = lib
-        .app
-        .owner(Method::GET, &format!("/api/v1/movies/{id}/subtitles"), None)
-        .await;
+    // The download request arrives before its subtitle is recorded: wait for
+    // both rows.
+    let mut attempts = 0;
+    let (status, reply) = loop {
+        let (status, reply) = lib
+            .app
+            .owner(Method::GET, &format!("/api/v1/movies/{id}/subtitles"), None)
+            .await;
+        attempts += 1;
+        if listed(&reply).len() >= 2 || attempts >= 500 {
+            break (status, reply);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(
         listed(&reply),

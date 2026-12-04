@@ -417,7 +417,7 @@ async fn sabnzbd_history_resolves_finished_jobs() {
         .and(query_param("mode", "history"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "history": {
-                "noofslots": 2,
+                "noofslots": 3,
                 "slots": [
                     {
                         "nzo_id": "SABnzbd_nzo_done",
@@ -439,6 +439,16 @@ async fn sabnzbd_history_resolves_finished_jobs() {
                         "path": "",
                         "fail_message": "Unpacking failed",
                     },
+                    {
+                        "nzo_id": "SABnzbd_nzo_repair",
+                        "name": "Movie.2022",
+                        "category": CATEGORY,
+                        "status": "Repairing",
+                        "bytes": 1000,
+                        "storage": "/downloads/repair",
+                        "path": "/downloads/repair",
+                        "fail_message": "",
+                    },
                 ],
             },
         })))
@@ -453,6 +463,14 @@ async fn sabnzbd_history_resolves_finished_jobs() {
     let bad = app
         .download(movie_id, Some(client_id), "SABnzbd_nzo_bad", "downloading")
         .await;
+    let repair = app
+        .download(
+            movie_id,
+            Some(client_id),
+            "SABnzbd_nzo_repair",
+            "downloading",
+        )
+        .await;
 
     let mut poller = Poller::new();
     poller.poll(&app.state, 1000, 2).await.unwrap();
@@ -462,4 +480,15 @@ async fn sabnzbd_history_resolves_finished_jobs() {
     let (state, error, _) = app.state_of(bad).await;
     assert_eq!(state, "failed");
     assert!(error.unwrap().contains("Unpacking failed"));
+    // Post-processing is in progress, not a vanished job.
+    let (state, error, _) = app.state_of(repair).await;
+    assert_eq!(state, "downloading");
+    assert_eq!(error, None);
+
+    let blocked = db::downloads::list_blocklist_for_movie(&app.state.db, movie_id)
+        .await
+        .unwrap();
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0].release_title, "The.Matrix.1999.1080p.BluRay");
+    assert_eq!(blocked[0].reason, "Unpacking failed");
 }

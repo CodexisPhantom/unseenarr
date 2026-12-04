@@ -35,6 +35,7 @@ mod quality_definitions;
 mod queue;
 pub mod radarr;
 mod radarr_movies;
+mod recycle_bin;
 mod releases;
 mod roles;
 mod root_folders;
@@ -98,6 +99,8 @@ pub struct AppState {
     pub search_cache: unseenarr_core::search::SearchCache,
     /// Serializes grabs per movie profile, so one profile gets one download.
     pub(crate) grabs: grab::ProfileLocks,
+    /// Download ids currently being imported by either the poll loop or a manual retry.
+    pub(crate) import_in_flight: Arc<std::sync::Mutex<std::collections::HashSet<i32>>>,
     /// The import sources whose import is running.
     pub(crate) import_runs: import_sources::RunSet,
     /// UTC ISO 8601 timestamp recorded when the server state was created.
@@ -326,6 +329,7 @@ impl AppState {
             backups_dir: std::env::temp_dir().join("unseenarr-backups-default"),
             search_cache: unseenarr_core::search::SearchCache::new(),
             grabs: grab::ProfileLocks::default(),
+            import_in_flight: Arc::default(),
             import_runs: import_sources::RunSet::default(),
             started_at: db::now(),
             scheduler: None,
@@ -588,6 +592,14 @@ pub fn routes() -> ApiRouter {
             Permission::SettingsManage,
             routes!(import_settings::update_import),
         )
+        .require(
+            Permission::SettingsRead,
+            routes!(recycle_bin::get_recycle_bin),
+        )
+        .require(
+            Permission::SettingsManage,
+            routes!(recycle_bin::update_recycle_bin),
+        )
         .require(Permission::SettingsRead, routes!(backups::get_settings))
         .require(
             Permission::SettingsManage,
@@ -666,7 +678,11 @@ pub fn routes() -> ApiRouter {
             ),
         )
         .require(Permission::QueueRead, routes!(queue::list_queue))
-        .require(Permission::QueueManage, routes!(queue::remove_queue_item))
+        .require(
+            Permission::QueueManage,
+            routes!(queue::remove_queue_item, queue::retry_queue_item),
+        )
+        .require(Permission::QueueManage, routes!(queue::match_queue_item))
 }
 
 /// Every Radarr v3 compatibility route, registered once with its permission.

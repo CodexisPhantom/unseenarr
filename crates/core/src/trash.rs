@@ -274,7 +274,10 @@ fn parse_archive_with_budget(bytes: &[u8], budget: u64) -> Result<Vec<Item>, Str
         if entry.is_dir() {
             continue;
         }
-        let name = entry.name().replace('\\', "/");
+        let name = entry
+            .name()
+            .map_err(|e| format!("invalid guide archive: {e}"))?
+            .replace('\\', "/");
         // The first path component is the archive root.
         let Some((_, relative)) = name.split_once('/') else {
             continue;
