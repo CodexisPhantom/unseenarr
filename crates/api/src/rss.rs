@@ -307,6 +307,7 @@ async fn grab_movie(
         size_limits: &input.size_limits,
         custom_formats: &input.scored_formats,
         existing: input.existing,
+        blocklisted: &input.blocklisted,
         protocol_preference: ProtocolPreference::None,
         retention_days: None,
         now: Some(now),
