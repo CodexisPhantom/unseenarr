@@ -58,6 +58,9 @@ Settings. A missing row means the default below.
 | `import.use_hardlinks` | `true` | `settings:manage` |
 | `import.skip_free_space_check` | `false` | `settings:manage` |
 | `import.extra_file_extensions` | `srt,ass,ssa,sub,idx` | `settings:manage` |
+| `recycle_bin.path` | none (off); an absolute folder; empty turns the bin off | `settings:manage` |
+| `recycle_bin.retention_days` | `7`; expired files are permanently deleted | `settings:manage` |
+| `tasks.recycle_bin_cleanup_interval_hours` | `24` | `settings:manage` |
 | `proxy.url` | none (secret when it holds credentials) | `settings:manage` |
 | `proxy.bypass_local` | `true` | `settings:manage` |
 | `trash.sync_interval_hours` | `24` | `settings:manage` |

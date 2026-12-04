@@ -2,7 +2,7 @@
 
 use axum::Json;
 use axum::extract::State;
-use db::settings::set_bool;
+use db::settings::{set_bool, set_string};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -10,7 +10,10 @@ use crate::AppState;
 use crate::access::{Require, SettingsManage, SettingsRead};
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
 use crate::error::Problem;
-use crate::importer::{SKIP_FREE_SPACE_CHECK, USE_HARDLINKS, filesystem_warning, setting};
+use crate::importer::{
+    EXTRA_FILE_EXTENSIONS, SKIP_FREE_SPACE_CHECK, USE_HARDLINKS, extra_file_extensions,
+    filesystem_warning, parse_extensions, setting,
+};
 
 /// A field that is absent keeps the stored value.
 #[derive(Deserialize, ToSchema)]
@@ -20,6 +23,9 @@ pub struct ImportSettingsPatch {
     use_hardlinks: Option<bool>,
     /// On: an import no longer refuses when the disk looks full.
     skip_free_space_check: Option<bool>,
+    /// Comma separated extensions of the files imported next to a video
+    /// (`srt,ass`). Empty: no sidecar file is imported.
+    extra_file_extensions: Option<String>,
 }
 
 /// The import settings.
@@ -31,6 +37,9 @@ pub struct ImportSettings {
     use_hardlinks: bool,
     /// On: an import no longer refuses when the disk looks full.
     skip_free_space_check: bool,
+    /// Comma separated extensions of the files imported next to a video
+    /// (`srt,ass`). Empty: no sidecar file is imported.
+    extra_file_extensions: String,
     /// A download client and a root folder on different filesystems, where
     /// hardlinks are impossible. None when every pair is compatible.
     filesystem_warning: Option<String>,
@@ -39,9 +48,10 @@ pub struct ImportSettings {
     overridden: Vec<&'static str>,
 }
 
-const FIELDS: [(&str, &str); 2] = [
+const FIELDS: [(&str, &str); 3] = [
     ("useHardlinks", USE_HARDLINKS),
     ("skipFreeSpaceCheck", SKIP_FREE_SPACE_CHECK),
+    ("extraFileExtensions", EXTRA_FILE_EXTENSIONS),
 ];
 
 fn failed(error: impl std::fmt::Display) -> Problem {
@@ -59,6 +69,7 @@ async fn current(state: &AppState) -> Result<ImportSettings, Problem> {
     Ok(ImportSettings {
         use_hardlinks: setting(state, USE_HARDLINKS, true).await,
         skip_free_space_check: setting(state, SKIP_FREE_SPACE_CHECK, false).await,
+        extra_file_extensions: extra_file_extensions(state).await.join(","),
         filesystem_warning: filesystem_warning(state).await,
         overridden: FIELDS
             .iter()
@@ -106,6 +117,7 @@ pub async fn update_import(
     let sent = [
         body.use_hardlinks.is_some(),
         body.skip_free_space_check.is_some(),
+        body.extra_file_extensions.is_some(),
     ];
     for ((_, key), sent) in FIELDS.iter().zip(sent) {
         if sent && state.settings_overrides.contains(key) {
@@ -123,6 +135,15 @@ pub async fn update_import(
             .await
             .map_err(failed)?;
     }
+    if let Some(value) = &body.extra_file_extensions {
+        set_string(
+            db,
+            EXTRA_FILE_EXTENSIONS,
+            &parse_extensions(value).join(","),
+        )
+        .await
+        .map_err(failed)?;
+    }
     let after = current(&state).await?;
 
     let changes = Changes::new()
@@ -131,6 +152,11 @@ pub async fn update_import(
             "skipFreeSpaceCheck",
             before.skip_free_space_check,
             after.skip_free_space_check,
+        )
+        .field(
+            "extraFileExtensions",
+            &before.extra_file_extensions,
+            &after.extra_file_extensions,
         );
     let event = Event::new("setting.updated")
         .target("setting", "import")
