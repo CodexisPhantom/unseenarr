@@ -103,6 +103,28 @@ pub async fn run(state: &AppState) -> Result<SearchSummary, String> {
         ) {
             continue;
         }
+        if item.profile.file_id.is_some() {
+            let input =
+                match crate::releases::scoring_input(state, movie, Some(item.profile.id)).await {
+                    Ok(input) => input,
+                    Err(problem) => {
+                        tracing::warn!(
+                            movie_id = movie.model.id,
+                            movie_profile_id = item.profile.id,
+                            detail = %problem.title,
+                            "missing search could not score the existing file"
+                        );
+                        continue;
+                    }
+                };
+            if !unseenarr_core::scoring::wants_file(
+                &input.profile,
+                input.upgrade_allowed,
+                input.existing,
+            ) {
+                continue;
+            }
+        }
         let Some(_guard) = InFlightGuard::claim(item.profile.id) else {
             continue;
         };
