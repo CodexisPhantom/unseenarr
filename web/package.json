@@ -27,7 +27,7 @@
 		"@sveltejs/vite-plugin-svelte": "^7.3.2",
 		"@tailwindcss/vite": "^4.3.5",
 		"@tanstack/svelte-query": "^6.4.7",
-		"@types/node": "^26.6.6",
+		"@types/node": "^26.6.11",
 		"@vitest/coverage-v8": "^4.1.12",
 		"better-auth": "1.7.29",
 		"bits-ui": "^2.22.0",
