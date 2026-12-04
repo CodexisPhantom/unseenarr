@@ -1,0 +1,583 @@
+//! The recycle bin (docs/09-filesystem.md): replaced and deleted files are
+//! moved into a folder instead of being erased.
+//!
+//! Each discard lands in `<bin>/<UTC timestamp>/<relative path>`. The cleanup
+//! task reads the timestamp back from the directory name, so the bin needs no
+//! index and no database row.
+
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+use axum::Json;
+use axum::extract::State;
+use chrono::{DateTime, Duration, NaiveDateTime, Utc};
+use db::settings::{set_i64, set_string};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+use crate::AppState;
+use crate::access::{Require, SettingsManage, SettingsRead};
+use crate::audit::{Actor, Changes, ClientIp, Event, record};
+use crate::error::Problem;
+
+/// The folder discarded files go to. Empty means off.
+pub const PATH_KEY: &str = "recycle_bin.path";
+/// How long a discarded file is kept, in days.
+pub const RETENTION_KEY: &str = "recycle_bin.retention_days";
+/// Default retention, in days.
+pub const DEFAULT_RETENTION_DAYS: i64 = 7;
+/// Setting for the cleanup interval (`docs/10-configuration.md`).
+pub const CLEANUP_INTERVAL_KEY: &str = "tasks.recycle_bin_cleanup_interval_hours";
+/// Default cleanup interval, in hours.
+pub const DEFAULT_CLEANUP_HOURS: i64 = 24;
+/// The name of the cleanup task.
+pub const CLEANUP_TASK: &str = "recycle_bin.cleanup";
+
+const STAMP_FORMAT: &str = "%Y%m%dT%H%M%SZ";
+
+/// Reads a setting, the environment override first.
+async fn text(state: &AppState, key: &str) -> Option<String> {
+    let value = match state.settings_overrides.get(key) {
+        Some(raw) => Some(raw.expose().to_owned()),
+        None => db::settings::get_string(&state.db, key)
+            .await
+            .ok()
+            .flatten(),
+    };
+    value.filter(|value| !value.trim().is_empty())
+}
+
+async fn number(state: &AppState, key: &str, default: i64) -> i64 {
+    let value = match state.settings_overrides.get(key) {
+        Some(raw) => raw.expose().trim().parse::<i64>().ok(),
+        None => db::settings::get_i64(&state.db, key).await.ok().flatten(),
+    };
+    value.unwrap_or(default)
+}
+
+/// The configured recycle bin folder, or `None` when the bin is off.
+pub async fn path(state: &AppState) -> Option<PathBuf> {
+    let configured = text(state, PATH_KEY).await?;
+    let trimmed = configured.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+/// The configured retention, in days.
+pub async fn retention_days(state: &AppState) -> i64 {
+    number(state, RETENTION_KEY, DEFAULT_RETENTION_DAYS)
+        .await
+        .max(0)
+}
+
+/// Removes a file or folder, counting an already missing path as removed.
+fn remove(source: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(source) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(source),
+        Ok(_) => std::fs::remove_file(source),
+    }
+}
+
+/// Where the entry goes inside the bin, keeping only normal components so a
+/// stored relative path cannot climb out of the bin folder.
+fn relative_target(relative: &str, source: &Path) -> PathBuf {
+    let mut target = PathBuf::new();
+    for component in Path::new(relative).components() {
+        if let Component::Normal(part) = component {
+            target.push(part);
+        }
+    }
+    if target.as_os_str().is_empty() {
+        target = source
+            .file_name()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("file"));
+    }
+    target
+}
+
+/// Moves `source` into `bin` under a timestamp directory. A cross-device
+/// rename falls back to copy and remove for a file; a folder cannot be copied
+/// this way, so the error is returned and the source stays in place.
+pub(crate) fn move_into(
+    bin: &Path,
+    source: &Path,
+    relative: &str,
+    now: DateTime<Utc>,
+) -> io::Result<()> {
+    std::fs::create_dir_all(bin)?;
+    let stamp = now.format(STAMP_FORMAT).to_string();
+    let mut stamp_dir = bin.join(&stamp);
+    for number in 1u32.. {
+        match std::fs::create_dir(&stamp_dir) {
+            Ok(()) => break,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                stamp_dir = bin.join(format!("{stamp}-{number}"));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let target = stamp_dir.join(relative_target(relative, source));
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::rename(source, &target) {
+        Ok(()) => Ok(()),
+        Err(rename_error) => {
+            if std::fs::symlink_metadata(source).is_ok_and(|meta| meta.is_dir()) {
+                return Err(rename_error);
+            }
+            std::fs::copy(source, &target)?;
+            if let Err(error) = std::fs::remove_file(source) {
+                let _ = std::fs::remove_file(&target);
+                return Err(io::Error::other(format!(
+                    "could not remove source {}: {error}",
+                    source.display()
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Moves a file or folder into the bin, or deletes it when the bin is off.
+pub(crate) fn discard_with(bin: Option<&Path>, source: &Path, relative: &str) -> io::Result<()> {
+    match bin {
+        Some(bin) => move_into(bin, source, relative, Utc::now()),
+        None => remove(source),
+    }
+}
+
+/// Discards a file or folder according to the current settings.
+pub async fn discard(state: &AppState, source: PathBuf, relative: &str) -> io::Result<()> {
+    let bin = path(state).await;
+    if let Some(bin) = &bin {
+        let roots = db::root_folders::list(&state.db)
+            .await
+            .map_err(io::Error::other)?;
+        if roots
+            .iter()
+            .any(|root| paths_overlap(bin, Path::new(&root.path)))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "recycle bin path overlaps a library root folder",
+            ));
+        }
+    }
+    let relative = relative.to_owned();
+    tokio::task::spawn_blocking(move || discard_with(bin.as_deref(), &source, &relative))
+        .await
+        .map_err(|error| io::Error::other(error.to_string()))?
+}
+
+/// Deletes timestamp directories older than `retention_days`. A missing bin
+/// folder counts as nothing to clean.
+pub(crate) fn cleanup_dir(bin: &Path, retention_days: i64, now: DateTime<Utc>) -> io::Result<()> {
+    let entries = match std::fs::read_dir(bin) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+        Ok(entries) => entries,
+    };
+    let cutoff = now - Duration::days(retention_days.max(0));
+    let mut failures = 0;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => {
+                failures += 1;
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let stamp_name = name
+            .split_once('-')
+            .map_or(name.as_ref(), |(stamp, _)| stamp);
+        let Ok(stamp) = NaiveDateTime::parse_from_str(stamp_name, STAMP_FORMAT) else {
+            continue;
+        };
+        if stamp >= cutoff.naive_utc() {
+            continue;
+        }
+        let path = entry.path();
+        if let Err(error) = std::fs::remove_dir_all(&path) {
+            tracing::warn!(path = %path.display(), %error, "could not clean the recycle bin");
+            failures += 1;
+        }
+    }
+    if failures > 0 {
+        return Err(io::Error::other(format!(
+            "could not remove {failures} recycle bin entries"
+        )));
+    }
+    Ok(())
+}
+
+/// Runs one cleanup. Returns the error that stopped it, if one did.
+pub async fn cleanup(state: &AppState) -> Result<(), String> {
+    let Some(bin) = path(state).await else {
+        return Ok(());
+    };
+    let retention = retention_days(state).await;
+    tokio::task::spawn_blocking(move || cleanup_dir(&bin, retention, Utc::now()))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
+}
+
+/// A field that is absent keeps the stored value.
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RecycleBinPatch {
+    /// The recycle bin folder. Empty turns the bin off.
+    path: Option<String>,
+    /// How long a discarded file is kept, in days.
+    retention_days: Option<i64>,
+    /// How often the cleanup task runs, in hours.
+    cleanup_interval_hours: Option<i64>,
+}
+
+/// The recycle bin settings.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RecycleBinSettings {
+    /// The recycle bin folder. Empty means off: files are deleted as before.
+    path: String,
+    /// How long a discarded file is kept, in days.
+    retention_days: i64,
+    /// How often the cleanup task runs, in hours.
+    cleanup_interval_hours: i64,
+    /// Fields set by an environment variable (`UNSEENARR_SETTING_...`). They are
+    /// read-only: a change is refused with 409 `setting_overridden`.
+    overridden: Vec<&'static str>,
+}
+
+const FIELDS: [(&str, &str); 3] = [
+    ("path", PATH_KEY),
+    ("retentionDays", RETENTION_KEY),
+    ("cleanupIntervalHours", CLEANUP_INTERVAL_KEY),
+];
+
+fn failed(error: impl std::fmt::Display) -> Problem {
+    tracing::error!(%error, "recycle bin settings");
+    Problem::internal()
+}
+
+fn overridden(key: &str) -> Problem {
+    let mut problem = Problem::conflict("setting_overridden", "The environment sets this setting");
+    problem.detail = Some(format!("Change {} in the environment instead.", key));
+    problem
+}
+
+async fn current(state: &AppState) -> Result<RecycleBinSettings, Problem> {
+    Ok(RecycleBinSettings {
+        path: text(state, PATH_KEY).await.unwrap_or_default(),
+        retention_days: number(state, RETENTION_KEY, DEFAULT_RETENTION_DAYS).await,
+        cleanup_interval_hours: number(state, CLEANUP_INTERVAL_KEY, DEFAULT_CLEANUP_HOURS).await,
+        overridden: FIELDS
+            .iter()
+            .filter(|(_, key)| state.settings_overrides.contains(key))
+            .map(|(field, _)| *field)
+            .collect(),
+    })
+}
+
+fn check_path(value: &str) -> Result<(), Problem> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    if !Path::new(value).is_absolute() {
+        return Err(Problem::validation(
+            "path",
+            "must be an absolute path or empty",
+        ));
+    }
+    Ok(())
+}
+
+fn paths_overlap(left: &Path, right: &Path) -> bool {
+    let normalize = |path: &Path| {
+        // Resolve the deepest existing ancestor so a bin that does not exist
+        // yet compares in the same form as an existing root folder.
+        let mut tail = Vec::new();
+        let mut base = path;
+        let mut resolved = loop {
+            if let Ok(found) = std::fs::canonicalize(base) {
+                break found;
+            }
+            match (base.parent(), base.file_name()) {
+                (Some(parent), Some(name)) => {
+                    tail.push(name.to_owned());
+                    base = parent;
+                }
+                _ => break path.to_path_buf(),
+            }
+        };
+        resolved.extend(tail.iter().rev());
+        resolved
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+            .collect::<Vec<_>>()
+    };
+    let left = normalize(left);
+    let right = normalize(right);
+    left.starts_with(&right) || right.starts_with(&left)
+}
+
+async fn check_root_overlap(state: &AppState, value: &str) -> Result<(), Problem> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    let roots = db::root_folders::list(&state.db).await.map_err(failed)?;
+    if roots
+        .iter()
+        .any(|root| paths_overlap(Path::new(value), Path::new(&root.path)))
+    {
+        return Err(Problem::validation(
+            "path",
+            "must not overlap a library root folder",
+        ));
+    }
+    Ok(())
+}
+
+fn check_range(field: &str, value: i64, low: i64, high: i64) -> Result<(), Problem> {
+    if !(low..=high).contains(&value) {
+        return Err(Problem::validation(
+            field,
+            &format!("must be between {low} and {high}"),
+        ));
+    }
+    Ok(())
+}
+
+/// The recycle bin settings.
+#[utoipa::path(
+    get,
+    path = "/api/v1/settings/recycle-bin",
+    tag = "settings",
+    responses(
+        (status = 200, description = "The settings", body = RecycleBinSettings),
+        (status = 403, description = "Permission denied", body = Problem),
+    )
+)]
+pub async fn get_recycle_bin(
+    _: Require<SettingsRead>,
+    State(state): State<AppState>,
+) -> Result<Json<RecycleBinSettings>, Problem> {
+    current(&state).await.map(Json)
+}
+
+/// Changes the recycle bin settings.
+#[utoipa::path(
+    put,
+    path = "/api/v1/settings/recycle-bin",
+    tag = "settings",
+    request_body = RecycleBinPatch,
+    responses(
+        (status = 200, description = "The settings after the change", body = RecycleBinSettings),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 409, description = "The environment sets this setting", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
+    )
+)]
+pub async fn update_recycle_bin(
+    caller: Require<SettingsManage>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Json(body): Json<RecycleBinPatch>,
+) -> Result<Json<RecycleBinSettings>, Problem> {
+    let sent = [
+        body.path.is_some(),
+        body.retention_days.is_some(),
+        body.cleanup_interval_hours.is_some(),
+    ];
+    for ((_, key), sent) in FIELDS.iter().zip(sent) {
+        if sent && state.settings_overrides.contains(key) {
+            return Err(overridden(key));
+        }
+    }
+
+    let path = body.path.as_deref().map(str::trim).map(str::to_owned);
+    if let Some(value) = &path {
+        check_path(value)?;
+        check_root_overlap(&state, value).await?;
+    }
+    if let Some(value) = body.retention_days {
+        check_range("retentionDays", value, 1, 3650)?;
+    }
+    if let Some(value) = body.cleanup_interval_hours {
+        check_range("cleanupIntervalHours", value, 1, 8760)?;
+    }
+
+    let before = current(&state).await?;
+    let db = &state.db;
+    if let Some(value) = &path {
+        set_string(db, PATH_KEY, value).await.map_err(failed)?;
+    }
+    if let Some(value) = body.retention_days {
+        set_i64(db, RETENTION_KEY, value).await.map_err(failed)?;
+    }
+    if let Some(value) = body.cleanup_interval_hours {
+        set_i64(db, CLEANUP_INTERVAL_KEY, value)
+            .await
+            .map_err(failed)?;
+    }
+    let after = current(&state).await?;
+
+    let changes = Changes::new()
+        .field("path", before.path.clone(), after.path.clone())
+        .field("retentionDays", before.retention_days, after.retention_days)
+        .field(
+            "cleanupIntervalHours",
+            before.cleanup_interval_hours,
+            after.cleanup_interval_hours,
+        );
+    let event = Event::new("setting.updated")
+        .target("setting", "recycle_bin")
+        .data(changes.into_data());
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    Ok(Json(after))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn without_a_bin_the_file_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("movie.mkv");
+        std::fs::write(&source, b"movie").unwrap();
+        discard_with(None, &source, "Movie/movie.mkv").unwrap();
+        assert!(!source.exists());
+        let before = dir.path().join("gone.mkv");
+        discard_with(None, &before, "Movie/gone.mkv").unwrap();
+    }
+
+    #[test]
+    fn a_discarded_file_lands_under_a_timestamp_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let source = dir.path().join("movie.mkv");
+        std::fs::write(&source, b"movie").unwrap();
+        discard_with(Some(&bin), &source, "The Movie (2020)/movie.mkv").unwrap();
+        assert!(!source.exists());
+        let stamps: Vec<_> = std::fs::read_dir(&bin)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(stamps.len(), 1);
+        let target = stamps[0].path().join("The Movie (2020)").join("movie.mkv");
+        assert_eq!(std::fs::read(&target).unwrap(), b"movie");
+    }
+
+    #[test]
+    fn concurrent_discards_reserve_distinct_timestamp_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let now = Utc::now();
+        let handles: Vec<_> = (0..2)
+            .map(|n| {
+                let bin = bin.clone();
+                let dir = dir.path().to_path_buf();
+                std::thread::spawn(move || {
+                    let source = dir.join(format!("source-{n}"));
+                    std::fs::write(&source, [n as u8]).unwrap();
+                    move_into(&bin, &source, "Movie/movie.mkv", now).unwrap();
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let count = std::fs::read_dir(bin)
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|entry| entry.path().join("Movie/movie.mkv").exists())
+            .count();
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn overlapping_paths_are_rejected_and_siblings_are_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(paths_overlap(&root.join("bin"), &root));
+        assert!(paths_overlap(&root, &root));
+        assert!(paths_overlap(root.parent().unwrap(), &root));
+        assert!(!paths_overlap(&dir.path().join("other"), &root));
+    }
+
+    #[test]
+    fn cleanup_reports_entries_that_could_not_be_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = (Utc::now() - Duration::days(9))
+            .format(STAMP_FORMAT)
+            .to_string();
+        std::fs::write(dir.path().join(old), b"not a directory").unwrap();
+        let error = cleanup_dir(dir.path(), 7, Utc::now()).unwrap_err();
+        assert!(error.to_string().contains("could not remove 1"));
+    }
+
+    #[test]
+    fn a_discarded_folder_lands_under_a_timestamp_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let source = dir.path().join("The Movie (2020)");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("movie.mkv"), b"movie").unwrap();
+        discard_with(Some(&bin), &source, "The Movie (2020)").unwrap();
+        assert!(!source.exists());
+        let stamp = std::fs::read_dir(&bin)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(stamp.join("The Movie (2020)/movie.mkv").exists());
+    }
+
+    #[test]
+    fn cleanup_removes_old_directories_and_keeps_new_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let old = now - Duration::days(10);
+        let fresh = now - Duration::days(1);
+        let old_dir = dir.path().join(old.format(STAMP_FORMAT).to_string());
+        let fresh_dir = dir.path().join(fresh.format(STAMP_FORMAT).to_string());
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&fresh_dir).unwrap();
+        std::fs::write(old_dir.join("movie.mkv"), b"old").unwrap();
+        cleanup_dir(dir.path(), 7, now).unwrap();
+        assert!(!old_dir.exists());
+        assert!(fresh_dir.exists());
+    }
+
+    #[test]
+    fn a_missing_bin_is_nothing_to_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        cleanup_dir(&dir.path().join("absent"), 7, Utc::now()).unwrap();
+    }
+
+    #[test]
+    fn a_relative_path_cannot_climb_out_of_the_bin() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("movie.mkv");
+        std::fs::write(&source, b"movie").unwrap();
+        move_into(
+            &dir.path().join("bin"),
+            &source,
+            "../../escape.mkv",
+            Utc::now(),
+        )
+        .unwrap();
+        assert!(!dir.path().join("escape.mkv").exists());
+    }
+}

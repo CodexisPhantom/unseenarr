@@ -3,6 +3,7 @@
 	import { api } from '#lib/api/client.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
+	import { Input } from '#lib/components/ui/input/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
 	import { Switch } from '#lib/components/ui/switch/index.js';
 	import { session } from '#lib/session.svelte.js';
@@ -18,14 +19,15 @@
 		}
 	}));
 
-	let draft = $state({ useHardlinks: true, skipFreeSpaceCheck: false });
+	let draft = $state({ useHardlinks: true, skipFreeSpaceCheck: false, extraFileExtensions: '' });
 	let failure = $state('');
 
 	$effect(() => {
 		if (settings.data) {
 			draft = {
 				useHardlinks: settings.data.useHardlinks,
-				skipFreeSpaceCheck: settings.data.skipFreeSpaceCheck
+				skipFreeSpaceCheck: settings.data.skipFreeSpaceCheck,
+				extraFileExtensions: settings.data.extraFileExtensions
 			};
 		}
 	});
@@ -33,13 +35,18 @@
 	const dirty = $derived(
 		settings.data
 			? draft.useHardlinks !== settings.data.useHardlinks ||
-					draft.skipFreeSpaceCheck !== settings.data.skipFreeSpaceCheck
+					draft.skipFreeSpaceCheck !== settings.data.skipFreeSpaceCheck ||
+					draft.extraFileExtensions !== settings.data.extraFileExtensions
 			: false
 	);
 
 	const queryClient = useQueryClient();
 	const save = createMutation(() => ({
-		mutationFn: async (patch: { useHardlinks?: boolean; skipFreeSpaceCheck?: boolean }) => {
+		mutationFn: async (patch: {
+			useHardlinks?: boolean;
+			skipFreeSpaceCheck?: boolean;
+			extraFileExtensions?: string;
+		}) => {
 			const { error } = await api.PUT('/api/v1/settings/import', { body: patch });
 			if (error) throw new Error(error.detail ?? error.title);
 		},
@@ -93,6 +100,22 @@
 				{#if current.overridden.includes('skipFreeSpaceCheck')}
 					<Badge variant="secondary">Set by an environment variable</Badge>
 				{/if}
+			</div>
+			<div class="grid gap-1.5">
+				<div class="flex items-center gap-2">
+					<Label for="import-extra-file-extensions">Subtitle extensions</Label>
+					{#if current.overridden.includes('extraFileExtensions')}
+						<Badge variant="secondary">Set by an environment variable</Badge>
+					{/if}
+				</div>
+				<Input
+					id="import-extra-file-extensions"
+					disabled={!manage || current.overridden.includes('extraFileExtensions')}
+					bind:value={draft.extraFileExtensions}
+				/>
+				<p class="text-sm text-muted-foreground">
+					Comma separated. Empty imports no subtitle files.
+				</p>
 			</div>
 			{#if failure}
 				<p role="alert" class="text-sm text-destructive">{failure}</p>

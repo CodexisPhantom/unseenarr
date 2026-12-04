@@ -656,6 +656,16 @@ fn app_router_passes_route_coverage() {
             ),
             profiles(
                 Method::GET,
+                "/api/v1/settings/recycle-bin",
+                Permission::SettingsRead
+            ),
+            profiles(
+                Method::PUT,
+                "/api/v1/settings/recycle-bin",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::GET,
                 "/api/v1/settings/backup",
                 Permission::SettingsRead
             ),
@@ -791,6 +801,16 @@ fn app_router_passes_route_coverage() {
             profiles(
                 Method::DELETE,
                 "/api/v1/queue/{id}",
+                Permission::QueueManage
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/queue/{id}/retry",
+                Permission::QueueManage
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/queue/{id}/match",
                 Permission::QueueManage
             ),
         ]
