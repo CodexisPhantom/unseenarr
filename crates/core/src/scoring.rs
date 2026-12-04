@@ -1,8 +1,6 @@
 //! Release rejection and scoring against a quality profile, as specified in
 //! `docs/07-release-scoring.md` ("Rejection rules", "Scoring", "Upgrade
 //! rules").
-//!
-//! Not in this module yet: the blocklist rule.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::HashMap;
@@ -225,6 +223,9 @@ pub struct Context<'a> {
     /// Custom formats and the scores this profile assigns to them.
     pub custom_formats: &'a [ScoredFormat],
     pub existing: Option<Existing>,
+    /// Release titles on the movie's blocklist. A release whose title matches
+    /// one of these is rejected.
+    pub blocklisted: &'a [String],
     /// Effective protocol preference (use [`ProtocolPreference::resolve`] to
     /// combine a profile override with a global default).
     pub protocol_preference: ProtocolPreference,
@@ -253,6 +254,8 @@ pub enum Rejection {
     WrongMovie,
     /// The quality is not allowed in the profile.
     QualityNotAllowed,
+    /// The release is on the movie's blocklist.
+    Blocklisted,
     /// The size is below the minimum of the quality definition.
     TooSmall,
     /// The size is above the maximum of the quality definition.
@@ -282,6 +285,7 @@ impl Rejection {
         match self {
             Self::WrongMovie => "wrong_movie",
             Self::QualityNotAllowed => "quality_not_allowed",
+            Self::Blocklisted => "blocklisted",
             Self::TooSmall => "size_too_small",
             Self::TooLarge => "size_too_large",
             Self::Language => "language_not_allowed",
@@ -301,6 +305,7 @@ impl Rejection {
         match self {
             Self::WrongMovie => "Title or year does not match the movie",
             Self::QualityNotAllowed => "Quality is not allowed in the quality profile",
+            Self::Blocklisted => "Release is on the blocklist",
             Self::TooSmall => "Size is below the quality definition minimum",
             Self::TooLarge => "Size is above the quality definition maximum",
             Self::Language => "Language does not match the quality profile",
@@ -581,6 +586,9 @@ pub fn evaluate<'a>(ctx: &Context<'a>, candidate: Candidate<'a>) -> Decision<'a>
     let allowed = item.is_some_and(|(_, allowed)| allowed);
     if !allowed {
         rejections.push(Rejection::QualityNotAllowed);
+    }
+    if ctx.blocklisted.iter().any(|title| title == release.title()) {
+        rejections.push(Rejection::Blocklisted);
     }
     if let (Some(limits), Some(size)) = (limits, release.size()) {
         match limits.check(size, ctx.movie.runtime_minutes) {

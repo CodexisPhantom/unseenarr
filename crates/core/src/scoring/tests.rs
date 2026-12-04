@@ -114,6 +114,7 @@ struct Fixture {
     custom_formats: Vec<ScoredFormat>,
     original_language: Option<&'static str>,
     movie_tags: Vec<i32>,
+    blocklisted: Vec<String>,
     protocol_preference: ProtocolPreference,
     retention_days: Option<u32>,
     now: Option<DateTime<Utc>>,
@@ -129,6 +130,7 @@ impl Fixture {
             custom_formats: Vec::new(),
             original_language: Some("en"),
             movie_tags: vec![1],
+            blocklisted: Vec::new(),
             protocol_preference: ProtocolPreference::None,
             retention_days: None,
             now: Some(fixed_now()),
@@ -149,6 +151,7 @@ impl Fixture {
             size_limits: &self.limits,
             custom_formats: &self.custom_formats,
             existing: self.existing,
+            blocklisted: &self.blocklisted,
             protocol_preference: self.protocol_preference,
             retention_days: self.retention_days,
             now: self.now,
@@ -167,6 +170,23 @@ impl Fixture {
 
 const GOOD: &str = "The.Matrix.1999.1080p.BluRay.x264-SPARKS";
 const FRENCH: &str = "The.Matrix.1999.FRENCH.1080p.BluRay.x264-A";
+
+#[test]
+fn a_blocklisted_release_is_rejected_and_others_are_not() {
+    let mut fixture = Fixture::new();
+    fixture.blocklisted = vec![GOOD.to_string()];
+    assert_eq!(
+        fixture.rejections(&release(GOOD, 5000, None), &[]),
+        vec![R::Blocklisted]
+    );
+    assert_eq!(
+        fixture.rejections(
+            &release("The.Matrix.1999.1080p.BluRay.x264-OTHER", 5000, None),
+            &[]
+        ),
+        vec![]
+    );
+}
 
 #[test]
 fn a_matching_release_is_accepted() {
@@ -559,6 +579,7 @@ fn rejection_codes_and_reasons_are_stable_and_distinct() {
     let all = [
         R::WrongMovie,
         R::QualityNotAllowed,
+        R::Blocklisted,
         R::TooSmall,
         R::TooLarge,
         R::Language,
