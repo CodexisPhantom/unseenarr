@@ -1,7 +1,10 @@
 //! History: what happened to a movie, kept for the activity view
 //! (docs/04-database.md).
 
-use sea_orm::{ActiveModelTrait, DatabaseConnection, DbErr, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
+    Set,
+};
 
 use crate::entities::history;
 
@@ -22,6 +25,19 @@ pub async fn record_imported(
     data: String,
 ) -> Result<history::Model, DbErr> {
     record(db, movie_id, "imported", data).await
+}
+
+/// The imported entries of a movie, oldest first.
+pub async fn imported(
+    db: &DatabaseConnection,
+    movie_id: i32,
+) -> Result<Vec<history::Model>, DbErr> {
+    history::Entity::find()
+        .filter(history::Column::MovieId.eq(movie_id))
+        .filter(history::Column::Event.eq("imported"))
+        .order_by_asc(history::Column::Id)
+        .all(db)
+        .await
 }
 
 async fn record(

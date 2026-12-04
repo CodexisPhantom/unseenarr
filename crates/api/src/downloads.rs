@@ -115,14 +115,28 @@ impl Poller {
                 self.tracking.insert(row.download.id, decision.tracking);
                 let library = folder_library.get(&row.movie_root_folder_id).copied();
                 if decision.state != *current {
-                    let Some((before, after)) = db::downloads::advance(
-                        &state.db,
-                        row.download.id,
-                        decision.state,
-                        decision.error.clone(),
-                    )
-                    .await?
-                    else {
+                    let reason = decision
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "download failed".to_owned());
+                    let moved = if decision.state == DownloadState::Failed {
+                        db::downloads::fail_and_blocklist(
+                            &state.db,
+                            row.download.id,
+                            decision.error.clone(),
+                            &reason,
+                        )
+                        .await?
+                    } else {
+                        db::downloads::advance(
+                            &state.db,
+                            row.download.id,
+                            decision.state,
+                            decision.error.clone(),
+                        )
+                        .await?
+                    };
+                    let Some((before, after)) = moved else {
                         continue;
                     };
                     changed += 1;
@@ -140,6 +154,29 @@ impl Poller {
                             }),
                         )
                         .await;
+                        // The failed release is blocklisted, so look for another.
+                        match db::movies::find(&state.db, row.movie_id).await {
+                            Ok(Some(movie)) => {
+                                if let Err(problem) =
+                                    crate::missing_search::search_movie(state, &movie).await
+                                {
+                                    tracing::warn!(
+                                        movie_id = movie.model.id,
+                                        download_id = row.download.id,
+                                        detail = %problem.title,
+                                        "re-search after failed download failed"
+                                    );
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                tracing::warn!(
+                                    download_id = row.download.id,
+                                    %error,
+                                    "movie lookup after failed download failed"
+                                );
+                            }
+                        }
                     }
                     match library {
                         Some(library_id) => {
@@ -403,7 +440,17 @@ async fn observe(
                                 }),
                             }
                         }
-                        _ => continue,
+                        // Post-processing (repair, unpack, verify, move) is
+                        // still in progress, not a vanished job.
+                        _ => Observation::Present {
+                            progress: 1.0,
+                            queued: false,
+                            paused: false,
+                            complete: false,
+                            speed: 0,
+                            eta: None,
+                            error: None,
+                        },
                     };
                     map.insert(
                         key.clone(),

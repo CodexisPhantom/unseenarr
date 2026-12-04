@@ -35,6 +35,10 @@ pub const DEFAULT_MISSING_SEARCH_HOURS: u64 = 24;
 pub const SUBTITLE_SEARCH_KEY: &str = "tasks.subtitle_search_interval_hours";
 /// Default subtitle search interval, in hours.
 pub const DEFAULT_SUBTITLE_SEARCH_HOURS: u64 = 24;
+/// Setting for the recycle bin cleanup interval (`docs/10-configuration.md`).
+pub const RECYCLE_BIN_INTERVAL_KEY: &str = "tasks.recycle_bin_cleanup_interval_hours";
+/// Default recycle bin cleanup interval, in hours.
+pub const DEFAULT_RECYCLE_BIN_HOURS: u64 = 24;
 
 const DOWNLOAD_ACTIVE_SECONDS: u64 = 5;
 const DOWNLOAD_IDLE_SECONDS: u64 = 60;
@@ -258,6 +262,15 @@ impl Scheduler {
             })
         });
 
+        let recycle_state = state.clone();
+        let recycle: TaskHandler = Arc::new(move || {
+            let state = recycle_state.clone();
+            Box::pin(async move {
+                crate::recycle_bin::cleanup(&state).await?;
+                Ok(None)
+            })
+        });
+
         let missing_state = state.clone();
         let missing: TaskHandler = Arc::new(move || {
             let state = missing_state.clone();
@@ -331,6 +344,15 @@ impl Scheduler {
                         default_seconds: 24,
                     },
                     trash,
+                ),
+                Task::new(
+                    crate::recycle_bin::CLEANUP_TASK,
+                    Interval::Setting {
+                        key: RECYCLE_BIN_INTERVAL_KEY,
+                        unit_seconds: 3600,
+                        default_seconds: DEFAULT_RECYCLE_BIN_HOURS,
+                    },
+                    recycle,
                 ),
                 Task::new(
                     "movies.missing_search",

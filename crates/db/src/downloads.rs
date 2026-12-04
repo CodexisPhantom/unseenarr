@@ -149,6 +149,25 @@ pub async fn list_active(db: &DatabaseConnection) -> Result<Vec<QueuedDownload>,
         .collect())
 }
 
+/// Points a download at another movie and one of its profiles. The caller
+/// decides when a download may be reassigned. `show_id` is cleared so the
+/// one-of movie/show constraint still holds.
+pub async fn set_movie(
+    db: &DatabaseConnection,
+    id: i32,
+    movie_id: i32,
+    movie_profile_id: i32,
+) -> Result<Option<downloads::Model>, DbErr> {
+    let Some(existing) = downloads::Entity::find_by_id(id).one(db).await? else {
+        return Ok(None);
+    };
+    let mut active: downloads::ActiveModel = existing.into();
+    active.movie_id = Set(Some(movie_id));
+    active.show_id = Set(None);
+    active.movie_profile_id = Set(Some(movie_profile_id));
+    Ok(Some(active.update(db).await?))
+}
+
 /// Marks a download as `removed` and optionally adds its release to `blocklist`
 /// in one transaction. Returns the previous model, or `None` if not found or
 /// already in a final state.
@@ -186,6 +205,59 @@ pub async fn mark_removed(
 
     txn.commit().await?;
     Ok(Some(existing))
+}
+
+/// Moves a download to `failed`, records `error` with it, and adds its release
+/// to `blocklist` in one transaction. `Ok(None)` when the row is gone, is
+/// already failed, or the move is not allowed; otherwise the row before and
+/// after.
+pub async fn fail_and_blocklist(
+    db: &DatabaseConnection,
+    id: i32,
+    error: Option<String>,
+    reason: &str,
+) -> Result<Option<(downloads::Model, downloads::Model)>, DbErr> {
+    let txn = db.begin().await?;
+    let Some(existing) = downloads::Entity::find_by_id(id).one(&txn).await? else {
+        return Ok(None);
+    };
+    let Some(current) = DownloadState::parse(&existing.state) else {
+        return Err(DbErr::Custom(format!(
+            "download {id} has an unreadable state"
+        )));
+    };
+    let next = DownloadState::Failed;
+    if current == next {
+        return Ok(None);
+    }
+    let Ok(path) = transition(current, next) else {
+        return Ok(None);
+    };
+    // One write is one step.
+    if path.len() != 1 {
+        return Ok(None);
+    }
+    let mut active: downloads::ActiveModel = existing.clone().into();
+    active.state = Set(next.as_str().to_owned());
+    active.error = Set(error);
+    let after = active.update(&txn).await?;
+
+    // TODO(#91): blocklist TV releases once `blocklist` can target a show.
+    if let Some(movie_id) = existing.movie_id {
+        blocklist::ActiveModel {
+            movie_id: Set(movie_id),
+            release_title: Set(existing.release_title.clone()),
+            indexer_id: Set(existing.indexer_id),
+            reason: Set(reason.to_owned()),
+            created_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(&txn)
+        .await?;
+    }
+
+    txn.commit().await?;
+    Ok(Some((existing, after)))
 }
 
 /// Moves a download to `next` along the steps the state machine allows and
@@ -229,6 +301,33 @@ pub async fn advance(
     let after = active.update(&txn).await?;
     txn.commit().await?;
     Ok(Some((existing, after)))
+}
+
+/// Atomically claims an import retry. Only one caller can move a failed row
+/// back to `importing`; a concurrent retry or poll receives `None`.
+pub async fn claim_import_retry(
+    db: &DatabaseConnection,
+    id: i32,
+) -> Result<Option<(downloads::Model, downloads::Model)>, DbErr> {
+    use sea_orm::sea_query::Expr;
+
+    let Some(before) = find(db, id).await? else {
+        return Ok(None);
+    };
+    let result = downloads::Entity::update_many()
+        .col_expr(downloads::Column::State, Expr::value("importing"))
+        .col_expr(downloads::Column::Error, Expr::value(None::<String>))
+        .filter(downloads::Column::Id.eq(id))
+        .filter(downloads::Column::State.eq("importFailed"))
+        .exec(db)
+        .await?;
+    if result.rows_affected == 0 {
+        return Ok(None);
+    }
+    let after = find(db, id)
+        .await?
+        .ok_or(DbErr::RecordNotFound("download".into()))?;
+    Ok(Some((before, after)))
 }
 
 /// Stores the path of the completed release as the download client reports
