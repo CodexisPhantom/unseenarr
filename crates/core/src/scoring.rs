@@ -542,6 +542,26 @@ fn is_upgrade(
     }
 }
 
+/// Whether the existing file is still below the profile cutoff: its quality
+/// ranks below the cutoff item, or its custom format score is below
+/// `cutoff_format_score`.
+pub fn below_cutoff(profile: &Profile, existing: Existing) -> bool {
+    let quality_below = match find_item(profile, existing.quality) {
+        // The profile dropped the quality of the file: anything allowed is
+        // better.
+        None => true,
+        Some((current, _)) => cutoff_rank(profile).is_some_and(|cutoff| current < cutoff),
+    };
+    quality_below || existing.custom_format_score < profile.cutoff_format_score
+}
+
+/// Whether the search should keep looking for this profile. No file: yes. A
+/// file: only when upgrades are allowed and the file is below the cutoff. A
+/// file at the cutoff is never wanted.
+pub fn wants_file(profile: &Profile, upgrade_allowed: bool, existing: Option<Existing>) -> bool {
+    existing.is_none_or(|existing| upgrade_allowed && below_cutoff(profile, existing))
+}
+
 /// Judges one release: parses it and lists every rule it breaks.
 pub fn evaluate<'a>(ctx: &Context<'a>, candidate: Candidate<'a>) -> Decision<'a> {
     let release = candidate.release;
