@@ -305,6 +305,10 @@ fn torznab_feed() -> String {
     )
 }
 
+/// Runs share the process-wide in-flight claims, keyed by profile id, and every
+/// test database starts at profile id 1: tests that search run one at a time.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn downloads(app: &App) -> Vec<db::entities::downloads::Model> {
     db::entities::downloads::Entity::find()
         .all(&app.state.db)
@@ -314,6 +318,7 @@ async fn downloads(app: &App) -> Vec<db::entities::downloads::Model> {
 
 #[tokio::test]
 async fn an_available_missing_movie_is_searched_and_grabbed() {
+    let _serial = SERIAL.lock().await;
     let indexer = MockServer::start().await;
     mount_indexer(&indexer, 1).await;
     let client = MockServer::start().await;
@@ -372,6 +377,7 @@ async fn a_movie_before_its_minimum_availability_is_skipped() {
 
 #[tokio::test]
 async fn the_run_limit_bounds_the_searched_items() {
+    let _serial = SERIAL.lock().await;
     let indexer = MockServer::start().await;
     mount_indexer(&indexer, 1).await;
     let client = MockServer::start().await;
@@ -408,6 +414,7 @@ async fn the_run_limit_bounds_the_searched_items() {
 
 #[tokio::test]
 async fn search_now_searches_one_movie() {
+    let _serial = SERIAL.lock().await;
     let indexer = MockServer::start().await;
     mount_indexer(&indexer, 1).await;
     let client = MockServer::start().await;
@@ -438,6 +445,7 @@ async fn search_now_searches_one_movie() {
 
 #[tokio::test]
 async fn a_file_below_the_cutoff_is_searched_for_an_upgrade() {
+    let _serial = SERIAL.lock().await;
     let indexer = MockServer::start().await;
     mount_indexer(&indexer, 1).await;
     let client = MockServer::start().await;
@@ -467,6 +475,7 @@ async fn a_file_below_the_cutoff_is_searched_for_an_upgrade() {
 
 #[tokio::test]
 async fn a_file_at_the_cutoff_is_not_searched() {
+    let _serial = SERIAL.lock().await;
     let indexer = MockServer::start().await;
     mount_indexer(&indexer, 0).await;
     let app = App::new().await;
