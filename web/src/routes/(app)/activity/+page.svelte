@@ -11,6 +11,7 @@
 	} from '#lib/blocklist.js';
 	import NoAccess from '#lib/components/no-access.svelte';
 	import QueueRemoveDialog from '#lib/components/queue-remove-dialog.svelte';
+	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Table from '#lib/components/ui/table/index.js';
@@ -82,6 +83,7 @@
 
 	let removing = $state<QueueItem | null>(null);
 	let removeOpen = $state(false);
+	let unblocking = $state<BlocklistItem | null>(null);
 
 	function openRemove(item: QueueItem) {
 		removing = item;
@@ -277,7 +279,7 @@
 										variant="outline"
 										size="sm"
 										disabled={unblock.isPending}
-										onclick={() => unblock.mutate(item)}
+										onclick={() => (unblocking = item)}
 									>
 										Remove
 									</Button>
@@ -292,5 +294,32 @@
 
 	{#if manage}
 		<QueueRemoveDialog bind:open={removeOpen} item={removing} />
+		<AlertDialog.Root
+			open={unblocking !== null}
+			onOpenChange={(open) => !open && (unblocking = null)}
+		>
+			<AlertDialog.Content>
+				<AlertDialog.Header>
+					<AlertDialog.Title>Remove this release from the blocklist?</AlertDialog.Title>
+					<AlertDialog.Description>
+						{#if unblocking}
+							<code class="break-all">{unblocking.releaseTitle}</code> becomes a candidate for
+							{unblocking.movieTitle} ({unblocking.movieYear}) again.
+						{/if}
+					</AlertDialog.Description>
+				</AlertDialog.Header>
+				<AlertDialog.Footer>
+					<AlertDialog.Cancel>Cancel</AlertDialog.Cancel>
+					<AlertDialog.Action
+						onclick={() => {
+							if (unblocking) unblock.mutate(unblocking);
+							unblocking = null;
+						}}
+					>
+						Remove
+					</AlertDialog.Action>
+				</AlertDialog.Footer>
+			</AlertDialog.Content>
+		</AlertDialog.Root>
 	{/if}
 {/if}
