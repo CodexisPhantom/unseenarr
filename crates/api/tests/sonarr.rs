@@ -1242,7 +1242,11 @@ async fn episode_list_maps_episodes_with_sonarr_defaults() {
     assert_eq!(file.relative_path, "Season 01/Episode 01.mkv");
     assert_eq!(file.release_type, ReleaseType::SingleEpisode);
     assert_eq!(file.release_group, "GROUP");
-    assert!(file.path.ends_with("Breaking Bad/Season 01/Episode 01.mkv"));
+    assert!(
+        file.path
+            .replace('\\', "/")
+            .ends_with("Breaking Bad/Season 01/Episode 01.mkv")
+    );
     let series = episodes[0].series.as_ref().expect("series");
     assert_eq!(series.id, show_id);
     assert_eq!(series.title, "Breaking Bad");

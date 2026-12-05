@@ -4,7 +4,7 @@ use chrono::{DateTime, Duration, TimeZone, Utc};
 
 use super::{
     Candidate, Context, Existing, Movie, Protocol, ProtocolPreference, Rejection as R, ReleaseRef,
-    evaluate, rank,
+    below_cutoff, evaluate, rank, wants_file,
 };
 use crate::custom_format::{CustomFormat, Field, ScoredFormat, Specification};
 use crate::newznab::NzbRelease;
@@ -1248,4 +1248,54 @@ fn custom_format_score_upgrade_and_cutoff_rules() {
         ),
         vec![R::NotAnUpgrade]
     );
+}
+
+#[test]
+fn a_movie_without_a_file_is_wanted() {
+    assert!(wants_file(&profile("en"), true, None));
+}
+
+#[test]
+fn a_file_below_the_cutoff_keeps_the_search_wanted() {
+    let existing = Existing {
+        quality: Quality::WebDl1080p,
+        version: 1,
+        custom_format_score: 0,
+    };
+    assert!(below_cutoff(&profile("en"), existing));
+    assert!(wants_file(&profile("en"), true, Some(existing)));
+}
+
+#[test]
+fn a_file_at_the_cutoff_is_never_wanted() {
+    let existing = Existing {
+        quality: Quality::Bluray1080p,
+        version: 1,
+        custom_format_score: 0,
+    };
+    assert!(!below_cutoff(&profile("en"), existing));
+    assert!(!wants_file(&profile("en"), true, Some(existing)));
+}
+
+#[test]
+fn upgrades_disabled_wants_no_file() {
+    let existing = Existing {
+        quality: Quality::WebDl1080p,
+        version: 1,
+        custom_format_score: 0,
+    };
+    assert!(!wants_file(&profile("en"), false, Some(existing)));
+}
+
+#[test]
+fn a_file_below_the_cutoff_format_score_keeps_the_search_wanted() {
+    let mut profile = profile("en");
+    profile.cutoff_format_score = 5;
+    let existing = Existing {
+        quality: Quality::Bluray1080p,
+        version: 1,
+        custom_format_score: 4,
+    };
+    assert!(below_cutoff(&profile, existing));
+    assert!(wants_file(&profile, true, Some(existing)));
 }

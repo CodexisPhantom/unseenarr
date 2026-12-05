@@ -176,6 +176,46 @@ impl App {
         .await
         .unwrap();
     }
+
+    /// The setup quality profile stops at Bluray-1080p and allows upgrades if `upgrade_allowed`.
+    async fn set_bluray_cutoff(&self, upgrade_allowed: bool) {
+        let profile = quality_profiles::Entity::find()
+            .one(&self.state.db)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut profile: quality_profiles::ActiveModel = profile.into();
+        profile.upgrade_allowed = Set(upgrade_allowed);
+        profile.cutoff_quality_id = Set(7);
+        profile.items = Set(json!([
+            { "type": "quality", "qualityId": 3, "allowed": true },
+            { "type": "quality", "qualityId": 7, "allowed": true }
+        ]));
+        profile.update(&self.state.db).await.unwrap();
+    }
+
+    /// Gives the primary profile a managed file of `quality_id`.
+    async fn manage_file(&self, tmdb_id: i32, quality_id: i32) {
+        let movie = db::movies::find_movie_by_tmdb_id(&self.state.db, tmdb_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let ids = db::movies::adopt_files(
+            &self.state.db,
+            movie.model.id,
+            &[db::movies::NewFile {
+                relative_path: "The Matrix (1999)/The.Matrix.1999.1080p.mkv".into(),
+                size: 5_000 * MIB as i64,
+                quality_id,
+                languages: Vec::new(),
+            }],
+        )
+        .await
+        .unwrap();
+        db::movies::set_managed_file(&self.state.db, movie.profiles[0].id, Some(ids[0]))
+            .await
+            .unwrap();
+    }
 }
 
 #[derive(Default)]
@@ -265,6 +305,10 @@ fn torznab_feed() -> String {
     )
 }
 
+/// Runs share the process-wide in-flight claims, keyed by profile id, and every
+/// test database starts at profile id 1: tests that search run one at a time.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn downloads(app: &App) -> Vec<db::entities::downloads::Model> {
     db::entities::downloads::Entity::find()
         .all(&app.state.db)
@@ -274,6 +318,7 @@ async fn downloads(app: &App) -> Vec<db::entities::downloads::Model> {
 
 #[tokio::test]
 async fn an_available_missing_movie_is_searched_and_grabbed() {
+    let _serial = SERIAL.lock().await;
     let indexer = MockServer::start().await;
     mount_indexer(&indexer, 1).await;
     let client = MockServer::start().await;
@@ -332,6 +377,7 @@ async fn a_movie_before_its_minimum_availability_is_skipped() {
 
 #[tokio::test]
 async fn the_run_limit_bounds_the_searched_items() {
+    let _serial = SERIAL.lock().await;
     let indexer = MockServer::start().await;
     mount_indexer(&indexer, 1).await;
     let client = MockServer::start().await;
@@ -368,6 +414,7 @@ async fn the_run_limit_bounds_the_searched_items() {
 
 #[tokio::test]
 async fn search_now_searches_one_movie() {
+    let _serial = SERIAL.lock().await;
     let indexer = MockServer::start().await;
     mount_indexer(&indexer, 1).await;
     let client = MockServer::start().await;
@@ -394,4 +441,91 @@ async fn search_now_searches_one_movie() {
     assert_eq!(reply["searched"], 1);
     assert_eq!(reply["grabbed"], 1);
     assert_eq!(downloads(&app).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_file_below_the_cutoff_is_searched_for_an_upgrade() {
+    let _serial = SERIAL.lock().await;
+    let indexer = MockServer::start().await;
+    mount_indexer(&indexer, 1).await;
+    let client = MockServer::start().await;
+    mount_qbittorrent(&client, 1).await;
+    let app = App::new().await;
+    app.seed_movie(603, "tt0133093", "The Matrix", "matrix", Dates::released())
+        .await;
+    app.set_bluray_cutoff(true).await;
+    app.manage_file(603, 3).await;
+    app.add_indexer(&indexer).await;
+    app.add_client(&client).await;
+    db::settings::set_i64(&app.state.db, api::missing_search::INDEXER_DELAY_KEY, 0)
+        .await
+        .unwrap();
+
+    let summary = api::missing_search::run(&app.state).await.unwrap();
+
+    assert_eq!(summary.searched, 1);
+    assert_eq!(summary.grabbed, 1);
+    let rows = downloads(&app).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].release_title,
+        "The.Matrix.1999.1080p.BluRay.x264-ALPHA"
+    );
+}
+
+#[tokio::test]
+async fn a_file_at_the_cutoff_is_not_searched() {
+    let _serial = SERIAL.lock().await;
+    let indexer = MockServer::start().await;
+    mount_indexer(&indexer, 0).await;
+    let app = App::new().await;
+    app.seed_movie(603, "tt0133093", "The Matrix", "matrix", Dates::released())
+        .await;
+    app.set_bluray_cutoff(true).await;
+    app.manage_file(603, 7).await;
+    app.add_indexer(&indexer).await;
+    db::settings::set_i64(&app.state.db, api::missing_search::INDEXER_DELAY_KEY, 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        db::movies::wanted(&app.state.db, usize::MAX)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "the db must offer upgrade-allowed files"
+    );
+
+    let summary = api::missing_search::run(&app.state).await.unwrap();
+
+    assert_eq!(summary, api::missing_search::SearchSummary::default());
+    assert!(downloads(&app).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_file_on_a_profile_that_disallows_upgrades_is_not_searched() {
+    let _serial = SERIAL.lock().await;
+    let indexer = MockServer::start().await;
+    mount_indexer(&indexer, 0).await;
+    let app = App::new().await;
+    app.seed_movie(603, "tt0133093", "The Matrix", "matrix", Dates::released())
+        .await;
+    app.set_bluray_cutoff(false).await;
+    app.manage_file(603, 3).await;
+    app.add_indexer(&indexer).await;
+    db::settings::set_i64(&app.state.db, api::missing_search::INDEXER_DELAY_KEY, 0)
+        .await
+        .unwrap();
+    assert!(
+        db::movies::wanted(&app.state.db, usize::MAX)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the db must not offer a file when upgrades are off"
+    );
+
+    let summary = api::missing_search::run(&app.state).await.unwrap();
+
+    assert_eq!(summary, api::missing_search::SearchSummary::default());
+    assert!(downloads(&app).await.is_empty());
 }

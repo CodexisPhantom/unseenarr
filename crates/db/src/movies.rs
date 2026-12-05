@@ -1,6 +1,6 @@
 //! Basic movie queries (docs/04-database.md, "Library tables").
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
@@ -9,7 +9,7 @@ use sea_orm::{
 use unseenarr_core::metadata::{MetadataError, MetadataProvider, MovieDetails};
 use unseenarr_core::naming;
 
-use crate::entities::{movie_files, movie_profiles, movie_tags, movies, tags};
+use crate::entities::{movie_files, movie_profiles, movie_tags, movies, quality_profiles, tags};
 
 pub async fn find_by_tmdb_id(
     db: &DatabaseConnection,
@@ -297,7 +297,8 @@ pub async fn find(db: &DatabaseConnection, id: i32) -> Result<Option<Movie>, DbE
     Ok(load(db, Scope::Movie(id)).await?.pop())
 }
 
-/// One wanted item: a profile of a monitored movie that has no file.
+/// One wanted item: a profile of a monitored movie that has no file, or has a
+/// file and a quality profile that allows upgrades.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Wanted {
     pub movie: Movie,
@@ -306,19 +307,28 @@ pub struct Wanted {
 
 /// The first `limit` wanted items, by movie sort title and then profile order.
 ///
-/// A wanted item is a profile without a file; whether the movie has reached
-/// its minimum availability is the caller's check, because it needs the date.
+/// A wanted item is a profile without a file, or with a file whose quality
+/// profile allows upgrades. Whether the existing file is below the cutoff, and
+/// whether the movie has reached its minimum availability, are the caller's
+/// checks: the first needs the scores, the second needs the date.
 pub async fn wanted(db: &DatabaseConnection, limit: usize) -> Result<Vec<Wanted>, DbErr> {
     if limit == 0 {
         return Ok(Vec::new());
     }
+    let upgrading: HashSet<i32> = quality_profiles::Entity::find()
+        .filter(quality_profiles::Column::UpgradeAllowed.eq(true))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|quality_profile| quality_profile.id)
+        .collect();
     let mut wanted = Vec::new();
     for movie in load(db, Scope::Library).await? {
         if !movie.model.monitored {
             continue;
         }
         for profile in &movie.profiles {
-            if profile.file_id.is_some() {
+            if profile.file_id.is_some() && !upgrading.contains(&profile.quality_profile_id) {
                 continue;
             }
             wanted.push(Wanted {
