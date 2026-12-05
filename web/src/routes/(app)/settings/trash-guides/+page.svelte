@@ -21,6 +21,7 @@
 		groupGuideItems,
 		guideKinds,
 		guideKey,
+		hiddenSelectionCount,
 		kindLabel,
 		matchesGuideQuery,
 		stateBadgeVariant,
@@ -60,6 +61,7 @@
 	const kinds = $derived(guideKinds(items));
 	const filtered = $derived(items.filter((entry) => matchesGuideQuery(entry, search, kind)));
 	const groups = $derived(groupGuideItems(filtered));
+	const hiddenSelected = $derived(hiddenSelectionCount(selected, filtered.map(guideKey)));
 	const selectedItems = $derived(items.filter((entry) => selected.includes(guideKey(entry))));
 	const allVisibleSelected = $derived(
 		filtered.length > 0 && filtered.every((entry) => selected.includes(guideKey(entry)))
@@ -75,9 +77,7 @@
 
 	function toggleAllVisible() {
 		const keys = filtered.map(guideKey);
-		selected = allVisibleSelected
-			? selected.filter((key) => !keys.includes(key))
-			: [...new Set([...selected, ...keys])];
+		selected = allVisibleSelected ? [] : [...new Set([...selected, ...keys])];
 	}
 
 	const plan = createMutation(() => ({
@@ -201,6 +201,7 @@
 					type="button"
 					size="sm"
 					variant={kind === 'all' ? 'default' : 'outline'}
+					aria-pressed={kind === 'all'}
 					onclick={() => (kind = 'all')}
 				>
 					All
@@ -210,6 +211,7 @@
 						type="button"
 						size="sm"
 						variant={kind === entry ? 'default' : 'outline'}
+						aria-pressed={kind === entry}
 						onclick={() => (kind = entry)}
 					>
 						{kindLabel(entry)}
@@ -218,6 +220,11 @@
 			</div>
 			{#if manage}
 				<div class="ms-auto flex items-center gap-2">
+					{#if hiddenSelected > 0}
+						<span class="text-sm text-muted-foreground">
+							{hiddenSelected} selected outside the current filter
+						</span>
+					{/if}
 					<Button
 						type="button"
 						variant="ghost"

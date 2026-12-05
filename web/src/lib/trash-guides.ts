@@ -164,6 +164,11 @@ export function toggleSelected(selected: string[], key: string): string[] {
 	return selected.includes(key) ? selected.filter((entry) => entry !== key) : [...selected, key];
 }
 
+/** How many selected keys are not in the visible (filtered) list. */
+export function hiddenSelectionCount(selected: string[], visibleKeys: string[]): number {
+	return selected.filter((key) => !visibleKeys.includes(key)).length;
+}
+
 /** The date an item was last updated, or the raw value when it is not a date. */
 export function updatedLabel(value: string): string {
 	const parsed = new Date(value);

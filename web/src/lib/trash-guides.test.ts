@@ -13,6 +13,7 @@ import {
 	stateBadgeVariant,
 	stateLabel,
 	syncSummary,
+	hiddenSelectionCount,
 	toggleSelected,
 	updatedLabel,
 	type AppliedChange,
@@ -214,5 +215,13 @@ describe('syncSummary', () => {
 				sync({ changed: true, added: 1, applied: [change(), change({ trashId: 'other' })] })
 			)
 		).toBe('Guides updated: 1 added, 0 updated, 0 removed. 2 items re-applied.');
+	});
+});
+
+describe('hiddenSelectionCount', () => {
+	it('counts selected keys outside the visible list', () => {
+		expect(hiddenSelectionCount(['a', 'b', 'c'], ['a'])).toBe(2);
+		expect(hiddenSelectionCount(['a'], ['a', 'b'])).toBe(0);
+		expect(hiddenSelectionCount([], ['a'])).toBe(0);
 	});
 });
