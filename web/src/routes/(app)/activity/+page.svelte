@@ -2,6 +2,13 @@
 	import { resolve } from '$app/paths';
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import {
+		blocklistDate,
+		blocklistReason,
+		canManageBlocklist,
+		sortBlocklist,
+		type BlocklistItem
+	} from '#lib/blocklist.js';
 	import NoAccess from '#lib/components/no-access.svelte';
 	import QueueRemoveDialog from '#lib/components/queue-remove-dialog.svelte';
 	import { Badge } from '#lib/components/ui/badge/index.js';
@@ -21,7 +28,7 @@
 	import { session } from '#lib/session.svelte.js';
 
 	const read = $derived(session.can('queue:read'));
-	const manage = $derived(session.can('queue:manage'));
+	const manage = $derived(canManageBlocklist(session.me?.permissions ?? []));
 
 	const queue = createQuery(() => ({
 		queryKey: ['queue'],
@@ -44,6 +51,32 @@
 		},
 		onSettled: async () => {
 			await queryClient.invalidateQueries({ queryKey: ['queue'] });
+		}
+	}));
+
+	const blocklist = createQuery(() => ({
+		queryKey: ['blocklist'],
+		enabled: manage,
+		queryFn: async () => {
+			const { data, error } = await api.GET('/api/v1/blocklist');
+			if (!data) throw new Error(error?.detail ?? 'The blocklist could not be loaded.');
+			return data;
+		}
+	}));
+
+	const blocklistRows = $derived(blocklist.data ? sortBlocklist(blocklist.data) : []);
+
+	const unblock = createMutation(() => ({
+		mutationFn: async (item: BlocklistItem) => {
+			const { error } = await api.DELETE('/api/v1/blocklist/{id}', {
+				params: { path: { id: item.id } }
+			});
+			if (error) {
+				throw new Error(error.detail ?? 'The release could not be removed from the blocklist.');
+			}
+		},
+		onSettled: async () => {
+			await queryClient.invalidateQueries({ queryKey: ['blocklist'] });
 		}
 	}));
 
@@ -179,6 +212,82 @@
 				{/each}
 			</Table.Body>
 		</Table.Root>
+	{/if}
+
+	{#if manage}
+		<section class="mt-10" aria-labelledby="blocklist-heading">
+			<h2 id="blocklist-heading" class="text-xl font-semibold">
+				Blocklist
+				{#if blocklist.data}
+					<span class="text-sm font-normal text-muted-foreground">
+						{blocklist.data.length === 1
+							? '1 rejected release'
+							: `${blocklist.data.length} rejected releases`}
+					</span>
+				{/if}
+			</h2>
+			<p class="mt-1 text-sm text-muted-foreground">
+				Releases that failed stay out of searches until removed here.
+			</p>
+
+			{#if unblock.isError}
+				<p role="alert" class="mt-4 text-destructive">{unblock.error.message}</p>
+			{/if}
+
+			{#if blocklist.isPending}
+				<p class="mt-4 text-muted-foreground">Loading…</p>
+			{:else if blocklist.isError}
+				<p role="alert" class="mt-4 text-destructive">{blocklist.error.message}</p>
+			{:else if blocklistRows.length === 0}
+				<p class="mt-4 text-muted-foreground">No releases are blocked.</p>
+			{:else}
+				<Table.Root class="mt-4">
+					<Table.Header>
+						<Table.Row>
+							<Table.Head>Movie</Table.Head>
+							<Table.Head>Release</Table.Head>
+							<Table.Head>Reason</Table.Head>
+							<Table.Head class="w-28">Added</Table.Head>
+							<Table.Head class="text-end">Actions</Table.Head>
+						</Table.Row>
+					</Table.Header>
+					<Table.Body>
+						{#each blocklistRows as item (item.id)}
+							<Table.Row>
+								<Table.Cell class="font-medium">
+									<a
+										class="underline-offset-4 hover:underline"
+										href={resolve('/(app)/library/[id]', { id: String(item.movieId) })}
+									>
+										{item.movieTitle}
+									</a>
+									<span class="text-xs text-muted-foreground">({item.movieYear})</span>
+								</Table.Cell>
+								<Table.Cell class="max-w-xs">
+									<div class="truncate" title={item.releaseTitle}>{item.releaseTitle}</div>
+								</Table.Cell>
+								<Table.Cell class="max-w-xs">
+									<div class="truncate" title={blocklistReason(item.reason)}>
+										{blocklistReason(item.reason)}
+									</div>
+								</Table.Cell>
+								<Table.Cell class="tabular-nums">{blocklistDate(item.createdAt)}</Table.Cell>
+								<Table.Cell class="text-end">
+									<Button
+										variant="outline"
+										size="sm"
+										disabled={unblock.isPending}
+										onclick={() => unblock.mutate(item)}
+									>
+										Remove
+									</Button>
+								</Table.Cell>
+							</Table.Row>
+						{/each}
+					</Table.Body>
+				</Table.Root>
+			{/if}
+		</section>
 	{/if}
 
 	{#if manage}

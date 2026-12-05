@@ -1,0 +1,71 @@
+import { describe, expect, it } from 'vitest';
+import {
+	blocklistDate,
+	blocklistReason,
+	canManageBlocklist,
+	sortBlocklist,
+	type BlocklistItem
+} from './blocklist.js';
+
+function sample(overrides: Partial<BlocklistItem> = {}): BlocklistItem {
+	return {
+		id: 1,
+		movieId: 42,
+		movieTitle: 'The Matrix',
+		movieYear: 1999,
+		releaseTitle: 'The.Matrix.1999.1080p.BluRay',
+		reason: 'The import failed',
+		indexerId: 3,
+		createdAt: '2026-12-05T10:00:00.000Z',
+		...overrides
+	};
+}
+
+describe('canManageBlocklist', () => {
+	it('requires queue:manage', () => {
+		expect(canManageBlocklist(['queue:manage'])).toBe(true);
+		expect(canManageBlocklist(['queue:read', 'library:read'])).toBe(false);
+		expect(canManageBlocklist([])).toBe(false);
+	});
+});
+
+describe('blocklistDate', () => {
+	it('keeps only the day of the creation timestamp', () => {
+		expect(blocklistDate('2026-12-05T10:00:00.000Z')).toBe('2026-12-05');
+	});
+
+	it('falls back to a dash for an empty value', () => {
+		expect(blocklistDate('')).toBe('-');
+	});
+});
+
+describe('sortBlocklist', () => {
+	it('orders newest first and breaks ties by id', () => {
+		const older = sample({ id: 1, createdAt: '2026-12-01T10:00:00.000Z' });
+		const newer = sample({ id: 2, createdAt: '2026-12-05T10:00:00.000Z' });
+		const sameDay = sample({ id: 3, createdAt: '2026-12-05T10:00:00.000Z' });
+
+		expect(sortBlocklist([older, sameDay, newer]).map((item) => item.id)).toEqual([3, 2, 1]);
+	});
+
+	it('does not mutate the input list', () => {
+		const items = [
+			sample({ id: 1, createdAt: '2026-12-01T10:00:00.000Z' }),
+			sample({ id: 2, createdAt: '2026-12-05T10:00:00.000Z' })
+		];
+
+		sortBlocklist(items);
+
+		expect(items.map((item) => item.id)).toEqual([1, 2]);
+	});
+});
+
+describe('blocklistReason', () => {
+	it('returns the stored reason', () => {
+		expect(blocklistReason('The import failed')).toBe('The import failed');
+	});
+
+	it('falls back to a generic line for a blank reason', () => {
+		expect(blocklistReason('   ')).toBe('The release failed.');
+	});
+});
