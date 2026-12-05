@@ -1620,7 +1620,7 @@ export interface paths {
             cookie?: never;
         };
         /** Every scheduled task and its last result. */
-        get: operations["list"];
+        get: operations["list_tasks"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1654,7 +1654,7 @@ export interface paths {
             cookie?: never;
         };
         /** Lists the stored guide items with their apply state. */
-        get: operations["list"];
+        get: operations["list_trash_guides"];
         put?: never;
         post?: never;
         delete?: never;
@@ -9017,7 +9017,7 @@ export interface operations {
             };
         };
     };
-    list: {
+    list_tasks: {
         parameters: {
             query?: never;
             header?: never;
@@ -9096,7 +9096,7 @@ export interface operations {
             };
         };
     };
-    list: {
+    list_trash_guides: {
         parameters: {
             query?: never;
             header?: never;

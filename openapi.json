@@ -6900,7 +6900,7 @@
           "system"
         ],
         "summary": "Every scheduled task and its last result.",
-        "operationId": "list",
+        "operationId": "list_tasks",
         "responses": {
           "200": {
             "description": "The registered tasks",
@@ -6998,7 +6998,7 @@
           "trash-guides"
         ],
         "summary": "Lists the stored guide items with their apply state.",
-        "operationId": "list",
+        "operationId": "list_trash_guides",
         "responses": {
           "200": {
             "description": "Guide items",
