@@ -546,6 +546,88 @@
         "x-permission": "system:backup"
       }
     },
+    "/api/v1/blocklist": {
+      "get": {
+        "tags": [
+          "queue"
+        ],
+        "summary": "Blocklisted releases that will not be grabbed again, newest first.",
+        "operationId": "list_blocklist",
+        "responses": {
+          "200": {
+            "description": "Blocklisted releases",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/BlocklistItem"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "queue:manage"
+      }
+    },
+    "/api/v1/blocklist/{id}": {
+      "delete": {
+        "tags": [
+          "queue"
+        ],
+        "summary": "Removes one blocklist entry so its release can be grabbed again.",
+        "operationId": "remove_blocklist_item",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Blocklist entry id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed from the blocklist"
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such blocklist entry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "queue:manage"
+      }
+    },
     "/api/v1/collections": {
       "get": {
         "tags": [
@@ -7889,6 +7971,51 @@
               "null"
             ],
             "format": "int64"
+          }
+        }
+      },
+      "BlocklistItem": {
+        "type": "object",
+        "required": [
+          "id",
+          "movieId",
+          "movieTitle",
+          "movieYear",
+          "releaseTitle",
+          "reason",
+          "createdAt"
+        ],
+        "properties": {
+          "createdAt": {
+            "type": "string"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "indexerId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "movieId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "movieTitle": {
+            "type": "string"
+          },
+          "movieYear": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "releaseTitle": {
+            "type": "string"
           }
         }
       },
