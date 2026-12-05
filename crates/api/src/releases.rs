@@ -245,6 +245,8 @@ pub(crate) struct ScoringInput {
     pub scored_formats: Vec<ScoredFormat>,
     pub size_limits: HashMap<Quality, SizeLimits>,
     pub existing: Option<scoring::Existing>,
+    /// Release titles on the movie's blocklist.
+    pub blocklisted: Vec<String>,
 }
 
 /// Resolves the movie profile (the given one, else the primary), its quality
@@ -342,6 +344,13 @@ pub(crate) async fn scoring_input(
         None => None,
     };
 
+    let blocklisted = db::downloads::list_blocklist_for_movie(&state.db, movie.model.id)
+        .await
+        .map_err(failed)?
+        .into_iter()
+        .map(|row| row.release_title)
+        .collect();
+
     Ok(ScoringInput {
         movie_profile_id: selected_profile.id,
         quality_profile_id,
@@ -350,6 +359,7 @@ pub(crate) async fn scoring_input(
         scored_formats,
         size_limits,
         existing,
+        blocklisted,
     })
 }
 
@@ -616,6 +626,7 @@ pub(crate) async fn search_movie_profile(
         size_limits: &scoring_input.size_limits,
         custom_formats: &scoring_input.scored_formats,
         existing: scoring_input.existing,
+        blocklisted: &scoring_input.blocklisted,
         protocol_preference: ProtocolPreference::None,
         retention_days: None,
         now: Some(now),

@@ -151,6 +151,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/blocklist": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Blocklisted releases that will not be grabbed again, newest first. */
+        get: operations["list_blocklist"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/blocklist/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Removes one blocklist entry so its release can be grabbed again. */
+        delete: operations["remove_blocklist_item"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/collections": {
         parameters: {
             query?: never;
@@ -1907,6 +1941,20 @@ export interface components {
             /** Format: int64 */
             retention?: number | null;
         };
+        BlocklistItem: {
+            createdAt: string;
+            /** Format: int32 */
+            id: number;
+            /** Format: int32 */
+            indexerId?: number | null;
+            /** Format: int32 */
+            movieId: number;
+            movieTitle: string;
+            /** Format: int32 */
+            movieYear: number;
+            reason: string;
+            releaseTitle: string;
+        };
         BrowserFolder: {
             name: string;
             path: string;
@@ -2333,6 +2381,13 @@ export interface components {
              * @description Configured log retention window in days (`logs.retention_days`).
              */
             retentionDays: number;
+        };
+        MatchQueueItem: {
+            /**
+             * Format: int32
+             * @description Movie the download's files belong to.
+             */
+            movieId: number;
         };
         MatchedCustomFormat: {
             /** Format: int32 */
@@ -2932,10 +2987,6 @@ export interface components {
             name?: string | null;
             upgradeAllowed?: boolean | null;
         };
-        MatchQueueItem: {
-            /** Format: int32 */
-            movieId: number;
-        };
         QueueItem: {
             /** Format: int32 */
             customFormatScore: number;
@@ -2979,18 +3030,6 @@ export interface components {
              */
             speed: number;
             /** @description `queued`, `downloading`, `paused`, `completed`, `importing`, `importFailed`. */
-            state: string;
-        };
-        RetryResult: {
-            error?: string | null;
-            /**
-             * @description Stable code for a failed import: `pathMissing`, `diskFull`,
-             *     `collision`, `noVideo` or `other`.
-             */
-            failureReason?: string | null;
-            /** Format: int32 */
-            id: number;
-            /** @description `imported` or `importFailed`. */
             state: string;
         };
         /** @description Custom format in Radarr's import/export JSON shape (without database ids). */
@@ -3147,6 +3186,19 @@ export interface components {
             qualityProfiles: components["schemas"]["Counts"];
             rootFolders: components["schemas"]["Counts"];
             tags: components["schemas"]["Counts"];
+        };
+        /** @description What a manual import retry did. */
+        RetryResult: {
+            error?: string | null;
+            /**
+             * @description Stable code for a failed import: `pathMissing`, `diskFull`,
+             *     `collision`, `noVideo` or `other`.
+             */
+            failureReason?: string | null;
+            /** Format: int32 */
+            id: number;
+            /** @description `imported` or `importFailed`. */
+            state: string;
         };
         Role: {
             description?: string | null;
@@ -3890,6 +3942,74 @@ export interface operations {
             };
             /** @description The backup fails its integrity check */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_blocklist: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Blocklisted releases */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BlocklistItem"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    remove_blocklist_item: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Blocklist entry id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed from the blocklist */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such blocklist entry */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -7268,6 +7388,68 @@ export interface operations {
             };
         };
     };
+    remove_queue_item: {
+        parameters: {
+            query?: {
+                /** @description Also delete the item and its files from the download client (default true). */
+                removeFromClient?: boolean;
+                /** @description Add the release to the movie's blocklist so it is not grabbed again (default false). */
+                blocklist?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description Download id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed from queue */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such active download */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The stored client credentials cannot be read */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The download client refused or failed the delete */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     match_queue_item: {
         parameters: {
             query?: never;
@@ -7363,68 +7545,6 @@ export interface operations {
             };
             /** @description The download is not in `importFailed` */
             409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    remove_queue_item: {
-        parameters: {
-            query?: {
-                /** @description Also delete the item and its files from the download client (default true). */
-                removeFromClient?: boolean;
-                /** @description Add the release to the movie's blocklist so it is not grabbed again (default false). */
-                blocklist?: boolean;
-            };
-            header?: never;
-            path: {
-                /** @description Download id */
-                id: number;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Removed from queue */
-            204: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Permission denied */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            /** @description No such active download */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            /** @description The stored client credentials cannot be read */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            /** @description The download client refused or failed the delete */
-            502: {
                 headers: {
                     [name: string]: unknown;
                 };

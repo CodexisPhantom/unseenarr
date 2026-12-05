@@ -1,0 +1,30 @@
+import type { components } from './api/schema.js';
+import type { Permission } from './session.svelte.js';
+
+export type BlocklistItem = components['schemas']['BlocklistItem'];
+
+/** Both blocklist endpoints require `queue:manage`. */
+export const BLOCKLIST_PERMISSION: Permission = 'queue:manage';
+
+/** The blocklist section is only shown to users who may manage the queue. */
+export function canManageBlocklist(permissions: readonly Permission[]): boolean {
+	return permissions.includes(BLOCKLIST_PERMISSION);
+}
+
+/** The day an entry was added, e.g. `2026-12-05`, or a dash. */
+export function blocklistDate(createdAt: string): string {
+	return createdAt ? createdAt.slice(0, 10) : '-';
+}
+
+/** Newest first, then by id so equal timestamps keep a stable order. */
+export function sortBlocklist(items: readonly BlocklistItem[]): BlocklistItem[] {
+	return [...items].sort((a, b) => {
+		if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? 1 : -1;
+		return b.id - a.id;
+	});
+}
+
+/** The stored reason, or a generic line when the server left it empty. */
+export function blocklistReason(reason: string): string {
+	return reason.trim() || 'The release failed.';
+}

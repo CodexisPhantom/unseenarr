@@ -813,6 +813,12 @@ fn app_router_passes_route_coverage() {
                 "/api/v1/queue/{id}/match",
                 Permission::QueueManage
             ),
+            profiles(Method::GET, "/api/v1/blocklist", Permission::QueueManage),
+            profiles(
+                Method::DELETE,
+                "/api/v1/blocklist/{id}",
+                Permission::QueueManage
+            ),
         ]
     );
 

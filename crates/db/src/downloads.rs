@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait,
+    QueryFilter, QueryOrder, Set, TransactionTrait, sea_query::OnConflict,
 };
 
 use crate::entities::{blocklist, download_clients, downloads, movies};
@@ -168,6 +168,37 @@ pub async fn set_movie(
     Ok(Some(active.update(db).await?))
 }
 
+/// Adds a release to the movie's blocklist unless it is already listed. A
+/// unique index on (`movie_id`, `release_title`) makes the insert conflict-safe,
+/// so concurrent failures cannot create duplicate rows.
+async fn blocklist_release(
+    txn: &DatabaseTransaction,
+    movie_id: i32,
+    release_title: &str,
+    indexer_id: Option<i32>,
+    reason: &str,
+) -> Result<(), DbErr> {
+    let insert = blocklist::Entity::insert(blocklist::ActiveModel {
+        movie_id: Set(movie_id),
+        release_title: Set(release_title.to_owned()),
+        indexer_id: Set(indexer_id),
+        reason: Set(reason.to_owned()),
+        created_at: Set(crate::now()),
+        ..Default::default()
+    })
+    .on_conflict(
+        OnConflict::columns([blocklist::Column::MovieId, blocklist::Column::ReleaseTitle])
+            .do_nothing()
+            .to_owned(),
+    )
+    .exec(txn)
+    .await;
+    match insert {
+        Ok(_) | Err(DbErr::RecordNotInserted) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Marks a download as `removed` and optionally adds its release to `blocklist`
 /// in one transaction. Returns the previous model, or `None` if not found or
 /// already in a final state.
@@ -191,15 +222,13 @@ pub async fn mark_removed(
 
     // TODO(#91): blocklist TV releases once `blocklist` can target a show.
     if add_to_blocklist && let Some(movie_id) = existing.movie_id {
-        blocklist::ActiveModel {
-            movie_id: Set(movie_id),
-            release_title: Set(existing.release_title.clone()),
-            indexer_id: Set(existing.indexer_id),
-            reason: Set(reason.to_owned()),
-            created_at: Set(crate::now()),
-            ..Default::default()
-        }
-        .insert(&txn)
+        blocklist_release(
+            &txn,
+            movie_id,
+            &existing.release_title,
+            existing.indexer_id,
+            reason,
+        )
         .await?;
     }
 
@@ -244,15 +273,13 @@ pub async fn fail_and_blocklist(
 
     // TODO(#91): blocklist TV releases once `blocklist` can target a show.
     if let Some(movie_id) = existing.movie_id {
-        blocklist::ActiveModel {
-            movie_id: Set(movie_id),
-            release_title: Set(existing.release_title.clone()),
-            indexer_id: Set(existing.indexer_id),
-            reason: Set(reason.to_owned()),
-            created_at: Set(crate::now()),
-            ..Default::default()
-        }
-        .insert(&txn)
+        blocklist_release(
+            &txn,
+            movie_id,
+            &existing.release_title,
+            existing.indexer_id,
+            reason,
+        )
         .await?;
     }
 
@@ -359,6 +386,64 @@ pub async fn list_blocklist_for_movie(
         .order_by_desc(blocklist::Column::Id)
         .all(db)
         .await
+}
+
+/// A blocklist row with the movie it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlocklistedRelease {
+    pub entry: blocklist::Model,
+    pub movie: movies::Model,
+}
+
+/// Lists every blocklist row, newest first.
+pub async fn list_blocklist(db: &DatabaseConnection) -> Result<Vec<blocklist::Model>, DbErr> {
+    blocklist::Entity::find()
+        .order_by_desc(blocklist::Column::Id)
+        .all(db)
+        .await
+}
+
+/// Lists every blocklist row with its movie, newest first.
+pub async fn list_blocklist_with_movie(
+    db: &DatabaseConnection,
+) -> Result<Vec<BlocklistedRelease>, DbErr> {
+    let rows = list_blocklist(db).await?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let movie_ids: Vec<i32> = rows.iter().map(|row| row.movie_id).collect();
+    let movie_map: HashMap<i32, movies::Model> = movies::Entity::find()
+        .filter(movies::Column::Id.is_in(movie_ids))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|movie| (movie.id, movie))
+        .collect();
+    Ok(rows
+        .into_iter()
+        .filter_map(|entry| {
+            let movie = movie_map.get(&entry.movie_id)?.clone();
+            Some(BlocklistedRelease { entry, movie })
+        })
+        .collect())
+}
+
+/// Loads one blocklist row by id.
+pub async fn find_blocklist(
+    db: &DatabaseConnection,
+    id: i32,
+) -> Result<Option<blocklist::Model>, DbErr> {
+    blocklist::Entity::find_by_id(id).one(db).await
+}
+
+/// Deletes one blocklist row. `Ok(true)` when a row was deleted, `Ok(false)`
+/// when no such row exists.
+pub async fn delete_blocklist(db: &DatabaseConnection, id: i32) -> Result<bool, DbErr> {
+    Ok(blocklist::Entity::delete_by_id(id)
+        .exec(db)
+        .await?
+        .rows_affected
+        > 0)
 }
 
 #[cfg(test)]
@@ -479,6 +564,113 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn blocklist_lists_deletes_and_skips_duplicates() {
+        let (db, _dir) = temp_db().await;
+        let movie_id = seed_movie(&db).await;
+
+        let first = create(
+            &db,
+            NewDownload {
+                movie_id,
+                movie_profile_id: None,
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "hash-block-1".into(),
+                release_title: "The.Matrix.1999.1080p.BluRay".into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 10_000_000_000,
+                state: "downloading".into(),
+            },
+        )
+        .await
+        .unwrap();
+        create(
+            &db,
+            NewDownload {
+                movie_id,
+                movie_profile_id: None,
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "hash-block-2".into(),
+                release_title: "The.Matrix.1999.1080p.BluRay".into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 10_000_000_000,
+                state: "downloading".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        mark_removed(&db, first.id, true, "Removed from queue")
+            .await
+            .unwrap()
+            .unwrap();
+        // The same movie and release title is only listed once.
+        let remaining = list_active(&db).await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        mark_removed(&db, remaining[0].download.id, true, "Removed from queue")
+            .await
+            .unwrap()
+            .unwrap();
+
+        let listed = list_blocklist(&db).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].movie_id, movie_id);
+        assert_eq!(listed[0].release_title, "The.Matrix.1999.1080p.BluRay");
+
+        assert!(delete_blocklist(&db, listed[0].id).await.unwrap());
+        assert!(list_blocklist(&db).await.unwrap().is_empty());
+        assert!(!delete_blocklist(&db, listed[0].id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn blocklist_release_inserts_once_for_the_same_movie_and_title() {
+        let (db, _dir) = temp_db().await;
+        let movie_id = seed_movie(&db).await;
+
+        // Separate transactions stand in for two concurrent failures.
+        for _ in 0..2 {
+            let txn = db.begin().await.unwrap();
+            blocklist_release(
+                &txn,
+                movie_id,
+                "The.Matrix.1999.1080p.BluRay",
+                None,
+                "Removed from queue",
+            )
+            .await
+            .unwrap();
+            txn.commit().await.unwrap();
+        }
+
+        let listed = list_blocklist_for_movie(&db, movie_id).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].release_title, "The.Matrix.1999.1080p.BluRay");
+    }
+
+    #[tokio::test]
+    async fn blocklist_unique_index_rejects_a_duplicate_row() {
+        let (db, _dir) = temp_db().await;
+        let movie_id = seed_movie(&db).await;
+        let new_row = || blocklist::ActiveModel {
+            movie_id: Set(movie_id),
+            release_title: Set("The.Matrix.1999.1080p.BluRay".into()),
+            indexer_id: Set(None),
+            reason: Set("Removed from queue".into()),
+            created_at: Set(crate::now()),
+            ..Default::default()
+        };
+
+        new_row().insert(&db).await.unwrap();
+        assert!(new_row().insert(&db).await.is_err());
+
+        let listed = list_blocklist_for_movie(&db, movie_id).await.unwrap();
+        assert_eq!(listed.len(), 1);
     }
 
     #[tokio::test]
