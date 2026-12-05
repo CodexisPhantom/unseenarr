@@ -34,6 +34,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0023IndexerRssLastSeen),
             Box::new(M0024Notifications),
             Box::new(M0025TrashGuideItems),
+            Box::new(M0026BlocklistUniqueRelease),
         ]
     }
 }
@@ -1321,6 +1322,36 @@ impl MigrationTrait for M0025TrashGuideItems {
         manager
             .get_connection()
             .execute_unprepared(M0025_UP)
+            .await?;
+        Ok(())
+    }
+}
+
+struct M0026BlocklistUniqueRelease;
+
+impl MigrationName for M0026BlocklistUniqueRelease {
+    fn name(&self) -> &str {
+        "m0026_blocklist_unique_release"
+    }
+}
+
+/// One row per movie and release title. Existing duplicates are collapsed onto
+/// the lowest id before the unique index is created.
+const M0026_UP: &str = r#"
+DELETE FROM blocklist
+WHERE id NOT IN (
+    SELECT MIN(id) FROM blocklist GROUP BY movie_id, release_title
+);
+CREATE UNIQUE INDEX blocklist_movie_id_release_title_uniq
+    ON blocklist (movie_id, release_title);
+"#;
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0026BlocklistUniqueRelease {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .get_connection()
+            .execute_unprepared(M0026_UP)
             .await?;
         Ok(())
     }
