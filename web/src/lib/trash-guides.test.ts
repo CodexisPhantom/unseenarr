@@ -1,0 +1,227 @@
+import { describe, expect, it } from 'vitest';
+import {
+	applyItems,
+	changeActionLabel,
+	changeActionVariant,
+	changeSummary,
+	effectiveChanges,
+	groupGuideItems,
+	guideKinds,
+	guideKey,
+	kindLabel,
+	matchesGuideQuery,
+	stateBadgeVariant,
+	stateLabel,
+	syncSummary,
+	hiddenSelectionCount,
+	toggleSelected,
+	updatedLabel,
+	type AppliedChange,
+	type GuideItem,
+	type SyncResult
+} from './trash-guides.js';
+
+const item = (over: Partial<GuideItem> = {}): GuideItem => ({
+	id: 1,
+	kind: 'quality_profile',
+	trashId: 'radarr-quality-profile-hd-bluray',
+	name: 'HD Bluray + WEB',
+	description: null,
+	state: 'not_applied',
+	keepInSync: false,
+	guideCommit: 'abc1234',
+	updatedAt: '2026-01-02T03:04:05Z',
+	...over
+});
+
+const change = (over: Partial<AppliedChange> = {}): AppliedChange => ({
+	action: 'create',
+	kind: 'custom_format',
+	name: 'HDR10',
+	reason: null,
+	trashId: 'radarr-custom-format-hdr10',
+	...over
+});
+
+const sync = (over: Partial<SyncResult> = {}): SyncResult => ({
+	added: 0,
+	applied: [],
+	changed: false,
+	commit: 'abc1234',
+	removed: 0,
+	updated: 0,
+	...over
+});
+
+describe('guideKey', () => {
+	it('keeps kinds apart even with the same trash id', () => {
+		expect(guideKey(item({ kind: 'quality_profile', trashId: 'same' }))).not.toBe(
+			guideKey(item({ kind: 'custom_format', trashId: 'same' }))
+		);
+	});
+});
+
+describe('kindLabel', () => {
+	it('names the known kinds', () => {
+		expect(kindLabel('quality_profile')).toBe('Quality profiles');
+		expect(kindLabel('custom_format')).toBe('Custom formats');
+	});
+
+	it('title cases an unknown kind and pluralises it', () => {
+		expect(kindLabel('other_kind')).toBe('Other kinds');
+		expect(kindLabel('')).toBe('');
+	});
+});
+
+describe('guideKinds', () => {
+	it('lists quality profiles before custom formats', () => {
+		const items = [item({ kind: 'custom_format' }), item({ kind: 'quality_profile' })];
+		expect(guideKinds(items)).toEqual(['quality_profile', 'custom_format']);
+	});
+
+	it('puts unknown kinds after the known ones', () => {
+		const items = [item({ kind: 'naming' }), item({ kind: 'custom_format' })];
+		expect(guideKinds(items)).toEqual(['custom_format', 'naming']);
+	});
+});
+
+describe('groupGuideItems', () => {
+	it('groups by kind and keeps the input order', () => {
+		const first = item({ id: 1, name: 'First' });
+		const second = item({ id: 2, name: 'Second' });
+		const format = item({ id: 3, kind: 'custom_format', name: 'Format' });
+
+		const groups = groupGuideItems([first, format, second]);
+
+		expect(groups.map((group) => group.kind)).toEqual(['quality_profile', 'custom_format']);
+		expect(groups[0].label).toBe('Quality profiles');
+		expect(groups[0].items.map((entry) => entry.name)).toEqual(['First', 'Second']);
+		expect(groups[1].items.map((entry) => entry.name)).toEqual(['Format']);
+	});
+});
+
+describe('matchesGuideQuery', () => {
+	it('matches the name and the description, ignoring case', () => {
+		const entry = item({ name: 'HD Bluray + WEB', description: 'Balanced 1080p' });
+		expect(matchesGuideQuery(entry, 'bluray', 'all')).toBe(true);
+		expect(matchesGuideQuery(entry, 'BALANCED', 'all')).toBe(true);
+		expect(matchesGuideQuery(entry, 'uhd', 'all')).toBe(false);
+	});
+
+	it('filters by kind and treats an empty search as every item', () => {
+		const format = item({ kind: 'custom_format' });
+		expect(matchesGuideQuery(format, '', 'custom_format')).toBe(true);
+		expect(matchesGuideQuery(format, '', 'quality_profile')).toBe(false);
+		expect(matchesGuideQuery(format, '   ', 'all')).toBe(true);
+	});
+});
+
+describe('state badges', () => {
+	it('labels every state', () => {
+		expect(stateLabel('not_applied')).toBe('Not applied');
+		expect(stateLabel('applied')).toBe('Applied');
+		expect(stateLabel('synced')).toBe('Synced');
+		expect(stateLabel('update_available')).toBe('Update available');
+		expect(stateLabel('changed_locally')).toBe('Changed locally');
+	});
+
+	it('keeps an unknown state visible', () => {
+		expect(stateLabel('weird')).toBe('weird');
+		expect(stateBadgeVariant('weird')).toBe('outline');
+	});
+
+	it('maps applied states to the filled badge', () => {
+		expect(stateBadgeVariant('applied')).toBe('default');
+		expect(stateBadgeVariant('synced')).toBe('default');
+		expect(stateBadgeVariant('update_available')).toBe('secondary');
+		expect(stateBadgeVariant('not_applied')).toBe('outline');
+	});
+});
+
+describe('planned changes', () => {
+	it('labels and colours the actions', () => {
+		expect(changeActionLabel('create')).toBe('Create');
+		expect(changeActionLabel('update')).toBe('Update');
+		expect(changeActionLabel('skip')).toBe('Skip');
+		expect(changeActionVariant('create')).toBe('default');
+		expect(changeActionVariant('update')).toBe('secondary');
+		expect(changeActionVariant('skip')).toBe('outline');
+	});
+
+	it('counts the changes by action', () => {
+		expect(changeSummary([])).toBe('No changes');
+		expect(changeSummary([change()])).toBe('1 item: 1 create');
+		expect(
+			changeSummary([
+				change(),
+				change({ action: 'update' }),
+				change({ action: 'skip' }),
+				change({ action: 'skip' })
+			])
+		).toBe('4 items: 1 create, 1 update, 2 skip');
+	});
+
+	it('leaves skipped items out of what is applied', () => {
+		const create = change();
+		const skip = change({ action: 'skip', name: 'Existing' });
+		expect(effectiveChanges([create, skip])).toEqual([create]);
+	});
+});
+
+describe('applyItems', () => {
+	it('uses the stored keep-in-sync value unless it was changed', () => {
+		const stored = item({ trashId: 'one', keepInSync: true });
+		const changed = item({ trashId: 'two', keepInSync: false });
+
+		expect(applyItems([stored, changed], {})).toEqual([
+			{ kind: 'quality_profile', trashId: 'one', keepInSync: true },
+			{ kind: 'quality_profile', trashId: 'two', keepInSync: false }
+		]);
+
+		expect(applyItems([stored, changed], { 'quality_profile:two': true })[1].keepInSync).toBe(
+			true
+		);
+	});
+});
+
+describe('toggleSelected', () => {
+	it('adds and removes a key', () => {
+		expect(toggleSelected([], 'a')).toEqual(['a']);
+		expect(toggleSelected(['a', 'b'], 'b')).toEqual(['a']);
+	});
+});
+
+describe('updatedLabel', () => {
+	it('returns the raw value when it is not a date', () => {
+		expect(updatedLabel('not a date')).toBe('not a date');
+	});
+
+	it('formats a date', () => {
+		expect(updatedLabel('2026-01-02T03:04:05Z')).not.toBe('');
+	});
+});
+
+describe('syncSummary', () => {
+	it('reports an unchanged guide', () => {
+		expect(syncSummary(sync())).toBe('The guides are up to date.');
+	});
+
+	it('counts the guide changes and the re-applied items', () => {
+		expect(syncSummary(sync({ changed: true, added: 2, updated: 1, removed: 3 }))).toBe(
+			'Guides updated: 2 added, 1 updated, 3 removed.'
+		);
+		expect(
+			syncSummary(
+				sync({ changed: true, added: 1, applied: [change(), change({ trashId: 'other' })] })
+			)
+		).toBe('Guides updated: 1 added, 0 updated, 0 removed. 2 items re-applied.');
+	});
+});
+
+describe('hiddenSelectionCount', () => {
+	it('counts selected keys outside the visible list', () => {
+		expect(hiddenSelectionCount(['a', 'b', 'c'], ['a'])).toBe(2);
+		expect(hiddenSelectionCount(['a'], ['a', 'b'])).toBe(0);
+		expect(hiddenSelectionCount([], ['a'])).toBe(0);
+	});
+});

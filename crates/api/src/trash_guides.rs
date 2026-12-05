@@ -1054,6 +1054,7 @@ mod tests {
 #[utoipa::path(
     get,
     path = "/api/v1/trash-guides",
+    operation_id = "list_trash_guides",
     tag = "trash-guides",
     responses(
         (status = 200, description = "Guide items", body = Vec<GuideItem>),

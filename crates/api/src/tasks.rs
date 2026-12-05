@@ -37,6 +37,7 @@ impl From<db::entities::scheduled_tasks::Model> for TaskStatus {
 #[utoipa::path(
     get,
     path = "/api/v1/tasks",
+    operation_id = "list_tasks",
     tag = "system",
     responses(
         (status = 200, description = "The registered tasks", body = Vec<TaskStatus>),

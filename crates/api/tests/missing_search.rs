@@ -177,15 +177,15 @@ impl App {
         .unwrap();
     }
 
-    /// The setup quality profile now allows upgrades and stops at Bluray-1080p.
-    async fn allow_upgrades_to_bluray(&self) {
+    /// The setup quality profile stops at Bluray-1080p and allows upgrades if `upgrade_allowed`.
+    async fn set_bluray_cutoff(&self, upgrade_allowed: bool) {
         let profile = quality_profiles::Entity::find()
             .one(&self.state.db)
             .await
             .unwrap()
             .unwrap();
         let mut profile: quality_profiles::ActiveModel = profile.into();
-        profile.upgrade_allowed = Set(true);
+        profile.upgrade_allowed = Set(upgrade_allowed);
         profile.cutoff_quality_id = Set(7);
         profile.items = Set(json!([
             { "type": "quality", "qualityId": 3, "allowed": true },
@@ -453,7 +453,7 @@ async fn a_file_below_the_cutoff_is_searched_for_an_upgrade() {
     let app = App::new().await;
     app.seed_movie(603, "tt0133093", "The Matrix", "matrix", Dates::released())
         .await;
-    app.allow_upgrades_to_bluray().await;
+    app.set_bluray_cutoff(true).await;
     app.manage_file(603, 3).await;
     app.add_indexer(&indexer).await;
     app.add_client(&client).await;
@@ -481,7 +481,7 @@ async fn a_file_at_the_cutoff_is_not_searched() {
     let app = App::new().await;
     app.seed_movie(603, "tt0133093", "The Matrix", "matrix", Dates::released())
         .await;
-    app.allow_upgrades_to_bluray().await;
+    app.set_bluray_cutoff(true).await;
     app.manage_file(603, 7).await;
     app.add_indexer(&indexer).await;
     db::settings::set_i64(&app.state.db, api::missing_search::INDEXER_DELAY_KEY, 0)
@@ -494,6 +494,34 @@ async fn a_file_at_the_cutoff_is_not_searched() {
             .len(),
         1,
         "the db must offer upgrade-allowed files"
+    );
+
+    let summary = api::missing_search::run(&app.state).await.unwrap();
+
+    assert_eq!(summary, api::missing_search::SearchSummary::default());
+    assert!(downloads(&app).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_file_on_a_profile_that_disallows_upgrades_is_not_searched() {
+    let _serial = SERIAL.lock().await;
+    let indexer = MockServer::start().await;
+    mount_indexer(&indexer, 0).await;
+    let app = App::new().await;
+    app.seed_movie(603, "tt0133093", "The Matrix", "matrix", Dates::released())
+        .await;
+    app.set_bluray_cutoff(false).await;
+    app.manage_file(603, 3).await;
+    app.add_indexer(&indexer).await;
+    db::settings::set_i64(&app.state.db, api::missing_search::INDEXER_DELAY_KEY, 0)
+        .await
+        .unwrap();
+    assert!(
+        db::movies::wanted(&app.state.db, usize::MAX)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the db must not offer a file when upgrades are off"
     );
 
     let summary = api::missing_search::run(&app.state).await.unwrap();
