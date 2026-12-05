@@ -387,12 +387,52 @@ pub async fn list_blocklist_for_movie(
         .await
 }
 
+/// A blocklist row with the movie it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlocklistedRelease {
+    pub entry: blocklist::Model,
+    pub movie: movies::Model,
+}
+
 /// Lists every blocklist row, newest first.
 pub async fn list_blocklist(db: &DatabaseConnection) -> Result<Vec<blocklist::Model>, DbErr> {
     blocklist::Entity::find()
         .order_by_desc(blocklist::Column::Id)
         .all(db)
         .await
+}
+
+/// Lists every blocklist row with its movie, newest first.
+pub async fn list_blocklist_with_movie(
+    db: &DatabaseConnection,
+) -> Result<Vec<BlocklistedRelease>, DbErr> {
+    let rows = list_blocklist(db).await?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let movie_ids: Vec<i32> = rows.iter().map(|row| row.movie_id).collect();
+    let movie_map: HashMap<i32, movies::Model> = movies::Entity::find()
+        .filter(movies::Column::Id.is_in(movie_ids))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|movie| (movie.id, movie))
+        .collect();
+    Ok(rows
+        .into_iter()
+        .filter_map(|entry| {
+            let movie = movie_map.get(&entry.movie_id)?.clone();
+            Some(BlocklistedRelease { entry, movie })
+        })
+        .collect())
+}
+
+/// Loads one blocklist row by id.
+pub async fn find_blocklist(
+    db: &DatabaseConnection,
+    id: i32,
+) -> Result<Option<blocklist::Model>, DbErr> {
+    blocklist::Entity::find_by_id(id).one(db).await
 }
 
 /// Deletes one blocklist row. `Ok(true)` when a row was deleted, `Ok(false)`

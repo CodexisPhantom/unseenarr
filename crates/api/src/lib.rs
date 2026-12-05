@@ -6,6 +6,7 @@ pub mod audit;
 pub mod auth;
 pub mod backups;
 pub mod base_path;
+mod blocklist;
 mod collections;
 pub mod compat;
 mod custom_formats;
@@ -683,6 +684,10 @@ pub fn routes() -> ApiRouter {
             routes!(queue::remove_queue_item, queue::retry_queue_item),
         )
         .require(Permission::QueueManage, routes!(queue::match_queue_item))
+        .require(
+            Permission::QueueManage,
+            routes!(blocklist::list_blocklist, blocklist::remove_blocklist_item),
+        )
 }
 
 /// Every Radarr v3 compatibility route, registered once with its permission.
