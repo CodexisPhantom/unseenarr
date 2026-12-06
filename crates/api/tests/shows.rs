@@ -176,19 +176,19 @@ fn episode(id: i64, number: i64, name: &str, air_date: Value) -> Value {
     json!({ "id": id, "episode_number": number, "name": name, "overview": "", "air_date": air_date, "runtime": 45 })
 }
 
-fn show_details() -> Value {
+fn show_details_for(id: i64) -> Value {
     json!({
-        "id": 1001,
-        "name": "Test Show",
-        "original_name": "Test Show (Original)",
+        "id": id,
+        "name": format!("Test Show {id}"),
+        "original_name": format!("Test Show {id} (Original)"),
         "overview": "A show for tests.",
         "first_air_date": "2020-01-01",
-        "poster_path": "/show1001.jpg",
+        "poster_path": format!("/show{id}.jpg"),
         "status": "Returning Series",
         "episode_run_time": [45],
         "networks": [{ "id": 1, "name": "Test Network" }],
         "genres": [{ "id": 18, "name": "Drama" }],
-        "external_ids": { "imdb_id": "tt1000001", "tvdb_id": 2001 },
+        "external_ids": { "imdb_id": format!("tt100{id:04}"), "tvdb_id": 2000 + id as i32 },
         "seasons": [
             { "season_number": 0, "name": "Specials", "air_date": "2019-12-24" },
             { "season_number": 1, "name": "Season 1", "air_date": "2020-01-01" },
@@ -197,50 +197,64 @@ fn show_details() -> Value {
     })
 }
 
-async fn tmdb_show(server: &MockServer) {
+fn show_details() -> Value {
+    show_details_for(1001)
+}
+
+async fn tmdb_show_for(server: &MockServer, id: i64) {
     Mock::given(method("GET"))
-        .and(path("/3/tv/1001"))
+        .and(path(format!("/3/tv/{id}")))
         .and(query_param("append_to_response", "external_ids"))
-        .respond_with(json_body(&show_details().to_string(), 200))
+        .respond_with(json_body(&show_details_for(id).to_string(), 200))
         .mount(server)
         .await;
+    // Episode TMDB ids are globally unique, so each show gets its own range.
+    let base = id * 100_000;
     let seasons = [
         (
             0,
-            json!({ "season_number": 0, "episodes": [episode(9001, 1, "Special", json!("2019-12-24"))] }),
+            json!({ "season_number": 0, "episodes": [episode(base + 9001, 1, "Special", json!("2019-12-24"))] }),
         ),
         (
             1,
             json!({ "season_number": 1, "episodes": [
-                episode(10011, 1, "Pilot", json!("2020-01-01")),
-                episode(10012, 2, "Distant", json!("2099-01-01")),
-                episode(10013, 3, "Unannounced", Value::Null),
+                episode(base + 10011, 1, "Pilot", json!("2020-01-01")),
+                episode(base + 10012, 2, "Distant", json!("2099-01-01")),
+                episode(base + 10013, 3, "Unannounced", Value::Null),
             ] }),
         ),
         (
             2,
-            json!({ "season_number": 2, "episodes": [episode(10021, 1, "Return", json!("2021-06-01"))] }),
+            json!({ "season_number": 2, "episodes": [episode(base + 10021, 1, "Return", json!("2021-06-01"))] }),
         ),
     ];
     for (number, body) in seasons {
         Mock::given(method("GET"))
-            .and(path(format!("/3/tv/1001/season/{number}")))
+            .and(path(format!("/3/tv/{id}/season/{number}")))
             .respond_with(json_body(&body.to_string(), 200))
             .mount(server)
             .await;
     }
 }
 
+async fn tmdb_show(server: &MockServer) {
+    tmdb_show_for(server, 1001).await;
+}
+
 fn add_body(lib: &Library) -> Value {
     json!({ "tmdbId": 1001, "rootFolderId": lib.root })
 }
 
-async fn add(lib: &Library, option: &str) -> Value {
-    let mut body = add_body(lib);
+async fn add_in(lib: &Library, tmdb_id: i64, root_folder_id: i64, option: &str) -> Value {
+    let mut body = json!({ "tmdbId": tmdb_id, "rootFolderId": root_folder_id });
     body["monitorOption"] = option.into();
     let (status, reply) = lib.app.owner(Method::POST, SHOWS, Some(body)).await;
     assert_eq!(status, StatusCode::CREATED, "{reply}");
     reply
+}
+
+async fn add(lib: &Library, option: &str) -> Value {
+    add_in(lib, 1001, lib.root, option).await
 }
 
 fn monitored_flags(show: &Value) -> Vec<(i32, i32, bool)> {
@@ -275,13 +289,13 @@ async fn adding_a_show_fetches_metadata_and_names_the_folder() {
     let lib = library(&server).await;
 
     let show = add(&lib, "all").await;
-    assert_eq!(show["title"], "Test Show");
-    assert_eq!(show["sortTitle"], "test show");
+    assert_eq!(show["title"], "Test Show 1001");
+    assert_eq!(show["sortTitle"], "test show 1001");
     assert_eq!(show["year"], 2020);
-    assert_eq!(show["imdbId"], "tt1000001");
+    assert_eq!(show["imdbId"], "tt1001001");
     assert_eq!(show["tmdbId"], 1001);
-    assert_eq!(show["tvdbId"], 2001);
-    assert_eq!(show["folderName"], "Test Show (2020)");
+    assert_eq!(show["tvdbId"], 3001);
+    assert_eq!(show["folderName"], "Test Show 1001 (2020)");
     assert_eq!(show["status"], "continuing");
     assert_eq!(show["seriesType"], "standard");
     assert_eq!(show["network"], "Test Network");
@@ -299,7 +313,7 @@ async fn adding_a_show_fetches_metadata_and_names_the_folder() {
         .owner(Method::GET, &format!("{SHOWS}/{}", show["id"]), None)
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(one["title"], "Test Show");
+    assert_eq!(one["title"], "Test Show 1001");
     let (status, _) = lib
         .app
         .owner(Method::GET, &format!("{SHOWS}/999"), None)
@@ -575,6 +589,136 @@ async fn changes_are_audited() {
         text.contains("show.created") && text.contains("show.updated"),
         "{text}"
     );
+}
+
+#[tokio::test]
+async fn scoped_member_sees_only_own_library_shows() {
+    let server = MockServer::start().await;
+    tmdb_show_for(&server, 1001).await;
+    tmdb_show_for(&server, 1002).await;
+    let lib = library(&server).await;
+
+    let (status, kids_lib) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/libraries",
+            Some(json!({ "name": "Kids" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{kids_lib}");
+    let kids_lib_id = kids_lib["id"].as_i64().unwrap();
+    let kids_dir = tempfile::tempdir().unwrap();
+    let (status, kids_rf) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({ "path": kids_dir.path().to_str().unwrap(), "libraryId": kids_lib_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{kids_rf}");
+    let kids_root = kids_rf["id"].as_i64().unwrap();
+
+    let show_a = add_in(&lib, 1001, lib.root, "all").await;
+    let show_b = add_in(&lib, 1002, kids_root, "all").await;
+    let episode_a = show_a["seasons"][1]["episodes"][0]["id"].clone();
+
+    let (status, role) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/roles",
+            Some(json!({
+                "name": "Kids Manager",
+                "permissions": ["library:read", "library:edit", "library:delete"],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{role}");
+    let (status, created) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/users",
+            Some(json!({
+                "name": "kid",
+                "email": "kid@example.com",
+                "password": PASSWORD,
+                "roleAssignments": [{ "roleId": role["id"], "libraryIds": [kids_lib_id] }],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let (status, cookie, _) = lib
+        .app
+        .send(
+            Method::POST,
+            "/api/auth/sign-in/email",
+            None,
+            Some(json!({ "email": "kid@example.com", "password": PASSWORD })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let cookie = cookie.unwrap();
+
+    // Lists show only the own library.
+    let (status, _, listed) = lib.app.send(Method::GET, SHOWS, Some(&cookie), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let ids: Vec<i64> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|show| show["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids, vec![show_b["id"].as_i64().unwrap()]);
+
+    // Direct access to the other library is 404, never 403.
+    let path_a = format!("{SHOWS}/{}", show_a["id"]);
+    for (method, uri, body) in [
+        (Method::GET, path_a.clone(), None),
+        (
+            Method::PATCH,
+            path_a.clone(),
+            Some(json!({ "monitored": false })),
+        ),
+        (Method::DELETE, path_a.clone(), None),
+        (
+            Method::PATCH,
+            format!("{path_a}/seasons/1"),
+            Some(json!({ "monitored": false })),
+        ),
+    ] {
+        let (status, _, _) = lib
+            .app
+            .send(method.clone(), &uri, Some(&cookie), body)
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
+    }
+
+    // An episode of show A under show B's path is 404 too.
+    let (status, _, _) = lib
+        .app
+        .send(
+            Method::PATCH,
+            &format!("{SHOWS}/{}/episodes/{episode_a}", show_b["id"]),
+            Some(&cookie),
+            Some(json!({ "monitored": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The own library still works.
+    let (status, _, _) = lib
+        .app
+        .send(
+            Method::PATCH,
+            &format!("{SHOWS}/{}/seasons/1", show_b["id"]),
+            Some(&cookie),
+            Some(json!({ "monitored": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
 }
 
 #[tokio::test]
