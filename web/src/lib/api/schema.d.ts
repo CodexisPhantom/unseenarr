@@ -2668,9 +2668,7 @@ export interface components {
             /** @description Stored encrypted and never returned. */
             password?: string | null;
             remotePath?: string | null;
-            /**
-             * @description qBittorrent only; SABnzbd has no seeding so this is stored as false.
-             */
+            /** @description qBittorrent only; SABnzbd has no seeding so this is stored as false. */
             removeCompleted?: boolean;
             tags?: number[];
             url: string;
