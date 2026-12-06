@@ -1,5 +1,5 @@
 //! The shows resource (docs/05-api.md, docs/03-domain-model.md TV section):
-//! add by TMDB id, edit, monitor seasons and episodes.
+//! add by TMDB or TVDB id, edit, monitor seasons and episodes.
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -20,7 +20,7 @@ use crate::access::{
 };
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
 use crate::error::Problem;
-use crate::tmdb::{provider_error, tv_client};
+use crate::tmdb::{tv_client, tv_provider_error};
 
 pub(crate) const MONITOR_OPTIONS: [&str; 4] = ["all", "future", "missing", "none"];
 pub(crate) const MONITOR_NEW_ITEMS: [&str; 2] = ["all", "none"];
@@ -163,7 +163,12 @@ fn default_all() -> String {
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct NewShow {
-    tmdb_id: i32,
+    /// TMDB id of the show. Required unless `tvdb_id` is given.
+    #[serde(default)]
+    tmdb_id: Option<i32>,
+    /// TVDB id of the show. Required unless `tmdb_id` is given.
+    #[serde(default)]
+    tvdb_id: Option<i32>,
     root_folder_id: i32,
     #[serde(default = "default_true")]
     monitored: bool,
@@ -208,12 +213,12 @@ fn failed(error: impl std::fmt::Display) -> Problem {
 fn show_error(error: ShowError) -> Problem {
     match error {
         ShowError::NotFound => Problem::not_found(),
-        ShowError::TmdbTaken => Problem::conflict("show_exists", "The show is already added"),
-        ShowError::NoYear => {
-            Problem::validation("tmdbId", "has no first air date on TMDB yet, so no year")
+        ShowError::TmdbTaken | ShowError::TvdbTaken => {
+            Problem::conflict("show_exists", "The show is already added")
         }
+        ShowError::NoYear => Problem::validation("tmdbId", "has no first air date yet, so no year"),
         ShowError::NoTmdbId => failed("show without TMDB id"),
-        ShowError::Provider(error) => provider_error(error),
+        ShowError::Provider(error) => tv_provider_error(error),
         ShowError::Db(error) => failed(error),
     }
 }
@@ -321,8 +326,10 @@ pub async fn get_show(
     full(&state, stored).await.map(Json)
 }
 
-/// Adds a show by TMDB id. Unseenarr fetches the metadata and names the show
-/// folder `{Show Title} ({Year})`.
+/// Adds a show by TMDB id or TVDB id (at least one is required; when both
+/// are given the TMDB path is used). Both ids are stored when the provider
+/// that answered knows them. Unseenarr fetches the metadata and names the
+/// show folder `{Show Title} ({Year})`.
 #[utoipa::path(
     post,
     path = "/api/v1/shows",
@@ -331,9 +338,9 @@ pub async fn get_show(
     responses(
         (status = 201, description = "The new show", body = Show),
         (status = 403, description = "Permission denied", body = Problem),
-        (status = 409, description = "The show is already added (`show_exists`) or the TMDB key is not set (`tmdb_not_configured`)", body = Problem),
+        (status = 409, description = "The show is already added (`show_exists`) or no metadata provider key is set (`provider_not_configured`)", body = Problem),
         (status = 422, description = "Validation failed", body = Problem),
-        (status = 502, description = "TMDB failed or refused the key", body = Problem),
+        (status = 502, description = "Every configured metadata provider failed (`provider_unavailable`, `provider_rate_limited` or `provider_key_rejected`)", body = Problem),
     )
 )]
 pub async fn create_show(
@@ -344,6 +351,12 @@ pub async fn create_show(
 ) -> Result<(StatusCode, Json<Show>), Problem> {
     check_monitor_option(&body.monitor_option)?;
     check_monitor_new_items(&body.monitor_new_items)?;
+    if body.tmdb_id.is_none() && body.tvdb_id.is_none() {
+        return Err(Problem::validation(
+            "tmdbId",
+            "one of `tmdbId` or `tvdbId` is required",
+        ));
+    }
     let root = db::root_folders::find(&state.db, body.root_folder_id)
         .await
         .map_err(failed)?
@@ -351,20 +364,55 @@ pub async fn create_show(
     if !caller.allows_in_library(Permission::LibraryAdd, root.library_id) {
         return Err(Problem::not_found());
     }
-    if db::shows::find_by_tmdb_id(&state.db, body.tmdb_id)
-        .await
-        .map_err(failed)?
-        .is_some()
+    if let Some(tmdb_id) = body.tmdb_id
+        && db::shows::find_by_tmdb_id(&state.db, tmdb_id)
+            .await
+            .map_err(failed)?
+            .is_some()
     {
         return Err(show_error(ShowError::TmdbTaken));
     }
+    if let Some(tvdb_id) = body.tvdb_id
+        && db::shows::find_by_tvdb_id(&state.db, tvdb_id)
+            .await
+            .map_err(failed)?
+            .is_some()
+    {
+        return Err(show_error(ShowError::TvdbTaken));
+    }
 
+    // With both ids the TMDB path is used; its details carry the TVDB id too.
+    let (id_field, not_found, no_year, metadata_provider) = if body.tmdb_id.is_some() {
+        (
+            "tmdbId",
+            "is not a show on TMDB",
+            "has no first air date on TMDB yet, so no year",
+            "tmdb",
+        )
+    } else {
+        (
+            "tvdbId",
+            "is not a show on TVDB",
+            "has no first air date on TVDB yet, so no year",
+            "tvdb",
+        )
+    };
     let provider = tv_client(&state).await?;
-    let metadata = match db::shows::Metadata::fetch(provider.as_ref(), body.tmdb_id).await {
+    let fetched = match body.tmdb_id {
+        Some(tmdb_id) => db::shows::Metadata::fetch(provider.as_ref(), tmdb_id).await,
+        None => {
+            db::shows::Metadata::fetch_by_tvdb_id(
+                provider.as_ref(),
+                body.tvdb_id.expect("one id checked above"),
+            )
+            .await
+        }
+    };
+    let metadata = match fetched {
         Ok(metadata) => metadata,
-        Err(ShowError::NoYear) => return Err(show_error(ShowError::NoYear)),
+        Err(ShowError::NoYear) => return Err(Problem::validation(id_field, no_year)),
         Err(ShowError::Provider(MetadataError::NotFound)) => {
-            return Err(Problem::validation("tmdbId", "is not a show on TMDB"));
+            return Err(Problem::validation(id_field, not_found));
         }
         Err(error) => return Err(show_error(error)),
     };
@@ -373,6 +421,7 @@ pub async fn create_show(
         &state.db,
         StoredNew {
             metadata,
+            metadata_provider: metadata_provider.to_owned(),
             root_folder_id: root.id,
             folder_name,
             monitored: body.monitored,
@@ -382,9 +431,9 @@ pub async fn create_show(
     )
     .await
     .map_err(show_error)?;
-    let event = Event::new("show.created")
-        .target("show", created.id)
-        .data(json!({ "title": created.title, "tmdbId": created.tmdb_id }));
+    let event = Event::new("show.created").target("show", created.id).data(
+        json!({ "title": created.title, "tmdbId": created.tmdb_id, "tvdbId": created.tvdb_id }),
+    );
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     state.publish_show_changed_in_library(created.id, root.library_id);
     Ok((StatusCode::CREATED, Json(full(&state, created).await?)))

@@ -343,6 +343,7 @@ impl From<RawShow> for ShowSummary {
     fn from(raw: RawShow) -> Self {
         Self {
             tmdb_id: raw.id,
+            tvdb_id: None,
             title: raw.name,
             original_title: raw.original_name,
             overview: raw.overview.unwrap_or_default(),
@@ -514,6 +515,7 @@ impl TvMetadataProvider for TmdbClient {
                 .into_iter()
                 .map(|episode| EpisodeDetails {
                     tmdb_id: episode.id,
+                    tvdb_id: None,
                     episode_number: episode.episode_number,
                     title: episode.name,
                     overview: episode.overview.unwrap_or_default(),

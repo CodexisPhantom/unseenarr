@@ -165,6 +165,7 @@ pub trait MetadataProvider: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShowSummary {
     pub tmdb_id: i32,
+    pub tvdb_id: Option<i32>,
     pub title: String,
     pub original_title: String,
     pub overview: String,
@@ -221,6 +222,7 @@ impl ShowDetails {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EpisodeDetails {
     pub tmdb_id: i32,
+    pub tvdb_id: Option<i32>,
     pub episode_number: i32,
     pub title: String,
     pub overview: String,
@@ -249,6 +251,136 @@ pub trait TvMetadataProvider: Send + Sync {
         tmdb_id: i32,
         season_number: i32,
     ) -> Result<SeasonDetails, MetadataError>;
+    async fn show_details_by_tvdb_id(&self, tvdb_id: i32) -> Result<ShowDetails, MetadataError> {
+        let hits = self.find_shows_by_tvdb_id(tvdb_id).await?;
+        let first = hits.first().ok_or(MetadataError::NotFound)?;
+        if first.tmdb_id == 0 {
+            return Err(MetadataError::NotFound);
+        }
+        self.show_details(first.tmdb_id).await
+    }
+    async fn season_by_tvdb_id(
+        &self,
+        tvdb_id: i32,
+        season_number: i32,
+    ) -> Result<SeasonDetails, MetadataError> {
+        let hits = self.find_shows_by_tvdb_id(tvdb_id).await?;
+        let first = hits.first().ok_or(MetadataError::NotFound)?;
+        if first.tmdb_id == 0 {
+            return Err(MetadataError::NotFound);
+        }
+        self.season(first.tmdb_id, season_number).await
+    }
+}
+
+pub struct OrderedTvProviders {
+    pub providers: Vec<Box<dyn TvMetadataProvider>>,
+}
+
+#[async_trait]
+impl TvMetadataProvider for OrderedTvProviders {
+    async fn search_shows(&self, term: &str) -> Result<Vec<ShowSummary>, MetadataError> {
+        let mut last_err: Option<MetadataError> = None;
+        let mut saw_empty = false;
+        for provider in &self.providers {
+            match provider.search_shows(term).await {
+                Ok(found) if !found.is_empty() => return Ok(found),
+                Ok(_) => saw_empty = true,
+                Err(error) => last_err = Some(error),
+            }
+        }
+        if saw_empty {
+            return Ok(Vec::new());
+        }
+        Err(last_err.unwrap_or(MetadataError::NotFound))
+    }
+
+    async fn find_shows_by_imdb_id(
+        &self,
+        imdb_id: &str,
+    ) -> Result<Vec<ShowSummary>, MetadataError> {
+        let mut last_err: Option<MetadataError> = None;
+        let mut saw_empty = false;
+        for provider in &self.providers {
+            match provider.find_shows_by_imdb_id(imdb_id).await {
+                Ok(found) if !found.is_empty() => return Ok(found),
+                Ok(_) => saw_empty = true,
+                Err(error) => last_err = Some(error),
+            }
+        }
+        if saw_empty {
+            return Ok(Vec::new());
+        }
+        Err(last_err.unwrap_or(MetadataError::NotFound))
+    }
+
+    async fn find_shows_by_tvdb_id(&self, tvdb_id: i32) -> Result<Vec<ShowSummary>, MetadataError> {
+        let mut last_err: Option<MetadataError> = None;
+        let mut saw_empty = false;
+        for provider in &self.providers {
+            match provider.find_shows_by_tvdb_id(tvdb_id).await {
+                Ok(found) if !found.is_empty() => return Ok(found),
+                Ok(_) => saw_empty = true,
+                Err(error) => last_err = Some(error),
+            }
+        }
+        if saw_empty {
+            return Ok(Vec::new());
+        }
+        Err(last_err.unwrap_or(MetadataError::NotFound))
+    }
+
+    async fn show_details(&self, tmdb_id: i32) -> Result<ShowDetails, MetadataError> {
+        let mut last_err: Option<MetadataError> = None;
+        for provider in &self.providers {
+            match provider.show_details(tmdb_id).await {
+                Ok(details) => return Ok(details),
+                Err(error) => last_err = Some(error),
+            }
+        }
+        Err(last_err.unwrap_or(MetadataError::NotFound))
+    }
+
+    async fn season(
+        &self,
+        tmdb_id: i32,
+        season_number: i32,
+    ) -> Result<SeasonDetails, MetadataError> {
+        let mut last_err: Option<MetadataError> = None;
+        for provider in &self.providers {
+            match provider.season(tmdb_id, season_number).await {
+                Ok(details) => return Ok(details),
+                Err(error) => last_err = Some(error),
+            }
+        }
+        Err(last_err.unwrap_or(MetadataError::NotFound))
+    }
+
+    async fn show_details_by_tvdb_id(&self, tvdb_id: i32) -> Result<ShowDetails, MetadataError> {
+        let mut last_err: Option<MetadataError> = None;
+        for provider in &self.providers {
+            match provider.show_details_by_tvdb_id(tvdb_id).await {
+                Ok(details) => return Ok(details),
+                Err(error) => last_err = Some(error),
+            }
+        }
+        Err(last_err.unwrap_or(MetadataError::NotFound))
+    }
+
+    async fn season_by_tvdb_id(
+        &self,
+        tvdb_id: i32,
+        season_number: i32,
+    ) -> Result<SeasonDetails, MetadataError> {
+        let mut last_err: Option<MetadataError> = None;
+        for provider in &self.providers {
+            match provider.season_by_tvdb_id(tvdb_id, season_number).await {
+                Ok(details) => return Ok(details),
+                Err(error) => last_err = Some(error),
+            }
+        }
+        Err(last_err.unwrap_or(MetadataError::NotFound))
+    }
 }
 
 /// What the user typed into a lookup.

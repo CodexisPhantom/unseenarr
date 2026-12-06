@@ -356,6 +356,7 @@ pub struct SeasonMetadata {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EpisodeMetadata {
     pub tmdb_id: i32,
+    pub tvdb_id: Option<i32>,
     pub episode_number: i32,
     pub title: String,
     pub overview: Option<String>,
@@ -367,6 +368,7 @@ pub struct EpisodeMetadata {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewShow {
     pub metadata: Metadata,
+    pub metadata_provider: String,
     pub root_folder_id: i32,
     pub folder_name: String,
     pub monitored: bool,
@@ -387,6 +389,8 @@ pub enum ShowError {
     NoTmdbId,
     /// The show is in the library already.
     TmdbTaken,
+    /// A show with the same TVDB id is in the library already.
+    TvdbTaken,
     Provider(MetadataError),
     Db(DbErr),
 }
@@ -418,31 +422,13 @@ fn minutes(value: Option<u32>) -> Result<Option<i32>, ShowError> {
 }
 
 impl Metadata {
-    /// Reads the show and every season it lists from the provider.
-    pub async fn fetch(provider: &dyn TvMetadataProvider, tmdb_id: i32) -> Result<Self, ShowError> {
-        let details = provider.show_details(tmdb_id).await?;
+    fn assemble(
+        details: unseenarr_core::metadata::ShowDetails,
+        seasons: Vec<SeasonMetadata>,
+    ) -> Result<Self, ShowError> {
         let summary = &details.summary;
         let year = summary.year().ok_or(ShowError::NoYear)?;
-        let mut seasons = Vec::new();
-        for listed in &details.seasons {
-            let season = provider.season(tmdb_id, listed.season_number).await?;
-            let mut episodes = Vec::new();
-            for episode in season.episodes {
-                episodes.push(EpisodeMetadata {
-                    tmdb_id: episode.tmdb_id,
-                    episode_number: episode.episode_number,
-                    title: episode.title,
-                    overview: some(&episode.overview),
-                    air_date: episode.air_date.filter(|date| !date.is_empty()),
-                    runtime: minutes(episode.runtime_minutes)?,
-                });
-            }
-            episodes.sort_by_key(|episode| episode.episode_number);
-            seasons.push(SeasonMetadata {
-                season_number: listed.season_number,
-                episodes,
-            });
-        }
+        let mut seasons = seasons;
         seasons.sort_by_key(|season| season.season_number);
         Ok(Self {
             tmdb_id: summary.tmdb_id,
@@ -459,6 +445,87 @@ impl Metadata {
             poster_path: summary.poster_path.clone(),
             seasons,
         })
+    }
+
+    fn episodes_of(
+        season_episodes: Vec<unseenarr_core::metadata::EpisodeDetails>,
+    ) -> Result<Vec<EpisodeMetadata>, ShowError> {
+        let mut episodes = Vec::new();
+        for episode in season_episodes {
+            episodes.push(EpisodeMetadata {
+                tmdb_id: episode.tmdb_id,
+                tvdb_id: episode.tvdb_id,
+                episode_number: episode.episode_number,
+                title: episode.title,
+                overview: some(&episode.overview),
+                air_date: episode.air_date.filter(|date| !date.is_empty()),
+                runtime: minutes(episode.runtime_minutes)?,
+            });
+        }
+        episodes.sort_by_key(|episode| episode.episode_number);
+        Ok(episodes)
+    }
+
+    /// Reads the show and every season it lists from the provider.
+    pub async fn fetch(provider: &dyn TvMetadataProvider, tmdb_id: i32) -> Result<Self, ShowError> {
+        let details = provider.show_details(tmdb_id).await?;
+        let mut seasons = Vec::new();
+        for listed in &details.seasons {
+            let season = provider.season(tmdb_id, listed.season_number).await?;
+            seasons.push(SeasonMetadata {
+                season_number: listed.season_number,
+                episodes: Self::episodes_of(season.episodes)?,
+            });
+        }
+        Self::assemble(details, seasons)
+    }
+
+    /// Reads the show and its seasons by TVDB id from the provider.
+    pub async fn fetch_by_tvdb_id(
+        provider: &dyn TvMetadataProvider,
+        tvdb_id: i32,
+    ) -> Result<Self, ShowError> {
+        let details = provider.show_details_by_tvdb_id(tvdb_id).await?;
+        let mut seasons = Vec::new();
+        if !details.seasons.is_empty() {
+            for listed in details.seasons.clone() {
+                let season = provider
+                    .season_by_tvdb_id(tvdb_id, listed.season_number)
+                    .await?;
+                seasons.push(SeasonMetadata {
+                    season_number: listed.season_number,
+                    episodes: Self::episodes_of(season.episodes)?,
+                });
+            }
+        } else {
+            let mut found_any = false;
+            for n in 0..100 {
+                match provider.season_by_tvdb_id(tvdb_id, n).await {
+                    Ok(season) => {
+                        if season.episodes.is_empty() {
+                            continue;
+                        }
+                        found_any = true;
+                        seasons.push(SeasonMetadata {
+                            season_number: n,
+                            episodes: Self::episodes_of(season.episodes)?,
+                        });
+                    }
+                    Err(MetadataError::NotFound) => {
+                        if found_any {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(error) => return Err(ShowError::Provider(error)),
+                }
+            }
+        }
+        let mut meta = Self::assemble(details, seasons)?;
+        if meta.tvdb_id.is_none() {
+            meta.tvdb_id = Some(tvdb_id);
+        }
+        Ok(meta)
     }
 }
 
@@ -513,7 +580,12 @@ fn new_episode(
         overview: Set(episode.overview.clone()),
         air_date: Set(episode.air_date.clone()),
         runtime: Set(episode.runtime),
-        tmdb_id: Set(Some(episode.tmdb_id)),
+        tvdb_id: Set(episode.tvdb_id),
+        tmdb_id: Set(if episode.tmdb_id == 0 {
+            None
+        } else {
+            Some(episode.tmdb_id)
+        }),
         monitored: Set(monitored),
         added_at: Set(now.to_owned()),
         updated_at: Set(now.to_owned()),
@@ -523,8 +595,13 @@ fn new_episode(
 
 /// Adds a show with its seasons and episodes in one transaction.
 pub async fn create(db: &DatabaseConnection, new: NewShow) -> Result<shows::Model, ShowError> {
-    if find_by_tmdb_id(db, new.metadata.tmdb_id).await?.is_some() {
+    if new.metadata.tmdb_id != 0 && find_by_tmdb_id(db, new.metadata.tmdb_id).await?.is_some() {
         return Err(ShowError::TmdbTaken);
+    }
+    if let Some(tvdb) = new.metadata.tvdb_id
+        && find_by_tvdb_id(db, tvdb).await?.is_some()
+    {
+        return Err(ShowError::TvdbTaken);
     }
     let now = crate::now();
     let mut meta = new.metadata;
@@ -532,9 +609,13 @@ pub async fn create(db: &DatabaseConnection, new: NewShow) -> Result<shows::Mode
     let txn = db.begin().await?;
     let show = shows::ActiveModel {
         tvdb_id: Set(meta.tvdb_id),
-        tmdb_id: Set(Some(meta.tmdb_id)),
+        tmdb_id: Set(if meta.tmdb_id == 0 {
+            None
+        } else {
+            Some(meta.tmdb_id)
+        }),
         imdb_id: Set(meta.imdb_id),
-        metadata_provider: Set("tmdb".into()),
+        metadata_provider: Set(new.metadata_provider.clone()),
         title: Set(meta.title),
         original_title: Set(meta.original_title),
         sort_title: Set(meta.sort_title),
@@ -650,8 +731,13 @@ pub async fn refresh(
     id: i32,
 ) -> Result<shows::Model, ShowError> {
     let current = find(db, id).await?.ok_or(ShowError::NotFound)?;
-    let tmdb_id = current.tmdb_id.ok_or(ShowError::NoTmdbId)?;
-    let meta = Metadata::fetch(provider, tmdb_id).await?;
+    let meta = if let Some(t) = current.tmdb_id {
+        Metadata::fetch(provider, t).await?
+    } else if let Some(v) = current.tvdb_id {
+        Metadata::fetch_by_tvdb_id(provider, v).await?
+    } else {
+        return Err(ShowError::NoTmdbId);
+    };
     let now = crate::now();
     let monitor_all = current.monitor_new_items == "all";
 
@@ -675,6 +761,11 @@ pub async fn refresh(
     // clear the stored ids first. The loop below sets the current ones.
     episodes::Entity::update_many()
         .col_expr(episodes::Column::TmdbId, Expr::value(Option::<i32>::None))
+        .filter(episodes::Column::ShowId.eq(id))
+        .exec(&txn)
+        .await?;
+    episodes::Entity::update_many()
+        .col_expr(episodes::Column::TvdbId, Expr::value(Option::<i32>::None))
         .filter(episodes::Column::ShowId.eq(id))
         .exec(&txn)
         .await?;
@@ -704,7 +795,12 @@ pub async fn refresh(
                     row.overview = Set(episode.overview.clone());
                     row.air_date = Set(episode.air_date.clone());
                     row.runtime = Set(episode.runtime);
-                    row.tmdb_id = Set(Some(episode.tmdb_id));
+                    row.tmdb_id = Set(if episode.tmdb_id == 0 {
+                        None
+                    } else {
+                        Some(episode.tmdb_id)
+                    });
+                    row.tvdb_id = Set(episode.tvdb_id);
                     row.updated_at = Set(now.clone());
                     row.update(&txn).await?;
                 }
@@ -828,6 +924,7 @@ mod tests {
             Ok(ShowDetails {
                 summary: ShowSummary {
                     tmdb_id: 10,
+                    tvdb_id: None,
                     title: "alpha".into(),
                     original_title: "alpha".into(),
                     overview: String::new(),

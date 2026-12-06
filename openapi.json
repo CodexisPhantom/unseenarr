@@ -6594,6 +6594,86 @@
         "x-permission": "settings:manage"
       }
     },
+    "/api/v1/settings/tvdb": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "operationId": "get_settings",
+        "responses": {
+          "200": {
+            "description": "The settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TvdbSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:read"
+      },
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "operationId": "update_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TvdbSettingsPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The settings after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TvdbSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      }
+    },
     "/api/v1/setup": {
       "get": {
         "tags": [
@@ -6704,7 +6784,7 @@
         "tags": [
           "shows"
         ],
-        "summary": "Adds a show by TMDB id. Unseenarr fetches the metadata and names the show\nfolder `{Show Title} ({Year})`.",
+        "summary": "Adds a show by TMDB id or TVDB id (at least one is required; when both\nare given the TMDB path is used). Both ids are stored when the provider\nthat answered knows them. Unseenarr fetches the metadata and names the\nshow folder `{Show Title} ({Year})`.",
         "operationId": "create_show",
         "requestBody": {
           "content": {
@@ -6738,7 +6818,7 @@
             }
           },
           "409": {
-            "description": "The show is already added (`show_exists`) or the TMDB key is not set (`tmdb_not_configured`)",
+            "description": "The show is already added (`show_exists`) or no metadata provider key is set (`provider_not_configured`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -6758,7 +6838,7 @@
             }
           },
           "502": {
-            "description": "TMDB failed or refused the key",
+            "description": "Every configured metadata provider failed (`provider_unavailable`, `provider_rate_limited` or `provider_key_rejected`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -6776,7 +6856,7 @@
         "tags": [
           "shows"
         ],
-        "summary": "Finds shows on TMDB by title, TMDB id (`tmdb:1396`), IMDb id\n(`imdb:tt0903747`) or TVDB id (`tvdb:81189`). An id that matches nothing\ngives an empty list.",
+        "summary": "Finds shows on the configured metadata providers (TMDB and TVDB, in the\norder set in settings) by title, TMDB id (`tmdb:1396`), IMDb id\n(`imdb:tt0903747`) or TVDB id (`tvdb:81189`). An id that matches nothing\ngives an empty list.",
         "operationId": "lookup_shows",
         "parameters": [
           {
@@ -6814,7 +6894,7 @@
             }
           },
           "409": {
-            "description": "The TMDB key is not set (`tmdb_not_configured`)",
+            "description": "No metadata provider is configured (`provider_not_configured`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -6834,7 +6914,7 @@
             }
           },
           "502": {
-            "description": "TMDB failed or refused the key",
+            "description": "Every configured metadata provider failed (`provider_unavailable`, `provider_rate_limited` or `provider_key_rejected`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -10880,7 +10960,6 @@
       "NewShow": {
         "type": "object",
         "required": [
-          "tmdbId",
           "rootFolderId"
         ],
         "properties": {
@@ -10898,8 +10977,20 @@
             "format": "int32"
           },
           "tmdbId": {
-            "type": "integer",
-            "format": "int32"
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "TMDB id of the show. Required unless `tvdb_id` is given."
+          },
+          "tvdbId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "TVDB id of the show. Required unless `tmdb_id` is given."
           }
         }
       },
@@ -13168,6 +13259,55 @@
           "targetUserId": {
             "type": "string",
             "description": "An enabled user who receives the Owner role."
+          }
+        }
+      },
+      "TvdbSettings": {
+        "type": "object",
+        "required": [
+          "hasApiKey",
+          "apiKeyMustBeReentered",
+          "providerOrder",
+          "overridden"
+        ],
+        "properties": {
+          "apiKeyMustBeReentered": {
+            "type": "boolean"
+          },
+          "hasApiKey": {
+            "type": "boolean"
+          },
+          "overridden": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "providerOrder": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "TvdbSettingsPatch": {
+        "type": "object",
+        "properties": {
+          "apiKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "providerOrder": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
           }
         }
       },

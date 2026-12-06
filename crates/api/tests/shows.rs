@@ -24,9 +24,20 @@ struct App {
 impl App {
     /// `tmdb` is the mock server that stands in for TMDB.
     async fn new(tmdb: &MockServer) -> Self {
+        Self::build(tmdb, None).await
+    }
+
+    async fn new_with_tvdb(tmdb: &MockServer, tvdb: &MockServer) -> Self {
+        Self::build(tmdb, Some(tvdb)).await
+    }
+
+    async fn build(tmdb: &MockServer, tvdb: Option<&MockServer>) -> Self {
         let (db, dir) = db::testing::temp_db().await;
         let mut state = AppState::new(db, "test secret", None).await.unwrap();
         state.tmdb_base_url = tmdb.uri();
+        if let Some(tvdb) = tvdb {
+            state.tvdb_base_url = tvdb.uri();
+        }
         let mut app = Self {
             router: router(state.clone()),
             state,
@@ -147,7 +158,15 @@ struct Library {
 }
 
 async fn library(server: &MockServer) -> Library {
-    let app = App::new(server).await;
+    finish_library(App::new(server).await, false).await
+}
+
+/// An app with TMDB and TVDB keys set (TVDB first), with a real root folder.
+async fn library_with_tvdb(tmdb: &MockServer, tvdb: &MockServer) -> Library {
+    finish_library(App::new_with_tvdb(tmdb, tvdb).await, true).await
+}
+
+async fn finish_library(app: App, with_tvdb: bool) -> Library {
     db::settings::set_secret(
         &app.state.db,
         &app.state.secrets,
@@ -156,6 +175,19 @@ async fn library(server: &MockServer) -> Library {
     )
     .await
     .unwrap();
+    if with_tvdb {
+        db::settings::set_secret(
+            &app.state.db,
+            &app.state.secrets,
+            "tvdb.api_key",
+            &db::secret::Secret::new("tvdb-test-key"),
+        )
+        .await
+        .unwrap();
+        db::settings::set_string(&app.state.db, "metadata.provider_order", "tvdb,tmdb")
+            .await
+            .unwrap();
+    }
     let dir = tempfile::tempdir().unwrap();
     let (status, root) = app
         .owner(
@@ -239,6 +271,29 @@ async fn tmdb_show_for(server: &MockServer, id: i64) {
 
 async fn tmdb_show(server: &MockServer) {
     tmdb_show_for(server, 1001).await;
+}
+
+const TVDB_LOGIN: &str = include_str!("../../../fixtures/tvdb/login.json");
+const TVDB_EXTENDED: &str = include_str!("../../../fixtures/tvdb/series_extended.json");
+const TVDB_EPISODES: &str = include_str!("../../../fixtures/tvdb/episodes_default.json");
+
+/// The fixture show: TVDB id 9001, TMDB id 8001 (via TVDB `remoteIds`).
+async fn tvdb_show(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/login"))
+        .respond_with(json_body(TVDB_LOGIN, 200))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/series/9001/extended"))
+        .respond_with(json_body(TVDB_EXTENDED, 200))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/series/9001/episodes/default"))
+        .respond_with(json_body(TVDB_EPISODES, 200))
+        .mount(server)
+        .await;
 }
 
 fn add_body(lib: &Library) -> Value {
@@ -792,4 +847,120 @@ async fn every_route_needs_its_library_permission() {
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
         assert_eq!(reply["requiredPermission"], permission, "{method} {uri}");
     }
+}
+
+#[tokio::test]
+async fn adding_by_tmdb_id_records_tmdb_provider() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+
+    let show = add(&lib, "all").await;
+    assert_eq!(show["tmdbId"], 1001);
+    assert_eq!(show["tvdbId"], 3001);
+    let stored = db::shows::find_by_tmdb_id(&lib.app.state.db, 1001)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.metadata_provider, "tmdb");
+    assert_eq!(stored.tvdb_id, Some(3001));
+}
+
+#[tokio::test]
+async fn adding_by_tvdb_id_only_stores_both_ids() {
+    let tmdb = MockServer::start().await;
+    let tvdb = MockServer::start().await;
+    tvdb_show(&tvdb).await;
+    let lib = library_with_tvdb(&tmdb, &tvdb).await;
+
+    let (status, show) = lib
+        .app
+        .owner(
+            Method::POST,
+            SHOWS,
+            Some(json!({ "tvdbId": 9001, "rootFolderId": lib.root })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{show}");
+    assert_eq!(show["title"], "Harbour Lights");
+    assert_eq!(show["tvdbId"], 9001);
+    // The TVDB answer carries the TMDB id in its remote ids.
+    assert_eq!(show["tmdbId"], 8001);
+    assert_eq!(show["imdbId"], "tt9000001");
+    assert_eq!(show["seasons"].as_array().unwrap().len(), 2);
+
+    let stored = db::shows::find_by_tvdb_id(&lib.app.state.db, 9001)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.metadata_provider, "tvdb");
+    assert_eq!(stored.tvdb_id, Some(9001));
+    assert_eq!(stored.tmdb_id, Some(8001));
+    let episodes = db::shows::episodes_of(&lib.app.state.db, stored.id)
+        .await
+        .unwrap();
+    assert_eq!(episodes[0].tvdb_id, Some(9101));
+}
+
+#[tokio::test]
+async fn adding_a_show_without_any_id_is_422() {
+    let server = MockServer::start().await;
+    let lib = library(&server).await;
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            SHOWS,
+            Some(json!({ "rootFolderId": lib.root })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["code"], "validation");
+    assert_eq!(reply["errors"][0]["field"], "tmdbId");
+    assert!(
+        reply["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("one of `tmdbId` or `tvdbId` is required")
+    );
+}
+
+#[tokio::test]
+async fn adding_a_show_with_a_duplicate_tvdb_id_is_409() {
+    let tmdb = MockServer::start().await;
+    let tvdb = MockServer::start().await;
+    tvdb_show(&tvdb).await;
+    let lib = library_with_tvdb(&tmdb, &tvdb).await;
+    let body = json!({ "tvdbId": 9001, "rootFolderId": lib.root });
+
+    let (status, show) = lib.app.owner(Method::POST, SHOWS, Some(body.clone())).await;
+    assert_eq!(status, StatusCode::CREATED, "{show}");
+
+    let (status, reply) = lib.app.owner(Method::POST, SHOWS, Some(body)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "show_exists");
+}
+
+#[tokio::test]
+async fn adding_a_show_by_tvdb_id_needs_library_add() {
+    let tmdb = MockServer::start().await;
+    let tvdb = MockServer::start().await;
+    let lib = library_with_tvdb(&tmdb, &tvdb).await;
+    let (_, reader, _) = lib
+        .app
+        .member("shows-reader@example.com", &["library:read"])
+        .await;
+
+    let (status, _, reply) = lib
+        .app
+        .send(
+            Method::POST,
+            SHOWS,
+            Some(&reader),
+            Some(json!({ "tvdbId": 9001, "rootFolderId": lib.root })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    assert_eq!(reply["requiredPermission"], "library:add");
 }

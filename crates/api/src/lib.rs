@@ -52,6 +52,7 @@ mod tags;
 mod tasks;
 mod tmdb;
 mod trash_guides;
+mod tvdb;
 mod users;
 mod web;
 
@@ -85,6 +86,8 @@ pub struct AppState {
     pub http: unseenarr_core::http::OutboundClient,
     /// Tests point this at a mock server.
     pub tmdb_base_url: String,
+    /// Tests point this at a mock server.
+    pub tvdb_base_url: String,
     /// Tests point this at a mock server.
     pub opensubtitles_base_url: String,
     /// The minimum delay between two OpenSubtitles calls; tests use zero.
@@ -346,6 +349,7 @@ impl AppState {
             http: unseenarr_core::http::OutboundClient::new()
                 .map_err(|error| AuthError::internal(format!("build http client: {error}")))?,
             tmdb_base_url: unseenarr_core::tmdb::DEFAULT_BASE_URL.to_owned(),
+            tvdb_base_url: unseenarr_core::tvdb::DEFAULT_BASE_URL.to_owned(),
             opensubtitles_base_url: unseenarr_core::opensubtitles::DEFAULT_BASE_URL.to_owned(),
             subtitles_min_delay: unseenarr_core::opensubtitles::DEFAULT_MIN_DELAY,
             settings_overrides: db::settings::Overrides::from_env(),
@@ -613,6 +617,8 @@ pub fn routes() -> ApiRouter {
         .require(Permission::SystemTasks, routes!(trash_guides::sync_now))
         .require(Permission::SettingsRead, routes!(tmdb::get_settings))
         .require(Permission::SettingsManage, routes!(tmdb::update_settings))
+        .require(Permission::SettingsRead, routes!(tvdb::get_settings))
+        .require(Permission::SettingsManage, routes!(tvdb::update_settings))
         .require(
             Permission::SettingsRead,
             routes!(naming_settings::get_naming, naming_settings::preview_naming),

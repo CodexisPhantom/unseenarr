@@ -68,6 +68,7 @@ async fn create_show(db: &DatabaseConnection, client: &TmdbClient) -> shows::Mod
         db,
         NewShow {
             metadata,
+            metadata_provider: "tmdb".into(),
             root_folder_id,
             folder_name: "Test Show (2020)".into(),
             monitored: true,
@@ -117,6 +118,7 @@ async fn create_with_future_monitors_only_unaired_episodes() {
         &db,
         NewShow {
             metadata,
+            metadata_provider: "tmdb".into(),
             root_folder_id: root_folder(&db).await,
             folder_name: "Test Show (2020)".into(),
             monitored: true,
@@ -188,4 +190,69 @@ async fn refresh_survives_renumbered_episode_ids() {
     assert_eq!(episodes[0].tmdb_id, Some(10012));
     assert_eq!(episodes[1].title, "Pilot");
     assert_eq!(episodes[1].tmdb_id, Some(10011));
+}
+
+const TVDB_LOGIN: &str = include_str!("../../../fixtures/tvdb/login.json");
+const TVDB_EXTENDED: &str = include_str!("../../../fixtures/tvdb/series_extended.json");
+const TVDB_EPISODES: &str = include_str!("../../../fixtures/tvdb/episodes_default.json");
+
+#[tokio::test]
+async fn create_show_from_tvdb_stores_both_ids() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/login"))
+        .respond_with(json(TVDB_LOGIN))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/series/9001/extended"))
+        .respond_with(json(TVDB_EXTENDED))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/series/9001/episodes/default"))
+        .and(query_param("season", "1"))
+        .respond_with(json(TVDB_EPISODES))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/series/9001/episodes/default"))
+        .and(query_param("season", "2"))
+        .respond_with(json(r#"{"status":"success","data":{"episodes":[]}}"#))
+        .mount(&server)
+        .await;
+    let client = unseenarr_core::tvdb::TvdbClient::new(
+        OutboundClient::new().unwrap(),
+        &server.uri(),
+        "test-key",
+    );
+    let (db, _dir) = temp_db().await;
+    let metadata = Metadata::fetch_by_tvdb_id(&client, 9001).await.unwrap();
+    assert_eq!(metadata.tvdb_id, Some(9001));
+    assert_eq!(metadata.tmdb_id, 8001);
+    let root_folder_id = root_folder(&db).await;
+    let show = db::shows::create(
+        &db,
+        NewShow {
+            metadata,
+            metadata_provider: "tvdb".into(),
+            root_folder_id,
+            folder_name: "Harbour Lights".into(),
+            monitored: true,
+            monitor_new_items: "all".into(),
+            monitor_option: "all".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let row = db::shows::find_by_tvdb_id(&db, 9001)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.tvdb_id, Some(9001));
+    assert_eq!(row.tmdb_id, Some(8001));
+    assert_eq!(row.metadata_provider, "tvdb");
+    assert_eq!(row.id, show.id);
+    let eps = db::shows::episodes_of(&db, row.id).await.unwrap();
+    assert_eq!(eps[0].tvdb_id, Some(9101));
 }

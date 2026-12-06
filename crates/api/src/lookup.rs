@@ -11,7 +11,7 @@ use utoipa::{IntoParams, ToSchema};
 use crate::AppState;
 use crate::access::{LibraryAdd, Require};
 use crate::error::Problem;
-use crate::tmdb::{client, provider_error, tv_client};
+use crate::tmdb::{client, provider_error, tv_client, tv_provider_error};
 
 /// Query of `GET /api/v1/movies/lookup`.
 #[derive(Debug, Deserialize, IntoParams)]
@@ -147,7 +147,8 @@ impl ShowLookup {
     }
 }
 
-/// Finds shows on TMDB by title, TMDB id (`tmdb:1396`), IMDb id
+/// Finds shows on the configured metadata providers (TMDB and TVDB, in the
+/// order set in settings) by title, TMDB id (`tmdb:1396`), IMDb id
 /// (`imdb:tt0903747`) or TVDB id (`tvdb:81189`). An id that matches nothing
 /// gives an empty list.
 #[utoipa::path(
@@ -158,9 +159,9 @@ impl ShowLookup {
     responses(
         (status = 200, description = "The matches", body = Vec<ShowLookup>),
         (status = 403, description = "Permission denied", body = Problem),
-        (status = 409, description = "The TMDB key is not set (`tmdb_not_configured`)", body = Problem),
+        (status = 409, description = "No metadata provider is configured (`provider_not_configured`)", body = Problem),
         (status = 422, description = "The term is empty or malformed", body = Problem),
-        (status = 502, description = "TMDB failed or refused the key", body = Problem),
+        (status = 502, description = "Every configured metadata provider failed (`provider_unavailable`, `provider_rate_limited` or `provider_key_rejected`)", body = Problem),
     )
 )]
 pub async fn lookup_shows(
@@ -175,13 +176,19 @@ pub async fn lookup_shows(
         LookupTerm::Text(text) => tv.search_shows(&text).await.map(|shows| {
             shows
                 .into_iter()
-                .map(|s| ShowLookup::new(s, None, None))
+                .map(|s| {
+                    let tvdb = s.tvdb_id;
+                    ShowLookup::new(s, tvdb, None)
+                })
                 .collect()
         }),
         LookupTerm::Imdb(id) => tv.find_shows_by_imdb_id(&id).await.map(|shows| {
             shows
                 .into_iter()
-                .map(|s| ShowLookup::new(s, None, Some(id.clone())))
+                .map(|s| {
+                    let tvdb = s.tvdb_id;
+                    ShowLookup::new(s, tvdb, Some(id.clone()))
+                })
                 .collect()
         }),
         LookupTerm::Tvdb(id) => tv.find_shows_by_tvdb_id(id).await.map(|shows| {
@@ -198,6 +205,6 @@ pub async fn lookup_shows(
     match found {
         Ok(found) => Ok(Json(found)),
         Err(MetadataError::NotFound) => Ok(Json(Vec::new())),
-        Err(error) => Err(provider_error(error)),
+        Err(error) => Err(tv_provider_error(error)),
     }
 }

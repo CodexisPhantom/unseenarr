@@ -13,6 +13,7 @@ use crate::secret::{self, Secret, SecretKey};
 /// every other key.
 pub const SECRET_KEYS: &[&str] = &[
     "tmdb.api_key",
+    "tvdb.api_key",
     "proxy.url",
     "subtitles.opensubtitles.api_key",
     "subtitles.opensubtitles.username",
