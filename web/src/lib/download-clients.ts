@@ -15,6 +15,7 @@ export interface Draft {
   remotePath: string;
   localPath: string;
   enabled: boolean;
+  removeCompleted: boolean;
 }
 
 /** The form values for a new client, or for the client being edited. */
@@ -29,7 +30,8 @@ export function draftOf(client: DownloadClient | null): Draft {
     category: client?.category ?? 'radarr',
     remotePath: client?.remotePath ?? '',
     localPath: client?.localPath ?? '',
-    enabled: client?.enabled ?? true
+    enabled: client?.enabled ?? true,
+    removeCompleted: client?.removeCompleted ?? false
   };
 }
 
@@ -70,6 +72,7 @@ export function requestBody(draft: Draft, editing: boolean) {
     category: draft.category.trim(),
     remotePath: text(draft.remotePath),
     localPath: text(draft.localPath),
-    enabled: draft.enabled
+    enabled: draft.enabled,
+    removeCompleted: draft.kind === 'sabnzbd' ? false : draft.removeCompleted
   };
 }

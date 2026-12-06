@@ -33,6 +33,9 @@ pub struct Values {
     pub remote_path: Option<String>,
     pub local_path: Option<String>,
     pub enabled: bool,
+    /// Delete an imported torrent and its data once its seeding limits are
+    /// reached (qBittorrent only; SABnzbd has no seeding).
+    pub remove_completed: bool,
     pub tags: Vec<i32>,
 }
 
@@ -131,6 +134,7 @@ pub async fn create(db: &DatabaseConnection, values: Values) -> Result<Client, C
         remote_path: Set(values.remote_path),
         local_path: Set(values.local_path),
         enabled: Set(values.enabled),
+        remove_completed: Set(values.remove_completed),
         created_at: Set(crate::now()),
         ..Default::default()
     }
@@ -163,6 +167,7 @@ pub async fn update(
     client.remote_path = Set(values.remote_path);
     client.local_path = Set(values.local_path);
     client.enabled = Set(values.enabled);
+    client.remove_completed = Set(values.remove_completed);
     client.update(&txn).await?;
     set_tags(&txn, id, &values.tags).await?;
     txn.commit().await?;
@@ -199,6 +204,7 @@ mod tests {
             remote_path: None,
             local_path: None,
             enabled: true,
+            remove_completed: false,
             tags: vec![],
         }
     }
@@ -250,12 +256,14 @@ mod tests {
 
         let mut changed = values("Beta");
         changed.category = "movies".into();
+        changed.remove_completed = true;
         changed.tags = vec![a];
         let updated = update(&db, beta.model.id, changed).await.unwrap();
         assert_eq!(
             (updated.model.category.as_str(), updated.tags),
             ("movies", vec![a])
         );
+        assert!(updated.model.remove_completed);
         assert!(matches!(
             update(&db, 999, values("x")).await,
             Err(ClientError::NotFound)

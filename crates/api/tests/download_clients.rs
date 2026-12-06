@@ -616,6 +616,65 @@ async fn sabnzbd_is_created_with_its_api_key_write_only_and_tested() {
 }
 
 #[tokio::test]
+async fn remove_completed_defaults_off_round_trips_and_sabnzbd_forces_it_off() {
+    let app = App::new().await;
+    // Off by default.
+    let (status, created) = app.owner(Method::POST, PATH, Some(body("Plain"))).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["removeCompleted"], false);
+
+    // qBittorrent opt-in round-trips, PATCH clears it, PATCH without keeps it.
+    let (status, created) = app
+        .owner(
+            Method::POST,
+            PATH,
+            Some({
+                let mut request = body("Seeded");
+                request["removeCompleted"] = json!(true);
+                request
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["removeCompleted"], true);
+    let id = created["id"].as_i64().unwrap();
+    let path = format!("{PATH}/{id}");
+
+    let (status, changed) = app
+        .owner(
+            Method::PATCH,
+            &path,
+            Some(json!({ "removeCompleted": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(changed["removeCompleted"], false);
+
+    let (status, renamed) = app
+        .owner(Method::PATCH, &path, Some(json!({ "name": "Seeded2" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    assert_eq!(renamed["removeCompleted"], false);
+
+    // SABnzbd stores false whatever the request says.
+    let (status, sab) = app
+        .owner(
+            Method::POST,
+            PATH,
+            Some(json!({
+                "name": "Sab",
+                "kind": "sabnzbd",
+                "url": "http://sabnzbd.test:8080",
+                "apiKey": "sab-key",
+                "removeCompleted": true,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{sab}");
+    assert_eq!(sab["removeCompleted"], false);
+}
+
+#[tokio::test]
 async fn a_sabnzbd_key_is_required_and_a_wrong_one_is_named() {
     let app = App::new().await;
 

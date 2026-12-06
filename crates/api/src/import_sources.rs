@@ -1242,6 +1242,7 @@ impl Run<'_> {
                         remote_path: None,
                         local_path: None,
                         enabled: false,
+                        remove_completed: false,
                         tags: self.local_tags(&item.tags),
                     },
                 )

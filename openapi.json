@@ -8405,6 +8405,7 @@
           "apiKeyMustBeReentered",
           "category",
           "enabled",
+          "removeCompleted",
           "tags",
           "createdAt"
         ],
@@ -8459,6 +8460,10 @@
               "null"
             ],
             "description": "Remote path mapping: a path as the client sees it ..."
+          },
+          "removeCompleted": {
+            "type": "boolean",
+            "description": "Delete an imported torrent and its data once its seeding limits are\nreached (qBittorrent only effect)."
           },
           "tags": {
             "type": "array",
@@ -8523,6 +8528,12 @@
           "remotePath": {
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "removeCompleted": {
+            "type": [
+              "boolean",
               "null"
             ]
           },
@@ -10087,6 +10098,10 @@
               "string",
               "null"
             ]
+          },
+          "removeCompleted": {
+            "type": "boolean",
+            "description": "qBittorrent only; SABnzbd has no seeding so this is stored as false."
           },
           "tags": {
             "type": "array",
