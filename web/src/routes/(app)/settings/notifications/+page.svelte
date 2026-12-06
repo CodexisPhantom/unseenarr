@@ -40,6 +40,16 @@
 		onError: (error) => (failure = error.message),
 		onSettled: () => queryClient.invalidateQueries({ queryKey: ['notifications'] })
 	}));
+	const test = createMutation(() => ({
+		mutationFn: async (target: NotificationTarget) => {
+			const { error } = await api.POST('/api/v1/settings/notifications/{id}/test', {
+				params: { path: { id: target.id } }
+			});
+			if (error) throw new Error(error.detail ?? error.title);
+		},
+		onSuccess: () => (failure = ''),
+		onError: (error) => (failure = error.message)
+	}));
 
 	function openForm(target: NotificationTarget | null) {
 		editing = target;
@@ -105,6 +115,14 @@
 						</Table.Cell>
 						{#if manage}
 							<Table.Cell class="space-x-2 text-end">
+								<Button
+									variant="outline"
+									size="sm"
+									disabled={test.isPending}
+									onclick={() => test.mutate(target)}
+								>
+									Send test
+								</Button>
 								<Button variant="outline" size="sm" onclick={() => openForm(target)}>Edit</Button>
 								<Button variant="outline" size="sm" onclick={() => (removing = target)}>
 									Remove

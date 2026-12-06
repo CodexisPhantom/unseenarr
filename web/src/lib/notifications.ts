@@ -1,12 +1,14 @@
 import type { components } from './api/schema.js';
 
 export type NotificationTarget = components['schemas']['NotificationTarget'];
-export type NotificationKind = 'webhook' | 'discord';
+export type NotificationKind = 'webhook' | 'discord' | 'radarr_webhook' | 'sonarr_webhook';
 export type NotificationEvent = 'grabbed' | 'imported' | 'failed';
 
 export const NOTIFICATION_KINDS: readonly { value: NotificationKind; label: string }[] = [
   { value: 'webhook', label: 'Webhook' },
-  { value: 'discord', label: 'Discord' }
+  { value: 'discord', label: 'Discord' },
+  { value: 'radarr_webhook', label: 'Webhook (Radarr format)' },
+  { value: 'sonarr_webhook', label: 'Webhook (Sonarr format)' }
 ];
 
 export const NOTIFICATION_EVENTS: readonly {
@@ -20,7 +22,12 @@ export const NOTIFICATION_EVENTS: readonly {
 ];
 
 export function isNotificationKind(value: string): value is NotificationKind {
-  return value === 'webhook' || value === 'discord';
+  return (
+    value === 'webhook' ||
+    value === 'discord' ||
+    value === 'radarr_webhook' ||
+    value === 'sonarr_webhook'
+  );
 }
 
 export function isNotificationEvent(value: string): value is NotificationEvent {

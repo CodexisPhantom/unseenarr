@@ -38,7 +38,12 @@ function valid(): Draft {
 
 describe('notifications', () => {
   it('lists kinds and events', () => {
-    expect(NOTIFICATION_KINDS.map((kind) => kind.value)).toEqual(['webhook', 'discord']);
+    expect(NOTIFICATION_KINDS.map((kind) => kind.value)).toEqual([
+      'webhook',
+      'discord',
+      'radarr_webhook',
+      'sonarr_webhook'
+    ]);
     expect(NOTIFICATION_EVENTS.map((event) => event.value)).toEqual([
       'grabbed',
       'imported',
@@ -49,6 +54,8 @@ describe('notifications', () => {
   it('recognizes kinds and events', () => {
     expect(isNotificationKind('webhook')).toBe(true);
     expect(isNotificationKind('discord')).toBe(true);
+    expect(isNotificationKind('radarr_webhook')).toBe(true);
+    expect(isNotificationKind('sonarr_webhook')).toBe(true);
     expect(isNotificationKind('email')).toBe(false);
     expect(isNotificationEvent('grabbed')).toBe(true);
     expect(isNotificationEvent('imported')).toBe(true);
@@ -59,6 +66,8 @@ describe('notifications', () => {
   it('labels kinds and events, falling back to the raw value', () => {
     expect(kindLabel('webhook')).toBe('Webhook');
     expect(kindLabel('discord')).toBe('Discord');
+    expect(kindLabel('radarr_webhook')).toBe('Webhook (Radarr format)');
+    expect(kindLabel('sonarr_webhook')).toBe('Webhook (Sonarr format)');
     expect(kindLabel('email')).toBe('email');
     expect(eventLabel('grabbed')).toBe('Grabbed');
     expect(eventLabel('imported')).toBe('Imported');
