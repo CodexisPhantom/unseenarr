@@ -641,3 +641,59 @@ async fn failed_download_is_removed_from_client_when_blocklisted() {
     assert_eq!(app.state_of(id).await.0, "failed");
     server.verify().await;
 }
+
+#[tokio::test]
+async fn failed_download_is_removed_from_sabnzbd_when_blocklisted() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("mode", "queue"))
+        .and(query_param("cat", CATEGORY))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "queue": { "slots": [] } })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("mode", "history"))
+        .and(query_param("cat", CATEGORY))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "history": {
+                "noofslots": 1,
+                "slots": [{
+                    "nzo_id": "SABnzbd_nzo_bad",
+                    "name": "The.Matrix.1999.1080p.BluRay",
+                    "category": CATEGORY,
+                    "status": "Failed",
+                    "bytes": 1000,
+                    "storage": "",
+                    "path": "",
+                    "fail_message": "Unpacking failed",
+                }],
+            },
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("mode", "history"))
+        .and(query_param("name", "delete"))
+        .and(query_param("value", "SABnzbd_nzo_bad"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status": true})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (movie_id, _) = app.seed_movie().await;
+    let client_id = app.sab_client(&server.uri()).await;
+    let id = app
+        .download(movie_id, Some(client_id), "SABnzbd_nzo_bad", "downloading")
+        .await;
+
+    let mut poller = Poller::new();
+    poller.poll(&app.state, 1000, 2).await.unwrap();
+    let (state, error, _) = app.state_of(id).await;
+    assert_eq!(state, "failed");
+    assert!(error.unwrap().contains("Unpacking failed"));
+    server.verify().await;
+}

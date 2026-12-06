@@ -1199,6 +1199,23 @@ Found",
     }
 
     #[test]
+    fn paused_upload_with_global_ratio_limit_reached_is_finished() {
+        let mut torrent = finished_torrent("pausedUP", 1.0);
+        torrent.ratio = 1.5;
+        torrent.ratio_limit = Some(-2.0);
+        torrent.max_ratio = Some(1.0);
+        assert!(torrent.seeding_finished());
+    }
+
+    #[test]
+    fn stopped_upload_with_per_torrent_time_limit_reached_is_finished() {
+        let mut torrent = finished_torrent("stoppedUP", 1.0);
+        torrent.seeding_time = 7_200;
+        torrent.seeding_time_limit = Some(3_600);
+        assert!(torrent.seeding_finished());
+    }
+
+    #[test]
     fn paused_upload_below_the_ratio_limit_is_not_finished() {
         let mut torrent = finished_torrent("pausedUP", 1.0);
         torrent.ratio = 0.5;

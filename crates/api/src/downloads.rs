@@ -297,13 +297,13 @@ async fn delete_from_client(
 
 /// Deletes imported torrents whose seeding limits are reached, for clients
 /// with `remove_completed` on. Never fails the poll; every client error is
-/// logged and skipped. Returns the number of deleted torrents.
-async fn remove_completed(state: &AppState) -> usize {
+/// logged and skipped.
+async fn remove_completed(state: &AppState) {
     let imported = match db::downloads::list_imported(&state.db).await {
         Ok(rows) => rows,
         Err(error) => {
             tracing::warn!(%error, "remove completed sweep failed to list imports");
-            return 0;
+            return;
         }
     };
     let mut by_client: HashMap<i32, (download_clients::Model, Vec<String>)> = HashMap::new();
@@ -318,13 +318,13 @@ async fn remove_completed(state: &AppState) -> usize {
             .1
             .push(row.download.client_download_id);
     }
-    let mut count = 0;
     for (client, keys) in by_client.values() {
         let connected = match connect(state, client) {
             Ok(connected) => connected,
-            Err(_) => {
+            Err(problem) => {
                 tracing::warn!(
                     client_id = client.id,
+                    detail = %problem.title,
                     "remove completed sweep cannot reach the client"
                 );
                 continue;
@@ -344,30 +344,35 @@ async fn remove_completed(state: &AppState) -> usize {
             .into_iter()
             .map(|torrent| (torrent.hash.to_ascii_lowercase(), torrent))
             .collect();
-        for key in keys {
-            let hash = key.to_ascii_lowercase();
-            let Some(torrent) = by_hash.get(&hash) else {
-                continue;
-            };
-            if !torrent.seeding_finished() {
-                continue;
-            }
-            match qb.delete(&client.category, &[hash], true).await {
-                Ok(_) => {
-                    count += 1;
+        let mut finished: Vec<String> = keys
+            .iter()
+            .map(|key| key.to_ascii_lowercase())
+            .filter(|hash| {
+                by_hash
+                    .get(hash)
+                    .is_some_and(unseenarr_core::qbittorrent::Torrent::seeding_finished)
+            })
+            .collect();
+        finished.sort();
+        finished.dedup();
+        if finished.is_empty() {
+            continue;
+        }
+        match qb.delete(&client.category, &finished, true).await {
+            Ok(deleted) => {
+                if !deleted.is_empty() {
                     tracing::info!(
                         client_id = client.id,
-                        hash = key,
-                        "removed completed torrent from the client"
+                        removed = deleted.len(),
+                        "removed completed torrents from the client"
                     );
                 }
-                Err(error) => {
-                    tracing::warn!(client_id = client.id, hash = key, %error, "remove completed sweep cannot delete the torrent");
-                }
+            }
+            Err(error) => {
+                tracing::warn!(client_id = client.id, %error, "remove completed sweep cannot delete the torrents");
             }
         }
     }
-    count
 }
 
 /// The key a row is looked up with: qBittorrent hashes are lower case.
