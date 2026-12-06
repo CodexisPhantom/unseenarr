@@ -15,6 +15,7 @@ This document explains the conventions. The compat APIs are in
 | Audit log | `/audit-log` | M1 |
 | Permission catalog | `/permissions` | M1 |
 | Movies | `/movies`, `/movies/lookup`, `/movies/{id}/profiles`, `/movies/{id}/files`, `/movies/{id}/search` | M2, M5 |
+| Shows | `/shows`, `/shows/lookup`, `/shows/{id}/seasons/{season_number}`, `/shows/{id}/episodes/{episode_id}` | M7 |
 | Collections | `/collections` | M2 |
 | Root folders, tags | `/root-folders`, `/tags` | M2 |
 | Quality profiles, qualities | `/quality-profiles`, `/qualities` | M2 |

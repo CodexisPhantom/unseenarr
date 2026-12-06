@@ -43,6 +43,7 @@ mod root_folders;
 pub mod rss;
 pub mod scheduler;
 pub mod setup;
+mod shows;
 pub mod sonarr;
 mod sonarr_episodes;
 mod sonarr_series;
@@ -129,6 +130,28 @@ impl AppState {
     fn publish_movie_changed_scoped(&self, id: i32, library_id: Option<i32>) {
         self.events.publish(crate::events::AppEvent {
             kind: "movie.updated".to_owned(),
+            data: serde_json::json!({ "id": id }),
+            permission: Some(unseenarr_core::permission::Permission::LibraryRead),
+            library_id,
+            target_user: None,
+            target_api_key: None,
+        });
+    }
+
+    /// Tells connected clients that a show row changed.
+    pub fn publish_show_changed(&self, id: i32) {
+        self.publish_show_changed_scoped(id, None);
+    }
+
+    /// Tells connected clients with access to `library_id` that a show row
+    /// changed.
+    pub fn publish_show_changed_in_library(&self, id: i32, library_id: i32) {
+        self.publish_show_changed_scoped(id, Some(library_id));
+    }
+
+    fn publish_show_changed_scoped(&self, id: i32, library_id: Option<i32>) {
+        self.events.publish(crate::events::AppEvent {
+            kind: "show.updated".to_owned(),
             data: serde_json::json!({ "id": id }),
             permission: Some(unseenarr_core::permission::Permission::LibraryRead),
             library_id,
@@ -509,6 +532,19 @@ pub fn routes() -> ApiRouter {
         .require(Permission::LibraryDelete, routes!(movies::remove_profile))
         .require(Permission::LibraryRead, routes!(movies::list_files))
         .require(Permission::LibraryDelete, routes!(movies::delete_file))
+        .require(Permission::LibraryRead, routes!(shows::list_shows))
+        .require(Permission::LibraryAdd, routes!(shows::create_show))
+        .require(Permission::LibraryRead, routes!(shows::get_show))
+        .require(Permission::LibraryEdit, routes!(shows::update_show))
+        .require(
+            Permission::LibraryEdit,
+            routes!(shows::set_season_monitored),
+        )
+        .require(
+            Permission::LibraryEdit,
+            routes!(shows::set_episode_monitored),
+        )
+        .require(Permission::LibraryDelete, routes!(shows::delete_show))
         .require(Permission::SearchRun, routes!(releases::search_movie))
         .require(
             Permission::SearchRun,

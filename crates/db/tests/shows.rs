@@ -72,6 +72,7 @@ async fn create_show(db: &DatabaseConnection, client: &TmdbClient) -> shows::Mod
             folder_name: "Test Show (2020)".into(),
             monitored: true,
             monitor_new_items: "all".into(),
+            monitor_option: "all".into(),
         },
     )
     .await
@@ -101,6 +102,36 @@ async fn fixture_creates_the_right_seasons_and_episodes() {
     assert_eq!(episodes[2].season_number, 2);
     assert_eq!(episodes[2].title, "Return");
     assert!(episodes.iter().all(|episode| episode.monitored));
+}
+
+#[tokio::test]
+async fn create_with_future_monitors_only_unaired_episodes() {
+    let server = MockServer::start().await;
+    mount_show(&server).await;
+    let (db, _dir) = temp_db().await;
+    let client = tmdb(&server);
+    let metadata = Metadata::fetch(&client, 1001).await.unwrap();
+    // Every fixture episode aired long ago, so `future` monitors the seasons
+    // but none of their episodes.
+    let show = db::shows::create(
+        &db,
+        NewShow {
+            metadata,
+            root_folder_id: root_folder(&db).await,
+            folder_name: "Test Show (2020)".into(),
+            monitored: true,
+            monitor_new_items: "all".into(),
+            monitor_option: "future".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let seasons = db::shows::seasons_of(&db, show.id).await.unwrap();
+    assert!(seasons.iter().all(|season| season.monitored));
+    let episodes = db::shows::episodes_of(&db, show.id).await.unwrap();
+    assert_eq!(episodes.len(), 3);
+    assert!(episodes.iter().all(|episode| !episode.monitored));
 }
 
 #[tokio::test]
