@@ -366,11 +366,13 @@ async fn monitor_option_future_monitors_only_unaired() {
 }
 
 #[tokio::test]
-async fn monitor_option_missing_monitors_only_aired() {
+async fn monitor_option_missing_monitors_episodes_without_files() {
     let server = MockServer::start().await;
     tmdb_show(&server).await;
     let lib = library(&server).await;
 
+    // No episode has a file on add, so future and undated episodes are
+    // monitored too; the specials never are.
     let show = add(&lib, "missing").await;
     assert!(!season_monitored(&show, 0));
     assert!(season_monitored(&show, 1));
@@ -380,8 +382,8 @@ async fn monitor_option_missing_monitors_only_aired() {
         vec![
             (0, 1, false),
             (1, 1, true),
-            (1, 2, false),
-            (1, 3, false),
+            (1, 2, true),
+            (1, 3, true),
             (2, 1, true),
         ]
     );

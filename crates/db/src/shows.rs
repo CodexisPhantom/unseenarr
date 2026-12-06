@@ -490,7 +490,10 @@ fn new_episode_monitored(
     match monitor_option {
         "all" => true,
         "future" => !aired(air_date_utc, air_date, today),
-        "missing" => aired(air_date_utc, air_date, today),
+        // Missing means without a file (docs/03). A show being added has
+        // no episode files yet, so every non-special episode qualifies,
+        // future ones included.
+        "missing" => true,
         _ => false,
     }
 }
