@@ -66,6 +66,24 @@ pub fn routes() -> CompatRouter {
             "/movie/{id}",
             radarr_movies::get_movie,
         )
+        .require(
+            Permission::LibraryAdd,
+            Method::POST,
+            "/movie",
+            radarr_movies::create_movie,
+        )
+        .require(
+            Permission::LibraryEdit,
+            Method::PUT,
+            "/movie",
+            radarr_movies::update_movie,
+        )
+        .require(
+            Permission::LibraryDelete,
+            Method::DELETE,
+            "/movie/{id}",
+            radarr_movies::delete_movie,
+        )
         .require(Permission::LibraryRead, Method::GET, "/tag", list_tags)
         .require(Permission::LibraryEdit, Method::POST, "/tag", create_tag)
         .require(

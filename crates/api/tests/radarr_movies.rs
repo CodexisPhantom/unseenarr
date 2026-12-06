@@ -30,6 +30,7 @@ const TMDB_NOT_FOUND: &str = include_str!("../../../fixtures/tmdb/error_not_foun
 
 const NULL_OBJECTS: [&str; 2] = ["MovieResource.movieFile", "MovieResource.collection"];
 
+#[derive(Debug)]
 struct Reply {
     status: StatusCode,
     content_type: String,
@@ -205,6 +206,40 @@ fn req(uri: &str, api_key: &str) -> Request<Body> {
         .uri(uri)
         .header(header::HOST, HOST)
         .header("X-Api-Key", api_key)
+        .body(Body::empty())
+        .unwrap()
+}
+
+fn post_json(uri: &str, api_key: &str, body: Value) -> Request<Body> {
+    Request::post(uri)
+        .header(header::HOST, HOST)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("X-Api-Key", api_key)
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+fn put_json(uri: &str, api_key: &str, body: Value) -> Request<Body> {
+    Request::put(uri)
+        .header(header::HOST, HOST)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("X-Api-Key", api_key)
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+fn delete_req(uri: &str, api_key: &str) -> Request<Body> {
+    Request::delete(uri)
+        .header(header::HOST, HOST)
+        .header("X-Api-Key", api_key)
+        .body(Body::empty())
+        .unwrap()
+}
+
+fn native_get(uri: String, cookie: &str) -> Request<Body> {
+    Request::get(uri)
+        .header(header::HOST, HOST)
+        .header(header::COOKIE, cookie)
         .body(Body::empty())
         .unwrap()
 }
@@ -819,4 +854,378 @@ async fn compat_movie_endpoints_require_library_read_permission() {
             .await;
         assert_eq!(unauth.status, StatusCode::UNAUTHORIZED, "{uri}");
     }
+}
+
+/// A seeded library for the write tests: TMDB mock, root folder on a temp
+/// dir, one profile, and a key with the given permissions.
+struct WriteLib {
+    app: App,
+    key: String,
+    root_path: String,
+    profile: i32,
+    _dir: TempDir,
+}
+
+async fn write_lib(permissions: &[&str]) -> (WriteLib, MockServer) {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/3/movie/603"))
+        .and(query_param("api_key", TMDB_KEY))
+        .respond_with(json_body(TMDB_MOVIE_603, 200))
+        .mount(&server)
+        .await;
+    let app = App::new(Some(server.uri())).await;
+    app.configure_tmdb_key().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root_path = dir.path().to_str().unwrap().to_owned();
+    seed_root_folder(&app, &root_path).await;
+    let profile = seed_profile(&app, "Compat-Write-1080p").await;
+    let key = app.create_key(&app.owner, permissions).await;
+    (
+        WriteLib {
+            app,
+            key,
+            root_path,
+            profile,
+            _dir: dir,
+        },
+        server,
+    )
+}
+
+fn seerr_add_body(lib: &WriteLib, monitored: bool, search: bool) -> Value {
+    json!({
+        "tmdbId": 603,
+        "title": "The Matrix",
+        "qualityProfileId": lib.profile,
+        "profileId": lib.profile,
+        "titleSlug": "603",
+        "images": [],
+        "monitored": monitored,
+        "minimumAvailability": "released",
+        "rootFolderPath": lib.root_path,
+        "addOptions": { "searchForMovie": search },
+    })
+}
+
+#[tokio::test]
+async fn post_movie_adds_to_library_and_duplicate_is_a_400_validation() {
+    let (lib, _server) = write_lib(&["library:add", "library:read"]).await;
+
+    let created = lib
+        .app
+        .send(post_json(
+            "/radarr/api/v3/movie",
+            &lib.key,
+            seerr_add_body(&lib, true, false),
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["tmdbId"], 603);
+    assert_eq!(created.body["qualityProfileId"], lib.profile);
+    assert_eq!(created.body["monitored"], true);
+    let expected_path = std::path::Path::new(&lib.root_path)
+        .join("The Matrix (1999)")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        created.body["path"],
+        serde_json::Value::String(expected_path)
+    );
+    assert_eq!(created.body["tags"], json!([]));
+    let id = created.body["id"].as_i64().unwrap();
+
+    // Native view shows the movie in the library with the chosen profile.
+    let native = lib
+        .app
+        .send(native_get(format!("/api/v1/movies/{id}"), &lib.app.owner))
+        .await;
+    assert_eq!(native.status, StatusCode::OK, "{native:?}");
+    assert_eq!(native.body["tmdbId"], 603);
+    assert_eq!(native.body["profiles"][0]["qualityProfileId"], lib.profile);
+
+    // The compat read path agrees.
+    let single = lib
+        .app
+        .send(req(&format!("/radarr/api/v3/movie/{id}"), &lib.key))
+        .await;
+    assert_eq!(single.status, StatusCode::OK, "{}", single.body);
+    assert_eq!(single.body["tmdbId"], 603);
+
+    // A second add of the same TMDB id is a Radarr-shaped validation error,
+    // not a 409 and not a 500.
+    let duplicate = lib
+        .app
+        .send(post_json(
+            "/radarr/api/v3/movie",
+            &lib.key,
+            seerr_add_body(&lib, true, false),
+        ))
+        .await;
+    assert_eq!(duplicate.status, StatusCode::BAD_REQUEST, "{duplicate:?}");
+    let errors = duplicate.body.as_array().unwrap();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0]["propertyName"], "tmdbId");
+    assert!(errors[0]["errorMessage"].as_str().is_some());
+    assert_eq!(errors[0]["errorCode"], "MovieExistsValidator");
+    assert_eq!(errors[0]["attemptedValue"], 603);
+    assert_eq!(errors[0]["severity"], "error");
+}
+
+#[tokio::test]
+async fn post_movie_rejects_bad_input_and_wrong_keys() {
+    let (lib, _server) = write_lib(&["library:add"]).await;
+
+    // Unknown root folder is a 400 validation on rootFolderPath.
+    let mut bad_root = seerr_add_body(&lib, true, false);
+    bad_root["rootFolderPath"] = json!("/nope/missing");
+    let bad = lib
+        .app
+        .send(post_json("/radarr/api/v3/movie", &lib.key, bad_root))
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{bad:?}");
+    assert_eq!(bad.body[0]["propertyName"], "rootFolderPath");
+
+    // Malformed JSON is a 400 with a message.
+    let malformed = lib
+        .app
+        .send(
+            Request::post("/radarr/api/v3/movie")
+                .header(header::HOST, HOST)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("X-Api-Key", &lib.key)
+                .body(Body::from("{oops"))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(malformed.status, StatusCode::BAD_REQUEST, "{malformed:?}");
+    assert!(malformed.body.get("message").is_some());
+
+    // Without `library:add` the route is forbidden.
+    let cookie = lib
+        .app
+        .member("writer@example.com", &["library:read"])
+        .await;
+    let read_key = lib.app.create_key(&cookie, &["library:read"]).await;
+    let forbidden = lib
+        .app
+        .send(post_json(
+            "/radarr/api/v3/movie",
+            &read_key,
+            seerr_add_body(&lib, true, false),
+        ))
+        .await;
+    assert_eq!(forbidden.status, StatusCode::FORBIDDEN, "{forbidden:?}");
+    assert_eq!(forbidden.body["requiredPermission"], "library:add");
+
+    // Without a key the route is unauthorized.
+    let unauth = lib
+        .app
+        .send(
+            Request::post("/radarr/api/v3/movie")
+                .header(header::HOST, HOST)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(seerr_add_body(&lib, true, false).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(unauth.status, StatusCode::UNAUTHORIZED, "{unauth:?}");
+    assert_eq!(unauth.body, json!({ "error": "Unauthorized" }));
+}
+
+#[tokio::test]
+async fn post_movie_with_search_requested_creates_without_search_run() {
+    // `search:run` absent: the movie is still created, the search is skipped.
+    let (lib, _server) = write_lib(&["library:add"]).await;
+    let created = lib
+        .app
+        .send(post_json(
+            "/radarr/api/v3/movie",
+            &lib.key,
+            seerr_add_body(&lib, true, true),
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+
+    // `search:run` present: creation succeeds and the search is attempted
+    // without failing the request.
+    let (lib, _server) = write_lib(&["library:add", "search:run"]).await;
+    let created = lib
+        .app
+        .send(post_json(
+            "/radarr/api/v3/movie",
+            &lib.key,
+            seerr_add_body(&lib, true, true),
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+}
+
+#[tokio::test]
+async fn put_movie_updates_monitored_tags_and_second_profile() {
+    let (lib, _server) = write_lib(&["library:add", "library:edit", "library:read"]).await;
+
+    let created = lib
+        .app
+        .send(post_json(
+            "/radarr/api/v3/movie",
+            &lib.key,
+            seerr_add_body(&lib, false, false),
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.body["id"].as_i64().unwrap();
+
+    let tag = tags::ActiveModel {
+        label: Set("seerr-tag".to_owned()),
+        ..Default::default()
+    }
+    .insert(&lib.app.state.db)
+    .await
+    .unwrap();
+
+    let second_profile = seed_profile(&lib.app, "Compat-Write-4K").await;
+
+    // Re-monitor with tags and a new second profile.
+    let updated = lib
+        .app
+        .send(put_json(
+            "/radarr/api/v3/movie",
+            &lib.key,
+            json!({
+                "id": id,
+                "tmdbId": 603,
+                "qualityProfileId": second_profile,
+                "monitored": true,
+                "tags": [tag.id],
+            }),
+        ))
+        .await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.body);
+    assert_eq!(updated.body["monitored"], true);
+    assert_eq!(updated.body["tags"], json!([tag.id]));
+    // The compat view still shows the primary profile only.
+    assert_eq!(updated.body["qualityProfileId"], lib.profile);
+
+    // The native view shows both profiles: primary unchanged, second attached
+    // as non-primary.
+    let native = lib
+        .app
+        .send(native_get(format!("/api/v1/movies/{id}"), &lib.app.owner))
+        .await;
+    assert_eq!(native.status, StatusCode::OK, "{native:?}");
+    let profiles = native.body["profiles"].as_array().unwrap();
+    assert_eq!(profiles.len(), 2);
+    assert_eq!(profiles[0]["qualityProfileId"], lib.profile);
+    assert_eq!(profiles[0]["isPrimary"], true);
+    assert_eq!(profiles[1]["qualityProfileId"], second_profile);
+    assert_eq!(profiles[1]["isPrimary"], false);
+
+    // Unknown id is a compat 404.
+    let missing = lib
+        .app
+        .send(put_json(
+            "/radarr/api/v3/movie",
+            &lib.key,
+            json!({ "id": 99999, "monitored": true }),
+        ))
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{missing:?}");
+    assert_eq!(missing.body, json!({ "message": "NotFound" }));
+
+    // Without `library:edit` the route is forbidden.
+    let cookie = lib
+        .app
+        .member("editor@example.com", &["library:read"])
+        .await;
+    let read_key = lib.app.create_key(&cookie, &["library:read"]).await;
+    let forbidden = lib
+        .app
+        .send(put_json(
+            "/radarr/api/v3/movie",
+            &read_key,
+            json!({ "id": id, "monitored": true }),
+        ))
+        .await;
+    assert_eq!(forbidden.status, StatusCode::FORBIDDEN, "{forbidden:?}");
+    assert_eq!(forbidden.body["requiredPermission"], "library:edit");
+}
+
+#[tokio::test]
+async fn delete_movie_respects_delete_files_and_permissions() {
+    let (lib, _server) = write_lib(&["library:add", "library:delete", "library:read"]).await;
+
+    // With `deleteFiles=true` the folder goes away; the root folder stays.
+    let created = lib
+        .app
+        .send(post_json(
+            "/radarr/api/v3/movie",
+            &lib.key,
+            seerr_add_body(&lib, true, false),
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.body["id"].as_i64().unwrap();
+    let path = created.body["path"].as_str().unwrap().to_owned();
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::write(format!("{path}/movie.mkv"), b"data").unwrap();
+
+    let deleted = lib
+        .app
+        .send(delete_req(
+            &format!("/radarr/api/v3/movie/{id}?deleteFiles=true"),
+            &lib.key,
+        ))
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{deleted:?}");
+    assert!(!std::path::Path::new(&path).exists());
+    assert!(std::path::Path::new(&lib.root_path).exists());
+    let gone = lib
+        .app
+        .send(req(&format!("/radarr/api/v3/movie/{id}"), &lib.key))
+        .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+
+    // Without `deleteFiles` the folder stays.
+    let created = lib
+        .app
+        .send(post_json(
+            "/radarr/api/v3/movie",
+            &lib.key,
+            seerr_add_body(&lib, true, false),
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.body["id"].as_i64().unwrap();
+    let path = created.body["path"].as_str().unwrap().to_owned();
+    std::fs::create_dir_all(&path).unwrap();
+
+    let deleted = lib
+        .app
+        .send(delete_req(&format!("/radarr/api/v3/movie/{id}"), &lib.key))
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{deleted:?}");
+    assert!(std::path::Path::new(&path).exists());
+
+    // Missing movie is a compat 404.
+    let missing = lib
+        .app
+        .send(delete_req("/radarr/api/v3/movie/99999", &lib.key))
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{missing:?}");
+    assert_eq!(missing.body, json!({ "message": "NotFound" }));
+
+    // Without `library:delete` the route is forbidden.
+    let cookie = lib
+        .app
+        .member("deleter@example.com", &["library:read"])
+        .await;
+    let read_key = lib.app.create_key(&cookie, &["library:read"]).await;
+    let forbidden = lib
+        .app
+        .send(delete_req(&format!("/radarr/api/v3/movie/{id}"), &read_key))
+        .await;
+    assert_eq!(forbidden.status, StatusCode::FORBIDDEN, "{forbidden:?}");
+    assert_eq!(forbidden.body["requiredPermission"], "library:delete");
 }
