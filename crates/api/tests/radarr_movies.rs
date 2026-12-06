@@ -12,7 +12,7 @@ use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
 use db::entities::{
     collections, movie_files, movie_profiles, movie_tags, movies, quality_profiles,
-    role_permissions, roles, root_folders, tags, user_roles,
+    role_permissions, roles, root_folders, tags, user_role_libraries, user_roles,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -242,6 +242,94 @@ fn native_get(uri: String, cookie: &str) -> Request<Body> {
         .header(header::COOKIE, cookie)
         .body(Body::empty())
         .unwrap()
+}
+
+fn owner_post(uri: &str, cookie: &str, body: Value) -> Request<Body> {
+    Request::post(uri)
+        .header(header::HOST, HOST)
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::COOKIE, cookie)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+/// Like `App::member`, but the role is scoped to `library_ids` only.
+async fn scoped_member(
+    app: &App,
+    email: &str,
+    permissions: &[&str],
+    library_ids: &[i32],
+) -> String {
+    app.state.policy.admit_next_signup();
+    let body = json!({ "name": "Member", "email": email, "password": PASSWORD });
+    let response = app
+        .router
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/sign-up/email")
+                .header(header::HOST, HOST)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .find(|cookie| cookie.contains("session_token="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let payload: Value = serde_json::from_slice(&bytes).unwrap();
+    let user_id = payload["user"]["id"].as_str().unwrap().to_owned();
+
+    let role = roles::ActiveModel {
+        name: Set(format!("Role of {email}")),
+        is_owner: Set(false),
+        created_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    for permission in permissions {
+        role_permissions::ActiveModel {
+            role_id: Set(role.id),
+            permission: Set((*permission).into()),
+        }
+        .insert(&app.state.db)
+        .await
+        .unwrap();
+    }
+    user_roles::ActiveModel {
+        user_id: Set(user_id.clone()),
+        role_id: Set(role.id),
+        all_libraries: Set(false),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    for library_id in library_ids {
+        user_role_libraries::ActiveModel {
+            user_id: Set(user_id.clone()),
+            role_id: Set(role.id),
+            library_id: Set(*library_id),
+        }
+        .insert(&app.state.db)
+        .await
+        .unwrap();
+    }
+    cookie
 }
 
 fn json_body(body: &str, status: u16) -> ResponseTemplate {
@@ -1035,7 +1123,11 @@ async fn post_movie_rejects_bad_input_and_wrong_keys() {
 }
 
 #[tokio::test]
-async fn post_movie_with_search_requested_creates_without_search_run() {
+async fn post_movie_with_search_requested_succeeds_with_and_without_search_run() {
+    // The permission gate for the search side effect
+    // (`searchForMovie && monitored && search:run` in `create_movie`) is not
+    // observable without flakiness, so these cases only assert that creation
+    // succeeds regardless of `search:run`.
     // `search:run` absent: the movie is still created, the search is skipped.
     let (lib, _server) = write_lib(&["library:add"]).await;
     let created = lib
@@ -1048,8 +1140,8 @@ async fn post_movie_with_search_requested_creates_without_search_run() {
         .await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
 
-    // `search:run` present: creation succeeds and the search is attempted
-    // without failing the request.
+    // `search:run` present: creation succeeds without the request waiting for
+    // or failing on the search.
     let (lib, _server) = write_lib(&["library:add", "search:run"]).await;
     let created = lib
         .app
@@ -1060,6 +1152,19 @@ async fn post_movie_with_search_requested_creates_without_search_run() {
         ))
         .await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+
+    // Unmonitored with `searchForMovie`: still a plain 201 create.
+    let (lib, _server) = write_lib(&["library:add", "search:run"]).await;
+    let created = lib
+        .app
+        .send(post_json(
+            "/radarr/api/v3/movie",
+            &lib.key,
+            seerr_add_body(&lib, false, true),
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["monitored"], false);
 }
 
 #[tokio::test]
@@ -1150,6 +1255,82 @@ async fn put_movie_updates_monitored_tags_and_second_profile() {
         .await;
     assert_eq!(forbidden.status, StatusCode::FORBIDDEN, "{forbidden:?}");
     assert_eq!(forbidden.body["requiredPermission"], "library:edit");
+
+    // Without a key the route is unauthorized.
+    let unauth = lib
+        .app
+        .send(
+            Request::put("/radarr/api/v3/movie")
+                .header(header::HOST, HOST)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "id": id }).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(unauth.status, StatusCode::UNAUTHORIZED, "{unauth:?}");
+    assert_eq!(unauth.body, json!({ "error": "Unauthorized" }));
+}
+
+#[tokio::test]
+async fn put_movie_second_profile_attach_needs_library_add() {
+    let (lib, _server) = write_lib(&["library:add", "library:edit", "library:read"]).await;
+
+    let created = lib
+        .app
+        .send(post_json(
+            "/radarr/api/v3/movie",
+            &lib.key,
+            seerr_add_body(&lib, false, false),
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.body["id"].as_i64().unwrap();
+    let second_profile = seed_profile(&lib.app, "Compat-EditOnly-4K").await;
+
+    // An edit-only key cannot attach a profile it could not add natively: a
+    // scoped 404, and the movie is unchanged.
+    let cookie = lib
+        .app
+        .member("editonly@example.com", &["library:edit"])
+        .await;
+    let edit_key = lib.app.create_key(&cookie, &["library:edit"]).await;
+    let denied = lib
+        .app
+        .send(put_json(
+            "/radarr/api/v3/movie",
+            &edit_key,
+            json!({ "id": id, "qualityProfileId": second_profile }),
+        ))
+        .await;
+    assert_eq!(denied.status, StatusCode::NOT_FOUND, "{denied:?}");
+    assert_eq!(denied.body, json!({ "message": "NotFound" }));
+    let native = lib
+        .app
+        .send(native_get(format!("/api/v1/movies/{id}"), &lib.app.owner))
+        .await;
+    assert_eq!(native.status, StatusCode::OK, "{native:?}");
+    assert_eq!(native.body["monitored"], false);
+    assert_eq!(native.body["profiles"].as_array().unwrap().len(), 1);
+
+    // The same key can still touch what it already has: an already-attached
+    // profile plus a monitored toggle succeeds.
+    let updated = lib
+        .app
+        .send(put_json(
+            "/radarr/api/v3/movie",
+            &edit_key,
+            json!({ "id": id, "qualityProfileId": lib.profile, "monitored": true }),
+        ))
+        .await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.body);
+    assert_eq!(updated.body["monitored"], true);
+    let native = lib
+        .app
+        .send(native_get(format!("/api/v1/movies/{id}"), &lib.app.owner))
+        .await;
+    assert_eq!(native.status, StatusCode::OK, "{native:?}");
+    assert_eq!(native.body["monitored"], true);
+    assert_eq!(native.body["profiles"].as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -1174,7 +1355,7 @@ async fn delete_movie_respects_delete_files_and_permissions() {
     let deleted = lib
         .app
         .send(delete_req(
-            &format!("/radarr/api/v3/movie/{id}?deleteFiles=true"),
+            &format!("/radarr/api/v3/movie/{id}?deleteFiles=true&addImportExclusion=false"),
             &lib.key,
         ))
         .await;
@@ -1201,9 +1382,13 @@ async fn delete_movie_respects_delete_files_and_permissions() {
     let path = created.body["path"].as_str().unwrap().to_owned();
     std::fs::create_dir_all(&path).unwrap();
 
+    // `addImportExclusion` is accepted and ignored: the folder still stays.
     let deleted = lib
         .app
-        .send(delete_req(&format!("/radarr/api/v3/movie/{id}"), &lib.key))
+        .send(delete_req(
+            &format!("/radarr/api/v3/movie/{id}?addImportExclusion=true"),
+            &lib.key,
+        ))
         .await;
     assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{deleted:?}");
     assert!(std::path::Path::new(&path).exists());
@@ -1228,4 +1413,171 @@ async fn delete_movie_respects_delete_files_and_permissions() {
         .await;
     assert_eq!(forbidden.status, StatusCode::FORBIDDEN, "{forbidden:?}");
     assert_eq!(forbidden.body["requiredPermission"], "library:delete");
+
+    // Without a key the route is unauthorized.
+    let unauth = lib
+        .app
+        .send(
+            Request::delete(format!("/radarr/api/v3/movie/{id}"))
+                .header(header::HOST, HOST)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(unauth.status, StatusCode::UNAUTHORIZED, "{unauth:?}");
+    assert_eq!(unauth.body, json!({ "error": "Unauthorized" }));
+}
+
+#[tokio::test]
+async fn compat_movie_writes_respect_library_scope() {
+    let (lib, _server) = write_lib(&["library:add"]).await;
+    let default_lib = db::libraries::default_id(&lib.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let path_b = dir_b.path().to_str().unwrap().to_owned();
+
+    // Second library B with its own root folder.
+    let created_lib = lib
+        .app
+        .send(owner_post(
+            "/api/v1/libraries",
+            &lib.app.owner,
+            json!({ "name": "Compat-B" }),
+        ))
+        .await;
+    assert_eq!(created_lib.status, StatusCode::CREATED, "{created_lib:?}");
+    let lib_b = created_lib.body["id"].as_i64().unwrap() as i32;
+    let created_rf = lib
+        .app
+        .send(owner_post(
+            "/api/v1/root-folders",
+            &lib.app.owner,
+            json!({ "path": path_b, "libraryId": lib_b }),
+        ))
+        .await;
+    assert_eq!(created_rf.status, StatusCode::CREATED, "{created_rf:?}");
+    let root_b = created_rf.body["id"].as_i64().unwrap() as i32;
+
+    // A movie living in B, seeded directly (no second TMDB fixture needed).
+    let movie_b = db::movies::create(
+        &lib.app.state.db,
+        db::movies::NewMovie {
+            metadata: db::movies::Metadata {
+                tmdb_id: 604,
+                imdb_id: None,
+                title: "Scoped B".to_owned(),
+                original_title: None,
+                sort_title: "scoped b".to_owned(),
+                year: 2024,
+                overview: None,
+                runtime: Some(100),
+                status: "released".to_owned(),
+                in_cinemas: None,
+                digital_release: None,
+                physical_release: None,
+                poster_path: None,
+            },
+            root_folder_id: root_b,
+            folder_name: "Scoped B (2024)".to_owned(),
+            monitored: true,
+            minimum_availability: "released".to_owned(),
+            collection_id: None,
+        },
+        &[lib.profile],
+        &[],
+    )
+    .await
+    .unwrap();
+    let folder_b = std::path::Path::new(&path_b).join("Scoped B (2024)");
+    std::fs::create_dir_all(&folder_b).unwrap();
+
+    // Key scoped to the default library only.
+    let cookie = scoped_member(
+        &lib.app,
+        "scoped@example.com",
+        &[
+            "library:add",
+            "library:edit",
+            "library:delete",
+            "library:read",
+        ],
+        &[default_lib],
+    )
+    .await;
+    let scoped_key = lib
+        .app
+        .create_key(
+            &cookie,
+            &[
+                "library:add",
+                "library:edit",
+                "library:delete",
+                "library:read",
+            ],
+        )
+        .await;
+
+    // POST into B's root folder: scoped 404, nothing created.
+    let mut foreign = seerr_add_body(&lib, true, false);
+    foreign["tmdbId"] = json!(605);
+    foreign["rootFolderPath"] = json!(&path_b);
+    let post_b = lib
+        .app
+        .send(post_json("/radarr/api/v3/movie", &scoped_key, foreign))
+        .await;
+    assert_eq!(post_b.status, StatusCode::NOT_FOUND, "{post_b:?}");
+    assert_eq!(post_b.body, json!({ "message": "NotFound" }));
+    assert!(
+        db::movies::find_movie_by_tmdb_id(&lib.app.state.db, 605)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // PUT and DELETE against B's movie: scoped 404, movie and folder intact.
+    let put_b = lib
+        .app
+        .send(put_json(
+            "/radarr/api/v3/movie",
+            &scoped_key,
+            json!({ "id": movie_b.model.id, "monitored": false }),
+        ))
+        .await;
+    assert_eq!(put_b.status, StatusCode::NOT_FOUND, "{put_b:?}");
+    assert!(
+        db::movies::find(&lib.app.state.db, movie_b.model.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .model
+            .monitored
+    );
+    let delete_b = lib
+        .app
+        .send(delete_req(
+            &format!("/radarr/api/v3/movie/{}?deleteFiles=true", movie_b.model.id),
+            &scoped_key,
+        ))
+        .await;
+    assert_eq!(delete_b.status, StatusCode::NOT_FOUND, "{delete_b:?}");
+    assert!(
+        db::movies::find(&lib.app.state.db, movie_b.model.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(folder_b.exists());
+
+    // Control: the same key adds into its own library.
+    let created = lib
+        .app
+        .send(post_json(
+            "/radarr/api/v3/movie",
+            &scoped_key,
+            seerr_add_body(&lib, true, false),
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
 }

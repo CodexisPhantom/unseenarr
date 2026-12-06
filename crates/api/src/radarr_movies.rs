@@ -613,7 +613,19 @@ pub async fn update_movie(
     if let Some(profile_id) = update.quality_profile_id {
         check_profile_compat(&state, profile_id).await?;
     }
-    let updated = db::movies::update(
+    // Attaching a new profile is an add, as in native `POST
+    // /movies/{id}/profiles` (`library:add`): an edit-only key must not gain
+    // it. Decided before any write so a denied attach changes nothing.
+    let attach_profile = update.quality_profile_id.filter(|profile_id| {
+        !stored
+            .profiles
+            .iter()
+            .any(|profile| profile.quality_profile_id == *profile_id)
+    });
+    if attach_profile.is_some() && !caller.allows_in_library(Permission::LibraryAdd, library_id) {
+        return Err(CompatError::not_found());
+    }
+    db::movies::update(
         &state.db,
         update.id,
         db::movies::Patch {
@@ -635,14 +647,11 @@ pub async fn update_movie(
         }
     })?;
 
-    if let Some(profile_id) = update.quality_profile_id
-        && !updated
-            .profiles
-            .iter()
-            .any(|profile| profile.quality_profile_id == profile_id)
-    {
+    let mut attached_profile: Option<i32> = None;
+    if let Some(profile_id) = attach_profile {
         match db::movies::add_profile(&state.db, update.id, profile_id).await {
-            Ok(_) | Err(db::movies::MovieError::ProfileTaken) => {}
+            Ok(_) => attached_profile = Some(profile_id),
+            Err(db::movies::MovieError::ProfileTaken) => {}
             Err(db::movies::MovieError::NotFound) => return Err(CompatError::not_found()),
             Err(db::movies::MovieError::Db(error)) => return Err(db_failed(error)),
             Err(_) => {
@@ -668,6 +677,13 @@ pub async fn update_movie(
             .into_data(),
     );
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    if let Some(profile_id) = attached_profile {
+        // Native `POST /movies/{id}/profiles` payload parity.
+        let event = Event::new("movie.profile_added")
+            .target("movie", update.id)
+            .data(json!({ "qualityProfileId": profile_id }));
+        record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    }
     state.publish_movie_changed_in_library(update.id, library_id);
 
     Ok(Json(movie_resource_of(&state, &stored).await?))
