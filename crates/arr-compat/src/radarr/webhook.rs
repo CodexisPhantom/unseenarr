@@ -37,7 +37,7 @@ pub struct WebhookLanguage {
     pub name: String,
 }
 
-/// The ten media-info keys the webhook file carries. Anything the probe did
+/// The nine media-info keys the webhook file carries. Anything the probe did
 /// not store defaults (`0`, `""`, `[]`).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
