@@ -1,0 +1,649 @@
+use api::{AppState, router};
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{Method, Request, StatusCode, header};
+use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
+use db::entities::{role_permissions, roles, user_roles};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tower::ServiceExt;
+use wiremock::matchers::{method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const HOST: &str = "unseenarr.test";
+const ORIGIN: &str = "http://unseenarr.test";
+const PASSWORD: &str = "correct horse";
+
+struct App {
+    router: Router,
+    state: AppState,
+    owner: String,
+    _dir: TempDir,
+}
+
+impl App {
+    /// `tmdb` is the mock server that stands in for TMDB.
+    async fn new(tmdb: &MockServer) -> Self {
+        let (db, dir) = db::testing::temp_db().await;
+        let mut state = AppState::new(db, "test secret", None).await.unwrap();
+        state.tmdb_base_url = tmdb.uri();
+        let mut app = Self {
+            router: router(state.clone()),
+            state,
+            owner: String::new(),
+            _dir: dir,
+        };
+        let body = json!({ "name": "Owner", "email": "owner@example.com", "password": PASSWORD });
+        let (status, cookie, reply) = app
+            .send(Method::POST, "/api/v1/setup", None, Some(body))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+        app.owner = cookie.unwrap();
+        app
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Option<String>, Value) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, HOST)
+            .header(header::ORIGIN, ORIGIN);
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        let body = match body {
+            Some(body) => {
+                request = request.header(header::CONTENT_TYPE, "application/json");
+                Body::from(body.to_string())
+            }
+            None => Body::empty(),
+        };
+        let response = self
+            .router
+            .clone()
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let cookie = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .find(|cookie| cookie.contains("session_token="))
+            .map(|cookie| cookie.split(';').next().unwrap().to_owned());
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (
+            status,
+            cookie,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn owner(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let (status, _, body) = self.send(method, path, Some(&self.owner), body).await;
+        (status, body)
+    }
+
+    /// A user who holds a new role with `permissions`. Returns the user's
+    /// cookie and the role id.
+    async fn member(&self, email: &str, permissions: &[&str]) -> (String, String, i32) {
+        self.state.policy.admit_next_signup();
+        let body = json!({ "name": "Member", "email": email, "password": PASSWORD });
+        let (status, cookie, reply) = self
+            .send(Method::POST, "/api/auth/sign-up/email", None, Some(body))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let user_id = reply["user"]["id"].as_str().unwrap().to_owned();
+        let role = roles::ActiveModel {
+            name: Set(format!("Role of {email}")),
+            is_owner: Set(false),
+            created_at: Set(db::now()),
+            updated_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap();
+        for permission in permissions {
+            role_permissions::ActiveModel {
+                role_id: Set(role.id),
+                permission: Set((*permission).into()),
+            }
+            .insert(&self.state.db)
+            .await
+            .unwrap();
+        }
+        user_roles::ActiveModel {
+            user_id: Set(user_id.clone()),
+            role_id: Set(role.id),
+            all_libraries: Set(true),
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap();
+        (user_id, cookie.unwrap(), role.id)
+    }
+}
+
+const SHOWS: &str = "/api/v1/shows";
+const KEY: &str = "fixture-key-0123456789abcdef";
+
+fn json_body(body: &str, status: u16) -> ResponseTemplate {
+    ResponseTemplate::new(status).set_body_raw(body.as_bytes().to_vec(), "application/json")
+}
+
+/// An app whose TMDB key is set, with a real root folder.
+struct Library {
+    app: App,
+    root: i64,
+    dir: TempDir,
+}
+
+async fn library(server: &MockServer) -> Library {
+    let app = App::new(server).await;
+    db::settings::set_secret(
+        &app.state.db,
+        &app.state.secrets,
+        "tmdb.api_key",
+        &db::secret::Secret::new(KEY),
+    )
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (status, root) = app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({ "path": dir.path().to_str().unwrap() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{root}");
+    Library {
+        root: root["id"].as_i64().unwrap(),
+        app,
+        dir,
+    }
+}
+
+fn episode(id: i64, number: i64, name: &str, air_date: Value) -> Value {
+    json!({ "id": id, "episode_number": number, "name": name, "overview": "", "air_date": air_date, "runtime": 45 })
+}
+
+fn show_details() -> Value {
+    json!({
+        "id": 1001,
+        "name": "Test Show",
+        "original_name": "Test Show (Original)",
+        "overview": "A show for tests.",
+        "first_air_date": "2020-01-01",
+        "poster_path": "/show1001.jpg",
+        "status": "Returning Series",
+        "episode_run_time": [45],
+        "networks": [{ "id": 1, "name": "Test Network" }],
+        "genres": [{ "id": 18, "name": "Drama" }],
+        "external_ids": { "imdb_id": "tt1000001", "tvdb_id": 2001 },
+        "seasons": [
+            { "season_number": 0, "name": "Specials", "air_date": "2019-12-24" },
+            { "season_number": 1, "name": "Season 1", "air_date": "2020-01-01" },
+            { "season_number": 2, "name": "Season 2", "air_date": "2021-01-01" }
+        ]
+    })
+}
+
+async fn tmdb_show(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/3/tv/1001"))
+        .and(query_param("append_to_response", "external_ids"))
+        .respond_with(json_body(&show_details().to_string(), 200))
+        .mount(server)
+        .await;
+    let seasons = [
+        (
+            0,
+            json!({ "season_number": 0, "episodes": [episode(9001, 1, "Special", json!("2019-12-24"))] }),
+        ),
+        (
+            1,
+            json!({ "season_number": 1, "episodes": [
+                episode(10011, 1, "Pilot", json!("2020-01-01")),
+                episode(10012, 2, "Distant", json!("2099-01-01")),
+                episode(10013, 3, "Unannounced", Value::Null),
+            ] }),
+        ),
+        (
+            2,
+            json!({ "season_number": 2, "episodes": [episode(10021, 1, "Return", json!("2021-06-01"))] }),
+        ),
+    ];
+    for (number, body) in seasons {
+        Mock::given(method("GET"))
+            .and(path(format!("/3/tv/1001/season/{number}")))
+            .respond_with(json_body(&body.to_string(), 200))
+            .mount(server)
+            .await;
+    }
+}
+
+fn add_body(lib: &Library) -> Value {
+    json!({ "tmdbId": 1001, "rootFolderId": lib.root })
+}
+
+async fn add(lib: &Library, option: &str) -> Value {
+    let mut body = add_body(lib);
+    body["monitorOption"] = option.into();
+    let (status, reply) = lib.app.owner(Method::POST, SHOWS, Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    reply
+}
+
+fn monitored_flags(show: &Value) -> Vec<(i32, i32, bool)> {
+    let mut flags = Vec::new();
+    for season in show["seasons"].as_array().unwrap() {
+        for episode in season["episodes"].as_array().unwrap() {
+            flags.push((
+                season["seasonNumber"].as_i64().unwrap() as i32,
+                episode["episodeNumber"].as_i64().unwrap() as i32,
+                episode["monitored"].as_bool().unwrap(),
+            ));
+        }
+    }
+    flags
+}
+
+fn season_monitored(show: &Value, number: i64) -> bool {
+    show["seasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|season| season["seasonNumber"] == number)
+        .unwrap()["monitored"]
+        .as_bool()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn adding_a_show_fetches_metadata_and_names_the_folder() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+
+    let show = add(&lib, "all").await;
+    assert_eq!(show["title"], "Test Show");
+    assert_eq!(show["sortTitle"], "test show");
+    assert_eq!(show["year"], 2020);
+    assert_eq!(show["imdbId"], "tt1000001");
+    assert_eq!(show["tmdbId"], 1001);
+    assert_eq!(show["tvdbId"], 2001);
+    assert_eq!(show["folderName"], "Test Show (2020)");
+    assert_eq!(show["status"], "continuing");
+    assert_eq!(show["seriesType"], "standard");
+    assert_eq!(show["network"], "Test Network");
+    assert_eq!(show["monitored"], true);
+    assert_eq!(show["monitorNewItems"], "all");
+    assert_eq!(show["seasons"].as_array().unwrap().len(), 3);
+    // Adding creates nothing on disk.
+    assert_eq!(std::fs::read_dir(lib.dir.path()).unwrap().count(), 0);
+
+    let (status, listed) = lib.app.owner(Method::GET, SHOWS, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    let (status, one) = lib
+        .app
+        .owner(Method::GET, &format!("{SHOWS}/{}", show["id"]), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(one["title"], "Test Show");
+    let (status, _) = lib
+        .app
+        .owner(Method::GET, &format!("{SHOWS}/999"), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn monitor_option_all_monitors_everything_but_specials() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+
+    let show = add(&lib, "all").await;
+    assert!(!season_monitored(&show, 0));
+    assert!(season_monitored(&show, 1));
+    assert!(season_monitored(&show, 2));
+    assert_eq!(
+        monitored_flags(&show),
+        vec![
+            (0, 1, false),
+            (1, 1, true),
+            (1, 2, true),
+            (1, 3, true),
+            (2, 1, true),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn monitor_option_future_monitors_only_unaired() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+
+    let show = add(&lib, "future").await;
+    assert!(!season_monitored(&show, 0));
+    assert!(season_monitored(&show, 1));
+    assert!(season_monitored(&show, 2));
+    assert_eq!(
+        monitored_flags(&show),
+        vec![
+            (0, 1, false),
+            (1, 1, false),
+            (1, 2, true),
+            (1, 3, true),
+            (2, 1, false),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn monitor_option_missing_monitors_only_aired() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+
+    let show = add(&lib, "missing").await;
+    assert!(!season_monitored(&show, 0));
+    assert!(season_monitored(&show, 1));
+    assert!(season_monitored(&show, 2));
+    assert_eq!(
+        monitored_flags(&show),
+        vec![
+            (0, 1, false),
+            (1, 1, true),
+            (1, 2, false),
+            (1, 3, false),
+            (2, 1, true),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn monitor_option_none_monitors_nothing() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+
+    let show = add(&lib, "none").await;
+    assert!(!season_monitored(&show, 0));
+    assert!(!season_monitored(&show, 1));
+    assert!(!season_monitored(&show, 2));
+    assert!(monitored_flags(&show).iter().all(|&(_, _, m)| !m));
+}
+
+#[tokio::test]
+async fn add_rejects_bad_input_without_calling_tmdb() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(json_body(&show_details().to_string(), 200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let lib = library(&server).await;
+
+    for (field, change) in [
+        ("rootFolderId", json!({ "rootFolderId": 9999 })),
+        ("monitorOption", json!({ "monitorOption": "sometimes" })),
+        ("monitorNewItems", json!({ "monitorNewItems": "sometimes" })),
+    ] {
+        let mut request = add_body(&lib);
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        let (status, reply) = lib.app.owner(Method::POST, SHOWS, Some(request)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{field}: {reply}");
+        assert_eq!(reply["errors"][0]["field"], field);
+    }
+}
+
+#[tokio::test]
+async fn adding_a_show_twice_is_a_409() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let show = add(&lib, "all").await;
+
+    // The duplicate is rejected before TMDB is called again.
+    let (status, reply) = lib
+        .app
+        .owner(Method::POST, SHOWS, Some(add_body(&lib)))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "show_exists");
+    assert_eq!(show["tmdbId"], 1001);
+}
+
+#[tokio::test]
+async fn patching_a_season_cascades_to_its_episodes() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let show = add(&lib, "all").await;
+    let id = show["id"].as_i64().unwrap();
+
+    let (status, patched) = lib
+        .app
+        .owner(
+            Method::PATCH,
+            &format!("{SHOWS}/{id}/seasons/1"),
+            Some(json!({ "monitored": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert!(!season_monitored(&patched, 1));
+    assert!(season_monitored(&patched, 2));
+    for (season, _, monitored) in monitored_flags(&patched) {
+        if season == 1 {
+            assert!(!monitored, "season 1 episodes follow the season");
+        } else if season == 2 {
+            assert!(monitored, "other seasons stay");
+        }
+    }
+
+    let (status, _) = lib
+        .app
+        .owner(
+            Method::PATCH,
+            &format!("{SHOWS}/{id}/seasons/9"),
+            Some(json!({ "monitored": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn patching_an_episode_changes_only_that_episode() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let show = add(&lib, "all").await;
+    let id = show["id"].as_i64().unwrap();
+    let episode_id = show["seasons"][1]["episodes"][0]["id"].clone();
+
+    let (status, patched) = lib
+        .app
+        .owner(
+            Method::PATCH,
+            &format!("{SHOWS}/{id}/episodes/{episode_id}"),
+            Some(json!({ "monitored": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert!(season_monitored(&patched, 1), "the season flag stays");
+    let only = monitored_flags(&patched)
+        .into_iter()
+        .filter(|&(_, _, m)| !m)
+        .collect::<Vec<_>>();
+    assert_eq!(only.len(), 2, "the special plus the patched episode");
+    assert!(only.contains(&(1, 1, false)));
+
+    let (status, _) = lib
+        .app
+        .owner(
+            Method::PATCH,
+            &format!("{SHOWS}/{id}/episodes/999999"),
+            Some(json!({ "monitored": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn patching_a_show_changes_monitored_and_monitor_new_items() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let show = add(&lib, "all").await;
+    let path = format!("{SHOWS}/{}", show["id"]);
+
+    let (status, patched) = lib
+        .app
+        .owner(
+            Method::PATCH,
+            &path,
+            Some(json!({ "monitored": false, "monitorNewItems": "none" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["monitored"], false);
+    assert_eq!(patched["monitorNewItems"], "none");
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::PATCH,
+            &path,
+            Some(json!({ "monitorNewItems": "sometimes" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    let (status, _) = lib
+        .app
+        .owner(Method::PATCH, &format!("{SHOWS}/999"), Some(json!({})))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn deleting_a_show_removes_it() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let show = add(&lib, "all").await;
+    let path = format!("{SHOWS}/{}", show["id"]);
+
+    let (status, _) = lib.app.owner(Method::DELETE, &path, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = lib.app.owner(Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = lib.app.owner(Method::DELETE, &path, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn changes_are_audited() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let show = add(&lib, "all").await;
+    lib.app
+        .owner(
+            Method::PATCH,
+            &format!("{SHOWS}/{}", show["id"]),
+            Some(json!({ "monitored": false })),
+        )
+        .await;
+    let (_, audit) = lib.app.owner(Method::GET, "/api/v1/audit-log", None).await;
+    let text = audit.to_string();
+    assert!(
+        text.contains("show.created") && text.contains("show.updated"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn every_route_needs_its_library_permission() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let show = add(&lib, "all").await;
+    let path = format!("{SHOWS}/{}", show["id"]);
+    let episode_id = show["seasons"][1]["episodes"][0]["id"].clone();
+    let (_, reader, _) = lib.app.member("read@example.com", &["library:read"]).await;
+    let (_, adder, _) = lib.app.member("add@example.com", &["library:add"]).await;
+    let (_, editor, _) = lib.app.member("edit@example.com", &["library:edit"]).await;
+    let (_, deleter, _) = lib.app.member("del@example.com", &["library:delete"]).await;
+
+    let cases: Vec<(Method, String, Option<Value>, &str, &str)> = vec![
+        (Method::GET, SHOWS.into(), None, "library:read", &reader),
+        (Method::GET, path.clone(), None, "library:read", &reader),
+        (
+            Method::POST,
+            SHOWS.into(),
+            Some(add_body(&lib)),
+            "library:add",
+            &adder,
+        ),
+        (
+            Method::PATCH,
+            path.clone(),
+            Some(json!({ "monitored": true })),
+            "library:edit",
+            &editor,
+        ),
+        (
+            Method::PATCH,
+            format!("{path}/seasons/1"),
+            Some(json!({ "monitored": true })),
+            "library:edit",
+            &editor,
+        ),
+        (
+            Method::PATCH,
+            format!("{path}/episodes/{episode_id}"),
+            Some(json!({ "monitored": true })),
+            "library:edit",
+            &editor,
+        ),
+        (
+            Method::DELETE,
+            path.clone(),
+            None,
+            "library:delete",
+            &deleter,
+        ),
+    ];
+    for (method, uri, body, permission, holder) in cases {
+        // The permission holder passes the check (any status but 403).
+        let (status, _, _) = lib
+            .app
+            .send(method.clone(), &uri, Some(holder), body.clone())
+            .await;
+        assert_ne!(status, StatusCode::FORBIDDEN, "{method} {uri}");
+        // Another permission does not.
+        let other = if permission == "library:read" {
+            &deleter
+        } else {
+            &reader
+        };
+        let (status, _, reply) = lib.app.send(method.clone(), &uri, Some(other), body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
+        assert_eq!(reply["requiredPermission"], permission, "{method} {uri}");
+    }
+}
