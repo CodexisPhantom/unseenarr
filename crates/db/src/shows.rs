@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use sea_orm::sea_query::{Expr, Query, SelectStatement};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    Set, TransactionTrait,
+    Set, SqlErr, TransactionTrait,
 };
 use unseenarr_core::metadata::{MetadataError, TvMetadataProvider};
 use unseenarr_core::naming;
@@ -553,7 +553,11 @@ pub async fn create(db: &DatabaseConnection, new: NewShow) -> Result<shows::Mode
         ..Default::default()
     }
     .insert(&txn)
-    .await?;
+    .await
+    .map_err(|error| match error.sql_err() {
+        Some(SqlErr::UniqueConstraintViolation(_)) => ShowError::TmdbTaken,
+        _ => error.into(),
+    })?;
     for season in &seasons {
         let season_monitored = season.season_number != 0 && new.monitor_option != "none";
         // The season row comes first: episodes reference it.
