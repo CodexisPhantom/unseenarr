@@ -282,7 +282,7 @@ async fn delete_from_client(
     let connected = connect(state, client).map_err(|problem| problem.title.clone())?;
     match connected {
         ConnectedClient::Qbittorrent(qb) => {
-            qb.delete(&client.category, &[key.to_owned()], true)
+            qb.delete(&client.category, &[key.to_owned()], true, |_| true)
                 .await
                 .map_err(|error| error.to_string())?;
         }
@@ -358,7 +358,15 @@ async fn remove_completed(state: &AppState) {
         if finished.is_empty() {
             continue;
         }
-        match qb.delete(&client.category, &finished, true).await {
+        match qb
+            .delete(
+                &client.category,
+                &finished,
+                true,
+                unseenarr_core::qbittorrent::Torrent::seeding_finished,
+            )
+            .await
+        {
             Ok(deleted) => {
                 if !deleted.is_empty() {
                     tracing::info!(

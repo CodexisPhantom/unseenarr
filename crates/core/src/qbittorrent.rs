@@ -463,14 +463,18 @@ impl QbClient {
         category: &str,
         hashes: &[String],
         delete_files: bool,
+        keep: impl Fn(&Torrent) -> bool,
     ) -> Result<Vec<String>, QbError> {
         let wanted: HashSet<String> = hashes.iter().map(|h| h.to_ascii_lowercase()).collect();
         // The hashes sent are the client's own, never the caller's text, so
-        // `all` or a `|` list cannot widen the delete.
+        // `all` or a `|` list cannot widen the delete. `keep` rechecks each
+        // torrent against this fresh listing, so a torrent that resumed
+        // seeding after the caller listed it is left alone.
         let ours: Vec<String> = self
             .torrents(category)
             .await?
             .into_iter()
+            .filter(|torrent| keep(torrent))
             .map(|torrent| torrent.hash)
             .filter(|hash| wanted.contains(hash))
             .collect();
@@ -857,7 +861,7 @@ Found",
         assert!(client.add(" ", "magnet:?xt=urn:btih:abc").await.is_err());
         assert!(
             client
-                .delete("", &[UNCATEGORISED.into()], true)
+                .delete("", &[UNCATEGORISED.into()], true, |_| true)
                 .await
                 .is_err()
         );
@@ -997,7 +1001,9 @@ Found",
                 .map(String::from)
                 .into();
             assert_eq!(
-                client.delete("unseenarr", &asked, delete_files).await,
+                client
+                    .delete("unseenarr", &asked, delete_files, |_| true)
+                    .await,
                 Ok(vec![OURS.to_owned()])
             );
             let sent = requests_to(&server, "/api/v2/torrents/delete").await;
@@ -1017,7 +1023,10 @@ Found",
             .mount(&server)
             .await;
         let asked = [SONARR.to_owned(), UNCATEGORISED.to_owned()];
-        assert_eq!(client.delete("unseenarr", &asked, true).await, Ok(vec![]));
+        assert_eq!(
+            client.delete("unseenarr", &asked, true, |_| true).await,
+            Ok(vec![])
+        );
     }
 
     #[tokio::test]
@@ -1245,5 +1254,92 @@ Found",
         let mut torrent = finished_torrent("stoppedUP", 0.9);
         torrent.ratio_limit = Some(1.0);
         assert!(!torrent.seeding_finished());
+    }
+
+    fn torrent_json(state: &str) -> String {
+        format!(
+            r#"[{{"hash":"{OURS}","name":"Movie","category":"unseenarr","state":"{state}","progress":1.0,"ratio":1.5,"ratio_limit":1.0}}]"#
+        )
+    }
+
+    /// Two `torrents/info` answers in order: the first listing is consumed by
+    /// the sweep, the second by the re-list inside `delete`.
+    async fn info_sequence(server: &MockServer, first: String, second: String) {
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/info"))
+            .and(query_param("category", "unseenarr"))
+            .and(header("cookie", "SID=abc123"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(first))
+            .up_to_n_times(1)
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/info"))
+            .and(query_param("category", "unseenarr"))
+            .and(header("cookie", "SID=abc123"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(second))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn delete_with_seeding_finished_skips_torrent_resumed_after_first_listing() {
+        let server = MockServer::start().await;
+        let client = logged_in(&server).await;
+        info_sequence(&server, torrent_json("pausedUP"), torrent_json("stalledUP")).await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/delete"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let first = client.torrents("unseenarr").await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(first[0].seeding_finished());
+        let deleted = client
+            .delete(
+                "unseenarr",
+                &[OURS.to_owned()],
+                true,
+                Torrent::seeding_finished,
+            )
+            .await
+            .unwrap();
+        assert!(deleted.is_empty());
+        assert!(
+            requests_to(&server, "/api/v2/torrents/delete")
+                .await
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_with_seeding_finished_removes_torrent_still_finished_at_delete_listing() {
+        let server = MockServer::start().await;
+        let client = logged_in(&server).await;
+        info_sequence(&server, torrent_json("pausedUP"), torrent_json("pausedUP")).await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/delete"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let first = client.torrents("unseenarr").await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(first[0].seeding_finished());
+        let deleted = client
+            .delete(
+                "unseenarr",
+                &[OURS.to_owned()],
+                true,
+                Torrent::seeding_finished,
+            )
+            .await
+            .unwrap();
+        assert_eq!(deleted, [OURS.to_owned()]);
+        assert_eq!(
+            requests_to(&server, "/api/v2/torrents/delete").await,
+            [format!("hashes={OURS}&deleteFiles=true")]
+        );
     }
 }
