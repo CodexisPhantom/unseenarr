@@ -1,6 +1,6 @@
 # 13 Deployment and operations
 
-Status: reviewed (2026-11-16).
+Status: reviewed (2026-12-06).
 
 ## docker-compose example
 
@@ -42,13 +42,54 @@ services:
       - /data/torrents:/data/torrents
     restart: unless-stopped
 
-  sabnzbd:            # used from M9
+  sabnzbd:
     image: lscr.io/linuxserver/sabnzbd
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Europe/Paris
+    ports:
+      - "8081:8080"   # SABnzbd WebUI on host 8081; container/compose-network port 8080
     volumes:
       - ./config/sabnzbd:/config
       - /data/usenet:/data/usenet
     restart: unless-stopped
 ```
+
+### SABnzbd (Usenet)
+
+Open the SABnzbd WebUI at `http://localhost:8081`. Inside the compose
+network it is port `8080`.
+
+Under Config > Folders, set Temporary Download Folder and Completed
+Download Folder inside the shared mount, for example
+`/data/usenet/incomplete` and `/data/usenet/complete`.
+
+Unseenarr mounts the host `/data` at `/data`. SABnzbd mounts the host
+`/data/usenet` at `/data/usenet`. Both containers therefore see the
+completed folder at the same path, so no Remote Path / Local Path mapping
+is needed with this layout. SABnzbd config (including API key, categories
+and folders) lives in `./config/sabnzbd:/config`. When SABnzbd downloads
+are mounted at a different container path, set both Remote Path and Local
+Path on the download client (both or neither).
+
+Keep `PUID` / `PGID` the same on Unseenarr and SABnzbd. Keep the
+incomplete, complete and library folders on the same host filesystem under
+`/data`. Unseenarr imports Usenet downloads by move (see
+[06-state-machines.md](06-state-machines.md) and
+[09-filesystem.md](09-filesystem.md)), so the move stays a rename on one
+filesystem.
+
+Under Config > Categories, create the category the client will use, for
+example `radarr`. Use the identical category name in Unseenarr.
+
+Under Config > General, copy the API key. SABnzbd needs no
+username/password.
+
+Connect in Unseenarr under Settings > download clients. Add a client of kind
+`sabnzbd` with Address `http://sabnzbd:8080` and the API key. Set Category
+as above. Leave Remote Path / Local Path mapping empty for this layout.
+Set Enabled on, Save, then Test.
 
 ## Images
 
