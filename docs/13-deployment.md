@@ -67,13 +67,17 @@ Download Folder inside the shared mount, for example
 
 Unseenarr mounts the host `/data` at `/data`. SABnzbd mounts the host
 `/data/usenet` at `/data/usenet`. Both containers therefore see the
-completed folder at the same path, so no Remote Path / Local Path mapping
-is needed with this layout. SABnzbd config (including API key, categories
-and folders) lives in `./config/sabnzbd:/config`. When SABnzbd downloads
-are mounted at a different container path, set both Remote Path and Local
-Path on the download client (both or neither).
+completed folder at the same path, so you leave both paths in the remote
+path mapping empty with this layout. SABnzbd config (including API key,
+categories and folders) lives in `./config/sabnzbd:/config`. Fill in both
+paths in the remote path mapping when the client sees the download folder
+under another path than Unseenarr does. Leave both paths empty when the
+paths match.
 
-Keep `PUID` / `PGID` the same on Unseenarr and SABnzbd. Keep the
+Set `PUID` and `PGID` to the IDs of a host user and group that can write
+to the `/data` folders. The owner of `/data` is one choice. Run `id` on
+the host to find the IDs for that user. Set the same values on Unseenarr
+and SABnzbd. Keep the
 incomplete, complete and library folders on the same host filesystem under
 `/data`. Unseenarr imports Usenet downloads by move (see
 [06-state-machines.md](06-state-machines.md) and
@@ -86,9 +90,10 @@ example `radarr`. Use the identical category name in Unseenarr.
 Under Config > General, copy the API key. SABnzbd needs no
 username/password.
 
-Connect in Unseenarr under Settings > download clients. Add a client of kind
-`sabnzbd` with Address `http://sabnzbd:8080` and the API key. Set Category
-as above. Leave Remote Path / Local Path mapping empty for this layout.
+Connect in Unseenarr under Settings > Download clients. Add a client. Enter
+a name, such as `SABnzbd`, in Name. Set Client to `SABnzbd`. Set Address to
+`http://sabnzbd:8080` and enter the API key in API key. Set Category as
+above. Leave both paths in the remote path mapping empty for this layout.
 Set Enabled on, Save, then Test.
 
 ## Images
