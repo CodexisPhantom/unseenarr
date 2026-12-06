@@ -1,0 +1,595 @@
+//! The shows resource (docs/05-api.md, docs/03-domain-model.md TV section):
+//! add by TMDB id, edit, monitor seasons and episodes.
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use db::entities::{episodes, seasons, shows};
+use db::shows::{NewShow as StoredNew, Patch, ShowError};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::HashMap;
+use unseenarr_core::metadata::MetadataError;
+use unseenarr_core::permission::Permission;
+use utoipa::{IntoParams, ToSchema};
+
+use crate::AppState;
+use crate::access::{
+    LibraryAdd, LibraryDelete, LibraryEdit, LibraryRead, Require, allowed_root_folders,
+    ensure_root_folder_access,
+};
+use crate::audit::{Actor, Changes, ClientIp, Event, record};
+use crate::error::Problem;
+use crate::tmdb::{provider_error, tv_client};
+
+pub(crate) const MONITOR_OPTIONS: [&str; 4] = ["all", "future", "missing", "none"];
+pub(crate) const MONITOR_NEW_ITEMS: [&str; 2] = ["all", "none"];
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Episode {
+    id: i32,
+    season_number: i32,
+    episode_number: i32,
+    absolute_number: Option<i32>,
+    title: String,
+    overview: Option<String>,
+    air_date: Option<String>,
+    air_date_utc: Option<String>,
+    runtime: Option<i32>,
+    monitored: bool,
+}
+
+impl From<episodes::Model> for Episode {
+    fn from(episode: episodes::Model) -> Self {
+        Self {
+            id: episode.id,
+            season_number: episode.season_number,
+            episode_number: episode.episode_number,
+            absolute_number: episode.absolute_number,
+            title: episode.title,
+            overview: episode.overview,
+            air_date: episode.air_date,
+            air_date_utc: episode.air_date_utc,
+            runtime: episode.runtime,
+            monitored: episode.monitored,
+        }
+    }
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Season {
+    season_number: i32,
+    monitored: bool,
+    episodes: Vec<Episode>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Show {
+    id: i32,
+    tmdb_id: Option<i32>,
+    tvdb_id: Option<i32>,
+    imdb_id: Option<String>,
+    title: String,
+    original_title: Option<String>,
+    sort_title: String,
+    year: i32,
+    overview: Option<String>,
+    runtime: Option<i32>,
+    status: String,
+    series_type: String,
+    network: Option<String>,
+    poster_path: Option<String>,
+    root_folder_id: i32,
+    folder_name: String,
+    monitored: bool,
+    monitor_new_items: String,
+    seasons: Vec<Season>,
+    added_at: String,
+    updated_at: String,
+}
+
+fn assemble(
+    models: Vec<shows::Model>,
+    seasons: Vec<seasons::Model>,
+    episodes: Vec<episodes::Model>,
+) -> Vec<Show> {
+    let mut by_show: HashMap<i32, Vec<seasons::Model>> = HashMap::new();
+    for season in seasons {
+        by_show.entry(season.show_id).or_default().push(season);
+    }
+    let mut episodes_by_season: HashMap<(i32, i32), Vec<episodes::Model>> = HashMap::new();
+    for episode in episodes {
+        episodes_by_season
+            .entry((episode.show_id, episode.season_number))
+            .or_default()
+            .push(episode);
+    }
+    models
+        .into_iter()
+        .map(|model| {
+            let seasons = by_show
+                .remove(&model.id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|season| Season {
+                    season_number: season.season_number,
+                    monitored: season.monitored,
+                    episodes: episodes_by_season
+                        .remove(&(model.id, season.season_number))
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(Episode::from)
+                        .collect(),
+                })
+                .collect();
+            Show {
+                id: model.id,
+                tmdb_id: model.tmdb_id,
+                tvdb_id: model.tvdb_id,
+                imdb_id: model.imdb_id,
+                title: model.title,
+                original_title: model.original_title,
+                sort_title: model.sort_title,
+                year: model.year,
+                overview: model.overview,
+                runtime: model.runtime,
+                status: model.status,
+                series_type: model.series_type,
+                network: model.network,
+                poster_path: model.poster_path,
+                root_folder_id: model.root_folder_id,
+                folder_name: model.folder_name,
+                monitored: model.monitored,
+                monitor_new_items: model.monitor_new_items,
+                seasons,
+                added_at: model.added_at,
+                updated_at: model.updated_at,
+            }
+        })
+        .collect()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_all() -> String {
+    "all".to_owned()
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NewShow {
+    tmdb_id: i32,
+    root_folder_id: i32,
+    #[serde(default = "default_true")]
+    monitored: bool,
+    #[serde(default = "default_all")]
+    monitor_new_items: String,
+    #[serde(default = "default_all")]
+    monitor_option: String,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ShowPatch {
+    monitored: Option<bool>,
+    monitor_new_items: Option<String>,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SeasonPatch {
+    monitored: bool,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EpisodePatch {
+    monitored: bool,
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteParams {
+    /// Also delete the show's folder on disk. Default `false`.
+    delete_files: Option<bool>,
+}
+
+fn failed(error: impl std::fmt::Display) -> Problem {
+    tracing::error!(%error, "shows");
+    Problem::internal()
+}
+
+fn show_error(error: ShowError) -> Problem {
+    match error {
+        ShowError::NotFound => Problem::not_found(),
+        ShowError::TmdbTaken => Problem::conflict("show_exists", "The show is already added"),
+        ShowError::NoYear => {
+            Problem::validation("tmdbId", "has no first air date on TMDB yet, so no year")
+        }
+        ShowError::NoTmdbId => failed("show without TMDB id"),
+        ShowError::Provider(error) => provider_error(error),
+        ShowError::Db(error) => failed(error),
+    }
+}
+
+fn check_monitor_option(value: &str) -> Result<(), Problem> {
+    if MONITOR_OPTIONS.contains(&value) {
+        Ok(())
+    } else {
+        Err(Problem::validation(
+            "monitorOption",
+            "must be `all`, `future`, `missing` or `none`",
+        ))
+    }
+}
+
+fn check_monitor_new_items(value: &str) -> Result<(), Problem> {
+    if MONITOR_NEW_ITEMS.contains(&value) {
+        Ok(())
+    } else {
+        Err(Problem::validation(
+            "monitorNewItems",
+            "must be `all` or `none`",
+        ))
+    }
+}
+
+async fn load(state: &AppState, id: i32) -> Result<shows::Model, Problem> {
+    db::shows::find(&state.db, id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)
+}
+
+/// One show with its seasons and episodes, after checking the caller may see
+/// its library. Scoped-out shows are 404, never 403.
+async fn full(state: &AppState, stored: shows::Model) -> Result<Show, Problem> {
+    let id = stored.id;
+    let seasons = db::shows::seasons_of(&state.db, id).await.map_err(failed)?;
+    let episodes = db::shows::episodes_of(&state.db, id)
+        .await
+        .map_err(failed)?;
+    Ok(assemble(vec![stored], seasons, episodes)
+        .pop()
+        .expect("one show in, one show out"))
+}
+
+/// Every show, by sort title.
+#[utoipa::path(
+    get,
+    path = "/api/v1/shows",
+    tag = "shows",
+    responses(
+        (status = 200, description = "The library", body = Vec<Show>),
+        (status = 403, description = "Permission denied", body = Problem),
+    )
+)]
+pub async fn list_shows(
+    caller: Require<LibraryRead>,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<Show>>, Problem> {
+    let allowed = allowed_root_folders(&state, &caller, Permission::LibraryRead).await?;
+    let models = db::shows::list(&state.db).await.map_err(failed)?;
+    let models = match allowed {
+        None => models,
+        Some(allowed) => models
+            .into_iter()
+            .filter(|show| allowed.contains(&show.root_folder_id))
+            .collect(),
+    };
+    let ids: Vec<i32> = models.iter().map(|show| show.id).collect();
+    let seasons = db::shows::seasons_of_shows(&state.db, &ids)
+        .await
+        .map_err(failed)?;
+    let episodes = db::shows::episodes_of_shows(&state.db, &ids)
+        .await
+        .map_err(failed)?;
+    Ok(Json(assemble(models, seasons, episodes)))
+}
+
+/// One show with its seasons and episodes.
+#[utoipa::path(
+    get,
+    path = "/api/v1/shows/{id}",
+    tag = "shows",
+    params(("id" = i32, Path, description = "Show id")),
+    responses(
+        (status = 200, description = "The show", body = Show),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such show", body = Problem),
+    )
+)]
+pub async fn get_show(
+    caller: Require<LibraryRead>,
+    State(state): State<AppState>,
+    Path(id): Path<i32>,
+) -> Result<Json<Show>, Problem> {
+    let stored = load(&state, id).await?;
+    ensure_root_folder_access(
+        &state,
+        &caller,
+        Permission::LibraryRead,
+        stored.root_folder_id,
+    )
+    .await?;
+    full(&state, stored).await.map(Json)
+}
+
+/// Adds a show by TMDB id. Unseenarr fetches the metadata and names the show
+/// folder `{Show Title} ({Year})`.
+#[utoipa::path(
+    post,
+    path = "/api/v1/shows",
+    tag = "shows",
+    request_body = NewShow,
+    responses(
+        (status = 201, description = "The new show", body = Show),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 409, description = "The show is already added (`show_exists`) or the TMDB key is not set (`tmdb_not_configured`)", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
+        (status = 502, description = "TMDB failed or refused the key", body = Problem),
+    )
+)]
+pub async fn create_show(
+    caller: Require<LibraryAdd>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Json(body): Json<NewShow>,
+) -> Result<(StatusCode, Json<Show>), Problem> {
+    check_monitor_option(&body.monitor_option)?;
+    check_monitor_new_items(&body.monitor_new_items)?;
+    let root = db::root_folders::find(&state.db, body.root_folder_id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(|| Problem::validation("rootFolderId", "must be the id of a root folder"))?;
+    if !caller.allows_in_library(Permission::LibraryAdd, root.library_id) {
+        return Err(Problem::not_found());
+    }
+    if db::shows::find_by_tmdb_id(&state.db, body.tmdb_id)
+        .await
+        .map_err(failed)?
+        .is_some()
+    {
+        return Err(show_error(ShowError::TmdbTaken));
+    }
+
+    let provider = tv_client(&state).await?;
+    let metadata = match db::shows::Metadata::fetch(provider.as_ref(), body.tmdb_id).await {
+        Ok(metadata) => metadata,
+        Err(ShowError::NoYear) => return Err(show_error(ShowError::NoYear)),
+        Err(ShowError::Provider(MetadataError::NotFound)) => {
+            return Err(Problem::validation("tmdbId", "is not a show on TMDB"));
+        }
+        Err(error) => return Err(show_error(error)),
+    };
+    let folder_name = unseenarr_core::naming::movie_folder_name(&metadata.title, metadata.year);
+    let created = db::shows::create(
+        &state.db,
+        StoredNew {
+            metadata,
+            root_folder_id: root.id,
+            folder_name,
+            monitored: body.monitored,
+            monitor_new_items: body.monitor_new_items,
+            monitor_option: body.monitor_option,
+        },
+    )
+    .await
+    .map_err(show_error)?;
+    let event = Event::new("show.created")
+        .target("show", created.id)
+        .data(json!({ "title": created.title, "tmdbId": created.tmdb_id }));
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    state.publish_show_changed_in_library(created.id, root.library_id);
+    Ok((StatusCode::CREATED, Json(full(&state, created).await?)))
+}
+
+/// Changes the monitored state of a show.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/shows/{id}",
+    tag = "shows",
+    params(("id" = i32, Path, description = "Show id")),
+    request_body = ShowPatch,
+    responses(
+        (status = 200, description = "The changed show", body = Show),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such show", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
+    )
+)]
+pub async fn update_show(
+    caller: Require<LibraryEdit>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Path(id): Path<i32>,
+    Json(body): Json<ShowPatch>,
+) -> Result<Json<Show>, Problem> {
+    if let Some(value) = &body.monitor_new_items {
+        check_monitor_new_items(value)?;
+    }
+    let before_stored = load(&state, id).await?;
+    let library_id = ensure_root_folder_access(
+        &state,
+        &caller,
+        Permission::LibraryEdit,
+        before_stored.root_folder_id,
+    )
+    .await?;
+    let before_monitored = before_stored.monitored;
+    let before_monitor_new_items = before_stored.monitor_new_items.clone();
+    let updated = db::shows::update(
+        &state.db,
+        id,
+        Patch {
+            monitored: body.monitored,
+            monitor_new_items: body.monitor_new_items,
+        },
+    )
+    .await
+    .map_err(show_error)?;
+    let changes = Changes::new()
+        .field("monitored", before_monitored, updated.monitored)
+        .field(
+            "monitorNewItems",
+            &before_monitor_new_items,
+            &updated.monitor_new_items,
+        );
+    let event = Event::new("show.updated")
+        .target("show", id)
+        .data(changes.into_data());
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    state.publish_show_changed_in_library(id, library_id);
+    full(&state, updated).await.map(Json)
+}
+
+async fn root_path(state: &AppState, show: &shows::Model) -> Result<String, Problem> {
+    Ok(db::root_folders::find(&state.db, show.root_folder_id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(|| failed("show without root folder"))?
+        .path)
+}
+
+/// Removes a show from the library. With `deleteFiles=true` the show's
+/// folder is deleted from disk too; by default the folder stays untouched.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/shows/{id}",
+    tag = "shows",
+    params(("id" = i32, Path, description = "Show id"), DeleteParams),
+    responses(
+        (status = 204, description = "Deleted"),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such show", body = Problem),
+    )
+)]
+pub async fn delete_show(
+    caller: Require<LibraryDelete>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Path(id): Path<i32>,
+    Query(params): Query<DeleteParams>,
+) -> Result<StatusCode, Problem> {
+    let show = load(&state, id).await?;
+    let library_id = ensure_root_folder_access(
+        &state,
+        &caller,
+        Permission::LibraryDelete,
+        show.root_folder_id,
+    )
+    .await?;
+    let delete_files = params.delete_files.unwrap_or(false);
+    if delete_files {
+        let root = root_path(&state, &show).await?;
+        let dir = crate::movies::movie_dir(&root, &show.folder_name)
+            .ok_or_else(|| failed(format!("unsafe folder name {:?}", show.folder_name)))?;
+        crate::recycle_bin::discard(&state, dir, &show.folder_name)
+            .await
+            .map_err(failed)?;
+    }
+    db::shows::delete(&state.db, id).await.map_err(show_error)?;
+    let event = Event::new("show.deleted")
+        .target("show", id)
+        .data(json!({ "title": show.title, "deleteFiles": delete_files }));
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    state.publish_show_changed_in_library(id, library_id);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Monitors or unmonitors one season and all its episodes.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/shows/{id}/seasons/{season_number}",
+    tag = "shows",
+    params(
+        ("id" = i32, Path, description = "Show id"),
+        ("season_number" = i32, Path, description = "Season number")
+    ),
+    request_body = SeasonPatch,
+    responses(
+        (status = 200, description = "The changed show", body = Show),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such show or season", body = Problem),
+    )
+)]
+pub async fn set_season_monitored(
+    caller: Require<LibraryEdit>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Path((id, season_number)): Path<(i32, i32)>,
+    Json(body): Json<SeasonPatch>,
+) -> Result<Json<Show>, Problem> {
+    let stored = load(&state, id).await?;
+    let library_id = ensure_root_folder_access(
+        &state,
+        &caller,
+        Permission::LibraryEdit,
+        stored.root_folder_id,
+    )
+    .await?;
+    db::shows::set_season_monitored(&state.db, id, season_number, body.monitored)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)?;
+    let event = Event::new("show.updated")
+        .target("show", id)
+        .data(json!({ "seasonNumber": season_number, "monitored": body.monitored }));
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    state.publish_show_changed_in_library(id, library_id);
+    full(&state, stored).await.map(Json)
+}
+
+/// Monitors or unmonitors one episode.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/shows/{id}/episodes/{episode_id}",
+    tag = "shows",
+    params(
+        ("id" = i32, Path, description = "Show id"),
+        ("episode_id" = i32, Path, description = "Episode id")
+    ),
+    request_body = EpisodePatch,
+    responses(
+        (status = 200, description = "The changed show", body = Show),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such show or episode", body = Problem),
+    )
+)]
+pub async fn set_episode_monitored(
+    caller: Require<LibraryEdit>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Path((id, episode_id)): Path<(i32, i32)>,
+    Json(body): Json<EpisodePatch>,
+) -> Result<Json<Show>, Problem> {
+    let stored = load(&state, id).await?;
+    let library_id = ensure_root_folder_access(
+        &state,
+        &caller,
+        Permission::LibraryEdit,
+        stored.root_folder_id,
+    )
+    .await?;
+    let episode = db::shows::episodes_by_ids(&state.db, &[episode_id])
+        .await
+        .map_err(failed)?
+        .pop()
+        .filter(|episode| episode.show_id == id)
+        .ok_or_else(Problem::not_found)?;
+    db::shows::set_episode_monitored(&state.db, episode.id, body.monitored)
+        .await
+        .map_err(failed)?;
+    let event = Event::new("show.updated")
+        .target("show", id)
+        .data(json!({ "episodeId": episode_id, "monitored": body.monitored }));
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    state.publish_show_changed_in_library(id, library_id);
+    full(&state, stored).await.map(Json)
+}

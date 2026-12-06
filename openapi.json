@@ -6666,6 +6666,111 @@
         "x-permission": "public"
       }
     },
+    "/api/v1/shows": {
+      "get": {
+        "tags": [
+          "shows"
+        ],
+        "summary": "Every show, by sort title.",
+        "operationId": "list_shows",
+        "responses": {
+          "200": {
+            "description": "The library",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Show"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:read"
+      },
+      "post": {
+        "tags": [
+          "shows"
+        ],
+        "summary": "Adds a show by TMDB id. Unseenarr fetches the metadata and names the show\nfolder `{Show Title} ({Year})`.",
+        "operationId": "create_show",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewShow"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The new show",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Show"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The show is already added (`show_exists`) or the TMDB key is not set (`tmdb_not_configured`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "TMDB failed or refused the key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:add"
+      }
+    },
     "/api/v1/shows/lookup": {
       "get": {
         "tags": [
@@ -6740,6 +6845,334 @@
           }
         },
         "x-permission": "library:add"
+      }
+    },
+    "/api/v1/shows/{id}": {
+      "get": {
+        "tags": [
+          "shows"
+        ],
+        "summary": "One show with its seasons and episodes.",
+        "operationId": "get_show",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Show id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The show",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Show"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such show",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:read"
+      },
+      "delete": {
+        "tags": [
+          "shows"
+        ],
+        "summary": "Removes a show from the library. With `deleteFiles=true` the show's\nfolder is deleted from disk too; by default the folder stays untouched.",
+        "operationId": "delete_show",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Show id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "deleteFiles",
+            "in": "query",
+            "description": "Also delete the show's folder on disk. Default `false`.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such show",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:delete"
+      },
+      "patch": {
+        "tags": [
+          "shows"
+        ],
+        "summary": "Changes the monitored state of a show.",
+        "operationId": "update_show",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Show id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ShowPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The changed show",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Show"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such show",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:edit"
+      }
+    },
+    "/api/v1/shows/{id}/episodes/{episode_id}": {
+      "patch": {
+        "tags": [
+          "shows"
+        ],
+        "summary": "Monitors or unmonitors one episode.",
+        "operationId": "set_episode_monitored",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Show id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "episode_id",
+            "in": "path",
+            "description": "Episode id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EpisodePatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The changed show",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Show"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such show or episode",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:edit"
+      }
+    },
+    "/api/v1/shows/{id}/seasons/{season_number}": {
+      "patch": {
+        "tags": [
+          "shows"
+        ],
+        "summary": "Monitors or unmonitors one season and all its episodes.",
+        "operationId": "set_season_monitored",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Show id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "season_number",
+            "in": "path",
+            "description": "Season number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SeasonPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The changed show",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Show"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such show or season",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:edit"
       }
     },
     "/api/v1/tags": {
@@ -8562,6 +8995,79 @@
           }
         }
       },
+      "Episode": {
+        "type": "object",
+        "required": [
+          "id",
+          "seasonNumber",
+          "episodeNumber",
+          "title",
+          "monitored"
+        ],
+        "properties": {
+          "absoluteNumber": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "airDate": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "airDateUtc": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "episodeNumber": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "monitored": {
+            "type": "boolean"
+          },
+          "overview": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "runtime": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "seasonNumber": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "EpisodePatch": {
+        "type": "object",
+        "required": [
+          "monitored"
+        ],
+        "properties": {
+          "monitored": {
+            "type": "boolean"
+          }
+        }
+      },
       "FieldError": {
         "type": "object",
         "required": [
@@ -10371,6 +10877,32 @@
           }
         }
       },
+      "NewShow": {
+        "type": "object",
+        "required": [
+          "tmdbId",
+          "rootFolderId"
+        ],
+        "properties": {
+          "monitorNewItems": {
+            "type": "string"
+          },
+          "monitorOption": {
+            "type": "string"
+          },
+          "monitored": {
+            "type": "boolean"
+          },
+          "rootFolderId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "tmdbId": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
       "NewSource": {
         "type": "object",
         "description": "What a caller sends to add an import source. No `Debug`: it holds a key.",
@@ -11936,6 +12468,40 @@
           }
         }
       },
+      "Season": {
+        "type": "object",
+        "required": [
+          "seasonNumber",
+          "monitored",
+          "episodes"
+        ],
+        "properties": {
+          "episodes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Episode"
+            }
+          },
+          "monitored": {
+            "type": "boolean"
+          },
+          "seasonNumber": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
+      "SeasonPatch": {
+        "type": "object",
+        "required": [
+          "monitored"
+        ],
+        "properties": {
+          "monitored": {
+            "type": "boolean"
+          }
+        }
+      },
       "SetupRequest": {
         "type": "object",
         "required": [
@@ -11984,6 +12550,122 @@
           },
           "name": {
             "type": "string"
+          }
+        }
+      },
+      "Show": {
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "sortTitle",
+          "year",
+          "status",
+          "seriesType",
+          "rootFolderId",
+          "folderName",
+          "monitored",
+          "monitorNewItems",
+          "seasons",
+          "addedAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "addedAt": {
+            "type": "string"
+          },
+          "folderName": {
+            "type": "string"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "imdbId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "monitorNewItems": {
+            "type": "string"
+          },
+          "monitored": {
+            "type": "boolean"
+          },
+          "network": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "originalTitle": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "overview": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "posterPath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rootFolderId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "runtime": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "seasons": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Season"
+            }
+          },
+          "seriesType": {
+            "type": "string"
+          },
+          "sortTitle": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "tmdbId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "tvdbId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "updatedAt": {
+            "type": "string"
+          },
+          "year": {
+            "type": "integer",
+            "format": "int32"
           }
         }
       },
@@ -12051,6 +12733,23 @@
               "null"
             ],
             "format": "int32"
+          }
+        }
+      },
+      "ShowPatch": {
+        "type": "object",
+        "properties": {
+          "monitorNewItems": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "monitored": {
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         }
       },
