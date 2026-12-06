@@ -1,0 +1,128 @@
+{
+  "applicationUrl": "http://unseenarr:7878",
+  "customFormatInfo": {
+    "customFormatScore": 10,
+    "customFormats": [
+      {
+        "id": 7,
+        "name": "Remux"
+      }
+    ]
+  },
+  "deletedFiles": [
+    {
+      "dateAdded": "2024-04-01T10:00:00Z",
+      "id": 10,
+      "indexerFlags": "",
+      "languages": [
+        {
+          "id": 1,
+          "name": "English"
+        }
+      ],
+      "mediaInfo": {
+        "audioChannels": 0.0,
+        "audioCodec": "",
+        "audioLanguages": [],
+        "height": 0,
+        "subtitles": [],
+        "videoCodec": "",
+        "videoDynamicRange": "",
+        "videoDynamicRangeType": "",
+        "width": 0
+      },
+      "path": "/movies/The Matrix (1999)/The.Matrix.1999.720p.WEB-DL.mkv",
+      "quality": "WEBRip-1080p",
+      "qualityVersion": 1,
+      "recycleBinPath": "/recycle/The.Matrix.1999.720p.WEB-DL.mkv",
+      "relativePath": "The.Matrix.1999.720p.WEB-DL.mkv",
+      "releaseGroup": "",
+      "sceneName": "",
+      "size": 4294967296,
+      "sourcePath": ""
+    }
+  ],
+  "downloadClient": "Local",
+  "downloadClientType": "qBittorrent",
+  "downloadId": "aaaabbbbccccddddeeeeffff0000111122223333",
+  "eventType": "Download",
+  "instanceName": "Unseenarr",
+  "isUpgrade": true,
+  "movie": {
+    "filePath": null,
+    "folderPath": "/movies/The Matrix (1999)",
+    "genres": [
+      "Action",
+      "Sci-Fi"
+    ],
+    "id": 1,
+    "images": [
+      {
+        "coverType": "poster",
+        "remoteUrl": "https://image.tmdb.org/t/p/original/f89U3ADr1oiB1s9GkdPOEpXUk5H.jpg",
+        "url": "https://image.tmdb.org/t/p/original/f89U3ADr1oiB1s9GkdPOEpXUk5H.jpg"
+      }
+    ],
+    "imdbId": "tt0133093",
+    "originalLanguage": {
+      "id": 0,
+      "name": "Unknown"
+    },
+    "overview": "A computer hacker learns the truth.",
+    "releaseDate": "1999-09-21",
+    "tags": [
+      "hd"
+    ],
+    "title": "The Matrix",
+    "tmdbId": 603,
+    "year": 1999
+  },
+  "movieFile": {
+    "dateAdded": "2024-05-02T10:00:00Z",
+    "id": 11,
+    "indexerFlags": "",
+    "languages": [
+      {
+        "id": 1,
+        "name": "English"
+      }
+    ],
+    "mediaInfo": {
+      "audioChannels": 6.0,
+      "audioCodec": "DTS",
+      "audioLanguages": [
+        "English"
+      ],
+      "height": 0,
+      "subtitles": [
+        "English"
+      ],
+      "videoCodec": "h264",
+      "videoDynamicRange": "SDR",
+      "videoDynamicRangeType": "",
+      "width": 0
+    },
+    "path": "/movies/The Matrix (1999)/The.Matrix.1999.1080p.BluRay.mkv",
+    "quality": "Bluray-2160p",
+    "qualityVersion": 1,
+    "relativePath": "The.Matrix.1999.1080p.BluRay.mkv",
+    "releaseGroup": "SPARKS",
+    "sceneName": "The.Matrix.1999.1080p.BluRay-SPARKS",
+    "size": 8589934592,
+    "sourcePath": ""
+  },
+  "release": {
+    "indexer": "Alpha",
+    "indexerFlags": [
+      "G_Freeleech"
+    ],
+    "releaseTitle": "The.Matrix.1999.1080p.BluRay-SPARKS",
+    "size": 8589934592
+  },
+  "remoteMovie": {
+    "imdbId": "tt0133093",
+    "title": "The Matrix",
+    "tmdbId": 603,
+    "year": 1999
+  }
+}

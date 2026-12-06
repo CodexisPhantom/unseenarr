@@ -1,0 +1,43 @@
+{
+  "applicationUrl": "http://unseenarr:7878",
+  "eventType": "Test",
+  "instanceName": "Unseenarr",
+  "movie": {
+    "filePath": null,
+    "folderPath": "",
+    "genres": [],
+    "id": 1,
+    "images": [],
+    "imdbId": "",
+    "originalLanguage": {
+      "id": 0,
+      "name": ""
+    },
+    "overview": "",
+    "releaseDate": "1970-01-01",
+    "tags": [
+      "test-tag"
+    ],
+    "title": "Test Title",
+    "tmdbId": 0,
+    "year": 1970
+  },
+  "release": {
+    "customFormatScore": 0,
+    "customFormats": [],
+    "indexer": "Test Indexer",
+    "indexerFlags": [],
+    "languages": [],
+    "quality": "Test Quality",
+    "qualityVersion": 1,
+    "releaseGroup": "Test Group",
+    "releaseTitle": "Test Title",
+    "size": 9999999
+  },
+  "remoteMovie": {
+    "imdbId": "5678",
+    "title": "Test Title",
+    "tmdbId": 1234,
+    "year": 1970
+  }
+}

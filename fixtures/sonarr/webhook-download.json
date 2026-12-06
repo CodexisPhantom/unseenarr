@@ -1,0 +1,105 @@
+{
+  "applicationUrl": "http://unseenarr:8989",
+  "customFormatInfo": {
+    "customFormatScore": 10,
+    "customFormats": [
+      {
+        "id": 7,
+        "name": "Remux"
+      }
+    ]
+  },
+  "deletedFiles": null,
+  "downloadClient": "Local",
+  "downloadClientType": "SABnzbd",
+  "downloadId": "SABnzbd_nzo_abcdef",
+  "episodeFile": {
+    "dateAdded": "2024-05-02T10:00:00Z",
+    "id": 21,
+    "languages": [
+      {
+        "id": 1,
+        "name": "English"
+      }
+    ],
+    "mediaInfo": {
+      "audioChannels": 6.0,
+      "audioCodec": "AAC",
+      "audioLanguages": [
+        "English"
+      ],
+      "height": 0,
+      "subtitles": [
+        "English"
+      ],
+      "videoCodec": "h264",
+      "videoDynamicRange": "SDR",
+      "videoDynamicRangeType": "",
+      "width": 0
+    },
+    "path": "/tv/Breaking Bad/Season 01/Breaking.Bad.S01E01.1080p.BluRay.mkv",
+    "quality": "Bluray-2160p",
+    "qualityVersion": 1,
+    "relativePath": "Season 01/Breaking.Bad.S01E01.1080p.BluRay.mkv",
+    "releaseGroup": "DIMENSION",
+    "sceneName": "Breaking.Bad.S01E01.1080p.BluRay-DIMENSION",
+    "size": 2147483648,
+    "sourcePath": ""
+  },
+  "episodes": [
+    {
+      "airDate": "2008-01-20",
+      "airDateUtc": "2008-01-21T01:00:00Z",
+      "episodeNumber": 1,
+      "finaleType": null,
+      "id": 101,
+      "overview": "Walt cooks for the first time.",
+      "seasonNumber": 1,
+      "seriesId": 2,
+      "title": "Pilot",
+      "tvdbId": 349232
+    }
+  ],
+  "eventType": "Download",
+  "instanceName": "Unseenarr",
+  "isUpgrade": false,
+  "release": {
+    "indexer": "Alpha",
+    "indexerFlags": [
+      "G_Freeleech"
+    ],
+    "releaseTitle": "Breaking.Bad.S01E01.1080p.BluRay-DIMENSION",
+    "releaseType": 1,
+    "size": 2147483648
+  },
+  "series": {
+    "aniListIds": [],
+    "genres": [],
+    "id": 2,
+    "images": [
+      {
+        "coverType": "poster",
+        "remoteUrl": "https://image.tmdb.org/t/p/original/ggFHVNu6YYI5L9pCfOacjizRGt.jpg",
+        "url": "https://image.tmdb.org/t/p/original/ggFHVNu6YYI5L9pCfOacjizRGt.jpg"
+      }
+    ],
+    "imdbId": "tt0903747",
+    "malIds": [],
+    "originalCountry": "",
+    "originalLanguage": {
+      "id": 1,
+      "name": "English"
+    },
+    "path": "/tv/Breaking Bad",
+    "tags": [
+      "hd"
+    ],
+    "title": "Breaking Bad",
+    "titleSlug": "breaking-bad",
+    "tmdbId": 1396,
+    "tvMazeId": 0,
+    "tvdbId": 81189,
+    "type": "standard",
+    "year": 2008
+  }
+}
