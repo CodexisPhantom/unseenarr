@@ -1616,8 +1616,10 @@ export interface paths {
         get: operations["list_shows"];
         put?: never;
         /**
-         * Adds a show by TMDB id. Unseenarr fetches the metadata and names the show
-         *     folder `{Show Title} ({Year})`.
+         * Adds a show by TMDB id or TVDB id (at least one is required; when both
+         *     are given the TMDB path is used). Both ids are stored when the provider
+         *     that answered knows them. Unseenarr fetches the metadata and names the
+         *     show folder `{Show Title} ({Year})`.
          */
         post: operations["create_show"];
         delete?: never;
@@ -2873,8 +2875,16 @@ export interface components {
             monitored?: boolean;
             /** Format: int32 */
             rootFolderId: number;
-            /** Format: int32 */
-            tmdbId: number;
+            /**
+             * Format: int32
+             * @description TMDB id of the show. Required unless `tvdb_id` is given.
+             */
+            tmdbId?: number | null;
+            /**
+             * Format: int32
+             * @description TVDB id of the show. Required unless `tmdb_id` is given.
+             */
+            tvdbId?: number | null;
         };
         /** @description What a caller sends to add an import source. No `Debug`: it holds a key. */
         NewSource: {
@@ -9201,7 +9211,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The show is already added (`show_exists`) or the TMDB key is not set (`tmdb_not_configured`) */
+            /** @description The show is already added (`show_exists`) or no metadata provider key is set (`provider_not_configured`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -9219,7 +9229,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description TMDB failed or refused the key */
+            /** @description Every configured metadata provider failed (`provider_unavailable`, `provider_rate_limited` or `provider_key_rejected`) */
             502: {
                 headers: {
                     [name: string]: unknown;

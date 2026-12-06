@@ -6784,7 +6784,7 @@
         "tags": [
           "shows"
         ],
-        "summary": "Adds a show by TMDB id. Unseenarr fetches the metadata and names the show\nfolder `{Show Title} ({Year})`.",
+        "summary": "Adds a show by TMDB id or TVDB id (at least one is required; when both\nare given the TMDB path is used). Both ids are stored when the provider\nthat answered knows them. Unseenarr fetches the metadata and names the\nshow folder `{Show Title} ({Year})`.",
         "operationId": "create_show",
         "requestBody": {
           "content": {
@@ -6818,7 +6818,7 @@
             }
           },
           "409": {
-            "description": "The show is already added (`show_exists`) or the TMDB key is not set (`tmdb_not_configured`)",
+            "description": "The show is already added (`show_exists`) or no metadata provider key is set (`provider_not_configured`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -6838,7 +6838,7 @@
             }
           },
           "502": {
-            "description": "TMDB failed or refused the key",
+            "description": "Every configured metadata provider failed (`provider_unavailable`, `provider_rate_limited` or `provider_key_rejected`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -10960,7 +10960,6 @@
       "NewShow": {
         "type": "object",
         "required": [
-          "tmdbId",
           "rootFolderId"
         ],
         "properties": {
@@ -10978,8 +10977,20 @@
             "format": "int32"
           },
           "tmdbId": {
-            "type": "integer",
-            "format": "int32"
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "TMDB id of the show. Required unless `tvdb_id` is given."
+          },
+          "tvdbId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "TVDB id of the show. Required unless `tmdb_id` is given."
           }
         }
       },
