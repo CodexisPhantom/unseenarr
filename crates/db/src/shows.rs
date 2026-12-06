@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use sea_orm::sea_query::{Expr, Query, SelectStatement};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    Set, TransactionTrait,
+    Set, SqlErr, TransactionTrait,
 };
 use unseenarr_core::metadata::{MetadataError, TvMetadataProvider};
 use unseenarr_core::naming;
@@ -93,22 +93,32 @@ pub async fn seasons_of_shows(
         .await
 }
 
-/// Sets the monitored flag of one season. Returns `None` when missing.
+/// Sets the monitored flag of one season and of all its episodes (docs/03,
+/// "Monitoring and the wanted episode"). Returns `None` when missing.
 pub async fn set_season_monitored(
     db: &DatabaseConnection,
     show_id: i32,
     season_number: i32,
     monitored: bool,
 ) -> Result<Option<seasons::Model>, DbErr> {
+    let txn = db.begin().await?;
     let Some(current) = seasons::Entity::find_by_id((show_id, season_number))
-        .one(db)
+        .one(&txn)
         .await?
     else {
         return Ok(None);
     };
     let mut season: seasons::ActiveModel = current.into();
     season.monitored = Set(monitored);
-    Ok(Some(season.update(db).await?))
+    let season = season.update(&txn).await?;
+    episodes::Entity::update_many()
+        .col_expr(episodes::Column::Monitored, monitored.into())
+        .filter(episodes::Column::ShowId.eq(show_id))
+        .filter(episodes::Column::SeasonNumber.eq(season_number))
+        .exec(&txn)
+        .await?;
+    txn.commit().await?;
+    Ok(Some(season))
 }
 
 /// Every episode of a show, by season then episode number.
@@ -363,6 +373,11 @@ pub struct NewShow {
     pub folder_name: String,
     pub monitored: bool,
     pub monitor_new_items: String,
+    /// `all`, `future`, `missing` or `none`: the monitored flags of the
+    /// seasons and episodes this add creates. Specials (season 0) are never
+    /// monitored. Independent of `monitor_new_items`, which only decides how
+    /// later refreshes monitor new episodes.
+    pub monitor_option: String,
 }
 
 #[derive(Debug)]
@@ -518,6 +533,38 @@ fn new_season_monitored(monitor_new_items: &str, season_number: i32) -> bool {
     monitor_new_items == "all" && season_number != 0
 }
 
+/// An episode counts as aired when its `air_date_utc` is in the past, or when
+/// that is absent and its `air_date` is before today (UTC). No air date means
+/// not aired (to be announced). Dates compare lexicographically as
+/// `YYYY-MM-DD`.
+fn aired(air_date_utc: Option<&str>, air_date: Option<&str>, today: &str) -> bool {
+    let date = air_date_utc
+        .and_then(|utc| utc.get(..10))
+        .or_else(|| air_date.and_then(|date| date.get(..10)));
+    date.is_some_and(|date| date < today)
+}
+
+fn new_episode_monitored(
+    monitor_option: &str,
+    season_number: i32,
+    air_date_utc: Option<&str>,
+    air_date: Option<&str>,
+    today: &str,
+) -> bool {
+    if season_number == 0 {
+        return false;
+    }
+    match monitor_option {
+        "all" => true,
+        "future" => !aired(air_date_utc, air_date, today),
+        // Missing means without a file (docs/03). A show being added has
+        // no episode files yet, so every non-special episode qualifies,
+        // future ones included.
+        "missing" => true,
+        _ => false,
+    }
+}
+
 fn new_episode(
     show_id: i32,
     season_number: i32,
@@ -590,18 +637,29 @@ pub async fn create(db: &DatabaseConnection, new: NewShow) -> Result<shows::Mode
         ..Default::default()
     }
     .insert(&txn)
-    .await?;
+    .await
+    .map_err(|error| match error.sql_err() {
+        Some(SqlErr::UniqueConstraintViolation(_)) => ShowError::TmdbTaken,
+        _ => error.into(),
+    })?;
     for season in &seasons {
-        let monitored = new_season_monitored(&new.monitor_new_items, season.season_number);
+        let season_monitored = season.season_number != 0 && new.monitor_option != "none";
         // The season row comes first: episodes reference it.
         seasons::ActiveModel {
             show_id: Set(show.id),
             season_number: Set(season.season_number),
-            monitored: Set(monitored),
+            monitored: Set(season_monitored),
         }
         .insert(&txn)
         .await?;
         for episode in &season.episodes {
+            let monitored = new_episode_monitored(
+                &new.monitor_option,
+                season.season_number,
+                None,
+                episode.air_date.as_deref(),
+                &now[..10],
+            );
             new_episode(show.id, season.season_number, episode, monitored, &now)
                 .insert(&txn)
                 .await?;
@@ -609,6 +667,48 @@ pub async fn create(db: &DatabaseConnection, new: NewShow) -> Result<shows::Mode
     }
     txn.commit().await?;
     Ok(show)
+}
+
+/// The editable parts of a show. `None` keeps the stored value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Patch {
+    pub monitored: Option<bool>,
+    pub monitor_new_items: Option<String>,
+}
+
+/// Changes the editable parts of a show.
+pub async fn update(
+    db: &DatabaseConnection,
+    id: i32,
+    patch: Patch,
+) -> Result<shows::Model, ShowError> {
+    let current = shows::Entity::find_by_id(id)
+        .one(db)
+        .await?
+        .ok_or(ShowError::NotFound)?;
+    let mut show: shows::ActiveModel = current.into();
+    if let Some(monitored) = patch.monitored {
+        show.monitored = Set(monitored);
+    }
+    if let Some(monitor_new_items) = patch.monitor_new_items {
+        show.monitor_new_items = Set(monitor_new_items);
+    }
+    show.updated_at = Set(crate::now());
+    Ok(show.update(db).await?)
+}
+
+/// Deletes the show row; seasons, episodes, files, downloads and their links
+/// go with it through `ON DELETE CASCADE`.
+pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<(), ShowError> {
+    if shows::Entity::delete_by_id(id)
+        .exec(db)
+        .await?
+        .rows_affected
+        == 0
+    {
+        return Err(ShowError::NotFound);
+    }
+    Ok(())
 }
 
 /// Every show that is still airing, by sort title then id.
@@ -996,7 +1096,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn seasons_and_episodes_are_listed_and_monitored_independently() {
+    async fn season_monitoring_cascades_to_its_episodes() {
         let (db, _dir) = temp_db().await;
         let root = root_folder(&db).await;
         let id = show(&db, Some(1), None, "alpha", root).await;
@@ -1024,6 +1124,14 @@ mod tests {
         let seasons = seasons_of(&db, id).await.unwrap();
         assert!(seasons[0].monitored);
         assert!(!seasons[1].monitored);
+        // The season flag sets the flag of all its episodes.
+        assert!(
+            episodes_of(&db, id)
+                .await
+                .unwrap()
+                .iter()
+                .all(|episode| !episode.monitored)
+        );
         assert!(
             set_season_monitored(&db, id, 9, false)
                 .await
@@ -1031,12 +1139,10 @@ mod tests {
                 .is_none()
         );
 
-        let updated = set_episode_monitored(&db, e1, false)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!updated.monitored);
-        assert!(episodes_of(&db, id).await.unwrap()[1].monitored);
+        // One episode can still be monitored on its own.
+        let updated = set_episode_monitored(&db, e1, true).await.unwrap().unwrap();
+        assert!(updated.monitored);
+        assert!(!episodes_of(&db, id).await.unwrap()[1].monitored);
         assert!(
             set_episode_monitored(&db, 999, false)
                 .await

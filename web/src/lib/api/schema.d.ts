@@ -1605,6 +1605,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/shows": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Every show, by sort title. */
+        get: operations["list_shows"];
+        put?: never;
+        /**
+         * Adds a show by TMDB id. Unseenarr fetches the metadata and names the show
+         *     folder `{Show Title} ({Year})`.
+         */
+        post: operations["create_show"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/shows/lookup": {
         parameters: {
             query?: never;
@@ -1625,6 +1646,62 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/api/v1/shows/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One show with its seasons and episodes. */
+        get: operations["get_show"];
+        put?: never;
+        post?: never;
+        /**
+         * Removes a show from the library. With `deleteFiles=true` the show's
+         *     folder is deleted from disk too; by default the folder stays untouched.
+         */
+        delete: operations["delete_show"];
+        options?: never;
+        head?: never;
+        /** Changes the monitored state of a show. */
+        patch: operations["update_show"];
+        trace?: never;
+    };
+    "/api/v1/shows/{id}/episodes/{episode_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Monitors or unmonitors one episode. */
+        patch: operations["set_episode_monitored"];
+        trace?: never;
+    };
+    "/api/v1/shows/{id}/seasons/{season_number}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Monitors or unmonitors one season and all its episodes. */
+        patch: operations["set_season_monitored"];
         trace?: never;
     };
     "/api/v1/tags": {
@@ -2150,6 +2227,26 @@ export interface components {
             tags?: number[] | null;
             url?: string | null;
             username?: string | null;
+        };
+        Episode: {
+            /** Format: int32 */
+            absoluteNumber?: number | null;
+            airDate?: string | null;
+            airDateUtc?: string | null;
+            /** Format: int32 */
+            episodeNumber: number;
+            /** Format: int32 */
+            id: number;
+            monitored: boolean;
+            overview?: string | null;
+            /** Format: int32 */
+            runtime?: number | null;
+            /** Format: int32 */
+            seasonNumber: number;
+            title: string;
+        };
+        EpisodePatch: {
+            monitored: boolean;
         };
         FieldError: {
             field: string;
@@ -2770,6 +2867,15 @@ export interface components {
              */
             path: string;
         };
+        NewShow: {
+            monitorNewItems?: string;
+            monitorOption?: string;
+            monitored?: boolean;
+            /** Format: int32 */
+            rootFolderId: number;
+            /** Format: int32 */
+            tmdbId: number;
+        };
         /** @description What a caller sends to add an import source. No `Debug`: it holds a key. */
         NewSource: {
             /**
@@ -3341,6 +3447,15 @@ export interface components {
              */
             searched: number;
         };
+        Season: {
+            episodes: components["schemas"]["Episode"][];
+            monitored: boolean;
+            /** Format: int32 */
+            seasonNumber: number;
+        };
+        SeasonPatch: {
+            monitored: boolean;
+        };
         SetupRequest: {
             email: string;
             name: string;
@@ -3355,6 +3470,35 @@ export interface components {
             email: string;
             id: string;
             name: string;
+        };
+        Show: {
+            addedAt: string;
+            folderName: string;
+            /** Format: int32 */
+            id: number;
+            imdbId?: string | null;
+            monitorNewItems: string;
+            monitored: boolean;
+            network?: string | null;
+            originalTitle?: string | null;
+            overview?: string | null;
+            posterPath?: string | null;
+            /** Format: int32 */
+            rootFolderId: number;
+            /** Format: int32 */
+            runtime?: number | null;
+            seasons: components["schemas"]["Season"][];
+            seriesType: string;
+            sortTitle: string;
+            status: string;
+            title: string;
+            /** Format: int32 */
+            tmdbId?: number | null;
+            /** Format: int32 */
+            tvdbId?: number | null;
+            updatedAt: string;
+            /** Format: int32 */
+            year: number;
         };
         ShowLookup: {
             /** @description `YYYY-MM-DD`. */
@@ -3377,6 +3521,10 @@ export interface components {
             tvdbId?: number | null;
             /** Format: int32 */
             year?: number | null;
+        };
+        ShowPatch: {
+            monitorNewItems?: string | null;
+            monitored?: boolean | null;
         };
         /** @description The order the sources are listed and run in, first to last. */
         SourceOrder: {
@@ -8993,6 +9141,95 @@ export interface operations {
             };
         };
     };
+    list_shows: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The library */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Show"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    create_show: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewShow"];
+            };
+        };
+        responses: {
+            /** @description The new show */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Show"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The show is already added (`show_exists`) or the TMDB key is not set (`tmdb_not_configured`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description TMDB failed or refused the key */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     lookup_shows: {
         parameters: {
             query?: {
@@ -9043,6 +9280,237 @@ export interface operations {
             };
             /** @description Every configured metadata provider failed (`provider_unavailable`, `provider_rate_limited` or `provider_key_rejected`) */
             502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_show: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Show id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The show */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Show"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such show */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_show: {
+        parameters: {
+            query?: {
+                /** @description Also delete the show's folder on disk. Default `false`. */
+                deleteFiles?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description Show id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such show */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_show: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Show id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ShowPatch"];
+            };
+        };
+        responses: {
+            /** @description The changed show */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Show"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such show */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    set_episode_monitored: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Show id */
+                id: number;
+                /** @description Episode id */
+                episode_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EpisodePatch"];
+            };
+        };
+        responses: {
+            /** @description The changed show */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Show"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such show or episode */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    set_season_monitored: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Show id */
+                id: number;
+                /** @description Season number */
+                season_number: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SeasonPatch"];
+            };
+        };
+        responses: {
+            /** @description The changed show */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Show"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such show or season */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
