@@ -152,6 +152,32 @@ fn movie_failed(error: db::movies::MovieError) -> ImportError {
     }
 }
 
+/// A file the import replaced, for the webhook `deletedFiles` list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletedFile {
+    pub id: i32,
+    pub relative_path: String,
+    pub size: i64,
+    pub quality_id: i32,
+    pub release_group: Option<String>,
+    pub scene_name: Option<String>,
+    pub added_at: String,
+}
+
+impl DeletedFile {
+    fn of(file: &db::entities::movie_files::Model) -> Self {
+        Self {
+            id: file.id,
+            relative_path: file.relative_path.clone(),
+            size: file.size,
+            quality_id: file.quality_id,
+            release_group: file.release_group.clone(),
+            scene_name: file.scene_name.clone(),
+            added_at: file.added_at.clone(),
+        }
+    }
+}
+
 /// What one successful import placed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
@@ -161,6 +187,8 @@ pub struct Outcome {
     pub target: Option<PathBuf>,
     pub hardlinked: bool,
     pub already: bool,
+    /// Files a previous import of the same profile left behind.
+    pub deleted_files: Vec<DeletedFile>,
     /// Sidecars left untouched because their destination already existed.
     pub skipped_sidecars: Vec<PathBuf>,
 }
@@ -455,6 +483,17 @@ pub(crate) async fn attempt(
                             "downloadId": download.id,
                             "releaseTitle": download.release_title,
                             "hardlinked": outcome.hardlinked,
+                            "fileId": outcome.file_id,
+                            "isUpgrade": !outcome.deleted_files.is_empty(),
+                            "deletedFiles": outcome.deleted_files.iter().map(|file| serde_json::json!({
+                                "id": file.id,
+                                "relativePath": file.relative_path,
+                                "size": file.size,
+                                "qualityId": file.quality_id,
+                                "releaseGroup": file.release_group,
+                                "sceneName": file.scene_name,
+                                "addedAt": file.added_at,
+                            })).collect::<Vec<_>>(),
                         }),
                     )
                     .await;
@@ -584,6 +623,7 @@ pub(crate) async fn import_with(
             target: None,
             hardlinked: false,
             already: true,
+            deleted_files: Vec::new(),
             skipped_sidecars: Vec::new(),
         });
     }
@@ -659,6 +699,7 @@ pub(crate) async fn import_with(
                     target: Some(target),
                     hardlinked: false,
                     already: true,
+                    deleted_files: Vec::new(),
                     skipped_sidecars: Vec::new(),
                 });
             }
@@ -666,9 +707,13 @@ pub(crate) async fn import_with(
                 db::movies::set_managed_file(context.db, profile_id, Some(existing.id))
                     .await
                     .map_err(movie_failed)?;
-                if let Some(old) = files.iter().find(|file| {
-                    file.movie_profile_id == Some(profile_id) && file.id != existing.id
-                }) {
+                let deleted = files
+                    .iter()
+                    .find(|file| {
+                        file.movie_profile_id == Some(profile_id) && file.id != existing.id
+                    })
+                    .cloned();
+                if let Some(old) = deleted.as_ref() {
                     remove_replaced(
                         context.db,
                         &root.path,
@@ -685,6 +730,10 @@ pub(crate) async fn import_with(
                     target: Some(target),
                     hardlinked: false,
                     already: true,
+                    deleted_files: deleted
+                        .map(|old| DeletedFile::of(&old))
+                        .into_iter()
+                        .collect(),
                     skipped_sidecars: Vec::new(),
                 });
             }
@@ -811,7 +860,9 @@ pub(crate) async fn import_with(
     db::movies::set_managed_file(context.db, profile_id, Some(file_id))
         .await
         .map_err(movie_failed)?;
+    let mut deleted_files = Vec::new();
     if let Some(old) = old {
+        deleted_files.push(DeletedFile::of(&old));
         remove_replaced(
             context.db,
             &root.path,
@@ -847,6 +898,7 @@ pub(crate) async fn import_with(
         target: Some(target),
         hardlinked: placement.hardlinked,
         already: false,
+        deleted_files,
         skipped_sidecars,
     })
 }

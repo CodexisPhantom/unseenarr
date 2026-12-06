@@ -139,13 +139,17 @@ impl App {
     }
 
     async fn add_target(&self, url: &str) -> Value {
+        self.add_named_target("Hooks", "webhook", url).await
+    }
+
+    async fn add_named_target(&self, name: &str, kind: &str, url: &str) -> Value {
         let (status, reply) = self
             .owner(
                 Method::POST,
                 TARGETS,
                 Some(json!({
-                    "name": "Hooks",
-                    "kind": "webhook",
+                    "name": name,
+                    "kind": kind,
                     "url": url,
                     "events": ["grabbed", "imported", "failed"],
                 })),
@@ -620,4 +624,291 @@ async fn a_failed_delivery_is_retried_then_abandoned() {
         .await
         .unwrap();
     assert!(rows.is_empty(), "the third failure abandons the delivery");
+}
+
+fn sorted_keys(value: &Value) -> Vec<String> {
+    let mut keys: Vec<String> = value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::to_owned)
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+#[tokio::test]
+async fn a_radarr_webhook_target_gets_grab_and_download_shapes() {
+    let hook = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(2)
+        .mount(&hook)
+        .await;
+    let client = MockServer::start().await;
+    mount_qbittorrent(&client).await;
+
+    let app = App::new().await;
+    app.add_named_target("Radarr", "radarr_webhook", &format!("{}/hook", hook.uri()))
+        .await;
+    let library = tempfile::tempdir().unwrap();
+    let downloads = tempfile::tempdir().unwrap();
+    let (movie_id, profiles) = app.seed_movie(library.path()).await;
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/download-clients",
+            Some(json!({
+                "name": "Local",
+                "url": client.uri(),
+                "password": "good",
+                "category": CATEGORY,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+
+    app.state
+        .search_cache
+        .insert("rel1".into(), cached_release(movie_id, profiles[0]));
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": "rel1" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let source = downloads.path().join("The.Matrix.1999.1080p.BluRay.mkv");
+    fs::write(&source, b"movie").unwrap();
+    app.add_completed(movie_id, profiles[1], "good", &source.to_string_lossy())
+        .await;
+    let summary = api::importer::run_pending(&app.state).await;
+    assert_eq!((summary.imported, summary.failed), (1, 0));
+
+    assert_eq!(api::notifications::deliver_pending(&app.state).await, 2);
+    let requests = hook.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    let mut bodies: Vec<Value> = requests
+        .iter()
+        .map(|request| request.body_json().unwrap())
+        .collect();
+    bodies.sort_by_key(|body| body["eventType"].as_str().unwrap().to_owned());
+    assert_eq!(
+        bodies
+            .iter()
+            .map(|body| body["eventType"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["Download", "Grab"]
+    );
+
+    let grab = &bodies[1];
+    assert_eq!(
+        sorted_keys(grab),
+        [
+            "applicationUrl",
+            "customFormatInfo",
+            "downloadClient",
+            "downloadClientType",
+            "downloadId",
+            "eventType",
+            "instanceName",
+            "movie",
+            "release",
+            "remoteMovie"
+        ]
+    );
+    assert_eq!(
+        sorted_keys(&grab["movie"]),
+        [
+            "filePath",
+            "folderPath",
+            "genres",
+            "id",
+            "images",
+            "imdbId",
+            "originalLanguage",
+            "overview",
+            "releaseDate",
+            "tags",
+            "title",
+            "tmdbId",
+            "year"
+        ]
+    );
+    assert_eq!(
+        sorted_keys(&grab["release"]),
+        [
+            "customFormatScore",
+            "customFormats",
+            "indexer",
+            "indexerFlags",
+            "languages",
+            "quality",
+            "qualityVersion",
+            "releaseGroup",
+            "releaseTitle",
+            "size"
+        ]
+    );
+    assert_eq!(
+        sorted_keys(&grab["remoteMovie"]),
+        ["imdbId", "title", "tmdbId", "year"]
+    );
+    assert_eq!(grab["movie"]["title"], "The Matrix");
+    assert!(grab["release"]["quality"].is_string());
+
+    let download = &bodies[0];
+    assert_eq!(
+        sorted_keys(download),
+        [
+            "applicationUrl",
+            "customFormatInfo",
+            "deletedFiles",
+            "downloadClient",
+            "downloadClientType",
+            "downloadId",
+            "eventType",
+            "instanceName",
+            "isUpgrade",
+            "movie",
+            "movieFile",
+            "release",
+            "remoteMovie"
+        ]
+    );
+    assert_eq!(download["isUpgrade"], false);
+    assert!(download["deletedFiles"].is_null());
+    assert_eq!(
+        sorted_keys(&download["movieFile"]),
+        [
+            "dateAdded",
+            "id",
+            "indexerFlags",
+            "languages",
+            "mediaInfo",
+            "path",
+            "quality",
+            "qualityVersion",
+            "relativePath",
+            "releaseGroup",
+            "sceneName",
+            "size",
+            "sourcePath"
+        ]
+    );
+    assert_eq!(
+        sorted_keys(&download["release"]),
+        ["indexer", "indexerFlags", "releaseTitle", "size"]
+    );
+    let left = notification_deliveries::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert!(left.is_empty(), "sent deliveries leave the queue");
+}
+
+#[tokio::test]
+async fn the_test_endpoint_queues_arr_test_payloads() {
+    let hook = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(2)
+        .mount(&hook)
+        .await;
+
+    let app = App::new().await;
+    let radarr = app
+        .add_named_target("Radarr", "radarr_webhook", &format!("{}/hook", hook.uri()))
+        .await;
+    let sonarr = app
+        .add_named_target("Sonarr", "sonarr_webhook", &format!("{}/hook", hook.uri()))
+        .await;
+
+    for target in [&radarr, &sonarr] {
+        let id = target["id"].as_i64().unwrap();
+        let (status, _) = app
+            .owner(Method::POST, &format!("{TARGETS}/{id}/test"), None)
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    let (status, _) = app
+        .owner(Method::POST, &format!("{TARGETS}/999/test"), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    assert_eq!(api::notifications::deliver_pending(&app.state).await, 2);
+    let requests = hook.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    let mut bodies: Vec<Value> = requests
+        .iter()
+        .map(|request| request.body_json().unwrap())
+        .collect();
+    bodies.sort_by_key(|body| {
+        if body.get("remoteMovie").is_some() {
+            "radarr"
+        } else {
+            "sonarr"
+        }
+        .to_owned()
+    });
+    assert_eq!(bodies[0]["eventType"], "Test");
+    assert_eq!(
+        sorted_keys(&bodies[0]),
+        [
+            "applicationUrl",
+            "eventType",
+            "instanceName",
+            "movie",
+            "release",
+            "remoteMovie"
+        ]
+    );
+    assert_eq!(bodies[1]["eventType"], "Test");
+    assert_eq!(
+        sorted_keys(&bodies[1]),
+        [
+            "applicationUrl",
+            "episodes",
+            "eventType",
+            "instanceName",
+            "series"
+        ]
+    );
+    let left = notification_deliveries::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert!(left.is_empty(), "sent deliveries leave the queue");
+}
+
+#[tokio::test]
+async fn arr_webhook_targets_skip_failed_events() {
+    let hook = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(0)
+        .mount(&hook)
+        .await;
+
+    let app = App::new().await;
+    app.add_named_target("Radarr", "radarr_webhook", &format!("{}/hook", hook.uri()))
+        .await;
+
+    api::notifications::notify(
+        &app.state,
+        "failed",
+        json!({ "movieId": 1, "movieTitle": "Heat", "message": "disk full" }),
+    )
+    .await;
+    let rows = notification_deliveries::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert!(rows.is_empty(), "failed events never queue arr payloads");
+    assert_eq!(api::notifications::deliver_pending(&app.state).await, 0);
 }

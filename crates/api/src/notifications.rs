@@ -1,6 +1,12 @@
 //! Notification targets and their delivery (docs/04-database.md,
 //! "Notification tables"). The URL is write-only: it often carries a secret
 //! token, so no response and no audit entry shows it.
+use arr_compat::radarr::dto::MediaInfoResource as RadarrMediaInfo;
+use arr_compat::radarr::map::{FileView, MovieView};
+use arr_compat::radarr::webhook as radarr_webhook;
+use arr_compat::sonarr::dto::{MediaInfoResource as SonarrMediaInfo, ReleaseType};
+use arr_compat::sonarr::map::{EpisodeFileView, EpisodeView, SeriesView};
+use arr_compat::sonarr::webhook as sonarr_webhook;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -19,6 +25,10 @@ use crate::error::Problem;
 /// Supported target kinds.
 pub const WEBHOOK: &str = "webhook";
 pub const DISCORD: &str = "discord";
+/// A generic webhook with the Radarr payload shape.
+pub const RADARR_WEBHOOK: &str = "radarr_webhook";
+/// A generic webhook with the Sonarr payload shape.
+pub const SONARR_WEBHOOK: &str = "sonarr_webhook";
 /// Sends before a delivery is dropped.
 pub const MAX_ATTEMPTS: i32 = 3;
 /// A failed delivery waits this long, times the attempts made.
@@ -34,13 +44,14 @@ const MAX_ERROR_CHARS: usize = 500;
 pub struct NotificationTarget {
     id: i32,
     name: String,
-    /// `webhook` or `discord`.
+    /// `webhook`, `discord`, `radarr_webhook` or `sonarr_webhook`.
     kind: String,
     /// The URL itself is never returned.
     has_url: bool,
     /// A URL is stored but cannot be decrypted: enter it again.
     url_must_be_reentered: bool,
-    /// `grabbed`, `imported` and `failed`.
+    /// `grabbed`, `imported` and `failed`. The `radarr_webhook` and
+    /// `sonarr_webhook` kinds only send `grabbed` and `imported`.
     events: Vec<String>,
     enabled: bool,
     created_at: String,
@@ -58,7 +69,8 @@ fn default_true() -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct NewNotificationTarget {
     name: String,
-    /// `webhook` or `discord`. Defaults to `webhook`.
+    /// `webhook`, `discord`, `radarr_webhook` or `sonarr_webhook`.
+    /// Defaults to `webhook`.
     #[serde(default = "default_kind")]
     kind: String,
     /// Stored encrypted and never returned.
@@ -212,10 +224,13 @@ pub async fn create_target(
     Json(body): Json<NewNotificationTarget>,
 ) -> Result<(StatusCode, Json<NotificationTarget>), Problem> {
     let name = checked_name(&body.name)?;
-    if !matches!(body.kind.as_str(), WEBHOOK | DISCORD) {
+    if !matches!(
+        body.kind.as_str(),
+        WEBHOOK | DISCORD | RADARR_WEBHOOK | SONARR_WEBHOOK
+    ) {
         return Err(Problem::validation(
             "kind",
-            "must be `webhook` or `discord`",
+            "must be `webhook`, `discord`, `radarr_webhook` or `sonarr_webhook`",
         ));
     }
     let url = encrypted_url(&state, &body.url)?;
@@ -329,6 +344,37 @@ pub async fn delete_target(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Sends a `Test` payload to one target, queued like any other delivery.
+#[utoipa::path(
+    post,
+    path = "/api/v1/settings/notifications/{id}/test",
+    tag = "settings",
+    params(("id" = i32, Path, description = "Notification target id")),
+    responses(
+        (status = 204, description = "The test was queued"),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such target", body = Problem),
+    )
+)]
+pub async fn test_target(
+    _: Require<SettingsManage>,
+    State(state): State<AppState>,
+    Path(id): Path<i32>,
+) -> Result<StatusCode, Problem> {
+    load(&state, id).await?;
+    db::notifications::enqueue(&state.db, id, "test", &json!({}))
+        .await
+        .map_err(failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Whether a target of this kind sends this event. The arr-shaped kinds only
+/// send `grabbed` and `imported`: series and movie payloads have no failure
+/// shape.
+fn supports_arr(kind: &str, event: &str) -> bool {
+    matches!(kind, RADARR_WEBHOOK | SONARR_WEBHOOK) && matches!(event, "grabbed" | "imported")
+}
+
 /// Queues one delivery per enabled target that selected `event`. The payload
 /// gains an `event` field. Never fails the caller: a problem is logged.
 pub async fn notify(state: &AppState, event: &str, mut payload: Value) {
@@ -343,6 +389,11 @@ pub async fn notify(state: &AppState, event: &str, mut payload: Value) {
         }
     };
     for target in targets {
+        if matches!(target.kind.as_str(), RADARR_WEBHOOK | SONARR_WEBHOOK)
+            && !supports_arr(&target.kind, event)
+        {
+            continue;
+        }
         if let Err(error) = db::notifications::enqueue(&state.db, target.id, event, &payload).await
         {
             tracing::warn!(%error, target = target.id, event, "could not queue a notification");
@@ -358,6 +409,7 @@ fn discord_content(event: &str, payload: &Value) -> String {
     match event {
         "grabbed" => format!("Grabbed {title}"),
         "imported" => format!("Imported {title}"),
+        "test" => "Test notification".to_owned(),
         "failed" => match payload.get("message").and_then(Value::as_str) {
             Some(message) if !message.is_empty() => format!("Failed {title}: {message}"),
             _ => format!("Failed {title}"),
@@ -391,6 +443,583 @@ async fn drop_delivery(state: &AppState, id: i32) {
     }
 }
 
+fn join_path(root: &str, name: &str) -> String {
+    let separator = if root.contains('\\') && !root.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    format!("{}{separator}{name}", root.trim_end_matches(['/', '\\']))
+}
+
+fn movie_file_view(file: &db::entities::movie_files::Model) -> FileView {
+    let languages = file
+        .languages
+        .as_ref()
+        .and_then(|value| serde_json::from_value::<Vec<String>>(value.clone()).ok())
+        .unwrap_or_default();
+    let media_info = file
+        .media_info
+        .as_ref()
+        .and_then(|value| serde_json::from_value::<RadarrMediaInfo>(value.clone()).ok());
+    FileView {
+        id: file.id,
+        relative_path: file.relative_path.clone(),
+        size: file.size,
+        quality_id: file.quality_id,
+        release_group: file.release_group.clone(),
+        edition: file.edition.clone(),
+        scene_name: file.scene_name.clone(),
+        languages,
+        media_info,
+        added_at: file.added_at.clone(),
+    }
+}
+
+/// A movie as the Radarr webhook needs it, with its tag names.
+async fn movie_view(state: &AppState, movie_id: i32) -> Option<(MovieView, Vec<String>)> {
+    let stored = match db::movies::find(&state.db, movie_id).await {
+        Ok(Some(stored)) => stored,
+        Ok(None) => {
+            tracing::warn!(
+                movie = movie_id,
+                "notification download has no movie; dropped"
+            );
+            return None;
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not load the notification movie; dropped");
+            return None;
+        }
+    };
+    let root_folder_path =
+        match db::root_folders::find(&state.db, stored.model.root_folder_id).await {
+            Ok(folder) => folder.map(|folder| folder.path).unwrap_or_default(),
+            Err(error) => {
+                tracing::warn!(%error, "could not load the notification root folder; dropped");
+                return None;
+            }
+        };
+    let files = match db::movies::files_of(&state.db, movie_id).await {
+        Ok(files) => files,
+        Err(error) => {
+            tracing::warn!(%error, "could not load the notification files; dropped");
+            return None;
+        }
+    };
+    let primary = stored
+        .profiles
+        .iter()
+        .find(|profile| profile.is_primary)
+        .or_else(|| stored.profiles.first());
+    let file = primary
+        .and_then(|profile| profile.file_id)
+        .and_then(|id| files.iter().find(|file| file.id == id))
+        .map(movie_file_view);
+    let model = &stored.model;
+    let tag_names = match db::tags::list(&state.db).await {
+        Ok(tags) => tags
+            .into_iter()
+            .filter(|tag| stored.tags.contains(&tag.id))
+            .map(|tag| tag.label)
+            .collect(),
+        Err(error) => {
+            tracing::warn!(%error, "could not load the notification tag names");
+            Vec::new()
+        }
+    };
+    let view = MovieView {
+        id: model.id,
+        tmdb_id: model.tmdb_id,
+        imdb_id: model.imdb_id.clone(),
+        title: model.title.clone(),
+        original_title: model.original_title.clone(),
+        sort_title: model.sort_title.clone(),
+        year: model.year,
+        overview: model.overview.clone(),
+        runtime: model.runtime,
+        status: model.status.clone(),
+        in_cinemas: model.in_cinemas.clone(),
+        digital_release: model.digital_release.clone(),
+        physical_release: model.physical_release.clone(),
+        poster_path: model.poster_path.clone(),
+        root_folder_path,
+        folder_name: model.folder_name.clone(),
+        monitored: model.monitored,
+        minimum_availability: model.minimum_availability.clone(),
+        added_at: model.added_at.clone(),
+        tags: stored.tags.clone(),
+        quality_profile_id: primary.map_or(0, |profile| profile.quality_profile_id),
+        file,
+        collection: None,
+        genres: Vec::new(),
+    };
+    Some((view, tag_names))
+}
+
+async fn indexer_name(state: &AppState, indexer_id: Option<i32>) -> String {
+    match indexer_id {
+        Some(id) => match db::indexers::find(&state.db, id).await {
+            Ok(Some(indexer)) => indexer.model.name,
+            Ok(None) => String::new(),
+            Err(error) => {
+                tracing::warn!(%error, "could not load the notification indexer");
+                String::new()
+            }
+        },
+        None => String::new(),
+    }
+}
+
+async fn download_client_parts(
+    state: &AppState,
+    id: Option<i32>,
+) -> (Option<String>, Option<String>) {
+    match id {
+        Some(id) => match db::download_clients::find(&state.db, id).await {
+            Ok(Some(client)) => (Some(client.model.name), Some(client.model.kind)),
+            Ok(None) => (None, None),
+            Err(error) => {
+                tracing::warn!(%error, "could not load the notification download client");
+                (None, None)
+            }
+        },
+        None => (None, None),
+    }
+}
+
+fn payload_id(payload: &Value, key: &str) -> Option<i32> {
+    payload
+        .get(key)
+        .and_then(Value::as_i64)
+        .and_then(|id| i32::try_from(id).ok())
+}
+
+fn radarr_deleted_files(folder: &str, payload: &Value) -> Vec<radarr_webhook::DeletedFileView> {
+    payload
+        .get("deletedFiles")
+        .and_then(Value::as_array)
+        .map(|files| {
+            files
+                .iter()
+                .filter_map(|file| {
+                    let relative = file.get("relativePath")?.as_str()?.to_owned();
+                    Some(radarr_webhook::DeletedFileView {
+                        path: join_path(folder, &relative),
+                        id: payload_id(file, "id")?,
+                        relative_path: relative,
+                        size: file.get("size")?.as_i64()?,
+                        quality_id: payload_id(file, "qualityId")?,
+                        release_group: file
+                            .get("releaseGroup")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        scene_name: file
+                            .get("sceneName")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        date_added: file
+                            .get("addedAt")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        languages: Vec::new(),
+                        media_info: None,
+                        source_path: String::new(),
+                        recycle_bin_path: String::new(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The Radarr-shaped body for one delivery. `None` drops the delivery: the
+/// movie or the download it points at is gone.
+async fn build_radarr(state: &AppState, event: &str, payload: &Value) -> Option<Value> {
+    if event == "test" {
+        return Some(radarr_webhook::test_payload("Unseenarr", ""));
+    }
+    let download_id = payload_id(payload, "downloadId")?;
+    let download = match db::downloads::find(&state.db, download_id).await {
+        Ok(Some(download)) => download,
+        Ok(None) => {
+            tracing::warn!(
+                download = download_id,
+                "notification download is gone; dropped"
+            );
+            return None;
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not load the notification download; dropped");
+            return None;
+        }
+    };
+    let movie_id = download
+        .movie_id
+        .or_else(|| payload_id(payload, "movieId"))?;
+    let (view, tag_names) = movie_view(state, movie_id).await?;
+    let (client_name, client_kind) =
+        download_client_parts(state, download.download_client_id).await;
+    let indexer = indexer_name(state, download.indexer_id).await;
+    let client = radarr_webhook::DownloadClientInfo {
+        name: client_name,
+        kind: client_kind,
+        client_download_id: (!download.client_download_id.is_empty())
+            .then(|| download.client_download_id.clone()),
+    };
+    let formats = radarr_webhook::CustomFormatInfo {
+        custom_formats: Vec::new(),
+        custom_format_score: download.custom_format_score,
+    };
+    match event {
+        "grabbed" => {
+            let release = radarr_webhook::ReleaseView {
+                quality_id: download.quality_id,
+                quality_version: 1,
+                release_group: String::new(),
+                release_title: download.release_title.clone(),
+                indexer,
+                size: download.size,
+                custom_format_score: download.custom_format_score,
+                custom_formats: Vec::new(),
+                languages: Vec::new(),
+                indexer_flags: Vec::new(),
+            };
+            let context = radarr_webhook::RequestContext {
+                client: &client,
+                tag_names: &tag_names,
+                custom_format_info: &formats,
+                instance_name: "Unseenarr",
+                application_url: "",
+            };
+            Some(radarr_webhook::grab_payload(&view, &release, &context))
+        }
+        "imported" => {
+            let folder = if view.root_folder_path.is_empty() || view.folder_name.is_empty() {
+                String::new()
+            } else {
+                join_path(&view.root_folder_path, &view.folder_name)
+            };
+            let files = match db::movies::files_of(&state.db, movie_id).await {
+                Ok(files) => files,
+                Err(error) => {
+                    tracing::warn!(%error, "could not load the notification files; dropped");
+                    return None;
+                }
+            };
+            let file = payload_id(payload, "fileId")
+                .and_then(|id| files.iter().find(|file| file.id == id))
+                .map(movie_file_view)
+                .or_else(|| view.file.clone());
+            let Some(file) = file else {
+                tracing::warn!(movie = movie_id, "notification import has no file; dropped");
+                return None;
+            };
+            let release = radarr_webhook::GrabbedReleaseView {
+                release_title: download.release_title.clone(),
+                indexer,
+                size: download.size,
+                indexer_flags: Vec::new(),
+            };
+            let is_upgrade = payload
+                .get("isUpgrade")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let deleted = radarr_deleted_files(&folder, payload);
+            let deleted = if deleted.is_empty() {
+                None
+            } else {
+                Some(deleted)
+            };
+            let context = radarr_webhook::RequestContext {
+                client: &client,
+                tag_names: &tag_names,
+                custom_format_info: &formats,
+                instance_name: "Unseenarr",
+                application_url: "",
+            };
+            Some(radarr_webhook::download_payload(
+                &view, &file, &release, is_upgrade, deleted, &context,
+            ))
+        }
+        other => {
+            tracing::warn!(
+                event = other,
+                "arr webhook kind cannot send this event; dropped"
+            );
+            None
+        }
+    }
+}
+
+fn episode_file_view(
+    file: &db::entities::episode_files::Model,
+    season_number: i32,
+) -> EpisodeFileView {
+    let languages = file
+        .languages
+        .as_ref()
+        .and_then(|value| serde_json::from_value::<Vec<String>>(value.clone()).ok())
+        .unwrap_or_default();
+    let media_info = file
+        .media_info
+        .as_ref()
+        .and_then(|value| serde_json::from_value::<SonarrMediaInfo>(value.clone()).ok());
+    EpisodeFileView {
+        id: file.id,
+        series_id: file.show_id,
+        season_number,
+        relative_path: file.relative_path.clone(),
+        size: file.size,
+        quality_id: file.quality_id,
+        release_group: file.release_group.clone(),
+        scene_name: file.scene_name.clone(),
+        languages,
+        release_type: ReleaseType::Unknown,
+        media_info,
+        quality_cutoff_not_met: false,
+        added_at: file.added_at.clone(),
+    }
+}
+
+fn sonarr_deleted_files(folder: &str, payload: &Value) -> Vec<sonarr_webhook::DeletedFileView> {
+    payload
+        .get("deletedFiles")
+        .and_then(Value::as_array)
+        .map(|files| {
+            files
+                .iter()
+                .filter_map(|file| {
+                    let relative = file.get("relativePath")?.as_str()?.to_owned();
+                    Some(sonarr_webhook::DeletedFileView {
+                        path: join_path(folder, &relative),
+                        id: payload_id(file, "id")?,
+                        relative_path: relative,
+                        size: file.get("size")?.as_i64()?,
+                        quality_id: payload_id(file, "qualityId")?,
+                        release_group: file
+                            .get("releaseGroup")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        scene_name: file
+                            .get("sceneName")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        date_added: file
+                            .get("addedAt")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        languages: Vec::new(),
+                        media_info: None,
+                        source_path: String::new(),
+                        recycle_bin_path: String::new(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The Sonarr-shaped body for one delivery. `None` drops the delivery: TV
+/// downloads do not exist yet, so anything but `test` needs a show the
+/// download does not point at.
+async fn build_sonarr(state: &AppState, event: &str, payload: &Value) -> Option<Value> {
+    if event == "test" {
+        return Some(sonarr_webhook::test_payload("Unseenarr", ""));
+    }
+    let download_id = payload_id(payload, "downloadId")?;
+    let download = match db::downloads::find(&state.db, download_id).await {
+        Ok(Some(download)) => download,
+        Ok(None) => {
+            tracing::warn!(
+                download = download_id,
+                "notification download is gone; dropped"
+            );
+            return None;
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not load the notification download; dropped");
+            return None;
+        }
+    };
+    let Some(show_id) = download.show_id else {
+        tracing::warn!("sonarr webhook kind cannot send a movie download; dropped");
+        return None;
+    };
+    let show = match db::shows::find(&state.db, show_id).await {
+        Ok(Some(show)) => show,
+        Ok(None) => {
+            tracing::warn!(show = show_id, "notification show is gone; dropped");
+            return None;
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not load the notification show; dropped");
+            return None;
+        }
+    };
+    let root_folder_path = match db::root_folders::find(&state.db, show.root_folder_id).await {
+        Ok(folder) => folder.map(|folder| folder.path).unwrap_or_default(),
+        Err(error) => {
+            tracing::warn!(%error, "could not load the notification root folder; dropped");
+            return None;
+        }
+    };
+    let episodes = match db::shows::episodes_of_download(&state.db, download.id).await {
+        Ok(episodes) if !episodes.is_empty() => episodes,
+        Ok(_) => {
+            tracing::warn!(
+                download = download.id,
+                "notification download has no episodes; dropped"
+            );
+            return None;
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not load the notification episodes; dropped");
+            return None;
+        }
+    };
+    let views: Vec<EpisodeView> = episodes
+        .iter()
+        .map(|episode| EpisodeView {
+            id: episode.id,
+            series_id: episode.show_id,
+            tvdb_id: episode.tvdb_id,
+            season_number: episode.season_number,
+            episode_number: episode.episode_number,
+            absolute_number: episode.absolute_number,
+            title: episode.title.clone(),
+            overview: episode.overview.clone(),
+            air_date: episode.air_date.clone(),
+            air_date_utc: episode.air_date_utc.clone(),
+            runtime: episode.runtime,
+            monitored: episode.monitored,
+            file: None,
+        })
+        .collect();
+    let series = SeriesView {
+        id: show.id,
+        tvdb_id: show.tvdb_id,
+        tmdb_id: show.tmdb_id,
+        imdb_id: show.imdb_id.clone(),
+        title: show.title.clone(),
+        original_title: show.original_title.clone(),
+        sort_title: show.sort_title.clone(),
+        year: show.year,
+        overview: show.overview.clone(),
+        runtime: show.runtime,
+        status: show.status.clone(),
+        series_type: show.series_type.clone(),
+        network: show.network.clone(),
+        poster_path: show.poster_path.clone(),
+        season_folder: show.season_folder,
+        root_folder_path,
+        folder_name: show.folder_name.clone(),
+        monitored: show.monitored,
+        monitor_new_items: show.monitor_new_items.clone(),
+        first_aired: None,
+        last_aired: None,
+        next_airing: None,
+        previous_airing: None,
+        original_language: None,
+        added_at: show.added_at.clone(),
+        aliases: Vec::new(),
+        tags: Vec::new(),
+        quality_profile_id: 0,
+        seasons: Vec::new(),
+    };
+    let (client_name, client_kind) =
+        download_client_parts(state, download.download_client_id).await;
+    let indexer = indexer_name(state, download.indexer_id).await;
+    let client = sonarr_webhook::DownloadClientInfo {
+        name: client_name,
+        kind: client_kind,
+        client_download_id: (!download.client_download_id.is_empty())
+            .then(|| download.client_download_id.clone()),
+    };
+    let formats = sonarr_webhook::CustomFormatInfo {
+        custom_formats: Vec::new(),
+        custom_format_score: download.custom_format_score,
+    };
+    let tag_names: Vec<String> = Vec::new();
+    let context = sonarr_webhook::RequestContext {
+        client: &client,
+        tag_names: &tag_names,
+        custom_format_info: &formats,
+        instance_name: "Unseenarr",
+        application_url: "",
+    };
+    match event {
+        "grabbed" => {
+            let release = sonarr_webhook::ReleaseView {
+                quality_id: download.quality_id,
+                quality_version: 1,
+                release_group: String::new(),
+                release_title: download.release_title.clone(),
+                indexer,
+                size: download.size,
+                custom_format_score: download.custom_format_score,
+                custom_formats: Vec::new(),
+                languages: Vec::new(),
+                indexer_flags: Vec::new(),
+            };
+            Some(sonarr_webhook::grab_payload(
+                &series, &views, &release, &context,
+            ))
+        }
+        "imported" => {
+            let files = match db::shows::files_of(&state.db, show_id).await {
+                Ok(files) => files,
+                Err(error) => {
+                    tracing::warn!(%error, "could not load the notification files; dropped");
+                    return None;
+                }
+            };
+            let season = views.first().map_or(0, |episode| episode.season_number);
+            let file = payload_id(payload, "fileId")
+                .and_then(|id| files.iter().find(|file| file.id == id))
+                .map(|file| episode_file_view(file, season));
+            let Some(file) = file else {
+                tracing::warn!(show = show_id, "notification import has no file; dropped");
+                return None;
+            };
+            let folder = if series.root_folder_path.is_empty() || series.folder_name.is_empty() {
+                String::new()
+            } else {
+                join_path(&series.root_folder_path, &series.folder_name)
+            };
+            let release = sonarr_webhook::GrabbedReleaseView {
+                release_title: download.release_title.clone(),
+                indexer,
+                size: download.size,
+                indexer_flags: Vec::new(),
+                release_type: if views.len() == 1 { 1 } else { 2 },
+            };
+            let is_upgrade = payload
+                .get("isUpgrade")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let deleted = sonarr_deleted_files(&folder, payload);
+            let deleted = if deleted.is_empty() {
+                None
+            } else {
+                Some(deleted)
+            };
+            Some(sonarr_webhook::download_payload(
+                &series, &views, &file, &release, is_upgrade, deleted, &context,
+            ))
+        }
+        other => {
+            tracing::warn!(
+                event = other,
+                "arr webhook kind cannot send this event; dropped"
+            );
+            None
+        }
+    }
+}
+
 /// Sends one delivery. True when the target accepted it.
 async fn deliver(
     state: &AppState,
@@ -419,6 +1048,34 @@ async fn deliver(
     let body = match target.kind.as_str() {
         WEBHOOK => delivery.payload.clone(),
         DISCORD => json!({ "content": discord_content(&delivery.event, &delivery.payload) }),
+        RADARR_WEBHOOK => match build_radarr(state, &delivery.event, &delivery.payload).await {
+            Some(payload) => match serde_json::to_value(payload) {
+                Ok(body) => body,
+                Err(error) => {
+                    tracing::warn!(target = target.id, %error, "webhook payload failed to serialise; dropped");
+                    drop_delivery(state, id).await;
+                    return false;
+                }
+            },
+            None => {
+                drop_delivery(state, id).await;
+                return false;
+            }
+        },
+        SONARR_WEBHOOK => match build_sonarr(state, &delivery.event, &delivery.payload).await {
+            Some(payload) => match serde_json::to_value(payload) {
+                Ok(body) => body,
+                Err(error) => {
+                    tracing::warn!(target = target.id, %error, "webhook payload failed to serialise; dropped");
+                    drop_delivery(state, id).await;
+                    return false;
+                }
+            },
+            None => {
+                drop_delivery(state, id).await;
+                return false;
+            }
+        },
         kind => {
             tracing::warn!(
                 target = target.id,
@@ -486,6 +1143,7 @@ mod tests {
             "Failed Heat.1995"
         );
         assert_eq!(discord_content("failed", &json!({})), "Failed a movie");
+        assert_eq!(discord_content("test", &json!({})), "Test notification");
         assert_eq!(discord_content("other", &json!({})), "other");
     }
 
