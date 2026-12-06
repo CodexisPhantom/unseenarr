@@ -38,11 +38,15 @@ services:
       - /data/torrents:/data/torrents
     restart: unless-stopped
 
-  sabnzbd: # used from M9
+  # SABnzbd setup: see docs/13-deployment.md, "SABnzbd (Usenet)".
+  sabnzbd:
     image: lscr.io/linuxserver/sabnzbd
     environment:
       - PUID=1000
       - PGID=1000
+      - TZ=Europe/Paris
+    ports:
+      - "8081:8080" # SABnzbd WebUI on host 8081; container/compose-network port 8080
     volumes:
       - ./config/sabnzbd:/config
       - /data/usenet:/data/usenet
