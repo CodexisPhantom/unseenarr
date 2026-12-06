@@ -224,7 +224,13 @@ upgrade is always a `Download` with `isUpgrade: true`;
 and `sabnzbd` to `SABnzbd`; `releaseGroup`, `languages`,
 `indexerFlags` and custom format names default to empty (not stored);
 `mediaInfo` defaults (`0`, `""`, `[]`) until the file is probed, and
-`height`/`width` are always `0` (not probed). The Sonarr grab/download
+`height`/`width` are always `0` (not probed). Live payloads also default
+what is not loaded: movie `genres` send `[]`, Sonarr `tags` are always `[]`
+today, `originalLanguage` is `{id: 0, name: "Unknown"}` (no language is
+stored on a movie or a show), and `deletedFiles` entries send
+`languages: []`, the default `mediaInfo`, `sourcePath: ""` and
+`recycleBinPath: ""` (the replaced file's stored languages and media are not
+carried through). The Sonarr grab/download
 builders are wired for when TV downloads exist; today only `Test` works
 for the Sonarr kind, and a movie download for a Sonarr target is dropped
 with a warning.
