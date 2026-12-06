@@ -362,7 +362,7 @@ pub async fn test_target(
     Path(id): Path<i32>,
 ) -> Result<StatusCode, Problem> {
     load(&state, id).await?;
-    db::notifications::enqueue(&state.db, id, "test", &json!({}))
+    db::notifications::enqueue(&state.db, id, "test", &json!({ "event": "test" }))
         .await
         .map_err(failed)?;
     Ok(StatusCode::NO_CONTENT)
