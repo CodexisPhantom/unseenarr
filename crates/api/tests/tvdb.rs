@@ -213,6 +213,56 @@ async fn tvdb_login_failure_is_unauthorized() {
     );
 }
 
+#[tokio::test]
+async fn tvdb_429_then_200_succeeds_after_retry() {
+    let server = MockServer::start().await;
+    // Login is rate limited once, then succeeds.
+    Mock::given(method("POST"))
+        .and(path("/login"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    mount_login(&server).await;
+    // The search itself is rate limited once, then succeeds.
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(json_body(TVDB_SEARCH, 200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let found = tvdb(&server).search_shows("Harbour").await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].tvdb_id, Some(9001));
+}
+
+#[tokio::test]
+async fn tvdb_persistent_429_ends_in_rate_limited() {
+    let server = MockServer::start().await;
+    mount_login(&server).await;
+    // MAX_RETRIES (3) + 1 attempts, mirroring the TMDB client.
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+        .expect(4)
+        .mount(&server)
+        .await;
+
+    assert_eq!(
+        tvdb(&server).search_shows("Harbour").await.unwrap_err(),
+        MetadataError::RateLimited
+    );
+}
+
 struct Failing;
 struct EmptySearch;
 struct Good;
@@ -456,4 +506,52 @@ async fn lookup_prefers_tvdb_when_order_is_tvdb_first() {
     let (status, reply) = lookup_shows(&app, "Harbour").await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply[0]["title"], "Harbour Lights");
+}
+
+#[tokio::test]
+async fn shows_lookup_failure_is_provider_neutral() {
+    let tmdb = MockServer::start().await;
+    let tvdb_server = MockServer::start().await;
+    let app = App::new(&tmdb, &tvdb_server).await;
+    set_tmdb_key(&app).await;
+    set_tvdb_key(&app).await;
+    Mock::given(method("GET"))
+        .and(path("/3/find/9001"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&tmdb)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/login"))
+        .respond_with(json_body(TVDB_LOGIN, 200))
+        .mount(&tvdb_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/series/9001/extended"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&tvdb_server)
+        .await;
+
+    let (status, reply) = lookup_shows(&app, "tvdb:9001").await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(reply["code"], "provider_unavailable");
+    assert!(!reply["title"].as_str().unwrap().contains("TMDB"));
+    // The detail is the last provider's error text, and names TVDB.
+    assert!(
+        reply["detail"].as_str().unwrap().contains("TVDB"),
+        "{reply}"
+    );
+    assert!(!reply.to_string().contains(KEY));
+    assert!(!reply.to_string().contains(TVDB_KEY));
+}
+
+#[tokio::test]
+async fn shows_lookup_without_any_key_is_provider_not_configured() {
+    let tmdb = MockServer::start().await;
+    let tvdb_server = MockServer::start().await;
+    let app = App::new(&tmdb, &tvdb_server).await;
+
+    let (status, reply) = lookup_shows(&app, "Harbour").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "provider_not_configured");
+    assert_eq!(reply["detail"], "Set the TMDB or TVDB API key in Settings.");
 }
