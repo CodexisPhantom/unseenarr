@@ -118,6 +118,7 @@ async fn create_with_future_monitors_only_unaired_episodes() {
         &db,
         NewShow {
             metadata,
+            metadata_provider: "tmdb".into(),
             root_folder_id: root_folder(&db).await,
             folder_name: "Test Show (2020)".into(),
             monitored: true,
@@ -239,6 +240,7 @@ async fn create_show_from_tvdb_stores_both_ids() {
             folder_name: "Harbour Lights".into(),
             monitored: true,
             monitor_new_items: "all".into(),
+            monitor_option: "all".into(),
         },
     )
     .await
