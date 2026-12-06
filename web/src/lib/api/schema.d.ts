@@ -1568,6 +1568,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/settings/tvdb": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_settings"];
+        put: operations["update_settings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/setup": {
         parameters: {
             query?: never;
@@ -1597,7 +1613,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Finds shows on TMDB by title, TMDB id (`tmdb:1396`), IMDb id
+         * Finds shows on the configured metadata providers (TMDB and TVDB, in the
+         *     order set in settings) by title, TMDB id (`tmdb:1396`), IMDb id
          *     (`imdb:tt0903747`) or TVDB id (`tvdb:81189`). An id that matches nothing
          *     gives an empty list.
          */
@@ -3516,6 +3533,16 @@ export interface components {
             password: string;
             /** @description An enabled user who receives the Owner role. */
             targetUserId: string;
+        };
+        TvdbSettings: {
+            apiKeyMustBeReentered: boolean;
+            hasApiKey: boolean;
+            overridden: string[];
+            providerOrder: string[];
+        };
+        TvdbSettingsPatch: {
+            apiKey?: string | null;
+            providerOrder?: string[] | null;
         };
         User: {
             createdAt: string;
@@ -8833,6 +8860,77 @@ export interface operations {
             };
         };
     };
+    get_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TvdbSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TvdbSettingsPatch"];
+            };
+        };
+        responses: {
+            /** @description The settings after the change */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TvdbSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     status: {
         parameters: {
             query?: never;
@@ -8925,7 +9023,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The TMDB key is not set (`tmdb_not_configured`) */
+            /** @description No metadata provider is configured (`provider_not_configured`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -8943,7 +9041,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description TMDB failed or refused the key */
+            /** @description Every configured metadata provider failed (`provider_unavailable`, `provider_rate_limited` or `provider_key_rejected`) */
             502: {
                 headers: {
                     [name: string]: unknown;

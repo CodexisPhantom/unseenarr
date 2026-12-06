@@ -6751,7 +6751,7 @@
         "tags": [
           "shows"
         ],
-        "summary": "Finds shows on TMDB by title, TMDB id (`tmdb:1396`), IMDb id\n(`imdb:tt0903747`) or TVDB id (`tvdb:81189`). An id that matches nothing\ngives an empty list.",
+        "summary": "Finds shows on the configured metadata providers (TMDB and TVDB, in the\norder set in settings) by title, TMDB id (`tmdb:1396`), IMDb id\n(`imdb:tt0903747`) or TVDB id (`tvdb:81189`). An id that matches nothing\ngives an empty list.",
         "operationId": "lookup_shows",
         "parameters": [
           {
@@ -6789,7 +6789,7 @@
             }
           },
           "409": {
-            "description": "The TMDB key is not set (`tmdb_not_configured`)",
+            "description": "No metadata provider is configured (`provider_not_configured`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -6809,7 +6809,7 @@
             }
           },
           "502": {
-            "description": "TMDB failed or refused the key",
+            "description": "Every configured metadata provider failed (`provider_unavailable`, `provider_rate_limited` or `provider_key_rejected`)",
             "content": {
               "application/json": {
                 "schema": {
