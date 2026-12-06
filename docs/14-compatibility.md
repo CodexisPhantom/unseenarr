@@ -117,7 +117,7 @@ V1 client: Seerr. Endpoint list taken from Seerr's source,
 | `POST /movie` | V1 | Seerr request | `library:add` |
 | `PUT /movie` | V1 | Seerr re-monitor | `library:edit` |
 | `DELETE /movie/{id}` | V1 | Seerr remove | `library:delete` |
-| `POST /command` (`MoviesSearch`) | V1 | Seerr | `search:run` |
+| `POST /command` (`MoviesSearch`) | Next wave (still `501`) | Seerr | `search:run` |
 | `POST /command` (`RefreshMonitoredDownloads`) | V1 | Seerr download tracker | `queue:read` |
 | `GET /queue` | V1 | Seerr download tracker | `queue:read` |
 | `GET /health`, `/diskspace`, `/calendar`, `/wanted/missing` | Later | Homarr, Homepage | to define |
@@ -127,9 +127,9 @@ V1 client: Seerr. Endpoint list taken from Seerr's source,
 | `/sonarr/api/v3/*` | M8 | Seerr | See the Sonarr table below |
 
 `POST /movie` with `addOptions.searchForMovie = true` also needs
-`search:run`. Open question: one route, one permission is the rule; draft
-answer is that the add succeeds and the search is skipped with a log line
-when the key lacks `search:run`.
+`search:run`. Decided: the add succeeds and the search is skipped with one
+`warn` log line when the key lacks `search:run` (one route, one permission;
+the search is a side effect, not the operation, verified in M6).
 
 ### Sonarr endpoints (M8)
 
@@ -167,7 +167,8 @@ Notes:
 - Seerr asks for `/qualityProfile` with that capitalisation. Paths are
   case-insensitive here, so one route serves it.
 - `POST /series` with `addOptions.searchForMissingEpisodes = true` also needs
-  `search:run`. Same open question and draft answer as `POST /movie` above.
+  `search:run`. Same decided answer as `POST /movie` above: the add succeeds
+  and the search is skipped with a `warn` log line.
 - Sonarr v4 has no language profiles and Seerr tolerates the failure of
   `GET /languageprofile`. Draft answer: return an empty list.
 - Seerr sends `monitorNewItems` and `seriesType` (`standard`, `daily`,
@@ -263,8 +264,14 @@ are written with their M6 issues.
   primary one.
 - Custom formats exist, but the compat API does not expose them until M11;
   related fields return empty lists and zero scores until then.
-- Commands other than the two listed return 501.
+- `POST /command` (`MoviesSearch`) returns `501` until the next wave; a
+  completed download tracked by Seerr is picked up by its download tracker
+  (`RefreshMonitoredDownloads`, `GET /queue`) instead.
 - `queue` records carry no custom format data until M11.
+- `PUT /movie` ignores `rootFolderPath`: the root folder is set once at add
+  time (V1 limitation).
+- A duplicate `POST /movie` (TMDB id already in the library) returns a `400`
+  Radarr validation array (`MovieExistsValidator`), not a `409`.
 
 ## Decisions (2026-11-15)
 
@@ -274,8 +281,35 @@ are written with their M6 issues.
 - `system/status` reports the pinned Radarr version.
 - Bazarr settings import: not in V1.
 
-## Open questions
+## Seerr second-server behavior (verified)
 
-- Seerr with a "4K server" entry that points at Unseenarr: what must `GET
-  /movie?tmdbId=` and `POST /movie` answer so that a 4K request adds a second
-  movie profile? Verify with Seerr in M6.
+Source: `seerr-team/seerr` at `fc53b3d`, `server/api/servarr/base.ts` and
+`server/api/servarr/radarr.ts` (checked by librarian). Verified facts:
+
+- Existence check before every add is `GET /movie/lookup?term=tmdb:{id}`.
+  Seerr never uses `GET /movie?tmdbId=` or a `GET` by TMDB id for this.
+- `POST /movie` sends the full lookup resource plus `profileId` duplicated
+  from `qualityProfileId`, `titleSlug` as the TMDB id string, the year, and
+  `addOptions.searchForMovie`.
+- A movie with `hasFile == true` is never written to.
+- A monitored movie without a file is never written to either; Seerr sends a
+  separate `MoviesSearch` command instead (`POST /command`, next wave).
+- An unmonitored movie is re-monitored with `PUT /movie` carrying the whole
+  resource (no `/{id}`): `monitored`, `tags` as the union of both sides, and
+  `addOptions`. The compat `PUT` accepts the whole resource and applies
+  `monitored`, `minimumAvailability`, `tags` (replaced) and
+  `qualityProfileId` (attached as a non-primary second profile).
+- Removal is `DELETE /movie/{id}?deleteFiles=true&addImportExclusion=false`;
+  a `404` is swallowed. The compat `DELETE` accepts and ignores
+  `addImportExclusion` (V1 has no import exclusions).
+- Seerr does no validation-error parsing: a duplicate `POST` fails
+  generically on its side.
+- A "4K server" entry pointing at Unseenarr runs the same flow against that
+  server entry. It does NOT re-`POST` an existing movie: the second profile
+  arrives only through the `PUT`-unmonitored path above, is added
+  non-primary, the primary profile is unchanged, and it stays invisible in
+  `MovieResource` (primary only).
+
+Unseenarr's chosen semantics (not Seerr-verified, Radarr-contract precedent;
+see the `MovieExistsValidator` fixture in `crates/api/tests/radarr.rs`):
+a duplicate `POST /movie` returns `400` with a Radarr validation array.
