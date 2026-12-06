@@ -187,6 +187,48 @@ Notes:
   absent). Quality ids translate bidirectionally across the four differing TV
   qualities listed in [07-release-scoring.md](07-release-scoring.md).
 
+### Webhook payloads
+
+Notification targets with kind `radarr_webhook` or `sonarr_webhook` receive
+the same payload shape those applications send to their own webhook
+notification: a companion tool that already parses Radarr or Sonarr webhooks
+needs no new parser. The plain `webhook` kind keeps the Unseenarr-internal
+payload, and `discord` keeps the one-line text.
+
+| Internal event | Arr payload |
+|---|---|
+| `grabbed` | `Grab` |
+| `imported` | `Download` with `isUpgrade: false` |
+| `imported`, replacing an existing file | `Download` with `isUpgrade: true` and `deletedFiles` |
+| `failed` | Not sent to arr kinds |
+| `POST /api/v1/settings/notifications/{id}/test` | `Test` |
+
+Key sets and JSON types were reconstructed field-for-field from the
+upstream Radarr/Sonarr `develop` payload classes in
+`src/NzbDrone.Core/Notifications/Webhook/` (`WebhookGrabPayload.cs`,
+`WebhookDownloadPayload.cs`, `WebhookMovie.cs`, `WebhookSeries.cs`,
+`WebhookEpisode.cs`, `WebhookMovieFile.cs`, `WebhookEpisodeFile.cs`,
+`WebhookRelease.cs`, `WebhookCustomFormatInfo.cs`, `WebhookDeletedFile.cs`,
+`WebhookMediaInfo.cs` and the image/language/remote variants). Upstream
+publishes no JSON fixtures for these payloads: the Grab values in
+`fixtures/radarr/webhook-*.json` and `fixtures/sonarr/webhook-*.json`
+follow the shape of the real capture in Radarr issue #10029, and the Test
+bodies use the `BuildTestPayload` constants. The contract test
+`crates/arr-compat/tests/webhook.rs` pins the shapes.
+
+Unverified or defaulted upstream details, kept visible until a capture
+confirms them: `deletedFiles` is sent as `null` (not absent) when the
+import is not an upgrade, and upstream has no `Upgrade` event type, so an
+upgrade is always a `Download` with `isUpgrade: true`;
+`downloadClientType` only special-cases `qbittorrent` to `qBittorrent`
+and `sabnzbd` to `SABnzbd`; `releaseGroup`, `languages`,
+`indexerFlags` and custom format names default to empty (not stored);
+`mediaInfo` defaults (`0`, `""`, `[]`) until the file is probed, and
+`height`/`width` are always `0` (not probed). The Sonarr grab/download
+builders are wired for when TV downloads exist; today only `Test` works
+for the Sonarr kind, and a movie download for a Sonarr target is dropped
+with a warning.
+
 ## Field mapping: Radarr MovieResource
 
 | Radarr field | Unseenarr source |
