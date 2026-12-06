@@ -50,6 +50,41 @@ pub fn provider_error(error: MetadataError) -> Problem {
     Problem::new(StatusCode::BAD_GATEWAY, code, title)
 }
 
+/// The problem for a failed TV provider call. Shows are looked up through
+/// TMDB and TVDB in the configured order, so the codes stay provider-neutral;
+/// the detail (the provider error text) names the provider that failed last.
+pub fn tv_provider_error(error: MetadataError) -> Problem {
+    let (code, title) = match &error {
+        MetadataError::NotFound => return Problem::not_found(),
+        MetadataError::Unauthorized => (
+            "provider_key_rejected",
+            "A metadata provider refused the API key",
+        ),
+        MetadataError::RateLimited => (
+            "provider_rate_limited",
+            "Metadata providers are rate limiting requests",
+        ),
+        MetadataError::Unavailable(_) => {
+            ("provider_unavailable", "No metadata provider is available")
+        }
+    };
+    tracing::warn!(%error, "metadata provider");
+    let mut problem = Problem::new(StatusCode::BAD_GATEWAY, code, title);
+    problem.detail = Some(error.to_string());
+    problem
+}
+
+/// 409: no metadata provider is set up for this request yet.
+fn provider_not_configured(detail: &str) -> Problem {
+    let mut problem = Problem::new(
+        StatusCode::CONFLICT,
+        "provider_not_configured",
+        "No metadata provider is configured",
+    );
+    problem.detail = Some(detail.to_owned());
+    problem
+}
+
 async fn language(state: &AppState) -> Result<String, Problem> {
     if let Some(language) = state.settings_overrides.get(LANGUAGE) {
         return Ok(language.expose().to_owned());
@@ -76,7 +111,7 @@ pub async fn client(state: &AppState) -> Result<Box<dyn MetadataProvider>, Probl
     Ok(Box::new(tmdb_client(state).await?))
 }
 
-/// The TV provider for the stored keys, or `tmdb_not_configured`.
+/// The TV provider for the stored keys, or `provider_not_configured`.
 pub async fn tv_client(state: &AppState) -> Result<Box<dyn TvMetadataProvider>, Problem> {
     let order = crate::tvdb::provider_order(state).await;
     let mut providers: Vec<Box<dyn TvMetadataProvider>> = Vec::new();
@@ -96,7 +131,9 @@ pub async fn tv_client(state: &AppState) -> Result<Box<dyn TvMetadataProvider>, 
         }
     }
     if providers.is_empty() {
-        return Err(not_configured("Set the TMDB or TVDB API key in Settings."));
+        return Err(provider_not_configured(
+            "Set the TMDB or TVDB API key in Settings.",
+        ));
     }
     Ok(Box::new(OrderedTvProviders { providers }))
 }

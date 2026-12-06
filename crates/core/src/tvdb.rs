@@ -14,6 +14,10 @@ use crate::metadata::{
 
 pub const DEFAULT_BASE_URL: &str = "https://api4.thetvdb.com/v4";
 
+/// Retries after a 429, so a request is sent at most `MAX_RETRIES + 1` times.
+/// Mirrors the TMDB client (including its `retry_wait`).
+const MAX_RETRIES: u32 = 3;
+
 pub struct TvdbClient {
     http: OutboundClient,
     base_url: String,
@@ -48,71 +52,90 @@ impl TvdbClient {
             .map_err(|error| {
                 MetadataError::Unavailable(format!("unexpected TVDB answer: {error}"))
             })?;
-        let response = self
-            .http
-            .request(Method::POST, &url)
-            .map_err(|error| MetadataError::Unavailable(error.to_string()))?
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(payload)
-            .send()
-            .await
-            .map_err(|error| MetadataError::Unavailable(error.without_url().to_string()))?;
-        match response.status() {
-            StatusCode::UNAUTHORIZED => return Err(MetadataError::Unauthorized),
-            StatusCode::TOO_MANY_REQUESTS => return Err(MetadataError::RateLimited),
-            StatusCode::NOT_FOUND => return Err(MetadataError::NotFound),
-            status if !status.is_success() => {
-                return Err(MetadataError::Unavailable(format!(
-                    "TVDB answered {status}"
-                )));
+        let mut retries = 0;
+        loop {
+            let response = self
+                .http
+                .request(Method::POST, &url)
+                .map_err(|error| MetadataError::Unavailable(error.to_string()))?
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(payload.clone())
+                .send()
+                .await
+                .map_err(|error| MetadataError::Unavailable(error.without_url().to_string()))?;
+            match response.status() {
+                StatusCode::TOO_MANY_REQUESTS if retries < MAX_RETRIES => {
+                    let retry_after = response
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok());
+                    tokio::time::sleep(crate::tmdb::retry_wait(retry_after, retries)).await;
+                    retries += 1;
+                    continue;
+                }
+                StatusCode::UNAUTHORIZED => return Err(MetadataError::Unauthorized),
+                StatusCode::TOO_MANY_REQUESTS => return Err(MetadataError::RateLimited),
+                StatusCode::NOT_FOUND => return Err(MetadataError::NotFound),
+                status if !status.is_success() => {
+                    return Err(MetadataError::Unavailable(format!(
+                        "TVDB answered {status}"
+                    )));
+                }
+                _ => {}
             }
-            _ => {}
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|error| MetadataError::Unavailable(error.without_url().to_string()))?;
+            let body: Value = serde_json::from_slice(&bytes).map_err(|error| {
+                MetadataError::Unavailable(format!("unexpected TVDB answer: {error}"))
+            })?;
+            let token = body
+                .get("data")
+                .and_then(|data| data.get("token"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    MetadataError::Unavailable("unexpected TVDB answer: missing token".into())
+                })?
+                .to_owned();
+            *self.token.lock().unwrap() = Some(token.clone());
+            return Ok(token);
         }
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|error| MetadataError::Unavailable(error.without_url().to_string()))?;
-        let body: Value = serde_json::from_slice(&bytes).map_err(|error| {
-            MetadataError::Unavailable(format!("unexpected TVDB answer: {error}"))
-        })?;
-        let token = body
-            .get("data")
-            .and_then(|data| data.get("token"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                MetadataError::Unavailable("unexpected TVDB answer: missing token".into())
-            })?
-            .to_owned();
-        *self.token.lock().unwrap() = Some(token.clone());
-        Ok(token)
     }
 
     async fn get(&self, path: &str, query: &[(&str, String)]) -> Result<Value, MetadataError> {
         let url = format!("{}{path}", self.base_url);
-        let token = self.login(false).await?;
+        let mut token = self.login(false).await?;
         let build = |token: &str| {
             self.http
                 .request(Method::GET, &url)
                 .map(|builder| builder.query(query).bearer_auth(token))
         };
-        let mut request =
-            build(&token).map_err(|error| MetadataError::Unavailable(error.to_string()))?;
-        let mut response = request
-            .send()
-            .await
-            .map_err(|error| MetadataError::Unavailable(error.without_url().to_string()))?;
-        if response.status() == StatusCode::UNAUTHORIZED {
-            let token = self.login(true).await?;
-            request =
+        let mut retries = 0;
+        let mut relogged = false;
+        let response = loop {
+            let request =
                 build(&token).map_err(|error| MetadataError::Unavailable(error.to_string()))?;
-            response = request
+            let response = request
                 .send()
                 .await
                 .map_err(|error| MetadataError::Unavailable(error.without_url().to_string()))?;
-            if response.status() == StatusCode::UNAUTHORIZED {
-                return Err(MetadataError::Unauthorized);
+            match response.status() {
+                StatusCode::TOO_MANY_REQUESTS if retries < MAX_RETRIES => {
+                    let retry_after = response
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok());
+                    tokio::time::sleep(crate::tmdb::retry_wait(retry_after, retries)).await;
+                    retries += 1;
+                }
+                StatusCode::UNAUTHORIZED if !relogged => {
+                    token = self.login(true).await?;
+                    relogged = true;
+                }
+                _ => break response,
             }
-        }
+        };
         match response.status() {
             StatusCode::NOT_FOUND => return Err(MetadataError::NotFound),
             StatusCode::TOO_MANY_REQUESTS => return Err(MetadataError::RateLimited),
