@@ -22,7 +22,7 @@ use unseenarr_core::metadata::{LookupTerm, MetadataError, MovieDetails, parse_te
 use unseenarr_core::permission::Permission;
 
 use crate::AppState;
-use crate::audit::{Actor, ClientIp, Event, record};
+use crate::audit::{Actor, Changes, ClientIp, Event, record};
 use crate::compat::{ApiKeyCaller, CompatError, ValidationFailure};
 use crate::tmdb;
 
@@ -604,6 +604,9 @@ pub async fn update_movie(
         stored.model.root_folder_id,
     )
     .await?;
+    let before_monitored = stored.model.monitored;
+    let before_availability = stored.model.minimum_availability.clone();
+    let before_tags = stored.tags.clone();
     if let Some(tags) = &update.tags {
         check_tags_compat(&state, tags).await?;
     }
@@ -649,21 +652,24 @@ pub async fn update_movie(
         }
     }
 
-    let event = Event::new("movie.updated")
-        .target("movie", update.id)
-        .data(json!({
-            "monitored": update.monitored,
-            "minimumAvailability": update.minimum_availability.map(|value| value.as_str().to_owned()),
-            "tags": update.tags,
-            "qualityProfileId": update.quality_profile_id,
-        }));
-    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
-    state.publish_movie_changed_in_library(update.id, library_id);
-
     let stored = db::movies::find(&state.db, update.id)
         .await
         .map_err(db_failed)?
         .ok_or_else(CompatError::not_found)?;
+    let event = Event::new("movie.updated").target("movie", update.id).data(
+        Changes::new()
+            .field("monitored", before_monitored, stored.model.monitored)
+            .field(
+                "minimumAvailability",
+                &before_availability,
+                &stored.model.minimum_availability,
+            )
+            .field("tags", &before_tags, &stored.tags)
+            .into_data(),
+    );
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    state.publish_movie_changed_in_library(update.id, library_id);
+
     Ok(Json(movie_resource_of(&state, &stored).await?))
 }
 
