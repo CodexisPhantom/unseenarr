@@ -494,3 +494,150 @@ async fn sabnzbd_history_resolves_finished_jobs() {
     assert_eq!(blocked[0].release_title, "The.Matrix.1999.1080p.BluRay");
     assert_eq!(blocked[0].reason, "Unpacking failed");
 }
+
+impl App {
+    async fn qb_client_remove_completed(&self, server_uri: &str) -> i32 {
+        db::download_clients::create(
+            &self.state.db,
+            db::download_clients::Values {
+                name: "qBit".into(),
+                kind: "qbittorrent".into(),
+                url: server_uri.into(),
+                username: Some("admin".into()),
+                password: Some(db::secret::encrypt(
+                    &self.state.secrets,
+                    &db::secret::Secret::new("pw"),
+                )),
+                api_key: None,
+                category: CATEGORY.into(),
+                remote_path: None,
+                local_path: None,
+                enabled: true,
+                remove_completed: true,
+                tags: Vec::new(),
+            },
+        )
+        .await
+        .unwrap()
+        .model
+        .id
+    }
+}
+
+async fn mount_qb_delete(server: &MockServer, expect_times: u64) {
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .expect(expect_times)
+        .mount(server)
+        .await;
+}
+
+fn completed_torrent(state: &str, ratio: f64, ratio_limit: f64) -> serde_json::Value {
+    json!([{
+        "hash": TORRENT_HASH,
+        "name": "The.Matrix.1999.1080p.BluRay",
+        "category": CATEGORY,
+        "state": state,
+        "progress": 1.0,
+        "size": 10_000_000_000_i64,
+        "amount_left": 0,
+        "dlspeed": 0,
+        "eta": 0,
+        "ratio": ratio,
+        "seeding_time": 3_600,
+        "ratio_limit": ratio_limit,
+        "seeding_time_limit": -1,
+    }])
+}
+
+#[tokio::test]
+async fn imported_torrent_is_removed_when_seeding_finished() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    mount_qb_torrents(&server, completed_torrent("stoppedUP", 1.5, 1.0)).await;
+    mount_qb_delete(&server, 1).await;
+
+    let (movie_id, _) = app.seed_movie().await;
+    let client_id = app.qb_client_remove_completed(&server.uri()).await;
+    let id = app
+        .download(movie_id, Some(client_id), TORRENT_HASH, "imported")
+        .await;
+
+    let mut poller = Poller::new();
+    poller.poll(&app.state, 1000, 2).await.unwrap();
+    assert_eq!(app.state_of(id).await.0, "imported");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn imported_torrent_still_seeding_is_not_removed() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    mount_qb_torrents(&server, completed_torrent("stalledUP", 1.5, 1.0)).await;
+    mount_qb_delete(&server, 0).await;
+
+    let (movie_id, _) = app.seed_movie().await;
+    let client_id = app.qb_client_remove_completed(&server.uri()).await;
+    app.download(movie_id, Some(client_id), TORRENT_HASH, "imported")
+        .await;
+
+    let mut poller = Poller::new();
+    poller.poll(&app.state, 1000, 2).await.unwrap();
+}
+
+#[tokio::test]
+async fn imported_torrent_is_not_removed_when_option_off() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    mount_qb_torrents(&server, completed_torrent("stoppedUP", 1.5, 1.0)).await;
+    mount_qb_delete(&server, 0).await;
+
+    let (movie_id, _) = app.seed_movie().await;
+    let client_id = app.qb_client(&server.uri(), true).await;
+    app.download(movie_id, Some(client_id), TORRENT_HASH, "imported")
+        .await;
+
+    let mut poller = Poller::new();
+    poller.poll(&app.state, 1000, 2).await.unwrap();
+}
+
+#[tokio::test]
+async fn imported_torrent_with_limit_not_reached_is_not_removed() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    mount_qb_torrents(&server, completed_torrent("stoppedUP", 0.5, 1.0)).await;
+    mount_qb_delete(&server, 0).await;
+
+    let (movie_id, _) = app.seed_movie().await;
+    let client_id = app.qb_client_remove_completed(&server.uri()).await;
+    app.download(movie_id, Some(client_id), TORRENT_HASH, "imported")
+        .await;
+
+    let mut poller = Poller::new();
+    poller.poll(&app.state, 1000, 2).await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_download_is_removed_from_client_when_blocklisted() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    mount_qb_torrents(&server, qb_torrent(0.2, "error")).await;
+    mount_qb_delete(&server, 1).await;
+
+    let (movie_id, _) = app.seed_movie().await;
+    let client_id = app.qb_client(&server.uri(), true).await;
+    let id = app
+        .download(movie_id, Some(client_id), TORRENT_HASH, "queued")
+        .await;
+
+    let mut poller = Poller::new();
+    poller.poll(&app.state, 1000, 2).await.unwrap();
+    assert_eq!(app.state_of(id).await.0, "failed");
+    server.verify().await;
+}

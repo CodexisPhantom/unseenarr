@@ -101,6 +101,14 @@ pub struct Torrent {
     pub ratio: f64,
     /// Seconds.
     pub seeding_time: i64,
+    /// Per-torrent ratio limit: -1 means none, -2 means use the global max_ratio.
+    pub ratio_limit: Option<f64>,
+    /// Per-torrent seeding time limit in seconds: -1 none, -2 use global.
+    pub seeding_time_limit: Option<i64>,
+    /// Global ratio limit reported by the app/preferences call.
+    pub max_ratio: Option<f64>,
+    /// Global seeding time limit in seconds.
+    pub max_seeding_time: Option<i64>,
     /// Unix time; -1 when not completed.
     pub completion_on: i64,
     pub added_on: i64,
@@ -123,6 +131,39 @@ pub struct TorrentProperties {
     pub share_ratio: f64,
     /// Seconds.
     pub seeding_time: i64,
+}
+
+impl Torrent {
+    /// True when the download is done and a seeding limit is reached. A limit
+    /// of -1 or missing means no limit, which never finishes on its own; -2
+    /// on a per-torrent field means the global max_* value.
+    pub fn seeding_finished(&self) -> bool {
+        if self.progress < 1.0 {
+            return false;
+        }
+        if !matches!(self.state.as_str(), "pausedUP" | "stoppedUP") {
+            return false;
+        }
+        let ratio_limit = match self.ratio_limit {
+            Some(limit) if (limit - -2.0).abs() < f64::EPSILON => self.max_ratio,
+            other => other,
+        };
+        let ratio_done = match ratio_limit {
+            Some(limit) if limit >= 0.0 => self.ratio >= limit,
+            _ => false,
+        };
+        if ratio_done {
+            return true;
+        }
+        let time_limit = match self.seeding_time_limit {
+            Some(-2) => self.max_seeding_time,
+            other => other,
+        };
+        match time_limit {
+            Some(limit) if limit >= 0 => self.seeding_time >= limit,
+            _ => false,
+        }
+    }
 }
 
 // No derive: the password and the key must not reach a log line.
@@ -1116,5 +1157,76 @@ Found",
         ] {
             assert_eq!(magnet_hash(link), None, "{link}");
         }
+    }
+
+    fn finished_torrent(state: &str, progress: f64) -> Torrent {
+        Torrent {
+            hash: OURS.into(),
+            name: "Movie".into(),
+            category: "unseenarr".into(),
+            state: state.into(),
+            progress,
+            size: 1_000,
+            amount_left: 0,
+            dlspeed: 0,
+            eta: 0,
+            ratio: 1.5,
+            seeding_time: 3_600,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn stalled_upload_with_ratio_reached_is_not_finished() {
+        let mut torrent = finished_torrent("stalledUP", 1.0);
+        torrent.ratio_limit = Some(1.0);
+        assert!(!torrent.seeding_finished());
+    }
+
+    #[test]
+    fn paused_upload_with_per_torrent_ratio_limit_reached_is_finished() {
+        let mut torrent = finished_torrent("pausedUP", 1.0);
+        torrent.ratio_limit = Some(1.0);
+        assert!(torrent.seeding_finished());
+    }
+
+    #[test]
+    fn stopped_upload_with_global_time_limit_reached_is_finished() {
+        let mut torrent = finished_torrent("stoppedUP", 1.0);
+        torrent.seeding_time_limit = Some(-2);
+        torrent.max_seeding_time = Some(3_600);
+        assert!(torrent.seeding_finished());
+    }
+
+    #[test]
+    fn paused_upload_below_the_ratio_limit_is_not_finished() {
+        let mut torrent = finished_torrent("pausedUP", 1.0);
+        torrent.ratio = 0.5;
+        torrent.ratio_limit = Some(1.0);
+        assert!(!torrent.seeding_finished());
+    }
+
+    #[test]
+    fn uploading_past_the_limits_is_not_finished() {
+        let mut torrent = finished_torrent("uploading", 1.0);
+        torrent.ratio_limit = Some(1.0);
+        assert!(!torrent.seeding_finished());
+    }
+
+    #[test]
+    fn paused_upload_without_a_limit_is_not_finished() {
+        let torrent = finished_torrent("pausedUP", 1.0);
+        assert!(!torrent.seeding_finished());
+        let mut torrent = finished_torrent("pausedUP", 1.0);
+        torrent.ratio_limit = Some(-1.0);
+        torrent.seeding_time_limit = Some(-1);
+        assert!(!torrent.seeding_finished());
+    }
+
+    #[test]
+    fn stopped_upload_below_full_progress_is_not_finished() {
+        let mut torrent = finished_torrent("stoppedUP", 0.9);
+        torrent.ratio_limit = Some(1.0);
+        assert!(!torrent.seeding_finished());
     }
 }
