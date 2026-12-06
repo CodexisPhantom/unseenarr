@@ -1466,6 +1466,19 @@ mod tests {
     }
 
     #[test]
+    fn the_library_file_survives_deleting_the_torrent_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("release.mkv");
+        let target = dir.path().join("library.mkv");
+        fs::write(&source, b"movie").unwrap();
+        let placement = place(&source, &target, true).unwrap();
+        assert!(placement.hardlinked);
+        // The client deletes the torrent and its data once seeding finishes.
+        fs::remove_file(&source).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"movie");
+    }
+
+    #[test]
     fn a_sample_is_skipped_and_the_largest_video_wins() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("Movie.2020.1080p.mkv"), b"small").unwrap();

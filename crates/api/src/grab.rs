@@ -230,7 +230,12 @@ pub(crate) async fn send_to_client(
             // has no orphan and a retry is not refused as a duplicate.
             let taken_back = match &connected {
                 ConnectedClient::Qbittorrent(qbittorrent) => qbittorrent
-                    .delete(&category, std::slice::from_ref(&client_download_id), true)
+                    .delete(
+                        &category,
+                        std::slice::from_ref(&client_download_id),
+                        true,
+                        |_| true,
+                    )
                     .await
                     .map(|_| ())
                     .map_err(|error| error.to_string()),

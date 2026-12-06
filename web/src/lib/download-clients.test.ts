@@ -15,6 +15,7 @@ const client: DownloadClient = {
   remotePath: null,
   localPath: null,
   enabled: false,
+  removeCompleted: false,
   tags: [],
   createdAt: '2026-11-25T00:00:00.000Z'
 };
@@ -23,7 +24,7 @@ const sabnzbd: DownloadClient = { ...client, id: 2, name: 'SAB', kind: 'sabnzbd'
 
 describe('draftOf', () => {
   it('starts a new client with the Radarr category and enabled', () => {
-    expect(draftOf(null)).toMatchObject({ kind: 'qbittorrent', category: 'radarr', enabled: true, password: '' });
+    expect(draftOf(null)).toMatchObject({ kind: 'qbittorrent', category: 'radarr', enabled: true, password: '', removeCompleted: false });
   });
 
   it('copies an existing client and never the password', () => {
@@ -37,8 +38,13 @@ describe('draftOf', () => {
       category: 'movies',
       remotePath: '',
       localPath: '',
-      enabled: false
+      enabled: false,
+      removeCompleted: false
     });
+  });
+
+  it('round-trips removeCompleted', () => {
+    expect(draftOf({ ...client, removeCompleted: true }).removeCompleted).toBe(true);
   });
 
   it('copies a sabnzbd kind', () => {
@@ -49,7 +55,7 @@ describe('draftOf', () => {
 describe('requestBody', () => {
   it('leaves empty optional fields out of a new client', () => {
     const body = requestBody({ ...draftOf(null), name: ' A ', url: 'http://q' }, false);
-    expect(body).toMatchObject({ name: 'A', kind: 'qbittorrent', username: undefined, remotePath: undefined });
+    expect(body).toMatchObject({ name: 'A', kind: 'qbittorrent', username: undefined, remotePath: undefined, removeCompleted: false });
     expect(body.password).toBeUndefined();
   });
 
@@ -68,7 +74,7 @@ describe('requestBody', () => {
       { ...draftOf(null), kind: 'sabnzbd', name: 'S', url: 'http://s', apiKey: 'key1' },
       false
     );
-    expect(body).toMatchObject({ kind: 'sabnzbd', username: undefined, password: undefined, apiKey: 'key1' });
+    expect(body).toMatchObject({ kind: 'sabnzbd', username: undefined, password: undefined, apiKey: 'key1', removeCompleted: false });
   });
 
   it('leaves the kind out of an edited sabnzbd body', () => {
@@ -77,6 +83,11 @@ describe('requestBody', () => {
     expect(body.username).toBeUndefined();
     expect(body.password).toBeUndefined();
     expect(body.apiKey).toBe('key1');
+  });
+
+  it('forces removeCompleted off for sabnzbd', () => {
+    const body = requestBody({ ...draftOf(sabnzbd), removeCompleted: true }, true);
+    expect(body.removeCompleted).toBe(false);
   });
 });
 

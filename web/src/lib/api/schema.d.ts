@@ -2103,6 +2103,11 @@ export interface components {
             /** @description Remote path mapping: a path as the client sees it ... */
             remotePath?: string | null;
             /**
+             * @description Delete an imported torrent and its data once its seeding limits are
+             *     reached (qBittorrent only effect).
+             */
+            removeCompleted: boolean;
+            /**
              * @description A client without tags serves every movie; one with tags serves the
              *     movies that share a tag (docs/04-database.md).
              */
@@ -2123,6 +2128,7 @@ export interface components {
             name?: string | null;
             password?: string | null;
             remotePath?: string | null;
+            removeCompleted?: boolean | null;
             /** @description Replaces the whole tag set. */
             tags?: number[] | null;
             url?: string | null;
@@ -2662,6 +2668,8 @@ export interface components {
             /** @description Stored encrypted and never returned. */
             password?: string | null;
             remotePath?: string | null;
+            /** @description qBittorrent only; SABnzbd has no seeding so this is stored as false. */
+            removeCompleted?: boolean;
             tags?: number[];
             url: string;
             username?: string | null;

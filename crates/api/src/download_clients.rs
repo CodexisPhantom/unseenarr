@@ -53,6 +53,9 @@ pub struct DownloadClient {
     /// ... and the same folder as Unseenarr sees it.
     local_path: Option<String>,
     enabled: bool,
+    /// Delete an imported torrent and its data once its seeding limits are
+    /// reached (qBittorrent only effect).
+    remove_completed: bool,
     /// A client without tags serves every movie; one with tags serves the
     /// movies that share a tag (docs/04-database.md).
     tags: Vec<i32>,
@@ -90,6 +93,9 @@ pub struct NewDownloadClient {
     local_path: Option<String>,
     #[serde(default = "default_true")]
     enabled: bool,
+    /// qBittorrent only; SABnzbd has no seeding so this is stored as false.
+    #[serde(default)]
+    remove_completed: bool,
     #[serde(default)]
     tags: Vec<i32>,
 }
@@ -108,6 +114,7 @@ pub struct DownloadClientPatch {
     remote_path: Option<String>,
     local_path: Option<String>,
     enabled: Option<bool>,
+    remove_completed: Option<bool>,
     /// Replaces the whole tag set.
     tags: Option<Vec<i32>>,
 }
@@ -156,6 +163,7 @@ fn response(state: &AppState, stored: Stored) -> DownloadClient {
         remote_path: model.remote_path,
         local_path: model.local_path,
         enabled: model.enabled,
+        remove_completed: model.remove_completed,
         tags: stored.tags,
         created_at: model.created_at,
     }
@@ -222,6 +230,8 @@ fn checked(
         remote_path,
         local_path,
         enabled: new.enabled,
+        // SABnzbd has no seeding.
+        remove_completed: new.remove_completed && !is_sabnzbd,
         tags: new.tags,
     })
 }
@@ -339,6 +349,7 @@ pub async fn update_client(
         remote_path: body.remote_path.or_else(|| before.remote_path.clone()),
         local_path: body.local_path.or_else(|| before.local_path.clone()),
         enabled: body.enabled.unwrap_or(before.enabled),
+        remove_completed: body.remove_completed.unwrap_or(before.remove_completed),
         tags: body.tags.unwrap_or_else(|| before.tags.clone()),
     };
     let updated = db::download_clients::update(&state.db, id, checked(merged, password, api_key)?)
@@ -353,6 +364,11 @@ pub async fn update_client(
         .field("remotePath", &before.remote_path, &after.remote_path)
         .field("localPath", &before.local_path, &after.local_path)
         .field("enabled", before.enabled, after.enabled)
+        .field(
+            "removeCompleted",
+            before.remove_completed,
+            after.remove_completed,
+        )
         .field("tags", &before.tags, &after.tags);
     if password_changed {
         changes = changes.secret("password");

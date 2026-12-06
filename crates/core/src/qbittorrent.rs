@@ -101,6 +101,14 @@ pub struct Torrent {
     pub ratio: f64,
     /// Seconds.
     pub seeding_time: i64,
+    /// Per-torrent ratio limit: -1 means none, -2 means use the global max_ratio.
+    pub ratio_limit: Option<f64>,
+    /// Per-torrent seeding time limit in seconds: -1 none, -2 use global.
+    pub seeding_time_limit: Option<i64>,
+    /// Global ratio limit reported by the app/preferences call.
+    pub max_ratio: Option<f64>,
+    /// Global seeding time limit in seconds.
+    pub max_seeding_time: Option<i64>,
     /// Unix time; -1 when not completed.
     pub completion_on: i64,
     pub added_on: i64,
@@ -123,6 +131,39 @@ pub struct TorrentProperties {
     pub share_ratio: f64,
     /// Seconds.
     pub seeding_time: i64,
+}
+
+impl Torrent {
+    /// True when the download is done and a seeding limit is reached. A limit
+    /// of -1 or missing means no limit, which never finishes on its own; -2
+    /// on a per-torrent field means the global max_* value.
+    pub fn seeding_finished(&self) -> bool {
+        if self.progress < 1.0 {
+            return false;
+        }
+        if !matches!(self.state.as_str(), "pausedUP" | "stoppedUP") {
+            return false;
+        }
+        let ratio_limit = match self.ratio_limit {
+            Some(limit) if (limit - -2.0).abs() < f64::EPSILON => self.max_ratio,
+            other => other,
+        };
+        let ratio_done = match ratio_limit {
+            Some(limit) if limit >= 0.0 => self.ratio >= limit,
+            _ => false,
+        };
+        if ratio_done {
+            return true;
+        }
+        let time_limit = match self.seeding_time_limit {
+            Some(-2) => self.max_seeding_time,
+            other => other,
+        };
+        match time_limit {
+            Some(limit) if limit >= 0 => self.seeding_time >= limit,
+            _ => false,
+        }
+    }
 }
 
 // No derive: the password and the key must not reach a log line.
@@ -422,14 +463,18 @@ impl QbClient {
         category: &str,
         hashes: &[String],
         delete_files: bool,
+        keep: impl Fn(&Torrent) -> bool,
     ) -> Result<Vec<String>, QbError> {
         let wanted: HashSet<String> = hashes.iter().map(|h| h.to_ascii_lowercase()).collect();
         // The hashes sent are the client's own, never the caller's text, so
-        // `all` or a `|` list cannot widen the delete.
+        // `all` or a `|` list cannot widen the delete. `keep` rechecks each
+        // torrent against this fresh listing, so a torrent that resumed
+        // seeding after the caller listed it is left alone.
         let ours: Vec<String> = self
             .torrents(category)
             .await?
             .into_iter()
+            .filter(|torrent| keep(torrent))
             .map(|torrent| torrent.hash)
             .filter(|hash| wanted.contains(hash))
             .collect();
@@ -816,7 +861,7 @@ Found",
         assert!(client.add(" ", "magnet:?xt=urn:btih:abc").await.is_err());
         assert!(
             client
-                .delete("", &[UNCATEGORISED.into()], true)
+                .delete("", &[UNCATEGORISED.into()], true, |_| true)
                 .await
                 .is_err()
         );
@@ -956,7 +1001,9 @@ Found",
                 .map(String::from)
                 .into();
             assert_eq!(
-                client.delete("unseenarr", &asked, delete_files).await,
+                client
+                    .delete("unseenarr", &asked, delete_files, |_| true)
+                    .await,
                 Ok(vec![OURS.to_owned()])
             );
             let sent = requests_to(&server, "/api/v2/torrents/delete").await;
@@ -976,7 +1023,10 @@ Found",
             .mount(&server)
             .await;
         let asked = [SONARR.to_owned(), UNCATEGORISED.to_owned()];
-        assert_eq!(client.delete("unseenarr", &asked, true).await, Ok(vec![]));
+        assert_eq!(
+            client.delete("unseenarr", &asked, true, |_| true).await,
+            Ok(vec![])
+        );
     }
 
     #[tokio::test]
@@ -1116,5 +1166,180 @@ Found",
         ] {
             assert_eq!(magnet_hash(link), None, "{link}");
         }
+    }
+
+    fn finished_torrent(state: &str, progress: f64) -> Torrent {
+        Torrent {
+            hash: OURS.into(),
+            name: "Movie".into(),
+            category: "unseenarr".into(),
+            state: state.into(),
+            progress,
+            size: 1_000,
+            amount_left: 0,
+            dlspeed: 0,
+            eta: 0,
+            ratio: 1.5,
+            seeding_time: 3_600,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn stalled_upload_with_ratio_reached_is_not_finished() {
+        let mut torrent = finished_torrent("stalledUP", 1.0);
+        torrent.ratio_limit = Some(1.0);
+        assert!(!torrent.seeding_finished());
+    }
+
+    #[test]
+    fn paused_upload_with_per_torrent_ratio_limit_reached_is_finished() {
+        let mut torrent = finished_torrent("pausedUP", 1.0);
+        torrent.ratio_limit = Some(1.0);
+        assert!(torrent.seeding_finished());
+    }
+
+    #[test]
+    fn stopped_upload_with_global_time_limit_reached_is_finished() {
+        let mut torrent = finished_torrent("stoppedUP", 1.0);
+        torrent.seeding_time_limit = Some(-2);
+        torrent.max_seeding_time = Some(3_600);
+        assert!(torrent.seeding_finished());
+    }
+
+    #[test]
+    fn paused_upload_with_global_ratio_limit_reached_is_finished() {
+        let mut torrent = finished_torrent("pausedUP", 1.0);
+        torrent.ratio = 1.5;
+        torrent.ratio_limit = Some(-2.0);
+        torrent.max_ratio = Some(1.0);
+        assert!(torrent.seeding_finished());
+    }
+
+    #[test]
+    fn stopped_upload_with_per_torrent_time_limit_reached_is_finished() {
+        let mut torrent = finished_torrent("stoppedUP", 1.0);
+        torrent.seeding_time = 7_200;
+        torrent.seeding_time_limit = Some(3_600);
+        assert!(torrent.seeding_finished());
+    }
+
+    #[test]
+    fn paused_upload_below_the_ratio_limit_is_not_finished() {
+        let mut torrent = finished_torrent("pausedUP", 1.0);
+        torrent.ratio = 0.5;
+        torrent.ratio_limit = Some(1.0);
+        assert!(!torrent.seeding_finished());
+    }
+
+    #[test]
+    fn uploading_past_the_limits_is_not_finished() {
+        let mut torrent = finished_torrent("uploading", 1.0);
+        torrent.ratio_limit = Some(1.0);
+        assert!(!torrent.seeding_finished());
+    }
+
+    #[test]
+    fn paused_upload_without_a_limit_is_not_finished() {
+        let torrent = finished_torrent("pausedUP", 1.0);
+        assert!(!torrent.seeding_finished());
+        let mut torrent = finished_torrent("pausedUP", 1.0);
+        torrent.ratio_limit = Some(-1.0);
+        torrent.seeding_time_limit = Some(-1);
+        assert!(!torrent.seeding_finished());
+    }
+
+    #[test]
+    fn stopped_upload_below_full_progress_is_not_finished() {
+        let mut torrent = finished_torrent("stoppedUP", 0.9);
+        torrent.ratio_limit = Some(1.0);
+        assert!(!torrent.seeding_finished());
+    }
+
+    fn torrent_json(state: &str) -> String {
+        format!(
+            r#"[{{"hash":"{OURS}","name":"Movie","category":"unseenarr","state":"{state}","progress":1.0,"ratio":1.5,"ratio_limit":1.0}}]"#
+        )
+    }
+
+    /// Two `torrents/info` answers in order: the first listing is consumed by
+    /// the sweep, the second by the re-list inside `delete`.
+    async fn info_sequence(server: &MockServer, first: String, second: String) {
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/info"))
+            .and(query_param("category", "unseenarr"))
+            .and(header("cookie", "SID=abc123"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(first))
+            .up_to_n_times(1)
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/info"))
+            .and(query_param("category", "unseenarr"))
+            .and(header("cookie", "SID=abc123"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(second))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn delete_with_seeding_finished_skips_torrent_resumed_after_first_listing() {
+        let server = MockServer::start().await;
+        let client = logged_in(&server).await;
+        info_sequence(&server, torrent_json("pausedUP"), torrent_json("stalledUP")).await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/delete"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let first = client.torrents("unseenarr").await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(first[0].seeding_finished());
+        let deleted = client
+            .delete(
+                "unseenarr",
+                &[OURS.to_owned()],
+                true,
+                Torrent::seeding_finished,
+            )
+            .await
+            .unwrap();
+        assert!(deleted.is_empty());
+        assert!(
+            requests_to(&server, "/api/v2/torrents/delete")
+                .await
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_with_seeding_finished_removes_torrent_still_finished_at_delete_listing() {
+        let server = MockServer::start().await;
+        let client = logged_in(&server).await;
+        info_sequence(&server, torrent_json("pausedUP"), torrent_json("pausedUP")).await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/delete"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let first = client.torrents("unseenarr").await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(first[0].seeding_finished());
+        let deleted = client
+            .delete(
+                "unseenarr",
+                &[OURS.to_owned()],
+                true,
+                Torrent::seeding_finished,
+            )
+            .await
+            .unwrap();
+        assert_eq!(deleted, [OURS.to_owned()]);
+        assert_eq!(
+            requests_to(&server, "/api/v2/torrents/delete").await,
+            [format!("hashes={OURS}&deleteFiles=true")]
+        );
     }
 }

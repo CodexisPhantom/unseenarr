@@ -345,7 +345,7 @@ pub async fn remove_queue_item(
         let ids = [existing.client_download_id.clone()];
         match connect(&state, &model)? {
             ConnectedClient::Qbittorrent(qb) => {
-                qb.delete(&model.category, &ids, true)
+                qb.delete(&model.category, &ids, true, |_| true)
                     .await
                     .map_err(qb_error)?;
             }

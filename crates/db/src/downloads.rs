@@ -149,6 +149,50 @@ pub async fn list_active(db: &DatabaseConnection) -> Result<Vec<QueuedDownload>,
         .collect())
 }
 
+/// An imported download with its client, if the client row still exists.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportedDownload {
+    pub download: downloads::Model,
+    pub client: Option<download_clients::Model>,
+}
+
+/// Every imported download, oldest first. TV downloads are included: there is
+/// no movie filter. The client is `None` when its row is gone.
+pub async fn list_imported(db: &DatabaseConnection) -> Result<Vec<ImportedDownload>, DbErr> {
+    let rows = downloads::Entity::find()
+        .filter(downloads::Column::State.eq("imported"))
+        .order_by_asc(downloads::Column::Id)
+        .all(db)
+        .await?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let client_ids: Vec<i32> = rows
+        .iter()
+        .filter_map(|row| row.download_client_id)
+        .collect();
+    let client_map: HashMap<i32, download_clients::Model> = if client_ids.is_empty() {
+        HashMap::new()
+    } else {
+        download_clients::Entity::find()
+            .filter(download_clients::Column::Id.is_in(client_ids))
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|client| (client.id, client))
+            .collect()
+    };
+    Ok(rows
+        .into_iter()
+        .map(|download| {
+            let client = download
+                .download_client_id
+                .and_then(|id| client_map.get(&id).cloned());
+            ImportedDownload { download, client }
+        })
+        .collect())
+}
+
 /// Points a download at another movie and one of its profiles. The caller
 /// decides when a download may be reassigned. `show_id` is cleared so the
 /// one-of movie/show constraint still holds.

@@ -112,6 +112,7 @@ impl Fixture {
                 remote_path: None,
                 local_path: None,
                 enabled: true,
+                remove_completed: false,
                 tags: Vec::new(),
             },
         )

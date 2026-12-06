@@ -181,6 +181,18 @@
 				<Label for="client-enabled">Enabled</Label>
 				<Switch id="client-enabled" bind:checked={draft.enabled} />
 			</div>
+			{#if draft.kind !== 'sabnzbd'}
+				<div class="flex items-center justify-between gap-4">
+					<div class="grid gap-1">
+						<Label for="client-remove-completed">Remove completed downloads</Label>
+						<p class="text-xs text-muted-foreground">
+							After import, delete the torrent and its data from qBittorrent once its seeding limits are
+							reached.
+						</p>
+					</div>
+					<Switch id="client-remove-completed" bind:checked={draft.removeCompleted} />
+				</div>
+			{/if}
 			{#if failure || problem}
 				<p role="alert" class="text-sm text-destructive">{failure || problem}</p>
 			{/if}
