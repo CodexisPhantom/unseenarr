@@ -40,14 +40,14 @@ impl TvdbClient {
     }
 
     async fn login(&self, force: bool) -> Result<String, MetadataError> {
-        if !force {
-            if let Some(token) = self.token.lock().unwrap().clone() {
-                return Ok(token);
-            }
+        if !force && let Some(token) = self.token.lock().unwrap().clone() {
+            return Ok(token);
         }
         let url = format!("{}/login", self.base_url);
         let payload = serde_json::to_string(&serde_json::json!({ "apikey": self.api_key }))
-            .map_err(|error| MetadataError::Unavailable(format!("unexpected TVDB answer: {error}")))?;
+            .map_err(|error| {
+                MetadataError::Unavailable(format!("unexpected TVDB answer: {error}"))
+            })?;
         let response = self
             .http
             .request(Method::POST, &url)
@@ -62,7 +62,9 @@ impl TvdbClient {
             StatusCode::TOO_MANY_REQUESTS => return Err(MetadataError::RateLimited),
             StatusCode::NOT_FOUND => return Err(MetadataError::NotFound),
             status if !status.is_success() => {
-                return Err(MetadataError::Unavailable(format!("TVDB answered {status}")));
+                return Err(MetadataError::Unavailable(format!(
+                    "TVDB answered {status}"
+                )));
             }
             _ => {}
         }
@@ -77,7 +79,9 @@ impl TvdbClient {
             .get("data")
             .and_then(|data| data.get("token"))
             .and_then(Value::as_str)
-            .ok_or_else(|| MetadataError::Unavailable("unexpected TVDB answer: missing token".into()))?
+            .ok_or_else(|| {
+                MetadataError::Unavailable("unexpected TVDB answer: missing token".into())
+            })?
             .to_owned();
         *self.token.lock().unwrap() = Some(token.clone());
         Ok(token)
@@ -91,16 +95,16 @@ impl TvdbClient {
                 .request(Method::GET, &url)
                 .map(|builder| builder.query(query).bearer_auth(token))
         };
-        let mut request = build(&token)
-            .map_err(|error| MetadataError::Unavailable(error.to_string()))?;
+        let mut request =
+            build(&token).map_err(|error| MetadataError::Unavailable(error.to_string()))?;
         let mut response = request
             .send()
             .await
             .map_err(|error| MetadataError::Unavailable(error.without_url().to_string()))?;
         if response.status() == StatusCode::UNAUTHORIZED {
             let token = self.login(true).await?;
-            request = build(&token)
-                .map_err(|error| MetadataError::Unavailable(error.to_string()))?;
+            request =
+                build(&token).map_err(|error| MetadataError::Unavailable(error.to_string()))?;
             response = request
                 .send()
                 .await
@@ -114,7 +118,9 @@ impl TvdbClient {
             StatusCode::TOO_MANY_REQUESTS => return Err(MetadataError::RateLimited),
             StatusCode::UNAUTHORIZED => return Err(MetadataError::Unauthorized),
             status if !status.is_success() => {
-                return Err(MetadataError::Unavailable(format!("TVDB answered {status}")));
+                return Err(MetadataError::Unavailable(format!(
+                    "TVDB answered {status}"
+                )));
             }
             _ => {}
         }
@@ -122,9 +128,8 @@ impl TvdbClient {
             .bytes()
             .await
             .map_err(|error| MetadataError::Unavailable(error.without_url().to_string()))?;
-        serde_json::from_slice(&bytes).map_err(|error| {
-            MetadataError::Unavailable(format!("unexpected TVDB answer: {error}"))
-        })
+        serde_json::from_slice(&bytes)
+            .map_err(|error| MetadataError::Unavailable(format!("unexpected TVDB answer: {error}")))
     }
 }
 
@@ -168,10 +173,8 @@ fn remote_ids(v: &Value) -> (Option<i32>, Option<String>) {
                 if let Some(id) = s(item, &["id"]) {
                     imdb = Some(id);
                 }
-            } else if source.contains("moviedb") {
-                if tmdb.is_none() {
-                    tmdb = item.get("id").and_then(i32_from);
-                }
+            } else if source.contains("moviedb") && tmdb.is_none() {
+                tmdb = item.get("id").and_then(i32_from);
             }
         }
     }
@@ -181,19 +184,18 @@ fn remote_ids(v: &Value) -> (Option<i32>, Option<String>) {
 fn summary_from(v: &Value) -> ShowSummary {
     let (tmdb, _) = remote_ids(v);
     let first_air_date = s(v, &["firstAired", "first_air_date"]).or_else(|| {
-        v.get("year")
-            .and_then(|year| match year {
-                Value::Number(_) | Value::String(_) => {
-                    let text = if year.is_string() {
-                        year.as_str().unwrap_or_default().trim().to_owned()
-                    } else {
-                        year.to_string()
-                    };
-                    let parsed: i32 = text.parse().ok()?;
-                    (1900..=2100).contains(&parsed).then(|| parsed.to_string())
-                }
-                _ => None,
-            })
+        v.get("year").and_then(|year| match year {
+            Value::Number(_) | Value::String(_) => {
+                let text = if year.is_string() {
+                    year.as_str().unwrap_or_default().trim().to_owned()
+                } else {
+                    year.to_string()
+                };
+                let parsed: i32 = text.parse().ok()?;
+                (1900..=2100).contains(&parsed).then(|| parsed.to_string())
+            }
+            _ => None,
+        })
     });
     ShowSummary {
         tmdb_id: tmdb.unwrap_or(0),
@@ -212,7 +214,10 @@ fn status_str(v: &Value) -> String {
         .get("status")
         .and_then(|status| match status {
             Value::String(text) => Some(text.clone()),
-            Value::Object(_) => status.get("name").and_then(Value::as_str).map(str::to_owned),
+            Value::Object(_) => status
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             _ => None,
         })
         .unwrap_or_default()
@@ -234,10 +239,10 @@ fn runtime_from(v: &Value) -> Option<u32> {
                 Value::String(text) => text.trim().parse().ok(),
                 _ => None,
             };
-            if let Some(minutes) = parsed {
-                if minutes > 0 {
-                    return u32::try_from(minutes).ok();
-                }
+            if let Some(minutes) = parsed
+                && minutes > 0
+            {
+                return u32::try_from(minutes).ok();
             }
         }
     }
@@ -315,7 +320,10 @@ fn seasons_from(v: &Value) -> Vec<SeasonSummary> {
 impl TvMetadataProvider for TvdbClient {
     async fn search_shows(&self, term: &str) -> Result<Vec<ShowSummary>, MetadataError> {
         let body = self
-            .get("/search", &[("query", term.to_owned()), ("type", "series".to_owned())])
+            .get(
+                "/search",
+                &[("query", term.to_owned()), ("type", "series".to_owned())],
+            )
             .await?;
         let data = body.get("data").and_then(Value::as_array).ok_or_else(|| {
             MetadataError::Unavailable("unexpected TVDB answer: search data".into())
@@ -323,8 +331,13 @@ impl TvMetadataProvider for TvdbClient {
         Ok(data.iter().map(summary_from).collect())
     }
 
-    async fn find_shows_by_imdb_id(&self, imdb_id: &str) -> Result<Vec<ShowSummary>, MetadataError> {
-        let body = self.get(&format!("/search/remoteid/{imdb_id}"), &[]).await?;
+    async fn find_shows_by_imdb_id(
+        &self,
+        imdb_id: &str,
+    ) -> Result<Vec<ShowSummary>, MetadataError> {
+        let body = self
+            .get(&format!("/search/remoteid/{imdb_id}"), &[])
+            .await?;
         let data = body.get("data").and_then(Value::as_array).ok_or_else(|| {
             MetadataError::Unavailable("unexpected TVDB answer: search data".into())
         })?;
@@ -342,7 +355,9 @@ impl TvMetadataProvider for TvdbClient {
     }
 
     async fn find_shows_by_tvdb_id(&self, tvdb_id: i32) -> Result<Vec<ShowSummary>, MetadataError> {
-        let body = self.get(&format!("/series/{tvdb_id}/extended"), &[]).await?;
+        let body = self
+            .get(&format!("/series/{tvdb_id}/extended"), &[])
+            .await?;
         let data = body.get("data").ok_or_else(|| {
             MetadataError::Unavailable("unexpected TVDB answer: series data".into())
         })?;
@@ -360,7 +375,9 @@ impl TvMetadataProvider for TvdbClient {
     }
 
     async fn show_details_by_tvdb_id(&self, tvdb_id: i32) -> Result<ShowDetails, MetadataError> {
-        let body = self.get(&format!("/series/{tvdb_id}/extended"), &[]).await?;
+        let body = self
+            .get(&format!("/series/{tvdb_id}/extended"), &[])
+            .await?;
         let data = body.get("data").ok_or_else(|| {
             MetadataError::Unavailable("unexpected TVDB answer: series data".into())
         })?;
@@ -381,7 +398,11 @@ impl TvMetadataProvider for TvdbClient {
         })
     }
 
-    async fn season(&self, _tmdb_id: i32, _season_number: i32) -> Result<SeasonDetails, MetadataError> {
+    async fn season(
+        &self,
+        _tmdb_id: i32,
+        _season_number: i32,
+    ) -> Result<SeasonDetails, MetadataError> {
         Err(MetadataError::Unavailable(
             "TVDB provider cannot resolve TMDB ids".into(),
         ))
@@ -418,10 +439,10 @@ impl TvMetadataProvider for TvdbClient {
                     .get("seasonNumber")
                     .or_else(|| episode.get("season_number"))
                     .and_then(i32_from);
-                if let Some(present) = episode_season {
-                    if present != season_number {
-                        continue;
-                    }
+                if let Some(present) = episode_season
+                    && present != season_number
+                {
+                    continue;
                 }
                 episodes.push(EpisodeDetails {
                     tvdb_id: episode.get("id").and_then(i32_from),

@@ -212,7 +212,10 @@ async fn create_show_from_tvdb_stores_both_ids() {
     )
     .await
     .unwrap();
-    let row = db::shows::find_by_tvdb_id(&db, 9001).await.unwrap().unwrap();
+    let row = db::shows::find_by_tvdb_id(&db, 9001)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(row.tvdb_id, Some(9001));
     assert_eq!(row.tmdb_id, Some(8001));
     assert_eq!(row.metadata_provider, "tvdb");

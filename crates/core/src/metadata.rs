@@ -295,7 +295,10 @@ impl TvMetadataProvider for OrderedTvProviders {
         Err(last_err.unwrap_or(MetadataError::NotFound))
     }
 
-    async fn find_shows_by_imdb_id(&self, imdb_id: &str) -> Result<Vec<ShowSummary>, MetadataError> {
+    async fn find_shows_by_imdb_id(
+        &self,
+        imdb_id: &str,
+    ) -> Result<Vec<ShowSummary>, MetadataError> {
         let mut last_err: Option<MetadataError> = None;
         let mut saw_empty = false;
         for provider in &self.providers {

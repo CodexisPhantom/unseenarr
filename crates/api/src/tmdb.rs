@@ -6,7 +6,9 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use db::settings::{SecretSetting, get_secret, get_string, set_secret, set_string};
 use serde::{Deserialize, Serialize};
-use unseenarr_core::metadata::{MetadataError, MetadataProvider, TvMetadataProvider};
+use unseenarr_core::metadata::{
+    MetadataError, MetadataProvider, OrderedTvProviders, TvMetadataProvider,
+};
 use unseenarr_core::tmdb::{DEFAULT_LANGUAGE, TmdbClient, is_valid_language};
 use utoipa::ToSchema;
 
@@ -74,9 +76,29 @@ pub async fn client(state: &AppState) -> Result<Box<dyn MetadataProvider>, Probl
     Ok(Box::new(tmdb_client(state).await?))
 }
 
-/// The TV provider for the stored key and language, or `tmdb_not_configured`.
+/// The TV provider for the stored keys, or `tmdb_not_configured`.
 pub async fn tv_client(state: &AppState) -> Result<Box<dyn TvMetadataProvider>, Problem> {
-    Ok(Box::new(tmdb_client(state).await?))
+    let order = crate::tvdb::provider_order(state).await;
+    let mut providers: Vec<Box<dyn TvMetadataProvider>> = Vec::new();
+    for name in &order {
+        match name.as_str() {
+            "tmdb" => {
+                if let Ok(c) = tmdb_client(state).await {
+                    providers.push(Box::new(c));
+                }
+            }
+            "tvdb" => {
+                if let Ok(c) = crate::tvdb::tvdb_client(state).await {
+                    providers.push(Box::new(c));
+                }
+            }
+            _ => {}
+        }
+    }
+    if providers.is_empty() {
+        return Err(not_configured("Set the TMDB or TVDB API key in Settings."));
+    }
+    Ok(Box::new(OrderedTvProviders { providers }))
 }
 
 async fn tmdb_client(state: &AppState) -> Result<TmdbClient, Problem> {

@@ -175,13 +175,19 @@ pub async fn lookup_shows(
         LookupTerm::Text(text) => tv.search_shows(&text).await.map(|shows| {
             shows
                 .into_iter()
-                .map(|s| ShowLookup::new(s, None, None))
+                .map(|s| {
+                    let tvdb = s.tvdb_id;
+                    ShowLookup::new(s, tvdb, None)
+                })
                 .collect()
         }),
         LookupTerm::Imdb(id) => tv.find_shows_by_imdb_id(&id).await.map(|shows| {
             shows
                 .into_iter()
-                .map(|s| ShowLookup::new(s, None, Some(id.clone())))
+                .map(|s| {
+                    let tvdb = s.tvdb_id;
+                    ShowLookup::new(s, tvdb, Some(id.clone()))
+                })
                 .collect()
         }),
         LookupTerm::Tvdb(id) => tv.find_shows_by_tvdb_id(id).await.map(|shows| {

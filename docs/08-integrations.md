@@ -12,8 +12,10 @@ API. Every user-entered URL passes the outbound URL check in
 ## Metadata providers
 
 `core` defines a metadata provider trait: search, lookup by id, details,
-collection details. TMDB is the V1 implementation. TVDB follows in M7. The
-rest of the code depends on the trait only.
+collection details. TMDB is the V1 implementation, TVDB the second provider
+behind the same trait. Keys live in settings (`tmdb.api_key`, `tvdb.api_key`);
+`metadata.provider_order` (default `tmdb,tvdb`) sets the lookup order with
+fallback to the next provider. The rest of the code depends on the trait only.
 
 ## TMDB (M2)
 
