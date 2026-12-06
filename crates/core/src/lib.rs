@@ -23,3 +23,4 @@ pub mod tmdb;
 pub mod torznab;
 pub mod trash;
 pub mod tv_release;
+pub mod tvdb;
