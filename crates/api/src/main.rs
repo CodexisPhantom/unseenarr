@@ -1,7 +1,27 @@
 use std::path::PathBuf;
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// `routes()` registers every endpoint in one function. A debug build gives it
+/// a stack frame bigger than the 1 MiB main thread of Windows, so the app runs
+/// on a thread with more room.
+const STACK_SIZE: usize = 16 * 1024 * 1024;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    std::thread::Builder::new()
+        .stack_size(STACK_SIZE)
+        .spawn(|| -> Result<(), String> {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())?
+                .block_on(run())
+                .map_err(|error| error.to_string())
+        })?
+        .join()
+        .map_err(|_| "main thread panicked")??;
+    Ok(())
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // `api openapi <file>` writes the OpenAPI document and exits (`just gen`).
     let args: Vec<String> = std::env::args().collect();
     if let [_, command, file] = args.as_slice()
