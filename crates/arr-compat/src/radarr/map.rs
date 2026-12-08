@@ -213,7 +213,7 @@ pub struct CustomFormatView {
 }
 
 /// The custom format as Radarr serves it. A specification that does not
-/// parse becomes an empty one; a legacy `fields` object map becomes the
+/// parse keeps its raw name and implementation; a legacy `fields` object map becomes the
 /// `[{name, value}]` array.
 pub fn custom_format(view: &CustomFormatView) -> CustomFormatResource {
     let specifications = view
@@ -234,7 +234,20 @@ pub fn custom_format(view: &CustomFormatView) -> CustomFormatResource {
                             )
                             .collect();
                     }
-                    serde_json::from_value(spec).unwrap_or_default()
+                    let text = |key: &str| {
+                        spec.get(key)
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned()
+                    };
+                    let (name, implementation) = (text("name"), text("implementation"));
+                    serde_json::from_value(spec).unwrap_or_else(|_| {
+                        CustomFormatSpecificationSchema {
+                            name,
+                            implementation,
+                            ..Default::default()
+                        }
+                    })
                 })
                 .collect()
         })
@@ -252,6 +265,8 @@ pub fn custom_format(view: &CustomFormatView) -> CustomFormatResource {
 /// A stored quality definition.
 #[derive(Debug, Clone)]
 pub struct QualityDefinitionView {
+    /// The definition row id, distinct from the quality id.
+    pub id: i32,
     pub quality_id: i32,
     pub title: String,
     pub weight: i32,
@@ -262,7 +277,7 @@ pub struct QualityDefinitionView {
 
 pub fn quality_definition(view: &QualityDefinitionView) -> QualityDefinitionResource {
     QualityDefinitionResource {
-        id: view.quality_id,
+        id: view.id,
         quality: quality(view.quality_id),
         title: view.title.clone(),
         weight: view.weight,
@@ -1056,6 +1071,17 @@ mod tests {
             Some(serde_json::json!(7))
         );
         assert_eq!(resource.specifications[1], Default::default());
+
+        let kept = custom_format(&CustomFormatView {
+            id: 3,
+            name: "bad".to_owned(),
+            include_custom_format_when_renaming: false,
+            specifications: serde_json::json!([
+                { "name": "keep", "implementation": "SourceSpecification", "negate": "oops" }
+            ]),
+        });
+        assert_eq!(kept.specifications[0].name, "keep");
+        assert_eq!(kept.specifications[0].implementation, "SourceSpecification");
     }
 
     #[test]
@@ -1066,6 +1092,7 @@ mod tests {
         .unwrap();
         let first = &recorded[0];
         let resource = quality_definition(&QualityDefinitionView {
+            id: first["id"].as_i64().unwrap() as i32,
             quality_id: first["quality"]["id"].as_i64().unwrap() as i32,
             title: first["title"].as_str().unwrap().to_owned(),
             weight: first["weight"].as_i64().unwrap() as i32,
@@ -1073,6 +1100,8 @@ mod tests {
             preferred_size: first["preferredSize"].as_f64(),
             max_size: first["maxSize"].as_f64(),
         });
+        assert_eq!(resource.id, 1);
+        assert_eq!(resource.quality.id, 0);
         assert_eq!(resource.quality.name, "Unknown");
         assert_eq!(resource.title, "Unknown");
         assert_eq!(resource.weight, 1);

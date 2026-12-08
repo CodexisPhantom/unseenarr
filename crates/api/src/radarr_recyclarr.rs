@@ -87,14 +87,20 @@ fn format_error(error: CustomFormatError, attempted_name: &str) -> CompatError {
 }
 
 fn problem_error(problem: Problem) -> CompatError {
-    if let Some(first) = problem.errors.into_iter().next() {
-        CompatError::validation(first.field, first.message)
-    } else if problem.status == 409 {
-        CompatError::bad_request(problem.title)
-    } else if problem.status == 404 {
-        CompatError::not_found()
-    } else {
-        CompatError::internal()
+    if !problem.errors.is_empty() {
+        return CompatError::validation_errors(
+            problem
+                .errors
+                .into_iter()
+                .map(|error| ValidationFailure::new(error.field, error.message))
+                .collect(),
+        );
+    }
+    match problem.status {
+        404 => CompatError::not_found(),
+        409 => CompatError::bad_request(problem.title),
+        400 | 422 => CompatError::bad_request(problem.detail.unwrap_or(problem.title)),
+        _ => failed(format!("{}: {}", problem.status, problem.title)),
     }
 }
 
@@ -117,13 +123,15 @@ fn resource(model: &custom_formats::Model) -> CustomFormatResource {
 
 fn prepare(
     body: CustomFormatResource,
+    include_when_renaming_default: bool,
     trash_id: Option<String>,
     trash_synced: bool,
 ) -> Result<Values, CompatError> {
     let specifications = specifications_of(&body)?;
     validate_and_prepare(
         body.name,
-        body.include_custom_format_when_renaming.unwrap_or(false),
+        body.include_custom_format_when_renaming
+            .unwrap_or(include_when_renaming_default),
         specifications,
         trash_id,
         trash_synced,
@@ -153,7 +161,7 @@ async fn create_custom_format(
 ) -> Result<(StatusCode, Json<CustomFormatResource>), CompatError> {
     let Json(body) = body.map_err(|error| CompatError::bad_request(error.body_text()))?;
     let attempted = body.name.clone();
-    let values = prepare(body, None, false)?;
+    let values = prepare(body, false, None, false)?;
     let created = db::custom_formats::create(&state.db, values)
         .await
         .map_err(|error| format_error(error, &attempted))?;
@@ -175,7 +183,12 @@ async fn update_custom_format(
     let Json(body) = body.map_err(|error| CompatError::bad_request(error.body_text()))?;
     let before = load(&state, id).await?;
     let attempted = body.name.clone();
-    let values = prepare(body, before.trash_id.clone(), before.trash_synced)?;
+    let values = prepare(
+        body,
+        before.include_when_renaming,
+        before.trash_id.clone(),
+        before.trash_synced,
+    )?;
     let updated = db::custom_formats::update(&state.db, id, values)
         .await
         .map_err(|error| format_error(error, &attempted))?;

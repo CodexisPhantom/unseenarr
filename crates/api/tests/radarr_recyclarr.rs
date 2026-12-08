@@ -485,6 +485,60 @@ async fn customformat_with_legacy_fields_map_is_read_back_as_radarr_fields() {
     assert_eq!(fields[0]["value"], 1080);
 }
 
+#[tokio::test]
+async fn customformat_put_without_rename_flag_keeps_stored_value() {
+    let app = App::new().await;
+    let cookie = app
+        .member("manage@example.com", &["profiles:read", "profiles:manage"])
+        .await;
+    let key = app
+        .create_key(&cookie, &["profiles:read", "profiles:manage"])
+        .await;
+    let mut body = recyclarr_format("keep", 1080);
+    body["includeCustomFormatWhenRenaming"] = json!(true);
+    let created = app.call(Method::POST, BASE, Some(&key), Some(body)).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.body["id"].as_i64().unwrap();
+
+    let mut update = recyclarr_format("keep", 1080);
+    update
+        .as_object_mut()
+        .unwrap()
+        .remove("includeCustomFormatWhenRenaming");
+    let path = format!("{BASE}/{id}");
+    let put = app.call(Method::PUT, &path, Some(&key), Some(update)).await;
+    assert_eq!(put.status, StatusCode::OK, "{}", put.body);
+
+    let list = app.call(Method::GET, BASE, Some(&key), None).await;
+    assert_eq!(list.body[0]["includeCustomFormatWhenRenaming"], true);
+}
+
+#[tokio::test]
+async fn customformat_post_with_invalid_specification_is_a_validation_error() {
+    let app = App::new().await;
+    let cookie = app
+        .member("manage@example.com", &["profiles:read", "profiles:manage"])
+        .await;
+    let key = app
+        .create_key(&cookie, &["profiles:read", "profiles:manage"])
+        .await;
+    let body = json!({
+        "name": "broken",
+        "includeCustomFormatWhenRenaming": false,
+        "specifications": [{
+            "name": "bad",
+            "implementation": "ReleaseTitleSpecification",
+            "negate": false,
+            "required": false,
+            "fields": [{ "name": "value", "value": "(" }],
+        }],
+    });
+    let reply = app.call(Method::POST, BASE, Some(&key), Some(body)).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    assert!(reply.body.is_array(), "{}", reply.body);
+    assert!(reply.body[0]["errorMessage"].is_string());
+}
+
 const PROFILES: &str = "/radarr/api/v3/qualityprofile";
 
 fn recyclarr_profile(name: &str, cutoff_format_score: i64, format: i64) -> Value {
