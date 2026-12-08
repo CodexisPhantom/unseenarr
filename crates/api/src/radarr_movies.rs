@@ -625,46 +625,39 @@ pub async fn update_movie(
     if attach_profile.is_some() && !caller.allows_in_library(Permission::LibraryAdd, library_id) {
         return Err(CompatError::not_found());
     }
-    db::movies::update(
-        &state.db,
-        update.id,
-        db::movies::Patch {
-            monitored: update.monitored,
-            minimum_availability: update
-                .minimum_availability
-                .map(|value| value.as_str().to_owned()),
-            tags: update.tags.clone(),
-            primary_profile_id: None,
-        },
-    )
-    .await
-    .map_err(|error| match error {
+    let patch = db::movies::Patch {
+        monitored: update.monitored,
+        minimum_availability: update
+            .minimum_availability
+            .map(|value| value.as_str().to_owned()),
+        tags: update.tags.clone(),
+        primary_profile_id: None,
+    };
+    let map_update_error = |error| match error {
         db::movies::MovieError::NotFound => CompatError::not_found(),
         db::movies::MovieError::Db(error) => db_failed(error),
         _ => {
             tracing::error!("radarr compat movie update: unexpected update error");
             CompatError::internal()
         }
-    })?;
-
-    let mut attached_profile: Option<i32> = None;
-    if let Some(profile_id) = attach_profile {
-        match db::movies::add_profile(&state.db, update.id, profile_id).await {
-            Ok(_) => attached_profile = Some(profile_id),
-            Err(db::movies::MovieError::ProfileTaken) => {}
-            Err(db::movies::MovieError::NotFound) => return Err(CompatError::not_found()),
-            Err(db::movies::MovieError::Db(error)) => return Err(db_failed(error)),
-            Err(_) => {
-                tracing::error!("radarr compat movie update: unexpected add_profile error");
-                return Err(CompatError::internal());
-            }
+    };
+    // The patch and a newly requested profile attach share one transaction:
+    // when the attach fails, the patch is rolled back too.
+    let (stored, attached_profile) = match attach_profile {
+        Some(profile_id) => {
+            let (stored, attached) =
+                db::movies::update_with_profile(&state.db, update.id, patch, profile_id)
+                    .await
+                    .map_err(map_update_error)?;
+            (stored, attached.then_some(profile_id))
         }
-    }
-
-    let stored = db::movies::find(&state.db, update.id)
-        .await
-        .map_err(db_failed)?
-        .ok_or_else(CompatError::not_found)?;
+        None => (
+            db::movies::update(&state.db, update.id, patch)
+                .await
+                .map_err(map_update_error)?,
+            None,
+        ),
+    };
     let event = Event::new("movie.updated").target("movie", update.id).data(
         Changes::new()
             .field("monitored", before_monitored, stored.model.monitored)
