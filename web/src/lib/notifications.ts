@@ -48,6 +48,30 @@ export function urlPlaceholder(kind: NotificationKind): string {
     : 'https://example.com/hooks/unseenarr';
 }
 
+/** The test button for one target row. */
+export interface TestButton {
+  disabled: boolean;
+  label: string;
+}
+
+/**
+ * The test button state for one target, given the target ids whose test request
+ * is in flight. Only those rows are disabled and relabelled.
+ */
+export function testButton(pendingIds: ReadonlySet<number>, targetId: number): TestButton {
+  return pendingIds.has(targetId)
+    ? { disabled: true, label: 'Sending…' }
+    : { disabled: false, label: 'Send test' };
+}
+
+/**
+ * The confirmation after the test endpoint queues a delivery. It only queues
+ * it: the remote service has not necessarily received anything yet.
+ */
+export function testQueuedMessage(name: string): string {
+  return `Test queued for ${name}`;
+}
+
 export interface Draft {
   name: string;
   kind: NotificationKind;

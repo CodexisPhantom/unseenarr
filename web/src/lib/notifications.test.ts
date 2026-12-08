@@ -10,6 +10,8 @@ import {
   NOTIFICATION_EVENTS,
   NOTIFICATION_KINDS,
   requestBody,
+  testButton,
+  testQueuedMessage,
   urlPlaceholder,
   type Draft,
   type NotificationTarget
@@ -142,5 +144,16 @@ describe('notifications', () => {
       enabled: true,
       kind: 'discord'
     });
+  });
+
+  it('marks only the target being tested as pending', () => {
+    const pending = new Set([3]);
+    expect(testButton(pending, 3)).toEqual({ disabled: true, label: 'Sending…' });
+    expect(testButton(pending, 4)).toEqual({ disabled: false, label: 'Send test' });
+    expect(testButton(new Set(), 3)).toEqual({ disabled: false, label: 'Send test' });
+  });
+
+  it('confirms a test as queued without claiming delivery', () => {
+    expect(testQueuedMessage('Ops')).toBe('Test queued for Ops');
   });
 });
