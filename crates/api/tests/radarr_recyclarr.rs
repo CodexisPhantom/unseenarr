@@ -723,3 +723,113 @@ async fn qualityprofile_post_put_round_trips_and_enforces_permission() {
     assert!(!failures.is_empty());
     assert!(failures[0].get("errorCode").is_some());
 }
+
+const DEFINITIONS: &str = "/radarr/api/v3/qualitydefinition";
+
+fn sorted_keys(value: &Value) -> Vec<String> {
+    let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    keys
+}
+
+#[tokio::test]
+async fn qualitydefinition_lists_all_qualities_matches_schema_and_enforces_permission() {
+    let app = App::new().await;
+    let schema = SchemaChecker::pinned();
+    let settings_cookie = app.member("settings@example.com", &["settings:read"]).await;
+    let settings_key = app.create_key(&settings_cookie, &["settings:read"]).await;
+    let read_cookie = app.member("read@example.com", &["profiles:read"]).await;
+    let read_key = app.create_key(&read_cookie, &["profiles:read"]).await;
+
+    let wrong = app
+        .call(Method::GET, DEFINITIONS, Some(&settings_key), None)
+        .await;
+    assert_eq!(wrong.status, StatusCode::FORBIDDEN);
+    assert_eq!(wrong.body["requiredPermission"], "profiles:read");
+
+    let list = app
+        .call(Method::GET, DEFINITIONS, Some(&read_key), None)
+        .await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.body);
+    let entries = list.body.as_array().unwrap();
+    assert_eq!(entries.len(), unseenarr_core::quality::Quality::ALL.len());
+    for entry in entries {
+        schema.assert_valid("QualityDefinitionResource", entry);
+    }
+
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/radarr/qualitydefinition.json");
+    let recorded: Value =
+        serde_json::from_str(&std::fs::read_to_string(path).expect("recorded fixture")).unwrap();
+    assert_eq!(sorted_keys(&entries[0]), sorted_keys(&recorded[0]));
+
+    assert_eq!(entries[0]["quality"]["id"], 0);
+    assert_eq!(entries[0]["weight"], 1);
+    for (index, entry) in entries.iter().enumerate() {
+        assert_eq!(entry["id"], index + 1);
+    }
+}
+
+#[tokio::test]
+async fn qualitydefinition_update_applies_sizes_and_enforces_permission() {
+    let app = App::new().await;
+    let read_cookie = app.member("read@example.com", &["profiles:read"]).await;
+    let read_key = app.create_key(&read_cookie, &["profiles:read"]).await;
+    let manage_cookie = app
+        .member("manage@example.com", &["profiles:read", "profiles:manage"])
+        .await;
+    let manage_key = app
+        .create_key(&manage_cookie, &["profiles:read", "profiles:manage"])
+        .await;
+    let update = format!("{DEFINITIONS}/update");
+    let body = json!([{
+        "quality": { "id": 7 },
+        "minSize": 10.5,
+        "maxSize": 33.5,
+        "preferredSize": 20.5,
+    }]);
+
+    let denied = app
+        .call(Method::PUT, &update, Some(&read_key), Some(body.clone()))
+        .await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    assert_eq!(denied.body["requiredPermission"], "profiles:manage");
+
+    let check = |reply: &Reply| {
+        let entry = reply
+            .body
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["quality"]["id"] == 7)
+            .expect("quality 7 listed")
+            .clone();
+        assert_eq!(entry["minSize"], 10.5);
+        assert_eq!(entry["maxSize"], 33.5);
+        assert_eq!(entry["preferredSize"], 20.5);
+    };
+    for _ in 0..2 {
+        let put = app
+            .call(Method::PUT, &update, Some(&manage_key), Some(body.clone()))
+            .await;
+        assert_eq!(put.status, StatusCode::OK, "{}", put.body);
+        let list = app
+            .call(Method::GET, DEFINITIONS, Some(&read_key), None)
+            .await;
+        assert_eq!(list.status, StatusCode::OK);
+        check(&list);
+    }
+
+    let invalid = json!([{
+        "quality": { "id": 7 },
+        "minSize": 10.5,
+        "maxSize": 5.0,
+        "preferredSize": 7.0,
+    }]);
+    let reply = app
+        .call(Method::PUT, &update, Some(&manage_key), Some(invalid))
+        .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    assert!(reply.body.is_array(), "{}", reply.body);
+    assert!(reply.body[0]["errorMessage"].is_string());
+}

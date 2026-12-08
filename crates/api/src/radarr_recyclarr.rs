@@ -1,8 +1,12 @@
 //! Radarr v3 `/customformat` compatibility routes used by Recyclarr
 //! (docs/14-compatibility.md, section D).
 
-use arr_compat::radarr::dto::{CustomFormatResource, QualityProfileResource};
-use arr_compat::radarr::map::{self, CustomFormatView, ProfileFormatScoreView, ProfileView};
+use arr_compat::radarr::dto::{
+    CustomFormatResource, QualityDefinitionResource, QualityProfileResource,
+};
+use arr_compat::radarr::map::{
+    self, CustomFormatView, ProfileFormatScoreView, ProfileView, QualityDefinitionView,
+};
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, State};
@@ -10,10 +14,11 @@ use axum::http::{Method, StatusCode};
 use db::custom_formats::{CustomFormatError, Values};
 use db::entities::custom_formats;
 use db::profiles::ProfileError;
+use db::quality_definitions::Values as QualityDefinitionValues;
 use serde_json::json;
 use unseenarr_core::permission::Permission;
 use unseenarr_core::profile::Item;
-use unseenarr_core::quality::Quality;
+use unseenarr_core::quality::{Quality, SizeLimits};
 
 use crate::AppState;
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
@@ -66,6 +71,18 @@ pub fn routes() -> CompatRouter {
             Method::PUT,
             "/qualityprofile/{id}",
             update_quality_profile,
+        )
+        .require(
+            Permission::ProfilesRead,
+            Method::GET,
+            "/qualitydefinition",
+            list_quality_definitions,
+        )
+        .require(
+            Permission::ProfilesManage,
+            Method::PUT,
+            "/qualitydefinition/update",
+            update_quality_definitions,
         )
 }
 
@@ -356,4 +373,97 @@ async fn update_quality_profile(
         .data(json!({ "name": updated.name }));
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     Ok(Json(profile_response(&state, updated).await?))
+}
+
+async fn list_quality_definitions(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<QualityDefinitionResource>>, CompatError> {
+    let rows = db::quality_definitions::list(&state.db)
+        .await
+        .map_err(failed)?;
+    let mut known: Vec<_> = rows
+        .into_iter()
+        .filter_map(|row| {
+            let position = Quality::ALL
+                .iter()
+                .position(|quality| quality.id() == row.quality_id)?;
+            Some((position, row))
+        })
+        .collect();
+    known.sort_by_key(|(position, _)| *position);
+    Ok(Json(
+        (1..)
+            .zip(known)
+            .map(|(position, (_, row))| {
+                map::quality_definition(&QualityDefinitionView {
+                    id: position,
+                    quality_id: row.quality_id,
+                    title: row.title,
+                    weight: position,
+                    min_size: row.min_size,
+                    preferred_size: row.preferred_size,
+                    max_size: row.max_size,
+                })
+            })
+            .collect(),
+    ))
+}
+
+async fn update_quality_definitions(
+    caller: ApiKeyCaller,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    body: Result<Json<Vec<QualityDefinitionResource>>, JsonRejection>,
+) -> Result<StatusCode, CompatError> {
+    let Json(items) = body.map_err(|error| CompatError::bad_request(error.body_text()))?;
+    for item in items {
+        let quality_id = item.quality.id;
+        let Some(current) = db::quality_definitions::find(&state.db, quality_id)
+            .await
+            .map_err(failed)?
+        else {
+            tracing::warn!(quality_id, "radarr compat quality definition not found");
+            continue;
+        };
+        let title = match item.title.trim() {
+            "" => current.title.clone(),
+            title => title.to_owned(),
+        };
+        let values = QualityDefinitionValues {
+            title,
+            min_size: item.min_size.unwrap_or(current.min_size),
+            preferred_size: item.preferred_size,
+            max_size: item.max_size,
+        };
+        let limits = SizeLimits {
+            min: values.min_size,
+            preferred: values.preferred_size,
+            max: values.max_size,
+        };
+        if let Err(error) = limits.validate() {
+            return Err(CompatError::validation(error.field, error.message));
+        }
+        let updated = db::quality_definitions::update(&state.db, quality_id, values)
+            .await
+            .map_err(failed)?
+            .ok_or_else(CompatError::not_found)?;
+        let changes = Changes::new()
+            .field("title", &current.title, &updated.title)
+            .field("minSize", current.min_size, updated.min_size)
+            .field(
+                "preferredSize",
+                current.preferred_size,
+                updated.preferred_size,
+            )
+            .field("maxSize", current.max_size, updated.max_size);
+        let data = changes.into_data();
+        if data.as_object().is_some_and(serde_json::Map::is_empty) {
+            continue;
+        }
+        let event = Event::new("quality_definition.updated")
+            .target("quality_definition", quality_id)
+            .data(data);
+        record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    }
+    Ok(StatusCode::OK)
 }
