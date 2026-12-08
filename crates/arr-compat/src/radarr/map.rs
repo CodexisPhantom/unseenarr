@@ -388,6 +388,10 @@ pub struct FileView {
     /// `None` while the file is not probed.
     pub media_info: Option<MediaInfoResource>,
     pub added_at: String,
+    /// The custom formats the file matches under its movie's profile.
+    pub custom_formats: Vec<CustomFormatResource>,
+    /// `None` when the file is not scored.
+    pub custom_format_score: Option<i32>,
 }
 
 /// A movie as `movies` stores it, with its root folder path, tags and the
@@ -503,6 +507,8 @@ fn movie_file(movie: &MovieView, file: &FileView) -> MovieFileResource {
         languages: file.languages.iter().map(|code| language(code)).collect(),
         quality: quality_model(file.quality_id),
         media_info: file.media_info.clone().unwrap_or_default(),
+        custom_formats: file.custom_formats.clone(),
+        custom_format_score: file.custom_format_score,
         ..MovieFileResource::default()
     }
 }
@@ -856,6 +862,8 @@ pub struct QueueView {
     pub download_client: Option<String>,
     pub indexer: Option<String>,
     pub output_path: Option<String>,
+    pub custom_formats: Vec<CustomFormatResource>,
+    pub custom_format_score: i32,
 }
 
 /// A .NET `TimeSpan`: `[d.]hh:mm:ss`.
@@ -904,6 +912,8 @@ pub fn queue_item(view: &QueueView, now: &str) -> QueueResource {
         output_path: text(&view.output_path),
         sizeleft: view.size_left,
         timeleft: view.time_left_seconds.map(time_span),
+        custom_formats: view.custom_formats.clone(),
+        custom_format_score: view.custom_format_score,
         ..QueueResource::default()
     }
 }
@@ -1229,6 +1239,39 @@ mod tests {
         assert_eq!(file.languages[0].id, 1);
         assert_eq!(resource.statistics.movie_file_count, 1);
         assert_eq!(resource.statistics.release_groups, ["GRP"]);
+    }
+
+    fn scored_format() -> CustomFormatResource {
+        custom_format(&CustomFormatView {
+            id: 3,
+            name: "x264".to_owned(),
+            include_custom_format_when_renaming: false,
+            specifications: serde_json::json!([]),
+        })
+    }
+
+    #[test]
+    fn a_file_carries_its_custom_formats_and_score() {
+        let file = FileView {
+            custom_formats: vec![scored_format()],
+            custom_format_score: Some(10),
+            ..FileView::default()
+        };
+        let resource = movie_file(&view(), &file);
+        assert_eq!(resource.custom_formats, vec![scored_format()]);
+        assert_eq!(resource.custom_format_score, Some(10));
+    }
+
+    #[test]
+    fn a_queue_item_carries_its_custom_formats_and_score() {
+        let queue = QueueView {
+            custom_formats: vec![scored_format()],
+            custom_format_score: 25,
+            ..QueueView::default()
+        };
+        let resource = queue_item(&queue, "2026-11-25");
+        assert_eq!(resource.custom_formats, vec![scored_format()]);
+        assert_eq!(resource.custom_format_score, 25);
     }
 
     #[test]

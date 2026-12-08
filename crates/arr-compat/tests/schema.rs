@@ -354,6 +354,8 @@ fn view() -> MovieView {
             languages: vec!["en".to_owned(), "fr".to_owned()],
             media_info: None,
             added_at: "2026-11-17T08:00:00.000Z".to_owned(),
+            custom_formats: Vec::new(),
+            custom_format_score: None,
         }),
         collection: Some(MovieCollectionResource {
             title: "The Matrix Collection".to_owned(),
@@ -554,6 +556,8 @@ fn queue() -> QueueView {
         download_client: Some("qBittorrent".to_owned()),
         indexer: Some("Indexer".to_owned()),
         output_path: Some("/downloads/x".to_owned()),
+        custom_formats: Vec::new(),
+        custom_format_score: 0,
     }
 }
 
