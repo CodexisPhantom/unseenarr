@@ -1429,6 +1429,52 @@ async fn delete_movie_respects_delete_files_and_permissions() {
 }
 
 #[tokio::test]
+async fn delete_movie_removes_the_library_entry_before_discarding_files() {
+    let (lib, _server) = write_lib(&["library:add", "library:delete", "library:read"]).await;
+    let created = lib
+        .app
+        .send(post_json(
+            "/radarr/api/v3/movie",
+            &lib.key,
+            seerr_add_body(&lib, true, false),
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.body["id"].as_i64().unwrap();
+    let path = created.body["path"].as_str().unwrap().to_owned();
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::write(format!("{path}/movie.mkv"), b"data").unwrap();
+
+    // A recycle bin overlapping the library root makes the folder discard
+    // fail. The movie must be gone anyway: the library delete runs first, so
+    // a failed request never leaves an entry whose files were destroyed.
+    db::settings::set_string(&lib.app.state.db, "recycle_bin.path", &lib.root_path)
+        .await
+        .unwrap();
+    let failed = lib
+        .app
+        .send(delete_req(
+            &format!("/radarr/api/v3/movie/{id}?deleteFiles=true"),
+            &lib.key,
+        ))
+        .await;
+    assert_eq!(
+        failed.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{failed:?}"
+    );
+    assert!(
+        std::path::Path::new(&path).exists(),
+        "the failed discard leaves the folder behind"
+    );
+    let gone = lib
+        .app
+        .send(req(&format!("/radarr/api/v3/movie/{id}"), &lib.key))
+        .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND, "{gone:?}");
+}
+
+#[tokio::test]
 async fn compat_movie_writes_respect_library_scope() {
     let (lib, _server) = write_lib(&["library:add"]).await;
     let default_lib = db::libraries::default_id(&lib.app.state.db)

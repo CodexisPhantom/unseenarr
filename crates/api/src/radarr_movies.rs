@@ -724,7 +724,9 @@ pub async fn delete_movie(
     )
     .await?;
     let _ = params.add_import_exclusion;
-    if params.delete_files.unwrap_or(false) {
+    let delete_files = params.delete_files.unwrap_or(false);
+    // Resolve the folder before any change, so a bad path changes nothing.
+    let dir = if delete_files {
         let root = db::root_folders::find(&state.db, movie.root_folder_id)
             .await
             .map_err(db_failed)?
@@ -733,14 +735,19 @@ pub async fn delete_movie(
                 CompatError::internal()
             })?
             .path;
-        let dir = crate::movies::movie_dir(&root, &movie.folder_name).ok_or_else(|| {
-            tracing::error!("radarr compat movie delete: unsafe folder name");
-            CompatError::internal()
-        })?;
-        crate::recycle_bin::discard(&state, dir, &movie.folder_name)
-            .await
-            .map_err(db_failed)?;
-    }
+        Some(
+            crate::movies::movie_dir(&root, &movie.folder_name).ok_or_else(|| {
+                tracing::error!("radarr compat movie delete: unsafe folder name");
+                CompatError::internal()
+            })?,
+        )
+    } else {
+        None
+    };
+    // The library record goes first: a failed request must never leave an
+    // entry whose files were already destroyed. A failed discard below only
+    // leaves an orphan folder on disk, logged with its path, while the movie
+    // is gone; the response then reports that partial failure.
     db::movies::delete(&state.db, id)
         .await
         .map_err(|error| match error {
@@ -751,10 +758,26 @@ pub async fn delete_movie(
                 CompatError::internal()
             }
         })?;
+    let mut discard_failed = false;
+    if let Some(dir) = dir {
+        let path = dir.display().to_string();
+        if let Err(error) = crate::recycle_bin::discard(&state, dir, &movie.folder_name).await {
+            tracing::error!(
+                movie_id = id,
+                path,
+                %error,
+                "radarr compat movie delete: movie deleted, folder left behind"
+            );
+            discard_failed = true;
+        }
+    }
     let event = Event::new("movie.deleted")
         .target("movie", id)
-        .data(json!({ "title": movie.title, "deleteFiles": params.delete_files.unwrap_or(false) }));
+        .data(json!({ "title": movie.title, "deleteFiles": delete_files }));
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     state.publish_movie_changed_in_library(id, library_id);
+    if discard_failed {
+        return Err(CompatError::internal());
+    }
     Ok(StatusCode::NO_CONTENT)
 }
