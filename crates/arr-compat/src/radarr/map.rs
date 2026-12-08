@@ -638,6 +638,16 @@ pub struct ProfileView {
     pub min_format_score: i32,
     pub cutoff_format_score: i32,
     pub min_upgrade_format_score: i32,
+    /// Every custom format with its score for this profile.
+    pub format_scores: Vec<ProfileFormatScoreView>,
+}
+
+/// A custom format and the score a profile assigns to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileFormatScoreView {
+    pub custom_format_id: i32,
+    pub name: String,
+    pub score: i32,
 }
 
 fn quality_item(quality_id: i32, allowed: bool) -> QualityProfileQualityItemResource {
@@ -648,8 +658,8 @@ fn quality_item(quality_id: i32, allowed: bool) -> QualityProfileQualityItemReso
     }
 }
 
-/// A profile as Radarr's `QualityProfileResource`. Custom formats are not in
-/// the compat API before M11, so `formatItems` is empty.
+/// A profile as Radarr's `QualityProfileResource`. `formatItems` lists every
+/// custom format with the score the profile assigns to it.
 pub fn quality_profile(view: &ProfileView) -> QualityProfileResource {
     QualityProfileResource {
         id: view.id,
@@ -684,7 +694,16 @@ pub fn quality_profile(view: &ProfileView) -> QualityProfileResource {
         min_format_score: view.min_format_score,
         cutoff_format_score: view.cutoff_format_score,
         min_upgrade_format_score: view.min_upgrade_format_score,
-        format_items: Vec::new(),
+        format_items: view
+            .format_scores
+            .iter()
+            .map(|entry| ProfileFormatItemResource {
+                id: 0,
+                format: entry.custom_format_id,
+                name: entry.name.clone(),
+                score: entry.score,
+            })
+            .collect(),
         language: language(&view.language),
     }
 }
@@ -1359,7 +1378,21 @@ mod tests {
             min_format_score: 0,
             cutoff_format_score: 0,
             min_upgrade_format_score: 1,
+            format_scores: vec![ProfileFormatScoreView {
+                custom_format_id: 5,
+                name: "x265".to_owned(),
+                score: 100,
+            }],
         });
+        assert_eq!(
+            profile.format_items,
+            vec![ProfileFormatItemResource {
+                id: 0,
+                format: 5,
+                name: "x265".to_owned(),
+                score: 100,
+            }]
+        );
         let group = &profile.items[0];
         assert_eq!((group.id, group.quality.is_none()), (1000, true));
         assert_eq!(

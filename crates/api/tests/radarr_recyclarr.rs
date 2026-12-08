@@ -219,7 +219,9 @@ impl SchemaChecker {
             return self.check(self.schema(name), value, path, problems);
         }
         if value.is_null() {
-            if schema["nullable"] != true {
+            // Radarr sends `quality: null` on a group item.
+            let group_quality = path.ends_with(".quality") && path.contains(".items[");
+            if schema["nullable"] != true && !group_quality {
                 problems.push(format!("{path}: null where schema is not nullable"));
             }
             return;
@@ -481,4 +483,189 @@ async fn customformat_with_legacy_fields_map_is_read_back_as_radarr_fields() {
     let fields = &list.body[0]["specifications"][0]["fields"];
     assert_eq!(fields[0]["name"], "value");
     assert_eq!(fields[0]["value"], 1080);
+}
+
+const PROFILES: &str = "/radarr/api/v3/qualityprofile";
+
+fn recyclarr_profile(name: &str, cutoff_format_score: i64, format: i64) -> Value {
+    json!({
+        "name": name,
+        "upgradeAllowed": true,
+        "cutoff": 1000,
+        "items": [
+            { "quality": { "id": 5, "name": "x", "source": "unknown", "resolution": 0, "modifier": "none" }, "items": [], "allowed": false },
+            {
+                "id": 1000,
+                "name": "WEB 1080p",
+                "quality": null,
+                "items": [
+                    { "quality": { "id": 15, "name": "x", "source": "unknown", "resolution": 0, "modifier": "none" }, "items": [], "allowed": true },
+                    { "quality": { "id": 3, "name": "x", "source": "unknown", "resolution": 0, "modifier": "none" }, "items": [], "allowed": true },
+                ],
+                "allowed": true,
+            },
+            { "quality": { "id": 7, "name": "x", "source": "unknown", "resolution": 0, "modifier": "none" }, "items": [], "allowed": true },
+        ],
+        "language": { "id": 1, "name": "English" },
+        "minFormatScore": 0,
+        "cutoffFormatScore": cutoff_format_score,
+        "minUpgradeFormatScore": 1,
+        "formatItems": [{ "format": format, "name": "x265", "score": 100 }],
+    })
+}
+
+#[tokio::test]
+async fn qualityprofile_schema_contains_every_quality_and_custom_format() {
+    let app = App::new().await;
+    let schema = SchemaChecker::pinned();
+    let manage_cookie = app
+        .member("manage@example.com", &["profiles:read", "profiles:manage"])
+        .await;
+    let manage_key = app
+        .create_key(&manage_cookie, &["profiles:read", "profiles:manage"])
+        .await;
+    let read_cookie = app.member("read@example.com", &["profiles:read"]).await;
+    let read_key = app.create_key(&read_cookie, &["profiles:read"]).await;
+
+    let format = app
+        .call(
+            Method::POST,
+            BASE,
+            Some(&manage_key),
+            Some(recyclarr_format("x265", 1080)),
+        )
+        .await;
+    assert_eq!(format.status, StatusCode::CREATED, "{}", format.body);
+    let format_id = format.body["id"].as_i64().unwrap();
+
+    let reply = app
+        .call(
+            Method::GET,
+            &format!("{PROFILES}/schema"),
+            Some(&read_key),
+            None,
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    schema.assert_valid("QualityProfileResource", &reply.body);
+    let items = reply.body["items"].as_array().unwrap();
+    assert_eq!(items.len(), unseenarr_core::quality::Quality::ALL.len());
+    for quality in unseenarr_core::quality::Quality::ALL {
+        let id = i64::from(quality.id());
+        let count = items
+            .iter()
+            .filter(|item| item["quality"]["id"] == id)
+            .count();
+        assert_eq!(count, 1, "quality {id}");
+    }
+    assert!(items.iter().any(|item| item["quality"]["id"] == 7));
+    let format_items = reply.body["formatItems"].as_array().unwrap();
+    assert!(format_items.iter().any(|item| item["format"] == format_id));
+    assert_eq!(reply.body["language"]["id"], -1);
+}
+
+#[tokio::test]
+async fn qualityprofile_post_put_round_trips_and_enforces_permission() {
+    let app = App::new().await;
+    let schema = SchemaChecker::pinned();
+    let read_cookie = app.member("read@example.com", &["profiles:read"]).await;
+    let read_key = app.create_key(&read_cookie, &["profiles:read"]).await;
+    let manage_cookie = app
+        .member("manage@example.com", &["profiles:read", "profiles:manage"])
+        .await;
+    let manage_key = app
+        .create_key(&manage_cookie, &["profiles:read", "profiles:manage"])
+        .await;
+
+    let format = app
+        .call(
+            Method::POST,
+            BASE,
+            Some(&manage_key),
+            Some(recyclarr_format("x265", 1080)),
+        )
+        .await;
+    assert_eq!(format.status, StatusCode::CREATED, "{}", format.body);
+    let format_id = format.body["id"].as_i64().unwrap();
+    let body = recyclarr_profile("Recyclarr 1080p", 10000, format_id);
+
+    let anonymous = app
+        .call(Method::POST, PROFILES, None, Some(body.clone()))
+        .await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    let read_only = app
+        .call(Method::POST, PROFILES, Some(&read_key), Some(body.clone()))
+        .await;
+    assert_eq!(read_only.status, StatusCode::FORBIDDEN);
+    assert_eq!(read_only.body["requiredPermission"], "profiles:manage");
+
+    let created = app
+        .call(
+            Method::POST,
+            PROFILES,
+            Some(&manage_key),
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    schema.assert_valid("QualityProfileResource", &created.body);
+    let id = created.body["id"].as_i64().unwrap();
+
+    let list = app.call(Method::GET, PROFILES, Some(&read_key), None).await;
+    assert_eq!(list.status, StatusCode::OK);
+    let found = list
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == id)
+        .expect("created profile listed")
+        .clone();
+    schema.assert_valid("QualityProfileResource", &found);
+    assert_eq!(found["language"]["id"], 1);
+    assert_eq!(found["cutoffFormatScore"], 10000);
+    let scored = found["formatItems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["format"] == format_id)
+        .unwrap();
+    assert_eq!(scored["score"], 100);
+
+    let mut changed = recyclarr_profile("Recyclarr 1080p", 0, format_id);
+    changed["id"] = json!(id);
+    let updated = app
+        .call(
+            Method::PUT,
+            &format!("{PROFILES}/{id}"),
+            Some(&manage_key),
+            Some(changed.clone()),
+        )
+        .await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.body);
+    schema.assert_valid("QualityProfileResource", &updated.body);
+    assert_eq!(updated.body["cutoffFormatScore"], 0);
+
+    let missing = app
+        .call(
+            Method::PUT,
+            &format!("{PROFILES}/999999"),
+            Some(&manage_key),
+            Some(changed),
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+
+    let duplicate = app
+        .call(Method::POST, PROFILES, Some(&manage_key), Some(body))
+        .await;
+    assert_eq!(
+        duplicate.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        duplicate.body
+    );
+    let failures = duplicate.body.as_array().expect("validation array");
+    assert!(!failures.is_empty());
+    assert!(failures[0].get("errorCode").is_some());
 }

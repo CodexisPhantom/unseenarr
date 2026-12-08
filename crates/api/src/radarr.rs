@@ -4,7 +4,9 @@
 use arr_compat::radarr::dto::{
     LanguageResource, QualityProfileResource, RootFolderResource, SystemResource, TagResource,
 };
-use arr_compat::radarr::map::{self, ProfileView, RootFolderView, SystemView};
+use arr_compat::radarr::map::{
+    self, ProfileFormatScoreView, ProfileView, RootFolderView, SystemView,
+};
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, State};
@@ -137,24 +139,45 @@ async fn list_quality_profiles(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<QualityProfileResource>>, CompatError> {
     let profiles = db::profiles::list(&state.db).await.map_err(failed)?;
+    let ids: Vec<i32> = profiles.iter().map(|profile| profile.id).collect();
+    let mut scores = db::profiles::format_scores_for_profiles(&state.db, &ids)
+        .await
+        .map_err(failed)?;
     let resources = profiles
         .into_iter()
         .map(|model| {
-            let items: Vec<Item> = serde_json::from_value(model.items).map_err(failed)?;
-            Ok(map::quality_profile(&ProfileView {
-                id: model.id,
-                name: model.name,
-                upgrade_allowed: model.upgrade_allowed,
-                cutoff_quality_id: model.cutoff_quality_id,
-                items,
-                language: model.language,
-                min_format_score: model.min_format_score,
-                cutoff_format_score: model.cutoff_format_score,
-                min_upgrade_format_score: model.min_upgrade_format_score,
-            }))
+            let format_scores = scores.remove(&model.id).unwrap_or_default();
+            profile_resource(model, format_scores)
         })
         .collect::<Result<Vec<_>, CompatError>>()?;
     Ok(Json(resources))
+}
+
+/// A stored profile as Radarr's `QualityProfileResource`.
+pub(crate) fn profile_resource(
+    model: db::entities::quality_profiles::Model,
+    format_scores: Vec<db::profiles::ProfileFormatScore>,
+) -> Result<QualityProfileResource, CompatError> {
+    let items: Vec<Item> = serde_json::from_value(model.items).map_err(failed)?;
+    Ok(map::quality_profile(&ProfileView {
+        id: model.id,
+        name: model.name,
+        upgrade_allowed: model.upgrade_allowed,
+        cutoff_quality_id: model.cutoff_quality_id,
+        items,
+        language: model.language,
+        min_format_score: model.min_format_score,
+        cutoff_format_score: model.cutoff_format_score,
+        min_upgrade_format_score: model.min_upgrade_format_score,
+        format_scores: format_scores
+            .into_iter()
+            .map(|entry| ProfileFormatScoreView {
+                custom_format_id: entry.custom_format_id,
+                name: entry.name,
+                score: entry.score,
+            })
+            .collect(),
+    }))
 }
 
 async fn list_root_folders(

@@ -505,6 +505,7 @@ fn a_profile_with_a_group_has_every_field() {
         min_format_score: 0,
         cutoff_format_score: 10,
         min_upgrade_format_score: 1,
+        format_scores: Vec::new(),
     });
     assert_valid("QualityProfileResource", &profile);
     let mut with_format = profile;

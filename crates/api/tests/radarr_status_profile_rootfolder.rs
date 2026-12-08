@@ -486,7 +486,7 @@ async fn qualityprofile_lists_unseenarr_profiles_matches_schema_and_enforces_per
     assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
     assert_eq!(forbidden.body["requiredPermission"], "profiles:read");
 
-    // Writes are out of scope -> 501.
+    // Writes need `profiles:manage` -> 403 for a read-only key.
     let write_reply = app
         .send(
             req(Method::POST, "/radarr/api/v3/qualityprofile")
@@ -495,7 +495,8 @@ async fn qualityprofile_lists_unseenarr_profiles_matches_schema_and_enforces_per
                 .unwrap(),
         )
         .await;
-    assert_eq!(write_reply.status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(write_reply.status, StatusCode::FORBIDDEN);
+    assert_eq!(write_reply.body["requiredPermission"], "profiles:manage");
 
     // Seerr requests `/qualityProfile` (camelCase); compat router matches case-insensitively.
     let reply = app
