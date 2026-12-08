@@ -39,6 +39,12 @@ pub fn routes() -> CompatRouter {
         .require(
             Permission::ProfilesRead,
             Method::GET,
+            "/customformat/schema",
+            custom_format_schema,
+        )
+        .require(
+            Permission::ProfilesRead,
+            Method::GET,
             "/customformat/{id}",
             get_custom_format,
         )
@@ -101,6 +107,11 @@ pub fn routes() -> CompatRouter {
 fn failed(error: impl std::fmt::Display) -> CompatError {
     tracing::error!(%error, "radarr compat custom formats");
     CompatError::internal()
+}
+
+async fn custom_format_schema()
+-> Json<Vec<arr_compat::radarr::dto::CustomFormatSpecificationSchema>> {
+    Json(map::custom_format_schema())
 }
 
 fn format_error(error: CustomFormatError, attempted_name: &str) -> CompatError {

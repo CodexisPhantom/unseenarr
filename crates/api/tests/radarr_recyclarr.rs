@@ -885,6 +885,7 @@ async fn every_route_requires_its_permission() {
     let key = app.create_key(&cookie, &[]).await;
     let cases = [
         (Method::GET, "/customformat", "profiles:read"),
+        (Method::GET, "/customformat/schema", "profiles:read"),
         (Method::GET, "/customformat/1", "profiles:read"),
         (Method::POST, "/customformat", "profiles:manage"),
         (Method::PUT, "/customformat/1", "profiles:manage"),

@@ -207,13 +207,13 @@ Endpoint list taken from Recyclarr's source (`recyclarr/recyclarr`, `src/Recycla
 | `DELETE /customformat/{id}` | M11 | `profiles:manage` |
 | `GET /qualitydefinition` | M11 | `profiles:read` |
 | `PUT /qualitydefinition/update` | M11 | `profiles:manage` |
-| `GET /customformat/schema` | Not implemented (501) | |
+| `GET /customformat/schema` | M11 | `profiles:read` |
 | `GET/PUT /config/mediamanagement`, `GET/PUT /config/naming` | Not implemented (501) | |
 
 Notes:
 
 - Recyclarr's version check reads only `version` from `GET /system/status`. It needs Radarr 5.9.0.9049 or later for the higher quality-definition limits (2000/1999); `system/status` reports the pinned 7.0.3.10918, so those limits apply.
-- `GET /customformat/schema` is declared in Recyclarr's client but the custom format sync never calls it; the 501 fallback answers it.
+- `GET /customformat/schema` returns the supported specification implementations and field definitions from `arr-compat` for Recyclarr's custom format sync.
 - `config/mediamanagement` and `config/naming` belong to Recyclarr's separate media-management and naming sync features. A sync of custom formats, quality profiles and quality definitions never calls them, so they keep the 501 fallback.
 - `DELETE /qualityprofile/{id}` and `PUT /qualitydefinition/{id}` exist in Radarr but Recyclarr does not call them; they are not implemented.
 - Custom format specifications keep their Radarr metadata (through the native `extra` fields). A specification that cannot be parsed is returned with its readable name, implementation, negate, required and field name/value pairs instead of being dropped.

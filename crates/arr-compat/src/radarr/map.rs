@@ -287,6 +287,53 @@ pub fn custom_format(view: &CustomFormatView) -> CustomFormatResource {
     }
 }
 
+/// Schema metadata Recyclarr uses to construct custom format specifications.
+pub fn custom_format_schema() -> Vec<CustomFormatSpecificationSchema> {
+    const SPECS: [(&str, &str); 10] = [
+        ("ReleaseTitle", "Release Title"),
+        ("ReleaseGroup", "Release Group"),
+        ("Edition", "Edition"),
+        ("Language", "Language"),
+        ("Source", "Source"),
+        ("Resolution", "Resolution"),
+        ("QualityModifier", "Quality Modifier"),
+        ("Size", "Size"),
+        ("IndexerFlag", "Indexer Flag"),
+        ("Year", "Year"),
+    ];
+    SPECS
+        .iter()
+        .map(|(implementation, name)| CustomFormatSpecificationSchema {
+            implementation: (*implementation).to_owned(),
+            implementation_name: (*name).to_owned(),
+            info_link: "https://wiki.servarr.com/radarr/settings#custom-formats-2".to_owned(),
+            fields: match *implementation {
+                "ReleaseTitle" | "ReleaseGroup" | "Edition" => vec![Field {
+                    name: "value".to_owned(),
+                    label: "Regular Expression".to_owned(),
+                    kind: "textbox".to_owned(),
+                    ..Default::default()
+                }],
+                "Size" | "Year" => ["min", "max"]
+                    .iter()
+                    .map(|name| Field {
+                        name: (*name).to_owned(),
+                        kind: "number".to_owned(),
+                        unit: if *implementation == "Size" { "GB" } else { "" }.to_owned(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                _ => vec![Field {
+                    name: "value".to_owned(),
+                    kind: "select".to_owned(),
+                    ..Default::default()
+                }],
+            },
+            ..Default::default()
+        })
+        .collect()
+}
+
 // --------------------------------------------------------- quality definitions
 
 /// A stored quality definition.
