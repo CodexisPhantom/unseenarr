@@ -2,15 +2,18 @@
 //!
 //! Key sets and JSON types reconstructed field-for-field from the upstream
 //! Radarr `develop` payload classes in
-//! `src/NzbDrone.Core/Notifications/Webhook/` (`WebhookGrabPayload.cs`,
-//! `WebhookDownloadPayload.cs`, `WebhookMovieFile.cs`, `WebhookMovie.cs`,
-//! `WebhookRelease.cs`, `WebhookCustomFormatInfo.cs`,
-//! `WebhookDeletedFile.cs`, `WebhookMediaInfo.cs`, `WebhookImage.cs`,
-//! `WebhookLanguage.cs`, `WebhookRemoteMovie.cs`). Upstream publishes no JSON
-//! fixtures for these payloads; the Grab values in the contract test follow
-//! the shape of the real capture in Radarr issue #10029, and the Test bodies
-//! use the `BuildTestPayload` constants. There is no `Upgrade` event type:
-//! an upgrade is a `Download` with `isUpgrade: true` and `deletedFiles` set.
+//! `src/NzbDrone.Core/Notifications/Webhook/` (`WebhookPayload.cs`,
+//! `WebhookGrabPayload.cs`, `WebhookImportPayload.cs`, `WebhookMovie.cs`,
+//! `WebhookMovieFile.cs`, `WebhookMovieFileMediaInfo.cs`,
+//! `WebhookRelease.cs`, `WebhookGrabbedRelease.cs`,
+//! `WebhookCustomFormatInfo.cs`, `WebhookImage.cs`, `WebhookRemoteMovie.cs`;
+//! the Test body is `WebhookBase.BuildTestPayload`). Upstream publishes no
+//! JSON fixtures for these payloads; the Grab values in the contract test
+//! follow the shape of the real capture in Radarr issue #10029, and the Test
+//! body uses the `BuildTestPayload` constants. There is no `Upgrade` event
+//! type: an upgrade is a `Download` with `isUpgrade: true` and
+//! `deletedFiles` set. The Test payload upstream is a Grab payload with only
+//! movie, remoteMovie and release set.
 
 use serde::Serialize;
 

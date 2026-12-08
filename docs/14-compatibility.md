@@ -205,24 +205,48 @@ payload, and `discord` keeps the one-line text.
 
 Key sets and JSON types were reconstructed field-for-field from the
 upstream Radarr/Sonarr `develop` payload classes in
-`src/NzbDrone.Core/Notifications/Webhook/` (`WebhookGrabPayload.cs`,
-`WebhookDownloadPayload.cs`, `WebhookMovie.cs`, `WebhookSeries.cs`,
-`WebhookEpisode.cs`, `WebhookMovieFile.cs`, `WebhookEpisodeFile.cs`,
-`WebhookRelease.cs`, `WebhookCustomFormatInfo.cs`, `WebhookDeletedFile.cs`,
-`WebhookMediaInfo.cs` and the image/language/remote variants). Upstream
-publishes no JSON fixtures for these payloads: the Grab values in
-`fixtures/radarr/webhook-*.json` and `fixtures/sonarr/webhook-*.json`
-follow the shape of the real capture in Radarr issue #10029, and the Test
-bodies use the `BuildTestPayload` constants. The contract test
-`crates/arr-compat/tests/webhook.rs` pins the shapes.
+`src/NzbDrone.Core/Notifications/Webhook/` (`WebhookPayload.cs`,
+`WebhookGrabPayload.cs`, `WebhookImportPayload.cs`, `WebhookMovie.cs`,
+`WebhookSeries.cs`, `WebhookEpisode.cs`, `WebhookMovieFile.cs` and
+`WebhookEpisodeFile.cs` with their media-info variants, `WebhookRelease.cs`,
+`WebhookGrabbedRelease.cs`, `WebhookCustomFormatInfo.cs`, `WebhookImage.cs`
+and the remote variants). Upstream publishes no JSON fixtures for these
+payloads: the Grab values in `fixtures/radarr/webhook-*.json` and
+`fixtures/sonarr/webhook-*.json` follow the shape of the real capture in
+Radarr issue #10029, and the Test bodies use the `BuildTestPayload`
+constants. The contract test `crates/arr-compat/tests/webhook.rs` pins the
+shapes.
+
+A second pass compared every payload class with the builders. All
+top-level keys of `Grab` and `Download` match, and so do the nested
+objects: `movie` (13 keys) and `series` (17), `remoteMovie`, `episodes`,
+`release` (10 keys for both apps), the import `release` (Radarr
+`WebhookGrabbedRelease`; Sonarr adds `releaseType`), `movieFile` and
+`episodeFile`, `deletedFiles` entries (the file shape plus
+`recycleBinPath`), `customFormatInfo`, `image` (`coverType`, `url`,
+`remoteUrl`), language (`id`, `name`) and `mediaInfo` (the nine keys).
+`eventType` is a string enum (`Grab`, `Download`, `Test`).
 
 Unverified or defaulted upstream details, kept visible until a capture
-confirms them: `deletedFiles` is sent as `null` (not absent) when the
-import is not an upgrade, and upstream has no `Upgrade` event type, so an
-upgrade is always a `Download` with `isUpgrade: true`;
-`downloadClientType` only special-cases `qbittorrent` to `qBittorrent`
-and `sabnzbd` to `SABnzbd`; `releaseGroup`, `languages`,
-`indexerFlags` and custom format names default to empty (not stored);
+confirms them: the webhook serializer is outside the payload classes, so
+null handling and enum conversion cannot be read off them.
+- Null versus absent: Unseenarr sends `deletedFiles` as `null` (not absent)
+  when the import is not an upgrade, and `null` for unset `downloadClient`,
+  `downloadClientType`, `downloadId`, `filePath` and `airDateUtc`.
+- Upstream `BuildTestPayload` returns a Grab payload with only some fields
+  set (Radarr: `movie`, `remoteMovie`, `release`; Sonarr: `series`,
+  `episodes`), so its unset download-client and custom-format properties
+  are null. Unseenarr's Test body carries only the fields upstream sets.
+- Enum fields: `eventType` is forced to PascalCase by an attribute on the
+  enum; `coverType`, series `type` and `releaseType` inherit the global
+  converter (upstream's API wire names are `poster`, `standard`,
+  `singleEpisode`). Unseenarr sends `coverType` and `type` as those strings
+  but `releaseType` as the enum's integer (1 for `singleEpisode`).
+- `dateAdded` and `airDateUtc` are upstream `DateTime` values; Unseenarr
+  sends the stored timestamp string.
+- `downloadClientType` only special-cases `qbittorrent` to `qBittorrent`
+  and `sabnzbd` to `SABnzbd`; `releaseGroup`, `languages`,
+  `indexerFlags` and custom format names default to empty (not stored);
 `mediaInfo` defaults (`0`, `""`, `[]`) until the file is probed, and
 `height`/`width` are always `0` (not probed). Live payloads also default
 what is not loaded: movie `genres` send `[]`, Sonarr `tags` are always `[]`

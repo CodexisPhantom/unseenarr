@@ -2,14 +2,17 @@
 //!
 //! Key sets and JSON types reconstructed field-for-field from the upstream
 //! Sonarr `develop` payload classes in
-//! `src/NzbDrone.Core/Notifications/Webhook/` (`WebhookGrabPayload.cs`,
-//! `WebhookDownloadPayload.cs`, `WebhookEpisodeFile.cs`,
-//! `WebhookSeries.cs`, `WebhookEpisode.cs`, `WebhookRelease.cs`,
-//! `WebhookCustomFormatInfo.cs`, `WebhookDeletedFile.cs`,
-//! `WebhookMediaInfo.cs`, `WebhookImage.cs`, `WebhookLanguage.cs`).
+//! `src/NzbDrone.Core/Notifications/Webhook/` (`WebhookPayload.cs`,
+//! `WebhookGrabPayload.cs`, `WebhookImportPayload.cs`, `WebhookSeries.cs`,
+//! `WebhookEpisode.cs`, `WebhookEpisodeFile.cs`,
+//! `WebhookEpisodeFileMediaInfo.cs`, `WebhookRelease.cs`,
+//! `WebhookGrabbedRelease.cs`, `WebhookCustomFormatInfo.cs`,
+//! `WebhookImage.cs`; the Test body is `WebhookBase.BuildTestPayload`).
 //! Upstream publishes no JSON fixtures for these payloads, and the Test body
 //! uses the `BuildTestPayload` constants. There is no `Upgrade` event type:
 //! an upgrade is a `Download` with `isUpgrade: true` and `deletedFiles` set.
+//! The Test payload upstream is a Grab payload with only series and episodes
+//! set.
 
 use serde::Serialize;
 
