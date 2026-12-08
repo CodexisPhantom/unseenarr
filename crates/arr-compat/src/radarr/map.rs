@@ -240,11 +240,38 @@ pub fn custom_format(view: &CustomFormatView) -> CustomFormatResource {
                             .unwrap_or_default()
                             .to_owned()
                     };
+                    let flag = |key: &str| {
+                        spec.get(key)
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or_default()
+                    };
                     let (name, implementation) = (text("name"), text("implementation"));
+                    let (negate, required) = (flag("negate"), flag("required"));
+                    let fields: Vec<Field> = spec
+                        .get("fields")
+                        .and_then(serde_json::Value::as_array)
+                        .map(|entries| {
+                            entries
+                                .iter()
+                                .map(|entry| Field {
+                                    name: entry
+                                        .get("name")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                    value: entry.get("value").cloned(),
+                                    ..Default::default()
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     serde_json::from_value(spec).unwrap_or_else(|_| {
                         CustomFormatSpecificationSchema {
                             name,
                             implementation,
+                            negate,
+                            required,
+                            fields,
                             ..Default::default()
                         }
                     })
@@ -1077,10 +1104,26 @@ mod tests {
             name: "bad".to_owned(),
             include_custom_format_when_renaming: false,
             specifications: serde_json::json!([
-                { "name": "keep", "implementation": "SourceSpecification", "negate": "oops" }
+                {
+                    "name": "keep",
+                    "implementation": "SourceSpecification",
+                    "negate": true,
+                    "required": true,
+                    "infoLink": 5,
+                    "fields": [{ "name": "value", "value": 3 }, { "value": "x" }]
+                }
             ]),
         });
         assert_eq!(kept.specifications[0].name, "keep");
+        assert!(kept.specifications[0].negate);
+        assert!(kept.specifications[0].required);
+        assert_eq!(kept.specifications[0].fields.len(), 2);
+        assert_eq!(kept.specifications[0].fields[0].name, "value");
+        assert_eq!(
+            kept.specifications[0].fields[0].value,
+            Some(serde_json::json!(3))
+        );
+        assert_eq!(kept.specifications[0].fields[1].name, "");
         assert_eq!(kept.specifications[0].implementation, "SourceSpecification");
     }
 

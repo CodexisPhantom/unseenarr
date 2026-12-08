@@ -833,3 +833,154 @@ async fn qualitydefinition_update_applies_sizes_and_enforces_permission() {
     assert!(reply.body.is_array(), "{}", reply.body);
     assert!(reply.body[0]["errorMessage"].is_string());
 }
+
+#[tokio::test]
+async fn every_route_requires_its_permission() {
+    let app = App::new().await;
+    let cookie = app.member("none@example.com", &[]).await;
+    let key = app.create_key(&cookie, &[]).await;
+    let cases = [
+        (Method::GET, "/customformat", "profiles:read"),
+        (Method::GET, "/customformat/1", "profiles:read"),
+        (Method::POST, "/customformat", "profiles:manage"),
+        (Method::PUT, "/customformat/1", "profiles:manage"),
+        (Method::DELETE, "/customformat/1", "profiles:manage"),
+        (Method::GET, "/language", "profiles:read"),
+        (Method::GET, "/qualityprofile/schema", "profiles:read"),
+        (Method::GET, "/qualityprofile/1", "profiles:read"),
+        (Method::POST, "/qualityprofile", "profiles:manage"),
+        (Method::PUT, "/qualityprofile/1", "profiles:manage"),
+        (Method::GET, "/qualitydefinition", "profiles:read"),
+        (Method::PUT, "/qualitydefinition/update", "profiles:manage"),
+    ];
+    for (method, path, expected) in cases {
+        let body = (method != Method::GET && method != Method::DELETE).then(|| json!({}));
+        let reply = app
+            .call(
+                method.clone(),
+                &format!("/radarr/api/v3{path}"),
+                Some(&key),
+                body,
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{method} {path}");
+        assert_eq!(
+            reply.body["requiredPermission"], expected,
+            "{method} {path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn customformat_flags_survive_get_and_noop_put_and_bad_input_is_400() {
+    let app = App::new().await;
+    let cookie = app
+        .member("manage@example.com", &["profiles:read", "profiles:manage"])
+        .await;
+    let key = app
+        .create_key(&cookie, &["profiles:read", "profiles:manage"])
+        .await;
+    let body = json!({
+        "name": "flags",
+        "includeCustomFormatWhenRenaming": true,
+        "specifications": [{
+            "name": "x265",
+            "implementation": "ReleaseTitleSpecification",
+            "negate": true,
+            "required": true,
+            "fields": [{ "name": "value", "value": "(?i)x265" }],
+        }],
+    });
+    let created = app.call(Method::POST, BASE, Some(&key), Some(body)).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.body["id"].as_i64().unwrap();
+    let path = format!("{BASE}/{id}");
+
+    let check = |value: &Value| {
+        assert_eq!(value["includeCustomFormatWhenRenaming"], true);
+        assert_eq!(value["specifications"][0]["negate"], true);
+        assert_eq!(value["specifications"][0]["required"], true);
+    };
+    let got = app.call(Method::GET, &path, Some(&key), None).await;
+    assert_eq!(got.status, StatusCode::OK, "{}", got.body);
+    check(&got.body);
+
+    let put = app
+        .call(Method::PUT, &path, Some(&key), Some(got.body.clone()))
+        .await;
+    assert_eq!(put.status, StatusCode::OK, "{}", put.body);
+    check(&put.body);
+    let again = app.call(Method::GET, &path, Some(&key), None).await;
+    check(&again.body);
+
+    let missing = app
+        .call(Method::GET, &format!("{BASE}/999999"), Some(&key), None)
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+
+    let malformed = app
+        .send(
+            Request::post(BASE)
+                .header(header::HOST, HOST)
+                .header("X-Api-Key", key.as_str())
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{not json"))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(malformed.status, StatusCode::BAD_REQUEST);
+
+    let bad_id = app
+        .call(
+            Method::PUT,
+            &format!("{BASE}/abc"),
+            Some(&key),
+            Some(recyclarr_format("x", 1)),
+        )
+        .await;
+    assert_eq!(bad_id.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn qualityprofile_get_by_id_returns_profile_or_404() {
+    let app = App::new().await;
+    let schema = SchemaChecker::pinned();
+    let cookie = app
+        .member("manage@example.com", &["profiles:read", "profiles:manage"])
+        .await;
+    let key = app
+        .create_key(&cookie, &["profiles:read", "profiles:manage"])
+        .await;
+    let format = app
+        .call(
+            Method::POST,
+            BASE,
+            Some(&key),
+            Some(recyclarr_format("x265", 1080)),
+        )
+        .await;
+    let format_id = format.body["id"].as_i64().unwrap();
+    let created = app
+        .call(
+            Method::POST,
+            PROFILES,
+            Some(&key),
+            Some(recyclarr_profile("Single", 10000, format_id)),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.body["id"].as_i64().unwrap();
+
+    let got = app
+        .call(Method::GET, &format!("{PROFILES}/{id}"), Some(&key), None)
+        .await;
+    assert_eq!(got.status, StatusCode::OK, "{}", got.body);
+    schema.assert_valid("QualityProfileResource", &got.body);
+    assert_eq!(got.body["id"], id);
+    assert_eq!(got.body["name"], "Single");
+
+    let missing = app
+        .call(Method::GET, &format!("{PROFILES}/999999"), Some(&key), None)
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+}

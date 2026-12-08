@@ -37,10 +37,22 @@ pub fn routes() -> CompatRouter {
             list_custom_formats,
         )
         .require(
+            Permission::ProfilesRead,
+            Method::GET,
+            "/customformat/{id}",
+            get_custom_format,
+        )
+        .require(
             Permission::ProfilesManage,
             Method::POST,
             "/customformat",
             create_custom_format,
+        )
+        .require(
+            Permission::ProfilesRead,
+            Method::GET,
+            "/qualityprofile/{id}",
+            get_quality_profile,
         )
         .require(
             Permission::ProfilesManage,
@@ -168,6 +180,26 @@ async fn list_custom_formats(
 ) -> Result<Json<Vec<CustomFormatResource>>, CompatError> {
     let rows = db::custom_formats::list(&state.db).await.map_err(failed)?;
     Ok(Json(rows.iter().map(resource).collect()))
+}
+
+async fn get_custom_format(
+    State(state): State<AppState>,
+    path: Result<Path<i32>, PathRejection>,
+) -> Result<Json<CustomFormatResource>, CompatError> {
+    let Path(id) = path.map_err(|_| CompatError::bad_request("invalid custom format id"))?;
+    Ok(Json(resource(&load(&state, id).await?)))
+}
+
+async fn get_quality_profile(
+    State(state): State<AppState>,
+    path: Result<Path<i32>, PathRejection>,
+) -> Result<Json<QualityProfileResource>, CompatError> {
+    let Path(id) = path.map_err(|_| CompatError::bad_request("invalid quality profile id"))?;
+    let model = db::profiles::find(&state.db, id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(CompatError::not_found)?;
+    Ok(Json(profile_response(&state, model).await?))
 }
 
 async fn create_custom_format(
@@ -360,19 +392,47 @@ async fn update_quality_profile(
 ) -> Result<Json<QualityProfileResource>, CompatError> {
     let Path(id) = path.map_err(|_| CompatError::bad_request("invalid quality profile id"))?;
     let Json(body) = body.map_err(|error| CompatError::bad_request(error.body_text()))?;
-    db::profiles::find(&state.db, id)
+    let existing = db::profiles::find(&state.db, id)
         .await
         .map_err(failed)?
         .ok_or_else(CompatError::not_found)?;
+    let before = profile_response(&state, existing).await?;
     let values = profile_values(&body)?;
     let updated = db::profiles::update(&state.db, id, values)
         .await
         .map_err(profile_error)?;
+    let after = profile_response(&state, updated).await?;
+    let changed = Changes::new()
+        .field("name", &before.name, &after.name)
+        .field(
+            "upgradeAllowed",
+            before.upgrade_allowed,
+            after.upgrade_allowed,
+        )
+        .field("cutoff", before.cutoff, after.cutoff)
+        .field("items", &before.items, &after.items)
+        .field("language", &before.language, &after.language)
+        .field(
+            "minFormatScore",
+            before.min_format_score,
+            after.min_format_score,
+        )
+        .field(
+            "cutoffFormatScore",
+            before.cutoff_format_score,
+            after.cutoff_format_score,
+        )
+        .field(
+            "minUpgradeFormatScore",
+            before.min_upgrade_format_score,
+            after.min_upgrade_format_score,
+        )
+        .field("formatItems", &before.format_items, &after.format_items);
     let event = Event::new("quality_profile.updated")
         .target("quality_profile", id)
-        .data(json!({ "name": updated.name }));
+        .data(changed.into_data());
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
-    Ok(Json(profile_response(&state, updated).await?))
+    Ok(Json(after))
 }
 
 async fn list_quality_definitions(
