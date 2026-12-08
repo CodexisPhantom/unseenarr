@@ -185,6 +185,93 @@ pub fn language_code(language: &Language) -> Option<String> {
     }
 }
 
+/// Every language `GET /language` lists, by id: the known languages plus
+/// `Unknown`, `Any` and `Original`.
+pub fn language_resources() -> Vec<LanguageResource> {
+    let mut all: Vec<(i32, &str)> = LANGUAGES.iter().map(|(_, id, name)| (*id, *name)).collect();
+    all.extend([(-2, "Original"), (-1, "Any"), (0, "Unknown")]);
+    all.sort_by_key(|(id, _)| *id);
+    all.into_iter()
+        .map(|(id, name)| LanguageResource {
+            id,
+            name: name.to_owned(),
+            name_lower: name.to_lowercase(),
+        })
+        .collect()
+}
+
+// ----------------------------------------------------------- custom formats
+
+/// A stored custom format.
+#[derive(Debug, Clone)]
+pub struct CustomFormatView {
+    pub id: i32,
+    pub name: String,
+    pub include_custom_format_when_renaming: bool,
+    /// JSON array of Radarr-shaped specifications.
+    pub specifications: serde_json::Value,
+}
+
+/// The custom format as Radarr serves it. A specification that does not
+/// parse becomes an empty one; a legacy `fields` object map becomes the
+/// `[{name, value}]` array.
+pub fn custom_format(view: &CustomFormatView) -> CustomFormatResource {
+    let specifications = view
+        .specifications
+        .as_array()
+        .map(|specs| {
+            specs
+                .iter()
+                .cloned()
+                .map(|mut spec| {
+                    if let Some(fields) = spec.get_mut("fields")
+                        && let Some(map) = fields.as_object()
+                    {
+                        *fields = map
+                            .iter()
+                            .map(
+                                |(name, value)| serde_json::json!({ "name": name, "value": value }),
+                            )
+                            .collect();
+                    }
+                    serde_json::from_value(spec).unwrap_or_default()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    CustomFormatResource {
+        id: view.id,
+        name: view.name.clone(),
+        include_custom_format_when_renaming: Some(view.include_custom_format_when_renaming),
+        specifications,
+    }
+}
+
+// --------------------------------------------------------- quality definitions
+
+/// A stored quality definition.
+#[derive(Debug, Clone)]
+pub struct QualityDefinitionView {
+    pub quality_id: i32,
+    pub title: String,
+    pub weight: i32,
+    pub min_size: f64,
+    pub preferred_size: Option<f64>,
+    pub max_size: Option<f64>,
+}
+
+pub fn quality_definition(view: &QualityDefinitionView) -> QualityDefinitionResource {
+    QualityDefinitionResource {
+        id: view.quality_id,
+        quality: quality(view.quality_id),
+        title: view.title.clone(),
+        weight: view.weight,
+        min_size: Some(view.min_size),
+        max_size: view.max_size,
+        preferred_size: view.preferred_size,
+    }
+}
+
 // ------------------------------------------------------------------- movies
 
 /// The release window a movie must reach before Radarr searches for it.
@@ -897,6 +984,83 @@ pub fn system(view: &SystemView) -> SystemResource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn language_resources_are_unique_and_lowercased() {
+        let all = language_resources();
+        let mut ids: Vec<i32> = all.iter().map(|l| l.id).collect();
+        ids.dedup();
+        assert_eq!(ids.len(), all.len());
+        assert!(all.windows(2).all(|pair| pair[0].id < pair[1].id));
+        assert!(all.iter().any(|l| l.id == 1 && l.name == "English"));
+        assert!(all.iter().any(|l| l.id == -2 && l.name == "Original"));
+        assert!(all.iter().all(|l| l.name_lower == l.name.to_lowercase()));
+    }
+
+    #[test]
+    fn custom_format_maps_recorded_format() {
+        let recorded: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../../fixtures/radarr/customformat.json"
+        ))
+        .unwrap();
+        let first = &recorded[0];
+        let resource = custom_format(&CustomFormatView {
+            id: first["id"].as_i64().unwrap() as i32,
+            name: first["name"].as_str().unwrap().to_owned(),
+            include_custom_format_when_renaming: first["includeCustomFormatWhenRenaming"]
+                .as_bool()
+                .unwrap(),
+            specifications: first["specifications"].clone(),
+        });
+        assert_eq!(resource.name, "x265 (HD)");
+        assert_eq!(
+            resource.specifications[0].implementation,
+            "ReleaseTitleSpecification"
+        );
+        assert_eq!(resource.specifications[0].fields[0].name, "value");
+    }
+
+    #[test]
+    fn custom_format_accepts_legacy_field_map_and_bad_specs() {
+        let resource = custom_format(&CustomFormatView {
+            id: 2,
+            name: "legacy".to_owned(),
+            include_custom_format_when_renaming: true,
+            specifications: serde_json::json!([
+                { "name": "a", "implementation": "SourceSpecification", "fields": { "value": 7 } },
+                { "name": 5 }
+            ]),
+        });
+        assert_eq!(resource.specifications[0].fields[0].name, "value");
+        assert_eq!(
+            resource.specifications[0].fields[0].value,
+            Some(serde_json::json!(7))
+        );
+        assert_eq!(resource.specifications[1], Default::default());
+    }
+
+    #[test]
+    fn quality_definition_maps_recorded_entry() {
+        let recorded: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../../fixtures/radarr/qualitydefinition.json"
+        ))
+        .unwrap();
+        let first = &recorded[0];
+        let resource = quality_definition(&QualityDefinitionView {
+            quality_id: first["quality"]["id"].as_i64().unwrap() as i32,
+            title: first["title"].as_str().unwrap().to_owned(),
+            weight: first["weight"].as_i64().unwrap() as i32,
+            min_size: first["minSize"].as_f64().unwrap(),
+            preferred_size: first["preferredSize"].as_f64(),
+            max_size: first["maxSize"].as_f64(),
+        });
+        assert_eq!(resource.quality.name, "Unknown");
+        assert_eq!(resource.title, "Unknown");
+        assert_eq!(resource.weight, 1);
+        assert_eq!(resource.min_size, Some(0.0));
+        assert_eq!(resource.max_size, Some(100.0));
+        assert_eq!(resource.preferred_size, Some(95.0));
+    }
 
     fn view() -> MovieView {
         MovieView {

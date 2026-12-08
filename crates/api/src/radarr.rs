@@ -2,7 +2,7 @@
 //! (docs/14-compatibility.md, section D).
 
 use arr_compat::radarr::dto::{
-    QualityProfileResource, RootFolderResource, SystemResource, TagResource,
+    LanguageResource, QualityProfileResource, RootFolderResource, SystemResource, TagResource,
 };
 use arr_compat::radarr::map::{self, ProfileView, RootFolderView, SystemView};
 use axum::Json;
@@ -41,6 +41,12 @@ pub fn routes() -> CompatRouter {
             Method::GET,
             "/qualityprofile",
             list_quality_profiles,
+        )
+        .require(
+            Permission::ProfilesRead,
+            Method::GET,
+            "/language",
+            list_languages,
         )
         .require(
             Permission::SettingsRead,
@@ -120,6 +126,10 @@ async fn system_status(State(state): State<AppState>) -> Json<SystemResource> {
         resource.url_base = format!("{}{}", state.base_path, arr_compat::radarr::URL_BASE);
     }
     Json(resource)
+}
+
+async fn list_languages() -> Json<Vec<LanguageResource>> {
+    Json(map::language_resources())
 }
 
 async fn list_quality_profiles(
