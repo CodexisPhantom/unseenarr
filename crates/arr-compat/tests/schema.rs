@@ -759,3 +759,47 @@ fn recorded_fixtures_match_the_pinned_schema_and_deserialize() {
         }
     }
 }
+
+#[test]
+fn custom_format_schema_matches_recorded_contract() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../fixtures/radarr/customformat-schema.json"
+    ))
+    .unwrap();
+    let schema = serde_json::to_value(map::custom_format_schema()).unwrap();
+    let release_title = schema
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["implementation"] == "ReleaseTitle")
+        .unwrap();
+    let language = schema
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["implementation"] == "Language")
+        .unwrap();
+    assert_eq!(release_title["implementationName"], "Release Title");
+    assert_eq!(release_title["fields"][0]["type"], "textbox");
+    assert_eq!(
+        language["fields"][0]["selectOptions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        map::language_resources().len()
+    );
+    for value in [
+        "id",
+        "name",
+        "implementation",
+        "implementationName",
+        "infoLink",
+        "negate",
+        "required",
+        "fields",
+        "presets",
+    ] {
+        assert!(fixture[0].get(value).is_some(), "fixture missing {value}");
+        assert!(release_title.get(value).is_some(), "schema missing {value}");
+    }
+}

@@ -323,6 +323,68 @@ pub fn custom_format_schema() -> Vec<CustomFormatSpecificationSchema> {
                         ..Default::default()
                     })
                     .collect(),
+                "Language" => vec![
+                    Field {
+                        name: "value".to_owned(),
+                        kind: "select".to_owned(),
+                        select_options: language_resources()
+                            .into_iter()
+                            .map(|language| SelectOption {
+                                value: language.id,
+                                name: language.name,
+                                ..Default::default()
+                            })
+                            .collect(),
+                        ..Default::default()
+                    },
+                    Field {
+                        name: "exceptLanguage".to_owned(),
+                        label: "Exclude Language".to_owned(),
+                        kind: "checkbox".to_owned(),
+                        ..Default::default()
+                    },
+                ],
+                "Source" => option_field(&[
+                    (0, "UNKNOWN"),
+                    (1, "CAM"),
+                    (2, "TELESYNC"),
+                    (3, "TELECINE"),
+                    (4, "WORKPRINT"),
+                    (5, "DVD"),
+                    (6, "TV"),
+                    (7, "WEBDL"),
+                    (8, "WEBRIP"),
+                    (9, "BLURAY"),
+                ]),
+                "QualityModifier" => option_field(&[
+                    (0, "NONE"),
+                    (1, "REGIONAL"),
+                    (2, "SCREENER"),
+                    (3, "RAWHD"),
+                    (4, "BRDISK"),
+                    (5, "REMUX"),
+                ]),
+                "Resolution" => option_field(&[
+                    (480, "480p"),
+                    (576, "576p"),
+                    (720, "720p"),
+                    (1080, "1080p"),
+                    (2160, "2160p"),
+                ]),
+                "IndexerFlag" => option_field(&[
+                    (1, "G_Freeleech"),
+                    (2, "G_Halfleech"),
+                    (4, "G_DoubleUpload"),
+                    (8, "PTP_Golden"),
+                    (16, "PTP_Approved"),
+                    (32, "G_Internal"),
+                    (64, "AHD_Internal"),
+                    (128, "G_Scene"),
+                    (256, "G_Freeleech75"),
+                    (512, "G_Freeleech25"),
+                    (1024, "AHD_UserRelease"),
+                    (2048, "Nuked"),
+                ]),
                 _ => vec![Field {
                     name: "value".to_owned(),
                     kind: "select".to_owned(),
@@ -332,6 +394,24 @@ pub fn custom_format_schema() -> Vec<CustomFormatSpecificationSchema> {
             ..Default::default()
         })
         .collect()
+}
+
+fn option_field(options: &[(i32, &str)]) -> Vec<Field> {
+    vec![Field {
+        name: "value".to_owned(),
+        kind: "select".to_owned(),
+        select_options: options
+            .iter()
+            .enumerate()
+            .map(|(order, (value, name))| SelectOption {
+                value: *value,
+                name: (*name).to_owned(),
+                order: order as i32,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }]
 }
 
 // --------------------------------------------------------- quality definitions

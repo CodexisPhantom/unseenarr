@@ -917,6 +917,36 @@ async fn every_route_requires_its_permission() {
 }
 
 #[tokio::test]
+async fn customformat_schema_requires_profiles_read_and_returns_specifications() {
+    let app = App::new().await;
+    let unauthorized = app
+        .call(
+            Method::GET,
+            "/radarr/api/v3/customformat/schema",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(unauthorized.status, StatusCode::UNAUTHORIZED);
+    let cookie = app.member("schema@example.com", &["profiles:read"]).await;
+    let key = app.create_key(&cookie, &["profiles:read"]).await;
+    let reply = app
+        .call(
+            Method::GET,
+            "/radarr/api/v3/customformat/schema",
+            Some(&key),
+            None,
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert!(reply.body.as_array().is_some_and(|specs| {
+        specs
+            .iter()
+            .any(|spec| spec["implementation"] == "ReleaseTitle")
+    }));
+}
+
+#[tokio::test]
 async fn customformat_flags_survive_get_and_noop_put_and_bad_input_is_400() {
     let app = App::new().await;
     let cookie = app
@@ -1210,6 +1240,12 @@ async fn sync_pass(app: &App, key: &str) -> (Vec<String>, Value) {
         .expect("English language")["id"]
         .clone();
 
+    let custom_format_schema = get_ok(app, "/radarr/api/v3/customformat/schema", key).await;
+    assert!(
+        custom_format_schema
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+    );
     let formats = get_ok(app, BASE, key).await;
     let desired_format = replay_format();
     match formats
