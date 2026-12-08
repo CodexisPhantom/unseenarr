@@ -984,3 +984,308 @@ async fn qualityprofile_get_by_id_returns_profile_or_404() {
         .await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
 }
+
+// The replay below emulates the decisions Recyclarr makes in one sync of
+// custom formats, quality profiles and quality definitions. It is not a real
+// Recyclarr run; it checks that a second pass finds nothing left to write.
+const LANGUAGES: &str = "/radarr/api/v3/language";
+const STATUS: &str = "/radarr/api/v3/system/status";
+const REPLAY_FORMAT: &str = "Recyclarr Replay";
+const REPLAY_PROFILE: &str = "Recyclarr Replay 1080p";
+const UNLIMITED_MAX: f64 = 2000.0;
+const UNLIMITED_PREFERRED: f64 = 1999.0;
+
+fn replay_format() -> Value {
+    json!({
+        "name": REPLAY_FORMAT,
+        "includeCustomFormatWhenRenaming": true,
+        "specifications": [
+            {
+                "name": "Title",
+                "implementation": "ReleaseTitleSpecification",
+                "negate": false,
+                "required": true,
+                "fields": [{ "name": "value", "value": "replay" }],
+            },
+            {
+                "name": "1080p",
+                "implementation": "ResolutionSpecification",
+                "negate": false,
+                "required": true,
+                "fields": [{ "name": "value", "value": 1080 }],
+            },
+        ],
+    })
+}
+
+fn fields_by_name(spec: &Value) -> Vec<(String, Value)> {
+    let mut fields: Vec<(String, Value)> = spec["fields"]
+        .as_array()
+        .map(|fields| {
+            fields
+                .iter()
+                .map(|field| {
+                    (
+                        field["name"].as_str().unwrap_or("").to_owned(),
+                        field["value"].clone(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    fields.sort_by(|a, b| a.0.cmp(&b.0));
+    fields
+}
+
+fn custom_format_equivalent(server: &Value, desired: &Value) -> bool {
+    if server["name"] != desired["name"]
+        || server["includeCustomFormatWhenRenaming"] != desired["includeCustomFormatWhenRenaming"]
+    {
+        return false;
+    }
+    let server_specs = server["specifications"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let desired_specs = desired["specifications"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    server_specs.len() == desired_specs.len()
+        && desired_specs.iter().all(|want| {
+            server_specs.iter().any(|have| {
+                have["name"] == want["name"]
+                    && have["implementation"] == want["implementation"]
+                    && have["negate"] == want["negate"]
+                    && have["required"] == want["required"]
+                    && fields_by_name(have) == fields_by_name(want)
+            })
+        })
+}
+
+fn profile_equivalent(server: &Value, desired: &Value) -> bool {
+    let scores = |profile: &Value| -> Vec<(i64, i64)> {
+        let mut scores: Vec<(i64, i64)> = profile["formatItems"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| {
+                        (
+                            item["format"].as_i64().unwrap(),
+                            item["score"].as_i64().unwrap(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        scores.sort_unstable();
+        scores
+    };
+    let allowed = |profile: &Value| -> Vec<(i64, bool)> {
+        let mut allowed: Vec<(i64, bool)> = profile["items"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| {
+                        let id = item["quality"]["id"]
+                            .as_i64()
+                            .or_else(|| item["id"].as_i64())
+                            .unwrap();
+                        (id, item["allowed"].as_bool().unwrap())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        allowed.sort_unstable();
+        allowed
+    };
+    [
+        "name",
+        "upgradeAllowed",
+        "cutoff",
+        "minFormatScore",
+        "cutoffFormatScore",
+        "minUpgradeFormatScore",
+    ]
+    .iter()
+    .all(|key| server[*key] == desired[*key])
+        && server["language"]["id"] == desired["language"]["id"]
+        && scores(server) == scores(desired)
+        && allowed(server) == allowed(desired)
+}
+
+fn size_differs(server: &Value, wanted: f64, limit: Option<f64>) -> bool {
+    match (server.as_f64(), limit) {
+        (None, Some(_)) => true,
+        (Some(value), Some(limit)) if value >= limit => true,
+        (Some(value), _) => (value - wanted).abs() > f64::EPSILON,
+        (None, None) => true,
+    }
+}
+
+fn definitions_changed(server: &[Value]) -> Vec<i64> {
+    server
+        .iter()
+        .filter(|entry| entry["quality"]["id"] == 7)
+        .filter(|entry| {
+            size_differs(&entry["minSize"], 5.5, None)
+                || size_differs(&entry["maxSize"], 30.5, Some(UNLIMITED_MAX))
+                || size_differs(&entry["preferredSize"], 20.5, Some(UNLIMITED_PREFERRED))
+        })
+        .map(|entry| entry["quality"]["id"].as_i64().unwrap())
+        .collect()
+}
+
+async fn get_ok(app: &App, uri: &str, key: &str) -> Value {
+    let reply = app.call(Method::GET, uri, Some(key), None).await;
+    assert_eq!(reply.status, StatusCode::OK, "GET {uri}: {}", reply.body);
+    reply.body
+}
+
+async fn write_ok(app: &App, method: Method, uri: &str, key: &str, body: Value) -> Value {
+    let reply = app.call(method.clone(), uri, Some(key), Some(body)).await;
+    assert!(reply.status.is_success(), "{method} {uri}: {}", reply.body);
+    reply.body
+}
+
+/// One emulated Recyclarr pass: returns the writes it made and the state read
+/// back afterwards.
+async fn sync_pass(app: &App, key: &str) -> (Vec<String>, Value) {
+    let mut writes = Vec::new();
+
+    get_ok(app, STATUS, key).await;
+    let languages = get_ok(app, LANGUAGES, key).await;
+    let english = languages
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|language| language["name"] == "English")
+        .expect("English language")["id"]
+        .clone();
+
+    let formats = get_ok(app, BASE, key).await;
+    let desired_format = replay_format();
+    match formats
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == REPLAY_FORMAT)
+    {
+        None => {
+            write_ok(app, Method::POST, BASE, key, desired_format).await;
+            writes.push("POST customformat".to_owned());
+        }
+        Some(server) if !custom_format_equivalent(server, &desired_format) => {
+            let mut body = desired_format;
+            body["id"] = server["id"].clone();
+            let uri = format!("{BASE}/{}", server["id"]);
+            write_ok(app, Method::PUT, &uri, key, body).await;
+            writes.push("PUT customformat".to_owned());
+        }
+        Some(_) => {}
+    }
+    let formats = get_ok(app, BASE, key).await;
+    let format_id = formats
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == REPLAY_FORMAT)
+        .expect("replay format")["id"]
+        .clone();
+
+    let profiles = get_ok(app, PROFILES, key).await;
+    let mut desired = get_ok(app, &format!("{PROFILES}/schema"), key).await;
+    desired["name"] = json!(REPLAY_PROFILE);
+    desired["upgradeAllowed"] = json!(true);
+    desired["cutoff"] = json!(7);
+    for item in desired["items"].as_array_mut().unwrap() {
+        if item["quality"]["id"] == 7 {
+            item["allowed"] = json!(true);
+        }
+    }
+    desired["language"] = json!({ "id": english, "name": "English" });
+    desired["minFormatScore"] = json!(0);
+    desired["cutoffFormatScore"] = json!(100);
+    desired["minUpgradeFormatScore"] = json!(1);
+    for item in desired["formatItems"].as_array_mut().unwrap() {
+        item["score"] = json!(if item["format"] == format_id { 50 } else { 0 });
+    }
+    match profiles
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == REPLAY_PROFILE)
+    {
+        None => {
+            write_ok(app, Method::POST, PROFILES, key, desired).await;
+            writes.push("POST qualityprofile".to_owned());
+        }
+        Some(server) if !profile_equivalent(server, &desired) => {
+            desired["id"] = server["id"].clone();
+            let uri = format!("{PROFILES}/{}", server["id"]);
+            write_ok(app, Method::PUT, &uri, key, desired).await;
+            writes.push("PUT qualityprofile".to_owned());
+        }
+        Some(_) => {}
+    }
+
+    let definitions = get_ok(app, DEFINITIONS, key).await;
+    let server_items = definitions.as_array().unwrap().clone();
+    let changed = definitions_changed(&server_items);
+    if !changed.is_empty() {
+        let body: Vec<Value> = server_items
+            .into_iter()
+            .map(|mut entry| {
+                if changed.contains(&entry["quality"]["id"].as_i64().unwrap()) {
+                    entry["minSize"] = json!(5.5);
+                    entry["maxSize"] = json!(30.5);
+                    entry["preferredSize"] = json!(20.5);
+                }
+                entry
+            })
+            .collect();
+        write_ok(
+            app,
+            Method::PUT,
+            &format!("{DEFINITIONS}/update"),
+            key,
+            json!(body),
+        )
+        .await;
+        writes.push("PUT qualitydefinition/update".to_owned());
+    }
+
+    let snapshot = json!({
+        "customFormats": get_ok(app, BASE, key).await,
+        "profiles": get_ok(app, PROFILES, key).await,
+        "definitions": get_ok(app, DEFINITIONS, key).await,
+    });
+    (writes, snapshot)
+}
+
+#[tokio::test]
+async fn recyclarr_sync_sequence_is_idempotent() {
+    let app = App::new().await;
+    // `system/status` needs `settings:read`, so the key carries it as well.
+    let permissions = ["profiles:read", "profiles:manage", "settings:read"];
+    let cookie = app.member("sync@example.com", &permissions).await;
+    let key = app.create_key(&cookie, &permissions).await;
+
+    let (first_writes, first_snapshot) = sync_pass(&app, &key).await;
+    assert_eq!(
+        first_writes,
+        [
+            "POST customformat",
+            "POST qualityprofile",
+            "PUT qualitydefinition/update"
+        ]
+    );
+    let (second_writes, second_snapshot) = sync_pass(&app, &key).await;
+    assert!(
+        second_writes.is_empty(),
+        "second pass wrote {second_writes:?}"
+    );
+    assert_eq!(second_snapshot, first_snapshot);
+}
