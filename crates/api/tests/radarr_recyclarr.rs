@@ -1,0 +1,484 @@
+//! Integration tests for the Radarr v3 `/customformat` compatibility routes
+//! used by Recyclarr (issue #135, docs/14-compatibility.md section D).
+
+use std::path::PathBuf;
+
+use api::{AppState, router};
+use arr_compat::radarr::RADARR_VERSION;
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{Method, Request, StatusCode, header};
+use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
+use db::entities::{role_permissions, roles, user_roles};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+const HOST: &str = "unseenarr.test";
+const ORIGIN: &str = "http://unseenarr.test";
+const PASSWORD: &str = "correct horse";
+const BASE: &str = "/radarr/api/v3/customformat";
+
+struct Reply {
+    status: StatusCode,
+    cookies: Vec<String>,
+    body: Value,
+}
+
+impl Reply {
+    fn session_pair(&self) -> String {
+        self.cookies
+            .iter()
+            .find(|cookie| cookie.contains("session_token="))
+            .expect("a session cookie")
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned()
+    }
+}
+
+struct App {
+    router: Router,
+    state: AppState,
+    owner: String,
+    _dir: TempDir,
+}
+
+impl App {
+    async fn new() -> Self {
+        let (db, dir) = db::testing::temp_db().await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        let router = router(state.clone());
+        let mut app = Self {
+            router,
+            state,
+            owner: String::new(),
+            _dir: dir,
+        };
+        let setup_path = format!("{}/api/v1/setup", app.state.base_path);
+        let setup = json!({
+            "name": "Owner",
+            "email": "owner@example.com",
+            "password": PASSWORD,
+        });
+        let reply = app
+            .send(
+                Request::post(&setup_path)
+                    .header(header::HOST, HOST)
+                    .header(header::ORIGIN, ORIGIN)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(setup.to_string()))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+        app.owner = reply.session_pair();
+        app
+    }
+
+    async fn send(&self, request: Request<Body>) -> Reply {
+        let response = self.router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let cookies = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|value| value.to_str().unwrap().to_owned())
+            .collect();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        Reply {
+            status,
+            cookies,
+            body,
+        }
+    }
+
+    async fn member(&self, email: &str, permissions: &[&str]) -> String {
+        self.state.policy.admit_next_signup();
+        let body = json!({ "name": "Member", "email": email, "password": PASSWORD });
+        let reply = self
+            .send(
+                Request::post(format!("{}/api/auth/sign-up/email", self.state.base_path))
+                    .header(header::HOST, HOST)
+                    .header(header::ORIGIN, ORIGIN)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let user_id = reply.body["user"]["id"].as_str().unwrap().to_owned();
+        let cookie = reply.session_pair();
+
+        let role = roles::ActiveModel {
+            name: Set(format!("Role of {email}")),
+            is_owner: Set(false),
+            created_at: Set(db::now()),
+            updated_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap();
+        for permission in permissions {
+            role_permissions::ActiveModel {
+                role_id: Set(role.id),
+                permission: Set((*permission).into()),
+            }
+            .insert(&self.state.db)
+            .await
+            .unwrap();
+        }
+        user_roles::ActiveModel {
+            user_id: Set(user_id),
+            role_id: Set(role.id),
+            all_libraries: Set(true),
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap();
+
+        cookie
+    }
+
+    async fn create_key(&self, cookie: &str, permissions: &[&str]) -> String {
+        let body = json!({ "name": "Recyclarr", "permissions": permissions });
+        let reply = self
+            .send(
+                Request::post(format!("{}/api/v1/me/api-keys", self.state.base_path))
+                    .header(header::HOST, HOST)
+                    .header(header::COOKIE, cookie)
+                    .header(header::ORIGIN, ORIGIN)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+        reply.body["key"].as_str().unwrap().to_owned()
+    }
+
+    async fn call(
+        &self,
+        method: Method,
+        uri: &str,
+        key: Option<&str>,
+        body: Option<Value>,
+    ) -> Reply {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, HOST);
+        if let Some(key) = key {
+            builder = builder.header("X-Api-Key", key);
+        }
+        let request = match body {
+            Some(body) => builder
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+            None => builder.body(Body::empty()).unwrap(),
+        };
+        self.send(request).await
+    }
+}
+
+struct SchemaChecker {
+    document: Value,
+}
+
+impl SchemaChecker {
+    fn pinned() -> Self {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/radarr")
+            .join(format!("openapi-{RADARR_VERSION}.json"));
+        let text = std::fs::read_to_string(path).expect("pinned Radarr OpenAPI document");
+        let document: Value = serde_json::from_str(&text).expect("valid JSON");
+        Self { document }
+    }
+
+    fn schema(&self, name: &str) -> &Value {
+        &self.document["components"]["schemas"][name]
+    }
+
+    fn assert_valid(&self, name: &str, value: &Value) {
+        let mut problems = Vec::new();
+        assert!(
+            !self.schema(name).is_null(),
+            "pinned schema missing component {name}"
+        );
+        self.check(self.schema(name), value, name, &mut problems);
+        assert!(problems.is_empty(), "{name}: {problems:#?}");
+    }
+
+    fn check(&self, schema: &Value, value: &Value, path: &str, problems: &mut Vec<String>) {
+        if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+            let name = reference.rsplit('/').next().expect("ref name");
+            return self.check(self.schema(name), value, path, problems);
+        }
+        if value.is_null() {
+            if schema["nullable"] != true {
+                problems.push(format!("{path}: null where schema is not nullable"));
+            }
+            return;
+        }
+        if let Some(allowed) = schema.get("enum").and_then(Value::as_array) {
+            if !allowed.contains(value) {
+                problems.push(format!("{path}: {value} is not one of {allowed:?}"));
+            }
+            return;
+        }
+        let kind = schema.get("type").and_then(Value::as_str);
+        let format = schema.get("format").and_then(Value::as_str);
+        let fits = match kind {
+            None => true,
+            Some("string") => value.is_string(),
+            Some("boolean") => value.is_boolean(),
+            Some("number") => value.is_number(),
+            Some("integer") => match format {
+                Some("int32") => value
+                    .as_i64()
+                    .is_some_and(|number| i32::try_from(number).is_ok()),
+                _ => value.is_i64() || value.is_u64(),
+            },
+            Some("array") => value.is_array(),
+            Some("object") => value.is_object(),
+            Some(other) => panic!("{path}: unexpected schema type {other}"),
+        };
+        if !fits {
+            problems.push(format!(
+                "{path}: {value} does not match {kind:?} {format:?}"
+            ));
+            return;
+        }
+        match (kind, value) {
+            (Some("array"), Value::Array(items)) => {
+                for (index, item) in items.iter().enumerate() {
+                    self.check(
+                        &schema["items"],
+                        item,
+                        &format!("{path}[{index}]"),
+                        problems,
+                    );
+                }
+            }
+            (Some("object"), Value::Object(map)) => {
+                let properties = schema["properties"]
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                for (key, sub) in &properties {
+                    match map.get(key) {
+                        None => problems.push(format!("{path}.{key}: missing")),
+                        Some(inner) => self.check(sub, inner, &format!("{path}.{key}"), problems),
+                    }
+                }
+                if schema["additionalProperties"] == false {
+                    for key in map.keys().filter(|key| !properties.contains_key(*key)) {
+                        problems.push(format!("{path}.{key}: not in schema"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn recyclarr_format(name: &str, resolution: i64) -> Value {
+    json!({
+        "name": name,
+        "includeCustomFormatWhenRenaming": false,
+        "specifications": [
+            {
+                "name": "x265",
+                "implementation": "ReleaseTitleSpecification",
+                "negate": false,
+                "required": true,
+                "fields": [{ "name": "value", "value": "(?i)x265" }],
+            },
+            {
+                "name": "1080p",
+                "implementation": "ResolutionSpecification",
+                "negate": false,
+                "required": false,
+                "fields": [{ "name": "value", "value": resolution }],
+            },
+        ],
+    })
+}
+
+#[tokio::test]
+async fn customformat_crud_round_trips_matches_schema_and_enforces_permission() {
+    let app = App::new().await;
+    let schema = SchemaChecker::pinned();
+    let read_cookie = app.member("read@example.com", &["profiles:read"]).await;
+    let read_key = app.create_key(&read_cookie, &["profiles:read"]).await;
+    let settings_cookie = app.member("settings@example.com", &["settings:read"]).await;
+    let settings_key = app.create_key(&settings_cookie, &["settings:read"]).await;
+    let manage_cookie = app
+        .member("manage@example.com", &["profiles:read", "profiles:manage"])
+        .await;
+    let manage_key = app
+        .create_key(&manage_cookie, &["profiles:read", "profiles:manage"])
+        .await;
+
+    let anonymous = app.call(Method::GET, BASE, None, None).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+
+    let wrong = app.call(Method::GET, BASE, Some(&settings_key), None).await;
+    assert_eq!(wrong.status, StatusCode::FORBIDDEN);
+    assert_eq!(wrong.body["requiredPermission"], "profiles:read");
+
+    let read_only = app
+        .call(
+            Method::POST,
+            BASE,
+            Some(&read_key),
+            Some(recyclarr_format("x265", 1080)),
+        )
+        .await;
+    assert_eq!(read_only.status, StatusCode::FORBIDDEN);
+    assert_eq!(read_only.body["requiredPermission"], "profiles:manage");
+
+    let created = app
+        .call(
+            Method::POST,
+            BASE,
+            Some(&manage_key),
+            Some(recyclarr_format("x265", 1080)),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    schema.assert_valid("CustomFormatResource", &created.body);
+    let id = created.body["id"].as_i64().unwrap();
+    assert!(id > 0);
+    assert_eq!(created.body["name"], "x265");
+
+    let list = app.call(Method::GET, BASE, Some(&read_key), None).await;
+    assert_eq!(list.status, StatusCode::OK);
+    let entries = list.body.as_array().unwrap();
+    for entry in entries {
+        schema.assert_valid("CustomFormatResource", entry);
+    }
+    let found = entries.iter().find(|entry| entry["id"] == id).unwrap();
+    assert_eq!(found["name"], "x265");
+    let specs = found["specifications"].as_array().unwrap();
+    assert_eq!(specs.len(), 2);
+    assert_eq!(specs[0]["implementation"], "ReleaseTitleSpecification");
+    assert_eq!(specs[0]["fields"][0]["value"], "(?i)x265");
+    assert_eq!(specs[1]["fields"][0]["value"], 1080);
+
+    let mut renamed = recyclarr_format("x265 HD", 2160);
+    renamed["id"] = json!(id);
+    let updated = app
+        .call(
+            Method::PUT,
+            &format!("{BASE}/{id}"),
+            Some(&manage_key),
+            Some(renamed.clone()),
+        )
+        .await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.body);
+    schema.assert_valid("CustomFormatResource", &updated.body);
+    let list = app.call(Method::GET, BASE, Some(&read_key), None).await;
+    let found = list
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == id)
+        .unwrap()
+        .clone();
+    assert_eq!(found["name"], "x265 HD");
+    assert_eq!(found["specifications"][1]["fields"][0]["value"], 2160);
+
+    let missing = app
+        .call(
+            Method::PUT,
+            &format!("{BASE}/999999"),
+            Some(&manage_key),
+            Some(renamed),
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+
+    let duplicate = app
+        .call(
+            Method::POST,
+            BASE,
+            Some(&manage_key),
+            Some(recyclarr_format("x265 HD", 1080)),
+        )
+        .await;
+    assert_eq!(
+        duplicate.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        duplicate.body
+    );
+    let failures = duplicate.body.as_array().expect("validation array");
+    assert!(!failures.is_empty());
+    assert!(failures[0].get("severity").is_some());
+    assert!(failures[0].get("errorCode").is_some());
+
+    let deleted = app
+        .call(
+            Method::DELETE,
+            &format!("{BASE}/{id}"),
+            Some(&manage_key),
+            None,
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::OK);
+    let list = app.call(Method::GET, BASE, Some(&read_key), None).await;
+    assert!(
+        !list
+            .body
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["id"] == id)
+    );
+    let again = app
+        .call(
+            Method::DELETE,
+            &format!("{BASE}/{id}"),
+            Some(&manage_key),
+            None,
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn customformat_with_legacy_fields_map_is_read_back_as_radarr_fields() {
+    let app = App::new().await;
+    let cookie = app.member("read@example.com", &["profiles:read"]).await;
+    let key = app.create_key(&cookie, &["profiles:read"]).await;
+    db::custom_formats::create(
+        &app.state.db,
+        db::custom_formats::Values {
+            name: "legacy".to_owned(),
+            include_when_renaming: false,
+            specifications: json!([{
+                "name": "res",
+                "implementation": "ResolutionSpecification",
+                "negate": false,
+                "required": false,
+                "fields": { "value": 1080 },
+            }]),
+            trash_id: None,
+            trash_synced: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let list = app.call(Method::GET, BASE, Some(&key), None).await;
+    assert_eq!(list.status, StatusCode::OK);
+    let fields = &list.body[0]["specifications"][0]["fields"];
+    assert_eq!(fields[0]["name"], "value");
+    assert_eq!(fields[0]["value"], 1080);
+}

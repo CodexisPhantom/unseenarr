@@ -261,7 +261,7 @@ async fn load(state: &AppState, id: i32) -> Result<custom_formats::Model, Proble
         .ok_or_else(Problem::not_found)
 }
 
-fn validate_and_prepare(
+pub(crate) fn validate_and_prepare(
     name: String,
     include_when_renaming: bool,
     mut specifications: Vec<CustomFormatSpecification>,

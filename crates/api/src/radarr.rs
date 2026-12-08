@@ -17,8 +17,8 @@ use unseenarr_core::profile::Item;
 use crate::AppState;
 use crate::audit::{Actor, ClientIp, Event, record};
 use crate::compat::{ApiKeyCaller, CompatError, CompatRouter, ValidationFailure};
-use crate::radarr_movies;
 use crate::tags::{LabelError, validate_label};
+use crate::{radarr_movies, radarr_recyclarr};
 
 /// Mount prefix for the Radarr v3 compatibility router.
 pub const API_BASE: &str = "/radarr/api/v3";
@@ -98,6 +98,7 @@ pub fn routes() -> CompatRouter {
             "/tag/{id}",
             update_tag,
         )
+        .merge(radarr_recyclarr::routes())
 }
 
 fn failed(error: impl std::fmt::Display) -> CompatError {
