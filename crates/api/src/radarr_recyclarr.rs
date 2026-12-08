@@ -476,14 +476,16 @@ async fn update_quality_definitions(
     body: Result<Json<Vec<QualityDefinitionResource>>, JsonRejection>,
 ) -> Result<StatusCode, CompatError> {
     let Json(items) = body.map_err(|error| CompatError::bad_request(error.body_text()))?;
+    // Validate the whole request first: one invalid entry must not leave the
+    // earlier ones written.
+    let mut updates = Vec::with_capacity(items.len());
     for item in items {
         let quality_id = item.quality.id;
         let Some(current) = db::quality_definitions::find(&state.db, quality_id)
             .await
             .map_err(failed)?
         else {
-            tracing::warn!(quality_id, "radarr compat quality definition not found");
-            continue;
+            return Err(CompatError::not_found());
         };
         let title = match item.title.trim() {
             "" => current.title.clone(),
@@ -503,10 +505,19 @@ async fn update_quality_definitions(
         if let Err(error) = limits.validate() {
             return Err(CompatError::validation(error.field, error.message));
         }
-        let updated = db::quality_definitions::update(&state.db, quality_id, values)
-            .await
-            .map_err(failed)?
-            .ok_or_else(CompatError::not_found)?;
+        updates.push((quality_id, current, values));
+    }
+    let batch = updates
+        .iter()
+        .map(|(quality_id, _, values)| (*quality_id, values.clone()))
+        .collect();
+    let Some(applied) = db::quality_definitions::update_all(&state.db, batch)
+        .await
+        .map_err(failed)?
+    else {
+        return Err(CompatError::not_found());
+    };
+    for ((quality_id, current, _), updated) in updates.into_iter().zip(applied) {
         let changes = Changes::new()
             .field("title", &current.title, &updated.title)
             .field("minSize", current.min_size, updated.min_size)

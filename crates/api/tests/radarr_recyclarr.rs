@@ -835,6 +835,50 @@ async fn qualitydefinition_update_applies_sizes_and_enforces_permission() {
 }
 
 #[tokio::test]
+async fn qualitydefinition_update_validates_the_whole_request_before_writing() {
+    let app = App::new().await;
+    let manage_cookie = app
+        .member("manage@example.com", &["profiles:read", "profiles:manage"])
+        .await;
+    let manage_key = app
+        .create_key(&manage_cookie, &["profiles:read", "profiles:manage"])
+        .await;
+    let update = format!("{DEFINITIONS}/update");
+    let before = app
+        .call(Method::GET, DEFINITIONS, Some(&manage_key), None)
+        .await;
+    assert_eq!(before.status, StatusCode::OK);
+    let entries = before.body.as_array().unwrap();
+    let first_id = entries[0]["quality"]["id"].clone();
+    let second_id = entries[1]["quality"]["id"].clone();
+
+    let body = json!([{
+        "quality": { "id": first_id },
+        "minSize": 11.5,
+        "maxSize": 44.5,
+        "preferredSize": 22.5,
+    }, {
+        "quality": { "id": second_id },
+        "minSize": 10.5,
+        "maxSize": 5.0,
+        "preferredSize": 7.0,
+    }]);
+    let reply = app
+        .call(Method::PUT, &update, Some(&manage_key), Some(body))
+        .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+
+    let after = app
+        .call(Method::GET, DEFINITIONS, Some(&manage_key), None)
+        .await;
+    assert_eq!(after.status, StatusCode::OK);
+    assert_eq!(
+        after.body, before.body,
+        "a rejected batch must write nothing"
+    );
+}
+
+#[tokio::test]
 async fn every_route_requires_its_permission() {
     let app = App::new().await;
     let cookie = app.member("none@example.com", &[]).await;
