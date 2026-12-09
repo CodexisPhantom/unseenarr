@@ -4381,8 +4381,8 @@
             }
           }
         },
-        "x-owner-only": true,
-        "x-permission": "authenticated"
+        "x-permission": "authenticated",
+        "x-owner-only": true
       }
     },
     "/api/v1/permissions": {
@@ -6162,6 +6162,53 @@
           },
           "422": {
             "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      }
+    },
+    "/api/v1/settings/notifications/{id}/test": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Sends a `Test` payload to one target, queued like any other delivery.",
+        "operationId": "test_target",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Notification target id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The test was queued"
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such target",
             "content": {
               "application/json": {
                 "schema": {
@@ -10855,7 +10902,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "`webhook` or `discord`. Defaults to `webhook`."
+            "description": "`webhook`, `discord`, `radarr_webhook` or `sonarr_webhook`.\nDefaults to `webhook`."
           },
           "name": {
             "type": "string"
@@ -11115,7 +11162,7 @@
             "items": {
               "type": "string"
             },
-            "description": "`grabbed`, `imported` and `failed`."
+            "description": "`grabbed`, `imported` and `failed`. The `radarr_webhook` and\n`sonarr_webhook` kinds only send `grabbed` and `imported`."
           },
           "hasUrl": {
             "type": "boolean",
@@ -11127,7 +11174,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "`webhook` or `discord`."
+            "description": "`webhook`, `discord`, `radarr_webhook` or `sonarr_webhook`."
           },
           "name": {
             "type": "string"

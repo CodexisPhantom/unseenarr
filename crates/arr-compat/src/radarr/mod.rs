@@ -5,6 +5,7 @@
 pub mod client;
 pub mod dto;
 pub mod map;
+pub mod webhook;
 
 pub use client::{RadarrClient, RadarrError};
 
