@@ -97,6 +97,8 @@ fn movie_file_view() -> MovieFileView {
         languages: vec!["en".to_owned()],
         media_info: Some(radarr_media_info()),
         added_at: "2024-05-02T10:00:00Z".to_owned(),
+        custom_formats: Vec::new(),
+        custom_format_score: None,
     }
 }
 

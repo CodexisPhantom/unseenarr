@@ -402,6 +402,42 @@ async fn system_status_includes_subpath_in_url_base() {
 }
 
 #[tokio::test]
+async fn language_lists_radarr_languages_matches_schema_and_enforces_permission() {
+    let app = App::new().await;
+    let profiles_cookie = app.member("profiles@example.com", &["profiles:read"]).await;
+    let profiles_key = app.create_key(&profiles_cookie, &["profiles:read"]).await;
+    let settings_cookie = app.member("settings@example.com", &["settings:read"]).await;
+    let settings_key = app.create_key(&settings_cookie, &["settings:read"]).await;
+
+    let forbidden = app
+        .send(
+            req(Method::GET, "/radarr/api/v3/language")
+                .header("X-Api-Key", &settings_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
+    assert_eq!(forbidden.body["requiredPermission"], "profiles:read");
+
+    let reply = app
+        .send(
+            req(Method::GET, "/radarr/api/v3/language")
+                .header("X-Api-Key", &profiles_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let list = reply.body.as_array().expect("JSON array");
+    assert!(!list.is_empty());
+    let checker = SchemaChecker::pinned();
+    for entry in list {
+        checker.assert_valid("LanguageResource", entry);
+    }
+}
+
+#[tokio::test]
 async fn qualityprofile_lists_unseenarr_profiles_matches_schema_and_enforces_permission() {
     let app = App::new().await;
     let profiles_cookie = app.member("profiles@example.com", &["profiles:read"]).await;
@@ -450,7 +486,7 @@ async fn qualityprofile_lists_unseenarr_profiles_matches_schema_and_enforces_per
     assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
     assert_eq!(forbidden.body["requiredPermission"], "profiles:read");
 
-    // Writes are out of scope -> 501.
+    // Writes need `profiles:manage` -> 403 for a read-only key.
     let write_reply = app
         .send(
             req(Method::POST, "/radarr/api/v3/qualityprofile")
@@ -459,7 +495,8 @@ async fn qualityprofile_lists_unseenarr_profiles_matches_schema_and_enforces_per
                 .unwrap(),
         )
         .await;
-    assert_eq!(write_reply.status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(write_reply.status, StatusCode::FORBIDDEN);
+    assert_eq!(write_reply.body["requiredPermission"], "profiles:manage");
 
     // Seerr requests `/qualityProfile` (camelCase); compat router matches case-insensitively.
     let reply = app

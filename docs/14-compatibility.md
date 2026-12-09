@@ -25,8 +25,7 @@ agrees with Radarr on the table in
 [07-release-scoring.md](07-release-scoring.md).
 
 TRaSH guides: built in, V1 ([07-release-scoring.md](07-release-scoring.md)).
-Recyclarr: after V1 (M11). It needs compat write endpoints for custom
-formats, quality profiles and quality definitions.
+Recyclarr: M11. The endpoints are listed under "Recyclarr endpoints" in section D.
 
 ## C. Import from running instances
 
@@ -122,7 +121,7 @@ V1 client: Seerr. Endpoint list taken from Seerr's source,
 | `GET /queue` | V1 | Seerr download tracker | `queue:read` |
 | `GET /health`, `/diskspace`, `/calendar`, `/wanted/missing` | Later | Homarr, Homepage | to define |
 | `GET /history`, `/movie/lookup?term=<text>` | Later | Dashboards, other request tools | to define |
-| `GET/POST/PUT/DELETE /customformat`, `PUT /qualityprofile/{id}`, `GET/PUT /qualitydefinition` | M11 | Recyclarr | `profiles:read`, `profiles:manage` |
+| Recyclarr endpoints (custom formats, quality profiles, quality definitions) | M11 | Recyclarr | `profiles:read`, `profiles:manage` |
 | `/notification`, `/config/*`, `/indexer`, `/downloadclient` writes | Never | | |
 | `/sonarr/api/v3/*` | M8 | Seerr | See the Sonarr table below |
 
@@ -260,6 +259,41 @@ builders are wired for when TV downloads exist; today only `Test` works
 for the Sonarr kind, and a movie download for a Sonarr target is dropped
 with a warning.
 
+### Recyclarr endpoints (M11)
+
+Endpoint list taken from Recyclarr's source (`recyclarr/recyclarr`, `src/Recyclarr.Api.Radarr/`: `CustomFormatApi.cs`, `QualityProfileApi.cs`, `QualityDefinitionApi.cs`, `SettingsApi.cs`). Base `/radarr/api/v3`, same auth and rules as above.
+
+| Method and path | Status | Permission |
+|---|---|---|
+| `GET /system/status` | V1 | `settings:read` |
+| `GET /language` | M11 | `profiles:read` |
+| `GET /qualityprofile` | V1 | `profiles:read` |
+| `GET /qualityprofile/schema` | M11 | `profiles:read` |
+| `GET /qualityprofile/{id}` | M11 | `profiles:read` |
+| `POST /qualityprofile` | M11 | `profiles:manage` |
+| `PUT /qualityprofile/{id}` | M11 | `profiles:manage` |
+| `GET /customformat` | M11 | `profiles:read` |
+| `GET /customformat/{id}` | M11 | `profiles:read` |
+| `POST /customformat` | M11 | `profiles:manage` |
+| `PUT /customformat/{id}` | M11 | `profiles:manage` |
+| `DELETE /customformat/{id}` | M11 | `profiles:manage` |
+| `GET /qualitydefinition` | M11 | `profiles:read` |
+| `PUT /qualitydefinition/update` | M11 | `profiles:manage` |
+| `GET /customformat/schema` | M11 | `profiles:read` |
+| `GET/PUT /config/mediamanagement`, `GET/PUT /config/naming` | Not implemented (501) | |
+
+Notes:
+
+- Recyclarr's version check reads only `version` from `GET /system/status`. It needs Radarr 5.9.0.9049 or later for the higher quality-definition limits (2000/1999); `system/status` reports the pinned 7.0.3.10918, so those limits apply.
+- `GET /customformat/schema` returns the supported specification implementations and field definitions from `arr-compat` for Recyclarr's custom format sync.
+- `config/mediamanagement` and `config/naming` belong to Recyclarr's separate media-management and naming sync features. A sync of custom formats, quality profiles and quality definitions never calls them, so they keep the 501 fallback.
+- `DELETE /qualityprofile/{id}` and `PUT /qualitydefinition/{id}` exist in Radarr but Recyclarr does not call them; they are not implemented.
+- Custom format specifications keep their Radarr metadata (through the native `extra` fields). A specification that cannot be parsed is returned with its readable name, implementation, negate, required and field name/value pairs instead of being dropped.
+- Quality profile `formatItems` lists every custom format with this profile's score (zero when unassigned). `items` keep Radarr's order and quality ids; the member `allowed` flags of a group collapse to the group's flag because Unseenarr stores one flag per group.
+- Quality definitions use Radarr's top-level id and weight = position + 1; `quality.id` is Radarr's quality id. Sizes are MB per minute of runtime; `null` means no limit or no preference.
+- A movie file's `customFormats` are the formats that match its file name and metadata and `customFormatScore` is their sum in the movie's primary profile. The queue resource carries custom format data but the compat `/queue` route is not implemented yet.
+- A real Recyclarr run was not possible here (no .NET SDK; Docker exists but no live server and config to point it at). Idempotence is covered by `recyclarr_sync_sequence_is_idempotent` in `crates/api/tests/radarr_recyclarr.rs`, which replays the request sequence twice and asserts the second pass writes nothing.
+
 ## Field mapping: Radarr MovieResource
 
 | Radarr field | Unseenarr source |
@@ -334,12 +368,14 @@ are written with their M6 issues.
 - Ids differ from the imported instances.
 - A movie can have several profiles and files; the compat API shows the
   primary one.
-- Custom formats exist, but the compat API does not expose them until M11;
-  related fields return empty lists and zero scores until then.
+- Custom formats are exposed through the Recyclarr compat endpoints (M11); movie
+  resources still show no custom formats, only movie files do.
 - `POST /command` (`MoviesSearch`) returns `501` until the next wave; a
   completed download tracked by Seerr is picked up by its download tracker
   (`RefreshMonitoredDownloads`, `GET /queue`) instead.
-- `queue` records carry no custom format data until M11.
+- Commands other than the two listed return 501.
+- The compat `/queue` route is not implemented; the queue resource mapping
+  carries custom format data for when it is.
 - `PUT /movie` ignores `rootFolderPath`: the root folder is set once at add
   time (V1 limitation).
 - A duplicate `POST /movie` (TMDB id already in the library) returns a `400`

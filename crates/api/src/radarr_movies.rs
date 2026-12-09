@@ -5,10 +5,12 @@
 use std::collections::{BTreeSet, HashMap};
 
 use arr_compat::radarr::dto::{
-    LookupMovieResource, MediaInfoResource, MovieCollectionResource, MovieResource,
+    CustomFormatResource, LookupMovieResource, MediaInfoResource, MovieCollectionResource,
+    MovieResource,
 };
 use arr_compat::radarr::map::{
-    FileView, MapError, MovieRequest, MovieView, lookup_movie_resource, movie_resource,
+    self, CustomFormatView, FileView, MapError, MovieRequest, MovieView, lookup_movie_resource,
+    movie_resource,
 };
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
@@ -18,8 +20,13 @@ use db::entities::movie_files;
 use db::movies::Movie as StoredMovie;
 use serde::Deserialize;
 use serde_json::json;
+use unseenarr_core::custom_format::{
+    self, CustomFormat, ScoredFormat, Specification, code_language_ids, release_info_from_parsed,
+    release_language_ids,
+};
 use unseenarr_core::metadata::{LookupTerm, MetadataError, MovieDetails, parse_term};
 use unseenarr_core::permission::Permission;
+use unseenarr_core::release;
 
 use crate::AppState;
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
@@ -31,7 +38,65 @@ fn db_failed(error: impl std::fmt::Display) -> CompatError {
     CompatError::internal()
 }
 
-fn file_view(file: &movie_files::Model) -> FileView {
+/// The custom formats a stored file matches and its score, judged like a
+/// release named after the file.
+fn file_custom_formats(
+    file: &movie_files::Model,
+    movie_year: i32,
+    resources: &HashMap<String, CustomFormatResource>,
+    scored: &[ScoredFormat],
+) -> (Vec<CustomFormatResource>, Option<i32>) {
+    let name = file
+        .scene_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| {
+            file.relative_path
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(&file.relative_path)
+        });
+    let parsed = release::parse(name);
+    let stored_languages: Vec<String> = file
+        .languages
+        .as_ref()
+        .and_then(|value| serde_json::from_value::<Vec<String>>(value.clone()).ok())
+        .unwrap_or_default();
+    let language_ids = if stored_languages.is_empty() {
+        release_language_ids(&parsed.languages, None)
+    } else {
+        code_language_ids(&stored_languages, None)
+    };
+    let mut info = release_info_from_parsed(
+        name,
+        &parsed,
+        &language_ids,
+        file.size,
+        &[],
+        Some(movie_year),
+    );
+    if let Some(group) = file.release_group.as_deref() {
+        info.release_group = Some(group);
+    }
+    if let Some(edition) = file.edition.as_deref() {
+        info.edition = Some(edition);
+    }
+    let matched = custom_format::matching_formats(scored, &info)
+        .filter_map(|entry| resources.get(&entry.format.name).cloned())
+        .collect();
+    let score = custom_format::score_release(scored, &info);
+    (matched, Some(score))
+}
+
+fn file_view(
+    file: &movie_files::Model,
+    movie_year: i32,
+    resources: &HashMap<String, CustomFormatResource>,
+    scored: &[ScoredFormat],
+) -> FileView {
+    let (custom_formats, custom_format_score) =
+        file_custom_formats(file, movie_year, resources, scored);
     let languages = file
         .languages
         .as_ref()
@@ -52,7 +117,16 @@ fn file_view(file: &movie_files::Model) -> FileView {
         languages,
         media_info,
         added_at: file.added_at.clone(),
+        custom_formats,
+        custom_format_score,
     }
+}
+
+/// The custom formats of the movies' quality profiles: every format as its
+/// Radarr resource by name, and the scored formats per quality profile.
+struct ProfileFormats {
+    resources: HashMap<String, CustomFormatResource>,
+    scored: HashMap<i32, Vec<ScoredFormat>>,
 }
 
 fn build_movie_view(
@@ -60,6 +134,7 @@ fn build_movie_view(
     root_folders: &HashMap<i32, String>,
     collections: &HashMap<i32, MovieCollectionResource>,
     files: &HashMap<i32, movie_files::Model>,
+    formats: &ProfileFormats,
 ) -> MovieView {
     let model = &stored.model;
     let primary = stored
@@ -71,7 +146,13 @@ fn build_movie_view(
     let file = primary
         .and_then(|profile| profile.file_id)
         .and_then(|file_id| files.get(&file_id))
-        .map(file_view);
+        .map(|file| {
+            let scored = formats
+                .scored
+                .get(&quality_profile_id)
+                .map_or(&[][..], Vec::as_slice);
+            file_view(file, model.year, &formats.resources, scored)
+        });
     let root_folder_path = root_folders
         .get(&model.root_folder_id)
         .cloned()
@@ -152,10 +233,69 @@ async fn load_movie_views(
         })
         .collect();
 
+    let formats = load_profile_formats(state, movies).await?;
+
     Ok(movies
         .iter()
-        .map(|movie| build_movie_view(movie, &root_folder_map, &collection_map, &files))
+        .map(|movie| build_movie_view(movie, &root_folder_map, &collection_map, &files, &formats))
         .collect())
+}
+
+async fn load_profile_formats(
+    state: &AppState,
+    movies: &[StoredMovie],
+) -> Result<ProfileFormats, CompatError> {
+    let profile_ids: BTreeSet<i32> = movies
+        .iter()
+        .filter_map(|movie| {
+            movie
+                .profiles
+                .iter()
+                .find(|profile| profile.is_primary)
+                .or_else(|| movie.profiles.first())
+                .map(|profile| profile.quality_profile_id)
+        })
+        .collect();
+
+    let mut resources = HashMap::new();
+    let mut scored = HashMap::new();
+    for profile_id in profile_ids {
+        let entries = db::profiles::scored_custom_formats(&state.db, profile_id)
+            .await
+            .map_err(db_failed)?;
+        let mut formats = Vec::new();
+        for entry in entries {
+            let resource = map::custom_format(&CustomFormatView {
+                id: entry.custom_format.id,
+                name: entry.custom_format.name.clone(),
+                include_custom_format_when_renaming: entry.custom_format.include_when_renaming,
+                specifications: entry.custom_format.specifications.clone(),
+            });
+            resources.insert(entry.custom_format.name.clone(), resource);
+            let specifications: Vec<Specification> =
+                match serde_json::from_value(entry.custom_format.specifications) {
+                    Ok(specs) => specs,
+                    Err(error) => {
+                        tracing::warn!(
+                            custom_format_id = entry.custom_format.id,
+                            %error,
+                            "skipping custom format with unreadable specifications"
+                        );
+                        continue;
+                    }
+                };
+            formats.push(ScoredFormat {
+                format: CustomFormat {
+                    include_custom_format_when_renaming: entry.custom_format.include_when_renaming,
+                    name: entry.custom_format.name,
+                    specifications,
+                },
+                score: entry.score,
+            });
+        }
+        scored.insert(profile_id, formats);
+    }
+    Ok(ProfileFormats { resources, scored })
 }
 
 fn details_to_view(details: &MovieDetails) -> MovieView {
@@ -773,4 +913,77 @@ pub async fn delete_movie(
         return Err(CompatError::internal());
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scored(name: &str, pattern: &str, score: i32) -> ScoredFormat {
+        let specifications: Vec<Specification> = serde_json::from_value(serde_json::json!([{
+            "name": name,
+            "implementation": "ReleaseTitleSpecification",
+            "negate": false,
+            "required": false,
+            "fields": [{ "name": "value", "value": pattern }]
+        }]))
+        .unwrap();
+        ScoredFormat {
+            format: CustomFormat {
+                include_custom_format_when_renaming: false,
+                name: name.to_owned(),
+                specifications,
+            },
+            score,
+        }
+    }
+
+    fn resource(id: i32, name: &str) -> CustomFormatResource {
+        map::custom_format(&CustomFormatView {
+            id,
+            name: name.to_owned(),
+            include_custom_format_when_renaming: false,
+            specifications: serde_json::json!([]),
+        })
+    }
+
+    fn file() -> movie_files::Model {
+        movie_files::Model {
+            id: 1,
+            movie_id: 1,
+            relative_path: "folder/file.mkv".to_owned(),
+            size: 1_000,
+            quality_id: 7,
+            release_group: None,
+            edition: None,
+            scene_name: Some("Movie.2020.1080p.BluRay.x264-GROUP".to_owned()),
+            media_info: None,
+            languages: None,
+            movie_profile_id: None,
+            added_at: String::new(),
+        }
+    }
+
+    fn resources() -> HashMap<String, CustomFormatResource> {
+        HashMap::from([
+            ("x264".to_owned(), resource(1, "x264")),
+            ("x265".to_owned(), resource(2, "x265")),
+        ])
+    }
+
+    #[test]
+    fn matching_format_is_returned_with_its_score() {
+        let formats = [scored("x264", "x264", 10), scored("x265", "x265", 5)];
+        let (matched, score) = file_custom_formats(&file(), 2020, &resources(), &formats);
+        assert_eq!(matched, vec![resource(1, "x264")]);
+        assert_eq!(score, Some(10));
+    }
+
+    #[test]
+    fn no_matching_format_scores_zero() {
+        let formats = [scored("x265", "x265", 5)];
+        let (matched, score) = file_custom_formats(&file(), 2020, &resources(), &formats);
+        assert!(matched.is_empty());
+        assert_eq!(score, Some(0));
+    }
 }

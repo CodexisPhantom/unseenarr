@@ -2,7 +2,10 @@
 //! are seeded by a migration; there is one per Radarr quality and none is
 //! created or deleted afterwards.
 
-use sea_orm::{ActiveModelTrait, ConnectionTrait, DbErr, EntityTrait, QueryOrder, Set};
+use sea_orm::{
+    ActiveModelTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, QueryOrder, Set,
+    TransactionTrait,
+};
 
 use crate::entities::quality_definitions;
 
@@ -47,6 +50,24 @@ pub async fn update(
     row.preferred_size = Set(values.preferred_size);
     row.max_size = Set(values.max_size);
     row.update(db).await.map(Some)
+}
+
+/// Replaces the values of several definitions in one transaction: every row is
+/// written or none is. `None` when one of the ids has no row.
+pub async fn update_all(
+    db: &DatabaseConnection,
+    updates: Vec<(i32, Values)>,
+) -> Result<Option<Vec<quality_definitions::Model>>, DbErr> {
+    let txn = db.begin().await?;
+    let mut updated = Vec::with_capacity(updates.len());
+    for (quality_id, values) in updates {
+        let Some(row) = update(&txn, quality_id, values).await? else {
+            return Ok(None);
+        };
+        updated.push(row);
+    }
+    txn.commit().await?;
+    Ok(Some(updated))
 }
 
 #[cfg(test)]

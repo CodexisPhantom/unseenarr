@@ -36,6 +36,7 @@ mod quality_definitions;
 mod queue;
 pub mod radarr;
 mod radarr_movies;
+mod radarr_recyclarr;
 mod recycle_bin;
 mod releases;
 mod roles;

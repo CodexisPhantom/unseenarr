@@ -473,6 +473,8 @@ fn movie_file_view(file: &db::entities::movie_files::Model) -> FileView {
         languages,
         media_info,
         added_at: file.added_at.clone(),
+        custom_formats: Vec::new(),
+        custom_format_score: None,
     }
 }
 

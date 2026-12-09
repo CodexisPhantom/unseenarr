@@ -184,6 +184,40 @@ pub struct NewQualityProfile {
     format_scores: Vec<FormatScoreInput>,
 }
 
+impl NewQualityProfile {
+    /// A profile sent through the Radarr compatibility API.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_compat(
+        name: String,
+        upgrade_allowed: bool,
+        cutoff: i32,
+        items: Vec<Item>,
+        language: String,
+        min_format_score: i32,
+        cutoff_format_score: i32,
+        min_upgrade_format_score: i32,
+        format_scores: Vec<(i32, i32)>,
+    ) -> Self {
+        Self {
+            name,
+            upgrade_allowed,
+            cutoff,
+            items: items.into_iter().map(Into::into).collect(),
+            language,
+            min_format_score,
+            cutoff_format_score,
+            min_upgrade_format_score,
+            format_scores: format_scores
+                .into_iter()
+                .map(|(custom_format_id, score)| FormatScoreInput {
+                    custom_format_id,
+                    score,
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct QualityProfilePatch {
@@ -222,7 +256,7 @@ fn profile_error(error: ProfileError) -> Problem {
 }
 
 /// Checks the rules and turns the profile into what the database stores.
-fn checked(mut profile: NewQualityProfile) -> Result<Values, Problem> {
+pub(crate) fn checked(mut profile: NewQualityProfile) -> Result<Values, Problem> {
     profile.name = profile.name.trim().to_owned();
     let items: Vec<Item> = profile.items.into_iter().map(Into::into).collect();
     profile::validate(&Profile {

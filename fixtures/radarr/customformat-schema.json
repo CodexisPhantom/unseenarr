@@ -1,0 +1,4 @@
+[
+  {"id":0,"name":"","implementation":"ReleaseTitle","implementationName":"Release Title","infoLink":"https://wiki.servarr.com/radarr/settings#custom-formats-2","negate":false,"required":false,"fields":[{"name":"value","label":"Regular Expression","type":"textbox"}],"presets":[]},
+  {"id":0,"name":"","implementation":"Language","implementationName":"Language","infoLink":"https://wiki.servarr.com/radarr/settings#custom-formats-2","negate":false,"required":false,"fields":[{"name":"value","type":"select"},{"name":"exceptLanguage","label":"Exclude Language","type":"checkbox"}],"presets":[]}
+]
