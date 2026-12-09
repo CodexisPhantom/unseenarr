@@ -7,17 +7,23 @@ use std::collections::{BTreeSet, HashMap};
 use arr_compat::radarr::dto::{
     LookupMovieResource, MediaInfoResource, MovieCollectionResource, MovieResource,
 };
-use arr_compat::radarr::map::{FileView, MovieView, lookup_movie_resource, movie_resource};
+use arr_compat::radarr::map::{
+    FileView, MapError, MovieRequest, MovieView, lookup_movie_resource, movie_resource,
+};
 use axum::Json;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
-use axum::http::Method;
+use axum::http::{Method, StatusCode};
 use db::entities::movie_files;
 use db::movies::Movie as StoredMovie;
+use serde::Deserialize;
+use serde_json::json;
 use unseenarr_core::metadata::{LookupTerm, MetadataError, MovieDetails, parse_term};
 use unseenarr_core::permission::Permission;
 
 use crate::AppState;
-use crate::compat::{ApiKeyCaller, CompatError};
+use crate::audit::{Actor, Changes, ClientIp, Event, record};
+use crate::compat::{ApiKeyCaller, CompatError, ValidationFailure};
 use crate::tmdb;
 
 fn db_failed(error: impl std::fmt::Display) -> CompatError {
@@ -356,4 +362,415 @@ pub async fn lookup_movie(
             Err(CompatError::internal())
         }
     }
+}
+
+/// `POST /radarr/api/v3/movie`, `PUT /radarr/api/v3/movie` and
+/// `DELETE /radarr/api/v3/movie/{id}` (issue #78, docs/14-compatibility.md).
+/// Write logic mirrors the native `movies` handlers without sharing code, so
+/// native responses stay untouched.
+fn map_error(error: MapError) -> CompatError {
+    match error {
+        MapError::Missing(field) => CompatError::validation(field, format!("{field} is required")),
+        MapError::Invalid(field, why) => CompatError::validation(field, why),
+    }
+}
+
+fn duplicate_tmdb(tmdb_id: i32) -> CompatError {
+    CompatError::validation_errors(vec![
+        ValidationFailure::new("tmdbId", "A movie with this TMDB ID already exists")
+            .attempted_value(tmdb_id)
+            .error_code("MovieExistsValidator"),
+    ])
+}
+
+/// The library owning `root_folder_id`, or a scoped `404` when the folder is
+/// unknown to the key (ADR 0012, mirroring native handlers).
+async fn library_of_folder(
+    state: &AppState,
+    caller: &ApiKeyCaller,
+    permission: Permission,
+    root_folder_id: i32,
+) -> Result<i32, CompatError> {
+    let library_id = db::libraries::library_of_root_folder(&state.db, root_folder_id)
+        .await
+        .map_err(db_failed)?
+        .ok_or_else(CompatError::not_found)?;
+    if !caller.allows_in_library(permission, library_id) {
+        return Err(CompatError::not_found());
+    }
+    Ok(library_id)
+}
+
+/// The root folder at exactly `path`, with the key's write scope enforced. An
+/// unknown path is a Radarr `RootFolderValidator` validation error.
+async fn resolve_root_folder(
+    state: &AppState,
+    caller: &ApiKeyCaller,
+    path: &str,
+    permission: Permission,
+) -> Result<(db::entities::root_folders::Model, i32), CompatError> {
+    let folders = db::root_folders::list(&state.db).await.map_err(db_failed)?;
+    let folder = folders
+        .into_iter()
+        .find(|folder| folder.path == path)
+        .ok_or_else(|| {
+            CompatError::validation_errors(vec![
+                ValidationFailure::new("rootFolderPath", "Path does not exist")
+                    .attempted_value(path.to_owned())
+                    .error_code("RootFolderValidator"),
+            ])
+        })?;
+    let library_id = library_of_folder(state, caller, permission, folder.id).await?;
+    Ok((folder, library_id))
+}
+
+async fn check_tags_compat(state: &AppState, ids: &[i32]) -> Result<(), CompatError> {
+    for id in ids {
+        if db::tags::find(&state.db, *id)
+            .await
+            .map_err(db_failed)?
+            .is_none()
+        {
+            return Err(CompatError::validation(
+                "tags",
+                "must be ids of existing tags",
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn check_profile_compat(state: &AppState, id: i32) -> Result<(), CompatError> {
+    if db::profiles::find(&state.db, id)
+        .await
+        .map_err(db_failed)?
+        .is_none()
+    {
+        return Err(CompatError::validation(
+            "qualityProfileId",
+            "must be the id of an existing quality profile",
+        ));
+    }
+    Ok(())
+}
+
+async fn movie_resource_of(
+    state: &AppState,
+    stored: &StoredMovie,
+) -> Result<MovieResource, CompatError> {
+    let now = db::now();
+    let views = load_movie_views(state, std::slice::from_ref(stored)).await?;
+    let view = views.into_iter().next().ok_or_else(|| {
+        tracing::error!("radarr compat movie: stored movie vanished from view");
+        CompatError::internal()
+    })?;
+    Ok(movie_resource(&view, &now))
+}
+
+/// `POST /radarr/api/v3/movie`.
+pub async fn create_movie(
+    caller: ApiKeyCaller,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    body: Result<Json<MovieRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<MovieResource>), CompatError> {
+    let Json(request) = body.map_err(|error| CompatError::bad_request(error.body_text()))?;
+    let add = request.into_add().map_err(map_error)?;
+    let (folder, library_id) = resolve_root_folder(
+        &state,
+        &caller,
+        &add.root_folder_path,
+        Permission::LibraryAdd,
+    )
+    .await?;
+    check_profile_compat(&state, add.quality_profile_id).await?;
+    check_tags_compat(&state, &add.tags).await?;
+    if db::movies::find_movie_by_tmdb_id(&state.db, add.tmdb_id)
+        .await
+        .map_err(db_failed)?
+        .is_some()
+    {
+        return Err(duplicate_tmdb(add.tmdb_id));
+    }
+
+    let provider = crate::tmdb::client(&state).await.map_err(|problem| {
+        tracing::warn!(code = %problem.code, "radarr compat movie add: tmdb client unavailable");
+        CompatError::internal()
+    })?;
+    let details = match provider.details(add.tmdb_id).await {
+        Ok(details) => details,
+        Err(MetadataError::NotFound) => {
+            return Err(CompatError::validation("tmdbId", "is not a movie on TMDB"));
+        }
+        Err(error) => {
+            tracing::warn!(%error, tmdb_id = add.tmdb_id, "radarr compat movie add: tmdb failed");
+            return Err(CompatError::internal());
+        }
+    };
+    let metadata = db::movies::Metadata::from_details(&details).ok_or_else(|| {
+        CompatError::validation("tmdbId", "has no release date on TMDB yet, so no year")
+    })?;
+    let collection_name = details.collection.as_ref().map(|item| item.name.as_str());
+    let folder_name = crate::naming_settings::movie_folder(&state, &metadata, collection_name)
+        .await
+        .map_err(|problem| {
+            tracing::error!(code = %problem.code, "radarr compat movie add: folder naming failed");
+            CompatError::internal()
+        })?;
+    let collection_id = match &details.collection {
+        Some(reference) => Some(
+            db::collections::ensure(&state.db, provider.as_ref(), reference)
+                .await
+                .map_err(db_failed)?,
+        ),
+        None => None,
+    };
+    let created = db::movies::create(
+        &state.db,
+        db::movies::NewMovie {
+            metadata,
+            root_folder_id: folder.id,
+            folder_name,
+            monitored: add.monitored,
+            minimum_availability: add.minimum_availability.as_str().to_owned(),
+            collection_id,
+        },
+        &[add.quality_profile_id],
+        &add.tags,
+    )
+    .await
+    .map_err(|error| match error {
+        db::movies::MovieError::TmdbTaken => duplicate_tmdb(add.tmdb_id),
+        db::movies::MovieError::FolderTaken => CompatError::validation(
+            "folderName",
+            "Another movie in this root folder has the same folder name",
+        ),
+        db::movies::MovieError::Db(error) => db_failed(error),
+        _ => {
+            tracing::error!("radarr compat movie add: unexpected create error");
+            CompatError::internal()
+        }
+    })?;
+
+    let event = Event::new("movie.created")
+        .target("movie", created.model.id)
+        .data(json!({ "title": created.model.title, "tmdbId": created.model.tmdb_id }));
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    state.publish_movie_changed_in_library(created.model.id, library_id);
+    if add.search_for_movie && created.model.monitored {
+        if caller.has(Permission::SearchRun) {
+            let state = state.clone();
+            let created = created.clone();
+            tokio::spawn(async move {
+                if let Err(problem) = crate::missing_search::search_movie(&state, &created).await {
+                    tracing::warn!(
+                        movie_id = created.model.id,
+                        detail = %problem.title,
+                        "search on add failed"
+                    );
+                }
+            });
+        } else {
+            tracing::warn!(
+                movie_id = created.model.id,
+                "radarr compat movie add: search skipped, key lacks `search:run`"
+            );
+        }
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        Json(movie_resource_of(&state, &created).await?),
+    ))
+}
+
+/// `PUT /radarr/api/v3/movie` (the id travels in the body, no `/{id}`).
+pub async fn update_movie(
+    caller: ApiKeyCaller,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    body: Result<Json<MovieRequest>, JsonRejection>,
+) -> Result<Json<MovieResource>, CompatError> {
+    let Json(request) = body.map_err(|error| CompatError::bad_request(error.body_text()))?;
+    let update = request.into_update().map_err(map_error)?;
+    let stored = db::movies::find(&state.db, update.id)
+        .await
+        .map_err(db_failed)?
+        .ok_or_else(CompatError::not_found)?;
+    let library_id = library_of_folder(
+        &state,
+        &caller,
+        Permission::LibraryEdit,
+        stored.model.root_folder_id,
+    )
+    .await?;
+    let before_monitored = stored.model.monitored;
+    let before_availability = stored.model.minimum_availability.clone();
+    let before_tags = stored.tags.clone();
+    if let Some(tags) = &update.tags {
+        check_tags_compat(&state, tags).await?;
+    }
+    if let Some(profile_id) = update.quality_profile_id {
+        check_profile_compat(&state, profile_id).await?;
+    }
+    // Attaching a new profile is an add, as in native `POST
+    // /movies/{id}/profiles` (`library:add`): an edit-only key must not gain
+    // it. Decided before any write so a denied attach changes nothing.
+    let attach_profile = update.quality_profile_id.filter(|profile_id| {
+        !stored
+            .profiles
+            .iter()
+            .any(|profile| profile.quality_profile_id == *profile_id)
+    });
+    if attach_profile.is_some() && !caller.allows_in_library(Permission::LibraryAdd, library_id) {
+        return Err(CompatError::not_found());
+    }
+    let patch = db::movies::Patch {
+        monitored: update.monitored,
+        minimum_availability: update
+            .minimum_availability
+            .map(|value| value.as_str().to_owned()),
+        tags: update.tags.clone(),
+        primary_profile_id: None,
+    };
+    let map_update_error = |error| match error {
+        db::movies::MovieError::NotFound => CompatError::not_found(),
+        db::movies::MovieError::Db(error) => db_failed(error),
+        _ => {
+            tracing::error!("radarr compat movie update: unexpected update error");
+            CompatError::internal()
+        }
+    };
+    // The patch and a newly requested profile attach share one transaction:
+    // when the attach fails, the patch is rolled back too.
+    let (stored, attached_profile) = match attach_profile {
+        Some(profile_id) => {
+            let (stored, attached) =
+                db::movies::update_with_profile(&state.db, update.id, patch, profile_id)
+                    .await
+                    .map_err(map_update_error)?;
+            (stored, attached.then_some(profile_id))
+        }
+        None => (
+            db::movies::update(&state.db, update.id, patch)
+                .await
+                .map_err(map_update_error)?,
+            None,
+        ),
+    };
+    let event = Event::new("movie.updated").target("movie", update.id).data(
+        Changes::new()
+            .field("monitored", before_monitored, stored.model.monitored)
+            .field(
+                "minimumAvailability",
+                &before_availability,
+                &stored.model.minimum_availability,
+            )
+            .field("tags", &before_tags, &stored.tags)
+            .into_data(),
+    );
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    if let Some(profile_id) = attached_profile {
+        // Native `POST /movies/{id}/profiles` payload parity.
+        let event = Event::new("movie.profile_added")
+            .target("movie", update.id)
+            .data(json!({ "qualityProfileId": profile_id }));
+        record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    }
+    state.publish_movie_changed_in_library(update.id, library_id);
+
+    Ok(Json(movie_resource_of(&state, &stored).await?))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct DeleteMovieQuery {
+    delete_files: Option<bool>,
+    add_import_exclusion: Option<bool>,
+}
+
+/// `DELETE /radarr/api/v3/movie/{id}`. `addImportExclusion` is accepted and
+/// ignored (V1 has no import exclusions).
+pub async fn delete_movie(
+    caller: ApiKeyCaller,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Path(raw_id): Path<String>,
+    Query(params): Query<DeleteMovieQuery>,
+) -> Result<StatusCode, CompatError> {
+    let id = raw_id
+        .parse::<i32>()
+        .map_err(|_| CompatError::bad_request("invalid movie id"))?;
+    if id <= 0 {
+        return Err(CompatError::not_found());
+    }
+    let movie = db::movies::find(&state.db, id)
+        .await
+        .map_err(db_failed)?
+        .ok_or_else(CompatError::not_found)?
+        .model;
+    let library_id = library_of_folder(
+        &state,
+        &caller,
+        Permission::LibraryDelete,
+        movie.root_folder_id,
+    )
+    .await?;
+    let _ = params.add_import_exclusion;
+    let delete_files = params.delete_files.unwrap_or(false);
+    // Resolve the folder before any change, so a bad path changes nothing.
+    let dir = if delete_files {
+        let root = db::root_folders::find(&state.db, movie.root_folder_id)
+            .await
+            .map_err(db_failed)?
+            .ok_or_else(|| {
+                tracing::error!("radarr compat movie delete: movie without root folder");
+                CompatError::internal()
+            })?
+            .path;
+        Some(
+            crate::movies::movie_dir(&root, &movie.folder_name).ok_or_else(|| {
+                tracing::error!("radarr compat movie delete: unsafe folder name");
+                CompatError::internal()
+            })?,
+        )
+    } else {
+        None
+    };
+    // The library record goes first: a failed request must never leave an
+    // entry whose files were already destroyed. A failed discard below only
+    // leaves an orphan folder on disk, logged with its path, while the movie
+    // is gone; the response then reports that partial failure.
+    db::movies::delete(&state.db, id)
+        .await
+        .map_err(|error| match error {
+            db::movies::MovieError::NotFound => CompatError::not_found(),
+            db::movies::MovieError::Db(error) => db_failed(error),
+            _ => {
+                tracing::error!("radarr compat movie delete: unexpected delete error");
+                CompatError::internal()
+            }
+        })?;
+    let mut discard_failed = false;
+    if let Some(dir) = dir {
+        let path = dir.display().to_string();
+        if let Err(error) = crate::recycle_bin::discard(&state, dir, &movie.folder_name).await {
+            tracing::error!(
+                movie_id = id,
+                path,
+                %error,
+                "radarr compat movie delete: movie deleted, folder left behind"
+            );
+            discard_failed = true;
+        }
+    }
+    let event = Event::new("movie.deleted")
+        .target("movie", id)
+        .data(json!({ "title": movie.title, "deleteFiles": delete_files }));
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    state.publish_movie_changed_in_library(id, library_id);
+    if discard_failed {
+        return Err(CompatError::internal());
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
