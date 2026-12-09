@@ -589,8 +589,41 @@ pub async fn tmdb_ids(db: &DatabaseConnection) -> Result<Vec<i32>, DbErr> {
 /// Changes the editable parts of a movie.
 pub async fn update(db: &DatabaseConnection, id: i32, patch: Patch) -> Result<Movie, MovieError> {
     let txn = db.begin().await?;
+    apply_patch(&txn, id, patch).await?;
+    txn.commit().await?;
+    find(db, id).await?.ok_or(MovieError::NotFound)
+}
+
+/// Applies `patch` and attaches `quality_profile_id` as a non-primary
+/// profile in one transaction: when either step fails, nothing is stored.
+/// The flag reports whether the profile was attached (`false` when the movie
+/// had it already).
+pub async fn update_with_profile(
+    db: &DatabaseConnection,
+    id: i32,
+    patch: Patch,
+    quality_profile_id: i32,
+) -> Result<(Movie, bool), MovieError> {
+    let txn = db.begin().await?;
+    apply_patch(&txn, id, patch).await?;
+    let attached = match insert_profile(&txn, id, quality_profile_id, false).await {
+        Ok(_) => true,
+        Err(MovieError::ProfileTaken) => false,
+        Err(error) => return Err(error),
+    };
+    txn.commit().await?;
+    Ok((find(db, id).await?.ok_or(MovieError::NotFound)?, attached))
+}
+
+/// The body of [`update`] and [`update_with_profile`], inside their
+/// transaction.
+async fn apply_patch(
+    txn: &sea_orm::DatabaseTransaction,
+    id: i32,
+    patch: Patch,
+) -> Result<(), MovieError> {
     let current = movies::Entity::find_by_id(id)
-        .one(&txn)
+        .one(txn)
         .await?
         .ok_or(MovieError::NotFound)?;
     let mut movie: movies::ActiveModel = current.into();
@@ -601,14 +634,14 @@ pub async fn update(db: &DatabaseConnection, id: i32, patch: Patch) -> Result<Mo
         movie.minimum_availability = Set(minimum_availability);
     }
     movie.updated_at = Set(crate::now());
-    movie.update(&txn).await?;
+    movie.update(txn).await?;
     if let Some(tags) = &patch.tags {
-        set_tags(&txn, id, tags).await?;
+        set_tags(txn, id, tags).await?;
     }
     if let Some(profile_id) = patch.primary_profile_id {
         let profiles = movie_profiles::Entity::find()
             .filter(movie_profiles::Column::MovieId.eq(id))
-            .all(&txn)
+            .all(txn)
             .await?;
         if !profiles.iter().any(|p| p.id == profile_id) {
             return Err(MovieError::UnknownReference);
@@ -617,16 +650,15 @@ pub async fn update(db: &DatabaseConnection, id: i32, patch: Patch) -> Result<Mo
         movie_profiles::Entity::update_many()
             .col_expr(movie_profiles::Column::IsPrimary, false.into())
             .filter(movie_profiles::Column::MovieId.eq(id))
-            .exec(&txn)
+            .exec(txn)
             .await?;
         movie_profiles::Entity::update_many()
             .col_expr(movie_profiles::Column::IsPrimary, true.into())
             .filter(movie_profiles::Column::Id.eq(profile_id))
-            .exec(&txn)
+            .exec(txn)
             .await?;
     }
-    txn.commit().await?;
-    find(db, id).await?.ok_or(MovieError::NotFound)
+    Ok(())
 }
 
 /// Deletes the movie row; tag links, profiles and files go with it.
@@ -1229,6 +1261,63 @@ mod lifecycle_tests {
             update(&db, 999, Patch::default()).await,
             Err(MovieError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn update_with_profile_rolls_back_the_patch_when_the_attach_fails() {
+        let (db, _dir) = temp_db().await;
+        let root = root(&db).await;
+        let (hd, uhd) = (profile(&db, "HD").await, profile(&db, "UHD").await);
+        let t = tag(&db, "kids").await;
+        let movie = create(&db, new_movie(1, "M", root), &[hd], &[])
+            .await
+            .unwrap();
+        let id = movie.model.id;
+
+        // Attaching an unknown profile violates the foreign key; the patch
+        // that ran before it in the same transaction must be rolled back.
+        assert!(matches!(
+            update_with_profile(
+                &db,
+                id,
+                Patch {
+                    monitored: Some(false),
+                    tags: Some(vec![t]),
+                    ..Patch::default()
+                },
+                999,
+            )
+            .await,
+            Err(MovieError::UnknownReference)
+        ));
+        let stored = find(&db, id).await.unwrap().unwrap();
+        assert!(stored.model.monitored, "monitored change rolled back");
+        assert!(stored.tags.is_empty(), "tag change rolled back");
+        assert_eq!(stored.profiles.len(), 1);
+
+        // Both changes land together, and an already attached profile is not
+        // an error.
+        let (stored, attached) = update_with_profile(
+            &db,
+            id,
+            Patch {
+                monitored: Some(false),
+                tags: Some(vec![t]),
+                ..Patch::default()
+            },
+            uhd,
+        )
+        .await
+        .unwrap();
+        assert!(attached);
+        assert!(!stored.model.monitored);
+        assert_eq!(stored.tags, [t]);
+        assert_eq!(stored.profiles.len(), 2);
+        let (stored, attached) = update_with_profile(&db, id, Patch::default(), uhd)
+            .await
+            .unwrap();
+        assert!(!attached);
+        assert_eq!(stored.profiles.len(), 2);
     }
 
     #[tokio::test]
