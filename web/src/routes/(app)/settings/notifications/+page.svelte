@@ -7,7 +7,14 @@
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Table from '#lib/components/ui/table/index.js';
-	import { eventLabel, kindLabel, type NotificationTarget } from '#lib/notifications.js';
+	import {
+		eventLabel,
+		kindLabel,
+		testButton,
+		testQueuedMessage,
+		type NotificationTarget
+	} from '#lib/notifications.js';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { session } from '#lib/session.svelte.js';
 
 	const read = $derived(session.can('settings:read'));
@@ -27,6 +34,8 @@
 	let formOpen = $state(false);
 	let removing = $state<NotificationTarget | null>(null);
 	let failure = $state('');
+	let notice = $state('');
+	let testingIds = new SvelteSet<number>();
 
 	const queryClient = useQueryClient();
 	const remove = createMutation(() => ({
@@ -36,9 +45,33 @@
 			});
 			if (error) throw new Error(error.detail ?? error.title);
 		},
-		onSuccess: () => (failure = ''),
+		onSuccess: () => {
+			failure = '';
+			notice = '';
+		},
 		onError: (error) => (failure = error.message),
 		onSettled: () => queryClient.invalidateQueries({ queryKey: ['notifications'] })
+	}));
+	const test = createMutation(() => ({
+		mutationFn: async (target: NotificationTarget) => {
+			const { error } = await api.POST('/api/v1/settings/notifications/{id}/test', {
+				params: { path: { id: target.id } }
+			});
+			if (error) throw new Error(error.detail ?? error.title);
+		},
+		onMutate: (target) => {
+			failure = '';
+			notice = '';
+			testingIds.add(target.id);
+		},
+		onSuccess: (_data, target) => (notice = testQueuedMessage(target.name)),
+		onError: (error) => {
+			notice = '';
+			failure = error.message;
+		},
+		onSettled: (_data, _error, target) => {
+			testingIds.delete(target.id);
+		}
 	}));
 
 	function openForm(target: NotificationTarget | null) {
@@ -68,6 +101,9 @@
 	{#if failure}
 		<p role="alert" class="mt-4 text-sm text-destructive">{failure}</p>
 	{/if}
+	{#if notice}
+		<p role="status" class="mt-4 text-sm text-muted-foreground">{notice}</p>
+	{/if}
 
 	{#if targets.isPending}
 		<p class="mt-4 text-muted-foreground">Loading…</p>
@@ -87,6 +123,7 @@
 			</Table.Header>
 			<Table.Body>
 				{#each targets.data as target (target.id)}
+					{@const testState = testButton(testingIds, target.id)}
 					<Table.Row>
 						<Table.Cell>
 							{target.name}
@@ -105,6 +142,14 @@
 						</Table.Cell>
 						{#if manage}
 							<Table.Cell class="space-x-2 text-end">
+								<Button
+									variant="outline"
+									size="sm"
+									disabled={testState.disabled}
+									onclick={() => test.mutate(target)}
+								>
+									{testState.label}
+								</Button>
 								<Button variant="outline" size="sm" onclick={() => openForm(target)}>Edit</Button>
 								<Button variant="outline" size="sm" onclick={() => (removing = target)}>
 									Remove

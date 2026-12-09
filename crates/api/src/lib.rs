@@ -660,6 +660,10 @@ pub fn routes() -> ApiRouter {
                 notifications::delete_target
             ),
         )
+        .require(
+            Permission::SettingsManage,
+            routes!(notifications::test_target),
+        )
         .require(Permission::SettingsRead, routes!(proxy::get_settings))
         .require(
             Permission::SettingsManage,

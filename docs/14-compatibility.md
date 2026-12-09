@@ -188,6 +188,78 @@ Notes:
   absent). Quality ids translate bidirectionally across the four differing TV
   qualities listed in [07-release-scoring.md](07-release-scoring.md).
 
+### Webhook payloads
+
+Notification targets with kind `radarr_webhook` or `sonarr_webhook` receive
+the same payload shape those applications send to their own webhook
+notification: a companion tool that already parses Radarr or Sonarr webhooks
+needs no new parser. The plain `webhook` kind keeps the Unseenarr-internal
+payload, and `discord` keeps the one-line text.
+
+| Internal event | Arr payload |
+|---|---|
+| `grabbed` | `Grab` |
+| `imported` | `Download` with `isUpgrade: false` |
+| `imported`, replacing an existing file | `Download` with `isUpgrade: true` and `deletedFiles` |
+| `failed` | Not sent to arr kinds |
+| `POST /api/v1/settings/notifications/{id}/test` | `Test` |
+
+Key sets and JSON types were reconstructed field-for-field from the
+upstream Radarr/Sonarr `develop` payload classes in
+`src/NzbDrone.Core/Notifications/Webhook/` (`WebhookPayload.cs`,
+`WebhookGrabPayload.cs`, `WebhookImportPayload.cs`, `WebhookMovie.cs`,
+`WebhookSeries.cs`, `WebhookEpisode.cs`, `WebhookMovieFile.cs` and
+`WebhookEpisodeFile.cs` with their media-info variants, `WebhookRelease.cs`,
+`WebhookGrabbedRelease.cs`, `WebhookCustomFormatInfo.cs`, `WebhookImage.cs`
+and the remote variants). Upstream publishes no JSON fixtures for these
+payloads: the Grab values in `fixtures/radarr/webhook-*.json` and
+`fixtures/sonarr/webhook-*.json` follow the shape of the real capture in
+Radarr issue #10029, and the Test bodies use the `BuildTestPayload`
+constants. The contract test `crates/arr-compat/tests/webhook.rs` pins the
+shapes.
+
+A second pass compared every payload class with the builders. All
+top-level keys of `Grab` and `Download` match, and so do the nested
+objects: `movie` (13 keys) and `series` (17), `remoteMovie`, `episodes`,
+`release` (10 keys for both apps), the import `release` (Radarr
+`WebhookGrabbedRelease`; Sonarr adds `releaseType`), `movieFile` and
+`episodeFile`, `deletedFiles` entries (the file shape plus
+`recycleBinPath`), `customFormatInfo`, `image` (`coverType`, `url`,
+`remoteUrl`), language (`id`, `name`) and `mediaInfo` (the nine keys).
+`eventType` is a string enum (`Grab`, `Download`, `Test`).
+
+Unverified or defaulted upstream details, kept visible until a capture
+confirms them: the webhook serializer is outside the payload classes, so
+null handling and enum conversion cannot be read off them.
+- Null versus absent: Unseenarr sends `deletedFiles` as `null` (not absent)
+  when the import is not an upgrade, and `null` for unset `downloadClient`,
+  `downloadClientType`, `downloadId`, `filePath` and `airDateUtc`.
+- Upstream `BuildTestPayload` returns a Grab payload with only some fields
+  set (Radarr: `movie`, `remoteMovie`, `release`; Sonarr: `series`,
+  `episodes`), so its unset download-client and custom-format properties
+  are null. Unseenarr's Test body carries only the fields upstream sets.
+- Enum fields: `eventType` is forced to PascalCase by an attribute on the
+  enum; `coverType`, series `type` and `releaseType` inherit the global
+  converter (upstream's API wire names are `poster`, `standard`,
+  `singleEpisode`). Unseenarr sends `coverType` and `type` as those strings
+  but `releaseType` as the enum's integer (1 for `singleEpisode`).
+- `dateAdded` and `airDateUtc` are upstream `DateTime` values; Unseenarr
+  sends the stored timestamp string.
+- `downloadClientType` only special-cases `qbittorrent` to `qBittorrent`
+  and `sabnzbd` to `SABnzbd`; `releaseGroup`, `languages`,
+  `indexerFlags` and custom format names default to empty (not stored);
+`mediaInfo` defaults (`0`, `""`, `[]`) until the file is probed, and
+`height`/`width` are always `0` (not probed). Live payloads also default
+what is not loaded: movie `genres` send `[]`, Sonarr `tags` are always `[]`
+today, `originalLanguage` is `{id: 0, name: "Unknown"}` (no language is
+stored on a movie or a show), and `deletedFiles` entries send
+`languages: []`, the default `mediaInfo`, `sourcePath: ""` and
+`recycleBinPath: ""` (the replaced file's stored languages and media are not
+carried through). The Sonarr grab/download
+builders are wired for when TV downloads exist; today only `Test` works
+for the Sonarr kind, and a movie download for a Sonarr target is dropped
+with a warning.
+
 ## Field mapping: Radarr MovieResource
 
 | Radarr field | Unseenarr source |

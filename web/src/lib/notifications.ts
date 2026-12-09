@@ -1,12 +1,14 @@
 import type { components } from './api/schema.js';
 
 export type NotificationTarget = components['schemas']['NotificationTarget'];
-export type NotificationKind = 'webhook' | 'discord';
+export type NotificationKind = 'webhook' | 'discord' | 'radarr_webhook' | 'sonarr_webhook';
 export type NotificationEvent = 'grabbed' | 'imported' | 'failed';
 
 export const NOTIFICATION_KINDS: readonly { value: NotificationKind; label: string }[] = [
   { value: 'webhook', label: 'Webhook' },
-  { value: 'discord', label: 'Discord' }
+  { value: 'discord', label: 'Discord' },
+  { value: 'radarr_webhook', label: 'Webhook (Radarr format)' },
+  { value: 'sonarr_webhook', label: 'Webhook (Sonarr format)' }
 ];
 
 export const NOTIFICATION_EVENTS: readonly {
@@ -20,7 +22,12 @@ export const NOTIFICATION_EVENTS: readonly {
 ];
 
 export function isNotificationKind(value: string): value is NotificationKind {
-  return value === 'webhook' || value === 'discord';
+  return (
+    value === 'webhook' ||
+    value === 'discord' ||
+    value === 'radarr_webhook' ||
+    value === 'sonarr_webhook'
+  );
 }
 
 export function isNotificationEvent(value: string): value is NotificationEvent {
@@ -39,6 +46,30 @@ export function urlPlaceholder(kind: NotificationKind): string {
   return kind === 'discord'
     ? 'https://discord.com/api/webhooks/…'
     : 'https://example.com/hooks/unseenarr';
+}
+
+/** The test button for one target row. */
+export interface TestButton {
+  disabled: boolean;
+  label: string;
+}
+
+/**
+ * The test button state for one target, given the target ids whose test request
+ * is in flight. Only those rows are disabled and relabelled.
+ */
+export function testButton(pendingIds: ReadonlySet<number>, targetId: number): TestButton {
+  return pendingIds.has(targetId)
+    ? { disabled: true, label: 'Sending…' }
+    : { disabled: false, label: 'Send test' };
+}
+
+/**
+ * The confirmation after the test endpoint queues a delivery. It only queues
+ * it: the remote service has not necessarily received anything yet.
+ */
+export function testQueuedMessage(name: string): string {
+  return `Test queued for ${name}`;
 }
 
 export interface Draft {

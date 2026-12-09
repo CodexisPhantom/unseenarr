@@ -724,6 +724,11 @@ fn app_router_passes_route_coverage() {
                 Permission::SettingsManage
             ),
             profiles(
+                Method::POST,
+                "/api/v1/settings/notifications/{id}/test",
+                Permission::SettingsManage
+            ),
+            profiles(
                 Method::GET,
                 "/api/v1/settings/proxy",
                 Permission::SettingsRead

@@ -111,6 +111,11 @@
 							</Select.Content>
 						</Select.Root>
 					{/if}
+					{#if draft.kind === 'radarr_webhook' || draft.kind === 'sonarr_webhook'}
+						<p class="text-xs text-muted-foreground sm:col-span-2">
+							Arr-format targets only receive Grabbed and Imported events.
+						</p>
+					{/if}
 				</div>
 			</div>
 			<div class="grid gap-2">

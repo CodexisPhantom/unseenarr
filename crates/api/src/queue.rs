@@ -435,6 +435,15 @@ pub async fn retry_queue_item(
     )
     .await?;
 
+    // Hold the claim across the event write and the import so a concurrent
+    // retry cannot write to the database while the import transaction runs.
+    let _claim = crate::importer::ImportClaim::try_new(&state, id).ok_or_else(|| {
+        Problem::conflict(
+            "not_import_failed",
+            "The download import is already in progress",
+        )
+    })?;
+
     let event = Event::new("queue.retried")
         .target("download", id)
         .data(json!({ "releaseTitle": download.release_title }));
@@ -445,6 +454,7 @@ pub async fn retry_queue_item(
 
 /// Advances a failed import back to `importing` and runs it again. Shared by
 /// the retry and the manual match endpoints so both record the same outcome.
+/// The caller holds the [`ImportClaim`](crate::importer::ImportClaim).
 async fn rerun_import(
     state: &AppState,
     download: &db::entities::downloads::Model,
@@ -452,12 +462,6 @@ async fn rerun_import(
     library_id: i32,
 ) -> Result<Json<RetryResult>, Problem> {
     let id = download.id;
-    let _claim = crate::importer::ImportClaim::try_new(state, id).ok_or_else(|| {
-        Problem::conflict(
-            "not_import_failed",
-            "The download import is already in progress",
-        )
-    })?;
     // The conditional update arbitrates retries against one another.
     let Some((before, _)) = db::downloads::claim_import_retry(&state.db, id)
         .await
@@ -560,6 +564,15 @@ pub async fn match_queue_item(
             "The movie has no quality profile",
         ));
     };
+
+    // Hold the claim across the writes and the import so a concurrent retry
+    // cannot write to the database while the import transaction runs.
+    let _claim = crate::importer::ImportClaim::try_new(&state, id).ok_or_else(|| {
+        Problem::conflict(
+            "not_import_failed",
+            "The download import is already in progress",
+        )
+    })?;
 
     db::downloads::set_movie(&state.db, id, movie.model.id, profile_id)
         .await

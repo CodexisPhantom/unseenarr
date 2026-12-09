@@ -1,0 +1,43 @@
+{
+  "applicationUrl": "http://unseenarr:8989",
+  "episodes": [
+    {
+      "airDate": "",
+      "airDateUtc": null,
+      "episodeNumber": 1,
+      "finaleType": null,
+      "id": 123,
+      "overview": "",
+      "seasonNumber": 1,
+      "seriesId": 1,
+      "title": "Test title",
+      "tvdbId": 0
+    }
+  ],
+  "eventType": "Test",
+  "instanceName": "Unseenarr",
+  "series": {
+    "aniListIds": [],
+    "genres": [],
+    "id": 1,
+    "images": [],
+    "imdbId": "",
+    "malIds": [],
+    "originalCountry": "",
+    "originalLanguage": {
+      "id": 0,
+      "name": ""
+    },
+    "path": "C:\\testpath",
+    "tags": [
+      "test-tag"
+    ],
+    "title": "Test Title",
+    "titleSlug": "",
+    "tmdbId": 0,
+    "tvMazeId": 0,
+    "tvdbId": 1234,
+    "type": "",
+    "year": 0
+  }
+}

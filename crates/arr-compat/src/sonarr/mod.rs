@@ -4,6 +4,7 @@
 
 pub mod dto;
 pub mod map;
+pub mod webhook;
 
 /// The Sonarr release whose OpenAPI document is pinned in
 /// `fixtures/sonarr/openapi-<version>.json`. `GET /system/status` reports it.

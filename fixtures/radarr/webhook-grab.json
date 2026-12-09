@@ -1,0 +1,73 @@
+{
+  "applicationUrl": "http://unseenarr:7878",
+  "customFormatInfo": {
+    "customFormatScore": 10,
+    "customFormats": [
+      {
+        "id": 7,
+        "name": "Remux"
+      }
+    ]
+  },
+  "downloadClient": "Local",
+  "downloadClientType": "qBittorrent",
+  "downloadId": "aaaabbbbccccddddeeeeffff0000111122223333",
+  "eventType": "Grab",
+  "instanceName": "Unseenarr",
+  "movie": {
+    "filePath": null,
+    "folderPath": "/movies/The Matrix (1999)",
+    "genres": [
+      "Action",
+      "Sci-Fi"
+    ],
+    "id": 1,
+    "images": [
+      {
+        "coverType": "poster",
+        "remoteUrl": "https://image.tmdb.org/t/p/original/f89U3ADr1oiB1s9GkdPOEpXUk5H.jpg",
+        "url": "https://image.tmdb.org/t/p/original/f89U3ADr1oiB1s9GkdPOEpXUk5H.jpg"
+      }
+    ],
+    "imdbId": "tt0133093",
+    "originalLanguage": {
+      "id": 0,
+      "name": "Unknown"
+    },
+    "overview": "A computer hacker learns the truth.",
+    "releaseDate": "1999-09-21",
+    "tags": [
+      "hd"
+    ],
+    "title": "The Matrix",
+    "tmdbId": 603,
+    "year": 1999
+  },
+  "release": {
+    "customFormatScore": 10,
+    "customFormats": [
+      "Remux"
+    ],
+    "indexer": "Alpha",
+    "indexerFlags": [
+      "G_Freeleech"
+    ],
+    "languages": [
+      {
+        "id": 1,
+        "name": "English"
+      }
+    ],
+    "quality": "Bluray-2160p",
+    "qualityVersion": 1,
+    "releaseGroup": "SPARKS",
+    "releaseTitle": "The.Matrix.1999.1080p.BluRay-SPARKS",
+    "size": 8589934592
+  },
+  "remoteMovie": {
+    "imdbId": "tt0133093",
+    "title": "The Matrix",
+    "tmdbId": 603,
+    "year": 1999
+  }
+}
