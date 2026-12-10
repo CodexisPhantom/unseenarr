@@ -12,6 +12,7 @@ import {
 	newDraftItem,
 	problemMessage,
 	removeDraftItem,
+	scanFinishedMessage,
 	settingsChanges,
 	settingsDraftOf,
 	settingsProblem,
@@ -62,6 +63,11 @@ describe('labels', () => {
 	it('names where a subtitle came from', () => {
 		expect(sourceLabel({ provider: 'opensubtitles' })).toBe('opensubtitles');
 		expect(sourceLabel({ provider: null })).toBe('On disk');
+	});
+
+	it('reports a finished scan that found nothing', () => {
+		expect(scanFinishedMessage(0)).toBe('Scan finished, no subtitles found.');
+		expect(scanFinishedMessage(2)).toBe('');
 	});
 });
 

@@ -10,6 +10,7 @@
 	import {
 		kindLabel,
 		problemMessage,
+		scanFinishedMessage,
 		sortSubtitles,
 		sourceLabel,
 		type MovieSubtitles
@@ -26,6 +27,7 @@
 	const read = $derived(session.can('library:read'));
 	const manage = $derived(session.can('subtitles:manage'));
 	let failure = $state('');
+	let scanStatus = $state('');
 
 	const subtitles = createQuery(() => ({
 		queryKey: ['movie', movieId, 'subtitles'],
@@ -65,9 +67,13 @@
 		},
 		onSuccess: (data: MovieSubtitles) => {
 			failure = '';
+			scanStatus = scanFinishedMessage(data.subtitles.length);
 			queryClient.setQueryData<MovieSubtitles>(['movie', movieId, 'subtitles'], data);
 		},
-		onError: (error) => (failure = error.message)
+		onError: (error) => {
+			failure = error.message;
+			scanStatus = '';
+		}
 	}));
 
 	const setProfile = createMutation(() => ({
@@ -81,6 +87,7 @@
 		},
 		onSuccess: (data: MovieSubtitles) => {
 			failure = '';
+			scanStatus = '';
 			queryClient.setQueryData<MovieSubtitles>(['movie', movieId, 'subtitles'], data);
 		},
 		onError: (error) => (failure = error.message)
@@ -107,8 +114,10 @@
 					value={subtitles.data.languageProfileId == null
 						? 'none'
 						: String(subtitles.data.languageProfileId)}
-					onValueChange={(value) =>
-						setProfile.mutate(value === 'none' ? null : Number(value))}
+					onValueChange={(value) => {
+						scanStatus = '';
+						setProfile.mutate(value === 'none' ? null : Number(value));
+					}}
 					disabled={setProfile.isPending}
 				>
 					<Select.Trigger id="movie-language-profile" class="w-full">
@@ -132,7 +141,10 @@
 				variant="outline"
 				size="sm"
 				disabled={scan.isPending}
-				onclick={() => scan.mutate()}
+				onclick={() => {
+					scanStatus = '';
+					scan.mutate();
+				}}
 			>
 				{scan.isPending ? 'Scanning…' : 'Scan for subtitles'}
 			</Button>
@@ -140,6 +152,9 @@
 	</div>
 	{#if failure}
 		<p role="alert" class="mt-2 text-sm text-destructive">{failure}</p>
+	{/if}
+	{#if scanStatus}
+		<p role="status" class="mt-2 text-sm text-muted-foreground">{scanStatus}</p>
 	{/if}
 	{#if profiles.isError}
 		<p class="mt-2 text-sm text-destructive">{profiles.error.message}</p>

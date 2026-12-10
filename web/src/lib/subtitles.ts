@@ -42,6 +42,11 @@ export function sourceLabel(subtitle: Pick<MovieSubtitle, 'provider'>): string {
 	return subtitle.provider ? subtitle.provider : 'On disk';
 }
 
+/** Message for a finished scan that found nothing, or an empty string when it found subtitles. */
+export function scanFinishedMessage(subtitleCount: number): string {
+	return subtitleCount === 0 ? 'Scan finished, no subtitles found.' : '';
+}
+
 /**
  * Subtitles ordered by the movie file they belong to (in `fileIds` order,
  * unknown files last), then by file name.
