@@ -53,6 +53,7 @@ src/routes/
   (app)/                    authenticated shell: sidebar, header
     +layout.ts              loads /me, redirects to /login or /setup
     library/                list, movie detail, collections
+    shows/                  list, show detail with season accordions
     add/                    search TMDB and add; the add dialog remembers the
                             last root folder and profile in localStorage
     activity/               queue

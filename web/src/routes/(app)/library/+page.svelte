@@ -2,6 +2,7 @@
 	import { resolve } from '$app/paths';
 	import { createQuery } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import LibrarySwitch from '#lib/components/library-switch.svelte';
 	import MonitoredSwitch from '#lib/components/monitored-switch.svelte';
 	import NoAccess from '#lib/components/no-access.svelte';
 	import { Badge } from '#lib/components/ui/badge/index.js';
@@ -142,7 +143,9 @@
 				</span>
 			{/if}
 		</h1>
-		<div class="flex gap-1" role="group" aria-label="View">
+		<div class="flex flex-wrap items-center gap-2">
+			<LibrarySwitch current="movies" />
+			<div class="flex gap-1" role="group" aria-label="View">
 			<Button
 				size="sm"
 				variant={view === 'grid' ? 'default' : 'outline'}
@@ -159,6 +162,7 @@
 			>
 				Table
 			</Button>
+			</div>
 		</div>
 	</div>
 

@@ -20,6 +20,12 @@ describe('entryFor', () => {
 		expect(entry?.anyOf).toEqual(['settings:read']);
 	});
 
+	it('guards the shows pages with library:read', () => {
+		expect(entryFor('shows')?.title).toBe('TV shows');
+		expect(entryFor('shows')?.anyOf).toEqual(['library:read']);
+		expect(entryFor('shows/42')?.title).toBe('TV shows');
+	});
+
 	it('guards the collections pages with library:read', () => {
 		expect(entryFor('collections')?.title).toBe('Collections');
 		expect(entryFor('collections')?.anyOf).toEqual(['library:read']);
