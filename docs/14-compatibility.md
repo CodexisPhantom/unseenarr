@@ -171,10 +171,27 @@ Notes:
 - Sonarr v4 has no language profiles and Seerr tolerates the failure of
   `GET /languageprofile`. Draft answer: return an empty list.
 - Seerr sends `monitorNewItems` and `seriesType` (`standard`, `daily`,
-  `anime`) on `POST /series`. The first needs a column on the show
-  (#88).
+  `anime`) on `POST /series`. `monitorNewItems` is stored on the show;
+  `seriesType` and `seasonFolder` are accepted and ignored, so a series
+  added through the compat API keeps the stored defaults (`standard`,
+  season folder on) until the shows layer learns to set them.
 - `/series` with a `PUT` body carries the whole resource. Seerr changes only
-  `monitored`, `tags` and the season list; Unseenarr applies those three.
+  `monitored`, `tags` and the season list; Unseenarr applies `monitored`,
+  `monitorNewItems` and the season list (each season flag cascades to its
+  episodes). `qualityProfileId`, `tags`, `seriesType` and `seasonFolder`
+  are accepted and ignored: a show has no quality profile or tags in
+  Unseenarr, so series resources read back `qualityProfileId: 0` and
+  `tags: []`.
+- `POST /series`: unless `addOptions.monitor` is sent, the `seasons` list
+  decides which seasons and episodes start out monitored (an explicit
+  `addOptions.monitor` wins over the list). A duplicate TVDB id returns a
+  `400` validation array (`SeriesExistsValidator`).
+- `POST /series` with `addOptions.searchForMissingEpisodes = true`: the add
+  succeeds and the search is skipped with a `warn` log line, both when the
+  key lacks `search:run` and (until the compat command work, #79) when it
+  has it. `DELETE /series/{id}` accepts and ignores `addImportExclusion`;
+  with `deleteFiles=true` the show folder is discarded before the library
+  record goes, so a failed discard leaves the series in place to retry.
 - The pinned Sonarr OpenAPI document is `v5.0.0.3041` (commit `03f822c`,
   `src/Sonarr.Api.V3/openapi.json`), stored as
   `fixtures/sonarr/openapi-5.0.0.3041.json`. `SONARR_VERSION` in
