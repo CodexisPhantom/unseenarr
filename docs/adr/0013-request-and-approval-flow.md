@@ -61,9 +61,10 @@ are scoped per library like every other permission.
 - **Limits:** per user and library, the count of open requests (`pending`,
   `approved`, `failed`) is capped by `requests.max_open_per_user` (default 20,
   0 = unlimited), with an optional per-library override row. One open request
-  per target across all requesters: a second creation for the same title and
-  library returns the conflict without naming the other requester. A title
-  already in the library returns the already-in-library conflict at creation.
+  per title per library across all requesters: a second creation for the same
+  title and library returns the conflict without naming the other requester.
+  A title already in the library returns the already-in-library conflict at
+  creation.
 - **Expiry:** a `pending` request carries `expires_at`, computed at creation
   from `requests.expiry_days` (default 7, 0 = never, per-library override as
   above). The `requests.expire` task moves due requests to `expired`. An

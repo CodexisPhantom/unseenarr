@@ -194,7 +194,7 @@ migration (`m0027_requests` as numbered at design time), issue #395.
 
 | Table | Columns | Keys and constraints |
 |---|---|---|
-| `media_requests` | `id` int PK, `target_kind` text (`movie`, `show`), `tmdb_id` int null, `tvdb_id` int null, `title`, `year` int null, `library_id` int FK libraries restrict, `root_folder_id` int null FK root_folders set null, `quality_profile_id` int null FK quality_profiles set null, `quality_profile_name` text null, `message` text null, `requester_id` text null FK user set null, `requester_name` text, `state` text, `deny_reason` text null, `failure_reason` text null, `movie_id` int null FK movies set null, `show_id` int null FK shows set null, `decided_by` text null FK user set null, `decided_by_name` text null, `decided_at` text null, `expires_at` text null, `created_at`, `updated_at` | check: a movie request sets `tmdb_id` only, a show request sets `tvdb_id` or `tmdb_id` (both when the lookup knows both); check: `movie_id` and `show_id` are never both set; index(`state`); index(`requester_id`, `state`); index(`library_id`, `state`); partial unique(`tmdb_id`) where `target_kind` = `movie` and `state` in (`pending`, `approved`, `failed`); partial unique(`tvdb_id`) where `target_kind` = `show` and `tvdb_id` is not null and `state` in (`pending`, `approved`, `failed`); partial unique(`tmdb_id`) where `target_kind` = `show` and `tmdb_id` is not null and `state` in (`pending`, `approved`, `failed`) |
+| `media_requests` | `id` int PK, `target_kind` text (`movie`, `show`), `tmdb_id` int null, `tvdb_id` int null, `title`, `year` int null, `library_id` int FK libraries restrict, `root_folder_id` int null FK root_folders set null, `quality_profile_id` int null FK quality_profiles set null, `quality_profile_name` text null, `message` text null, `requester_id` text null FK user set null, `requester_name` text, `state` text, `deny_reason` text null, `failure_reason` text null, `movie_id` int null FK movies set null, `show_id` int null FK shows set null, `decided_by` text null FK user set null, `decided_by_name` text null, `decided_at` text null, `expires_at` text null, `created_at`, `updated_at` | check: a movie request sets `tmdb_id` only, a show request sets `tvdb_id` or `tmdb_id` (both when the lookup knows both); check: `movie_id` and `show_id` are never both set; index(`state`); index(`requester_id`, `state`); index(`library_id`, `state`); partial unique(`tmdb_id`, `library_id`) where `target_kind` = `movie` and `state` in (`pending`, `approved`, `failed`); partial unique(`tvdb_id`, `library_id`) where `target_kind` = `show` and `tvdb_id` is not null and `state` in (`pending`, `approved`, `failed`); partial unique(`tmdb_id`, `library_id`) where `target_kind` = `show` and `tmdb_id` is not null and `state` in (`pending`, `approved`, `failed`) |
 | `request_limits` | `library_id` int PK FK libraries cascade, `max_open_per_user` int null, `expiry_days` int null | one optional override row per library; null means the global setting |
 
 Notes:
@@ -208,15 +208,15 @@ Notes:
   chosen profile falls back to the add defaults at fulfilment, with the
   chosen name kept in `quality_profile_name` for the approver and the audit
   row. A show request copies both ids the lookup knows, and the endpoint's
-  duplicate check matches on either id; the partial unique indexes are the
-  backstop.
+  duplicate check matches on either id in the same library; the partial
+  unique indexes are the backstop.
 - `requester_name` and `decided_by_name` are copied at write time, like
   `audit_log.actor_name`, so a request stays readable after the user is
   deleted; the id columns then go null.
 - Open means `pending`, `approved` or `failed`. The per-user limit counts open
   rows of one requester in one library; the partial unique indexes are the
-  backstop for the one-open-request-per-target rule, which the endpoint also
-  checks in its transaction.
+  backstop for the one open request per title per library rule, which the
+  endpoint also checks in its transaction.
 - `expires_at` is computed at creation from the effective expiry setting and
   stored, so later setting changes do not move existing requests.
 - Deleting a movie or show sets `movie_id` / `show_id` null; a fulfilled
