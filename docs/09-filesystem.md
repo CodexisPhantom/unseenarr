@@ -183,6 +183,12 @@ Subtitle names are `<video base name>.<language>[.<kind>].<extension>`:
   files that are gone. It never changes a subtitle that has a provider, and
   it changes nothing on disk. When two files have the same language and kind
   (`.en.srt` and `.en.ass`), `.srt` is kept.
+- Deleting a subtitle (`DELETE /movies/{id}/subtitles/{sid}`) takes the file
+  off disk and removes its row. The file is discarded like a deleted movie
+  file: moved into the recycle bin when one is configured, erased when the
+  bin is off. A subtitle whose file is already gone loses only its row. The
+  row goes only after the file is discarded, so a failed discard (for example
+  a recycle bin that overlaps a root folder) changes nothing.
 
 Other extra files (`.nfo`, images, samples) are not imported: Unseenarr does
 not manage them and they would be left behind on upgrades.

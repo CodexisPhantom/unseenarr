@@ -620,6 +620,21 @@ fn app_router_passes_route_coverage() {
                 Permission::SubtitlesManage
             ),
             profiles(
+                Method::POST,
+                "/api/v1/movies/{id}/files/{fid}/subtitles/download",
+                Permission::SubtitlesManage
+            ),
+            profiles(
+                Method::GET,
+                "/api/v1/movies/{id}/files/{fid}/subtitles/search",
+                Permission::SubtitlesManage
+            ),
+            profiles(
+                Method::DELETE,
+                "/api/v1/movies/{id}/subtitles/{sid}",
+                Permission::SubtitlesManage
+            ),
+            profiles(
                 Method::GET,
                 "/api/v1/settings/subtitles",
                 Permission::LibraryRead

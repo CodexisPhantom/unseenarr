@@ -588,6 +588,14 @@ pub fn routes() -> ApiRouter {
             Permission::SubtitlesManage,
             routes!(subtitles::scan_subtitles),
         )
+        .require(
+            Permission::SubtitlesManage,
+            routes!(
+                subtitles::search_movie_subtitles,
+                subtitles::download_movie_subtitle,
+                subtitles::delete_movie_subtitle
+            ),
+        )
         .require(Permission::LibraryRead, routes!(subtitles::get_settings))
         .require(
             Permission::SubtitlesManage,

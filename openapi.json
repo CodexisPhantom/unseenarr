@@ -3858,6 +3858,234 @@
         "x-permission": "library:delete"
       }
     },
+    "/api/v1/movies/{id}/files/{fid}/subtitles/download": {
+      "post": {
+        "tags": [
+          "subtitles"
+        ],
+        "summary": "Downloads one candidate of a manual search for a movie file and records\nit. The candidate is looked up again with its language and kind, so those\nmust be the ones the search showed. A subtitle the file already has is\nkept: the download is refused with 409 before any quota is spent, and the\nfile is never overwritten.",
+        "operationId": "download_movie_subtitle",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Movie id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "fid",
+            "in": "path",
+            "description": "Movie file id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DownloadSubtitle"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The downloaded subtitle",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Subtitle"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such movie or file",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The file already has this subtitle, or the subtitle provider is not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed, or the candidate is not for this language and kind",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "The subtitle download quota is used up until the reset time in the detail",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The subtitle provider failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "subtitles:manage"
+      }
+    },
+    "/api/v1/movies/{id}/files/{fid}/subtitles/search": {
+      "get": {
+        "tags": [
+          "subtitles"
+        ],
+        "summary": "Searches the provider for the candidates of one movie file, every one of\nthem with its score, best first. A manual choice may go below the minimum\nscore and may be a machine translation.",
+        "operationId": "search_movie_subtitles",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Movie id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "fid",
+            "in": "path",
+            "description": "Movie file id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "language",
+            "in": "query",
+            "description": "A language code such as `en` or `pt-BR`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/SubtitleKind"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The candidates, best score first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SubtitleCandidate"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such movie or file",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The subtitle provider is not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The subtitle provider failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "subtitles:manage"
+      }
+    },
     "/api/v1/movies/{id}/language-profile": {
       "put": {
         "tags": [
@@ -4319,6 +4547,63 @@
         "x-permission": "subtitles:manage"
       }
     },
+    "/api/v1/movies/{id}/subtitles/{sid}": {
+      "delete": {
+        "tags": [
+          "subtitles"
+        ],
+        "summary": "Deletes a subtitle of a movie: the file is discarded as a deleted movie\nfile is (docs/09-filesystem.md: into the recycle bin when one is set, or\nerased when it is not), and the row goes with it. A file that is already\ngone only loses its row.",
+        "operationId": "delete_movie_subtitle",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Movie id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "sid",
+            "in": "path",
+            "description": "Subtitle id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such movie or subtitle",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "subtitles:manage"
+      }
+    },
     "/api/v1/owner/transfer": {
       "post": {
         "tags": [
@@ -4381,8 +4666,8 @@
             }
           }
         },
-        "x-permission": "authenticated",
-        "x-owner-only": true
+        "x-owner-only": true,
+        "x-permission": "authenticated"
       }
     },
     "/api/v1/permissions": {
@@ -9122,6 +9407,28 @@
           }
         }
       },
+      "DownloadSubtitle": {
+        "type": "object",
+        "description": "What a manual download asks for: one candidate of a search, named by the\nlanguage and kind the search showed for it.",
+        "required": [
+          "providerId",
+          "language",
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/SubtitleKind"
+          },
+          "language": {
+            "type": "string",
+            "description": "A language code such as `en` or `pt-BR`."
+          },
+          "providerId": {
+            "type": "string",
+            "description": "The candidate's `providerId` from a search."
+          }
+        }
+      },
       "Episode": {
         "type": "object",
         "required": [
@@ -12971,6 +13278,59 @@
               "null"
             ],
             "format": "int32"
+          }
+        }
+      },
+      "SubtitleCandidate": {
+        "type": "object",
+        "description": "One candidate of a manual search, with the score it would get\n(docs/08-integrations.md, \"Which subtitle is chosen\"). Unlike the\nautomatic fetch, a manual search lists every candidate, including ones\nbelow the minimum score and machine translations.",
+        "required": [
+          "providerId",
+          "language",
+          "kind",
+          "release",
+          "score",
+          "hashMatch",
+          "trusted",
+          "downloadCount",
+          "rating",
+          "machineTranslated"
+        ],
+        "properties": {
+          "downloadCount": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "hashMatch": {
+            "type": "boolean"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/SubtitleKind"
+          },
+          "language": {
+            "type": "string"
+          },
+          "machineTranslated": {
+            "type": "boolean"
+          },
+          "providerId": {
+            "type": "string",
+            "description": "The provider's id, to give to the download route."
+          },
+          "rating": {
+            "type": "number",
+            "format": "double"
+          },
+          "release": {
+            "type": "string"
+          },
+          "score": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "trusted": {
+            "type": "boolean"
           }
         }
       },

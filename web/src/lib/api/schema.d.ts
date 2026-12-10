@@ -936,6 +936,50 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/movies/{id}/files/{fid}/subtitles/download": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Downloads one candidate of a manual search for a movie file and records
+         *     it. The candidate is looked up again with its language and kind, so those
+         *     must be the ones the search showed. A subtitle the file already has is
+         *     kept: the download is refused with 409 before any quota is spent, and the
+         *     file is never overwritten.
+         */
+        post: operations["download_movie_subtitle"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/movies/{id}/files/{fid}/subtitles/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Searches the provider for the candidates of one movie file, every one of
+         *     them with its score, best first. A manual choice may go below the minimum
+         *     score and may be a machine translation.
+         */
+        get: operations["search_movie_subtitles"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/movies/{id}/language-profile": {
         parameters: {
             query?: never;
@@ -1064,6 +1108,28 @@ export interface paths {
          */
         post: operations["scan_subtitles"];
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/movies/{id}/subtitles/{sid}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Deletes a subtitle of a movie: the file is discarded as a deleted movie
+         *     file is (docs/09-filesystem.md: into the recycle bin when one is set, or
+         *     erased when it is not), and the row goes with it. A file that is already
+         *     gone only loses its row.
+         */
+        delete: operations["delete_movie_subtitle"];
         options?: never;
         head?: never;
         patch?: never;
@@ -2246,6 +2312,17 @@ export interface components {
             tags?: number[] | null;
             url?: string | null;
             username?: string | null;
+        };
+        /**
+         * @description What a manual download asks for: one candidate of a search, named by the
+         *     language and kind the search showed for it.
+         */
+        DownloadSubtitle: {
+            kind: components["schemas"]["SubtitleKind"];
+            /** @description A language code such as `en` or `pt-BR`. */
+            language: string;
+            /** @description The candidate's `providerId` from a search. */
+            providerId: string;
         };
         Episode: {
             /** Format: int32 */
@@ -3591,6 +3668,28 @@ export interface components {
             relativePath: string;
             /** Format: int32 */
             score?: number | null;
+        };
+        /**
+         * @description One candidate of a manual search, with the score it would get
+         *     (docs/08-integrations.md, "Which subtitle is chosen"). Unlike the
+         *     automatic fetch, a manual search lists every candidate, including ones
+         *     below the minimum score and machine translations.
+         */
+        SubtitleCandidate: {
+            /** Format: int64 */
+            downloadCount: number;
+            hashMatch: boolean;
+            kind: components["schemas"]["SubtitleKind"];
+            language: string;
+            machineTranslated: boolean;
+            /** @description The provider's id, to give to the download route. */
+            providerId: string;
+            /** Format: double */
+            rating: number;
+            release: string;
+            /** Format: int32 */
+            score: number;
+            trusted: boolean;
         };
         /**
          * @description What a subtitle is for.
@@ -6827,6 +6926,163 @@ export interface operations {
             };
         };
     };
+    download_movie_subtitle: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Movie id */
+                id: number;
+                /** @description Movie file id */
+                fid: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DownloadSubtitle"];
+            };
+        };
+        responses: {
+            /** @description The downloaded subtitle */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Subtitle"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such movie or file */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The file already has this subtitle, or the subtitle provider is not configured */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed, or the candidate is not for this language and kind */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The subtitle download quota is used up until the reset time in the detail */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The subtitle provider failed */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    search_movie_subtitles: {
+        parameters: {
+            query?: {
+                /** @description A language code such as `en` or `pt-BR`. */
+                language?: string;
+                kind?: components["schemas"]["SubtitleKind"];
+            };
+            header?: never;
+            path: {
+                /** @description Movie id */
+                id: number;
+                /** @description Movie file id */
+                fid: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The candidates, best score first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubtitleCandidate"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such movie or file */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The subtitle provider is not configured */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The subtitle provider failed */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     set_movie_language_profile: {
         parameters: {
             query?: never;
@@ -7163,6 +7419,47 @@ export interface operations {
                 };
             };
             /** @description No such movie */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_movie_subtitle: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Movie id */
+                id: number;
+                /** @description Subtitle id */
+                sid: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such movie or subtitle */
             404: {
                 headers: {
                     [name: string]: unknown;
