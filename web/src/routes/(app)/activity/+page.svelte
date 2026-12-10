@@ -123,7 +123,7 @@
 		<Table.Root class="mt-4">
 			<Table.Header>
 				<Table.Row>
-					<Table.Head>Movie</Table.Head>
+					<Table.Head>Title</Table.Head>
 					<Table.Head>Release</Table.Head>
 					<Table.Head>Client</Table.Head>
 					<Table.Head class="w-44">Progress</Table.Head>
@@ -138,15 +138,20 @@
 			<Table.Body>
 				{#each queue.data as item (item.id)}
 					{@const percent = progressPercent(item.progress)}
+					{@const title = item.showTitle ?? item.movieTitle ?? ''}
 					<Table.Row>
 						<Table.Cell class="font-medium">
-							<a
-								class="underline-offset-4 hover:underline"
-								href={resolve('/(app)/library/[id]', { id: String(item.movieId) })}
-							>
-								{item.movieTitle}
-							</a>
-							<span class="text-xs text-muted-foreground">({item.movieYear})</span>
+							{#if item.movieId !== null}
+								<a
+									class="underline-offset-4 hover:underline"
+									href={resolve('/(app)/library/[id]', { id: String(item.movieId) })}
+								>
+									{title}
+								</a>
+								<span class="text-xs text-muted-foreground">({item.movieYear})</span>
+							{:else}
+								{title}
+							{/if}
 						</Table.Cell>
 						<Table.Cell class="max-w-xs">
 							<div class="truncate" title={item.releaseTitle}>{item.releaseTitle}</div>
@@ -161,7 +166,7 @@
 								<div
 									class="h-2 flex-1 overflow-hidden rounded-full bg-secondary"
 									role="progressbar"
-									aria-label={`Progress for ${item.movieTitle}`}
+									aria-label={`Progress for ${title}`}
 									aria-valuemin={0}
 									aria-valuemax={100}
 									aria-valuenow={percent}

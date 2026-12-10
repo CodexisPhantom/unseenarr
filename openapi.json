@@ -1609,6 +1609,80 @@
         "x-permission": "clients:manage"
       }
     },
+    "/api/v1/episodes/{episode_id}/releases": {
+      "get": {
+        "tags": [
+          "releases"
+        ],
+        "summary": "Searches the releases of one episode now.",
+        "operationId": "search_episode_releases",
+        "parameters": [
+          {
+            "name": "episode_id",
+            "in": "path",
+            "description": "Episode id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "profileId",
+            "in": "query",
+            "description": "Quality profile id. Defaults to the stored `Any` profile, else the\nfirst profile, else Sonarr's default TV profile.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Scored releases and per-indexer errors",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TvReleases"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such episode or show",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid profileId",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "search:run"
+      }
+    },
     "/api/v1/events": {
       "get": {
         "tags": [
@@ -7513,6 +7587,60 @@
         "x-permission": "library:edit"
       }
     },
+    "/api/v1/shows/{id}/search": {
+      "post": {
+        "tags": [
+          "shows"
+        ],
+        "summary": "Searches the missing episodes of one show now.",
+        "operationId": "search_show_now",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Show id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "How many episodes were searched and grabbed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SearchSummary"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such show",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "search:run"
+      }
+    },
     "/api/v1/shows/{id}/seasons/{season_number}": {
       "patch": {
         "tags": [
@@ -7585,6 +7713,90 @@
           }
         },
         "x-permission": "library:edit"
+      }
+    },
+    "/api/v1/shows/{id}/seasons/{season_number}/releases": {
+      "get": {
+        "tags": [
+          "releases"
+        ],
+        "summary": "Searches the releases of one season (packs and its episodes) now.",
+        "operationId": "search_season_releases",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Show id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "season_number",
+            "in": "path",
+            "description": "Season number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "profileId",
+            "in": "query",
+            "description": "Quality profile id. Defaults to the stored `Any` profile, else the\nfirst profile, else Sonarr's default TV profile.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Scored releases and per-indexer errors",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TvReleases"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such show",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid profileId",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "search:run"
       }
     },
     "/api/v1/tags": {
@@ -12089,9 +12301,7 @@
         "type": "object",
         "required": [
           "id",
-          "movieId",
-          "movieTitle",
-          "movieYear",
+          "episodeIds",
           "releaseTitle",
           "qualityId",
           "customFormatScore",
@@ -12118,6 +12328,14 @@
               "string",
               "null"
             ]
+          },
+          "episodeIds": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Episodes a show download covers; empty for a movie download."
           },
           "error": {
             "type": [
@@ -12148,8 +12366,12 @@
             "format": "int32"
           },
           "movieId": {
-            "type": "integer",
-            "format": "int32"
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Set for a movie download, `null` for a show download."
           },
           "movieProfileId": {
             "type": [
@@ -12159,10 +12381,16 @@
             "format": "int32"
           },
           "movieTitle": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "movieYear": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int32"
           },
           "progress": {
@@ -12176,6 +12404,20 @@
           },
           "releaseTitle": {
             "type": "string"
+          },
+          "showId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Set for a show download, `null` for a movie download."
+          },
+          "showTitle": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "size": {
             "type": "integer",
@@ -13666,6 +13908,195 @@
           "targetUserId": {
             "type": "string",
             "description": "An enabled user who receives the Owner role."
+          }
+        }
+      },
+      "TvRelease": {
+        "type": "object",
+        "description": "One parsed and scored TV release returned from a manual search.",
+        "required": [
+          "id",
+          "guid",
+          "title",
+          "indexerId",
+          "indexerName",
+          "qualityId",
+          "qualityName",
+          "protocol",
+          "languages",
+          "proper",
+          "repack",
+          "accepted",
+          "rejections",
+          "score",
+          "episodeIds",
+          "releaseType"
+        ],
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          },
+          "ageHours": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Age in hours since `published_at`."
+          },
+          "episodeIds": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Episodes the release covers, in show order."
+          },
+          "guid": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "description": "Short-lived cache reference id to pass to grab."
+          },
+          "indexerId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "indexerName": {
+            "type": "string"
+          },
+          "languages": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Lowercase ISO 639-1 language codes (or `multi`) parsed from the title."
+          },
+          "leechers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "proper": {
+            "type": "boolean"
+          },
+          "protocol": {
+            "type": "string",
+            "description": "Download protocol (`torrent`)."
+          },
+          "publishedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "UTC ISO 8601 publish timestamp, if reported by the indexer."
+          },
+          "qualityId": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Radarr quality id (`0` is `Unknown`)."
+          },
+          "qualityName": {
+            "type": "string",
+            "description": "Radarr quality name, e.g. `WEBDL-1080p`."
+          },
+          "rejections": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReleaseRejection"
+            },
+            "description": "Empty when `accepted` is true; otherwise every broken rule in order."
+          },
+          "releaseGroup": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "releaseType": {
+            "type": "string",
+            "description": "`episode`, `multi_episode`, `season_pack`, `multi_season_pack` or\n`unknown`."
+          },
+          "repack": {
+            "type": "boolean"
+          },
+          "score": {
+            "$ref": "#/components/schemas/ReleaseScore"
+          },
+          "seeders": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Size in bytes, if reported by the indexer.",
+            "minimum": 0
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "TvReleases": {
+        "type": "object",
+        "description": "Result of a manual TV release search.",
+        "required": [
+          "showId",
+          "qualityProfileId",
+          "releases",
+          "indexerErrors"
+        ],
+        "properties": {
+          "episodeId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Set for an episode search."
+          },
+          "indexerErrors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IndexerSearchError"
+            },
+            "description": "Per-indexer failures; a failing indexer does not fail the search."
+          },
+          "qualityProfileId": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The quality profile the releases were scored against (`0` for the\nbuilt-in default TV profile)."
+          },
+          "releases": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TvRelease"
+            },
+            "description": "Accepted releases first, then rejected releases, sorted best-first."
+          },
+          "seasonNumber": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Set for a season search."
+          },
+          "showId": {
+            "type": "integer",
+            "format": "int32"
           }
         }
       },

@@ -12,11 +12,26 @@ pub const DEFAULT_TTL: Duration = Duration::from_secs(15 * 60);
 /// Default upper bound on cached releases across searches.
 pub const DEFAULT_MAX_ENTRIES: usize = 4096;
 
+/// What a searched release is for: one movie profile, or the episodes of a
+/// show (one episode, several, or a whole season pack) under a quality
+/// profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CachedTarget {
+    Movie {
+        movie_id: i32,
+        movie_profile_id: i32,
+    },
+    Tv {
+        show_id: i32,
+        episode_ids: Vec<i32>,
+        quality_profile_id: i32,
+    },
+}
+
 /// Everything a later grab needs for one searched release.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedRelease {
-    pub movie_id: i32,
-    pub movie_profile_id: i32,
+    pub target: CachedTarget,
     pub indexer_id: i32,
     pub indexer_name: String,
     pub guid: String,
@@ -205,8 +220,10 @@ mod tests {
 
     fn sample(title: &str) -> CachedRelease {
         CachedRelease {
-            movie_id: 1,
-            movie_profile_id: 10,
+            target: CachedTarget::Movie {
+                movie_id: 1,
+                movie_profile_id: 10,
+            },
             indexer_id: 2,
             indexer_name: "Alpha".to_owned(),
             guid: format!("guid:{title}"),

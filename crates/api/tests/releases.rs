@@ -516,8 +516,13 @@ async fn merges_and_ranks_results_from_two_indexers_and_skips_disabled() {
         let id = item["id"].as_str().unwrap();
         assert!(ids.insert(id.to_owned()), "duplicate release id");
         let cached = fx.app.state.search_cache.get(id).expect("cached release");
-        assert_eq!(cached.movie_id, movie_id as i32);
-        assert_eq!(cached.movie_profile_id, movie_profile_id as i32);
+        assert_eq!(
+            cached.target,
+            unseenarr_core::search::CachedTarget::Movie {
+                movie_id: movie_id as i32,
+                movie_profile_id: movie_profile_id as i32,
+            }
+        );
         assert_eq!(cached.guid, item["guid"].as_str().unwrap());
         assert_eq!(cached.protocol, "torrent");
     }

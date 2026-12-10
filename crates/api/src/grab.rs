@@ -13,7 +13,7 @@ use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use unseenarr_core::permission::Permission;
-use unseenarr_core::search::CachedRelease;
+use unseenarr_core::search::{CachedRelease, CachedTarget};
 use utoipa::ToSchema;
 
 use crate::AppState;
@@ -26,20 +26,21 @@ const SABNZBD: &str = "sabnzbd";
 /// The protocol of Usenet releases.
 const USENET: &str = "usenet";
 
-/// One lock per movie profile, so that the one-active-download guard and the
-/// add cannot interleave with another grab of the same profile.
+/// One lock per movie profile or show, so that the one-active-download
+/// guard and the add cannot interleave with another grab of the same
+/// profile or show.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ProfileLocks {
-    locks: Arc<Mutex<HashMap<i32, Arc<AsyncMutex<()>>>>>,
+    locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
 }
 
 impl ProfileLocks {
-    /// Waits for the turn of `movie_profile_id`; dropping the guard frees the
-    /// next caller.
-    pub(crate) async fn acquire(&self, movie_profile_id: i32) -> OwnedMutexGuard<()> {
+    /// Waits for the turn of `key` (a movie profile or a show); dropping the
+    /// guard frees the next caller.
+    pub(crate) async fn acquire(&self, key: &str) -> OwnedMutexGuard<()> {
         let lock = {
             let mut locks = self.locks.lock().expect("profile locks");
-            Arc::clone(locks.entry(movie_profile_id).or_default())
+            Arc::clone(locks.entry(key.to_owned()).or_default())
         };
         lock.lock_owned().await
     }
@@ -88,17 +89,23 @@ pub async fn grab_release(
         .search_cache
         .get(&body.id)
         .ok_or_else(Problem::not_found)?;
-    let movie = db::movies::find(&state.db, release.movie_id)
-        .await
-        .map_err(failed)?
-        .ok_or_else(Problem::not_found)?;
-    ensure_root_folder_access(
-        &state,
-        &caller,
-        Permission::ReleaseGrab,
-        movie.model.root_folder_id,
-    )
-    .await?;
+    let root_folder_id = match &release.target {
+        CachedTarget::Movie { movie_id, .. } => {
+            let movie = db::movies::find(&state.db, *movie_id)
+                .await
+                .map_err(failed)?
+                .ok_or_else(Problem::not_found)?;
+            movie.model.root_folder_id
+        }
+        CachedTarget::Tv { show_id, .. } => {
+            let show = db::shows::find(&state.db, *show_id)
+                .await
+                .map_err(failed)?
+                .ok_or_else(Problem::not_found)?;
+            show.root_folder_id
+        }
+    };
+    ensure_root_folder_access(&state, &caller, Permission::ReleaseGrab, root_folder_id).await?;
     grab_cached(&state, &body.id).await.map(Json)
 }
 
@@ -119,27 +126,54 @@ pub(crate) async fn send_to_client(
     state: &AppState,
     release: &CachedRelease,
 ) -> Result<Grabbed, Problem> {
-    let movie = db::movies::find(&state.db, release.movie_id)
-        .await
-        .map_err(failed)?
-        .ok_or_else(Problem::not_found)?;
+    enum Resolved {
+        Movie(db::movies::Movie),
+        Tv(db::entities::shows::Model),
+    }
+    let resolved = match &release.target {
+        CachedTarget::Movie { movie_id, .. } => Resolved::Movie(
+            db::movies::find(&state.db, *movie_id)
+                .await
+                .map_err(failed)?
+                .ok_or_else(Problem::not_found)?,
+        ),
+        CachedTarget::Tv { show_id, .. } => Resolved::Tv(
+            db::shows::find(&state.db, *show_id)
+                .await
+                .map_err(failed)?
+                .ok_or_else(Problem::not_found)?,
+        ),
+    };
     if !release.accepted {
         return Err(Problem::validation(
             "id",
-            "the movie's quality profile rejected this release",
+            "the quality profile rejected this release",
         ));
     }
-    // The check, the add and the insert happen under the profile's lock, so a
-    // second grab of the same profile cannot pass the guard in between.
-    let _profile = state.grabs.acquire(release.movie_profile_id).await;
-    if db::downloads::has_active_for_profile(&state.db, release.movie_profile_id)
-        .await
-        .map_err(failed)?
-    {
-        return Err(Problem::conflict(
-            "download_exists",
-            "The movie profile already has an active download",
-        ));
+    // The check, the add and the insert happen under the profile's (or
+    // show's) lock, so a second grab cannot pass the guard in between.
+    let lock_key = match &release.target {
+        CachedTarget::Movie {
+            movie_profile_id, ..
+        } => format!("movie-profile:{movie_profile_id}"),
+        CachedTarget::Tv { show_id, .. } => format!("show:{show_id}"),
+    };
+    let _guard = state.grabs.acquire(&lock_key).await;
+    let already_active = match &release.target {
+        CachedTarget::Movie {
+            movie_profile_id, ..
+        } => db::downloads::has_active_for_profile(&state.db, *movie_profile_id).await,
+        CachedTarget::Tv { episode_ids, .. } => {
+            db::downloads::has_active_for_episodes(&state.db, episode_ids).await
+        }
+    }
+    .map_err(failed)?;
+    if already_active {
+        let message = match &release.target {
+            CachedTarget::Movie { .. } => "The movie profile already has an active download",
+            CachedTarget::Tv { .. } => "An episode in this release already has an active download",
+        };
+        return Err(Problem::conflict("download_exists", message));
     }
     // Every database prerequisite is resolved before the client is asked, so a
     // failure here leaves the client untouched.
@@ -152,13 +186,18 @@ pub(crate) async fn send_to_client(
         .await
         .map_err(failed)?
         .into_iter()
-        .filter(|client| serves_movie(client, &movie.tags))
+        .filter(|client| match &resolved {
+            Resolved::Movie(movie) => serves_movie(client, &movie.tags),
+            // Shows carry no tags yet, so only an untagged client serves them.
+            Resolved::Tv(_) => client.model.enabled && client.tags.is_empty(),
+        })
         .find(|client| (client.model.kind == SABNZBD) == usenet)
         .ok_or_else(|| {
-            Problem::conflict(
-                "no_download_client",
-                "No enabled download client serves this movie",
-            )
+            let message = match &resolved {
+                Resolved::Movie(_) => "No enabled download client serves this movie",
+                Resolved::Tv(_) => "No enabled download client serves this show",
+            };
+            Problem::conflict("no_download_client", message)
         })?;
     let url = release
         .magnet_url
@@ -207,23 +246,53 @@ pub(crate) async fn send_to_client(
                 )
             })?,
     };
-    let download = match db::downloads::create(
-        &state.db,
-        db::downloads::NewDownload {
-            movie_id: release.movie_id,
-            movie_profile_id: Some(release.movie_profile_id),
-            indexer_id,
-            download_client_id: Some(client.model.id),
-            client_download_id: client_download_id.clone(),
-            release_title: release.title.clone(),
-            quality_id: release.quality_id,
-            custom_format_score: release.custom_format_score,
-            size: i64::try_from(release.size.unwrap_or(0)).unwrap_or(i64::MAX),
-            state: "queued".into(),
-        },
-    )
-    .await
-    {
+    let size = i64::try_from(release.size.unwrap_or(0)).unwrap_or(i64::MAX);
+    let inserted = match &release.target {
+        CachedTarget::Movie {
+            movie_id,
+            movie_profile_id,
+        } => {
+            db::downloads::create(
+                &state.db,
+                db::downloads::NewDownload {
+                    movie_id: *movie_id,
+                    movie_profile_id: Some(*movie_profile_id),
+                    indexer_id,
+                    download_client_id: Some(client.model.id),
+                    client_download_id: client_download_id.clone(),
+                    release_title: release.title.clone(),
+                    quality_id: release.quality_id,
+                    custom_format_score: release.custom_format_score,
+                    size,
+                    state: "queued".into(),
+                },
+            )
+            .await
+        }
+        CachedTarget::Tv {
+            show_id,
+            episode_ids,
+            ..
+        } => {
+            db::downloads::create_for_show(
+                &state.db,
+                db::downloads::NewShowDownload {
+                    show_id: *show_id,
+                    episode_ids: episode_ids.clone(),
+                    indexer_id,
+                    download_client_id: Some(client.model.id),
+                    client_download_id: client_download_id.clone(),
+                    release_title: release.title.clone(),
+                    quality_id: release.quality_id,
+                    custom_format_score: release.custom_format_score,
+                    size,
+                    state: "queued".into(),
+                },
+            )
+            .await
+        }
+    };
+    let download = match inserted {
         Ok(download) => download,
         Err(error) => {
             // The client already holds the release: take it back, so the queue
@@ -260,18 +329,20 @@ pub(crate) async fn send_to_client(
         "qualityId": release.quality_id,
         "size": release.size,
     });
-    if let Err(error) =
-        db::history::record_grabbed(&state.db, release.movie_id, data.to_string()).await
-    {
+    let recorded = match &resolved {
+        Resolved::Movie(movie) => {
+            db::history::record_grabbed(&state.db, movie.model.id, data.to_string()).await
+        }
+        Resolved::Tv(_) => db::history::record_grabbed_show(&state.db, data.to_string()).await,
+    };
+    if let Err(error) = recorded {
         // The client already holds the release: a missing activity row must not
         // turn a successful grab into an error.
         tracing::error!(%error, download_id = download.id, "could not record the grab");
     }
-    crate::notifications::notify(
-        state,
-        "grabbed",
-        serde_json::json!({
-            "movieId": release.movie_id,
+    let payload = match &resolved {
+        Resolved::Movie(movie) => serde_json::json!({
+            "movieId": movie.model.id,
             "movieTitle": movie.model.title,
             "downloadId": download.id,
             "releaseTitle": release.title,
@@ -279,8 +350,21 @@ pub(crate) async fn send_to_client(
             "qualityId": release.quality_id,
             "size": release.size,
         }),
-    )
-    .await;
+        Resolved::Tv(show) => serde_json::json!({
+            "showId": show.id,
+            "showTitle": show.title,
+            "episodeIds": match &release.target {
+                CachedTarget::Tv { episode_ids, .. } => episode_ids.clone(),
+                CachedTarget::Movie { .. } => Vec::new(),
+            },
+            "downloadId": download.id,
+            "releaseTitle": release.title,
+            "indexerId": release.indexer_id,
+            "qualityId": release.quality_id,
+            "size": release.size,
+        }),
+    };
+    crate::notifications::notify(state, "grabbed", payload).await;
     Ok(Grabbed {
         download_id: download.id,
         download_client_id: client.model.id,

@@ -53,6 +53,7 @@ mod tags;
 mod tasks;
 mod tmdb;
 mod trash_guides;
+mod tv_releases;
 mod tvdb;
 mod users;
 mod web;
@@ -556,6 +557,18 @@ pub fn routes() -> ApiRouter {
         )
         .require(Permission::LibraryDelete, routes!(shows::delete_show))
         .require(Permission::SearchRun, routes!(releases::search_movie))
+        .require(
+            Permission::SearchRun,
+            routes!(tv_releases::search_episode_releases),
+        )
+        .require(
+            Permission::SearchRun,
+            routes!(tv_releases::search_season_releases),
+        )
+        .require(
+            Permission::SearchRun,
+            routes!(missing_search::search_show_now),
+        )
         .require(
             Permission::SearchRun,
             routes!(missing_search::search_movie_now),

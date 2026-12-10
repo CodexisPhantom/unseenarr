@@ -395,6 +395,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/episodes/{episode_id}/releases": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Searches the releases of one episode now. */
+        get: operations["search_episode_releases"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/events": {
         parameters: {
             query?: never;
@@ -1772,6 +1789,23 @@ export interface paths {
         patch: operations["set_episode_monitored"];
         trace?: never;
     };
+    "/api/v1/shows/{id}/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Searches the missing episodes of one show now. */
+        post: operations["search_show_now"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/shows/{id}/seasons/{season_number}": {
         parameters: {
             query?: never;
@@ -1787,6 +1821,23 @@ export interface paths {
         head?: never;
         /** Monitors or unmonitors one season and all its episodes. */
         patch: operations["set_season_monitored"];
+        trace?: never;
+    };
+    "/api/v1/shows/{id}/seasons/{season_number}/releases": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Searches the releases of one season (packs and its episodes) now. */
+        get: operations["search_season_releases"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/tags": {
@@ -3234,6 +3285,8 @@ export interface components {
             /** Format: int32 */
             downloadClientId?: number | null;
             downloadClientName?: string | null;
+            /** @description Episodes a show download covers; empty for a movie download. */
+            episodeIds: number[];
             error?: string | null;
             /**
              * Format: int64
@@ -3248,13 +3301,16 @@ export interface components {
             grabbedAt: string;
             /** Format: int32 */
             id: number;
-            /** Format: int32 */
-            movieId: number;
+            /**
+             * Format: int32
+             * @description Set for a movie download, `null` for a show download.
+             */
+            movieId?: number | null;
             /** Format: int32 */
             movieProfileId?: number | null;
-            movieTitle: string;
+            movieTitle?: string | null;
             /** Format: int32 */
-            movieYear: number;
+            movieYear?: number | null;
             /**
              * Format: double
              * @description Progress from `0.0` to `1.0`.
@@ -3263,6 +3319,12 @@ export interface components {
             /** Format: int32 */
             qualityId: number;
             releaseTitle: string;
+            /**
+             * Format: int32
+             * @description Set for a show download, `null` for a movie download.
+             */
+            showId?: number | null;
+            showTitle?: string | null;
             /** Format: int64 */
             size: number;
             /**
@@ -3813,6 +3875,82 @@ export interface components {
             password: string;
             /** @description An enabled user who receives the Owner role. */
             targetUserId: string;
+        };
+        /** @description One parsed and scored TV release returned from a manual search. */
+        TvRelease: {
+            accepted: boolean;
+            /**
+             * Format: double
+             * @description Age in hours since `published_at`.
+             */
+            ageHours?: number | null;
+            /** @description Episodes the release covers, in show order. */
+            episodeIds: number[];
+            guid: string;
+            /** @description Short-lived cache reference id to pass to grab. */
+            id: string;
+            /** Format: int32 */
+            indexerId: number;
+            indexerName: string;
+            /** @description Lowercase ISO 639-1 language codes (or `multi`) parsed from the title. */
+            languages: string[];
+            /** Format: int32 */
+            leechers?: number | null;
+            proper: boolean;
+            /** @description Download protocol (`torrent`). */
+            protocol: string;
+            /** @description UTC ISO 8601 publish timestamp, if reported by the indexer. */
+            publishedAt?: string | null;
+            /**
+             * Format: int32
+             * @description Radarr quality id (`0` is `Unknown`).
+             */
+            qualityId: number;
+            /** @description Radarr quality name, e.g. `WEBDL-1080p`. */
+            qualityName: string;
+            /** @description Empty when `accepted` is true; otherwise every broken rule in order. */
+            rejections: components["schemas"]["ReleaseRejection"][];
+            releaseGroup?: string | null;
+            /**
+             * @description `episode`, `multi_episode`, `season_pack`, `multi_season_pack` or
+             *     `unknown`.
+             */
+            releaseType: string;
+            repack: boolean;
+            score: components["schemas"]["ReleaseScore"];
+            /** Format: int32 */
+            seeders?: number | null;
+            /**
+             * Format: int64
+             * @description Size in bytes, if reported by the indexer.
+             */
+            size?: number | null;
+            title: string;
+        };
+        /** @description Result of a manual TV release search. */
+        TvReleases: {
+            /**
+             * Format: int32
+             * @description Set for an episode search.
+             */
+            episodeId?: number | null;
+            /** @description Per-indexer failures; a failing indexer does not fail the search. */
+            indexerErrors: components["schemas"]["IndexerSearchError"][];
+            /**
+             * Format: int32
+             * @description The quality profile the releases were scored against (`0` for the
+             *     built-in default TV profile).
+             */
+            qualityProfileId: number;
+            /** @description Accepted releases first, then rejected releases, sorted best-first. */
+            releases: components["schemas"]["TvRelease"][];
+            /**
+             * Format: int32
+             * @description Set for a season search.
+             */
+            seasonNumber?: number | null;
+            /** Format: int32 */
+            showId: number;
         };
         TvdbSettings: {
             apiKeyMustBeReentered: boolean;
@@ -5112,6 +5250,62 @@ export interface operations {
             };
             /** @description The client refused the login or did not answer */
             502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    search_episode_releases: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Quality profile id. Defaults to the stored `Any` profile, else the
+                 *     first profile, else Sonarr's default TV profile.
+                 */
+                profileId?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Episode id */
+                episode_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Scored releases and per-indexer errors */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TvReleases"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such episode or show */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid profileId */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -9842,6 +10036,47 @@ export interface operations {
             };
         };
     };
+    search_show_now: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Show id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description How many episodes were searched and grabbed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SearchSummary"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such show */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     set_season_monitored: {
         parameters: {
             query?: never;
@@ -9880,6 +10115,64 @@ export interface operations {
             };
             /** @description No such show or season */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    search_season_releases: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Quality profile id. Defaults to the stored `Any` profile, else the
+                 *     first profile, else Sonarr's default TV profile.
+                 */
+                profileId?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Show id */
+                id: number;
+                /** @description Season number */
+                season_number: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Scored releases and per-indexer errors */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TvReleases"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such show */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid profileId */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

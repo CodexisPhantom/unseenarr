@@ -259,6 +259,29 @@ pub fn default_profiles() -> Vec<DefaultProfile> {
     ]
 }
 
+/// Sonarr's default profile for a show, in `Quality::TV_DEFAULT_ORDER`
+/// (docs/07-release-scoring.md): every TV quality allowed, cutoff at the
+/// highest allowed quality. Shows carry no quality profile of their own yet,
+/// so TV searches score against the profile the caller picks, or this one
+/// when none is picked and none is stored.
+pub fn default_tv_profile() -> Profile {
+    Profile {
+        name: "Any".to_owned(),
+        items: Quality::TV_DEFAULT_ORDER
+            .into_iter()
+            .map(|quality| Item::Quality {
+                quality_id: quality.id(),
+                allowed: true,
+            })
+            .collect(),
+        cutoff_quality_id: Quality::Bluray1080p.id(),
+        language: LANGUAGE_ANY.to_owned(),
+        min_format_score: 0,
+        cutoff_format_score: 0,
+        min_upgrade_format_score: 1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,6 +429,27 @@ mod tests {
                 .sum();
             assert_eq!(count, Quality::ALL.len(), "{}", default.name);
         }
+    }
+
+    #[test]
+    fn the_default_tv_profile_is_valid_and_allows_every_tv_quality() {
+        let profile = default_tv_profile();
+        assert_eq!(validate(&profile), Ok(()));
+        for quality in Quality::TV_DEFAULT_ORDER {
+            assert!(
+                profile.items.iter().any(|item| matches!(
+                    item,
+                    Item::Quality { quality_id, allowed: true } if *quality_id == quality.id()
+                )),
+                "{}",
+                quality.name()
+            );
+        }
+        assert_eq!(
+            profile.cutoff_quality_id,
+            Quality::Bluray1080p.id(),
+            "the cutoff matches the seeded Any profile"
+        );
     }
 
     #[test]

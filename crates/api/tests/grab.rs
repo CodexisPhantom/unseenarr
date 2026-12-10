@@ -9,7 +9,7 @@ use db::entities::{history, quality_profiles, root_folders};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
-use unseenarr_core::search::{CachedRelease, SearchCache};
+use unseenarr_core::search::{CachedRelease, CachedTarget, SearchCache};
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -196,8 +196,10 @@ async fn mount_qbittorrent(server: &MockServer, add_status: u16, adds: u64) {
 
 fn cached_release(movie_id: i32, movie_profile_id: i32, accepted: bool) -> CachedRelease {
     CachedRelease {
-        movie_id,
-        movie_profile_id,
+        target: CachedTarget::Movie {
+            movie_id,
+            movie_profile_id,
+        },
         indexer_id: 1,
         indexer_name: "Alpha".to_owned(),
         guid: "guid:matrix".to_owned(),

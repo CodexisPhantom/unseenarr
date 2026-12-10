@@ -1,0 +1,579 @@
+//! Episode and season-pack search, grab, missing search, RSS sync and
+//! season-pack import (issue #91, docs/07-release-scoring.md,
+//! docs/09-filesystem.md).
+use api::{AppState, router};
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{Method, Request, StatusCode, header};
+use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
+use db::entities::{
+    downloads, episode_files, episodes, quality_profiles, root_folders, seasons, shows,
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tower::ServiceExt;
+use wiremock::matchers::{body_string_contains, method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const HOST: &str = "unseenarr.test";
+const ORIGIN: &str = "http://unseenarr.test";
+const PASSWORD: &str = "correct horse";
+const CATEGORY: &str = "unseenarr";
+const HASH: &str = "aaaabbbbccccddddeeeeffff0000111122223333";
+const JACKETT_CAPS: &str = include_str!("../../../fixtures/torznab/jackett_caps.xml");
+
+struct App {
+    router: Router,
+    state: AppState,
+    owner: String,
+    _dir: TempDir,
+}
+
+impl App {
+    async fn new() -> Self {
+        let (db, dir) = db::testing::temp_db().await;
+        let mut state = AppState::new(db, "test secret", None).await.unwrap();
+        state.settings_overrides = db::settings::Overrides::default();
+        let mut app = Self {
+            router: router(state.clone()),
+            state,
+            owner: String::new(),
+            _dir: dir,
+        };
+        let body = json!({ "name": "Owner", "email": "owner@example.com", "password": PASSWORD });
+        let (status, cookie, reply) = app
+            .send(Method::POST, "/api/v1/setup", None, Some(body))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+        app.owner = cookie.unwrap();
+        app
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Option<String>, Value) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, HOST)
+            .header(header::ORIGIN, ORIGIN);
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        let body = match body {
+            Some(body) => {
+                request = request.header(header::CONTENT_TYPE, "application/json");
+                Body::from(body.to_string())
+            }
+            None => Body::empty(),
+        };
+        let response = self
+            .router
+            .clone()
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let cookie = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .find(|cookie| cookie.contains("session_token="))
+            .map(|cookie| cookie.split(';').next().unwrap().to_owned());
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (
+            status,
+            cookie,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn owner(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let (status, _, body) = self.send(method, path, Some(&self.owner), body).await;
+        (status, body)
+    }
+}
+
+async fn direct_state() -> (AppState, TempDir) {
+    let (db, dir) = db::testing::temp_db().await;
+    let state = AppState::new(db, "test secret", None).await.unwrap();
+    (state, dir)
+}
+
+/// A monitored show with season 1 holding three aired episodes.
+async fn seed_show(state: &AppState, root_path: &str) -> (i32, Vec<i32>) {
+    let folder = root_folders::ActiveModel {
+        path: Set(root_path.to_owned()),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    let show = shows::ActiveModel {
+        tvdb_id: Set(Some(78804)),
+        tmdb_id: Set(Some(1399)),
+        imdb_id: Set(Some("tt0944947".into())),
+        metadata_provider: Set("tvdb".into()),
+        title: Set("Example Show".into()),
+        original_title: Set(None),
+        sort_title: Set("example show".into()),
+        year: Set(2026),
+        overview: Set(None),
+        runtime: Set(Some(60)),
+        status: Set("continuing".into()),
+        series_type: Set("standard".into()),
+        network: Set(None),
+        poster_path: Set(None),
+        season_folder: Set(true),
+        root_folder_id: Set(folder.id),
+        folder_name: Set("Example Show".into()),
+        monitored: Set(true),
+        monitor_new_items: Set("all".into()),
+        refreshed_at: Set(None),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    seasons::ActiveModel {
+        show_id: Set(show.id),
+        season_number: Set(1),
+        monitored: Set(true),
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    let mut episode_ids = Vec::new();
+    for number in 1..=3 {
+        let episode = episodes::ActiveModel {
+            show_id: Set(show.id),
+            season_number: Set(1),
+            episode_number: Set(number),
+            title: Set(format!("Episode {number}")),
+            air_date: Set(Some(format!("2026-01-{number:02}"))),
+            runtime: Set(Some(60)),
+            monitored: Set(true),
+            added_at: Set(db::now()),
+            updated_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&state.db)
+        .await
+        .unwrap();
+        episode_ids.push(episode.id);
+    }
+    (show.id, episode_ids)
+}
+
+async fn add_indexer(state: &AppState, server: &MockServer) {
+    db::indexers::create(
+        &state.db,
+        db::indexers::Values {
+            name: "Alpha".into(),
+            kind: "torznab".into(),
+            url: format!("{}/api", server.uri()),
+            api_key: db::secret::encrypt(&state.secrets, &db::secret::Secret::new("key")),
+            categories: json!([]),
+            priority: 25,
+            use_proxy: false,
+            enabled: true,
+            tags: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+async fn add_client(state: &AppState, server: &MockServer) {
+    db::download_clients::create(
+        &state.db,
+        db::download_clients::Values {
+            name: "Local".into(),
+            kind: "qbittorrent".into(),
+            url: server.uri(),
+            username: Some("admin".into()),
+            password: Some(db::secret::encrypt(
+                &state.secrets,
+                &db::secret::Secret::new("good"),
+            )),
+            api_key: None,
+            category: CATEGORY.into(),
+            remote_path: None,
+            local_path: None,
+            enabled: true,
+            remove_completed: false,
+            tags: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+fn feed(title: &str, guid: &str, size: u64) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+<channel>
+<item>
+<title>{title}</title>
+<guid>{guid}</guid>
+<description>test release</description>
+<size>{size}</size>
+<torznab:attr name="seeders" value="10"/>
+<torznab:attr name="peers" value="12"/>
+<torznab:attr name="infohash" value="{HASH}"/>
+<torznab:attr name="magneturl" value="magnet:?xt=urn:btih:{HASH}&amp;dn=x"/>
+</item>
+</channel>
+</rss>"#
+    )
+}
+
+async fn mount_torznab_tvsearch(server: &MockServer, body: String, adds: u64) {
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "caps"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(JACKETT_CAPS))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "tvsearch"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .expect(adds)
+        .mount(server)
+        .await;
+}
+
+async fn mount_qbittorrent(server: &MockServer, adds: u64) {
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "SID=abc; path=/")
+                .set_body_string("Ok."),
+        )
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/categories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            CATEGORY: { "name": CATEGORY, "savePath": "/downloads" },
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .and(body_string_contains(CATEGORY))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .expect(adds)
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn an_episode_search_scores_the_release_and_the_grab_links_the_episode() {
+    let torznab = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &torznab,
+        feed(
+            "Example.Show.S01E02.1080p.WEBDL.x264-GRP",
+            "guid-ep2",
+            5_000_000_000,
+        ),
+        1,
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_show(&app.state, "/shows").await;
+    add_indexer(&app.state, &torznab).await;
+    add_client(&app.state, &qbittorrent).await;
+
+    let episode_id = episode_ids[1];
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/episodes/{episode_id}/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["showId"], show_id);
+    assert_eq!(reply["episodeId"], episode_id);
+    let releases = reply["releases"].as_array().expect("releases");
+    assert_eq!(releases.len(), 1, "{reply}");
+    assert_eq!(releases[0]["accepted"], true, "{reply}");
+    assert_eq!(releases[0]["qualityName"], "WEBDL-1080p");
+    assert_eq!(releases[0]["episodeIds"], json!([episode_id]));
+    assert_eq!(releases[0]["releaseType"], "episode");
+
+    let release_id = releases[0]["id"].as_str().unwrap().to_owned();
+    let (status, grabbed) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": release_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{grabbed}");
+    let download_id = grabbed["downloadId"].as_i64().unwrap() as i32;
+    let download = db::downloads::find(&app.state.db, download_id)
+        .await
+        .unwrap()
+        .expect("download row");
+    assert_eq!(download.show_id, Some(show_id));
+    assert_eq!(download.movie_id, None);
+    let linked = db::shows::episodes_of_download(&app.state.db, download_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        linked.iter().map(|e| e.id).collect::<Vec<_>>(),
+        [episode_id]
+    );
+
+    // The queue lists the show download with its episode.
+    let (status, queue) = app.owner(Method::GET, "/api/v1/queue", None).await;
+    assert_eq!(status, StatusCode::OK, "{queue}");
+    let items = queue.as_array().expect("queue items");
+    assert_eq!(items.len(), 1, "{queue}");
+    assert_eq!(items[0]["showId"], show_id);
+    assert_eq!(items[0]["showTitle"], "Example Show");
+    assert_eq!(items[0]["episodeIds"], json!([episode_id]));
+    assert!(items[0]["movieId"].is_null(), "{queue}");
+}
+
+#[tokio::test]
+async fn a_season_search_grabs_a_pack_covering_every_episode() {
+    let torznab = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &torznab,
+        feed(
+            "Example.Show.S01.1080p.WEBDL.x264-GRP",
+            "guid-pack",
+            15_000_000_000,
+        ),
+        1,
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_show(&app.state, "/shows").await;
+    add_indexer(&app.state, &torznab).await;
+    add_client(&app.state, &qbittorrent).await;
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/shows/{show_id}/seasons/1/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let releases = reply["releases"].as_array().expect("releases");
+    assert_eq!(releases.len(), 1, "{reply}");
+    assert_eq!(releases[0]["accepted"], true, "{reply}");
+    assert_eq!(releases[0]["releaseType"], "season_pack");
+    assert_eq!(releases[0]["episodeIds"], json!(episode_ids));
+
+    let release_id = releases[0]["id"].as_str().unwrap().to_owned();
+    let (status, grabbed) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": release_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{grabbed}");
+    let download_id = grabbed["downloadId"].as_i64().unwrap() as i32;
+    let linked = db::shows::episodes_of_download(&app.state.db, download_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        linked.iter().map(|e| e.id).collect::<Vec<_>>(),
+        episode_ids,
+        "a pack grab links every episode of the season"
+    );
+}
+
+#[tokio::test]
+async fn a_missing_aired_episode_is_searched_automatically() {
+    let torznab = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &torznab,
+        feed(
+            "Example.Show.S01E02.1080p.WEBDL.x264-GRP",
+            "guid-missing",
+            5_000_000_000,
+        ),
+        1,
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+
+    let (state, _dir) = direct_state().await;
+    let (show_id, episode_ids) = seed_show(&state, "/shows").await;
+    add_indexer(&state, &torznab).await;
+    add_client(&state, &qbittorrent).await;
+
+    let summary = api::missing_search::run(&state).await.unwrap();
+    assert!(summary.searched >= 1, "{summary:?}");
+    assert_eq!(summary.grabbed, 1, "{summary:?}");
+    let rows = downloads::Entity::find().all(&state.db).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].show_id, Some(show_id));
+    let linked = db::shows::episodes_of_download(&state.db, rows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(
+        linked.iter().map(|e| e.id).collect::<Vec<_>>(),
+        [episode_ids[1]]
+    );
+}
+
+#[tokio::test]
+async fn rss_sync_grabs_an_episode_from_the_feed() {
+    let torznab = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "caps"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(JACKETT_CAPS))
+        .mount(&torznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed(
+            "Example.Show.S01E01.1080p.WEBDL.x264-GRP",
+            "guid-rss",
+            5_000_000_000,
+        )))
+        .mount(&torznab)
+        .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+
+    let (state, _dir) = direct_state().await;
+    let (show_id, episode_ids) = seed_show(&state, "/shows").await;
+    add_indexer(&state, &torznab).await;
+    add_client(&state, &qbittorrent).await;
+
+    api::rss::run(&state).await.unwrap();
+    let rows = downloads::Entity::find().all(&state.db).await.unwrap();
+    assert_eq!(rows.len(), 1, "RSS sync grabbed the episode");
+    assert_eq!(rows[0].show_id, Some(show_id));
+    let linked = db::shows::episodes_of_download(&state.db, rows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(
+        linked.iter().map(|e| e.id).collect::<Vec<_>>(),
+        [episode_ids[0]]
+    );
+}
+
+#[tokio::test]
+async fn a_season_pack_fixture_imports_every_episode_with_the_sonarr_names() {
+    let (state, _dir) = direct_state().await;
+    let library = tempfile::tempdir().unwrap();
+    let downloads_dir = tempfile::tempdir().unwrap();
+    let (show_id, episode_ids) = seed_show(&state, &library.path().to_string_lossy()).await;
+
+    let pack = downloads_dir.path();
+    for number in 1..=3 {
+        std::fs::write(
+            pack.join(format!(
+                "Example.Show.S01E{number:02}.1080p.WEBDL.x264-GRP.mkv"
+            )),
+            format!("episode {number}"),
+        )
+        .unwrap();
+    }
+    // A file for an episode the download does not list, and a sample: both
+    // are skipped, not imported.
+    std::fs::write(
+        pack.join("Example.Show.S01E04.1080p.WEBDL.x264-GRP.mkv"),
+        "episode 4",
+    )
+    .unwrap();
+    std::fs::write(pack.join("Example.Show.S01E02.sample.mkv"), "sample").unwrap();
+
+    let download = db::downloads::create_for_show(
+        &state.db,
+        db::downloads::NewShowDownload {
+            show_id,
+            episode_ids: episode_ids.clone(),
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "hash-pack".into(),
+            release_title: "Example.Show.S01.1080p.WEBDL.x264-GRP".into(),
+            quality_id: 3,
+            custom_format_score: 0,
+            size: 9_000_000_000,
+            state: "completed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::downloads::set_content_path(&state.db, download.id, &pack.to_string_lossy())
+        .await
+        .unwrap();
+
+    let summary = api::importer::run_pending(&state).await;
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 1,
+            failed: 0
+        }
+    );
+
+    let season_dir = library.path().join("Example Show").join("Season 1");
+    for number in 1..=3 {
+        let target = season_dir.join(format!(
+            "Example Show - S01E{number:02} - Episode {number} WEBDL-1080p.mkv"
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&target)
+                .unwrap_or_else(|_| { panic!("expected imported file {}", target.display()) }),
+            format!("episode {number}")
+        );
+    }
+    assert!(
+        !season_dir
+            .join("Example Show - S01E04 - Episode 4 WEBDL-1080p.mkv")
+            .exists()
+    );
+
+    let files = db::shows::files_of(&state.db, show_id).await.unwrap();
+    assert_eq!(files.len(), 3, "every pack episode is recorded once");
+    for (index, file) in files.iter().enumerate() {
+        let linked = db::shows::episodes_of_file(&state.db, file.id)
+            .await
+            .unwrap();
+        assert_eq!(linked.len(), 1, "{}", file.relative_path);
+        assert_eq!(linked[0].id, episode_ids[index]);
+    }
+    let stored = db::downloads::find(&state.db, download.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, "imported");
+    let _ = episode_files::Entity::find().all(&state.db).await.unwrap();
+    let _ = quality_profiles::Entity::find()
+        .one(&state.db)
+        .await
+        .unwrap();
+}

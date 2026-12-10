@@ -733,6 +733,121 @@ pub fn movie_folder_name(title: &str, year: i32) -> String {
     })
 }
 
+/// What an episode file name is built from. `episodes` holds one
+/// `(season, episode)` pair per covered episode, in order, and
+/// `episode_titles` is parallel to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpisodeFacts {
+    pub series_title: String,
+    /// `standard`, `daily` or `anime`: picks the daily template for `daily`.
+    pub series_type: String,
+    pub episodes: Vec<(i32, i32)>,
+    pub episode_titles: Vec<String>,
+    /// `YYYY-MM-DD` for a daily episode.
+    pub air_date: Option<String>,
+    /// The `{Quality Full}` value, for example `WEBDL-1080p`.
+    pub quality_title: Option<String>,
+}
+
+/// The Sonarr default episode file name, without the extension
+/// (docs/09-filesystem.md, "Naming templates for TV"): the standard and
+/// anime templates are `{Series Title} - S{season:00}E{episode:00} -
+/// {Episode Title} {Quality Full}`, the daily one replaces the numbering
+/// with `{Air-Date}`. A file covering several episodes of one season uses
+/// the prefixed-range multi-episode style (`S01E01-E03`) and joins the
+/// titles with ` + `. An empty episode title drops its segment, as a token
+/// with an empty value does in Sonarr.
+pub fn episode_file_name(config: &NamingConfig, facts: &EpisodeFacts) -> String {
+    let clean = |text: &str| file_component(&strip_forbidden(&config.clean_file_name(text.trim())));
+    let series = clean(&facts.series_title);
+    let titles: Vec<String> = facts
+        .episode_titles
+        .iter()
+        .map(|title| clean(title))
+        .filter(|title| !title.is_empty())
+        .collect();
+    let numbering = if facts.series_type == "daily" {
+        facts
+            .air_date
+            .as_deref()
+            .filter(|date| !date.trim().is_empty())
+            .map(|date| date.trim().to_owned())
+            .or_else(|| season_episode_range(&facts.episodes))
+    } else {
+        season_episode_range(&facts.episodes)
+    };
+
+    let mut parts: Vec<String> = Vec::new();
+    if !series.is_empty() {
+        parts.push(series);
+    }
+    if let Some(numbering) = numbering.filter(|text| !text.is_empty()) {
+        parts.push(numbering);
+    }
+    if !titles.is_empty() {
+        parts.push(titles.join(" + "));
+    }
+    // The templates write `{Quality Full}` after a space, not a dash.
+    let quality = facts
+        .quality_title
+        .as_deref()
+        .map(clean)
+        .filter(|text| !text.is_empty());
+    let joined = parts.join(" - ");
+    let name = file_component(&match quality {
+        Some(quality) if joined.is_empty() => quality,
+        Some(quality) => format!("{joined} {quality}"),
+        None => joined,
+    });
+    if name.is_empty() {
+        "Untitled".to_owned()
+    } else {
+        name
+    }
+}
+
+/// `S01E02` for one episode, `S01E01-E03` for a range in one season
+/// (prefixed range), and one such range per season joined with `-` when a
+/// file spans seasons. `None` when there are no episodes.
+fn season_episode_range(episodes: &[(i32, i32)]) -> Option<String> {
+    if episodes.is_empty() {
+        return None;
+    }
+    let mut ranges: Vec<String> = Vec::new();
+    let mut start = 0;
+    while start < episodes.len() {
+        let season = episodes[start].0;
+        let mut end = start;
+        while end + 1 < episodes.len() && episodes[end + 1].0 == season {
+            end += 1;
+        }
+        let first = episodes[start].1;
+        let last = episodes[end].1;
+        if first == last {
+            ranges.push(format!("S{season:02}E{first:02}"));
+        } else {
+            ranges.push(format!("S{season:02}E{first:02}-E{last:02}"));
+        }
+        start = end + 1;
+    }
+    Some(ranges.join("-"))
+}
+
+/// The season folder of an episode file, relative to the show folder:
+/// `Season {season}`, `Specials` for season 0, and nothing when the show
+/// has season folders turned off (docs/09-filesystem.md).
+pub fn season_folder_name(config: &NamingConfig, season_folders: bool, season: i32) -> String {
+    if !season_folders {
+        return String::new();
+    }
+    let name = if season == 0 {
+        "Specials".to_owned()
+    } else {
+        format!("Season {season}")
+    };
+    folder_component(&strip_forbidden(&config.clean_file_name(&name)))
+}
+
 /// The movie and file of Radarr's naming examples
 /// (`FileNameSampleService`), for the preview in settings.
 pub fn sample() -> (MovieFacts, FileFacts) {

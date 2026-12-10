@@ -954,3 +954,57 @@ fn check_safe(rendered: &str, root: &Path, case: usize, config: &NamingConfig, f
         "path escapes, {context}"
     );
 }
+
+#[test]
+fn episode_names_follow_the_sonarr_defaults() {
+    let config = NamingConfig::default();
+    let facts = |series_type: &str, episodes: &[(i32, i32)], titles: &[&str]| EpisodeFacts {
+        series_title: "Example Show".to_owned(),
+        series_type: series_type.to_owned(),
+        episodes: episodes.to_vec(),
+        episode_titles: titles.iter().map(|t| t.to_string()).collect(),
+        air_date: None,
+        quality_title: Some("WEBDL-1080p".to_owned()),
+    };
+    assert_eq!(
+        episode_file_name(&config, &facts("standard", &[(1, 2)], &["The Episode"])),
+        "Example Show - S01E02 - The Episode WEBDL-1080p"
+    );
+    assert_eq!(
+        episode_file_name(
+            &config,
+            &facts(
+                "standard",
+                &[(1, 1), (1, 2), (1, 3)],
+                &["One", "Two", "Three"]
+            )
+        ),
+        "Example Show - S01E01-E03 - One + Two + Three WEBDL-1080p"
+    );
+    assert_eq!(
+        episode_file_name(&config, &facts("standard", &[(0, 1)], &["Special"])),
+        "Example Show - S00E01 - Special WEBDL-1080p"
+    );
+    let daily = EpisodeFacts {
+        air_date: Some("2024-05-17".to_owned()),
+        ..facts("daily", &[], &["Daily One"])
+    };
+    assert_eq!(
+        episode_file_name(&config, &daily),
+        "Example Show - 2024-05-17 - Daily One WEBDL-1080p"
+    );
+    let untitled = facts("standard", &[(2, 5)], &[""]);
+    assert_eq!(
+        episode_file_name(&config, &untitled),
+        "Example Show - S02E05 WEBDL-1080p"
+    );
+}
+
+#[test]
+fn season_folders_follow_the_sonarr_defaults() {
+    let config = NamingConfig::default();
+    assert_eq!(season_folder_name(&config, true, 1), "Season 1");
+    assert_eq!(season_folder_name(&config, true, 0), "Specials");
+    assert_eq!(season_folder_name(&config, false, 1), "");
+    assert_eq!(season_folder_name(&config, false, 0), "");
+}
