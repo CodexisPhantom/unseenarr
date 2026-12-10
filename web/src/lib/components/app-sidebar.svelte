@@ -13,6 +13,7 @@
 	import RulerIcon from '@lucide/svelte/icons/ruler';
 	import SearchIcon from '@lucide/svelte/icons/search';
 	import ShieldIcon from '@lucide/svelte/icons/shield';
+	import TvIcon from '@lucide/svelte/icons/tv';
 	import UsersIcon from '@lucide/svelte/icons/users';
 	import SlidersIcon from '@lucide/svelte/icons/sliders-horizontal';
 	import ServerIcon from '@lucide/svelte/icons/server';
@@ -28,6 +29,7 @@
 
 	const icons = {
 		library: LibraryIcon,
+		shows: TvIcon,
 		collections: LayersIcon,
 		add: PlusIcon,
 		import: ImportIcon,
