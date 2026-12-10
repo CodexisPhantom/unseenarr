@@ -15,7 +15,7 @@ This document explains the conventions. The compat APIs are in
 | Audit log | `/audit-log` | M1 |
 | Permission catalog | `/permissions` | M1 |
 | Movies | `/movies`, `/movies/lookup`, `/movies/{id}/profiles`, `/movies/{id}/files`, `/movies/{id}/search` | M2, M5 |
-| Shows | `/shows`, `/shows/lookup`, `/shows/{id}/seasons/{season_number}`, `/shows/{id}/episodes/{episode_id}` | M7 |
+| Shows | `/shows`, `/shows/lookup`, `/shows/{id}/seasons/{season_number}`, `/shows/{id}/episodes/{episode_id}`, `/shows/{id}/search` | M7 |
 | Collections | `/collections` | M2 |
 | Root folders, tags | `/root-folders`, `/tags` | M2 |
 | Quality profiles, qualities | `/quality-profiles`, `/qualities` | M2 |
@@ -25,7 +25,7 @@ This document explains the conventions. The compat APIs are in
 | Logs | `/logs` | M5 |
 | Library adoption | `/library/scan`, `/library/adopt` | M2 |
 | Indexers | `/indexers`, `/indexers/{id}/test` | M3 |
-| Releases | `/movies/{id}/releases`, `/releases/grab` | M3, M4 |
+| Releases | `/movies/{id}/releases`, `/episodes/{episode_id}/releases`, `/shows/{id}/seasons/{season_number}/releases`, `/releases/grab` | M3, M4, M7 |
 | Download clients | `/download-clients` | M4 |
 | Queue | `/queue` | M4 |
 | Events | `/events` (SSE) | M4 |

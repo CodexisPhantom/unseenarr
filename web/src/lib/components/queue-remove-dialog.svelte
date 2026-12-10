@@ -64,10 +64,12 @@
 				<Checkbox bind:checked={removeFromClient} />
 				Remove from download client
 			</Label>
-			<Label class="gap-2 font-normal">
-				<Checkbox bind:checked={blocklist} />
-				Add release to blocklist
-			</Label>
+			{#if !item?.showId}
+				<Label class="gap-2 font-normal">
+					<Checkbox bind:checked={blocklist} />
+					Add release to blocklist
+				</Label>
+			{/if}
 		</div>
 		{#if failure}
 			<p role="alert" class="text-sm text-destructive">{failure}</p>
