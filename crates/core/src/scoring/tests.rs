@@ -1308,6 +1308,273 @@ fn upgrades_disabled_wants_no_file() {
     assert!(!wants_file(&profile("en"), false, Some(existing)));
 }
 
+use super::{
+    TvContext, TvEpisode, TvExisting, TvShow, TvTarget, episode_is_wanted, evaluate_tv, rank_tv,
+};
+
+fn tv_episode(
+    id: i32,
+    season: i32,
+    episode: i32,
+    air_date: Option<&'static str>,
+) -> TvEpisode<'static> {
+    TvEpisode {
+        id,
+        season,
+        episode,
+        absolute: Some(season * 100 + episode),
+        air_date,
+        air_date_utc: None,
+        runtime_minutes: Some(60),
+        monitored: true,
+    }
+}
+
+fn tv_episodes() -> Vec<TvEpisode<'static>> {
+    vec![
+        tv_episode(1, 1, 1, Some("2026-01-01")),
+        tv_episode(2, 1, 2, Some("2026-01-08")),
+        tv_episode(3, 1, 3, Some("2026-01-15")),
+        tv_episode(4, 2, 1, Some("2027-01-01")),
+    ]
+}
+
+struct TvFixture {
+    episodes: Vec<TvEpisode<'static>>,
+    existing: HashMap<i32, TvExisting>,
+    active: Vec<i32>,
+    manual_override: bool,
+}
+
+impl TvFixture {
+    fn new() -> Self {
+        Self {
+            episodes: tv_episodes(),
+            existing: HashMap::new(),
+            active: Vec::new(),
+            manual_override: false,
+        }
+    }
+
+    fn decide(&self, title: &str, size_mb: u64) -> super::TvDecision<'static> {
+        self.decide_target(title, size_mb, TvTarget::Episode(2))
+    }
+
+    fn decide_target(
+        &self,
+        title: &str,
+        size_mb: u64,
+        target: TvTarget,
+    ) -> super::TvDecision<'static> {
+        let profile = Box::leak(Box::new(profile("any")));
+        let limits = Box::leak(Box::new(limits()));
+        // The decision borrows the context pieces, so leak clones for the
+        // `'static` test helper.
+        let episodes: &'static [TvEpisode<'static>] = Box::leak(Box::new(self.episodes.clone()));
+        let existing: &'static HashMap<i32, TvExisting> =
+            Box::leak(Box::new(self.existing.clone()));
+        let active: &'static [i32] = Box::leak(Box::new(self.active.clone()));
+        let rel = release(title, size_mb, Some(10));
+        let ctx = TvContext {
+            show: TvShow {
+                title: "Example Show",
+                original_title: None,
+                year: Some(2026),
+                runtime_minutes: Some(60),
+            },
+            episodes,
+            target,
+            profile,
+            upgrade_allowed: true,
+            size_limits: limits,
+            existing,
+            active_episode_ids: active,
+            blocklisted: &[],
+            manual_override: self.manual_override,
+            today: "2026-06-01",
+        };
+        evaluate_tv(
+            &ctx,
+            Candidate {
+                release: ReleaseRef::Torrent(Box::leak(Box::new(rel))),
+                indexer_priority: 1,
+                indexer_tags: &[],
+            },
+        )
+    }
+}
+
+#[test]
+fn a_matching_episode_release_is_accepted() {
+    let d = TvFixture::new().decide("Example.Show.S01E02.1080p.WEBDL.x264-GRP", 3000);
+    assert_eq!(d.covered_episode_ids, [2]);
+    assert_eq!(d.quality, Quality::WebDl1080p);
+    assert!(d.accepted(), "{:?}", d.rejections);
+}
+
+#[test]
+fn a_release_for_another_episode_or_show_is_rejected() {
+    let fixture = TvFixture::new();
+    let other_episode = fixture.decide("Example.Show.S01E03.1080p.WEBDL.x264-GRP", 3000);
+    assert!(other_episode.rejections.contains(&R::WrongEpisode));
+    let other_show = fixture.decide("Other.Show.S01E02.1080p.WEBDL.x264-GRP", 3000);
+    assert!(other_show.rejections.contains(&R::WrongShow));
+}
+
+#[test]
+fn a_season_pack_covers_the_whole_season() {
+    let d = TvFixture::new().decide_target(
+        "Example.Show.S01.1080p.WEBDL.x264-GRP",
+        9000,
+        TvTarget::Season(1),
+    );
+    assert_eq!(d.covered_episode_ids, [1, 2, 3]);
+    assert!(d.accepted(), "{:?}", d.rejections);
+}
+
+#[test]
+fn an_unmonitored_or_unaired_episode_is_not_wanted() {
+    let mut fixture = TvFixture::new();
+    fixture.episodes[1].monitored = false;
+    let d = fixture.decide("Example.Show.S01E02.1080p.WEBDL.x264-GRP", 3000);
+    assert!(
+        d.rejections.contains(&R::EpisodeNotWanted),
+        "{:?}",
+        d.rejections
+    );
+
+    let mut fixture = TvFixture::new();
+    fixture.episodes[1].air_date = Some("2027-01-01");
+    let d = fixture.decide("Example.Show.S01E02.1080p.WEBDL.x264-GRP", 3000);
+    assert!(
+        d.rejections.contains(&R::EpisodeNotWanted),
+        "{:?}",
+        d.rejections
+    );
+    assert!(!episode_is_wanted(
+        &fixture.episodes[1],
+        None,
+        &profile("any"),
+        true,
+        "2026-06-01"
+    ));
+}
+
+#[test]
+fn an_episode_in_an_active_download_is_refused_even_by_hand() {
+    let mut fixture = TvFixture::new();
+    fixture.active = vec![2];
+    fixture.manual_override = true;
+    let d = fixture.decide("Example.Show.S01E02.1080p.WEBDL.x264-GRP", 3000);
+    assert!(
+        d.rejections.contains(&R::AlreadyDownloading),
+        "{:?}",
+        d.rejections
+    );
+    assert!(!d.accepted());
+}
+
+#[test]
+fn a_multi_season_pack_is_hand_grabbed_only() {
+    let title = "Example.Show.S01-S02.1080p.WEBDL.x264-GRP";
+    let automatic = TvFixture::new().decide_target(title, 12000, TvTarget::Season(1));
+    assert!(
+        automatic.rejections.contains(&R::MultiSeasonPack),
+        "{:?}",
+        automatic.rejections
+    );
+    let mut manual = TvFixture::new();
+    manual.manual_override = true;
+    let grabbed = manual.decide_target(title, 12000, TvTarget::Season(1));
+    assert!(grabbed.accepted(), "{:?}", grabbed.rejections);
+}
+
+#[test]
+fn a_better_quality_upgrades_an_existing_episode_file() {
+    let mut fixture = TvFixture::new();
+    fixture.existing.insert(
+        2,
+        TvExisting {
+            existing: Existing {
+                quality: Quality::Hdtv720p,
+                version: 1,
+                custom_format_score: 0,
+            },
+            covers: 1,
+        },
+    );
+    let upgrade = fixture.decide("Example.Show.S01E02.1080p.WEBDL.x264-GRP", 3000);
+    assert!(upgrade.accepted(), "{:?}", upgrade.rejections);
+    let same = fixture.decide("Example.Show.S01E02.720p.HDTV.x264-GRP", 3000);
+    assert!(!same.accepted(), "{:?}", same.rejections);
+    assert!(
+        same.rejections
+            .iter()
+            .any(|r| matches!(r, R::NotAnUpgrade | R::CutoffMet | R::EpisodeNotWanted))
+    );
+}
+
+#[test]
+fn an_anime_absolute_release_matches_by_number() {
+    let d = TvFixture::new().decide("[Erai-raws] Example Show - 102 [1080p]", 3000);
+    assert_eq!(d.covered_episode_ids, [2]);
+}
+
+#[test]
+fn a_season_search_prefers_the_pack_and_an_episode_search_the_single() {
+    let fixture = TvFixture::new();
+    let profile = profile("any");
+    let limits = limits();
+    let pack = release("Example.Show.S01.1080p.WEBDL.x264-GRP", 9000, Some(10));
+    let single = release("Example.Show.S01E02.1080p.WEBDL.x264-GRP", 3000, Some(10));
+    let candidates = |items: &'static [Release]| {
+        items
+            .iter()
+            .map(|rel| Candidate {
+                release: ReleaseRef::Torrent(rel),
+                indexer_priority: 1,
+                indexer_tags: &[],
+            })
+            .collect::<Vec<_>>()
+    };
+    let both: &'static [Release] = Box::leak(Box::new([pack.clone(), single.clone()]));
+    let season_ctx = TvContext {
+        show: TvShow {
+            title: "Example Show",
+            original_title: None,
+            year: Some(2026),
+            runtime_minutes: Some(60),
+        },
+        episodes: &fixture.episodes,
+        target: TvTarget::Season(1),
+        profile: &profile,
+        upgrade_allowed: true,
+        size_limits: &limits,
+        existing: &fixture.existing,
+        active_episode_ids: &fixture.active,
+        blocklisted: &[],
+        manual_override: false,
+        today: "2026-06-01",
+    };
+    let ranked = rank_tv(&season_ctx, candidates(both));
+    assert_eq!(
+        ranked[0].covered_episode_ids,
+        [1, 2, 3],
+        "the pack wins a season search"
+    );
+
+    let episode_ctx = TvContext {
+        target: TvTarget::Episode(2),
+        ..season_ctx
+    };
+    let ranked = rank_tv(&episode_ctx, candidates(both));
+    assert_eq!(
+        ranked[0].covered_episode_ids,
+        [2],
+        "the single wins an episode search"
+    );
+}
+
 #[test]
 fn a_file_below_the_cutoff_format_score_keeps_the_search_wanted() {
     let mut profile = profile("en");

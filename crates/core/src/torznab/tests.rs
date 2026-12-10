@@ -433,6 +433,165 @@ async fn a_refused_address_is_not_called() {
     );
 }
 
+fn tv_query() -> TvQuery {
+    TvQuery {
+        tvdb_id: Some(78804),
+        tmdb_id: Some(1399),
+        imdb_id: Some("tt0944947".to_owned()),
+        title: "Game of Thrones".to_owned(),
+        season: Some(1),
+        episode: Some(2),
+        categories: vec![5000, 5030],
+    }
+}
+
+#[test]
+fn a_jackett_caps_answer_lists_the_tv_search_mode() {
+    let caps = parse_caps(JACKETT_CAPS).unwrap();
+    let tv = caps.tv_search.expect("jackett advertises tv-search");
+    assert!(tv.supports("season") && tv.supports("ep") && tv.supports("tvdbid"));
+    assert!(!tv.supports("tmdbid"));
+}
+
+#[test]
+fn a_mode_marked_unavailable_tv_search_is_absent() {
+    let xml = r#"<caps><searching>
+        <tv-search available="no" supportedParams="season,ep"/>
+    </searching></caps>"#;
+    assert!(parse_caps(xml).unwrap().tv_search.is_none());
+}
+
+#[test]
+fn an_episode_search_sends_the_tvdb_id_season_and_episode() {
+    let caps = parse_caps(JACKETT_CAPS).unwrap();
+    expect(
+        tv_params(&caps, &tv_query()).unwrap(),
+        &[
+            ("t", "tvsearch"),
+            ("tvdbid", "78804"),
+            ("season", "1"),
+            ("ep", "2"),
+            ("cat", "5000,5030"),
+        ],
+    );
+}
+
+#[test]
+fn a_season_search_sends_no_episode() {
+    let caps = parse_caps(JACKETT_CAPS).unwrap();
+    let query = TvQuery {
+        episode: None,
+        ..tv_query()
+    };
+    expect(
+        tv_params(&caps, &query).unwrap(),
+        &[
+            ("t", "tvsearch"),
+            ("tvdbid", "78804"),
+            ("season", "1"),
+            ("cat", "5000,5030"),
+        ],
+    );
+}
+
+#[test]
+fn a_tv_search_falls_back_to_the_imdb_id_then_text() {
+    let caps = parse_caps(JACKETT_CAPS).unwrap();
+    let by_imdb = TvQuery {
+        tvdb_id: None,
+        categories: vec![],
+        ..tv_query()
+    };
+    expect(
+        tv_params(&caps, &by_imdb).unwrap(),
+        &[
+            ("t", "tvsearch"),
+            ("imdbid", "0944947"),
+            ("season", "1"),
+            ("ep", "2"),
+        ],
+    );
+    let by_text = TvQuery {
+        tvdb_id: None,
+        imdb_id: None,
+        ..by_imdb.clone()
+    };
+    expect(
+        tv_params(&caps, &by_text).unwrap(),
+        &[
+            ("t", "tvsearch"),
+            ("q", "Game of Thrones"),
+            ("season", "1"),
+            ("ep", "2"),
+        ],
+    );
+    // A TMDB id is not used when the mode does not advertise `tmdbid`.
+    let by_tmdb = TvQuery {
+        imdb_id: None,
+        ..by_imdb
+    };
+    assert!(
+        pairs(tv_params(&caps, &by_tmdb).unwrap())
+            .contains(&("q".to_owned(), "Game of Thrones".to_owned()))
+    );
+}
+
+#[test]
+fn a_tv_text_search_carries_the_numbering_when_no_params_are_supported() {
+    let xml = r#"<caps><searching>
+        <tv-search available="yes" supportedParams="q"/>
+    </searching></caps>"#;
+    let caps = parse_caps(xml).unwrap();
+    let query = TvQuery {
+        tvdb_id: None,
+        imdb_id: None,
+        categories: vec![],
+        ..tv_query()
+    };
+    expect(
+        tv_params(&caps, &query).unwrap(),
+        &[("t", "tvsearch"), ("q", "Game of Thrones S01E02")],
+    );
+}
+
+#[test]
+fn an_indexer_without_a_tv_mode_gets_a_plain_search_with_the_numbering() {
+    let xml =
+        r#"<caps><searching><search available="yes" supportedParams="q"/></searching></caps>"#;
+    let caps = parse_caps(xml).unwrap();
+    let season = TvQuery {
+        episode: None,
+        categories: vec![],
+        ..tv_query()
+    };
+    expect(
+        tv_params(&caps, &season).unwrap(),
+        &[("t", "search"), ("q", "Game of Thrones S01")],
+    );
+    assert!(tv_params(&Caps::default(), &tv_query()).is_err());
+}
+
+#[tokio::test]
+async fn a_tv_search_sends_tvsearch_with_the_show_ids() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "tvsearch"))
+        .and(query_param("tvdbid", "78804"))
+        .and(query_param("season", "1"))
+        .and(query_param("ep", "2"))
+        .and(query_param("apikey", "secret"))
+        .respond_with(xml(JACKETT_MOVIE))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let caps = parse_caps(JACKETT_CAPS).unwrap();
+    let releases = client(&server, "secret")
+        .search_tv(&caps, &tv_query())
+        .await
+        .unwrap();
+    assert_eq!(releases.len(), 2);
+}
+
 #[tokio::test]
 async fn the_test_reads_caps_and_asks_for_one_item() {
     let server = MockServer::start().await;

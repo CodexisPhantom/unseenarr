@@ -14,6 +14,7 @@ use crate::profile::{Item, LANGUAGE_ANY, LANGUAGE_ORIGINAL, Profile};
 use crate::quality::{Quality, SizeCheck, SizeLimits};
 use crate::release::{self, Language, ParsedRelease};
 use crate::torznab::Release as TorznabRelease;
+use crate::tv_release::{ParsedTvRelease, TvReleaseType};
 
 /// Download protocol of a release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -276,6 +277,20 @@ pub enum Rejection {
     ProtocolNotAllowed,
     /// The Usenet release is older than the configured retention limit.
     RetentionExceeded,
+    /// The title or the year does not match the show (TV searches).
+    WrongShow,
+    /// The release name matches no episode of the show, or none of the
+    /// searched episode or season (TV searches).
+    WrongEpisode,
+    /// The release is a pack of several seasons (TV searches).
+    MultiSeasonPack,
+    /// The release is one part of a split episode (TV searches).
+    SplitEpisode,
+    /// A covered episode is not wanted: unmonitored, not aired, or its file
+    /// would not be upgraded by this release (TV searches).
+    EpisodeNotWanted,
+    /// A covered episode is already in an active download (TV searches).
+    AlreadyDownloading,
 }
 
 impl Rejection {
@@ -296,6 +311,12 @@ impl Rejection {
             Self::IndexerTags => "indexer_tags_mismatch",
             Self::ProtocolNotAllowed => "protocol_not_allowed",
             Self::RetentionExceeded => "retention_exceeded",
+            Self::WrongShow => "wrong_show",
+            Self::WrongEpisode => "wrong_episode",
+            Self::MultiSeasonPack => "multi_season_pack",
+            Self::SplitEpisode => "split_episode",
+            Self::EpisodeNotWanted => "episode_not_wanted",
+            Self::AlreadyDownloading => "already_downloading",
         }
     }
 
@@ -316,6 +337,12 @@ impl Rejection {
             Self::IndexerTags => "Indexer tags do not match any tag on the movie",
             Self::ProtocolNotAllowed => "Protocol is not allowed by the protocol preference",
             Self::RetentionExceeded => "Release age exceeds the configured Usenet retention limit",
+            Self::WrongShow => "Title or year does not match the show",
+            Self::WrongEpisode => "Release matches no episode of the show",
+            Self::MultiSeasonPack => "A multi-season pack can only be grabbed by hand",
+            Self::SplitEpisode => "A split episode can only be grabbed by hand",
+            Self::EpisodeNotWanted => "An episode this release covers is not wanted",
+            Self::AlreadyDownloading => "An episode this release covers is already downloading",
         }
     }
 }
@@ -496,49 +523,58 @@ fn language_of_code(code: &str) -> Option<Language> {
 /// movie. A `MULTI` release satisfies any language. A language code that the
 /// parser has no tag for cannot be matched by a tagged release.
 fn language_ok(profile: &Profile, movie: &Movie, parsed: &ParsedRelease) -> bool {
+    language_ok_values(profile, movie.original_language, &parsed.languages)
+}
+
+fn language_ok_values(
+    profile: &Profile,
+    original_language: Option<&str>,
+    languages: &[Language],
+) -> bool {
     let wanted = match profile.language.as_str() {
         LANGUAGE_ANY => return true,
-        LANGUAGE_ORIGINAL => movie.original_language,
+        LANGUAGE_ORIGINAL => original_language,
         code => Some(code),
     };
-    if parsed.languages.is_empty() {
+    if languages.is_empty() {
         // The release is in the original language. Unknown: give the doubt.
-        return match (wanted, movie.original_language) {
+        return match (wanted, original_language) {
             (Some(wanted), Some(original)) => wanted == original,
             _ => true,
         };
     }
-    parsed.languages.contains(&Language::Multi)
+    languages.contains(&Language::Multi)
         || wanted
             .and_then(language_of_code)
-            .is_some_and(|language| parsed.languages.contains(&language))
+            .is_some_and(|language| languages.contains(&language))
 }
 
 /// Whether the release replaces the existing file, as in the "Upgrade rules"
 /// of docs/07. Equal quality, score and revision is not an upgrade.
 fn is_upgrade(
-    ctx: &Context,
+    profile: &Profile,
+    upgrade_allowed: bool,
     existing: Existing,
     rank: usize,
     custom_format_score: i32,
     version: u8,
 ) -> bool {
-    if !ctx.upgrade_allowed {
+    if !upgrade_allowed {
         return false;
     }
-    let Some((current, _)) = find_item(ctx.profile, existing.quality) else {
+    let Some((current, _)) = find_item(profile, existing.quality) else {
         // The profile dropped the quality of the file: anything allowed is
         // better.
         return true;
     };
     match rank.cmp(&current) {
-        Ordering::Greater => cutoff_rank(ctx.profile).is_none_or(|cutoff| current < cutoff),
+        Ordering::Greater => cutoff_rank(profile).is_none_or(|cutoff| current < cutoff),
         Ordering::Equal => {
-            let score_upgrade = existing.custom_format_score < ctx.profile.cutoff_format_score
+            let score_upgrade = existing.custom_format_score < profile.cutoff_format_score
                 && custom_format_score
                     >= existing
                         .custom_format_score
-                        .saturating_add(ctx.profile.min_upgrade_format_score);
+                        .saturating_add(profile.min_upgrade_format_score);
             let revision_upgrade =
                 custom_format_score == existing.custom_format_score && version > existing.version;
             score_upgrade || revision_upgrade
@@ -626,7 +662,14 @@ pub fn evaluate<'a>(ctx: &Context<'a>, candidate: Candidate<'a>) -> Decision<'a>
     if let (Some(existing), Some(rank), true) = (ctx.existing, rank, allowed) {
         if !ctx.upgrade_allowed {
             rejections.push(Rejection::UpgradesDisabled);
-        } else if !is_upgrade(ctx, existing, rank, custom_format_score, parsed.version) {
+        } else if !is_upgrade(
+            ctx.profile,
+            ctx.upgrade_allowed,
+            existing,
+            rank,
+            custom_format_score,
+            parsed.version,
+        ) {
             let quality_met = find_item(ctx.profile, existing.quality)
                 .zip(cutoff_rank(ctx.profile))
                 .is_some_and(|((current, _), cutoff)| current >= cutoff);
@@ -768,6 +811,491 @@ pub fn rank_entries<'a, T>(
         .map(|(meta, candidate)| (meta, evaluate(ctx, candidate)))
         .collect();
     decisions.sort_by(|(_, a), (_, b)| compare(a, b));
+    decisions
+}
+
+/// The show a TV release is for.
+#[derive(Debug, Clone, Copy)]
+pub struct TvShow<'a> {
+    pub title: &'a str,
+    pub original_title: Option<&'a str>,
+    pub year: Option<u16>,
+    /// Fallback runtime (minutes) for episodes without one.
+    pub runtime_minutes: Option<u32>,
+}
+
+/// One episode of a show, as scoring and import need it.
+#[derive(Debug, Clone, Copy)]
+pub struct TvEpisode<'a> {
+    pub id: i32,
+    pub season: i32,
+    pub episode: i32,
+    pub absolute: Option<i32>,
+    /// `YYYY-MM-DD`, optionally with a time after it.
+    pub air_date: Option<&'a str>,
+    pub air_date_utc: Option<&'a str>,
+    pub runtime_minutes: Option<u32>,
+    pub monitored: bool,
+}
+
+impl<'a> TvEpisode<'a> {
+    /// The air date as `YYYY-MM-DD`, from the UTC stamp when present.
+    #[must_use]
+    pub fn aired_date(self) -> Option<&'a str> {
+        self.air_date_utc
+            .and_then(|date| date.get(..10))
+            .or_else(|| self.air_date.and_then(|date| date.get(..10)))
+    }
+
+    /// Whether the episode aired before `today` (`YYYY-MM-DD`). An episode
+    /// without an air date has not aired (docs/06-state-machines.md).
+    #[must_use]
+    pub fn aired_before(self, today: &str) -> bool {
+        self.aired_date().is_some_and(|date| date < today)
+    }
+}
+
+/// The file an episode already has, for the upgrade rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TvExisting {
+    pub existing: Existing,
+    /// How many episodes the file covers: a release covering fewer episodes
+    /// never replaces a multi-episode file.
+    pub covers: usize,
+}
+
+/// What a search is looking for: one episode, or one season (pack or
+/// episodes of it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TvTarget {
+    Episode(i32),
+    Season(i32),
+}
+
+/// Everything a TV decision depends on besides the release itself. Custom
+/// format scoring is movie-only for now, so a TV release scores 0 and the
+/// profile's `min_format_score` still applies.
+#[derive(Debug, Clone, Copy)]
+pub struct TvContext<'a> {
+    pub show: TvShow<'a>,
+    pub episodes: &'a [TvEpisode<'a>],
+    pub target: TvTarget,
+    pub profile: &'a Profile,
+    pub upgrade_allowed: bool,
+    pub size_limits: &'a HashMap<Quality, SizeLimits>,
+    /// The managed file of an episode, by episode id.
+    pub existing: &'a HashMap<i32, TvExisting>,
+    /// Episodes already in an active download.
+    pub active_episode_ids: &'a [i32],
+    /// Release titles on the show's blocklist.
+    pub blocklisted: &'a [String],
+    /// A manual search: a hand grab may override the multi-season, split
+    /// episode and not-wanted rules (docs/07-release-scoring.md). Automatic
+    /// searches (missing, RSS) never override.
+    pub manual_override: bool,
+    /// Reference date (`YYYY-MM-DD`) for the aired check.
+    pub today: &'a str,
+}
+
+/// The verdict on one TV release.
+#[derive(Debug, Clone)]
+pub struct TvDecision<'a> {
+    pub candidate: Candidate<'a>,
+    pub parsed: ParsedTvRelease,
+    pub quality: Quality,
+    /// Episodes the release name resolves to, in show order.
+    pub covered_episode_ids: Vec<i32>,
+    /// Empty when the release is accepted, else every rule it breaks.
+    pub rejections: Vec<Rejection>,
+    rank: Option<usize>,
+    preferred_distance: Option<u64>,
+}
+
+impl TvDecision<'_> {
+    pub fn accepted(&self) -> bool {
+        self.rejections.is_empty()
+    }
+
+    #[must_use]
+    pub const fn protocol(&self) -> Protocol {
+        self.candidate.release.protocol()
+    }
+
+    #[must_use]
+    pub fn quality_rank(&self) -> Option<usize> {
+        self.rank
+    }
+
+    /// Custom formats are not scored for TV releases yet.
+    #[must_use]
+    pub const fn custom_format_score(&self) -> i32 {
+        0
+    }
+
+    #[must_use]
+    pub fn matched_formats(&self) -> &[(String, i32)] {
+        &[]
+    }
+
+    #[must_use]
+    pub fn seeder_score(&self) -> u32 {
+        seeder_bucket(self.candidate.release.seeders())
+    }
+
+    #[must_use]
+    pub fn preferred_distance(&self) -> Option<u64> {
+        self.preferred_distance
+    }
+
+    fn protocol_health(&self) -> ProtocolHealth {
+        match self.protocol() {
+            // Usenet age needs a timestamp the TV context does not carry;
+            // equal health falls through to size.
+            Protocol::Usenet => ProtocolHealth::Usenet(0),
+            Protocol::Torrent => ProtocolHealth::Torrent(Reverse(self.seeder_score())),
+        }
+    }
+}
+
+/// The episodes a parsed TV release name covers, by the show's numbering
+/// (docs/07-release-scoring.md, "Matching a parsed name"): season and
+/// episode numbers when the name has them, the air date for a daily name,
+/// the absolute number for an anime name, and every episode of the named
+/// seasons for a season pack. A partial season pack matches nothing, as in
+/// Sonarr. Episode ids come back in show order, without duplicates.
+fn push_id(ids: &mut Vec<i32>, id: i32) {
+    if !ids.contains(&id) {
+        ids.push(id);
+    }
+}
+
+#[must_use]
+pub fn matched_episode_ids(parsed: &ParsedTvRelease, episodes: &[TvEpisode<'_>]) -> Vec<i32> {
+    if parsed.is_partial_season {
+        return Vec::new();
+    }
+    let mut ids: Vec<i32> = Vec::new();
+    if let Some(air_date) = &parsed.air_date {
+        for episode in episodes {
+            if episode.aired_date() == Some(air_date.as_str()) {
+                push_id(&mut ids, episode.id);
+            }
+        }
+        return ids;
+    }
+    if !parsed.seasons.is_empty() && !parsed.episodes.is_empty() {
+        let seasons: Vec<i32> = parsed.seasons.iter().map(|s| i32::from(*s)).collect();
+        for episode in episodes {
+            if seasons.contains(&episode.season)
+                && parsed.episodes.contains(&(episode.episode as u16))
+            {
+                push_id(&mut ids, episode.id);
+            }
+        }
+        if !ids.is_empty() || parsed.absolute_episodes.is_empty() {
+            return ids;
+        }
+    }
+    if !parsed.seasons.is_empty() && parsed.episodes.is_empty() {
+        let seasons: Vec<i32> = parsed.seasons.iter().map(|s| i32::from(*s)).collect();
+        for episode in episodes {
+            if seasons.contains(&episode.season) {
+                push_id(&mut ids, episode.id);
+            }
+        }
+        return ids;
+    }
+    if !parsed.absolute_episodes.is_empty() {
+        for episode in episodes {
+            if episode
+                .absolute
+                .is_some_and(|absolute| parsed.absolute_episodes.contains(&(absolute as u16)))
+            {
+                push_id(&mut ids, episode.id);
+            }
+        }
+    }
+    ids
+}
+
+fn same_show(show: &TvShow<'_>, parsed: &ParsedTvRelease) -> bool {
+    let title_matches = normalize(&parsed.title) == normalize(show.title)
+        || show
+            .original_title
+            .is_some_and(|title| normalize(&parsed.title) == normalize(title));
+    let year_matches = match (show.year, parsed.year) {
+        (Some(expected), Some(found)) => expected == found,
+        _ => true,
+    };
+    title_matches && year_matches
+}
+
+/// Whether an episode is wanted without a release in hand: monitored, aired
+/// and either without a file or with one below the profile cutoff while
+/// upgrades are allowed (docs/03-domain-model.md, "Wanted episode").
+#[must_use]
+pub fn episode_is_wanted(
+    episode: &TvEpisode<'_>,
+    existing: Option<Existing>,
+    profile: &Profile,
+    upgrade_allowed: bool,
+    today: &str,
+) -> bool {
+    episode.monitored
+        && episode.aired_before(today)
+        && existing.is_none_or(|file| wants_file(profile, upgrade_allowed, Some(file)))
+}
+
+/// Whether this release upgrades the file `episode` already has.
+fn upgrades_episode(
+    ctx: &TvContext<'_>,
+    episode: i32,
+    covered: usize,
+    rank: Option<usize>,
+    allowed: bool,
+    version: u8,
+) -> bool {
+    let Some(file) = ctx.existing.get(&episode) else {
+        return true;
+    };
+    if file.covers > covered {
+        return false;
+    }
+    match rank {
+        Some(rank) if allowed => is_upgrade(
+            ctx.profile,
+            ctx.upgrade_allowed,
+            file.existing,
+            rank,
+            0,
+            version,
+        ),
+        _ => false,
+    }
+}
+
+/// Judges one TV release against a show, its episodes and the searched
+/// target, in the rule order of docs/07-release-scoring.md ("Rejection
+/// rules for TV").
+pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecision<'a> {
+    let release = candidate.release;
+    let parsed = crate::tv_release::parse(release.title());
+    let quality = parsed.quality;
+    let item = find_item(ctx.profile, quality);
+    let rank = item.map(|(index, _)| index);
+    let allowed = item.is_some_and(|(_, allowed)| allowed);
+    let covered = matched_episode_ids(&parsed, ctx.episodes);
+    let by_id: HashMap<i32, TvEpisode<'a>> = ctx
+        .episodes
+        .iter()
+        .map(|episode| (episode.id, *episode))
+        .collect();
+
+    let mut rejections = Vec::new();
+    // 1. Title and year.
+    if !same_show(&ctx.show, &parsed) {
+        rejections.push(Rejection::WrongShow);
+    }
+    // 2. The name matches episodes, and the searched target among them.
+    let target_matches = match ctx.target {
+        TvTarget::Episode(id) => covered.contains(&id),
+        TvTarget::Season(season) => covered
+            .iter()
+            .any(|id| by_id.get(id).is_some_and(|ep| ep.season == season)),
+    };
+    if covered.is_empty() || !target_matches {
+        rejections.push(Rejection::WrongEpisode);
+    }
+    // 3. Multi-season packs and split episodes: hand grabs only.
+    if !ctx.manual_override {
+        if parsed.release_type == TvReleaseType::MultiSeasonPack {
+            rejections.push(Rejection::MultiSeasonPack);
+        }
+        if parsed.is_split_episode {
+            rejections.push(Rejection::SplitEpisode);
+        }
+    }
+    // 4. Every covered episode must be wanted (or upgradeable by hand).
+    if !ctx.manual_override && !covered.is_empty() {
+        let unwanted = covered.iter().any(|id| {
+            let Some(episode) = by_id.get(id) else {
+                return true;
+            };
+            if !episode.monitored || !episode.aired_before(ctx.today) {
+                return true;
+            }
+            if ctx.active_episode_ids.contains(id) {
+                // Rule 5 names this one.
+                return false;
+            }
+            !upgrades_episode(ctx, *id, covered.len(), rank, allowed, parsed.version)
+        });
+        if unwanted {
+            rejections.push(Rejection::EpisodeNotWanted);
+        }
+    }
+    // 5. No covered episode may already be downloading.
+    if covered.iter().any(|id| ctx.active_episode_ids.contains(id)) {
+        rejections.push(Rejection::AlreadyDownloading);
+    }
+    // 6. Quality allowed in the profile.
+    if !allowed {
+        rejections.push(Rejection::QualityNotAllowed);
+    }
+    // 7. Blocklist.
+    if ctx.blocklisted.iter().any(|title| title == release.title()) {
+        rejections.push(Rejection::Blocklisted);
+    }
+    // 8. Size, scaled by the summed runtime of the covered episodes. A
+    // covered episode without any runtime skips the check.
+    let total_runtime: Option<u32> = {
+        let mut sum = 0u32;
+        let mut complete = !covered.is_empty();
+        for id in &covered {
+            match by_id
+                .get(id)
+                .and_then(|ep| ep.runtime_minutes.or(ctx.show.runtime_minutes))
+            {
+                Some(minutes) => sum += minutes,
+                None => complete = false,
+            }
+        }
+        complete.then_some(sum)
+    };
+    let limits = ctx.size_limits.get(&quality);
+    if let (Some(limits), Some(size), Some(minutes)) = (limits, release.size(), total_runtime)
+        && minutes > 0
+    {
+        match limits.check(size, Some(minutes)) {
+            SizeCheck::Within => {}
+            SizeCheck::TooSmall => rejections.push(Rejection::TooSmall),
+            SizeCheck::TooLarge => rejections.push(Rejection::TooLarge),
+        }
+    }
+    // 9. Language.
+    if !language_ok_values(ctx.profile, None, &parsed.languages) {
+        rejections.push(Rejection::Language);
+    }
+    // 10. Minimum custom format score (TV releases score 0 for now).
+    if 0 < ctx.profile.min_format_score {
+        rejections.push(Rejection::MinFormatScore);
+    }
+    // 11 and 12. Upgrades, per covered episode with a file.
+    if allowed && let Some(rank) = rank {
+        let mut upgrades_disabled = false;
+        let mut not_upgrade = false;
+        let mut cutoff_met = !covered.is_empty();
+        for id in &covered {
+            let Some(file) = ctx.existing.get(id) else {
+                continue;
+            };
+            if !ctx.upgrade_allowed {
+                upgrades_disabled = true;
+                cutoff_met = false;
+                continue;
+            }
+            let upgrades = file.covers <= covered.len()
+                && is_upgrade(ctx.profile, true, file.existing, rank, 0, parsed.version);
+            if !upgrades {
+                not_upgrade = true;
+                let quality_met = find_item(ctx.profile, file.existing.quality)
+                    .zip(cutoff_rank(ctx.profile))
+                    .is_some_and(|((current, _), cutoff)| current >= cutoff);
+                let format_met =
+                    file.existing.custom_format_score >= ctx.profile.cutoff_format_score;
+                if !(quality_met && format_met) {
+                    cutoff_met = false;
+                }
+            }
+        }
+        if upgrades_disabled {
+            rejections.push(Rejection::UpgradesDisabled);
+        } else if not_upgrade {
+            rejections.push(if cutoff_met {
+                Rejection::CutoffMet
+            } else {
+                Rejection::NotAnUpgrade
+            });
+        }
+    }
+    // 13. Indexer tags: shows carry no tags yet, so the check does not apply.
+
+    let preferred_distance = limits
+        .and_then(|limits| limits.preferred_bytes(total_runtime.filter(|m| *m > 0)))
+        .zip(release.size())
+        .map(|(preferred, size)| (size as f64 - preferred).abs() as u64);
+    TvDecision {
+        candidate,
+        parsed,
+        quality,
+        covered_episode_ids: covered,
+        rejections,
+        rank,
+        preferred_distance,
+    }
+}
+
+/// `Less` when `a` is the better TV release: the movie order, with coverage
+/// after the revision — a season search prefers the release covering more
+/// episodes, an episode search the one covering fewer (docs/07, "Season
+/// search").
+fn compare_tv_decisions(a: &TvDecision<'_>, b: &TvDecision<'_>, target: TvTarget) -> Ordering {
+    let coverage = match target {
+        TvTarget::Season(_) => b
+            .covered_episode_ids
+            .len()
+            .cmp(&a.covered_episode_ids.len()),
+        TvTarget::Episode(_) => a
+            .covered_episode_ids
+            .len()
+            .cmp(&b.covered_episode_ids.len()),
+    };
+    let size =
+        |x: &TvDecision<'_>, y: &TvDecision<'_>| match (x.preferred_distance, y.preferred_distance)
+        {
+            (Some(dx), Some(dy)) => dx
+                .cmp(&dy)
+                .then(y.candidate.release.size().cmp(&x.candidate.release.size())),
+            _ => y.candidate.release.size().cmp(&x.candidate.release.size()),
+        };
+    b.accepted()
+        .cmp(&a.accepted())
+        .then(b.rank.cmp(&a.rank))
+        .then(b.parsed.version.cmp(&a.parsed.version))
+        .then(coverage)
+        .then(
+            a.candidate
+                .indexer_priority
+                .cmp(&b.candidate.indexer_priority),
+        )
+        .then(a.protocol_health().cmp(&b.protocol_health()))
+        .then_with(|| size(a, b))
+        .then_with(|| a.candidate.release.title().cmp(b.candidate.release.title()))
+        .then_with(|| a.candidate.release.guid().cmp(b.candidate.release.guid()))
+}
+
+/// Judges and orders TV releases, best first.
+pub fn rank_tv<'a>(
+    ctx: &TvContext<'a>,
+    candidates: impl IntoIterator<Item = Candidate<'a>>,
+) -> Vec<TvDecision<'a>> {
+    rank_tv_entries(ctx, candidates.into_iter().map(|c| ((), c)))
+        .into_iter()
+        .map(|((), decision)| decision)
+        .collect()
+}
+
+/// Judges and orders items paired with their candidates, best first, keeping
+/// caller metadata alongside each [`TvDecision`].
+pub fn rank_tv_entries<'a, T>(
+    ctx: &TvContext<'a>,
+    entries: impl IntoIterator<Item = (T, Candidate<'a>)>,
+) -> Vec<(T, TvDecision<'a>)> {
+    let mut decisions: Vec<_> = entries
+        .into_iter()
+        .map(|(meta, candidate)| (meta, evaluate_tv(ctx, candidate)))
+        .collect();
+    decisions.sort_by(|(_, a), (_, b)| compare_tv_decisions(a, b, ctx.target));
     decisions
 }
 

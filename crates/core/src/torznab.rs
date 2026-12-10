@@ -1,5 +1,5 @@
 //! The Torznab client (docs/08-integrations.md): `t=caps`, movie search,
-//! text search and the latest-releases feed.
+//! TV search, text search and the latest-releases feed.
 //!
 //! Use only the search modes and parameters that `caps` advertises. A movie
 //! is searched by IMDb or TMDB id when the indexer supports one of them,
@@ -86,6 +86,7 @@ pub struct Caps {
     /// `None` when the mode is missing or `available="no"`.
     pub search: Option<SearchMode>,
     pub movie_search: Option<SearchMode>,
+    pub tv_search: Option<SearchMode>,
     /// Categories and sub-categories in one list.
     pub categories: Vec<Category>,
 }
@@ -105,6 +106,21 @@ pub struct Release {
     pub peers: Option<u32>,
     pub published: Option<DateTime<Utc>>,
     pub categories: Vec<u32>,
+}
+
+/// What to look for in a TV search: one episode (`season` and `episode`), or
+/// a whole season (`season` alone, for a season pack).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TvQuery {
+    pub tvdb_id: Option<i32>,
+    pub tmdb_id: Option<i32>,
+    /// With or without the `tt` prefix.
+    pub imdb_id: Option<String>,
+    pub title: String,
+    pub season: Option<u16>,
+    pub episode: Option<u16>,
+    /// Torznab category ids; empty searches every category.
+    pub categories: Vec<i32>,
 }
 
 /// What to look for.
@@ -218,6 +234,7 @@ pub fn parse_caps(xml: &str) -> Result<Caps, TorznabError> {
     Ok(Caps {
         search: searching.and_then(|s| mode(s, "search")),
         movie_search: searching.and_then(|s| mode(s, "movie-search")),
+        tv_search: searching.and_then(|s| mode(s, "tv-search")),
         categories,
     })
 }
@@ -371,6 +388,80 @@ pub fn movie_params(caps: &Caps, query: &MovieQuery) -> Result<Params, TorznabEr
     Ok(params)
 }
 
+/// The first TV id that the query has and the mode supports. TVDB is the
+/// numbering Torznab TV search is built on, so it wins over IMDb and TMDB.
+fn tv_id_param(mode: &SearchMode, query: &TvQuery) -> Option<(&'static str, String)> {
+    if let Some(id) = query.tvdb_id.filter(|_| mode.supports("tvdbid")) {
+        return Some(("tvdbid", id.to_string()));
+    }
+    let imdb = query
+        .imdb_id
+        .as_deref()
+        .map(|id| id.trim_start_matches("tt"))
+        .filter(|id| !id.is_empty() && mode.supports("imdbid"));
+    if let Some(id) = imdb {
+        return Some(("imdbid", id.to_owned()));
+    }
+    query
+        .tmdb_id
+        .filter(|_| mode.supports("tmdbid"))
+        .map(|id| ("tmdbid", id.to_string()))
+}
+
+/// The text a plain search carries for a TV query: the title with the
+/// `SxxExx` (or `Sxx`) token appended, so a text-only indexer can still
+/// narrow to the episode or season.
+fn tv_text(query: &TvQuery) -> String {
+    let title = query.title.trim();
+    match (query.season, query.episode) {
+        (Some(season), Some(episode)) => format!("{title} S{season:02}E{episode:02}"),
+        (Some(season), None) => format!("{title} S{season:02}"),
+        _ => title.to_owned(),
+    }
+}
+
+/// The query parameters of a TV search, from what `caps` advertises. An
+/// episode search sends `season` and `ep` when the mode supports them; a
+/// season search sends only `season`. Without a TV mode the plain text
+/// search carries the numbering in the query text.
+pub fn tv_params(caps: &Caps, query: &TvQuery) -> Result<Params, TorznabError> {
+    let title = query.title.trim();
+    let mut params: Params = Vec::new();
+    if let Some(mode) = &caps.tv_search {
+        let by_id = tv_id_param(mode, query);
+        let by_text = mode.supports("q") && !title.is_empty();
+        if by_id.is_some() || by_text {
+            params.push(("t", "tvsearch".to_owned()));
+            if let Some(id) = by_id {
+                params.push(id);
+            } else if mode.supports("season") || mode.supports("ep") {
+                params.push(("q", title.to_owned()));
+            } else {
+                // No numbering parameters: the text carries them instead.
+                params.push(("q", tv_text(query)));
+            }
+            if let Some(season) = query.season.filter(|_| mode.supports("season")) {
+                params.push(("season", season.to_string()));
+            }
+            if let Some(episode) = query.episode.filter(|_| mode.supports("ep")) {
+                params.push(("ep", episode.to_string()));
+            }
+        }
+    }
+    if params.is_empty() {
+        let supports_text = caps.search.as_ref().is_some_and(|mode| mode.supports("q"));
+        if !supports_text || title.is_empty() {
+            return Err(TorznabError::Unavailable(
+                "the indexer cannot search for this show".to_owned(),
+            ));
+        }
+        params.push(("t", "search".to_owned()));
+        params.push(("q", tv_text(query)));
+    }
+    params.extend(categories(&query.categories));
+    Ok(params)
+}
+
 /// The query parameters of the latest-releases feed: a movie search without
 /// a query, or a plain search when the indexer has no movie mode.
 pub fn feed_params(caps: &Caps, category_ids: &[i32]) -> Result<Params, TorznabError> {
@@ -443,6 +534,14 @@ impl TorznabClient {
         query: &MovieQuery,
     ) -> Result<Vec<Release>, TorznabError> {
         parse_feed(&self.get(&movie_params(caps, query)?).await?)
+    }
+
+    pub async fn search_tv(
+        &self,
+        caps: &Caps,
+        query: &TvQuery,
+    ) -> Result<Vec<Release>, TorznabError> {
+        parse_feed(&self.get(&tv_params(caps, query)?).await?)
     }
 
     /// The newest releases, for RSS sync.
