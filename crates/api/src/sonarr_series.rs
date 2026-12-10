@@ -1,28 +1,37 @@
-//! Sonarr v3 compatibility series read endpoints (`GET /series`,
-//! `GET /series?tvdbId=`, `GET /series/{id}`) (docs/14-compatibility.md,
-//! section D "Sonarr endpoints (M8)").
+//! Sonarr v3 compatibility series endpoints (`GET /series`,
+//! `GET /series?tvdbId=`, `GET /series/{id}`, `GET /series/lookup`,
+//! `POST /series`, `PUT /series`, `DELETE /series/{id}`)
+//! (docs/14-compatibility.md, section D "Sonarr endpoints (M8)").
 //!
-//! `GET /series/lookup` and the add, update and delete endpoints need the TVDB
-//! metadata lookup (#87) and the shows CRUD layer (#88), so they report the
-//! gap like the router's unimplemented fallback.
+//! Writes mirror the native `shows` handlers and the Radarr compat movie
+//! writes. A show has no quality profile or tags in Unseenarr, so
+//! `qualityProfileId` and `tags` on a request are accepted and ignored;
+//! `seriesType` and `seasonFolder` likewise keep the stored defaults. The
+//! episode search behind `addOptions.searchForMissingEpisodes` awaits the
+//! compat command work (#79): the add still succeeds and the search is
+//! skipped with a `warn` log line.
 
 use std::collections::{BTreeSet, HashMap};
 
 use arr_compat::sonarr::dto::SeriesResource;
-use arr_compat::sonarr::map::{SeasonView, SeriesView, series_resource};
+use arr_compat::sonarr::map::{MapError, SeasonView, SeriesRequest, SeriesView, series_resource};
 use axum::Json;
-use axum::extract::{Extension, Path, Query, State};
-use axum::http::Method;
-use axum::response::{IntoResponse, Response};
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{Path, Query, State};
+use axum::http::{Method, StatusCode};
 use db::entities::episode_file_episodes;
 use db::entities::episode_files;
 use db::entities::episodes;
 use db::entities::seasons;
 use db::entities::shows::Model as StoredShow;
+use serde::Deserialize;
+use serde_json::json;
+use unseenarr_core::metadata::{LookupTerm, MetadataError, ShowDetails, ShowSummary, parse_term};
 use unseenarr_core::permission::Permission;
 
 use crate::AppState;
-use crate::compat::{ApiKeyCaller, CompatError, OriginalCompatPath};
+use crate::audit::{Actor, Changes, ClientIp, Event, record};
+use crate::compat::{ApiKeyCaller, CompatError, ValidationFailure};
 use crate::radarr_movies::{allowed_folders_for_read, query_param};
 
 fn db_failed(error: impl std::fmt::Display) -> CompatError {
@@ -305,16 +314,615 @@ pub async fn get_series(
     Ok(Json(series_resource(view)))
 }
 
-/// `GET /sonarr/api/v3/series/lookup` (`library:read`).
+fn map_error(error: MapError) -> CompatError {
+    match error {
+        MapError::Missing(field) => CompatError::validation(field, format!("{field} is required")),
+        MapError::Invalid(field, why) => CompatError::validation(field, why),
+    }
+}
+
+fn duplicate_tvdb(tvdb_id: i32) -> CompatError {
+    CompatError::validation_errors(vec![
+        ValidationFailure::new("tvdbId", "A series with this TVDB ID already exists")
+            .attempted_value(tvdb_id)
+            .error_code("SeriesExistsValidator"),
+    ])
+}
+
+fn duplicate_tmdb(tmdb_id: i32) -> CompatError {
+    CompatError::validation_errors(vec![
+        ValidationFailure::new("tmdbId", "A series with this TMDB ID already exists")
+            .attempted_value(tmdb_id)
+            .error_code("SeriesExistsValidator"),
+    ])
+}
+
+/// The library owning `root_folder_id`, or a scoped `404` when the folder is
+/// unknown to the key (mirroring the Radarr compat writers).
+async fn library_of_folder(
+    state: &AppState,
+    caller: &ApiKeyCaller,
+    permission: Permission,
+    root_folder_id: i32,
+) -> Result<i32, CompatError> {
+    let library_id = db::libraries::library_of_root_folder(&state.db, root_folder_id)
+        .await
+        .map_err(db_failed)?
+        .ok_or_else(CompatError::not_found)?;
+    if !caller.allows_in_library(permission, library_id) {
+        return Err(CompatError::not_found());
+    }
+    Ok(library_id)
+}
+
+/// The root folder at exactly `path`, with the key's write scope enforced. An
+/// unknown path is a `RootFolderValidator` validation error, as on Radarr.
+async fn resolve_root_folder(
+    state: &AppState,
+    caller: &ApiKeyCaller,
+    path: &str,
+    permission: Permission,
+) -> Result<(db::entities::root_folders::Model, i32), CompatError> {
+    let folders = db::root_folders::list(&state.db).await.map_err(db_failed)?;
+    let folder = folders
+        .into_iter()
+        .find(|folder| folder.path == path)
+        .ok_or_else(|| {
+            CompatError::validation_errors(vec![
+                ValidationFailure::new("rootFolderPath", "Path does not exist")
+                    .attempted_value(path.to_owned())
+                    .error_code("RootFolderValidator"),
+            ])
+        })?;
+    let library_id = library_of_folder(state, caller, permission, folder.id).await?;
+    Ok((folder, library_id))
+}
+
+async fn series_resource_of(
+    state: &AppState,
+    show: &StoredShow,
+) -> Result<SeriesResource, CompatError> {
+    let views = load_series_views(state, std::slice::from_ref(show)).await?;
+    let view = views.into_iter().next().ok_or_else(|| {
+        tracing::error!("sonarr compat series: stored show vanished from view");
+        CompatError::internal()
+    })?;
+    Ok(series_resource(&view))
+}
+
+/// Whether the key may see `show` in `library:read` scope.
+async fn series_visible(
+    state: &AppState,
+    caller: &ApiKeyCaller,
+    show: &StoredShow,
+) -> Result<bool, CompatError> {
+    if caller.has_all_libraries(Permission::LibraryRead) {
+        return Ok(true);
+    }
+    let library_id = db::libraries::library_of_root_folder(&state.db, show.root_folder_id)
+        .await
+        .map_err(db_failed)?;
+    Ok(library_id.is_some_and(|id| caller.allows_in_library(Permission::LibraryRead, id)))
+}
+
+async fn tv_provider(
+    state: &AppState,
+) -> Result<Box<dyn unseenarr_core::metadata::TvMetadataProvider>, CompatError> {
+    crate::tmdb::tv_client(state).await.map_err(|problem| {
+        tracing::warn!(
+            code = %problem.code,
+            "sonarr compat series: metadata provider unavailable"
+        );
+        CompatError::internal()
+    })
+}
+
+fn summary_view(summary: &ShowSummary) -> SeriesView {
+    let non_empty = |text: &str| (!text.is_empty()).then(|| text.to_owned());
+    SeriesView {
+        id: 0,
+        tvdb_id: summary.tvdb_id,
+        tmdb_id: (summary.tmdb_id > 0).then_some(summary.tmdb_id),
+        imdb_id: None,
+        title: summary.title.clone(),
+        original_title: non_empty(&summary.original_title),
+        sort_title: unseenarr_core::naming::sort_title(&summary.title),
+        year: summary.year().unwrap_or(0),
+        overview: non_empty(&summary.overview),
+        runtime: None,
+        status: "continuing".to_owned(),
+        series_type: "standard".to_owned(),
+        network: None,
+        poster_path: summary.poster_path.clone(),
+        season_folder: true,
+        root_folder_path: String::new(),
+        folder_name: String::new(),
+        monitored: false,
+        monitor_new_items: "all".to_owned(),
+        first_aired: summary.first_air_date.clone(),
+        last_aired: None,
+        next_airing: None,
+        previous_airing: None,
+        original_language: None,
+        added_at: "0001-01-01T00:00:00Z".to_owned(),
+        aliases: Vec::new(),
+        tags: Vec::new(),
+        quality_profile_id: 0,
+        seasons: Vec::new(),
+    }
+}
+
+fn details_view(details: &ShowDetails, now: &str) -> SeriesView {
+    let mut view = summary_view(&details.summary);
+    view.tvdb_id = details.tvdb_id.or(view.tvdb_id);
+    view.imdb_id.clone_from(&details.imdb_id);
+    view.runtime = details
+        .runtime_minutes
+        .and_then(|minutes| i32::try_from(minutes).ok());
+    view.status = details.show_status().to_owned();
+    view.network.clone_from(&details.network);
+    view.seasons = details
+        .seasons
+        .iter()
+        .map(|season| {
+            let airing = match &season.air_date {
+                Some(date) => airing(std::iter::once(date.as_str()), now),
+                None => Airing::default(),
+            };
+            let count = i32::try_from(season.episode_count).unwrap_or(i32::MAX);
+            SeasonView {
+                season_number: season.season_number,
+                monitored: false,
+                title: (!season.title.is_empty()).then(|| season.title.clone()),
+                next_airing: airing.next,
+                previous_airing: airing.previous,
+                episode_file_count: 0,
+                episode_count: count,
+                total_episode_count: count,
+                size_on_disk: 0,
+                release_groups: Vec::new(),
+            }
+        })
+        .collect();
+    view
+}
+
+/// `GET /sonarr/api/v3/series/lookup?term=tvdb:{id}` and
+/// `GET /sonarr/api/v3/series/lookup?term={title}` (`library:read`).
 ///
-/// Seerr calls this before every add; it needs the TVDB lookup from #87 and
-/// the shows CRUD layer from #88, so it reports the gap like the router's
-/// unimplemented fallback instead of matching `series/{id}`.
-pub async fn lookup_series(original: Option<Extension<OriginalCompatPath>>) -> Response {
-    let path = original.map_or_else(
-        || "/sonarr/api/v3/series/lookup".to_owned(),
-        |Extension(OriginalCompatPath(path))| path,
+/// A series already in the (visible) library is returned as its library
+/// resource; other results come from the metadata providers with `id` 0,
+/// which Seerr reads as "not in the library". `tmdb:` and `imdb:` terms are
+/// not used by Seerr on Sonarr and return `501`, like the Radarr lookup.
+pub async fn lookup_series(
+    caller: ApiKeyCaller,
+    State(state): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Json<Vec<SeriesResource>>, CompatError> {
+    let raw_term = query_param(&params, "term").unwrap_or_default();
+    let term =
+        parse_term(raw_term).map_err(|error| CompatError::validation("term", error.to_string()))?;
+    match term {
+        LookupTerm::Tvdb(tvdb_id) => {
+            if let Some(show) = db::shows::find_by_tvdb_id(&state.db, tvdb_id)
+                .await
+                .map_err(db_failed)?
+                && series_visible(&state, &caller, &show).await?
+            {
+                return Ok(Json(vec![series_resource_of(&state, &show).await?]));
+            }
+            let provider = tv_provider(&state).await?;
+            let now = db::now();
+            match provider.show_details_by_tvdb_id(tvdb_id).await {
+                Ok(details) => Ok(Json(vec![series_resource(&details_view(&details, &now))])),
+                Err(MetadataError::NotFound) => Ok(Json(Vec::new())),
+                Err(error) => {
+                    tracing::warn!(%error, tvdb_id, "sonarr compat lookup: provider failed");
+                    Err(CompatError::internal())
+                }
+            }
+        }
+        LookupTerm::Text(text) => {
+            let provider = tv_provider(&state).await?;
+            match provider.search_shows(&text).await {
+                Ok(summaries) => {
+                    let mut out = Vec::with_capacity(summaries.len());
+                    for summary in &summaries {
+                        let stored = match summary.tvdb_id {
+                            Some(tvdb_id) => db::shows::find_by_tvdb_id(&state.db, tvdb_id)
+                                .await
+                                .map_err(db_failed)?,
+                            None => None,
+                        };
+                        let stored = match stored {
+                            Some(show) => Some(show),
+                            None if summary.tmdb_id > 0 => {
+                                db::shows::find_by_tmdb_id(&state.db, summary.tmdb_id)
+                                    .await
+                                    .map_err(db_failed)?
+                            }
+                            None => None,
+                        };
+                        match stored {
+                            Some(show) if series_visible(&state, &caller, &show).await? => {
+                                out.push(series_resource_of(&state, &show).await?);
+                            }
+                            _ => out.push(series_resource(&summary_view(summary))),
+                        }
+                    }
+                    Ok(Json(out))
+                }
+                Err(MetadataError::NotFound) => Ok(Json(Vec::new())),
+                Err(error) => {
+                    tracing::warn!(%error, "sonarr compat lookup: provider failed");
+                    Err(CompatError::internal())
+                }
+            }
+        }
+        LookupTerm::Tmdb(_) | LookupTerm::Imdb(_) => {
+            tracing::warn!(
+                method = "GET",
+                path = "/sonarr/api/v3/series/lookup",
+                "unsupported sonarr compat lookup term"
+            );
+            Err(CompatError::not_implemented(
+                &Method::GET,
+                "/sonarr/api/v3/series/lookup",
+            ))
+        }
+    }
+}
+
+/// `POST /sonarr/api/v3/series` (`library:add`).
+///
+/// Seerr sends the TVDB id (no TMDB id), a quality profile id, a root folder
+/// path, the season list and `addOptions`. The profile id, tags, series type
+/// and season folder flag are accepted and ignored (see the module note);
+/// unless `addOptions.monitor` is sent, the season list decides which
+/// seasons and episodes start out monitored.
+pub async fn create_series(
+    caller: ApiKeyCaller,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    body: Result<Json<SeriesRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<SeriesResource>), CompatError> {
+    let Json(request) = body.map_err(|error| CompatError::bad_request(error.body_text()))?;
+    let add = request.into_add().map_err(map_error)?;
+    let (folder, library_id) = resolve_root_folder(
+        &state,
+        &caller,
+        &add.root_folder_path,
+        Permission::LibraryAdd,
+    )
+    .await?;
+    if db::shows::find_by_tvdb_id(&state.db, add.tvdb_id)
+        .await
+        .map_err(db_failed)?
+        .is_some()
+    {
+        return Err(duplicate_tvdb(add.tvdb_id));
+    }
+    if let Some(tmdb_id) = add.tmdb_id
+        && db::shows::find_by_tmdb_id(&state.db, tmdb_id)
+            .await
+            .map_err(db_failed)?
+            .is_some()
+    {
+        return Err(duplicate_tmdb(tmdb_id));
+    }
+
+    let provider = tv_provider(&state).await?;
+    let metadata = match db::shows::Metadata::fetch_by_tvdb_id(provider.as_ref(), add.tvdb_id).await
+    {
+        Ok(metadata) => metadata,
+        Err(db::shows::ShowError::NoYear) => {
+            return Err(CompatError::validation(
+                "tvdbId",
+                "has no first air date on TVDB yet, so no year",
+            ));
+        }
+        Err(db::shows::ShowError::Provider(MetadataError::NotFound)) => {
+            return Err(CompatError::validation("tvdbId", "is not a show on TVDB"));
+        }
+        Err(db::shows::ShowError::TvdbTaken) => return Err(duplicate_tvdb(add.tvdb_id)),
+        Err(db::shows::ShowError::TmdbTaken) => {
+            return Err(duplicate_tmdb(add.tmdb_id.unwrap_or(add.tvdb_id)));
+        }
+        Err(error @ db::shows::ShowError::Provider(_)) => {
+            tracing::warn!(
+                ?error,
+                tvdb_id = add.tvdb_id,
+                "sonarr compat series add: provider failed"
+            );
+            return Err(CompatError::internal());
+        }
+        Err(error) => {
+            tracing::error!(
+                ?error,
+                tvdb_id = add.tvdb_id,
+                "sonarr compat series add: fetch failed"
+            );
+            return Err(CompatError::internal());
+        }
+    };
+    let fetched_tmdb_id = metadata.tmdb_id;
+    let fetched_tvdb_id = metadata.tvdb_id.unwrap_or(add.tvdb_id);
+
+    // An explicit season list (Seerr always sends one) wins over the default
+    // monitoring rule; an explicit `addOptions.monitor` wins over the list.
+    let apply_seasons = add.monitor.is_none() && !add.seasons.is_empty();
+    if apply_seasons {
+        let known: BTreeSet<i32> = metadata
+            .seasons
+            .iter()
+            .map(|season| season.season_number)
+            .collect();
+        if add
+            .seasons
+            .iter()
+            .any(|season| !known.contains(&season.season_number))
+        {
+            return Err(CompatError::validation(
+                "seasons",
+                "must be season numbers of the series",
+            ));
+        }
+    }
+    let monitor_option = match add.monitor {
+        Some(monitor) => monitor.as_str().to_owned(),
+        None if apply_seasons => "none".to_owned(),
+        None => "all".to_owned(),
+    };
+    let folder_name = unseenarr_core::naming::movie_folder_name(&metadata.title, metadata.year);
+    // The season overrides ride in the create transaction: the show, its
+    // seasons and its episodes are stored together or not at all.
+    let season_flags: Vec<(i32, bool)> = if apply_seasons {
+        add.seasons
+            .iter()
+            .map(|season| (season.season_number, season.monitored))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let created = db::shows::create_with_season_flags(
+        &state.db,
+        db::shows::NewShow {
+            metadata,
+            metadata_provider: "tvdb".to_owned(),
+            root_folder_id: folder.id,
+            folder_name,
+            monitored: add.monitored,
+            monitor_new_items: add.monitor_new_items.wire().to_owned(),
+            monitor_option,
+        },
+        &season_flags,
+    )
+    .await
+    .map_err(|error| match error {
+        db::shows::ShowError::TvdbTaken => duplicate_tvdb(fetched_tvdb_id),
+        db::shows::ShowError::TmdbTaken => duplicate_tmdb(fetched_tmdb_id),
+        db::shows::ShowError::Db(error) => db_failed(error),
+        other => {
+            tracing::error!(?other, "sonarr compat series add: unexpected create error");
+            CompatError::internal()
+        }
+    })?;
+
+    let event = Event::new("show.created").target("show", created.id).data(
+        json!({ "title": created.title, "tmdbId": created.tmdb_id, "tvdbId": created.tvdb_id }),
     );
-    tracing::warn!(method = "GET", path = %path, "unimplemented compat endpoint");
-    CompatError::not_implemented(&Method::GET, path).into_response()
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    state.publish_show_changed_in_library(created.id, library_id);
+    if (add.search_for_missing_episodes || add.search_for_cutoff_unmet_episodes)
+        && created.monitored
+    {
+        if caller.has(Permission::SearchRun) {
+            tracing::warn!(
+                show_id = created.id,
+                "sonarr compat series add: search not run, episode search awaits the compat command work"
+            );
+        } else {
+            tracing::warn!(
+                show_id = created.id,
+                "sonarr compat series add: search skipped, key lacks `search:run`"
+            );
+        }
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        Json(series_resource_of(&state, &created).await?),
+    ))
+}
+
+/// `PUT /sonarr/api/v3/series` (`library:edit`).
+///
+/// The body carries the whole series resource. Applied here: `monitored`,
+/// `monitorNewItems` and the season list (each season flag cascades to its
+/// episodes). `qualityProfileId`, `tags`, `seriesType` and `seasonFolder`
+/// are accepted and ignored (see the module note).
+pub async fn update_series(
+    caller: ApiKeyCaller,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    body: Result<Json<SeriesRequest>, JsonRejection>,
+) -> Result<Json<SeriesResource>, CompatError> {
+    let Json(request) = body.map_err(|error| CompatError::bad_request(error.body_text()))?;
+    let update = request.into_update().map_err(map_error)?;
+    let show = db::shows::find(&state.db, update.id)
+        .await
+        .map_err(db_failed)?
+        .ok_or_else(CompatError::not_found)?;
+    let library_id = library_of_folder(
+        &state,
+        &caller,
+        Permission::LibraryEdit,
+        show.root_folder_id,
+    )
+    .await?;
+    // Validate the season list before any write, so a bad season changes
+    // nothing.
+    if let Some(seasons) = &update.seasons {
+        let stored = db::shows::seasons_of(&state.db, update.id)
+            .await
+            .map_err(db_failed)?;
+        let known: BTreeSet<i32> = stored.iter().map(|season| season.season_number).collect();
+        if seasons
+            .iter()
+            .any(|season| !known.contains(&season.season_number))
+        {
+            return Err(CompatError::validation(
+                "seasons",
+                "must be season numbers of the series",
+            ));
+        }
+    }
+    let before_monitored = show.monitored;
+    let before_monitor_new_items = show.monitor_new_items.clone();
+    // Show patch and season flags share one transaction: a failure midway
+    // (for example a season deleted since the check above) rolls both
+    // back, leaving the stored series unchanged.
+    let has_seasons = update.seasons.is_some();
+    let season_flags: Vec<(i32, bool)> = update
+        .seasons
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|season| (season.season_number, season.monitored))
+        .collect();
+    let updated = db::shows::update_with_seasons(
+        &state.db,
+        update.id,
+        db::shows::Patch {
+            monitored: update.monitored,
+            monitor_new_items: update
+                .monitor_new_items
+                .map(|value| value.wire().to_owned()),
+        },
+        &season_flags,
+    )
+    .await
+    .map_err(|error| match error {
+        db::shows::ShowError::NotFound if has_seasons => {
+            CompatError::validation("seasons", "must be season numbers of the series")
+        }
+        db::shows::ShowError::NotFound => CompatError::not_found(),
+        db::shows::ShowError::Db(error) => db_failed(error),
+        other => {
+            tracing::error!(
+                ?other,
+                "sonarr compat series update: unexpected update error"
+            );
+            CompatError::internal()
+        }
+    })?;
+    let event = Event::new("show.updated").target("show", update.id).data(
+        Changes::new()
+            .field("monitored", before_monitored, updated.monitored)
+            .field(
+                "monitorNewItems",
+                &before_monitor_new_items,
+                &updated.monitor_new_items,
+            )
+            .into_data(),
+    );
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    state.publish_show_changed_in_library(update.id, library_id);
+
+    Ok(Json(series_resource_of(&state, &updated).await?))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct DeleteSeriesQuery {
+    delete_files: Option<bool>,
+    add_import_exclusion: Option<bool>,
+}
+
+/// `DELETE /sonarr/api/v3/series/{id}` (`library:delete`).
+/// `addImportExclusion` is accepted and ignored (V1 has no import
+/// exclusions). With `deleteFiles=true` the library record goes first and
+/// the folder is discarded after it (mirroring the Radarr compat delete):
+/// a failed discard leaves an orphan folder on disk, logged with its path,
+/// and the removal still reports success — an orphan folder is recoverable,
+/// a library entry pointing at deleted files is not. Only this compat
+/// handler does it in that order; the native shows delete is unchanged.
+pub async fn delete_series(
+    caller: ApiKeyCaller,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Path(raw_id): Path<String>,
+    Query(params): Query<DeleteSeriesQuery>,
+) -> Result<StatusCode, CompatError> {
+    let id = raw_id
+        .parse::<i32>()
+        .map_err(|_| CompatError::bad_request("invalid series id"))?;
+    if id <= 0 {
+        return Err(CompatError::not_found());
+    }
+    let show = db::shows::find(&state.db, id)
+        .await
+        .map_err(db_failed)?
+        .ok_or_else(CompatError::not_found)?;
+    let library_id = library_of_folder(
+        &state,
+        &caller,
+        Permission::LibraryDelete,
+        show.root_folder_id,
+    )
+    .await?;
+    let _ = params.add_import_exclusion;
+    let delete_files = params.delete_files.unwrap_or(false);
+    // Resolve the folder before any change, so a bad path changes nothing.
+    let dir = if delete_files {
+        let root = db::root_folders::find(&state.db, show.root_folder_id)
+            .await
+            .map_err(db_failed)?
+            .ok_or_else(|| {
+                tracing::error!("sonarr compat series delete: show without root folder");
+                CompatError::internal()
+            })?
+            .path;
+        Some(
+            crate::movies::movie_dir(&root, &show.folder_name).ok_or_else(|| {
+                tracing::error!("sonarr compat series delete: unsafe folder name");
+                CompatError::internal()
+            })?,
+        )
+    } else {
+        None
+    };
+    // The library record goes first: if discarding the folder afterwards
+    // fails, only an orphan folder is left behind (logged with its path),
+    // while the series is gone either way.
+    db::shows::delete(&state.db, id)
+        .await
+        .map_err(|error| match error {
+            db::shows::ShowError::NotFound => CompatError::not_found(),
+            db::shows::ShowError::Db(error) => db_failed(error),
+            other => {
+                tracing::error!(
+                    ?other,
+                    "sonarr compat series delete: unexpected delete error"
+                );
+                CompatError::internal()
+            }
+        })?;
+    if let Some(dir) = dir {
+        let path = dir.display().to_string();
+        if let Err(error) = crate::recycle_bin::discard(&state, dir, &show.folder_name).await {
+            tracing::error!(
+                series_id = id,
+                path,
+                %error,
+                "sonarr compat series delete: series deleted, folder left behind"
+            );
+        }
+    }
+    let event = Event::new("show.deleted")
+        .target("show", id)
+        .data(json!({ "title": show.title, "deleteFiles": delete_files }));
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    state.publish_show_changed_in_library(id, library_id);
+    Ok(StatusCode::NO_CONTENT)
 }

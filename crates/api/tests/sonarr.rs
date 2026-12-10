@@ -28,10 +28,23 @@ use tracing::instrument::WithSubscriber;
 use tracing_subscriber::prelude::*;
 use unseenarr_core::permission::Permission;
 use unseenarr_core::quality::Quality as CoreQuality;
+use wiremock::matchers::{method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const HOST: &str = "unseenarr.test";
 const ORIGIN: &str = "http://unseenarr.test";
 const PASSWORD: &str = "correct horse";
+const TMDB_KEY: &str = "fixture-key-0123456789abcdef";
+const TMDB_TV_1001: &str = include_str!("../../../fixtures/tmdb/tv_1001.json");
+const TMDB_TV_1001_SEASON_1: &str = include_str!("../../../fixtures/tmdb/tv_1001_season_1.json");
+const TMDB_TV_1001_SEASON_2: &str = include_str!("../../../fixtures/tmdb/tv_1001_season_2.json");
+const TMDB_TV_SEARCH: &str = include_str!("../../../fixtures/tmdb/tv_search.json");
+const TMDB_FIND_TV: &str = include_str!("../../../fixtures/tmdb/find_tv.json");
+const TMDB_FIND_EMPTY: &str = include_str!("../../../fixtures/tmdb/find_empty.json");
+
+fn json_body(body: &str, status: u16) -> ResponseTemplate {
+    ResponseTemplate::new(status).set_body_raw(body.as_bytes().to_vec(), "application/json")
+}
 
 #[derive(Debug, Clone)]
 struct CapturedEvent {
@@ -111,9 +124,12 @@ struct App {
 }
 
 impl App {
-    async fn uninitialized(base_url: Option<&str>) -> Self {
+    async fn uninitialized(base_url: Option<&str>, tmdb_base_url: Option<String>) -> Self {
         let (db, dir) = db::testing::temp_db().await;
-        let state = AppState::new(db, "test secret", base_url).await.unwrap();
+        let mut state = AppState::new(db, "test secret", base_url).await.unwrap();
+        if let Some(url) = tmdb_base_url {
+            state.tmdb_base_url = url;
+        }
         let router = router(state.clone());
         Self {
             router,
@@ -124,11 +140,19 @@ impl App {
     }
 
     async fn new() -> Self {
-        Self::with_base_url(None).await
+        Self::initialized(None, None).await
     }
 
     async fn with_base_url(base_url: Option<&str>) -> Self {
-        let mut app = Self::uninitialized(base_url).await;
+        Self::initialized(base_url, None).await
+    }
+
+    async fn with_tmdb_url(url: String) -> Self {
+        Self::initialized(None, Some(url)).await
+    }
+
+    async fn initialized(base_url: Option<&str>, tmdb_base_url: Option<String>) -> Self {
+        let mut app = Self::uninitialized(base_url, tmdb_base_url).await;
         let prefix = app.state.base_path.clone();
         let setup = json!({
             "name": "Owner",
@@ -308,6 +332,17 @@ impl App {
         assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
         reply.body["key"].as_str().unwrap().to_owned()
     }
+
+    async fn configure_tmdb_key(&self) {
+        db::settings::set_secret(
+            &self.state.db,
+            &self.state.secrets,
+            "tmdb.api_key",
+            &db::secret::Secret::new(TMDB_KEY),
+        )
+        .await
+        .unwrap();
+    }
 }
 
 fn req(method: Method, uri: &str) -> axum::http::request::Builder {
@@ -360,6 +395,21 @@ fn sonarr_routes_declare_expected_permissions() {
                 permission: Some(Permission::LibraryRead),
             },
             CompatRouteEntry {
+                method: Method::POST,
+                path: "/sonarr/api/v3/series".to_owned(),
+                permission: Some(Permission::LibraryAdd),
+            },
+            CompatRouteEntry {
+                method: Method::PUT,
+                path: "/sonarr/api/v3/series".to_owned(),
+                permission: Some(Permission::LibraryEdit),
+            },
+            CompatRouteEntry {
+                method: Method::DELETE,
+                path: "/sonarr/api/v3/series/{id}".to_owned(),
+                permission: Some(Permission::LibraryDelete),
+            },
+            CompatRouteEntry {
                 method: Method::GET,
                 path: "/sonarr/api/v3/episode".to_owned(),
                 permission: Some(Permission::LibraryRead),
@@ -390,7 +440,7 @@ fn sonarr_routes_declare_expected_permissions() {
 
 #[tokio::test]
 async fn sonarr_requires_setup_before_owner_exists() {
-    let app = App::uninitialized(None).await;
+    let app = App::uninitialized(None, None).await;
     for path in [
         "/sonarr/api/v3/system/status",
         "/Sonarr/API/v3/System/Status",
@@ -503,6 +553,9 @@ async fn every_implemented_route_enforces_its_permission() {
         (Method::GET, "/sonarr/api/v3/series", "library:read"),
         (Method::GET, "/sonarr/api/v3/series/1", "library:read"),
         (Method::GET, "/sonarr/api/v3/series/lookup", "library:read"),
+        (Method::POST, "/sonarr/api/v3/series", "library:add"),
+        (Method::PUT, "/sonarr/api/v3/series", "library:edit"),
+        (Method::DELETE, "/sonarr/api/v3/series/1", "library:delete"),
         (
             Method::GET,
             "/sonarr/api/v3/episode?seriesId=1",
@@ -1064,7 +1117,7 @@ async fn series_list_maps_shows_with_season_statistics() {
 }
 
 #[tokio::test]
-async fn series_filter_by_tvdb_id_and_lookup_stays_unimplemented() {
+async fn series_filter_by_tvdb_id_and_lookup_returns_library_series() {
     let app = App::new().await;
     let key = app.create_key(&app.owner, &["library:read"]).await;
 
@@ -1100,6 +1153,7 @@ async fn series_filter_by_tvdb_id_and_lookup_stays_unimplemented() {
     assert_eq!(miss.status, StatusCode::OK, "{}", miss.body);
     assert_eq!(miss.body, json!([]));
 
+    // The library hit is returned without any metadata provider configured.
     let lookup = app
         .send(
             req(Method::GET, "/sonarr/api/v3/series/lookup?term=tvdb:81189")
@@ -1108,12 +1162,11 @@ async fn series_filter_by_tvdb_id_and_lookup_stays_unimplemented() {
                 .unwrap(),
         )
         .await;
-    assert_eq!(
-        lookup.status,
-        StatusCode::NOT_IMPLEMENTED,
-        "{}",
-        lookup.body
-    );
+    assert_eq!(lookup.status, StatusCode::OK, "{}", lookup.body);
+    let found: Vec<SeriesResource> = serde_json::from_value(lookup.body).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, wanted);
+    assert_eq!(found[0].tvdb_id, 81189);
 }
 
 #[tokio::test]
@@ -1522,5 +1575,695 @@ async fn episode_endpoints_honour_library_scope() {
         StatusCode::OK,
         "{}",
         allowed_monitor.body
+    );
+}
+
+fn json_req(method: Method, uri: &str, api_key: &str, body: Value) -> Request<Body> {
+    req(method, uri)
+        .header("X-Api-Key", api_key)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+/// The TMDB answers for the fixture show behind TVDB id 2001, reached the
+/// way the ordered provider reaches them: find by TVDB id, then TV details
+/// and its seasons.
+async fn mount_tmdb_show(server: &MockServer) {
+    for (route, body) in [
+        ("/3/find/2001", TMDB_FIND_TV),
+        ("/3/tv/1001", TMDB_TV_1001),
+        ("/3/tv/1001/season/1", TMDB_TV_1001_SEASON_1),
+        ("/3/tv/1001/season/2", TMDB_TV_1001_SEASON_2),
+        ("/3/find/9999", TMDB_FIND_EMPTY),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(json_body(body, 200))
+            .mount(server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/3/search/tv"))
+        .and(query_param("query", "test"))
+        .respond_with(json_body(TMDB_TV_SEARCH, 200))
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn series_lookup_by_tvdb_and_title_uses_provider_and_library() {
+    let server = MockServer::start().await;
+    mount_tmdb_show(&server).await;
+    let app = App::with_tmdb_url(server.uri()).await;
+    app.configure_tmdb_key().await;
+    let key = app.create_key(&app.owner, &["library:read"]).await;
+
+    // Not in the library: the provider answer has id 0 (Seerr: not added).
+    let external = app
+        .send(
+            req(Method::GET, "/sonarr/api/v3/series/lookup?term=tvdb:2001")
+                .header("X-Api-Key", &key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(external.status, StatusCode::OK, "{}", external.body);
+    let found: Vec<SeriesResource> = serde_json::from_value(external.body).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, 0);
+    assert_eq!(found[0].tvdb_id, 2001);
+    assert_eq!(found[0].tmdb_id, 1001);
+    assert_eq!(found[0].title, "Test Show");
+    assert_eq!(found[0].year, 2020);
+    assert!(!found[0].monitored);
+    assert_eq!(found[0].path, "");
+    assert_eq!(found[0].seasons.len(), 2);
+    assert_eq!(found[0].seasons[0].season_number, 1);
+    assert_eq!(found[0].seasons[0].statistics.total_episode_count, 2);
+    assert_eq!(found[0].seasons[0].statistics.episode_count, 2);
+
+    // An unknown TVDB id is an empty list, not an error.
+    let missing = app
+        .send(
+            req(Method::GET, "/sonarr/api/v3/series/lookup?term=tvdb:9999")
+                .header("X-Api-Key", &key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::OK, "{}", missing.body);
+    assert_eq!(missing.body, json!([]));
+
+    // Title search maps provider summaries; a library show with the same
+    // TMDB id is returned as the library resource in its place.
+    let tv_dir = tempfile::tempdir().unwrap();
+    let root =
+        db::root_folders::create(&app.state.db, tv_dir.path().to_string_lossy().into_owned())
+            .await
+            .unwrap();
+    let library_id = shows::ActiveModel {
+        tvdb_id: Set(Some(2001)),
+        tmdb_id: Set(Some(1001)),
+        metadata_provider: Set("tmdb".into()),
+        title: Set("Library Test Show".into()),
+        sort_title: Set("Library Test Show".into()),
+        year: Set(2020),
+        status: Set("continuing".into()),
+        series_type: Set("standard".into()),
+        folder_name: Set("Library Test Show".into()),
+        monitored: Set(true),
+        root_folder_id: Set(root.id),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap()
+    .id;
+    let by_title = app
+        .send(
+            req(Method::GET, "/sonarr/api/v3/series/lookup?term=test")
+                .header("X-Api-Key", &key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(by_title.status, StatusCode::OK, "{}", by_title.body);
+    let found: Vec<SeriesResource> = serde_json::from_value(by_title.body).unwrap();
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].id, library_id);
+    assert_eq!(found[0].title, "Library Test Show");
+    assert_eq!(found[1].id, 0);
+    assert_eq!(found[1].tmdb_id, 1002);
+
+    // Malformed or missing terms are validation errors on `term`; a `tmdb:`
+    // term is out of scope for Sonarr (Seerr uses `tvdb:` and titles).
+    for uri in [
+        "/sonarr/api/v3/series/lookup",
+        "/sonarr/api/v3/series/lookup?term=",
+        "/sonarr/api/v3/series/lookup?term=tvdb:abc",
+    ] {
+        let bad = app
+            .send(
+                req(Method::GET, uri)
+                    .header("X-Api-Key", &key)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{uri}");
+        assert_eq!(bad.body[0]["propertyName"], "term", "{uri}");
+    }
+    let unsupported = app
+        .send(
+            req(Method::GET, "/sonarr/api/v3/series/lookup?term=tmdb:1001")
+                .header("X-Api-Key", &key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(unsupported.status, StatusCode::NOT_IMPLEMENTED);
+}
+
+#[tokio::test]
+async fn post_series_adds_show_from_tvdb_and_rejects_duplicate_and_bad_input() {
+    let server = MockServer::start().await;
+    mount_tmdb_show(&server).await;
+    let app = App::with_tmdb_url(server.uri()).await;
+    app.configure_tmdb_key().await;
+    let tv_dir = tempfile::tempdir().unwrap();
+    let root_path = tv_dir.path().to_string_lossy().into_owned();
+    db::root_folders::create(&app.state.db, root_path.clone())
+        .await
+        .unwrap();
+    let profile = db::profiles::list(&app.state.db)
+        .await
+        .unwrap()
+        .first()
+        .expect("seeded profile")
+        .id;
+    // No `search:run`: the add still succeeds, the search is skipped.
+    let key = app
+        .create_key(&app.owner, &["library:add", "library:read"])
+        .await;
+
+    let seerr_body = |seasons: Value, search: bool| {
+        json!({
+            "tvdbId": 2001,
+            "title": "Test Show",
+            "qualityProfileId": profile,
+            "languageProfileId": 1,
+            "seasons": seasons,
+            "tags": [],
+            "seasonFolder": true,
+            "monitored": true,
+            "monitorNewItems": "all",
+            "rootFolderPath": root_path,
+            "seriesType": "standard",
+            "addOptions": { "ignoreEpisodesWithFiles": true, "searchForMissingEpisodes": search },
+        })
+    };
+
+    // A season the provider does not list is rejected before anything is stored.
+    let bad_season = app
+        .send(json_req(
+            Method::POST,
+            "/sonarr/api/v3/series",
+            &key,
+            seerr_body(json!([{ "seasonNumber": 99, "monitored": true }]), false),
+        ))
+        .await;
+    assert_eq!(
+        bad_season.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        bad_season.body
+    );
+    assert_eq!(bad_season.body[0]["propertyName"], "seasons");
+    assert!(db::shows::list(&app.state.db).await.unwrap().is_empty());
+
+    let created = app
+        .send(json_req(
+            Method::POST,
+            "/sonarr/api/v3/series",
+            &key,
+            seerr_body(
+                json!([
+                    { "seasonNumber": 1, "monitored": true },
+                    { "seasonNumber": 2, "monitored": false },
+                ]),
+                true,
+            ),
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let show: SeriesResource = serde_json::from_value(created.body).unwrap();
+    assert!(show.id > 0);
+    assert_eq!(show.tvdb_id, 2001);
+    assert_eq!(show.tmdb_id, 1001);
+    assert_eq!(show.title, "Test Show");
+    assert!(show.monitored);
+    assert_eq!(show.root_folder_path, root_path);
+    assert_eq!(show.folder, "Test Show (2020)");
+    // The profile id and tags are accepted and ignored (no such columns).
+    assert_eq!(show.quality_profile_id, 0);
+    assert!(show.tags.is_empty());
+    // The explicit season list decided the starting monitored flags.
+    assert_eq!(show.seasons.len(), 2);
+    assert!(show.seasons[0].monitored);
+    assert!(!show.seasons[1].monitored);
+    let episodes = db::shows::episodes_of(&app.state.db, show.id)
+        .await
+        .unwrap();
+    assert_eq!(episodes.len(), 3);
+    assert!(
+        episodes
+            .iter()
+            .filter(|episode| episode.season_number == 1)
+            .all(|episode| episode.monitored)
+    );
+    assert!(
+        episodes
+            .iter()
+            .filter(|episode| episode.season_number == 2)
+            .all(|episode| !episode.monitored)
+    );
+
+    // A second add of the same TVDB id is a validation array, not a 409.
+    let duplicate = app
+        .send(json_req(
+            Method::POST,
+            "/sonarr/api/v3/series",
+            &key,
+            seerr_body(json!([{ "seasonNumber": 1, "monitored": true }]), false),
+        ))
+        .await;
+    assert_eq!(
+        duplicate.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        duplicate.body
+    );
+    let errors = duplicate.body.as_array().unwrap();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0]["propertyName"], "tvdbId");
+    assert_eq!(errors[0]["errorCode"], "SeriesExistsValidator");
+    assert_eq!(errors[0]["attemptedValue"], 2001);
+
+    // Unknown root folder, missing required fields and an unknown show.
+    let mut bad_root = seerr_body(json!([]), false);
+    bad_root["rootFolderPath"] = json!("/nope/missing");
+    let bad = app
+        .send(json_req(
+            Method::POST,
+            "/sonarr/api/v3/series",
+            &key,
+            bad_root,
+        ))
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{}", bad.body);
+    assert_eq!(bad.body[0]["propertyName"], "rootFolderPath");
+    assert_eq!(bad.body[0]["errorCode"], "RootFolderValidator");
+
+    for (body, field) in [
+        (json!({}), "tvdbId"),
+        (json!({ "tvdbId": 2001 }), "qualityProfileId"),
+        (
+            json!({ "tvdbId": 2001, "qualityProfileId": profile }),
+            "rootFolderPath",
+        ),
+    ] {
+        let reply = app
+            .send(json_req(Method::POST, "/sonarr/api/v3/series", &key, body))
+            .await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+        assert_eq!(reply.body[0]["propertyName"], field);
+    }
+
+    let mut unknown = seerr_body(json!([]), false);
+    unknown["tvdbId"] = json!(9999);
+    let reply = app
+        .send(json_req(
+            Method::POST,
+            "/sonarr/api/v3/series",
+            &key,
+            unknown,
+        ))
+        .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    assert_eq!(reply.body[0]["propertyName"], "tvdbId");
+}
+
+#[tokio::test]
+async fn put_series_applies_monitored_and_seasons_and_ignores_the_rest() {
+    let app = App::new().await;
+    let key = app
+        .create_key(&app.owner, &["library:edit", "library:read"])
+        .await;
+    let tv_dir = tempfile::tempdir().unwrap();
+    let root =
+        db::root_folders::create(&app.state.db, tv_dir.path().to_string_lossy().into_owned())
+            .await
+            .unwrap();
+    let show_id = add_show(&app, root.id, 81189, "Breaking Bad").await;
+    add_season(&app, show_id, 1).await;
+    add_season(&app, show_id, 2).await;
+    add_episode(&app, show_id, 1, 1, "2008-01-20T02:00:00Z").await;
+    add_episode(&app, show_id, 2, 1, "2009-03-08T02:00:00Z").await;
+
+    // Seerr-shaped whole-resource body: only monitored, tags and seasons
+    // change on its side; profile, series type and season folder are sent
+    // along and ignored here.
+    let updated = app
+        .send(json_req(
+            Method::PUT,
+            "/sonarr/api/v3/series",
+            &key,
+            json!({
+                "id": show_id,
+                "tvdbId": 81189,
+                "qualityProfileId": 999,
+                "seriesType": "anime",
+                "seasonFolder": false,
+                "monitored": false,
+                "monitorNewItems": "none",
+                "tags": [999],
+                "seasons": [
+                    { "seasonNumber": 1, "monitored": false, "statistics": { "episodeCount": 1 } },
+                    { "seasonNumber": 2, "monitored": true },
+                ],
+            }),
+        ))
+        .await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.body);
+    let show: SeriesResource = serde_json::from_value(updated.body).unwrap();
+    assert_eq!(show.id, show_id);
+    assert!(!show.monitored);
+    assert_eq!(
+        show.monitor_new_items,
+        arr_compat::sonarr::dto::NewItemMonitorTypes::None
+    );
+    assert_eq!(show.quality_profile_id, 0);
+    assert!(show.tags.is_empty());
+    assert_eq!(
+        show.series_type,
+        arr_compat::sonarr::dto::SeriesTypes::Standard
+    );
+    assert!(show.season_folder);
+    let stored = db::shows::find(&app.state.db, show_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!stored.monitored);
+    assert_eq!(stored.monitor_new_items, "none");
+    let episodes = db::shows::episodes_of(&app.state.db, show_id)
+        .await
+        .unwrap();
+    assert!(!episodes[0].monitored);
+    assert!(episodes[1].monitored);
+
+    // An unknown season is a 400 on `seasons` before any write: neither the
+    // show patch nor the valid season ahead of it in the list is applied.
+    let bad_season = app
+        .send(json_req(
+            Method::PUT,
+            "/sonarr/api/v3/series",
+            &key,
+            json!({ "id": show_id, "monitored": true, "seasons": [{ "seasonNumber": 1, "monitored": true }, { "seasonNumber": 99, "monitored": true }] }),
+        ))
+        .await;
+    assert_eq!(
+        bad_season.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        bad_season.body
+    );
+    assert_eq!(bad_season.body[0]["propertyName"], "seasons");
+    assert_eq!(
+        bad_season.body[0]["errorMessage"],
+        "must be season numbers of the series"
+    );
+    assert!(
+        !db::shows::find(&app.state.db, show_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .monitored
+    );
+    let episodes = db::shows::episodes_of(&app.state.db, show_id)
+        .await
+        .unwrap();
+    assert!(!episodes[0].monitored);
+    assert!(episodes[1].monitored);
+
+    let missing_id = app
+        .send(json_req(
+            Method::PUT,
+            "/sonarr/api/v3/series",
+            &key,
+            json!({ "monitored": true }),
+        ))
+        .await;
+    assert_eq!(
+        missing_id.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        missing_id.body
+    );
+    assert_eq!(missing_id.body[0]["propertyName"], "id");
+
+    let unknown = app
+        .send(json_req(
+            Method::PUT,
+            "/sonarr/api/v3/series",
+            &key,
+            json!({ "id": 999999, "monitored": true }),
+        ))
+        .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.body);
+}
+
+#[tokio::test]
+async fn delete_series_removes_record_and_folder_only_when_asked() {
+    let app = App::new().await;
+    let key = app
+        .create_key(&app.owner, &["library:delete", "library:read"])
+        .await;
+    let tv_dir = tempfile::tempdir().unwrap();
+    let root_path = tv_dir.path().to_string_lossy().into_owned();
+    let root = db::root_folders::create(&app.state.db, root_path.clone())
+        .await
+        .unwrap();
+    let first = add_show(&app, root.id, 81189, "Breaking Bad").await;
+    let first_dir = tv_dir.path().join("Breaking Bad");
+    std::fs::create_dir_all(&first_dir).unwrap();
+    std::fs::write(first_dir.join("ep.mkv"), b"video").unwrap();
+
+    let deleted = app
+        .send(
+            req(
+                Method::DELETE,
+                &format!("/sonarr/api/v3/series/{first}?deleteFiles=true&addImportExclusion=false"),
+            )
+            .header("X-Api-Key", &key)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    assert!(!first_dir.exists());
+    assert!(
+        db::shows::find(&app.state.db, first)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let second = add_show(&app, root.id, 121361, "Game of Thrones").await;
+    let second_dir = tv_dir.path().join("Game of Thrones");
+    std::fs::create_dir_all(&second_dir).unwrap();
+    let kept = app
+        .send(
+            req(Method::DELETE, &format!("/sonarr/api/v3/series/{second}"))
+                .header("X-Api-Key", &key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(kept.status, StatusCode::NO_CONTENT, "{}", kept.body);
+    assert!(second_dir.exists());
+    assert!(
+        db::shows::find(&app.state.db, second)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    for (uri, expected) in [
+        ("/sonarr/api/v3/series/999999", StatusCode::NOT_FOUND),
+        ("/sonarr/api/v3/series/abc", StatusCode::BAD_REQUEST),
+        ("/sonarr/api/v3/series/0", StatusCode::NOT_FOUND),
+    ] {
+        let reply = app
+            .send(
+                req(Method::DELETE, uri)
+                    .header("X-Api-Key", &key)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(reply.status, expected, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn series_writes_honour_library_scope() {
+    let app = App::new().await;
+    let allowed_dir = tempfile::tempdir().unwrap();
+    let allowed_root = db::root_folders::create(
+        &app.state.db,
+        allowed_dir.path().to_string_lossy().into_owned(),
+    )
+    .await
+    .unwrap();
+    let allowed_show = add_show(&app, allowed_root.id, 81189, "Breaking Bad").await;
+
+    let other_library = db::libraries::create(&app.state.db, "Other".to_owned())
+        .await
+        .unwrap()
+        .library
+        .id;
+    let other_dir = tempfile::tempdir().unwrap();
+    let other_root_path = other_dir.path().to_string_lossy().into_owned();
+    let other_root =
+        db::root_folders::create_in_library(&app.state.db, other_root_path.clone(), other_library)
+            .await
+            .unwrap();
+    let other_show = add_show(&app, other_root.id, 121361, "Game of Thrones").await;
+
+    let cookie = app
+        .member_scoped(
+            "scoped-write@example.com",
+            &[
+                "library:add",
+                "library:edit",
+                "library:delete",
+                "library:read",
+            ],
+            Some(&[allowed_root.library_id]),
+        )
+        .await;
+    let key = app
+        .create_key(
+            &cookie,
+            &[
+                "library:add",
+                "library:edit",
+                "library:delete",
+                "library:read",
+            ],
+        )
+        .await;
+
+    // Adding into the other library's root folder is a scoped 404, decided
+    // before any provider call (no TMDB key is configured in this test).
+    let add = app
+        .send(json_req(
+            Method::POST,
+            "/sonarr/api/v3/series",
+            &key,
+            json!({
+                "tvdbId": 9999,
+                "qualityProfileId": 1,
+                "rootFolderPath": other_root_path,
+                "monitored": true,
+            }),
+        ))
+        .await;
+    assert_eq!(add.status, StatusCode::NOT_FOUND, "{}", add.body);
+
+    let put = app
+        .send(json_req(
+            Method::PUT,
+            "/sonarr/api/v3/series",
+            &key,
+            json!({ "id": other_show, "monitored": false }),
+        ))
+        .await;
+    assert_eq!(put.status, StatusCode::NOT_FOUND, "{}", put.body);
+    assert!(
+        db::shows::find(&app.state.db, other_show)
+            .await
+            .unwrap()
+            .unwrap()
+            .monitored
+    );
+
+    let delete = app
+        .send(
+            req(
+                Method::DELETE,
+                &format!("/sonarr/api/v3/series/{other_show}"),
+            )
+            .header("X-Api-Key", &key)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(delete.status, StatusCode::NOT_FOUND, "{}", delete.body);
+    assert!(
+        db::shows::find(&app.state.db, other_show)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let allowed_put = app
+        .send(json_req(
+            Method::PUT,
+            "/sonarr/api/v3/series",
+            &key,
+            json!({ "id": allowed_show, "monitored": false }),
+        ))
+        .await;
+    assert_eq!(allowed_put.status, StatusCode::OK, "{}", allowed_put.body);
+}
+
+#[tokio::test]
+async fn delete_series_with_files_succeeds_when_folder_discard_fails() {
+    let app = App::new().await;
+    let key = app.create_key(&app.owner, &["library:delete"]).await;
+    let tv_dir = tempfile::tempdir().unwrap();
+    let root_path = tv_dir.path().to_string_lossy().into_owned();
+    let root = db::root_folders::create(&app.state.db, root_path.clone())
+        .await
+        .unwrap();
+    let show_id = add_show(&app, root.id, 81189, "Breaking Bad").await;
+    let show_dir = tv_dir.path().join("Breaking Bad");
+    std::fs::create_dir_all(&show_dir).unwrap();
+    std::fs::write(show_dir.join("ep.mkv"), b"video").unwrap();
+
+    // Force the discard to fail: a recycle bin path overlapping the root
+    // folder is refused by `recycle_bin::discard`.
+    db::settings::set_string(&app.state.db, "recycle_bin.path", &root_path)
+        .await
+        .unwrap();
+
+    let capture = CaptureLayer::default();
+    let subscriber = tracing_subscriber::registry().with(capture.clone());
+    let reply = app
+        .send(
+            req(
+                Method::DELETE,
+                &format!("/sonarr/api/v3/series/{show_id}?deleteFiles=true"),
+            )
+            .header("X-Api-Key", &key)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .with_subscriber(subscriber)
+        .await;
+    // The record is removed first, so the removal still succeeds; the
+    // folder is left behind as an orphan and the failure is logged.
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+    assert!(
+        db::shows::find(&app.state.db, show_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(show_dir.exists());
+    let errors = capture.events.lock().unwrap();
+    assert!(
+        errors.iter().any(|event| {
+            event.level == tracing::Level::ERROR
+                && event
+                    .fields
+                    .get("path")
+                    .is_some_and(|path| path.contains("Breaking Bad"))
+        }),
+        "expected an error log naming the orphan folder: {errors:?}"
     );
 }
