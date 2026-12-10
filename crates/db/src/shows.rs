@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use sea_orm::sea_query::{Expr, Query, SelectStatement};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    Set, SqlErr, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
+    QueryFilter, QueryOrder, Set, SqlErr, TransactionTrait,
 };
 use unseenarr_core::metadata::{MetadataError, TvMetadataProvider};
 use unseenarr_core::naming;
@@ -102,22 +102,34 @@ pub async fn set_season_monitored(
     monitored: bool,
 ) -> Result<Option<seasons::Model>, DbErr> {
     let txn = db.begin().await?;
+    let season = set_season_monitored_in(&txn, show_id, season_number, monitored).await?;
+    txn.commit().await?;
+    Ok(season)
+}
+
+/// `set_season_monitored` on an existing connection, so callers can run it
+/// inside a larger transaction. The caller commits or rolls back.
+async fn set_season_monitored_in<C: ConnectionTrait>(
+    db: &C,
+    show_id: i32,
+    season_number: i32,
+    monitored: bool,
+) -> Result<Option<seasons::Model>, DbErr> {
     let Some(current) = seasons::Entity::find_by_id((show_id, season_number))
-        .one(&txn)
+        .one(db)
         .await?
     else {
         return Ok(None);
     };
     let mut season: seasons::ActiveModel = current.into();
     season.monitored = Set(monitored);
-    let season = season.update(&txn).await?;
+    let season = season.update(db).await?;
     episodes::Entity::update_many()
         .col_expr(episodes::Column::Monitored, monitored.into())
         .filter(episodes::Column::ShowId.eq(show_id))
         .filter(episodes::Column::SeasonNumber.eq(season_number))
-        .exec(&txn)
+        .exec(db)
         .await?;
-    txn.commit().await?;
     Ok(Some(season))
 }
 
@@ -595,6 +607,20 @@ fn new_episode(
 
 /// Adds a show with its seasons and episodes in one transaction.
 pub async fn create(db: &DatabaseConnection, new: NewShow) -> Result<shows::Model, ShowError> {
+    create_with_season_flags(db, new, &[]).await
+}
+
+/// Adds a show in one transaction, with explicit monitored flags for the
+/// given seasons: a listed season and all its episodes start out with that
+/// flag, overriding the `monitor_option` rule for that season. Seasons not
+/// listed follow `monitor_option`. A repeated season number keeps its last
+/// flag. Everything is stored or nothing is.
+pub async fn create_with_season_flags(
+    db: &DatabaseConnection,
+    new: NewShow,
+    season_flags: &[(i32, bool)],
+) -> Result<shows::Model, ShowError> {
+    let flag_overrides: HashMap<i32, bool> = season_flags.iter().copied().collect();
     if new.metadata.tmdb_id != 0 && find_by_tmdb_id(db, new.metadata.tmdb_id).await?.is_some() {
         return Err(ShowError::TmdbTaken);
     }
@@ -643,7 +669,9 @@ pub async fn create(db: &DatabaseConnection, new: NewShow) -> Result<shows::Mode
         _ => error.into(),
     })?;
     for season in &seasons {
-        let season_monitored = season.season_number != 0 && new.monitor_option != "none";
+        let override_flag = flag_overrides.get(&season.season_number).copied();
+        let season_monitored = override_flag
+            .unwrap_or_else(|| season.season_number != 0 && new.monitor_option != "none");
         // The season row comes first: episodes reference it.
         seasons::ActiveModel {
             show_id: Set(show.id),
@@ -653,13 +681,15 @@ pub async fn create(db: &DatabaseConnection, new: NewShow) -> Result<shows::Mode
         .insert(&txn)
         .await?;
         for episode in &season.episodes {
-            let monitored = new_episode_monitored(
-                &new.monitor_option,
-                season.season_number,
-                None,
-                episode.air_date.as_deref(),
-                &now[..10],
-            );
+            let monitored = override_flag.unwrap_or_else(|| {
+                new_episode_monitored(
+                    &new.monitor_option,
+                    season.season_number,
+                    None,
+                    episode.air_date.as_deref(),
+                    &now[..10],
+                )
+            });
             new_episode(show.id, season.season_number, episode, monitored, &now)
                 .insert(&txn)
                 .await?;
@@ -682,8 +712,23 @@ pub async fn update(
     id: i32,
     patch: Patch,
 ) -> Result<shows::Model, ShowError> {
+    update_with_seasons(db, id, patch, &[]).await
+}
+
+/// Changes the editable parts of a show and the monitored flags of the
+/// given seasons in one transaction: either everything is stored or
+/// nothing is. Each season flag cascades to its episodes. Returns
+/// `NotFound` when the show or any listed season is missing (the
+/// transaction is rolled back either way).
+pub async fn update_with_seasons(
+    db: &DatabaseConnection,
+    id: i32,
+    patch: Patch,
+    seasons: &[(i32, bool)],
+) -> Result<shows::Model, ShowError> {
+    let txn = db.begin().await?;
     let current = shows::Entity::find_by_id(id)
-        .one(db)
+        .one(&txn)
         .await?
         .ok_or(ShowError::NotFound)?;
     let mut show: shows::ActiveModel = current.into();
@@ -694,7 +739,14 @@ pub async fn update(
         show.monitor_new_items = Set(monitor_new_items);
     }
     show.updated_at = Set(crate::now());
-    Ok(show.update(db).await?)
+    let show = show.update(&txn).await?;
+    for &(season_number, monitored) in seasons {
+        set_season_monitored_in(&txn, id, season_number, monitored)
+            .await?
+            .ok_or(ShowError::NotFound)?;
+    }
+    txn.commit().await?;
+    Ok(show)
 }
 
 /// Deletes the show row; seasons, episodes, files, downloads and their links

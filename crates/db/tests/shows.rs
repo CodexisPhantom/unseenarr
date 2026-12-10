@@ -256,3 +256,70 @@ async fn create_show_from_tvdb_stores_both_ids() {
     let eps = db::shows::episodes_of(&db, row.id).await.unwrap();
     assert_eq!(eps[0].tvdb_id, Some(9101));
 }
+
+#[tokio::test]
+async fn update_with_seasons_rolls_back_everything_on_an_unknown_season() {
+    let server = MockServer::start().await;
+    mount_show(&server).await;
+    let (db, _dir) = temp_db().await;
+    let show = create_show(&db, &tmdb(&server)).await;
+    assert!(show.monitored);
+    assert_eq!(show.monitor_new_items, "all");
+
+    // The valid first season and the show patch must not survive the
+    // unknown season that follows them in the same transaction.
+    let result = db::shows::update_with_seasons(
+        &db,
+        show.id,
+        db::shows::Patch {
+            monitored: Some(false),
+            monitor_new_items: Some("none".to_owned()),
+        },
+        &[(1, false), (99, true)],
+    )
+    .await;
+    assert!(matches!(result, Err(db::shows::ShowError::NotFound)));
+    let stored = db::shows::find(&db, show.id).await.unwrap().unwrap();
+    assert!(stored.monitored);
+    assert_eq!(stored.monitor_new_items, "all");
+    let seasons = db::shows::seasons_of(&db, show.id).await.unwrap();
+    assert!(seasons.iter().all(|season| season.monitored));
+    let episodes = db::shows::episodes_of(&db, show.id).await.unwrap();
+    assert!(episodes.iter().all(|episode| episode.monitored));
+
+    // Without the bad season the same changes apply together.
+    let updated = db::shows::update_with_seasons(
+        &db,
+        show.id,
+        db::shows::Patch {
+            monitored: Some(false),
+            monitor_new_items: Some("none".to_owned()),
+        },
+        &[(1, false)],
+    )
+    .await
+    .unwrap();
+    assert!(!updated.monitored);
+    assert_eq!(updated.monitor_new_items, "none");
+    let seasons = db::shows::seasons_of(&db, show.id).await.unwrap();
+    assert_eq!(
+        seasons
+            .iter()
+            .map(|season| (season.season_number, season.monitored))
+            .collect::<Vec<_>>(),
+        [(1, false), (2, true)]
+    );
+    let episodes = db::shows::episodes_of(&db, show.id).await.unwrap();
+    assert!(
+        episodes
+            .iter()
+            .filter(|episode| episode.season_number == 1)
+            .all(|episode| !episode.monitored)
+    );
+    assert!(
+        episodes
+            .iter()
+            .filter(|episode| episode.season_number == 2)
+            .all(|episode| episode.monitored)
+    );
+}
