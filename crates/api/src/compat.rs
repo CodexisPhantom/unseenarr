@@ -399,7 +399,7 @@ async fn require_api_key(State(state): State<AppState>, req: Request, next: Next
 }
 
 async fn enforce_permission(
-    State((state, permission)): State<(AppState, Permission)>,
+    State((state, permissions)): State<(AppState, Vec<Permission>)>,
     req: Request,
     next: Next,
 ) -> Response {
@@ -408,8 +408,14 @@ async fn enforce_permission(
         Ok(caller) => caller,
         Err(error) => return error.into_response(),
     };
-    if !caller.has(permission) {
-        return CompatError::forbidden(permission).into_response();
+    if !permissions.iter().any(|permission| caller.has(*permission)) {
+        // Fail closed: a route declared with no permission is a server
+        // misconfiguration, never a pass-through.
+        let required = permissions.first().copied();
+        return match required {
+            Some(permission) => CompatError::forbidden(permission).into_response(),
+            None => CompatError::internal().into_response(),
+        };
     }
     next.run(Request::from_parts(parts, body)).await
 }
@@ -441,7 +447,11 @@ pub struct CompatRouteEntry {
 
 struct RegisteredCompatRoute {
     path: String,
-    permission: Option<Permission>,
+    /// Route-layer permissions: any one passes. Empty means none (tests only).
+    /// A handler that needs a specific permission per request (such as
+    /// `POST /command`, whose permission depends on the command name) checks
+    /// it itself after this any-of gate.
+    permissions: Vec<Permission>,
     method_router: MethodRouter<AppState>,
 }
 
@@ -510,7 +520,39 @@ impl CompatRouter {
         });
         self.routes.push(RegisteredCompatRoute {
             path: normalized,
-            permission: Some(permission),
+            permissions: vec![permission],
+            method_router: method_router_for(&method, handler),
+        });
+        self
+    }
+
+    /// Registers one route where any one of `permissions` passes the
+    /// route-layer gate. The entry records the first permission for route
+    /// coverage; the handler must enforce the specific permission the request
+    /// needs (for example the command name on `POST /command`).
+    #[must_use]
+    pub fn require_any<H, T>(
+        mut self,
+        permissions: &[Permission],
+        method: Method,
+        path: &str,
+        handler: H,
+    ) -> Self
+    where
+        H: Handler<T, AppState>,
+        T: 'static,
+    {
+        debug_assert!(!permissions.is_empty(), "require_any needs a permission");
+        let normalized = normalize_route_path(path);
+        let entry_path = join_base(&self.base, &normalized);
+        self.entries.push(CompatRouteEntry {
+            method: method.clone(),
+            path: entry_path,
+            permission: permissions.first().copied(),
+        });
+        self.routes.push(RegisteredCompatRoute {
+            path: normalized,
+            permissions: permissions.to_vec(),
             method_router: method_router_for(&method, handler),
         });
         self
@@ -544,16 +586,15 @@ impl CompatRouter {
             // Use `route_layer` so merging multiple HTTP methods on the same
             // path preserves per-method permission checks and routes unknown
             // methods to `method_not_allowed_fallback`.
-            let method_router = match route.permission {
-                Some(permission) => {
-                    route
-                        .method_router
-                        .route_layer(middleware::from_fn_with_state(
-                            (state.clone(), permission),
-                            enforce_permission,
-                        ))
-                }
-                None => route.method_router,
+            let method_router = if route.permissions.is_empty() {
+                route.method_router
+            } else {
+                route
+                    .method_router
+                    .route_layer(middleware::from_fn_with_state(
+                        (state.clone(), route.permissions),
+                        enforce_permission,
+                    ))
             };
             router = router.route(&route.path, method_router);
         }
@@ -592,7 +633,7 @@ impl CompatRouter {
         });
         self.routes.push(RegisteredCompatRoute {
             path: normalized,
-            permission: None,
+            permissions: Vec::new(),
             method_router,
         });
         self

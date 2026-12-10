@@ -203,6 +203,16 @@ pub async fn list_queue(
             .collect(),
     };
 
+    Ok(Json(active_queue_items(&state, rows).await))
+}
+
+/// Active downloads enriched with live progress from each client. Shared by
+/// the native queue and the Radarr compatibility queue, which reads the same
+/// live progress.
+pub(crate) async fn active_queue_items(
+    state: &AppState,
+    rows: Vec<db::downloads::QueuedDownload>,
+) -> Vec<QueueItem> {
     // Fetch live status once per distinct download client referenced by active rows.
     let mut clients: HashMap<i32, download_clients::Model> = HashMap::new();
     for row in &rows {
@@ -213,12 +223,11 @@ pub async fn list_queue(
 
     let mut live_by_client: HashMap<i32, HashMap<String, LiveStatus>> = HashMap::new();
     for (client_id, model) in clients {
-        let statuses = fetch_client_statuses(&state, &model).await;
+        let statuses = fetch_client_statuses(state, &model).await;
         live_by_client.insert(client_id, statuses);
     }
 
-    let items = rows
-        .into_iter()
+    rows.into_iter()
         .map(|row| {
             let dl = row.download;
             let live = dl.download_client_id.and_then(|client_id| {
@@ -291,9 +300,7 @@ pub async fn list_queue(
                 grabbed_at: dl.grabbed_at,
             }
         })
-        .collect();
-
-    Ok(Json(items))
+        .collect()
 }
 
 /// Removes an active download from the queue, optionally deleting it from the

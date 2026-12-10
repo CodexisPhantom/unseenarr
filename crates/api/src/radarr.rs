@@ -1,15 +1,21 @@
 //! Radarr v3 compatibility API mounted at `/radarr/api/v3`
 //! (docs/14-compatibility.md, section D).
 
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+
 use arr_compat::radarr::dto::{
-    LanguageResource, QualityProfileResource, RootFolderResource, SystemResource, TagResource,
+    CommandResource, CommandStatus, DownloadProtocol, LanguageResource, QualityProfileResource,
+    QueueResource, QueueResourcePagingResource, QueueStatus, RootFolderResource, SortDirection,
+    SystemResource, TagResource, TrackedDownloadState, TrackedDownloadStatus,
 };
 use arr_compat::radarr::map::{
-    self, ProfileFormatScoreView, ProfileView, RootFolderView, SystemView,
+    self, CommandKind, CommandRequest, CommandView, ProfileFormatScoreView, ProfileView, QueueView,
+    RootFolderView, SystemView,
 };
 use axum::Json;
-use axum::extract::rejection::PathRejection;
-use axum::extract::{Path, State};
+use axum::extract::rejection::{JsonRejection, PathRejection};
+use axum::extract::{Path, Query, State};
 use axum::http::{Method, StatusCode};
 use db::tags::TagError;
 use serde_json::json;
@@ -18,9 +24,11 @@ use unseenarr_core::profile::Item;
 
 use crate::AppState;
 use crate::audit::{Actor, ClientIp, Event, record};
-use crate::compat::{ApiKeyCaller, CompatError, CompatJson, CompatRouter, ValidationFailure};
+<use crate::compat::{ApiKeyCaller, CompatError, CompatJson, CompatRouter, ValidationFailure};
+use crate::queue::QueueItem;
+use crate::radarr_movies::{allowed_folders_for_read, load_movie_views, query_param};
 use crate::tags::{LabelError, validate_label};
-use crate::{radarr_movies, radarr_recyclarr};
+use crate::{downloads, missing_search, radarr_movies, radarr_recyclarr};
 
 /// Mount prefix for the Radarr v3 compatibility router.
 pub const API_BASE: &str = "/radarr/api/v3";
@@ -91,6 +99,13 @@ pub fn routes() -> CompatRouter {
             Method::DELETE,
             "/movie/{id}",
             radarr_movies::delete_movie,
+        )
+        .require(Permission::QueueRead, Method::GET, "/queue", list_queue)
+        .require_any(
+            &[Permission::SearchRun, Permission::QueueRead],
+            Method::POST,
+            "/command",
+            run_command,
         )
         .require(Permission::LibraryRead, Method::GET, "/tag", list_tags)
         .require(Permission::LibraryEdit, Method::POST, "/tag", create_tag)
@@ -290,6 +305,355 @@ async fn update_tag(
     ))
 }
 
+/// `POST /radarr/api/v3/command` (`MoviesSearch`, `RefreshMonitoredDownloads`).
+///
+/// The route gate accepts either permission; the command name picks the
+/// specific one (`search:run` to search, `queue:read` to refresh), enforced
+/// here. Any other name is `501`, as in docs/14. Work runs in a spawned task
+/// like search-on-add, and the response is a queued `CommandResource` with
+/// id `0`: there is no command store and no `GET /command/{id}` polling.
+async fn run_command(
+    caller: ApiKeyCaller,
+    State(state): State<AppState>,
+    body: Result<Json<CommandRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<CommandResource>), CompatError> {
+    let Json(request) = body.map_err(|error| CompatError::bad_request(error.body_text()))?;
+    let name = match request.kind() {
+        CommandKind::MoviesSearch { movie_ids } => {
+            if !caller.has(Permission::SearchRun) {
+                return Err(CompatError::forbidden(Permission::SearchRun));
+            }
+            let state = state.clone();
+            let caller = caller.clone();
+            tokio::spawn(async move {
+                for movie_id in movie_ids {
+                    let movie = match db::movies::find(&state.db, movie_id).await {
+                        Ok(Some(movie)) => movie,
+                        Ok(None) => {
+                            tracing::warn!(movie_id, "radarr compat MoviesSearch: no such movie");
+                            continue;
+                        }
+                        Err(error) => {
+                            tracing::warn!(movie_id, %error, "radarr compat MoviesSearch: movie lookup failed");
+                            continue;
+                        }
+                    };
+                    // Fail closed: only search when the movie's library is
+                    // known and the key may search in it. A lookup error or
+                    // an unknown root folder skips the movie, exactly like a
+                    // movie outside the key's libraries (the queued response
+                    // is identical either way, so existence is not leaked).
+                    let allowed = match db::libraries::library_of_root_folder(
+                        &state.db,
+                        movie.model.root_folder_id,
+                    )
+                    .await
+                    {
+                        Ok(Some(library_id)) => {
+                            caller.allows_in_library(Permission::SearchRun, library_id)
+                        }
+                        Ok(None) => false,
+                        Err(error) => {
+                            tracing::warn!(
+                                movie_id,
+                                %error,
+                                "radarr compat MoviesSearch: library lookup failed, skipping movie"
+                            );
+                            false
+                        }
+                    };
+                    if !allowed {
+                        tracing::warn!(
+                            movie_id,
+                            "radarr compat MoviesSearch: movie outside the key's libraries"
+                        );
+                        continue;
+                    }
+                    if let Err(problem) = missing_search::search_movie(&state, &movie).await {
+                        tracing::warn!(
+                            movie_id,
+                            detail = %problem.title,
+                            "radarr compat MoviesSearch: search failed"
+                        );
+                    }
+                }
+            });
+            "MoviesSearch"
+        }
+        CommandKind::RefreshMonitoredDownloads => {
+            if !caller.has(Permission::QueueRead) {
+                return Err(CompatError::forbidden(Permission::QueueRead));
+            }
+            let state = state.clone();
+            tokio::spawn(async move {
+                let mut poller = downloads::Poller::new();
+                let now = chrono::Utc::now().timestamp();
+                if let Err(error) = poller.poll(&state, now, 2).await {
+                    tracing::warn!(%error, "radarr compat RefreshMonitoredDownloads: poll failed");
+                }
+            });
+            "RefreshMonitoredDownloads"
+        }
+        CommandKind::Unsupported(name) => {
+            tracing::warn!(
+                method = "POST",
+                path = "/radarr/api/v3/command",
+                command = %name,
+                "unimplemented compat endpoint"
+            );
+            return Err(CompatError::not_implemented(
+                &Method::POST,
+                "/radarr/api/v3/command",
+            ));
+        }
+    };
+    Ok((
+        StatusCode::CREATED,
+        Json(map::command(&CommandView {
+            id: 0,
+            name: name.to_owned(),
+            status: CommandStatus::Queued,
+            queued: db::now(),
+            started: None,
+            ended: None,
+        })),
+    ))
+}
+
+/// How one stored download state reads to a Radarr client: the queue
+/// `status`, the tracked-download status Seerr acts on, and the tracked
+/// state. A failed import is the download client's finished work blocked at
+/// import: `failed` / `error` / `importBlocked`.
+fn queue_statuses(state: &str) -> (QueueStatus, TrackedDownloadStatus, TrackedDownloadState) {
+    use QueueStatus as S;
+    use TrackedDownloadState as T;
+    use TrackedDownloadStatus as R;
+    match state {
+        "queued" => (S::Queued, R::Ok, T::Downloading),
+        "downloading" => (S::Downloading, R::Ok, T::Downloading),
+        "paused" => (S::Paused, R::Ok, T::Downloading),
+        "completed" => (S::Completed, R::Ok, T::ImportPending),
+        "importing" => (S::Completed, R::Ok, T::Importing),
+        "importFailed" => (S::Failed, R::Error, T::ImportBlocked),
+        "failed" => (S::Failed, R::Error, T::Failed),
+        "imported" => (S::Completed, R::Ok, T::Imported),
+        _ => (S::Unknown, R::Warning, T::Ignored),
+    }
+}
+
+fn queue_view(
+    item: &QueueItem,
+    row: &db::downloads::QueuedDownload,
+    movie: Option<arr_compat::radarr::map::MovieView>,
+) -> QueueView {
+    let (status, tracked_status, tracked_state) = queue_statuses(&item.state);
+    let progress = if matches!(
+        item.state.as_str(),
+        "completed" | "importing" | "importFailed"
+    ) {
+        1.0
+    } else {
+        item.progress.clamp(0.0, 1.0)
+    };
+    let size = item.size.max(0) as f64;
+    let estimated_completion = item.eta.filter(|eta| *eta >= 0).and_then(|eta| {
+        chrono::Utc::now()
+            .checked_add_signed(chrono::TimeDelta::seconds(eta))
+            .map(|time| time.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+    });
+    QueueView {
+        id: item.id,
+        movie,
+        quality_id: item.quality_id,
+        title: item.release_title.clone(),
+        size,
+        size_left: size * (1.0 - progress),
+        time_left_seconds: item.eta.filter(|eta| *eta >= 0).map(|eta| eta as u64),
+        estimated_completion,
+        added: Some(item.grabbed_at.clone()),
+        status,
+        tracked_status,
+        tracked_state,
+        status_messages: item.error.as_ref().map_or_else(Vec::new, |error| {
+            let title = if item.state == "importFailed" {
+                "Import failed"
+            } else {
+                "Error"
+            };
+            vec![(title.to_owned(), vec![error.clone()])]
+        }),
+        error_message: item.error.clone(),
+        download_id: Some(row.download.client_download_id.clone()),
+        protocol: match row.client.as_ref().map(|client| client.kind.as_str()) {
+            Some("qbittorrent") => DownloadProtocol::Torrent,
+            Some("sabnzbd") => DownloadProtocol::Usenet,
+            _ => DownloadProtocol::Unknown,
+        },
+        download_client: item.download_client_name.clone(),
+        indexer: None,
+        output_path: row.download.content_path.clone(),
+        custom_formats: Vec::new(),
+        custom_format_score: item.custom_format_score,
+    }
+}
+
+/// Orders queue records by a Radarr `sortKey`. Missing values (an unknown
+/// time left, say) sort last in both directions. An unrecognised key keeps
+/// the stored order (newest grab first).
+fn sort_queue(records: &mut [QueueView], sort_key: &str, descending: bool) {
+    let flip = |ordering: Ordering| {
+        if descending {
+            ordering.reverse()
+        } else {
+            ordering
+        }
+    };
+    match sort_key.to_ascii_lowercase().as_str() {
+        "timeleft" => records.sort_by(|a, b| match (a.time_left_seconds, b.time_left_seconds) {
+            (Some(left), Some(right)) => flip(left.cmp(&right)),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        }),
+        "sizeleft" => records.sort_by(|a, b| flip(a.size_left.total_cmp(&b.size_left))),
+        "size" => records.sort_by(|a, b| flip(a.size.total_cmp(&b.size))),
+        "added" => records.sort_by(|a, b| flip(a.added.cmp(&b.added))),
+        "title" => records.sort_by(|a, b| flip(a.title.cmp(&b.title))),
+        "estimatedcompletiontime" => {
+            records.sort_by(
+                |a, b| match (&a.estimated_completion, &b.estimated_completion) {
+                    (Some(left), Some(right)) => flip(left.cmp(right)),
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    (None, None) => Ordering::Equal,
+                },
+            )
+        }
+        "downloadclient" => records.sort_by(|a, b| flip(a.download_client.cmp(&b.download_client))),
+        "" => {}
+        other => {
+            tracing::warn!(sort_key = %other, "radarr compat queue: unknown sortKey, keeping stored order");
+        }
+    }
+}
+
+fn paging_param(
+    params: &HashMap<String, String>,
+    name: &str,
+    default: i32,
+) -> Result<i32, CompatError> {
+    match query_param(params, name).map(str::trim) {
+        None | Some("") => Ok(default),
+        Some(raw) => raw
+            .parse::<i32>()
+            .ok()
+            .filter(|value| *value >= 1)
+            .ok_or_else(|| CompatError::validation(name, "must be a positive integer")),
+    }
+}
+
+/// `GET /radarr/api/v3/queue`: one page of active downloads with live client
+/// progress, mapped like Radarr's queue records (docs/14).
+async fn list_queue(
+    caller: ApiKeyCaller,
+    State(state): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Json<QueueResourcePagingResource>, CompatError> {
+    let page = paging_param(&params, "page", 1)?;
+    let page_size = paging_param(&params, "pageSize", 10)?;
+    let sort_key = query_param(&params, "sortKey")
+        .unwrap_or_default()
+        .to_owned();
+    let sort_direction = match query_param(&params, "sortDirection")
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "default" => SortDirection::Default,
+        "ascending" | "asc" => SortDirection::Ascending,
+        "descending" | "desc" => SortDirection::Descending,
+        _ => {
+            return Err(CompatError::validation(
+                "sortDirection",
+                "must be ascending or descending",
+            ));
+        }
+    };
+
+    let allowed = allowed_folders_for_read(&state, &caller, Permission::QueueRead).await?;
+    let rows = db::downloads::list_active(&state.db)
+        .await
+        .map_err(failed)?;
+    let rows_by_id: HashMap<i32, db::downloads::QueuedDownload> = rows
+        .iter()
+        .map(|row| (row.download.id, row.clone()))
+        .collect();
+    let rows: Vec<_> = match allowed {
+        None => rows,
+        Some(allowed) => rows
+            .into_iter()
+            .filter(|row| allowed.contains(&row.movie_root_folder_id))
+            .collect(),
+    };
+    let items = crate::queue::active_queue_items(&state, rows).await;
+
+    let movie_ids: Vec<i32> = items
+        .iter()
+        .map(|item| item.movie_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let mut stored = Vec::new();
+    for movie_id in movie_ids {
+        if let Some(movie) = db::movies::find(&state.db, movie_id)
+            .await
+            .map_err(failed)?
+        {
+            stored.push(movie);
+        }
+    }
+    let movies: HashMap<i32, arr_compat::radarr::map::MovieView> =
+        load_movie_views(&state, &stored)
+            .await?
+            .into_iter()
+            .map(|view| (view.id, view))
+            .collect();
+
+    let now = db::now();
+    let mut views: Vec<QueueView> = items
+        .iter()
+        .filter_map(|item| {
+            rows_by_id
+                .get(&item.id)
+                .map(|row| queue_view(item, row, movies.get(&item.movie_id).cloned()))
+        })
+        .collect();
+    // Radarr treats the default direction as ascending for a named sort key.
+    sort_queue(
+        &mut views,
+        &sort_key,
+        sort_direction == SortDirection::Descending,
+    );
+
+    let total = i32::try_from(views.len()).unwrap_or(i32::MAX);
+    let start = (page - 1).saturating_mul(page_size).max(0) as usize;
+    let page_records: Vec<QueueResource> = views
+        .iter()
+        .skip(start)
+        .take(page_size.max(0) as usize)
+        .map(|view| map::queue_item(view, &now))
+        .collect();
+    Ok(Json(map::page(
+        page_records,
+        page,
+        page_size,
+        total,
+        &sort_key,
+        sort_direction,
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,5 +661,39 @@ mod tests {
     #[test]
     fn api_base_matches_arr_compat_url_base() {
         assert_eq!(API_BASE, format!("{}/api/v3", arr_compat::radarr::URL_BASE));
+    }
+
+    #[test]
+    fn queue_status_mapping_covers_every_download_state() {
+        use QueueStatus as S;
+        use TrackedDownloadState as T;
+        use TrackedDownloadStatus as R;
+        assert_eq!(queue_statuses("queued"), (S::Queued, R::Ok, T::Downloading));
+        assert_eq!(
+            queue_statuses("downloading"),
+            (S::Downloading, R::Ok, T::Downloading)
+        );
+        assert_eq!(queue_statuses("paused"), (S::Paused, R::Ok, T::Downloading));
+        assert_eq!(
+            queue_statuses("completed"),
+            (S::Completed, R::Ok, T::ImportPending)
+        );
+        assert_eq!(
+            queue_statuses("importing"),
+            (S::Completed, R::Ok, T::Importing)
+        );
+        assert_eq!(
+            queue_statuses("importFailed"),
+            (S::Failed, R::Error, T::ImportBlocked)
+        );
+        assert_eq!(queue_statuses("failed"), (S::Failed, R::Error, T::Failed));
+        assert_eq!(
+            queue_statuses("imported"),
+            (S::Completed, R::Ok, T::Imported)
+        );
+        assert_eq!(
+            queue_statuses("bogus"),
+            (S::Unknown, R::Warning, T::Ignored)
+        );
     }
 }
