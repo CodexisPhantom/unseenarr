@@ -7,6 +7,9 @@ pub struct Model {
     pub id: i32,
     pub movie_id: i32,
     pub release_title: String,
+    /// [`unseenarr_core::scoring::normalize_release_title`] of `release_title`:
+    /// the blocklist key together with `movie_id` (docs/06-state-machines.md).
+    pub release_title_normalized: String,
     pub indexer_id: Option<i32>,
     pub reason: String,
     pub created_at: String,

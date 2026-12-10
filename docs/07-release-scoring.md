@@ -116,7 +116,8 @@ is implemented.
 
 1. The title or year does not match the movie.
 2. Quality is not allowed in the profile.
-3. The release is on the blocklist.
+3. The release is on the blocklist (normalized title match, see
+   [06-state-machines.md](06-state-machines.md#blocklist)).
 4. Size is outside the quality definition limits.
 5. Language does not satisfy the profile language. A release name without a
    language tag counts as the movie's original language (verify against

@@ -348,7 +348,7 @@ pub(crate) async fn scoring_input(
         .await
         .map_err(failed)?
         .into_iter()
-        .map(|row| row.release_title)
+        .map(|row| row.release_title_normalized)
         .collect();
 
     Ok(ScoringInput {

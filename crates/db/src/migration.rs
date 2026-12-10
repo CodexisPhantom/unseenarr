@@ -35,6 +35,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0024Notifications),
             Box::new(M0025TrashGuideItems),
             Box::new(M0026BlocklistUniqueRelease),
+            Box::new(M0027BlocklistNormalizedKey),
         ]
     }
 }
@@ -1353,6 +1354,102 @@ impl MigrationTrait for M0026BlocklistUniqueRelease {
             .get_connection()
             .execute_unprepared(M0026_UP)
             .await?;
+        Ok(())
+    }
+}
+
+struct M0027BlocklistNormalizedKey;
+
+impl MigrationName for M0027BlocklistNormalizedKey {
+    fn name(&self) -> &str {
+        "m0027_blocklist_normalized_key"
+    }
+}
+
+/// The blocklist key becomes (`movie_id`, `release_title_normalized`) so the
+/// same release under a case or separator variant is one entry
+/// (docs/06-state-machines.md, "Blocklist"). `release_title` keeps the first
+/// seen original title for display. Existing rows are backfilled with the
+/// same normalisation the code applies, duplicates collapse onto the lowest
+/// id, and the table is rebuilt so the new column is `NOT NULL` and the
+/// unique index moves to the normalized title.
+const M0027_REBUILD_UP: &str = r#"
+PRAGMA foreign_keys = OFF;
+BEGIN;
+
+CREATE TABLE blocklist_new (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    movie_id integer NOT NULL REFERENCES movies (id) ON DELETE CASCADE,
+    release_title text NOT NULL,
+    release_title_normalized text NOT NULL,
+    indexer_id integer REFERENCES indexers (id) ON DELETE SET NULL,
+    reason text NOT NULL,
+    created_at text NOT NULL
+);
+INSERT INTO blocklist_new (id, movie_id, release_title, release_title_normalized, indexer_id, reason, created_at)
+SELECT id, movie_id, release_title, release_title_normalized, indexer_id, reason, created_at
+FROM blocklist;
+DROP TABLE blocklist;
+ALTER TABLE blocklist_new RENAME TO blocklist;
+CREATE INDEX blocklist_movie_id_idx ON blocklist (movie_id);
+CREATE UNIQUE INDEX blocklist_movie_id_release_title_normalized_uniq
+    ON blocklist (movie_id, release_title_normalized);
+
+COMMIT;
+PRAGMA foreign_keys = ON;
+"#;
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0027BlocklistNormalizedKey {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let db = manager.get_connection();
+        db.execute_unprepared("ALTER TABLE blocklist ADD COLUMN release_title_normalized text")
+            .await?;
+        let rows = db
+            .query_all_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT id, movie_id, release_title FROM blocklist ORDER BY id",
+            ))
+            .await?;
+        let mut seen: std::collections::HashSet<(i32, String)> = std::collections::HashSet::new();
+        for row in &rows {
+            let id: i32 = row.try_get_by_index(0)?;
+            let movie_id: i32 = row.try_get_by_index(1)?;
+            let release_title: String = row.try_get_by_index(2)?;
+            let normalized = unseenarr_core::scoring::normalize_release_title(&release_title);
+            if seen.insert((movie_id, normalized.clone())) {
+                db.execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "UPDATE blocklist SET release_title_normalized = ? WHERE id = ?",
+                    [normalized.into(), id.into()],
+                ))
+                .await?;
+            } else {
+                db.execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "DELETE FROM blocklist WHERE id = ?",
+                    [id.into()],
+                ))
+                .await?;
+            }
+        }
+        if let Err(error) = db.execute_unprepared(M0027_REBUILD_UP).await {
+            let _ = db.execute_unprepared("ROLLBACK").await;
+            let _ = db.execute_unprepared("PRAGMA foreign_keys = ON").await;
+            return Err(error);
+        }
+        let violations = db
+            .query_all_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "PRAGMA foreign_key_check",
+            ))
+            .await?;
+        if !violations.is_empty() {
+            return Err(DbErr::Migration(format!(
+                "m0027_blocklist_normalized_key left {} foreign key violations",
+                violations.len()
+            )));
+        }
         Ok(())
     }
 }

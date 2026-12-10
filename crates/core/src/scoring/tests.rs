@@ -4,7 +4,7 @@ use chrono::{DateTime, Duration, TimeZone, Utc};
 
 use super::{
     Candidate, Context, Existing, Movie, Protocol, ProtocolPreference, Rejection as R, ReleaseRef,
-    below_cutoff, evaluate, rank, wants_file,
+    below_cutoff, evaluate, normalize_release_title, rank, wants_file,
 };
 use crate::custom_format::{CustomFormat, Field, ScoredFormat, Specification};
 use crate::newznab::NzbRelease;
@@ -185,6 +185,40 @@ fn a_blocklisted_release_is_rejected_and_others_are_not() {
             &[]
         ),
         vec![]
+    );
+}
+
+#[test]
+fn normalize_release_title_unifies_case_and_separators_only() {
+    let dotted = normalize_release_title("The.Matrix.1999.1080p.BluRay.x264-ALPHA");
+    assert_eq!(dotted, "the matrix 1999 1080p bluray x264 alpha");
+    assert_eq!(
+        normalize_release_title("the matrix 1999 1080p bluray x264 alpha"),
+        dotted
+    );
+    assert_eq!(
+        normalize_release_title("  THE_MATRIX--1999.[1080p].BLURAY_x264.alpha "),
+        dotted
+    );
+    // Normalizing is idempotent, and different words stay different.
+    assert_eq!(normalize_release_title(&dotted), dotted);
+    assert_ne!(
+        normalize_release_title("The.Matrix.1999.1080p.BluRay.x264-OTHER"),
+        dotted
+    );
+    assert_eq!(normalize_release_title("..."), "");
+}
+
+#[test]
+fn a_blocklisted_release_is_rejected_under_a_retitled_variant() {
+    let mut fixture = Fixture::new();
+    fixture.blocklisted = vec![GOOD.to_string()];
+    assert_eq!(
+        fixture.rejections(
+            &release("the matrix 1999 1080p bluray x264 sparks", 5000, None),
+            &[]
+        ),
+        vec![R::Blocklisted]
     );
 }
 
