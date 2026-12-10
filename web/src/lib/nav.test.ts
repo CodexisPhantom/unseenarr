@@ -26,6 +26,13 @@ describe('entryFor', () => {
 		expect(entryFor('collections/42')?.title).toBe('Collections');
 	});
 
+	it('lists the subtitle pages for library:read only', () => {
+		for (const path of ['settings/language-profiles', 'settings/subtitles']) {
+			const entry = navEntries.find((candidate) => candidate.path === path);
+			expect(entry?.anyOf).toEqual(['library:read']);
+		}
+	});
+
 	it('guards the import page with import:run', () => {
 		expect(entryFor('import')?.anyOf).toEqual(['import:run']);
 	});

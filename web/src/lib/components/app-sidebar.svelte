@@ -1,10 +1,12 @@
 <script lang="ts">
 	import ActivityIcon from '@lucide/svelte/icons/activity';
 	import BellIcon from '@lucide/svelte/icons/bell';
+	import CaptionsIcon from '@lucide/svelte/icons/captions';
 	import BookOpenIcon from '@lucide/svelte/icons/book-open';
 	import ClockIcon from '@lucide/svelte/icons/clock';
 	import FileCodeIcon from '@lucide/svelte/icons/file-code';
 	import ImportIcon from '@lucide/svelte/icons/folder-input';
+	import LanguagesIcon from '@lucide/svelte/icons/languages';
 	import LayersIcon from '@lucide/svelte/icons/layers';
 	import LibraryIcon from '@lucide/svelte/icons/library';
 	import PlusIcon from '@lucide/svelte/icons/plus';
@@ -37,6 +39,8 @@
 		'settings/trash-guides': BookOpenIcon,
 		'settings/indexers': SearchIcon,
 		'settings/notifications': BellIcon,
+		'settings/language-profiles': CaptionsIcon,
+		'settings/subtitles': LanguagesIcon,
 		users: UsersIcon,
 		roles: ShieldIcon,
 		system: ServerIcon,
