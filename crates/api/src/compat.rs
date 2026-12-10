@@ -303,10 +303,12 @@ async fn enforce_permission(
         Err(error) => return error.into_response(),
     };
     if !permissions.iter().any(|permission| caller.has(*permission)) {
+        // Fail closed: a route declared with no permission is a server
+        // misconfiguration, never a pass-through.
         let required = permissions.first().copied();
         return match required {
             Some(permission) => CompatError::forbidden(permission).into_response(),
-            None => next.run(Request::from_parts(parts, body)).await,
+            None => CompatError::internal().into_response(),
         };
     }
     next.run(Request::from_parts(parts, body)).await

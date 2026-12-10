@@ -338,14 +338,31 @@ async fn run_command(
                             continue;
                         }
                     };
-                    if !caller.has_all_libraries(Permission::SearchRun)
-                        && let Ok(Some(library_id)) = db::libraries::library_of_root_folder(
-                            &state.db,
-                            movie.model.root_folder_id,
-                        )
-                        .await
-                        && !caller.allows_in_library(Permission::SearchRun, library_id)
+                    // Fail closed: only search when the movie's library is
+                    // known and the key may search in it. A lookup error or
+                    // an unknown root folder skips the movie, exactly like a
+                    // movie outside the key's libraries (the queued response
+                    // is identical either way, so existence is not leaked).
+                    let allowed = match db::libraries::library_of_root_folder(
+                        &state.db,
+                        movie.model.root_folder_id,
+                    )
+                    .await
                     {
+                        Ok(Some(library_id)) => {
+                            caller.allows_in_library(Permission::SearchRun, library_id)
+                        }
+                        Ok(None) => false,
+                        Err(error) => {
+                            tracing::warn!(
+                                movie_id,
+                                %error,
+                                "radarr compat MoviesSearch: library lookup failed, skipping movie"
+                            );
+                            false
+                        }
+                    };
+                    if !allowed {
                         tracing::warn!(
                             movie_id,
                             "radarr compat MoviesSearch: movie outside the key's libraries"

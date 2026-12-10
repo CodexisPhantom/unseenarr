@@ -9,10 +9,11 @@ use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
-use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
+use better_auth::seaorm::sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, Set};
 use db::downloads::NewDownload;
 use db::entities::{
-    downloads, quality_profiles, role_permissions, roles, root_folders, user_roles,
+    downloads, quality_profiles, role_permissions, roles, root_folders, user_role_libraries,
+    user_roles,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -130,6 +131,17 @@ impl App {
     }
 
     async fn member(&self, email: &str, permissions: &[&str]) -> String {
+        self.member_scoped(email, permissions, None).await
+    }
+
+    /// Like `member`, but the role is scoped to `library_ids` only (`None`
+    /// means all libraries).
+    async fn member_scoped(
+        &self,
+        email: &str,
+        permissions: &[&str],
+        library_ids: Option<&[i32]>,
+    ) -> String {
         self.state.policy.admit_next_signup();
         let (status, cookie, payload) = self
             .send(
@@ -164,13 +176,25 @@ impl App {
             .unwrap();
         }
         user_roles::ActiveModel {
-            user_id: Set(user_id),
+            user_id: Set(user_id.clone()),
             role_id: Set(role.id),
-            all_libraries: Set(true),
+            all_libraries: Set(library_ids.is_none()),
         }
         .insert(&self.state.db)
         .await
         .unwrap();
+        if let Some(library_ids) = library_ids {
+            for library_id in library_ids {
+                user_role_libraries::ActiveModel {
+                    user_id: Set(user_id.clone()),
+                    role_id: Set(role.id),
+                    library_id: Set(*library_id),
+                }
+                .insert(&self.state.db)
+                .await
+                .unwrap();
+            }
+        }
         cookie
     }
 
@@ -205,6 +229,11 @@ impl App {
             .await
             .unwrap(),
         };
+        self.seed_movie_in_root_folder(folder.id).await
+    }
+
+    /// The `seed_movie` movie, placed in the given root folder instead.
+    async fn seed_movie_in_root_folder(&self, root_folder_id: i32) -> i32 {
         let profile = quality_profiles::Entity::find()
             .one(&self.state.db)
             .await
@@ -229,7 +258,7 @@ impl App {
                     poster_path: None,
                 },
                 collection_id: None,
-                root_folder_id: folder.id,
+                root_folder_id,
                 folder_name: "The Matrix (1999)".into(),
                 monitored: true,
                 minimum_availability: "released".into(),
@@ -319,6 +348,10 @@ fn xml(body: &str) -> ResponseTemplate {
 }
 
 async fn mount_indexer(server: &MockServer) {
+    mount_indexer_expecting(server, 1).await;
+}
+
+async fn mount_indexer_expecting(server: &MockServer, movie_searches: u64) {
     Mock::given(method("GET"))
         .and(query_param("t", "caps"))
         .respond_with(xml(JACKETT_CAPS))
@@ -347,9 +380,19 @@ async fn mount_indexer(server: &MockServer) {
     Mock::given(method("GET"))
         .and(query_param("t", "movie"))
         .respond_with(xml(&feed))
-        .expect(1)
+        .expect(movie_searches)
         .mount(server)
         .await;
+}
+
+async fn movie_search_requests(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.url.query().unwrap_or_default().contains("t=movie"))
+        .count()
 }
 
 async fn mount_qb_login_and_categories(server: &MockServer) {
@@ -733,4 +776,136 @@ async fn compat_queue_returns_paged_records_with_live_progress() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
     assert_eq!(reply[0]["propertyName"], "page");
+}
+
+#[tokio::test]
+async fn movies_search_skips_movie_outside_key_scope_and_unresolvable_library() {
+    let indexer = MockServer::start().await;
+    mount_indexer_expecting(&indexer, 0).await;
+    let client = MockServer::start().await;
+    mount_qb_login_and_categories(&client).await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .expect(0)
+        .mount(&client)
+        .await;
+
+    let app = App::new().await;
+    let library_a = db::libraries::default_id(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let library_b = db::libraries::create(&app.state.db, "Library B".into())
+        .await
+        .unwrap()
+        .library
+        .id;
+    let folder_b =
+        db::root_folders::create_in_library(&app.state.db, "/movies-b".into(), library_b)
+            .await
+            .unwrap();
+    let movie_b = app.seed_movie_in_root_folder(folder_b.id).await;
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/indexers",
+            json!({ "name": "Alpha", "url": indexer.uri(), "apiKey": "indexer-key" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    app.add_client(&client).await;
+
+    // A key with `search:run` scoped to library A only.
+    let cookie = app
+        .member_scoped(
+            "scoped-search@example.com",
+            &["search:run"],
+            Some(&[library_a]),
+        )
+        .await;
+    let key = app.create_key(&cookie, &["search:run"]).await;
+
+    // Library B is outside the key's scope: the command is accepted (the
+    // queued response does not reveal the skip) but no search starts.
+    let (status, reply) = app
+        .with_key(
+            Method::POST,
+            "/radarr/api/v3/command",
+            &key,
+            Some(json!({ "name": "MoviesSearch", "movieIds": [movie_b] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    assert_eq!(reply["name"], "MoviesSearch");
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    assert_eq!(
+        movie_search_requests(&indexer).await,
+        0,
+        "a key scoped to library A must not search a movie in library B"
+    );
+    assert!(
+        app.downloads().await.is_empty(),
+        "a key scoped to library A must not grab a movie in library B"
+    );
+
+    // Fail closed when the movie's library cannot be resolved at all: remove
+    // the root folder row so the lookup finds no library. `foreign_keys` is
+    // per pooled connection, so retry until the delete lands on a connection
+    // where it is off.
+    let mut orphaned = false;
+    for _ in 0..16 {
+        app.state
+            .db
+            .execute_unprepared("PRAGMA foreign_keys = OFF")
+            .await
+            .unwrap();
+        let deleted = app
+            .state
+            .db
+            .execute_unprepared(&format!(
+                "DELETE FROM root_folders WHERE id = {}",
+                folder_b.id
+            ))
+            .await;
+        if deleted.is_ok() {
+            orphaned = true;
+            break;
+        }
+    }
+    app.state
+        .db
+        .execute_unprepared("PRAGMA foreign_keys = ON")
+        .await
+        .unwrap();
+    assert!(orphaned, "test setup: could not remove root folder B");
+    assert_eq!(
+        db::libraries::library_of_root_folder(&app.state.db, folder_b.id)
+            .await
+            .unwrap(),
+        None,
+        "test setup: library lookup must not resolve"
+    );
+
+    let (status, reply) = app
+        .with_key(
+            Method::POST,
+            "/radarr/api/v3/command",
+            &key,
+            Some(json!({ "name": "MoviesSearch", "movieIds": [movie_b] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    assert_eq!(reply["name"], "MoviesSearch");
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    assert_eq!(
+        movie_search_requests(&indexer).await,
+        0,
+        "an unresolvable library must fail closed, not start a search"
+    );
+    assert!(
+        app.downloads().await.is_empty(),
+        "an unresolvable library must fail closed, not grab a release"
+    );
 }
