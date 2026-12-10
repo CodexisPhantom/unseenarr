@@ -215,6 +215,30 @@ async fn wrong_password_is_refused() {
 }
 
 #[tokio::test]
+async fn repeated_failed_sign_ins_are_rate_limited() {
+    let app = App::new(None).await;
+    app.seed_user().await;
+    // The library rule for sign-in paths: 3 requests per 10 seconds.
+    for attempt in 1..=3 {
+        let reply = app.sign_in("wrong password").await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNAUTHORIZED,
+            "attempt {attempt}: {}",
+            reply.body
+        );
+    }
+    let reply = app.sign_in("wrong password").await;
+    assert_eq!(
+        reply.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        reply.body
+    );
+    assert!(reply.cookies.is_empty());
+}
+
+#[tokio::test]
 async fn disabled_user_cannot_sign_in() {
     let app = App::new(None).await;
     let user_id = app.seed_user().await;

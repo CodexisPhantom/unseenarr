@@ -35,7 +35,8 @@ impl MigratorTrait for Migrator {
             Box::new(M0024Notifications),
             Box::new(M0025TrashGuideItems),
             Box::new(M0026BlocklistUniqueRelease),
-            Box::new(M0027BlocklistNormalizedKey),
+<            Box::new(M0027BlocklistNormalizedKey),
+            Box::new(M0028RateLimitCounters),
         ]
     }
 }
@@ -1358,7 +1359,7 @@ impl MigrationTrait for M0026BlocklistUniqueRelease {
     }
 }
 
-struct M0027BlocklistNormalizedKey;
+<struct M0027BlocklistNormalizedKey;
 
 impl MigrationName for M0027BlocklistNormalizedKey {
     fn name(&self) -> &str {
@@ -1450,6 +1451,37 @@ impl MigrationTrait for M0027BlocklistNormalizedKey {
                 violations.len()
             )));
         }
+        Ok(())
+    }
+}
+
+struct M0028RateLimitCounters;
+
+impl MigrationName for M0028RateLimitCounters {
+    fn name(&self) -> &str {
+        "m0028_rate_limit_counters"
+    }
+}
+
+/// Counters for the auth library rate limiter (#316), in the shape of the
+/// library's own `rate_limit` entity. Database storage keeps the counts
+/// across restarts and scoped to this database.
+const M0028_UP: &str = r#"
+CREATE TABLE rate_limit (
+    id text NOT NULL PRIMARY KEY,
+    key text NOT NULL UNIQUE,
+    count integer NOT NULL,
+    last_request integer NOT NULL
+);
+"#;
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0028RateLimitCounters {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .get_connection()
+            .execute_unprepared(M0028_UP)
+            .await?;
         Ok(())
     }
 }
