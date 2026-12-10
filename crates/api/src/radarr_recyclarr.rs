@@ -8,7 +8,7 @@ use arr_compat::radarr::map::{
     self, CustomFormatView, ProfileFormatScoreView, ProfileView, QualityDefinitionView,
 };
 use axum::Json;
-use axum::extract::rejection::{JsonRejection, PathRejection};
+use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, State};
 use axum::http::{Method, StatusCode};
 use db::custom_formats::{CustomFormatError, Values};
@@ -22,7 +22,7 @@ use unseenarr_core::quality::{Quality, SizeLimits};
 
 use crate::AppState;
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
-use crate::compat::{ApiKeyCaller, CompatError, CompatRouter, ValidationFailure};
+use crate::compat::{ApiKeyCaller, CompatError, CompatJson, CompatRouter, ValidationFailure};
 use crate::custom_formats::{CustomFormatSpecification, validate_and_prepare};
 use crate::error::Problem;
 use crate::profiles::{NewQualityProfile, checked};
@@ -138,8 +138,16 @@ fn problem_error(problem: Problem) -> CompatError {
     }
     match problem.status {
         404 => CompatError::not_found(),
-        409 => CompatError::bad_request(problem.title),
-        400 | 422 => CompatError::bad_request(problem.detail.unwrap_or(problem.title)),
+        // No `errors[]` list to carry over: keep the message (and the native
+        // stable code) in a one-element Radarr validation array, like every
+        // other compat 400 (docs/14, section D).
+        409 => CompatError::validation_errors(vec![
+            ValidationFailure::new("", problem.title).error_code(problem.code),
+        ]),
+        400 | 422 => CompatError::validation_errors(vec![
+            ValidationFailure::new("", problem.detail.unwrap_or(problem.title))
+                .error_code(problem.code),
+        ]),
         _ => failed(format!("{}: {}", problem.status, problem.title)),
     }
 }
@@ -217,9 +225,9 @@ async fn create_custom_format(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
     ip: ClientIp,
-    body: Result<Json<CustomFormatResource>, JsonRejection>,
+    body: Result<CompatJson<CustomFormatResource>, CompatError>,
 ) -> Result<(StatusCode, Json<CustomFormatResource>), CompatError> {
-    let Json(body) = body.map_err(|error| CompatError::bad_request(error.body_text()))?;
+    let CompatJson(body) = body?;
     let attempted = body.name.clone();
     let values = prepare(body, false, None, false)?;
     let created = db::custom_formats::create(&state.db, values)
@@ -237,10 +245,10 @@ async fn update_custom_format(
     State(state): State<AppState>,
     ip: ClientIp,
     path: Result<Path<i32>, PathRejection>,
-    body: Result<Json<CustomFormatResource>, JsonRejection>,
+    body: Result<CompatJson<CustomFormatResource>, CompatError>,
 ) -> Result<Json<CustomFormatResource>, CompatError> {
     let Path(id) = path.map_err(|_| CompatError::bad_request("invalid custom format id"))?;
-    let Json(body) = body.map_err(|error| CompatError::bad_request(error.body_text()))?;
+    let CompatJson(body) = body?;
     let before = load(&state, id).await?;
     let attempted = body.name.clone();
     let values = prepare(
@@ -377,9 +385,9 @@ async fn create_quality_profile(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
     ip: ClientIp,
-    body: Result<Json<QualityProfileResource>, JsonRejection>,
+    body: Result<CompatJson<QualityProfileResource>, CompatError>,
 ) -> Result<(StatusCode, Json<QualityProfileResource>), CompatError> {
-    let Json(body) = body.map_err(|error| CompatError::bad_request(error.body_text()))?;
+    let CompatJson(body) = body?;
     let values = profile_values(&body)?;
     let created = db::profiles::create(&state.db, values)
         .await
@@ -399,10 +407,10 @@ async fn update_quality_profile(
     State(state): State<AppState>,
     ip: ClientIp,
     path: Result<Path<i32>, PathRejection>,
-    body: Result<Json<QualityProfileResource>, JsonRejection>,
+    body: Result<CompatJson<QualityProfileResource>, CompatError>,
 ) -> Result<Json<QualityProfileResource>, CompatError> {
     let Path(id) = path.map_err(|_| CompatError::bad_request("invalid quality profile id"))?;
-    let Json(body) = body.map_err(|error| CompatError::bad_request(error.body_text()))?;
+    let CompatJson(body) = body?;
     let existing = db::profiles::find(&state.db, id)
         .await
         .map_err(failed)?
@@ -484,9 +492,9 @@ async fn update_quality_definitions(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
     ip: ClientIp,
-    body: Result<Json<Vec<QualityDefinitionResource>>, JsonRejection>,
+    body: Result<CompatJson<Vec<QualityDefinitionResource>>, CompatError>,
 ) -> Result<StatusCode, CompatError> {
-    let Json(items) = body.map_err(|error| CompatError::bad_request(error.body_text()))?;
+    let CompatJson(items) = body?;
     // Validate the whole request first: one invalid entry must not leave the
     // earlier ones written.
     let mut updates = Vec::with_capacity(items.len());
@@ -548,4 +556,66 @@ async fn update_quality_definitions(
         record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     }
     Ok(StatusCode::OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn problem_without_errors_becomes_one_element_validation_array() {
+        // 409 conflict carries its title and native stable code.
+        assert_eq!(
+            problem_error(Problem::conflict(
+                "name_taken",
+                "A custom format has this name"
+            )),
+            CompatError::validation_errors(vec![
+                ValidationFailure::new("", "A custom format has this name")
+                    .error_code("name_taken"),
+            ])
+        );
+
+        // 400 without a detail carries the title.
+        assert_eq!(
+            problem_error(Problem::new(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "Bad request"
+            )),
+            CompatError::validation_errors(vec![
+                ValidationFailure::new("", "Bad request").error_code("bad_request"),
+            ])
+        );
+
+        // 422 with a detail carries the detail.
+        let mut problem = Problem::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation",
+            "Validation failed",
+        );
+        problem.detail = Some("name must not be empty".to_owned());
+        assert_eq!(
+            problem_error(problem),
+            CompatError::validation_errors(vec![
+                ValidationFailure::new("", "name must not be empty").error_code("validation"),
+            ])
+        );
+    }
+
+    #[test]
+    fn problem_with_errors_and_not_found_keep_existing_mapping() {
+        let problem = Problem::validation("name", "must not be empty");
+        assert_eq!(
+            problem_error(problem),
+            CompatError::validation_errors(vec![ValidationFailure::new(
+                "name",
+                "must not be empty"
+            )])
+        );
+        assert_eq!(
+            problem_error(Problem::not_found()),
+            CompatError::not_found()
+        );
+    }
 }

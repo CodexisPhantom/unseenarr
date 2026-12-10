@@ -956,6 +956,188 @@ async fn compat_error_helpers_produce_radarr_json_shapes() {
     assert_eq!(bad_req.body, json!({ "message": "Invalid JSON body" }));
 }
 
+#[tokio::test]
+async fn malformed_compat_bodies_return_radarr_validation_array() {
+    let app = App::new().await;
+    let (key, _) = app
+        .create_key(
+            &app.owner,
+            &["library:add", "library:edit", "profiles:manage"],
+        )
+        .await;
+
+    fn assert_one_failure(body: &Value, property_name: &str, attempted_value: Value) {
+        let failures = body.as_array().expect("validation array");
+        assert_eq!(failures.len(), 1, "{body}");
+        let failure = &failures[0];
+        let mut keys: Vec<&str> = failure
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "attemptedValue",
+                "errorCode",
+                "errorMessage",
+                "propertyName",
+                "severity"
+            ],
+            "{body}"
+        );
+        assert_eq!(failure["propertyName"], property_name, "{body}");
+        assert_eq!(failure["attemptedValue"], attempted_value, "{body}");
+        assert_eq!(failure["severity"], "error", "{body}");
+        assert_eq!(failure["errorCode"], "JsonParseValidator", "{body}");
+        assert!(
+            failure["errorMessage"]
+                .as_str()
+                .is_some_and(|message| !message.is_empty()),
+            "{body}"
+        );
+    }
+
+    async fn post(app: &App, key: &str, uri: &str, body: &str) -> Reply {
+        app.send(
+            req(Method::POST, uri)
+                .header("X-Api-Key", key)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_owned()))
+                .unwrap(),
+        )
+        .await
+    }
+
+    // Malformed JSON mid-object: the serde path still names the field being read.
+    let malformed = post(&app, &key, "/radarr/api/v3/movie", "{\"tmdbId\":").await;
+    assert_eq!(
+        malformed.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        malformed.body
+    );
+    assert_eq!(malformed.content_type, "application/json");
+    assert_one_failure(&malformed.body, "tmdbId", Value::Null);
+
+    // Unknown enum value: the serde path names the field and attempted value.
+    let bogus_availability = post(
+        &app,
+        &key,
+        "/radarr/api/v3/movie",
+        &json!({
+            "tmdbId": 603,
+            "qualityProfileId": 1,
+            "rootFolderPath": "/movies",
+            "minimumAvailability": "bogus",
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(
+        bogus_availability.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        bogus_availability.body
+    );
+    assert_one_failure(
+        &bogus_availability.body,
+        "minimumAvailability",
+        json!("bogus"),
+    );
+    assert!(
+        bogus_availability.body[0]["errorMessage"]
+            .as_str()
+            .is_some_and(|message| message.contains("unknown variant")),
+        "{}",
+        bogus_availability.body
+    );
+
+    // Wrong field type on a tag body.
+    let wrong_type = post(
+        &app,
+        &key,
+        "/radarr/api/v3/tag",
+        &json!({ "label": 123 }).to_string(),
+    )
+    .await;
+    assert_eq!(
+        wrong_type.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        wrong_type.body
+    );
+    assert_one_failure(&wrong_type.body, "label", json!(123));
+
+    // Recyclarr custom format body that is not JSON at all: no property path.
+    let recyclarr = post(&app, &key, "/radarr/api/v3/customformat", "not-json").await;
+    assert_eq!(
+        recyclarr.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        recyclarr.body
+    );
+    assert_one_failure(&recyclarr.body, "", Value::Null);
+
+    // Wrong type inside a list body keeps the element index in the path.
+    let list_item = app
+        .send(
+            req(Method::PUT, "/radarr/api/v3/qualitydefinition/update")
+                .header("X-Api-Key", &key)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!([{ "minSize": "big" }]).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        list_item.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        list_item.body
+    );
+    assert_one_failure(&list_item.body, "[0].minSize", json!("big"));
+
+    // Trailing characters after a complete body are a whole-body failure.
+    let trailing = post(
+        &app,
+        &key,
+        "/radarr/api/v3/tag",
+        "{\"label\":\"x\"} trailing",
+    )
+    .await;
+    assert_eq!(
+        trailing.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        trailing.body
+    );
+    assert_one_failure(&trailing.body, "", Value::Null);
+
+    // Missing JSON content type is a body failure too, not a `{message}`.
+    let no_content_type = app
+        .send(
+            req(Method::POST, "/radarr/api/v3/tag")
+                .header("X-Api-Key", &key)
+                .body(Body::from(json!({ "label": "x" }).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        no_content_type.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        no_content_type.body
+    );
+    assert_one_failure(&no_content_type.body, "", Value::Null);
+
+    // Unauthenticated requests still fail auth before any body handling.
+    let unauthenticated = post(&app, "", "/radarr/api/v3/movie", "{\"tmdbId\":").await;
+    assert_eq!(unauthenticated.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(unauthenticated.body, json!({ "error": "Unauthorized" }));
+}
+
 #[test]
 fn compat_router_verify_catches_missing_and_duplicate_declarations() {
     async fn ok() {}

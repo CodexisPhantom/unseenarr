@@ -16,7 +16,6 @@ use std::collections::{BTreeSet, HashMap};
 use arr_compat::sonarr::dto::SeriesResource;
 use arr_compat::sonarr::map::{MapError, SeasonView, SeriesRequest, SeriesView, series_resource};
 use axum::Json;
-use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use db::entities::episode_file_episodes;
@@ -31,7 +30,7 @@ use unseenarr_core::permission::Permission;
 
 use crate::AppState;
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
-use crate::compat::{ApiKeyCaller, CompatError, ValidationFailure};
+use crate::compat::{ApiKeyCaller, CompatError, CompatJson, ValidationFailure};
 use crate::radarr_movies::{allowed_folders_for_read, query_param};
 
 fn db_failed(error: impl std::fmt::Display) -> CompatError {
@@ -621,9 +620,9 @@ pub async fn create_series(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
     ip: ClientIp,
-    body: Result<Json<SeriesRequest>, JsonRejection>,
+    body: Result<CompatJson<SeriesRequest>, CompatError>,
 ) -> Result<(StatusCode, Json<SeriesResource>), CompatError> {
-    let Json(request) = body.map_err(|error| CompatError::bad_request(error.body_text()))?;
+    let CompatJson(request) = body?;
     let add = request.into_add().map_err(map_error)?;
     let (folder, library_id) = resolve_root_folder(
         &state,
@@ -782,9 +781,9 @@ pub async fn update_series(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
     ip: ClientIp,
-    body: Result<Json<SeriesRequest>, JsonRejection>,
+    body: Result<CompatJson<SeriesRequest>, CompatError>,
 ) -> Result<Json<SeriesResource>, CompatError> {
-    let Json(request) = body.map_err(|error| CompatError::bad_request(error.body_text()))?;
+    let CompatJson(request) = body?;
     let update = request.into_update().map_err(map_error)?;
     let show = db::shows::find(&state.db, update.id)
         .await

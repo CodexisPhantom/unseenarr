@@ -8,7 +8,7 @@ use arr_compat::radarr::map::{
     self, ProfileFormatScoreView, ProfileView, RootFolderView, SystemView,
 };
 use axum::Json;
-use axum::extract::rejection::{JsonRejection, PathRejection};
+use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, State};
 use axum::http::{Method, StatusCode};
 use db::tags::TagError;
@@ -18,7 +18,7 @@ use unseenarr_core::profile::Item;
 
 use crate::AppState;
 use crate::audit::{Actor, ClientIp, Event, record};
-use crate::compat::{ApiKeyCaller, CompatError, CompatRouter, ValidationFailure};
+use crate::compat::{ApiKeyCaller, CompatError, CompatJson, CompatRouter, ValidationFailure};
 use crate::tags::{LabelError, validate_label};
 use crate::{radarr_movies, radarr_recyclarr};
 
@@ -246,9 +246,9 @@ async fn create_tag(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
     ip: ClientIp,
-    body: Result<Json<TagResource>, JsonRejection>,
+    body: Result<CompatJson<TagResource>, CompatError>,
 ) -> Result<(StatusCode, Json<TagResource>), CompatError> {
-    let Json(body) = body.map_err(|error| CompatError::bad_request(error.body_text()))?;
+    let CompatJson(body) = body?;
     let label = validate_tag_label(&body.label)?;
     let created = db::tags::create(&state.db, label.clone())
         .await
@@ -268,10 +268,10 @@ async fn update_tag(
     State(state): State<AppState>,
     ip: ClientIp,
     path: Result<Path<i32>, PathRejection>,
-    body: Result<Json<TagResource>, JsonRejection>,
+    body: Result<CompatJson<TagResource>, CompatError>,
 ) -> Result<(StatusCode, Json<TagResource>), CompatError> {
     let Path(id) = path.map_err(|_| CompatError::bad_request("invalid tag id"))?;
-    let Json(body) = body.map_err(|error| CompatError::bad_request(error.body_text()))?;
+    let CompatJson(body) = body?;
     let label = validate_tag_label(&body.label)?;
     let before = db::tags::find(&state.db, id)
         .await
