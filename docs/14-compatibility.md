@@ -157,28 +157,32 @@ Every call Seerr makes to Sonarr is in the table. Paths shared with Radarr
 | `GET /tag` | M8 | Seerr | `library:read` |
 | `POST /tag` | M8 | Seerr (tag per requester) | `library:edit` |
 | `PUT /tag/{id}` | M8 | Seerr | `library:edit` |
-| `GET /queue?includeEpisode=true` | M8 | Seerr download tracker | `queue:read` |
-| `POST /command` (`RefreshMonitoredDownloads`) | M8 | Seerr download tracker | `queue:read` |
+| `GET /queue?includeEpisode=true` | Not implemented (501, #79) | Seerr download tracker | `queue:read` |
+| `POST /command` (`RefreshMonitoredDownloads`) | Not implemented (501, #79) | Seerr download tracker | `queue:read` |
 | `GET /series` | M8 | Seerr library scan | `library:read` |
 | `GET /series?tvdbId=` | M8 | Seerr | `library:read` |
 | `GET /series/{id}` | M8 | Seerr availability sync | `library:read` |
 | `GET /series/lookup?term=tvdb:{id}` | M8 | Seerr, before every add | `library:read` |
 | `GET /series/lookup?term=<title>` | M8 | Seerr | `library:read` |
+| `GET /series/lookup?term=tmdb:{id}`, `?term=imdb:{id}` | M8 | Same providers as the native shows lookup | `library:read` |
 | `POST /series` | M8 | Seerr request | `library:add` |
 | `PUT /series` | M8 | Seerr, request for a series already in the library | `library:edit` |
 | `DELETE /series/{id}?deleteFiles=true&addImportExclusion=false` | M8 | Seerr remove | `library:delete` |
 | `GET /episode?seriesId=` | M8 | Seerr, after a series update | `library:read` |
 | `PUT /episode/monitor` | M8 | Seerr, re-monitor requested seasons | `library:edit` |
-| `POST /command` (`MissingEpisodeSearch`, `seriesId`) | M8 | Seerr | `search:run` |
+| `POST /command` (`MissingEpisodeSearch`, `seriesId`) | Not implemented (501, #79) | Seerr | `search:run` |
 | `GET /languageprofile` | Stub | Seerr settings page | `profiles:read` |
 
 Notes:
 
 - Seerr asks for `/qualityProfile` with that capitalisation. Paths are
   case-insensitive here, so one route serves it.
-- `GET /series/lookup` accepts `tvdb:{id}` and plain titles (Seerr's two
-  forms). `tmdb:{id}` and `imdb:{id}` terms return `501` Not Implemented;
-  an empty or malformed term returns a `400` validation array on `term`.
+- `GET /series/lookup` accepts `tvdb:{id}`, plain titles (Seerr's two
+  forms), and `tmdb:{id}` and `imdb:{id}`, resolved through the same ordered
+  metadata providers as the native `GET /api/v1/shows/lookup`; a series
+  already in the visible library is returned as its library resource, other
+  results carry `id` 0. An empty or malformed term returns a `400`
+  validation array on `term`.
 - `POST /series` with `addOptions.searchForMissingEpisodes = true` also needs
   `search:run`. Same decided answer as `POST /movie` above: the add succeeds
   and the search is skipped with a `warn` log line.

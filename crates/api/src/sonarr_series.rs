@@ -18,7 +18,7 @@ use arr_compat::sonarr::map::{MapError, SeasonView, SeriesRequest, SeriesView, s
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
-use axum::http::{Method, StatusCode};
+use axum::http::StatusCode;
 use db::entities::episode_file_episodes;
 use db::entities::episode_files;
 use db::entities::episodes;
@@ -487,13 +487,53 @@ fn details_view(details: &ShowDetails, now: &str) -> SeriesView {
     view
 }
 
-/// `GET /sonarr/api/v3/series/lookup?term=tvdb:{id}` and
-/// `GET /sonarr/api/v3/series/lookup?term={title}` (`library:read`).
+/// Provider summaries as series resources: a visible library show with the
+/// same TVDB or TMDB id replaces its summary, other summaries keep `id` 0.
+/// `imdb_id` fills results found by IMDb id, like the native shows lookup.
+async fn summary_resources(
+    state: &AppState,
+    caller: &ApiKeyCaller,
+    summaries: &[ShowSummary],
+    imdb_id: Option<&str>,
+) -> Result<Vec<SeriesResource>, CompatError> {
+    let mut out = Vec::with_capacity(summaries.len());
+    for summary in summaries {
+        let stored = match summary.tvdb_id {
+            Some(tvdb_id) => db::shows::find_by_tvdb_id(&state.db, tvdb_id)
+                .await
+                .map_err(db_failed)?,
+            None => None,
+        };
+        let stored = match stored {
+            Some(show) => Some(show),
+            None if summary.tmdb_id > 0 => db::shows::find_by_tmdb_id(&state.db, summary.tmdb_id)
+                .await
+                .map_err(db_failed)?,
+            None => None,
+        };
+        match stored {
+            Some(show) if series_visible(state, caller, &show).await? => {
+                out.push(series_resource_of(state, &show).await?);
+            }
+            _ => {
+                let mut view = summary_view(summary);
+                view.imdb_id = imdb_id.map(str::to_owned);
+                out.push(series_resource(&view));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `GET /sonarr/api/v3/series/lookup?term={text|tvdb:{id}|tmdb:{id}|imdb:{id}}`
+/// (`library:read`).
 ///
-/// A series already in the (visible) library is returned as its library
-/// resource; other results come from the metadata providers with `id` 0,
-/// which Seerr reads as "not in the library". `tmdb:` and `imdb:` terms are
-/// not used by Seerr on Sonarr and return `501`, like the Radarr lookup.
+/// Same term kinds as the native `GET /api/v1/shows/lookup`, over the same
+/// ordered `tv_client` providers, so Seerr's `tvdb:` existence check and
+/// title searches resolve before every add. A series already in the
+/// (visible) library is returned as its library resource; other results
+/// come from the metadata providers with `id` 0, which Seerr reads as "not
+/// in the library".
 pub async fn lookup_series(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
@@ -522,36 +562,31 @@ pub async fn lookup_series(
                 }
             }
         }
+        LookupTerm::Tmdb(tmdb_id) => {
+            if let Some(show) = db::shows::find_by_tmdb_id(&state.db, tmdb_id)
+                .await
+                .map_err(db_failed)?
+                && series_visible(&state, &caller, &show).await?
+            {
+                return Ok(Json(vec![series_resource_of(&state, &show).await?]));
+            }
+            let provider = tv_provider(&state).await?;
+            let now = db::now();
+            match provider.show_details(tmdb_id).await {
+                Ok(details) => Ok(Json(vec![series_resource(&details_view(&details, &now))])),
+                Err(MetadataError::NotFound) => Ok(Json(Vec::new())),
+                Err(error) => {
+                    tracing::warn!(%error, tmdb_id, "sonarr compat lookup: provider failed");
+                    Err(CompatError::internal())
+                }
+            }
+        }
         LookupTerm::Text(text) => {
             let provider = tv_provider(&state).await?;
             match provider.search_shows(&text).await {
-                Ok(summaries) => {
-                    let mut out = Vec::with_capacity(summaries.len());
-                    for summary in &summaries {
-                        let stored = match summary.tvdb_id {
-                            Some(tvdb_id) => db::shows::find_by_tvdb_id(&state.db, tvdb_id)
-                                .await
-                                .map_err(db_failed)?,
-                            None => None,
-                        };
-                        let stored = match stored {
-                            Some(show) => Some(show),
-                            None if summary.tmdb_id > 0 => {
-                                db::shows::find_by_tmdb_id(&state.db, summary.tmdb_id)
-                                    .await
-                                    .map_err(db_failed)?
-                            }
-                            None => None,
-                        };
-                        match stored {
-                            Some(show) if series_visible(&state, &caller, &show).await? => {
-                                out.push(series_resource_of(&state, &show).await?);
-                            }
-                            _ => out.push(series_resource(&summary_view(summary))),
-                        }
-                    }
-                    Ok(Json(out))
-                }
+                Ok(summaries) => Ok(Json(
+                    summary_resources(&state, &caller, &summaries, None).await?,
+                )),
                 Err(MetadataError::NotFound) => Ok(Json(Vec::new())),
                 Err(error) => {
                     tracing::warn!(%error, "sonarr compat lookup: provider failed");
@@ -559,16 +594,18 @@ pub async fn lookup_series(
                 }
             }
         }
-        LookupTerm::Tmdb(_) | LookupTerm::Imdb(_) => {
-            tracing::warn!(
-                method = "GET",
-                path = "/sonarr/api/v3/series/lookup",
-                "unsupported sonarr compat lookup term"
-            );
-            Err(CompatError::not_implemented(
-                &Method::GET,
-                "/sonarr/api/v3/series/lookup",
-            ))
+        LookupTerm::Imdb(imdb_id) => {
+            let provider = tv_provider(&state).await?;
+            match provider.find_shows_by_imdb_id(&imdb_id).await {
+                Ok(summaries) => Ok(Json(
+                    summary_resources(&state, &caller, &summaries, Some(&imdb_id)).await?,
+                )),
+                Err(MetadataError::NotFound) => Ok(Json(Vec::new())),
+                Err(error) => {
+                    tracing::warn!(%error, "sonarr compat lookup: provider failed");
+                    Err(CompatError::internal())
+                }
+            }
         }
     }
 }
