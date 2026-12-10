@@ -593,14 +593,14 @@ async fn list_queue(
         None => rows,
         Some(allowed) => rows
             .into_iter()
-            .filter(|row| allowed.contains(&row.movie_root_folder_id))
+            .filter(|row| allowed.contains(&row.root_folder_id))
             .collect(),
     };
     let items = crate::queue::active_queue_items(&state, rows).await;
 
     let movie_ids: Vec<i32> = items
         .iter()
-        .map(|item| item.movie_id)
+        .filter_map(|item| item.movie_id)
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
@@ -624,9 +624,14 @@ async fn list_queue(
     let mut views: Vec<QueueView> = items
         .iter()
         .filter_map(|item| {
-            rows_by_id
-                .get(&item.id)
-                .map(|row| queue_view(item, row, movies.get(&item.movie_id).cloned()))
+            rows_by_id.get(&item.id).map(|row| {
+                queue_view(
+                    item,
+                    row,
+                    item.movie_id
+                        .and_then(|movie_id| movies.get(&movie_id).cloned()),
+                )
+            })
         })
         .collect();
     // Radarr treats the default direction as ascending for a named sort key.
