@@ -33,6 +33,7 @@ This document explains the conventions. The compat APIs are in
 | Blocklist, history | `/blocklist`, `/history` | M5 |
 | Import sources | `/import-sources`, `/import-sources/test`, `/import-sources/order`, `/import-sources/{id}/preview`, `/import-sources/{id}/run` | M6 |
 | Settings | `/settings` | M2 onward |
+| Requests | `/requests`, `/requests/lookup`, `/me/requests` | M11 design (ADR 0013), implementation #396 |
 
 ## Conventions
 
@@ -122,6 +123,31 @@ TMDB is asked before anything is stored, so a TMDB failure leaves the
 collection as it was; send the request again to retry. The scheduled check
 for new movies of a monitored collection is M5.
 
+## Requests (design, ADR 0013)
+
+Routes land with #396. The permission catalog entries land with #395; until
+then this table is the plan (see [15-permissions.md](15-permissions.md)).
+
+| Route | Permission | Behaviour |
+|---|---|---|
+| `GET /requests/lookup` | `requests:create` | Provider lookup for requesters, movie and show forms; a requester needs no `library:add` |
+| `POST /requests` | `requests:create` | Creates a `pending` request (201). Body: `targetKind`, `tmdbId` and/or `tvdbId`, `rootFolderId`, optional `qualityProfileId`, optional `message`. The root folder must sit in a library the caller holds `requests:create` for |
+| `GET /me/requests` | `requests:create` | The caller's own requests, newest first |
+| `GET /requests` | `requests:approve` | Approver inbox: requests of the caller's libraries, `pending` first |
+| `GET /requests/{id}` | `requests:approve`, or the requester | Handler-checked visibility: the requester, or an approver of that library. 404 for everyone else |
+| `POST /requests/{id}/cancel` | `requests:create` | Only the requester, only from `pending` |
+| `POST /requests/{id}/approve` | `requests:approve` | Refuses the requester (Owner excepted), then fulfils through the normal add under the approver's `library:add`. Response is the fulfilled (or `failed`, with reason) request |
+| `POST /requests/{id}/deny` | `requests:approve` | Optional `reason` in the body, stored and readable by the requester |
+| `POST /requests/{id}/retry-fulfilment` | `requests:approve` | Re-runs fulfilment for a `failed` request |
+
+Creation conflicts are 409 with a stable `code`: `request_limit_reached`
+(the per-user, per-library open limit), `request_already_open` (an open
+request for the same title and library exists; the body does not name the
+other requester) and `already_in_library` (the title is in the library).
+An action on a request in the wrong state (approve a cancelled request,
+cancel a fulfilled one) is also 409. Out-of-scope titles, libraries and
+requests answer 404, as elsewhere.
+
 ## SSE
 
 `GET /api/v1/events`, `text/event-stream`. Events are filtered by the
@@ -132,6 +158,7 @@ caller's permissions at send time.
 | `download.progress` | id, progress, speed, eta, state | `queue:read` |
 | `download.state` | id, old state, new state | `queue:read` |
 | `movie.updated` | movie id | `library:read` |
+| `request.updated` | request id, new state | the requester, and holders of `requests:approve` in the request's library (design, ADR 0013) |
 | `task.status` | task name, status | `system:tasks` |
 | `permissions.changed` | user id; the client reloads `/me` | the affected user only |
 

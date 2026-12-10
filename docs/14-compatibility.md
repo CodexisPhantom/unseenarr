@@ -130,6 +130,17 @@ V1 client: Seerr. Endpoint list taken from Seerr's source,
 `warn` log line when the key lacks `search:run` (one route, one permission;
 the search is a side effect, not the operation, verified in M6).
 
+The native request flow (ADR 0013, #139) does not change this table. Seerr
+approves in Seerr and then posts the approved title; Unseenarr adds it
+directly under the key's `library:add`. No compat endpoint creates a native
+request, and a key with `requests:create` but without `library:add` gets 403
+here and creates nothing (#398 pins both). The bypass is the design: the
+compat caller acts for Seerr's own approval, with a dedicated, revocable key
+whose permission subset the Owner chose. Owners who want every add approved
+inside Unseenarr must not give a long-lived key `library:add` — Seerr then
+cannot add at all. The alternative, returning a pending request where Seerr
+expects a movie resource, would break its availability sync.
+
 ### Sonarr endpoints (M8)
 
 Base: `/sonarr/api/v3`, same auth and rules as above. Endpoint list taken from
@@ -406,6 +417,10 @@ are written with their M6 issues.
   time (V1 limitation).
 - A duplicate `POST /movie` (TMDB id already in the library) returns a `400`
   Radarr validation array (`MovieExistsValidator`), not a `409`.
+- Compat adds bypass the native request flow (ADR 0013): a key holding
+  `library:add` adds directly, as Seerr needs. Native requests live only on
+  `/api/v1/requests`; a title added through the compat API fulfils a pending
+  native request for it instead of duplicating the title.
 
 ## Decisions (2026-11-15)
 

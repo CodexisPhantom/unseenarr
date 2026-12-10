@@ -126,7 +126,11 @@ Recorded: sign-in and failed sign-in, sign-out, setup, ownership transfer;
 create, change, disable and delete of users; role and direct-grant changes;
 API key creation and revocation; settings changes; create, change and delete
 of indexers, download clients, import sources, root folders, quality
-profiles and custom formats; movie deletion with files; backup and restore.
+profiles and custom formats; movie deletion with files; backup and restore;
+and every request transition (design, ADR 0013): created, approved, denied,
+cancelled, fulfilled, failed and expired, with the target ids, library and
+deny or failure reason where there is one. An Owner approving their own
+request is recorded like any approval.
 
 Each row has the time, the actor (user and, if used, API key), the action,
 the target, changed field names with old and new values, and the IP address.
@@ -138,7 +142,10 @@ Action names are `area.verb`: `auth.sign_in`, `auth.sign_in_failed`,
 `role.deleted`, `quality_profile.created`, `quality_profile.updated`,
 `quality_profile.deleted`, `root_folder.created`, `root_folder.deleted`,
 `setting.updated`, `api_key.created`, `api_key.revoked`,
-`notification.created`, `notification.updated`, `notification.deleted`. A failed sign-in names
+`notification.created`, `notification.updated`, `notification.deleted`,
+`request.created`, `request.approved`, `request.denied`, `request.cancelled`,
+`request.fulfilled`, `request.failed`, `request.expired` (design, ADR 0013;
+the expiry task's actor is the system). A failed sign-in names
 the email that was tried and no user. The address is the peer of the
 connection; `UNSEENARR_TRUSTED_PROXIES` is not read yet. Nothing in the app
 updates or deletes a row; retention is still open (docs/04).

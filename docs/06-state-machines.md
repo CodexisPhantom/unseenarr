@@ -173,6 +173,45 @@ skipped. The client removes nothing earlier.
 - Partial import is not a failure: skipped files and episodes the pack
   lacked go back to the normal flow.
 
+## Request (M11 design)
+
+Decided in the request design (#139, ADR 0013). The state is stored in
+`media_requests.state`. Approving and fulfilling are one operation from the
+caller's side; `approved` is the recorded step between the decision and the
+add attempt, audited as such, and is not a resting state.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Pending: requester creates the request
+  Pending --> Approved: approver approves
+  Approved --> Fulfilled: add succeeded, or title already in the library
+  Approved --> Failed: add refused (root folder, approver permission)
+  Failed --> Approved: approver retries fulfilment
+  Pending --> Denied: approver denies
+  Pending --> Cancelled: requester cancels
+  Pending --> Expired: expiry task, past expires_at
+  Denied --> [*]
+  Cancelled --> [*]
+  Expired --> [*]
+  Fulfilled --> [*]
+```
+
+Rules:
+
+- Only `pending` can be denied, cancelled or expired. Only the requester
+  cancels their own request. Only an approver (never the requester, except
+  the Owner) approves or denies, and only with `requests:approve` in the
+  request's library.
+- `failed` keeps the reason in `failure_reason`. Retrying runs the same
+  fulfilment checks again; no transition rewrites the snapshot (root folder,
+  profile, ids), though deleting the folder or profile itself nulls its
+  foreign key (docs/04-database.md), which fulfilment then reports.
+- A request does not touch the wanted-item state until it is fulfilled. The
+  add at fulfilment creates the movie or show profile exactly as a direct
+  add would, so the wanted item starts from there.
+- Expiry reads the stored `expires_at` only. Setting changes do not move it,
+  and `approved` or `failed` requests never expire.
+
 ## Decisions (2026-11-15)
 
 - Removal after import is a per-client option, default off.

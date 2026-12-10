@@ -81,11 +81,17 @@ Settings. A missing row means the default below.
 | `subtitles.opensubtitles.api_key`, `.username`, `.password` | none (secrets) | `settings:manage` |
 | `subtitles.opensubtitles.quota` | none; written by Unseenarr from the provider's last answer | not editable |
 | `tasks.subtitle_search_interval_hours` | `24` | `settings:manage` |
+| `requests.max_open_per_user` | `20`; `0` is unlimited; counted per library (design, ADR 0013) | `settings:manage` |
+| `requests.expiry_days` | `7`; `0` is never; applied at creation (design, ADR 0013) | `settings:manage` |
+| `tasks.requests_expire_interval_hours` | `24` (design, ADR 0013) | `settings:manage` |
 
 Stored in their own tables, not in `settings`: root folders, quality
 profiles, quality definitions, custom formats, indexers, download clients
 (including "remove completed downloads"), import sources, users, roles, API
-keys.
+keys. Per-library request limits (`request_limits`, design ADR 0013) override
+`requests.max_open_per_user` and `requests.expiry_days` for one library when
+their column is set; they are managed with the library, under
+`settings:manage`.
 
 ### Environment overrides
 
