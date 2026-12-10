@@ -8,7 +8,7 @@ use sea_orm::{
     QueryFilter, QueryOrder, Set, TransactionTrait, sea_query::OnConflict,
 };
 
-use crate::entities::{blocklist, download_clients, downloads, movies};
+use crate::entities::{blocklist, download_clients, download_episodes, downloads, movies, shows};
 use unseenarr_core::download::{DownloadState, transition};
 
 /// Terminal download states that no longer belong in the active queue.
@@ -33,15 +33,44 @@ pub async fn has_active_for_profile(
         .is_some())
 }
 
-/// An active download row enriched with its movie title/year and client name.
+/// Whether any of `episode_ids` is already covered by an active download,
+/// which a new TV grab would duplicate (docs/06-state-machines.md, "TV").
+pub async fn has_active_for_episodes(
+    db: &DatabaseConnection,
+    episode_ids: &[i32],
+) -> Result<bool, DbErr> {
+    if episode_ids.is_empty() {
+        return Ok(false);
+    }
+    let links = download_episodes::Entity::find()
+        .filter(download_episodes::Column::EpisodeId.is_in(episode_ids.iter().copied()))
+        .all(db)
+        .await?;
+    if links.is_empty() {
+        return Ok(false);
+    }
+    let download_ids: Vec<i32> = links.iter().map(|link| link.download_id).collect();
+    Ok(downloads::Entity::find()
+        .filter(downloads::Column::Id.is_in(download_ids))
+        .filter(downloads::Column::State.is_not_in(FINAL_STATES.iter().copied()))
+        .one(db)
+        .await?
+        .is_some())
+}
+
+/// An active download row enriched with its title/year, root folder and
+/// client name. Exactly one of `movie_id` and `show_id` is set; a show
+/// download carries the episodes it covers in `episode_ids` (one for a
+/// single episode, many for a pack).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuedDownload {
     pub download: downloads::Model,
-    /// `download.movie_id` unwrapped: the queue only lists movie downloads.
-    pub movie_id: i32,
-    pub movie_title: String,
-    pub movie_year: i32,
-    pub movie_root_folder_id: i32,
+    pub movie_id: Option<i32>,
+    pub show_id: Option<i32>,
+    pub title: String,
+    pub year: i32,
+    pub root_folder_id: i32,
+    pub episode_ids: Vec<i32>,
     pub client: Option<download_clients::Model>,
 }
 
@@ -85,18 +114,74 @@ pub async fn create(db: &DatabaseConnection, new: NewDownload) -> Result<downloa
     .await
 }
 
+/// Values to insert a new show download row with its episode links.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewShowDownload {
+    pub show_id: i32,
+    pub episode_ids: Vec<i32>,
+    pub indexer_id: Option<i32>,
+    pub download_client_id: Option<i32>,
+    pub client_download_id: String,
+    pub release_title: String,
+    pub quality_id: i32,
+    pub custom_format_score: i32,
+    pub size: i64,
+    pub state: String,
+}
+
+/// Inserts a show download and its `download_episodes` links in one
+/// transaction, so a pack never lands half-linked.
+pub async fn create_for_show(
+    db: &DatabaseConnection,
+    new: NewShowDownload,
+) -> Result<downloads::Model, DbErr> {
+    let txn = db.begin().await?;
+    let inserted = downloads::ActiveModel {
+        movie_id: Set(None),
+        show_id: Set(Some(new.show_id)),
+        movie_profile_id: Set(None),
+        indexer_id: Set(new.indexer_id),
+        download_client_id: Set(new.download_client_id),
+        client_download_id: Set(new.client_download_id),
+        release_title: Set(new.release_title),
+        quality_id: Set(new.quality_id),
+        custom_format_score: Set(new.custom_format_score),
+        size: Set(new.size),
+        state: Set(new.state),
+        error: Set(None),
+        attempts: Set(0),
+        grabbed_at: Set(crate::now()),
+        completed_at: Set(None),
+        imported_at: Set(None),
+        ..Default::default()
+    }
+    .insert(&txn)
+    .await?;
+    let mut seen = std::collections::HashSet::new();
+    for episode_id in new.episode_ids {
+        if seen.insert(episode_id) {
+            download_episodes::ActiveModel {
+                download_id: Set(inserted.id),
+                episode_id: Set(episode_id),
+            }
+            .insert(&txn)
+            .await?;
+        }
+    }
+    txn.commit().await?;
+    Ok(inserted)
+}
+
 /// Loads one download by id.
 pub async fn find(db: &DatabaseConnection, id: i32) -> Result<Option<downloads::Model>, DbErr> {
     downloads::Entity::find_by_id(id).one(db).await
 }
 
-/// Every non-final movie download, newest grabbed first, with its movie and client.
-///
-/// TV downloads are left out until the TV queue exists (#91).
+/// Every non-final download, newest grabbed first, with its movie or show
+/// and client.
 pub async fn list_active(db: &DatabaseConnection) -> Result<Vec<QueuedDownload>, DbErr> {
     let rows = downloads::Entity::find()
         .filter(downloads::Column::State.is_not_in(FINAL_STATES.iter().copied()))
-        .filter(downloads::Column::MovieId.is_not_null())
         .order_by_desc(downloads::Column::GrabbedAt)
         .order_by_desc(downloads::Column::Id)
         .all(db)
@@ -106,13 +191,43 @@ pub async fn list_active(db: &DatabaseConnection) -> Result<Vec<QueuedDownload>,
     }
 
     let movie_ids: Vec<i32> = rows.iter().filter_map(|row| row.movie_id).collect();
-    let movie_map: HashMap<i32, movies::Model> = movies::Entity::find()
-        .filter(movies::Column::Id.is_in(movie_ids))
+    let movie_map: HashMap<i32, movies::Model> = if movie_ids.is_empty() {
+        HashMap::new()
+    } else {
+        movies::Entity::find()
+            .filter(movies::Column::Id.is_in(movie_ids))
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|movie| (movie.id, movie))
+            .collect()
+    };
+    let show_ids: Vec<i32> = rows.iter().filter_map(|row| row.show_id).collect();
+    let show_map: HashMap<i32, shows::Model> = if show_ids.is_empty() {
+        HashMap::new()
+    } else {
+        shows::Entity::find()
+            .filter(shows::Column::Id.is_in(show_ids))
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|show| (show.id, show))
+            .collect()
+    };
+
+    let download_ids: Vec<i32> = rows.iter().map(|row| row.id).collect();
+    let mut episodes_by_download: HashMap<i32, Vec<i32>> = HashMap::new();
+    for link in download_episodes::Entity::find()
+        .filter(download_episodes::Column::DownloadId.is_in(download_ids))
+        .order_by_asc(download_episodes::Column::EpisodeId)
         .all(db)
         .await?
-        .into_iter()
-        .map(|movie| (movie.id, movie))
-        .collect();
+    {
+        episodes_by_download
+            .entry(link.download_id)
+            .or_default()
+            .push(link.episode_id);
+    }
 
     let client_ids: Vec<i32> = rows
         .iter()
@@ -133,15 +248,33 @@ pub async fn list_active(db: &DatabaseConnection) -> Result<Vec<QueuedDownload>,
     Ok(rows
         .into_iter()
         .filter_map(|download| {
-            let movie = movie_map.get(&download.movie_id?)?;
             let client = download
                 .download_client_id
                 .and_then(|id| client_map.get(&id).cloned());
+            let episode_ids = episodes_by_download
+                .remove(&download.id)
+                .unwrap_or_default();
+            if let Some(movie_id) = download.movie_id {
+                let movie = movie_map.get(&movie_id)?;
+                return Some(QueuedDownload {
+                    movie_id: Some(movie.id),
+                    show_id: None,
+                    title: movie.title.clone(),
+                    year: movie.year,
+                    root_folder_id: movie.root_folder_id,
+                    episode_ids,
+                    client,
+                    download,
+                });
+            }
+            let show = show_map.get(&download.show_id?)?;
             Some(QueuedDownload {
-                movie_id: movie.id,
-                movie_title: movie.title.clone(),
-                movie_year: movie.year,
-                movie_root_folder_id: movie.root_folder_id,
+                movie_id: None,
+                show_id: Some(show.id),
+                title: show.title.clone(),
+                year: show.year,
+                root_folder_id: show.root_folder_id,
+                episode_ids,
                 client,
                 download,
             })
@@ -587,7 +720,9 @@ mod tests {
         let queued = list_active(&db).await.unwrap();
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].download.id, active.id);
-        assert_eq!(queued[0].movie_title, "The Matrix");
+        assert_eq!(queued[0].title, "The Matrix");
+        assert_eq!(queued[0].movie_id, Some(movie_id));
+        assert_eq!(queued[0].show_id, None);
 
         let removed = mark_removed(&db, active.id, true, "Removed from queue")
             .await
@@ -715,6 +850,103 @@ mod tests {
 
         let listed = list_blocklist_for_movie(&db, movie_id).await.unwrap();
         assert_eq!(listed.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_show_download_links_its_episodes_and_blocks_duplicates() {
+        use crate::entities::{episodes, seasons, shows};
+        let (db, _dir) = temp_db().await;
+        let folder = root_folders::ActiveModel {
+            path: Set("/shows".into()),
+            created_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let show = shows::ActiveModel {
+            tvdb_id: Set(Some(78804)),
+            tmdb_id: Set(None),
+            metadata_provider: Set("tvdb".into()),
+            title: Set("Example Show".into()),
+            sort_title: Set("example show".into()),
+            year: Set(2026),
+            status: Set("continuing".into()),
+            series_type: Set("standard".into()),
+            root_folder_id: Set(folder.id),
+            folder_name: Set("Example Show".into()),
+            monitored: Set(true),
+            monitor_new_items: Set("all".into()),
+            added_at: Set(crate::now()),
+            updated_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        seasons::ActiveModel {
+            show_id: Set(show.id),
+            season_number: Set(1),
+            monitored: Set(true),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let mut episode_ids = Vec::new();
+        for number in 1..=3 {
+            let episode = episodes::ActiveModel {
+                show_id: Set(show.id),
+                season_number: Set(1),
+                episode_number: Set(number),
+                title: Set(format!("Episode {number}")),
+                monitored: Set(true),
+                added_at: Set(crate::now()),
+                updated_at: Set(crate::now()),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+            episode_ids.push(episode.id);
+        }
+
+        let download = create_for_show(
+            &db,
+            NewShowDownload {
+                show_id: show.id,
+                episode_ids: episode_ids.clone(),
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "hash-pack".into(),
+                release_title: "Example.Show.S01.1080p.WEBDL".into(),
+                quality_id: 3,
+                custom_format_score: 0,
+                size: 9_000_000_000,
+                state: "queued".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(download.movie_id, None);
+        assert_eq!(download.show_id, Some(show.id));
+
+        let listed = crate::shows::episodes_of_download(&db, download.id)
+            .await
+            .unwrap();
+        assert_eq!(listed.iter().map(|e| e.id).collect::<Vec<_>>(), episode_ids);
+        assert!(
+            has_active_for_episodes(&db, &episode_ids[..1])
+                .await
+                .unwrap()
+        );
+        assert!(!has_active_for_episodes(&db, &[9999]).await.unwrap());
+
+        let queued = list_active(&db).await.unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].show_id, Some(show.id));
+        assert_eq!(queued[0].movie_id, None);
+        assert_eq!(queued[0].title, "Example Show");
+        assert_eq!(queued[0].episode_ids, episode_ids);
     }
 
     #[tokio::test]

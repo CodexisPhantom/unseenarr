@@ -322,6 +322,78 @@ pub async fn episodes_of_file(
         .await
 }
 
+/// Values to insert one imported episode file with its episode links.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewEpisodeFile {
+    pub show_id: i32,
+    /// From the show folder, with `/` between the parts.
+    pub relative_path: String,
+    pub size: i64,
+    pub quality_id: i32,
+    pub release_group: Option<String>,
+    pub scene_name: Option<String>,
+    pub episode_ids: Vec<i32>,
+}
+
+/// Records one imported episode file and the episodes it covers, in one
+/// transaction. The caller has already placed the file on disk.
+pub async fn create_episode_file(
+    db: &DatabaseConnection,
+    new: &NewEpisodeFile,
+) -> Result<episode_files::Model, DbErr> {
+    let txn = db.begin().await?;
+    let file = episode_files::ActiveModel {
+        show_id: Set(new.show_id),
+        relative_path: Set(new.relative_path.clone()),
+        size: Set(new.size),
+        quality_id: Set(new.quality_id),
+        release_group: Set(new.release_group.clone()),
+        scene_name: Set(new.scene_name.clone()),
+        added_at: Set(crate::now()),
+        ..Default::default()
+    }
+    .insert(&txn)
+    .await?;
+    let mut seen = std::collections::HashSet::new();
+    for episode_id in &new.episode_ids {
+        if seen.insert(*episode_id) {
+            episode_file_episodes::ActiveModel {
+                episode_file_id: Set(file.id),
+                episode_id: Set(*episode_id),
+            }
+            .insert(&txn)
+            .await?;
+        }
+    }
+    txn.commit().await?;
+    Ok(file)
+}
+
+/// Forgets one episode file; its episode links go with it.
+pub async fn delete_episode_file(db: &DatabaseConnection, file_id: i32) -> Result<(), DbErr> {
+    episode_files::Entity::delete_by_id(file_id)
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+/// Detaches episodes from a file (an upgrade replaced it for those
+/// episodes). A file left covering nothing is the caller's to delete.
+pub async fn unlink_episodes(
+    db: &DatabaseConnection,
+    file_id: i32,
+    episode_ids: &[i32],
+) -> Result<(), DbErr> {
+    if !episode_ids.is_empty() {
+        episode_file_episodes::Entity::delete_many()
+            .filter(episode_file_episodes::Column::EpisodeFileId.eq(file_id))
+            .filter(episode_file_episodes::Column::EpisodeId.is_in(episode_ids.iter().copied()))
+            .exec(db)
+            .await?;
+    }
+    Ok(())
+}
+
 /// Every episode a download targets, by season then episode number.
 pub async fn episodes_of_download(
     db: &DatabaseConnection,
