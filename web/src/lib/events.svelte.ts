@@ -30,6 +30,16 @@ export function movieUpdatedQueryKeys(payload: MovieUpdatedEvent): QueryKey[] {
 	return queryKeys;
 }
 
+export interface ShowUpdatedEvent {
+	id: number;
+}
+
+export function showUpdatedQueryKeys(payload: ShowUpdatedEvent): QueryKey[] {
+	const queryKeys: QueryKey[] = [['shows']];
+	if (typeof payload.id === 'number') queryKeys.push(['show', payload.id]);
+	return queryKeys;
+}
+
 export interface TaskStatusEvent {
 	name: string;
 	status: string;
@@ -126,6 +136,14 @@ class Events {
 			const payload = parseJson<MovieUpdatedEvent>((event as MessageEvent).data);
 			if (!payload) return;
 			for (const queryKey of movieUpdatedQueryKeys(payload)) {
+				void this.queryClient?.invalidateQueries({ queryKey });
+			}
+		});
+
+		source.addEventListener('show.updated', (event) => {
+			const payload = parseJson<ShowUpdatedEvent>((event as MessageEvent).data);
+			if (!payload) return;
+			for (const queryKey of showUpdatedQueryKeys(payload)) {
 				void this.queryClient?.invalidateQueries({ queryKey });
 			}
 		});

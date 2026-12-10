@@ -25,7 +25,7 @@ use unseenarr_core::profile::{Item, Profile};
 use unseenarr_core::quality::{Quality, SizeLimits};
 use unseenarr_core::release;
 use unseenarr_core::scoring::{self, ProtocolPreference, ReleaseRef};
-use unseenarr_core::search::CachedRelease;
+use unseenarr_core::search::{CachedRelease, CachedTarget};
 use unseenarr_core::torznab::{MovieQuery, Release as TorznabRelease, TorznabClient};
 use utoipa::{IntoParams, ToSchema};
 
@@ -348,7 +348,7 @@ pub(crate) async fn scoring_input(
         .await
         .map_err(failed)?
         .into_iter()
-        .map(|row| row.release_title)
+        .map(|row| row.release_title_normalized)
         .collect();
 
     Ok(ScoringInput {
@@ -713,8 +713,10 @@ pub(crate) async fn search_movie_profile(
         cache_entries.push((
             release_id.clone(),
             CachedRelease {
-                movie_id: movie.model.id,
-                movie_profile_id: scoring_input.movie_profile_id,
+                target: CachedTarget::Movie {
+                    movie_id: movie.model.id,
+                    movie_profile_id: scoring_input.movie_profile_id,
+                },
                 indexer_id: fetched_item.indexer_id,
                 indexer_name: fetched_item.indexer_name.clone(),
                 guid: raw.guid().to_owned(),

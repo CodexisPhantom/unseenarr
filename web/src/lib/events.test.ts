@@ -5,7 +5,8 @@ import {
 	INITIAL_BACKOFF_MS,
 	MAX_BACKOFF_MS,
 	events,
-	movieUpdatedQueryKeys
+	movieUpdatedQueryKeys,
+	showUpdatedQueryKeys
 } from './events.svelte.js';
 import { session } from './session.svelte.js';
 
@@ -127,6 +128,10 @@ describe('events', () => {
 		expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['movies'] });
 		expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['movie', 42] });
 
+		source.emitEvent('show.updated', { id: 7 });
+		expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['shows'] });
+		expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['show', 7] });
+
 		source.emitEvent('task.status', { name: 'rss_sync', status: 'running' });
 		expect(invalidateQueries).toHaveBeenLastCalledWith({ queryKey: ['tasks'] });
 
@@ -136,6 +141,10 @@ describe('events', () => {
 
 	it('maps a movie update to its movie query key', () => {
 		expect(movieUpdatedQueryKeys({ id: 42 })).toEqual([['movies'], ['movie', 42]]);
+	});
+
+	it('maps a show update to its show query key', () => {
+		expect(showUpdatedQueryKeys({ id: 7 })).toEqual([['shows'], ['show', 7]]);
 	});
 
 	it('ignores invalid event payloads without throwing', () => {
@@ -148,6 +157,7 @@ describe('events', () => {
 		source.emitEvent('download.progress', '{not json');
 		source.emitEvent('download.state', '{not json');
 		source.emitEvent('movie.updated', '{not json');
+		source.emitEvent('show.updated', '{not json');
 		source.emitEvent('task.status', '{not json');
 
 		expect(invalidateQueries).not.toHaveBeenCalled();

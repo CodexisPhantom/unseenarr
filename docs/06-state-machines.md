@@ -19,7 +19,7 @@ stateDiagram-v2
   Downloading --> Importing: client reports complete
   Importing --> Available: file in library
   Downloading --> Failed: client error or stalled
-  Importing --> Failed: import error
+  Importing --> Grabbed: import error, manual retry, not blocklisted
   Failed --> Missing: release blocklisted, retry allowed
   Available --> Searching: below cutoff and upgrades allowed
   Available --> [*]: cutoff met
@@ -62,13 +62,33 @@ A failed Usenet item is blocklisted and the movie is searched again, so the next
 
 ## Retries
 
-| Failure | Behaviour |
-|---|---|
-| Download client unreachable | Keep state, retry on next poll, mark client unhealthy after 3 misses |
-| Item missing from client | `Failed` after 2 consecutive polls |
-| Stalled (no progress) | `Failed` after `downloads.stalled_timeout_minutes` without progress, default 360 (6 hours); 0 turns it off. Time while paused or while the client is unreachable does not count. |
-| Import error | `ImportFailed`, no automatic retry, manual retry in the queue |
-| Indexer error during search | Skip that indexer, back off, do not fail the item |
+| Failure | Behaviour | Blocklisted |
+|---|---|---|
+| Download client unreachable | Keep state, retry on next poll, mark client unhealthy after 3 misses | No |
+| Item missing from client (lost) | `Failed` after 2 consecutive polls (1 at startup reconcile) | Yes |
+| Client error (torrent `error`/`missingFiles`, SABnzbd job `Failed`) | `Failed` | Yes |
+| Stalled (no progress) | `Failed` after `downloads.stalled_timeout_minutes` without progress, default 360 (6 hours); 0 turns it off. Time while paused or while the client is unreachable does not count. | Yes |
+| Import error (path missing, no match, disk full) | `ImportFailed`, no automatic retry, manual retry in the queue | No |
+| Manual remove from the queue | `Removed` | Only when the remove request asks for it |
+| Indexer error during search | Skip that indexer, back off, do not fail the item | No |
+
+## Blocklist
+
+Which failures blocklist a release is the table above, and nothing else:
+`Failed` (stalled, client error, lost) blocklists, `ImportFailed` does not,
+and a manual remove blocklists only when requested. A blocklisted release is
+removed from the download client, the movie is searched again, and scoring
+rejects the release with reason `blocklisted` until the entry is deleted.
+
+The blocklist key is (`movie_id`, normalized `release_title`). Normalization
+lower-cases the title, replaces every run of non-alphanumeric characters with
+one space, and drops leading and trailing separators, so
+`The.Matrix.1999.1080p.BluRay.x264-ALPHA`, `the matrix 1999 1080p bluray x264
+alpha` and `THE_MATRIX_1999_1080p_BluRay_x264-ALPHA` are one entry, stored in
+`blocklist.release_title_normalized` (docs/04-database.md). The original
+title is kept in `release_title` for display. Different words are a different
+key: matching by info-hash or guid across indexers is out of scope (#71), so
+the same torrent retitled with different tokens can still be grabbed again.
 
 ## Restart
 
@@ -172,6 +192,45 @@ skipped. The client removes nothing earlier.
   grabbed, by the scheduler or by hand.
 - Partial import is not a failure: skipped files and episodes the pack
   lacked go back to the normal flow.
+
+## Request (M11 design)
+
+Decided in the request design (#139, ADR 0013). The state is stored in
+`media_requests.state`. Approving and fulfilling are one operation from the
+caller's side; `approved` is the recorded step between the decision and the
+add attempt, audited as such, and is not a resting state.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Pending: requester creates the request
+  Pending --> Approved: approver approves
+  Approved --> Fulfilled: add succeeded, or title already in the library
+  Approved --> Failed: add refused (root folder, approver permission)
+  Failed --> Approved: approver retries fulfilment
+  Pending --> Denied: approver denies
+  Pending --> Cancelled: requester cancels
+  Pending --> Expired: expiry task, past expires_at
+  Denied --> [*]
+  Cancelled --> [*]
+  Expired --> [*]
+  Fulfilled --> [*]
+```
+
+Rules:
+
+- Only `pending` can be denied, cancelled or expired. Only the requester
+  cancels their own request. Only an approver (never the requester, except
+  the Owner) approves or denies, and only with `requests:approve` in the
+  request's library.
+- `failed` keeps the reason in `failure_reason`. Retrying runs the same
+  fulfilment checks again; no transition rewrites the snapshot (root folder,
+  profile, ids), though deleting the folder or profile itself nulls its
+  foreign key (docs/04-database.md), which fulfilment then reports.
+- A request does not touch the wanted-item state until it is fulfilled. The
+  add at fulfilment creates the movie or show profile exactly as a direct
+  add would, so the wanted item starts from there.
+- Expiry reads the stored `expires_at` only. Setting changes do not move it,
+  and `approved` or `failed` requests never expire.
 
 ## Decisions (2026-11-15)
 

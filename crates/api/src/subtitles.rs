@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::path::{Path as FsPath, PathBuf};
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use db::entities::{language_profiles, movie_files, movies, subtitles};
@@ -21,10 +21,10 @@ use unseenarr_core::opensubtitles::{OpenSubtitlesClient, hash_file};
 use unseenarr_core::permission::Permission;
 use unseenarr_core::subtitle::{self, Item, Kind, Profile};
 use unseenarr_core::subtitle_provider::{
-    self, Match, Quota, SubtitleError, SubtitleKind as ProviderKind, SubtitleProvider,
-    SubtitleQuery,
+    self, Match, Quota, SubtitleCandidate as ProviderCandidate, SubtitleError,
+    SubtitleKind as ProviderKind, SubtitleProvider, SubtitleQuery,
 };
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 
 use crate::AppState;
 use crate::access::{LibraryRead, Require, SubtitlesManage, ensure_root_folder_access};
@@ -644,6 +644,475 @@ pub async fn scan_subtitles(
     movie_subtitles(&state, id).await
 }
 
+/// Query of the manual candidate search. Both fields are optional: absent
+/// means every language or kind the provider offers for the file.
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleSearchParams {
+    /// A language code such as `en` or `pt-BR`.
+    language: Option<String>,
+    kind: Option<SubtitleKind>,
+}
+
+/// One candidate of a manual search, with the score it would get
+/// (docs/08-integrations.md, "Which subtitle is chosen"). Unlike the
+/// automatic fetch, a manual search lists every candidate, including ones
+/// below the minimum score and machine translations.
+#[derive(Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleCandidate {
+    /// The provider's id, to give to the download route.
+    provider_id: String,
+    language: String,
+    kind: SubtitleKind,
+    release: String,
+    score: i32,
+    hash_match: bool,
+    trusted: bool,
+    download_count: u64,
+    rating: f64,
+    machine_translated: bool,
+}
+
+fn candidate_view(candidate: &ProviderCandidate, score: i32) -> SubtitleCandidate {
+    SubtitleCandidate {
+        provider_id: candidate.id.clone(),
+        language: candidate.language.clone(),
+        kind: match candidate.kind {
+            ProviderKind::Normal => SubtitleKind::Normal,
+            ProviderKind::HearingImpaired => SubtitleKind::Hi,
+            ProviderKind::Forced => SubtitleKind::Forced,
+        },
+        release: candidate.release.clone(),
+        score,
+        hash_match: candidate.hash_match,
+        trusted: candidate.trusted,
+        download_count: candidate.download_count,
+        rating: candidate.rating,
+        machine_translated: candidate.machine_translated,
+    }
+}
+
+/// What a manual download asks for: one candidate of a search, named by the
+/// language and kind the search showed for it.
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadSubtitle {
+    /// The candidate's `providerId` from a search.
+    provider_id: String,
+    /// A language code such as `en` or `pt-BR`.
+    language: String,
+    kind: SubtitleKind,
+}
+
+async fn load_movie_file(
+    state: &AppState,
+    movie_id: i32,
+    file_id: i32,
+) -> Result<movie_files::Model, Problem> {
+    db::movies::find_file(&state.db, movie_id, file_id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)
+}
+
+fn checked_language(language: &str) -> Result<(), Problem> {
+    if subtitle::is_language_code(language) {
+        Ok(())
+    } else {
+        Err(Problem::validation(
+            "language",
+            "must be a language code such as `en` or `pt-BR`",
+        ))
+    }
+}
+
+fn subtitle_exists() -> Problem {
+    Problem::conflict(
+        "subtitle_exists",
+        "The file already has a subtitle for this language and kind",
+    )
+}
+
+/// The file name of `file` and the match a candidate is scored against. A
+/// movie is searched by its TMDB id, so the id points always count.
+fn video_name(file: &movie_files::Model) -> &str {
+    file.relative_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(&file.relative_path)
+}
+
+/// Searches the provider for one movie file. The caller filters the answer
+/// by language and kind; the provider parameters already ask for them.
+async fn search_candidates(
+    state: &AppState,
+    movie: &movies::Model,
+    file: &movie_files::Model,
+    language: Option<&str>,
+    kind: Option<Kind>,
+) -> Result<Vec<ProviderCandidate>, Problem> {
+    let client = provider(state)
+        .await
+        .map_err(|detail| subtitle_provider_not_configured(&detail))?;
+    let query = SubtitleQuery {
+        tmdb_id: Some(movie.tmdb_id),
+        imdb_id: movie.imdb_id.clone(),
+        title: movie.title.clone(),
+        year: Some(movie.year),
+        languages: language.map_or_else(Vec::new, |l| vec![l.to_owned()]),
+        kinds: kind.map_or_else(Vec::new, |k| vec![provider_kind(k)]),
+        hash: video_hash(state, movie, file).await,
+        file_name: Some(video_name(file).to_owned()),
+    };
+    match client.search(&query).await {
+        Ok(candidates) => Ok(candidates),
+        Err(error @ SubtitleError::Unauthorized) => {
+            save_quota(state, client.quota()).await;
+            Err(subtitle_problem(error))
+        }
+        Err(error) => Err(subtitle_problem(error)),
+    }
+}
+
+/// The hash of the video file, when it is there to hash. A missing or unreadable
+/// file does not stop a search by TMDB id.
+async fn video_hash(
+    state: &AppState,
+    movie: &movies::Model,
+    file: &movie_files::Model,
+) -> Option<String> {
+    let dir = movie_dir_for(state, movie).await.ok().flatten()?;
+    let video = movie_file_path(&dir, &file.relative_path)?;
+    if !tokio::fs::try_exists(&video).await.unwrap_or(false) {
+        return None;
+    }
+    match tokio::task::spawn_blocking(move || hash_file(&video)).await {
+        Ok(Ok(hash)) => hash,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "could not hash the video file for a subtitle search");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not hash the video file for a subtitle search");
+            None
+        }
+    }
+}
+
+/// Searches the provider for the candidates of one movie file, every one of
+/// them with its score, best first. A manual choice may go below the minimum
+/// score and may be a machine translation.
+#[utoipa::path(
+    get,
+    path = "/api/v1/movies/{id}/files/{fid}/subtitles/search",
+    tag = "subtitles",
+    params(
+        ("id" = i32, Path, description = "Movie id"),
+        ("fid" = i32, Path, description = "Movie file id"),
+        SubtitleSearchParams,
+    ),
+    responses(
+        (status = 200, description = "The candidates, best score first", body = Vec<SubtitleCandidate>),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such movie or file", body = Problem),
+        (status = 409, description = "The subtitle provider is not configured", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
+        (status = 502, description = "The subtitle provider failed", body = Problem),
+    )
+)]
+pub async fn search_movie_subtitles(
+    caller: Require<SubtitlesManage>,
+    State(state): State<AppState>,
+    Path((id, fid)): Path<(i32, i32)>,
+    Query(params): Query<SubtitleSearchParams>,
+) -> Result<Json<Vec<SubtitleCandidate>>, Problem> {
+    let movie = load_movie(&state, id).await?;
+    ensure_root_folder_access(
+        &state,
+        &caller,
+        Permission::SubtitlesManage,
+        movie.root_folder_id,
+    )
+    .await?;
+    let file = load_movie_file(&state, id, fid).await?;
+    if let Some(language) = &params.language {
+        checked_language(language)?;
+    }
+    let kind: Option<Kind> = params.kind.map(Into::into);
+    let candidates =
+        search_candidates(&state, &movie, &file, params.language.as_deref(), kind).await?;
+    let name = video_name(&file);
+    let mut views: Vec<SubtitleCandidate> = candidates
+        .iter()
+        .filter(|candidate| {
+            params
+                .language
+                .as_deref()
+                .is_none_or(|language| candidate.language.eq_ignore_ascii_case(language))
+                && kind.is_none_or(|kind| candidate.kind == provider_kind(kind))
+        })
+        .map(|candidate| {
+            let score = subtitle_provider::score(
+                candidate,
+                Match {
+                    video_name: name,
+                    by_id: true,
+                },
+            );
+            candidate_view(candidate, score)
+        })
+        .collect();
+    views.sort_by(|left, right| {
+        right
+            .score
+            .cmp(&left.score)
+            .then_with(|| right.download_count.cmp(&left.download_count))
+            .then_with(|| left.provider_id.cmp(&right.provider_id))
+    });
+    Ok(Json(views))
+}
+
+/// Downloads one candidate of a manual search for a movie file and records
+/// it. The candidate is looked up again with its language and kind, so those
+/// must be the ones the search showed. A subtitle the file already has is
+/// kept: the download is refused with 409 before any quota is spent, and the
+/// file is never overwritten.
+#[utoipa::path(
+    post,
+    path = "/api/v1/movies/{id}/files/{fid}/subtitles/download",
+    tag = "subtitles",
+    params(
+        ("id" = i32, Path, description = "Movie id"),
+        ("fid" = i32, Path, description = "Movie file id"),
+    ),
+    request_body = DownloadSubtitle,
+    responses(
+        (status = 201, description = "The downloaded subtitle", body = Subtitle),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such movie or file", body = Problem),
+        (status = 409, description = "The file already has this subtitle, or the subtitle provider is not configured", body = Problem),
+        (status = 422, description = "Validation failed, or the candidate is not for this language and kind", body = Problem),
+        (status = 429, description = "The subtitle download quota is used up until the reset time in the detail", body = Problem),
+        (status = 502, description = "The subtitle provider failed", body = Problem),
+    )
+)]
+pub async fn download_movie_subtitle(
+    caller: Require<SubtitlesManage>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Path((id, fid)): Path<(i32, i32)>,
+    Json(body): Json<DownloadSubtitle>,
+) -> Result<(StatusCode, Json<Subtitle>), Problem> {
+    let movie = load_movie(&state, id).await?;
+    ensure_root_folder_access(
+        &state,
+        &caller,
+        Permission::SubtitlesManage,
+        movie.root_folder_id,
+    )
+    .await?;
+    let file = load_movie_file(&state, id, fid).await?;
+    checked_language(&body.language)?;
+    let provider_id = body.provider_id.trim();
+    if provider_id.is_empty() {
+        return Err(Problem::validation("providerId", "must not be empty"));
+    }
+    let kind: Kind = body.kind.into();
+
+    let candidates =
+        search_candidates(&state, &movie, &file, Some(&body.language), Some(kind)).await?;
+    let Some(candidate) = candidates.iter().find(|candidate| {
+        candidate.id == provider_id
+            && candidate.language.eq_ignore_ascii_case(&body.language)
+            && candidate.kind == provider_kind(kind)
+    }) else {
+        return Err(Problem::validation(
+            "providerId",
+            "is not a candidate for this file, language and kind",
+        ));
+    };
+    let candidate = candidate.clone();
+
+    // One download at a time, as for the automatic fetch: the quota in the
+    // settings is one snapshot, and two downloads would spend it twice.
+    let _running = FETCH_LOCK.lock().await;
+    if db::subtitles::find_for_file(&state.db, file.id, &candidate.language, kind)
+        .await
+        .map_err(failed)?
+        .is_some()
+    {
+        return Err(subtitle_exists());
+    }
+    let client = provider(&state)
+        .await
+        .map_err(|detail| subtitle_provider_not_configured(&detail))?;
+    let downloaded = match client.download(&candidate.id).await {
+        Ok(downloaded) => downloaded,
+        Err(SubtitleError::QuotaExhausted { resets_at }) => {
+            save_quota(
+                &state,
+                Some(Quota {
+                    remaining: 0,
+                    resets_at: Some(resets_at),
+                }),
+            )
+            .await;
+            return Err(subtitle_problem(SubtitleError::QuotaExhausted {
+                resets_at,
+            }));
+        }
+        Err(error @ SubtitleError::Unauthorized) => {
+            save_quota(&state, client.quota()).await;
+            return Err(subtitle_problem(error));
+        }
+        Err(error) => return Err(subtitle_problem(error)),
+    };
+    save_quota(&state, downloaded.quota).await;
+
+    let score = subtitle_provider::score(
+        &candidate,
+        Match {
+            video_name: video_name(&file),
+            by_id: true,
+        },
+    );
+    let relative = subtitle_relative_path(
+        &file.relative_path,
+        &candidate.language,
+        kind,
+        &downloaded.extension,
+    );
+    let Some(dir) = movie_dir_for(&state, &movie).await.map_err(failed)? else {
+        return Err(failed("the movie folder is not a valid path"));
+    };
+    let Some(target) = movie_file_path(&dir, &relative) else {
+        return Err(failed("the subtitle path is not a valid path"));
+    };
+    let bytes = downloaded.bytes;
+    let written_path = target.clone();
+    let written = tokio::task::spawn_blocking(move || write_subtitle(&target, &bytes))
+        .await
+        .map_err(failed)?
+        .map_err(failed)?;
+    if !written {
+        return Err(subtitle_exists());
+    }
+    let recorded = db::subtitles::insert_provider(
+        &state.db,
+        db::subtitles::Downloaded {
+            movie_file_id: file.id,
+            language: candidate.language.clone(),
+            kind,
+            relative_path: relative,
+            provider: PROVIDER.to_owned(),
+            provider_id: candidate.id.clone(),
+            score,
+        },
+    )
+    .await;
+    match recorded {
+        Ok(true) => {}
+        Ok(false) => {
+            if let Err(remove) = tokio::fs::remove_file(&written_path).await {
+                tracing::warn!(%remove, "could not remove a subtitle that was not recorded");
+            }
+            return Err(subtitle_exists());
+        }
+        Err(error) => {
+            if let Err(remove) = tokio::fs::remove_file(&written_path).await {
+                tracing::warn!(%remove, "could not remove a subtitle that has no row");
+            }
+            return Err(failed(error));
+        }
+    }
+    let row = db::subtitles::find_for_file(&state.db, file.id, &candidate.language, kind)
+        .await
+        .map_err(failed)?
+        .ok_or_else(|| failed("the downloaded subtitle has no row"))?;
+    let event = Event::new("subtitle.downloaded")
+        .target("subtitle", row.id)
+        .data(json!({
+            "movieId": id,
+            "movieFileId": file.id,
+            "language": candidate.language,
+            "kind": kind.as_str(),
+            "providerId": candidate.id,
+            "score": score,
+        }));
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    Ok((StatusCode::CREATED, Json(Subtitle::from(row))))
+}
+
+/// Deletes a subtitle of a movie: the file is discarded as a deleted movie
+/// file is (docs/09-filesystem.md: into the recycle bin when one is set, or
+/// erased when it is not), and the row goes with it. A file that is already
+/// gone only loses its row.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/movies/{id}/subtitles/{sid}",
+    tag = "subtitles",
+    params(
+        ("id" = i32, Path, description = "Movie id"),
+        ("sid" = i32, Path, description = "Subtitle id"),
+    ),
+    responses(
+        (status = 204, description = "Deleted"),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such movie or subtitle", body = Problem),
+    )
+)]
+pub async fn delete_movie_subtitle(
+    caller: Require<SubtitlesManage>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Path((id, sid)): Path<(i32, i32)>,
+) -> Result<StatusCode, Problem> {
+    let movie = load_movie(&state, id).await?;
+    ensure_root_folder_access(
+        &state,
+        &caller,
+        Permission::SubtitlesManage,
+        movie.root_folder_id,
+    )
+    .await?;
+    let row = db::subtitles::find(&state.db, sid)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)?;
+    // A subtitle of another movie is not found here.
+    load_movie_file(&state, id, row.movie_file_id).await?;
+
+    let root = root_path(&state, &movie).await?;
+    let dir = movie_dir(&root, &movie.folder_name)
+        .ok_or_else(|| failed(format!("unsafe folder name {:?}", movie.folder_name)))?;
+    let path = movie_file_path(&dir, &row.relative_path)
+        .ok_or_else(|| failed(format!("unsafe subtitle path {:?}", row.relative_path)))?;
+    if tokio::fs::try_exists(&path).await.map_err(failed)? {
+        crate::recycle_bin::discard(&state, path, &row.relative_path)
+            .await
+            .map_err(failed)?;
+    }
+    let data = json!({
+        "movieId": id,
+        "language": row.language,
+        "kind": row.kind,
+        "relativePath": row.relative_path,
+    });
+    if !db::subtitles::delete(&state.db, sid)
+        .await
+        .map_err(failed)?
+    {
+        return Err(Problem::not_found());
+    }
+    let event = Event::new("subtitle.deleted")
+        .target("subtitle", sid)
+        .data(data);
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Preference when two files have the same language and kind: the common
 /// text format first.
 fn extension_rank(name: &str) -> usize {
@@ -839,6 +1308,54 @@ pub(crate) async fn provider(state: &AppState) -> Result<OpenSubtitlesClient, St
     )
     .with_min_delay(state.subtitles_min_delay)
     .with_quota(stored_quota(state).await))
+}
+
+/// 409: no subtitle provider is set up for this request yet, and the Owner
+/// can fix it in the subtitle settings.
+fn subtitle_provider_not_configured(detail: &str) -> Problem {
+    let mut problem = Problem::new(
+        StatusCode::CONFLICT,
+        "subtitle_provider_not_configured",
+        "The subtitle provider is not configured",
+    );
+    problem.detail = Some(detail.to_owned());
+    problem
+}
+
+/// The problem for a failed provider call (docs/08-integrations.md): 502,
+/// except an exhausted quota, which is 429 with the reset time in the detail.
+fn subtitle_problem(error: SubtitleError) -> Problem {
+    let (code, title) = match &error {
+        SubtitleError::NotFound => (
+            "subtitle_provider_not_found",
+            "The subtitle provider does not know this subtitle",
+        ),
+        SubtitleError::Unauthorized => (
+            "subtitle_provider_unauthorized",
+            "The subtitle provider refused the API key or the login",
+        ),
+        SubtitleError::QuotaExhausted { .. } => (
+            "subtitle_quota_exhausted",
+            "The subtitle download quota is used up",
+        ),
+        SubtitleError::RateLimited => (
+            "subtitle_provider_rate_limited",
+            "The subtitle provider is rate limiting",
+        ),
+        SubtitleError::Unavailable(_) => (
+            "subtitle_provider_unavailable",
+            "The subtitle provider is not available",
+        ),
+    };
+    let status = if matches!(error, SubtitleError::QuotaExhausted { .. }) {
+        StatusCode::TOO_MANY_REQUESTS
+    } else {
+        StatusCode::BAD_GATEWAY
+    };
+    tracing::warn!(%error, "subtitle provider");
+    let mut problem = Problem::new(status, code, title);
+    problem.detail = Some(error.to_string());
+    problem
 }
 
 /// One fetch at a time. Two overlapping fetches would each start from the same

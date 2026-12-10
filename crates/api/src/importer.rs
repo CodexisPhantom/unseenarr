@@ -193,6 +193,20 @@ pub struct Outcome {
     pub skipped_sidecars: Vec<PathBuf>,
 }
 
+/// What one successful show import placed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TvOutcome {
+    pub show_id: i32,
+    pub file_ids: Vec<i32>,
+    pub targets: Vec<PathBuf>,
+    pub hardlinked: bool,
+    pub already: bool,
+    /// Files skipped with their reason, for the history and notification.
+    pub skipped: Vec<String>,
+    /// Sidecars left untouched because their destination already existed.
+    pub skipped_sidecars: Vec<PathBuf>,
+}
+
 /// What one [`run_pending`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Summary {
@@ -376,7 +390,7 @@ pub async fn run_pending(state: &AppState) -> Summary {
         let Some(_claim) = ImportClaim::try_new(state, row.download.id) else {
             continue;
         };
-        let library_id = db::root_folders::find(&state.db, row.movie_root_folder_id)
+        let library_id = db::root_folders::find(&state.db, row.root_folder_id)
             .await
             .ok()
             .flatten()
@@ -402,7 +416,7 @@ pub async fn run_pending(state: &AppState) -> Summary {
             }
         }
 
-        if attempt(state, &plan, &row.download, &row.movie_title, library_id).await {
+        if attempt(state, &plan, &row.download, &row.title, library_id).await {
             summary.imported += 1;
         } else {
             summary.failed += 1;
@@ -442,6 +456,9 @@ pub(crate) async fn attempt(
     movie_title: &str,
     library_id: Option<i32>,
 ) -> bool {
+    if download.show_id.is_some() {
+        return attempt_tv(state, plan, download, movie_title, library_id).await;
+    }
     let Some(naming) = plan.naming.clone() else {
         fail(
             state,
@@ -539,6 +556,95 @@ pub(crate) async fn attempt(
     }
 }
 
+/// Attempts a show download and records the outcome, as [`attempt`] does
+/// for movies. The naming in messages stays movie-neutral through `title`.
+async fn attempt_tv(
+    state: &AppState,
+    plan: &Plan,
+    download: &downloads::Model,
+    show_title: &str,
+    library_id: Option<i32>,
+) -> bool {
+    let Some(naming) = plan.naming.clone() else {
+        fail(
+            state,
+            download.id,
+            show_title,
+            "the naming settings could not be read",
+            library_id,
+        )
+        .await;
+        return false;
+    };
+    let context = Context {
+        db: &state.db,
+        naming,
+        use_hardlinks: plan.use_hardlinks,
+        skip_free_space: plan.skip_free_space,
+        extra_file_extensions: plan.extra_file_extensions.clone(),
+        recycle_bin: plan.recycle_bin.clone(),
+    };
+    match import_tv_with(&context, download.id).await {
+        Ok(outcome) => {
+            let before = "importing".to_owned();
+            match db::downloads::advance(
+                &state.db,
+                download.id,
+                unseenarr_core::download::DownloadState::Imported,
+                None,
+            )
+            .await
+            {
+                Ok(Some((_, after))) => {
+                    publish_state(state, download.id, &before, &after.state, library_id);
+                    crate::notifications::notify(
+                        state,
+                        "imported",
+                        serde_json::json!({
+                            "showId": outcome.show_id,
+                            "showTitle": show_title,
+                            "downloadId": download.id,
+                            "releaseTitle": download.release_title,
+                            "hardlinked": outcome.hardlinked,
+                            "episodeFileIds": outcome.file_ids,
+                            "skipped": outcome.skipped,
+                        }),
+                    )
+                    .await;
+                }
+                Ok(None) => {
+                    tracing::warn!(download = download.id, "could not finish import");
+                }
+                Err(error) => {
+                    tracing::warn!(download = download.id, %error, "could not finish import");
+                }
+            }
+            match library_id {
+                Some(library_id) => {
+                    state.publish_show_changed_in_library(outcome.show_id, library_id);
+                }
+                None => state.publish_show_changed(outcome.show_id),
+            }
+            tracing::info!(
+                download = download.id,
+                show = outcome.show_id,
+                files = outcome.file_ids.len(),
+                hardlinked = outcome.hardlinked,
+                already = outcome.already,
+                skipped = outcome.skipped.len(),
+                "show download imported"
+            );
+            true
+        }
+        Err(error) => {
+            let message = error.to_string();
+            tracing::warn!(download = download.id, %error, "show download import failed");
+            fail(state, download.id, show_title, &message, library_id).await;
+            false
+        }
+    }
+}
+
 async fn fail(
     state: &AppState,
     download_id: i32,
@@ -562,6 +668,8 @@ async fn fail(
                 serde_json::json!({
                     "movieId": after.movie_id,
                     "movieTitle": movie_title,
+                    "showId": after.show_id,
+                    "showTitle": (after.show_id.is_some()).then_some(movie_title),
                     "downloadId": download_id,
                     "releaseTitle": after.release_title,
                     "message": message,
@@ -899,6 +1007,521 @@ pub(crate) async fn import_with(
         hardlinked: placement.hardlinked,
         already: false,
         deleted_files,
+        skipped_sidecars,
+    })
+}
+
+/// The season a folder name says (`Season 1`, `Specials`), for a file whose
+/// own name carries no season.
+fn folder_season(name: &str) -> Option<i32> {
+    let lower = name.trim().to_lowercase();
+    if lower == "specials" {
+        return Some(0);
+    }
+    let rest = lower
+        .strip_prefix("season")?
+        .trim_start_matches([' ', '-', '_', '.']);
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+/// Every non-sample video file of a completed download, sorted by path.
+/// A pack has many files, often in sub-folders.
+pub fn find_source_videos(content: &Path) -> Result<Vec<PathBuf>, ImportError> {
+    let metadata = std::fs::metadata(content).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            return ImportError::NotFound(format!(
+                "the source {} does not exist",
+                content.display()
+            ));
+        }
+        ImportError::Io(io::Error::new(
+            error.kind(),
+            format!("{}: {error}", content.display()),
+        ))
+    })?;
+    if metadata.is_file() {
+        let name = content.file_name().unwrap_or_default().to_string_lossy();
+        if is_movie_video(&name) && !is_sample(&name) {
+            return Ok(vec![content.to_path_buf()]);
+        }
+        return Err(ImportError::Invalid(format!(
+            "{} is not an episode video file",
+            content.display()
+        )));
+    }
+    if !metadata.is_dir() {
+        return Err(ImportError::Invalid(format!(
+            "{} is neither a file nor a directory",
+            content.display()
+        )));
+    }
+    let mut found = Vec::new();
+    walk_all_videos(content, &mut found)?;
+    found.sort();
+    if found.is_empty() {
+        return Err(ImportError::Invalid(format!(
+            "{} holds no episode video file",
+            content.display()
+        )));
+    }
+    Ok(found)
+}
+
+fn walk_all_videos(dir: &Path, found: &mut Vec<PathBuf>) -> Result<(), ImportError> {
+    for entry in std::fs::read_dir(dir).map_err(|error| {
+        ImportError::Io(io::Error::new(
+            error.kind(),
+            format!("{}: {error}", dir.display()),
+        ))
+    })? {
+        let entry = entry.map_err(ImportError::Io)?;
+        let file_type = entry.file_type().map_err(ImportError::Io)?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if file_type.is_dir() {
+            if !is_extras_folder(&name) {
+                walk_all_videos(&entry.path(), found)?;
+            }
+            continue;
+        }
+        if file_type.is_file() && is_movie_video(&name) && !is_sample(&name) {
+            found.push(entry.path());
+        }
+    }
+    Ok(())
+}
+
+struct TvPlaced {
+    file_id: i32,
+    target: PathBuf,
+    hardlinked: bool,
+    already: bool,
+}
+
+/// Imports one show download: every video file lands in its season folder
+/// under the Sonarr default episode name, linked to the episodes it covers
+/// (docs/09-filesystem.md, "Import of an episode or a season pack"). A file
+/// for episodes outside `download_episodes` is skipped with a reason; a
+/// file that cannot be placed fails the import, and a retry imports only
+/// the files not in the library yet.
+pub(crate) async fn import_tv_with(
+    context: &Context<'_>,
+    download_id: i32,
+) -> Result<TvOutcome, ImportError> {
+    let download = db::downloads::find(context.db, download_id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(|| ImportError::NotFound(format!("download {download_id} does not exist")))?;
+    let show_id = download
+        .show_id
+        .ok_or_else(|| ImportError::Invalid("the download is not a show download".to_owned()))?;
+    let show = db::shows::find(context.db, show_id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(|| ImportError::NotFound(format!("show {show_id} does not exist")))?;
+    let target_episodes = db::shows::episodes_of_download(context.db, download_id)
+        .await
+        .map_err(failed)?;
+    if target_episodes.is_empty() {
+        return Err(ImportError::Invalid(
+            "no match: the download lists no episodes".to_owned(),
+        ));
+    }
+    let target_ids: std::collections::HashSet<i32> =
+        target_episodes.iter().map(|episode| episode.id).collect();
+    let root = db::root_folders::find(context.db, show.root_folder_id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(|| {
+            ImportError::NotFound(format!(
+                "root folder {} does not exist",
+                show.root_folder_id
+            ))
+        })?;
+    let client = match download.download_client_id {
+        Some(id) => db::download_clients::find(context.db, id)
+            .await
+            .map_err(failed)?,
+        None => None,
+    };
+    let content_path = download
+        .content_path
+        .as_deref()
+        .ok_or_else(|| ImportError::Invalid("the download has no content path".to_owned()))?;
+    let content = crate::import_sources::local_path(
+        client
+            .as_ref()
+            .and_then(|client| client.model.remote_path.as_deref()),
+        client
+            .as_ref()
+            .and_then(|client| client.model.local_path.as_deref()),
+        content_path,
+    );
+    let scan = content.clone();
+    let videos = tokio::task::spawn_blocking(move || find_source_videos(Path::new(&scan)))
+        .await
+        .map_err(join_failed)??;
+
+    let all_episodes = db::shows::episodes_of(context.db, show_id)
+        .await
+        .map_err(failed)?;
+    let tv_episodes: Vec<unseenarr_core::scoring::TvEpisode<'_>> = all_episodes
+        .iter()
+        .map(|episode| unseenarr_core::scoring::TvEpisode {
+            id: episode.id,
+            season: episode.season_number,
+            episode: episode.episode_number,
+            absolute: episode.absolute_number,
+            air_date: episode.air_date.as_deref(),
+            air_date_utc: episode.air_date_utc.as_deref(),
+            runtime_minutes: episode
+                .runtime
+                .and_then(|minutes| u32::try_from(minutes).ok()),
+            monitored: episode.monitored,
+        })
+        .collect();
+    let by_id: std::collections::HashMap<i32, &db::entities::episodes::Model> = all_episodes
+        .iter()
+        .map(|episode| (episode.id, episode))
+        .collect();
+
+    let show_dir = Path::new(&root.path).join(&show.folder_name);
+    let move_source = client
+        .as_ref()
+        .is_some_and(|client| client.model.kind == "sabnzbd");
+    let quality_title =
+        Quality::from_id(download.quality_id).map(|quality| quality.name().to_owned());
+
+    let mut placed: Vec<TvPlaced> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    let mut skipped_sidecars: Vec<PathBuf> = Vec::new();
+    let mut first_error: Option<ImportError> = None;
+
+    for source in &videos {
+        let source_name = source
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let parsed = unseenarr_core::tv_release::parse(&source_name);
+        let mut ids = unseenarr_core::scoring::matched_episode_ids(&parsed, &tv_episodes);
+        if ids.is_empty()
+            && !parsed.episodes.is_empty()
+            && let Some(parent) = source.parent()
+            && let Some(season) = folder_season(
+                &parent
+                    .file_name()
+                    .map_or_else(String::new, |name| name.to_string_lossy().to_string()),
+            )
+        {
+            ids = all_episodes
+                .iter()
+                .filter(|episode| {
+                    episode.season_number == season
+                        && parsed.episodes.contains(&(episode.episode_number as u16))
+                })
+                .map(|episode| episode.id)
+                .collect();
+        }
+        if ids.is_empty() {
+            skipped.push(format!("{source_name}: no episode matched"));
+            continue;
+        }
+        if !ids.iter().all(|id| target_ids.contains(id)) {
+            skipped.push(format!(
+                "{source_name}: its episodes are not in this download"
+            ));
+            continue;
+        }
+        let rows: Vec<&db::entities::episodes::Model> =
+            ids.iter().filter_map(|id| by_id.get(id).copied()).collect();
+        let first_season = rows.first().map_or(0, |episode| episode.season_number);
+        let facts = unseenarr_core::naming::EpisodeFacts {
+            series_title: show.title.clone(),
+            series_type: show.series_type.clone(),
+            episodes: rows
+                .iter()
+                .map(|episode| (episode.season_number, episode.episode_number))
+                .collect(),
+            episode_titles: rows.iter().map(|episode| episode.title.clone()).collect(),
+            air_date: rows
+                .first()
+                .and_then(|episode| episode.air_date.clone())
+                .or_else(|| parsed.air_date.clone()),
+            quality_title: quality_title.clone(),
+        };
+        let stem = unseenarr_core::naming::episode_file_name(&context.naming, &facts);
+        let extension = source
+            .extension()
+            .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_else(|| "mkv".to_owned());
+        let file_name = if stem
+            .to_ascii_lowercase()
+            .ends_with(&format!(".{extension}"))
+        {
+            stem
+        } else {
+            format!("{stem}.{extension}")
+        };
+        let season_folder = unseenarr_core::naming::season_folder_name(
+            &context.naming,
+            show.season_folder,
+            first_season,
+        );
+        let relative = if season_folder.is_empty() {
+            file_name.clone()
+        } else {
+            format!("{season_folder}/{file_name}")
+        };
+        let season_dir = if season_folder.is_empty() {
+            show_dir.clone()
+        } else {
+            show_dir.join(&season_folder)
+        };
+        let target = season_dir.join(&file_name);
+
+        // A file already recorded for this path is the retry case.
+        let known = db::shows::files_of(context.db, show_id)
+            .await
+            .map_err(failed)?;
+        if let Some(existing) = known
+            .iter()
+            .find(|file| same_name(&file.relative_path, &relative))
+        {
+            let linked = db::shows::episodes_of_file(context.db, existing.id)
+                .await
+                .map_err(failed)?;
+            let linked_ids: std::collections::HashSet<i32> =
+                linked.iter().map(|episode| episode.id).collect();
+            if linked_ids == ids.iter().copied().collect() && target.exists() {
+                let hardlinked = is_hardlink(source, &target);
+                placed.push(TvPlaced {
+                    file_id: existing.id,
+                    target,
+                    hardlinked,
+                    already: true,
+                });
+                continue;
+            }
+            if first_error.is_none() {
+                first_error = Some(ImportError::Invalid(format!(
+                    "the target {} already exists for other episodes",
+                    target.display()
+                )));
+            }
+            continue;
+        }
+
+        let source_for_placement = source.clone();
+        let target_for_placement = target.clone();
+        let season_dir_for_placement = season_dir.clone();
+        let use_hardlinks = context.use_hardlinks;
+        let skip_free_space = context.skip_free_space;
+        let placement = tokio::task::spawn_blocking(move || {
+            let target = target_for_placement.clone();
+            check_path(&target)?;
+            let size = std::fs::metadata(&source_for_placement)
+                .map_err(|error| {
+                    ImportError::Io(io::Error::new(
+                        error.kind(),
+                        format!("{}: {error}", source_for_placement.display()),
+                    ))
+                })?
+                .len();
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    ImportError::Io(io::Error::new(
+                        error.kind(),
+                        format!("{}: {error}", parent.display()),
+                    ))
+                })?;
+            }
+            // Same placement retry: an earlier attempt placed the file but
+            // its database write did not finish.
+            if target.exists() {
+                if !same_placement(&source_for_placement, &target) {
+                    return Err(ImportError::Invalid(format!(
+                        "the target {} already exists",
+                        target.display()
+                    )));
+                }
+                let hardlinked = is_hardlink(&source_for_placement, &target);
+                return Ok((
+                    target,
+                    Placement {
+                        hardlinked,
+                        cross_device: false,
+                    },
+                    size,
+                ));
+            }
+            let placement = place_checked(
+                &source_for_placement,
+                &target,
+                &season_dir_for_placement,
+                size,
+                use_hardlinks,
+                skip_free_space,
+                move_source,
+            )?;
+            Ok((target_for_placement, placement, size))
+        })
+        .await
+        .map_err(join_failed);
+        let (target, placement, size) = match placement {
+            Ok(Ok(placed_file)) => placed_file,
+            Ok(Err(error)) => {
+                if first_error.is_none() {
+                    // Collision and path problems name their reason; keep the
+                    // first failure and carry on with the other files so a
+                    // retry finds them in place.
+                    tracing::warn!(file = %source.display(), %error, "episode file import failed");
+                    first_error = Some(error);
+                }
+                continue;
+            }
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+                continue;
+            }
+        };
+
+        let sidecar_source = source.clone();
+        let sidecar_target = target.clone();
+        let extensions = context.extra_file_extensions.clone();
+        let sidecars = tokio::task::spawn_blocking(move || {
+            import_sidecars(&sidecar_source, &sidecar_target, &extensions, use_hardlinks)
+        })
+        .await
+        .map_err(join_failed);
+        let (placed_sidecars, file_skipped_sidecars) = match sidecars {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+                continue;
+            }
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+                continue;
+            }
+        };
+
+        skipped_sidecars.extend(file_skipped_sidecars);
+        let file = match db::shows::create_episode_file(
+            context.db,
+            &db::shows::NewEpisodeFile {
+                show_id,
+                relative_path: relative.clone(),
+                size: i64::try_from(size).unwrap_or(i64::MAX),
+                quality_id: download.quality_id,
+                release_group: parsed.release_group.clone(),
+                scene_name: Some(download.release_title.clone()),
+                episode_ids: ids.clone(),
+            },
+        )
+        .await
+        {
+            Ok(file) => file,
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(failed(error));
+                }
+                continue;
+            }
+        };
+
+        // Upgrade: detach each covered episode from its previous file, and
+        // remove a file that covers nothing any more.
+        for episode_id in &ids {
+            let covering = db::shows::files_of_episode(context.db, *episode_id)
+                .await
+                .map_err(failed)?;
+            for old in covering {
+                if old.id == file.id {
+                    continue;
+                }
+                db::shows::unlink_episodes(context.db, old.id, &[*episode_id])
+                    .await
+                    .map_err(failed)?;
+                let remaining = db::shows::episodes_of_file(context.db, old.id)
+                    .await
+                    .map_err(failed)?;
+                if remaining.is_empty() {
+                    let old_path = show_dir.join(&old.relative_path);
+                    let bin = context.recycle_bin.clone();
+                    let rel = old.relative_path.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::recycle_bin::discard_with(bin.as_deref(), &old_path, &rel)
+                    })
+                    .await;
+                    db::shows::delete_episode_file(context.db, old.id)
+                        .await
+                        .map_err(failed)?;
+                }
+            }
+        }
+
+        let history = serde_json::json!({
+            "downloadId": download.id,
+            "clientDownloadId": download.client_download_id,
+            "sourcePath": content,
+            "relativePath": relative,
+            "episodeIds": ids,
+            "qualityId": download.quality_id,
+            "size": size,
+            "hardlink": placement.hardlinked,
+            "sidecars": placed_sidecars
+                .iter()
+                .filter_map(|path| path.file_name())
+                .map(|name| name.to_string_lossy())
+                .collect::<Vec<_>>(),
+        });
+        if let Err(error) = db::history::record_imported_show(context.db, history.to_string()).await
+        {
+            tracing::warn!(%error, file = file.id, "could not record the episode import");
+        }
+        placed.push(TvPlaced {
+            file_id: file.id,
+            target,
+            hardlinked: placement.hardlinked,
+            already: false,
+        });
+    }
+
+    if !skipped.is_empty() {
+        let history = serde_json::json!({
+            "downloadId": download.id,
+            "clientDownloadId": download.client_download_id,
+            "skipped": skipped,
+        });
+        if let Err(error) = db::history::record_imported_show(context.db, history.to_string()).await
+        {
+            tracing::warn!(%error, download = download.id, "could not record skipped episode files");
+        }
+    }
+
+    if let Some(error) = first_error {
+        return Err(error);
+    }
+    if placed.is_empty() {
+        return Err(ImportError::Invalid(format!(
+            "no match: no file in the download matched an episode of {} ({})",
+            show.title,
+            skipped.join("; ")
+        )));
+    }
+    Ok(TvOutcome {
+        show_id,
+        file_ids: placed.iter().map(|placed| placed.file_id).collect(),
+        targets: placed.iter().map(|placed| placed.target.clone()).collect(),
+        hardlinked: placed.iter().any(|placed| placed.hardlinked),
+        already: placed.iter().all(|placed| placed.already),
+        skipped,
         skipped_sidecars,
     })
 }

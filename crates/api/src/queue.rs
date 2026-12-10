@@ -28,9 +28,15 @@ const QB_UNKNOWN_ETA: i64 = 8_640_000;
 #[serde(rename_all = "camelCase")]
 pub struct QueueItem {
     pub id: i32,
-    pub movie_id: i32,
-    pub movie_title: String,
-    pub movie_year: i32,
+    /// Set for a movie download, `null` for a show download.
+    pub movie_id: Option<i32>,
+    pub movie_title: Option<String>,
+    pub movie_year: Option<i32>,
+    /// Set for a show download, `null` for a movie download.
+    pub show_id: Option<i32>,
+    pub show_title: Option<String>,
+    /// Episodes a show download covers; empty for a movie download.
+    pub episode_ids: Vec<i32>,
     pub movie_profile_id: Option<i32>,
     pub download_client_id: Option<i32>,
     pub download_client_name: Option<String>,
@@ -193,10 +199,20 @@ pub async fn list_queue(
         None => rows,
         Some(allowed) => rows
             .into_iter()
-            .filter(|row| allowed.contains(&row.movie_root_folder_id))
+            .filter(|row| allowed.contains(&row.root_folder_id))
             .collect(),
     };
 
+    Ok(Json(active_queue_items(&state, rows).await))
+}
+
+/// Active downloads enriched with live progress from each client. Shared by
+/// the native queue and the Radarr compatibility queue, which reads the same
+/// live progress.
+pub(crate) async fn active_queue_items(
+    state: &AppState,
+    rows: Vec<db::downloads::QueuedDownload>,
+) -> Vec<QueueItem> {
     // Fetch live status once per distinct download client referenced by active rows.
     let mut clients: HashMap<i32, download_clients::Model> = HashMap::new();
     for row in &rows {
@@ -207,12 +223,11 @@ pub async fn list_queue(
 
     let mut live_by_client: HashMap<i32, HashMap<String, LiveStatus>> = HashMap::new();
     for (client_id, model) in clients {
-        let statuses = fetch_client_statuses(&state, &model).await;
+        let statuses = fetch_client_statuses(state, &model).await;
         live_by_client.insert(client_id, statuses);
     }
 
-    let items = rows
-        .into_iter()
+    rows.into_iter()
         .map(|row| {
             let dl = row.download;
             let live = dl.download_client_id.and_then(|client_id| {
@@ -264,8 +279,11 @@ pub async fn list_queue(
             QueueItem {
                 id: dl.id,
                 movie_id: row.movie_id,
-                movie_title: row.movie_title,
-                movie_year: row.movie_year,
+                movie_title: row.movie_id.map(|_| row.title.clone()),
+                movie_year: row.movie_id.map(|_| row.year),
+                show_id: row.show_id,
+                show_title: row.show_id.map(|_| row.title.clone()),
+                episode_ids: row.episode_ids.clone(),
                 movie_profile_id: dl.movie_profile_id,
                 download_client_id: dl.download_client_id,
                 download_client_name: row.client.map(|c| c.name),
@@ -282,9 +300,7 @@ pub async fn list_queue(
                 grabbed_at: dl.grabbed_at,
             }
         })
-        .collect();
-
-    Ok(Json(items))
+        .collect()
 }
 
 /// Removes an active download from the queue, optionally deleting it from the
@@ -319,21 +335,26 @@ pub async fn remove_queue_item(
     if db::downloads::is_final_state(&existing.state) {
         return Err(Problem::not_found());
     }
-    // TODO(#91): remove TV downloads too.
-    let Some(movie_id) = existing.movie_id else {
-        return Err(Problem::not_found());
+    let root_folder_id = match (existing.movie_id, existing.show_id) {
+        (Some(movie_id), _) => {
+            db::movies::find(&state.db, movie_id)
+                .await
+                .map_err(failed)?
+                .ok_or_else(Problem::not_found)?
+                .model
+                .root_folder_id
+        }
+        (None, Some(show_id)) => {
+            db::shows::find(&state.db, show_id)
+                .await
+                .map_err(failed)?
+                .ok_or_else(Problem::not_found)?
+                .root_folder_id
+        }
+        (None, None) => return Err(Problem::not_found()),
     };
-    let movie = db::movies::find(&state.db, movie_id)
-        .await
-        .map_err(failed)?
-        .ok_or_else(Problem::not_found)?;
-    let library_id = ensure_root_folder_access(
-        &state,
-        &caller,
-        Permission::QueueManage,
-        movie.model.root_folder_id,
-    )
-    .await?;
+    let library_id =
+        ensure_root_folder_access(&state, &caller, Permission::QueueManage, root_folder_id).await?;
 
     if query.remove_from_client
         && let Some(client_id) = existing.download_client_id
@@ -422,18 +443,25 @@ pub async fn retry_queue_item(
             "Only a download whose import failed can be retried",
         ));
     }
-    let movie_id = download.movie_id.ok_or_else(Problem::not_found)?;
-    let movie = db::movies::find(&state.db, movie_id)
-        .await
-        .map_err(failed)?
-        .ok_or_else(Problem::not_found)?;
-    let library_id = ensure_root_folder_access(
-        &state,
-        &caller,
-        Permission::QueueManage,
-        movie.model.root_folder_id,
-    )
-    .await?;
+    let (root_folder_id, title) = match (download.movie_id, download.show_id) {
+        (Some(movie_id), _) => {
+            let movie = db::movies::find(&state.db, movie_id)
+                .await
+                .map_err(failed)?
+                .ok_or_else(Problem::not_found)?;
+            (movie.model.root_folder_id, movie.model.title.clone())
+        }
+        (None, Some(show_id)) => {
+            let show = db::shows::find(&state.db, show_id)
+                .await
+                .map_err(failed)?
+                .ok_or_else(Problem::not_found)?;
+            (show.root_folder_id, show.title.clone())
+        }
+        (None, None) => return Err(Problem::not_found()),
+    };
+    let library_id =
+        ensure_root_folder_access(&state, &caller, Permission::QueueManage, root_folder_id).await?;
 
     // Hold the claim across the event write and the import so a concurrent
     // retry cannot write to the database while the import transaction runs.
@@ -449,7 +477,7 @@ pub async fn retry_queue_item(
         .data(json!({ "releaseTitle": download.release_title }));
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
 
-    rerun_import(&state, &download, &movie.model.title, library_id).await
+    rerun_import(&state, &download, &title, library_id).await
 }
 
 /// Advances a failed import back to `importing` and runs it again. Shared by

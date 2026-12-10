@@ -13,7 +13,6 @@ use arr_compat::radarr::map::{
     movie_resource,
 };
 use axum::Json;
-use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::{Method, StatusCode};
 use db::entities::movie_files;
@@ -30,7 +29,7 @@ use unseenarr_core::release;
 
 use crate::AppState;
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
-use crate::compat::{ApiKeyCaller, CompatError, ValidationFailure};
+use crate::compat::{ApiKeyCaller, CompatError, CompatJson, ValidationFailure};
 use crate::tmdb;
 
 fn db_failed(error: impl std::fmt::Display) -> CompatError {
@@ -189,7 +188,7 @@ fn build_movie_view(
     }
 }
 
-async fn load_movie_views(
+pub(crate) async fn load_movie_views(
     state: &AppState,
     movies: &[StoredMovie],
 ) -> Result<Vec<MovieView>, CompatError> {
@@ -348,8 +347,9 @@ pub(crate) fn query_param<'a>(params: &'a HashMap<String, String>, name: &str) -
 pub(crate) async fn allowed_folders_for_read(
     state: &AppState,
     caller: &ApiKeyCaller,
+    permission: Permission,
 ) -> Result<Option<BTreeSet<i32>>, CompatError> {
-    if caller.has_all_libraries(Permission::LibraryRead) {
+    if caller.has_all_libraries(permission) {
         return Ok(None);
     }
     let map = db::libraries::root_folder_library_map(&state.db)
@@ -357,9 +357,7 @@ pub(crate) async fn allowed_folders_for_read(
         .map_err(db_failed)?;
     Ok(Some(
         map.into_iter()
-            .filter(|&(_, library_id)| {
-                caller.allows_in_library(Permission::LibraryRead, library_id)
-            })
+            .filter(|&(_, library_id)| caller.allows_in_library(permission, library_id))
             .map(|(folder_id, _)| folder_id)
             .collect(),
     ))
@@ -371,7 +369,7 @@ pub async fn list_movies(
     State(state): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<Vec<MovieResource>>, CompatError> {
-    let allowed = allowed_folders_for_read(&state, &caller).await?;
+    let allowed = allowed_folders_for_read(&state, &caller, Permission::LibraryRead).await?;
     let movies = match query_param(&params, "tmdbId").map(str::trim) {
         Some(raw) if !raw.is_empty() => {
             let tmdb_id = raw
@@ -612,9 +610,9 @@ pub async fn create_movie(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
     ip: ClientIp,
-    body: Result<Json<MovieRequest>, JsonRejection>,
+    body: Result<CompatJson<MovieRequest>, CompatError>,
 ) -> Result<(StatusCode, Json<MovieResource>), CompatError> {
-    let Json(request) = body.map_err(|error| CompatError::bad_request(error.body_text()))?;
+    let CompatJson(request) = body?;
     let add = request.into_add().map_err(map_error)?;
     let (folder, library_id) = resolve_root_folder(
         &state,
@@ -729,9 +727,9 @@ pub async fn update_movie(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
     ip: ClientIp,
-    body: Result<Json<MovieRequest>, JsonRejection>,
+    body: Result<CompatJson<MovieRequest>, CompatError>,
 ) -> Result<Json<MovieResource>, CompatError> {
-    let Json(request) = body.map_err(|error| CompatError::bad_request(error.body_text()))?;
+    let CompatJson(request) = body?;
     let update = request.into_update().map_err(map_error)?;
     let stored = db::movies::find(&state.db, update.id)
         .await

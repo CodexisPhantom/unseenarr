@@ -286,8 +286,10 @@ async fn mount_qbittorrent(server: &MockServer) {
 
 fn cached_release(movie_id: i32, movie_profile_id: i32) -> CachedRelease {
     CachedRelease {
-        movie_id,
-        movie_profile_id,
+        target: unseenarr_core::search::CachedTarget::Movie {
+            movie_id,
+            movie_profile_id,
+        },
         indexer_id: 1,
         indexer_name: "Alpha".to_owned(),
         guid: "guid:matrix".to_owned(),

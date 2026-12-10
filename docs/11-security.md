@@ -49,7 +49,13 @@ Measured on the mounted router (#30, tests in `crates/api/tests/auth.rs`):
 ## Passwords
 
 Hashed by the auth library. Minimum length 10. No composition rules. Login
-is rate limited per IP and per account.
+is rate limited per client IP and path: 3 sign-in requests per 10 seconds
+from one client, then 429 (sign-up allows 20 per minute; it stays closed by
+policy and only admitted sign-ups succeed). The limiter is enabled
+explicitly in `auth::build`, not via `NODE_ENV`, and its
+counters live in the database (`rate_limit` table), so they survive a
+restart. Limiting is per IP, not per account: an attacker who rotates
+addresses is slowed only by the per-IP rule and Argon2id hashing.
 
 Measured on the spike server (2026-11-16):
 
@@ -71,10 +77,18 @@ every password.
   `INVALID_ORIGIN`; a request without `Origin` is accepted (curl, companion
   tools); the body must be `application/json` or
   `application/x-www-form-urlencoded`, anything else returns 415.
-- `/api/v1`: cookie requests that change state must carry `Origin` matching
-  the base URL, and `Content-Type: application/json`. Kept to confirm in M1:
-  the check is written with the permission extractor (#31), and no route
-  that changes state exists before it.
+- `/api/v1`: the permission middleware (`enforce` in
+  `crates/api/src/access.rs`, #315) checks cookie-authenticated requests that
+  change state (all methods except GET, HEAD and OPTIONS). When an `Origin`
+  header is present it must match the origin of `UNSEENARR_BASE_URL`; when no
+  base URL is configured it must match the request `Host`. A present but
+  mismatching or malformed `Origin` (including `null`) returns 403
+  `invalid_origin`. A request without `Origin` is accepted, as on the auth
+  endpoints: browsers always send `Origin` on state-changing requests, so an
+  absent header means a non-browser client. Routes with a body also require
+  `Content-Type: application/json` through the JSON extractor. The public
+  setup route is not cookie-authenticated and is not covered; it only answers
+  while no user exists.
 - API-key requests have no cookie and need no CSRF check.
 
 ## Secrets at rest
@@ -126,7 +140,11 @@ Recorded: sign-in and failed sign-in, sign-out, setup, ownership transfer;
 create, change, disable and delete of users; role and direct-grant changes;
 API key creation and revocation; settings changes; create, change and delete
 of indexers, download clients, import sources, root folders, quality
-profiles and custom formats; movie deletion with files; backup and restore.
+profiles and custom formats; movie deletion with files; backup and restore;
+and every request transition (design, ADR 0013): created, approved, denied,
+cancelled, fulfilled, failed and expired, with the target ids, library and
+deny or failure reason where there is one. An Owner approving their own
+request is recorded like any approval.
 
 Each row has the time, the actor (user and, if used, API key), the action,
 the target, changed field names with old and new values, and the IP address.
@@ -138,7 +156,10 @@ Action names are `area.verb`: `auth.sign_in`, `auth.sign_in_failed`,
 `role.deleted`, `quality_profile.created`, `quality_profile.updated`,
 `quality_profile.deleted`, `root_folder.created`, `root_folder.deleted`,
 `setting.updated`, `api_key.created`, `api_key.revoked`,
-`notification.created`, `notification.updated`, `notification.deleted`. A failed sign-in names
+`notification.created`, `notification.updated`, `notification.deleted`,
+`request.created`, `request.approved`, `request.denied`, `request.cancelled`,
+`request.fulfilled`, `request.failed`, `request.expired` (design, ADR 0013;
+the expiry task's actor is the system). A failed sign-in names
 the email that was tried and no user. The address is the peer of the
 connection; `UNSEENARR_TRUSTED_PROXIES` is not read yet. Nothing in the app
 updates or deletes a row; retention is still open (docs/04).

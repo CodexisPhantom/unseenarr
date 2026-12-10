@@ -53,6 +53,7 @@ mod tags;
 mod tasks;
 mod tmdb;
 mod trash_guides;
+mod tv_releases;
 mod tvdb;
 mod users;
 mod web;
@@ -78,6 +79,10 @@ pub struct AppState {
     pub db: DatabaseConnection,
     /// The mount prefix from UNSEENARR_BASE_URL; empty at the root.
     pub base_path: String,
+    /// The origin (scheme, host, port) of UNSEENARR_BASE_URL, when it parses.
+    /// The CSRF Origin check compares cookie mutations against this; without
+    /// one it compares against the request `Host` instead (docs/11-security.md).
+    pub base_origin: Option<String>,
     pub auth: auth::Auth,
     pub policy: auth::Policy,
     pub setup: setup::Setup,
@@ -343,6 +348,7 @@ impl AppState {
             events: events::EventBus::new(),
             db,
             base_path,
+            base_origin: base_url.and_then(base_path::origin),
             auth,
             policy,
             setup: setup::Setup::default(),
@@ -553,6 +559,18 @@ pub fn routes() -> ApiRouter {
         .require(Permission::SearchRun, routes!(releases::search_movie))
         .require(
             Permission::SearchRun,
+            routes!(tv_releases::search_episode_releases),
+        )
+        .require(
+            Permission::SearchRun,
+            routes!(tv_releases::search_season_releases),
+        )
+        .require(
+            Permission::SearchRun,
+            routes!(missing_search::search_show_now),
+        )
+        .require(
+            Permission::SearchRun,
             routes!(missing_search::search_movie_now),
         )
         .require(Permission::ReleaseGrab, routes!(grab::grab_release))
@@ -582,6 +600,14 @@ pub fn routes() -> ApiRouter {
         .require(
             Permission::SubtitlesManage,
             routes!(subtitles::scan_subtitles),
+        )
+        .require(
+            Permission::SubtitlesManage,
+            routes!(
+                subtitles::search_movie_subtitles,
+                subtitles::download_movie_subtitle,
+                subtitles::delete_movie_subtitle
+            ),
         )
         .require(Permission::LibraryRead, routes!(subtitles::get_settings))
         .require(

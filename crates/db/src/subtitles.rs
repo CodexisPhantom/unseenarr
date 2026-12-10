@@ -262,6 +262,35 @@ pub async fn insert_provider(
     }
 }
 
+/// One subtitle by id.
+pub async fn find(db: &DatabaseConnection, id: i32) -> Result<Option<subtitles::Model>, DbErr> {
+    subtitles::Entity::find_by_id(id).one(db).await
+}
+
+/// The subtitle of one file for one language and kind, if the file has one.
+pub async fn find_for_file(
+    db: &DatabaseConnection,
+    movie_file_id: i32,
+    language: &str,
+    kind: Kind,
+) -> Result<Option<subtitles::Model>, DbErr> {
+    subtitles::Entity::find()
+        .filter(subtitles::Column::MovieFileId.eq(movie_file_id))
+        .filter(subtitles::Column::Language.eq(language))
+        .filter(subtitles::Column::Kind.eq(kind.as_str()))
+        .one(db)
+        .await
+}
+
+/// Deletes one subtitle row. `false` when there is no such subtitle.
+pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<bool, DbErr> {
+    Ok(subtitles::Entity::delete_by_id(id)
+        .exec(db)
+        .await?
+        .rows_affected
+        > 0)
+}
+
 /// Every subtitle of every file of a movie, by file, language and kind.
 pub async fn of_movie(
     db: &DatabaseConnection,
@@ -599,6 +628,36 @@ mod tests {
         .await
         .unwrap();
         assert!(wanted(&db).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_subtitle_is_found_for_its_file_and_deleted_by_its_id() {
+        let (db, _dir) = temp_db().await;
+        let (_, file) = movie_with_file(&db).await;
+        assert!(
+            find_for_file(&db, file, "en", Kind::Normal)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        sync_external(&db, file, &[found("en", Kind::Normal, "a.en.srt")])
+            .await
+            .unwrap();
+        let row = find_for_file(&db, file, "en", Kind::Normal)
+            .await
+            .unwrap()
+            .expect("the synced subtitle");
+        assert_eq!(find(&db, row.id).await.unwrap().map(|r| r.id), Some(row.id));
+        assert!(
+            find_for_file(&db, file, "en", Kind::Hi)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        assert!(delete(&db, row.id).await.unwrap());
+        assert!(!delete(&db, row.id).await.unwrap());
+        assert!(find(&db, row.id).await.unwrap().is_none());
     }
 
     #[tokio::test]

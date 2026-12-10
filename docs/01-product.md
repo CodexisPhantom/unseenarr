@@ -87,7 +87,9 @@ per-library access scoping, a recycle bin, sub-path hosting.
   use than with Radarr plus Recyclarr. Recyclarr itself (the compat write
   endpoints it needs) comes after V1.
 - Requests and approvals stay in Seerr for now. A flow inside Unseenarr is wanted
-  later; it gets a design issue in M11.
+  later; its design is ADR 0013 (#139, 2026-12-10), with implementation issues
+  #395 (tables and permissions), #396 (endpoints), #397 (pages) and #398
+  (compat bypass tests). The compat API stays a direct add under `library:add`.
 - Metadata comes from pluggable providers, not from one fixed source. V1 ships
   the TMDB provider behind a provider trait. TVDB is added with TV in M7.
   TMDB, IMDb and TVDB ids keep their own columns because the compat API

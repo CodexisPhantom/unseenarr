@@ -1,7 +1,8 @@
 # 04 Database schema
 
 Status: reviewed (2026-11-16). V1 tables, plus the TV tables designed below (M7),
-which their issue creates, and the subtitle tables (M10), which migration `m0010`
+which their issue creates, the subtitle tables (M10), which migration `m0010`
+creates, and the request tables (M11 design, ADR 0013), which issue #395
 creates. Usenet tables come with their milestone.
 
 ## Rules
@@ -128,7 +129,12 @@ folder, quality profile, minimum availability) for movies added from it.
 | `download_clients` | `id` int PK, `name`, `kind` text (`qbittorrent`, `sabnzbd`), `url`, `username` null, `password` null (secret), `api_key` null (secret; required for sabnzbd), `category` text, `remote_path` text null, `local_path` text null, `remove_completed` bool default false, `enabled` bool, `created_at` | unique(`name`) |
 | `download_client_tags` | `download_client_id` FK cascade, `tag_id` FK cascade | PK(`download_client_id`, `tag_id`); index(`tag_id`) |
 | `downloads` | `id` int PK, `movie_id` int FK cascade, `movie_profile_id` int null FK set null, `indexer_id` int null FK set null, `download_client_id` int null FK set null, `client_download_id` text (torrent hash), `release_title`, `quality_id` int, `custom_format_score` int default 0, `size` int, `state` text, `error` null, `attempts` int default 0, `grabbed_at`, `completed_at` null, `imported_at` null | unique(`download_client_id`, `client_download_id`); index(`state`); index(`movie_id`) |
-| `blocklist` | `id` int PK, `movie_id` int FK cascade, `release_title`, `indexer_id` int null FK set null, `reason`, `created_at` | unique(`movie_id`, `release_title`); index(`movie_id`) |
+| `blocklist` | `id` int PK, `movie_id` int FK cascade, `release_title`, `release_title_normalized`, `indexer_id` int null FK set null, `reason`, `created_at` | unique(`movie_id`, `release_title_normalized`); index(`movie_id`) |
+
+`release_title_normalized` is the blocklist key: the title lower-cased with
+every run of non-alphanumeric characters replaced by one space (see
+[06-state-machines.md](06-state-machines.md#blocklist)). `release_title`
+keeps the first seen original title for display.
 | `history` | `id` int PK, `movie_id` int null FK set null, `event` text, `data` json, `created_at` | index(`movie_id`, `created_at`) |
 
 Deleting a movie deletes its download rows. Deleting a download client keeps
@@ -177,7 +183,7 @@ Created by migration `m0024_notifications`.
 
 | Table | Columns | Keys and constraints |
 |---|---|---|
-| `notification_targets` | `id` int PK, `name` text, `kind` text (`webhook`, `discord`), `url` text (encrypted, write-only), `events` json (list of `grabbed`, `imported`, `failed`), `enabled` bool default true, `created_at` | unique(`name`) |
+| `notification_targets` | `id` int PK, `name` text, `kind` text (`webhook`, `discord`), `url` text (encrypted, write-only), `events` json (list of `grabbed`, `imported`, `failed`, and from the request flow: `request_created`, `request_approved`, `request_denied`, `request_fulfilled`), `enabled` bool default true, `created_at` | unique(`name`) |
 | `notification_deliveries` | `id` int PK, `target_id` int FK cascade, `event` text, `payload` json, `attempts` int default 0, `next_attempt_at`, `last_error` text null, `created_at` | index(`next_attempt_at`) |
 
 `notification_deliveries` is the send queue. An event adds one row per enabled
@@ -185,6 +191,41 @@ target that selected it; the scheduler task `notifications.deliver` sends the
 due rows. A failed send waits and tries again; the row is deleted after a
 success or after the third failed attempt. A row whose target was disabled or deleted
 before the send is discarded, and so is a row whose URL cannot be decrypted.
+
+## Request tables (M11 design)
+
+Designed in the request design (#139, ADR 0013). Created by the requests
+migration (`m0027_requests` as numbered at design time), issue #395.
+
+| Table | Columns | Keys and constraints |
+|---|---|---|
+| `media_requests` | `id` int PK, `target_kind` text (`movie`, `show`), `tmdb_id` int null, `tvdb_id` int null, `title`, `year` int null, `library_id` int FK libraries restrict, `root_folder_id` int null FK root_folders set null, `quality_profile_id` int null FK quality_profiles set null, `quality_profile_name` text null, `message` text null, `requester_id` text null FK user set null, `requester_name` text, `state` text, `deny_reason` text null, `failure_reason` text null, `movie_id` int null FK movies set null, `show_id` int null FK shows set null, `decided_by` text null FK user set null, `decided_by_name` text null, `decided_at` text null, `expires_at` text null, `created_at`, `updated_at` | check: a movie request sets `tmdb_id` only, a show request sets `tvdb_id` or `tmdb_id` (both when the lookup knows both); check: `movie_id` and `show_id` are never both set; index(`state`); index(`requester_id`, `state`); index(`library_id`, `state`); partial unique(`tmdb_id`, `library_id`) where `target_kind` = `movie` and `state` in (`pending`, `approved`, `failed`); partial unique(`tvdb_id`, `library_id`) where `target_kind` = `show` and `tvdb_id` is not null and `state` in (`pending`, `approved`, `failed`); partial unique(`tmdb_id`, `library_id`) where `target_kind` = `show` and `tmdb_id` is not null and `state` in (`pending`, `approved`, `failed`) |
+| `request_limits` | `library_id` int PK FK libraries cascade, `max_open_per_user` int null, `expiry_days` int null | one optional override row per library; null means the global setting |
+
+Notes:
+
+- `library_id` is the snapshot of the root folder's library at creation.
+  Fulfilment refuses a root folder that no longer sits in that library
+  (`failed`, reason named). Deleting a library is refused while requests
+  reference it, as while root folders use it, so a request's library cannot
+  vanish under it. `root_folder_id` and `quality_profile_id` are `set null`:
+  deleting a folder fails fulfilment (the row goes null), and deleting a
+  chosen profile falls back to the add defaults at fulfilment, with the
+  chosen name kept in `quality_profile_name` for the approver and the audit
+  row. A show request copies both ids the lookup knows, and the endpoint's
+  duplicate check matches on either id in the same library; the partial
+  unique indexes are the backstop.
+- `requester_name` and `decided_by_name` are copied at write time, like
+  `audit_log.actor_name`, so a request stays readable after the user is
+  deleted; the id columns then go null.
+- Open means `pending`, `approved` or `failed`. The per-user limit counts open
+  rows of one requester in one library; the partial unique indexes are the
+  backstop for the one open request per title per library rule, which the
+  endpoint also checks in its transaction.
+- `expires_at` is computed at creation from the effective expiry setting and
+  stored, so later setting changes do not move existing requests.
+- Deleting a movie or show sets `movie_id` / `show_id` null; a fulfilled
+  request keeps its history without the link.
 
 ## TV tables (M7)
 
@@ -335,6 +376,10 @@ erDiagram
   language_profiles ||--o{ movies : ""
   movie_files ||--o{ subtitles : ""
   indexers ||--o{ blocklist : ""
+  user ||--o{ media_requests : requests
+  libraries ||--o{ media_requests : scopes
+  root_folders ||--o{ media_requests : "requested in"
+  movies ||--o{ media_requests : "fulfils"
 ```
 
 Not in the diagram, because no foreign key touches them: `verification`,

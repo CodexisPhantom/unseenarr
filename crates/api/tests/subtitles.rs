@@ -30,6 +30,10 @@ impl App {
         let (db, dir) = db::testing::temp_db().await;
         let mut state = AppState::new(db, "test secret", None).await.unwrap();
         state.tmdb_base_url = tmdb.uri();
+        // The same mock server stands in for OpenSubtitles in these tests, so
+        // the router (which holds this state clone) reaches it too.
+        state.opensubtitles_base_url = tmdb.uri();
+        state.subtitles_min_delay = Duration::ZERO;
         let mut app = Self {
             router: router(state.clone()),
             state,
@@ -869,4 +873,383 @@ async fn the_scheduled_task_never_exceeds_the_download_quota() {
     let second = api::subtitles::fetch_wanted(&state).await.unwrap();
     assert_eq!(second.downloaded, 0);
     assert_eq!(downloads_requested(&server).await, 1);
+}
+
+async fn movie_file_id(lib: &Library, movie: i64) -> i64 {
+    db::movies::files_of(&lib.app.state.db, movie as i32)
+        .await
+        .unwrap()[0]
+        .id as i64
+}
+
+/// The provider ids of a candidate list, in the order returned.
+fn candidate_ids(reply: &Value) -> Vec<String> {
+    reply
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["providerId"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn manual_search_lists_every_candidate_with_its_score_best_first() {
+    let server = MockServer::start().await;
+    let lib = library(&server, &[VIDEO]).await;
+    let id = adopt(&lib).await;
+    let fid = movie_file_id(&lib, id).await;
+    opensubtitles_settings(&lib).await;
+    // One search answer for every query; the handler filters it.
+    Mock::given(method("GET"))
+        .and(path("/subtitles"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(SEARCH.as_bytes().to_vec(), "application/json"),
+        )
+        .mount(&server)
+        .await;
+    let search = format!("/api/v1/movies/{id}/files/{fid}/subtitles/search");
+
+    let (status, reply) = lib.app.owner(Method::GET, &search, None).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    // Hash match first; the fr forced low scorer before the en hi one.
+    assert_eq!(candidate_ids(&reply), ["90001", "90003", "90002"]);
+    let scores: Vec<i64> = reply
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["score"].as_i64().unwrap())
+        .collect();
+    assert!(
+        scores.windows(2).all(|pair| pair[0] > pair[1]),
+        "{scores:?}"
+    );
+    assert_eq!(reply[0]["hashMatch"], true);
+    assert_eq!(reply[0]["trusted"], true);
+    assert_eq!(reply[1]["language"], "fr");
+    assert_eq!(reply[1]["kind"], "forced");
+    assert_eq!(reply[1]["machineTranslated"], true);
+    assert_eq!(reply[2]["kind"], "hi");
+    // A search uses no download quota.
+    assert_eq!(downloads_requested(&server).await, 0);
+
+    let (status, reply) = lib
+        .app
+        .owner(Method::GET, &format!("{search}?language=en"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(candidate_ids(&reply), ["90001", "90002"]);
+
+    let (status, reply) = lib
+        .app
+        .owner(Method::GET, &format!("{search}?language=en&kind=hi"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(candidate_ids(&reply), ["90002"]);
+
+    let (status, reply) = lib
+        .app
+        .owner(Method::GET, &format!("{search}?language=english"), None)
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "language");
+
+    let (status, _) = lib
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{id}/files/999/subtitles/search"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (_, reader, _) = lib
+        .app
+        .member("reader@example.com", &["library:read"])
+        .await;
+    let (status, _, reply) = lib
+        .app
+        .send(Method::GET, &search, Some(&reader), None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(reply["requiredPermission"], "subtitles:manage");
+}
+
+#[tokio::test]
+async fn manual_search_without_provider_settings_is_a_conflict() {
+    let server = MockServer::start().await;
+    let lib = library(&server, &[VIDEO]).await;
+    let id = adopt(&lib).await;
+    let fid = movie_file_id(&lib, id).await;
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{id}/files/{fid}/subtitles/search"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "subtitle_provider_not_configured");
+}
+
+#[tokio::test]
+async fn a_chosen_candidate_is_downloaded_once_and_never_overwrites() {
+    let server = MockServer::start().await;
+    let lib = library(&server, &[VIDEO]).await;
+    let id = adopt(&lib).await;
+    let fid = movie_file_id(&lib, id).await;
+    opensubtitles_settings(&lib).await;
+    mount_opensubtitles(&server, DOWNLOAD, &[90001, 90004]).await;
+    let download = format!("/api/v1/movies/{id}/files/{fid}/subtitles/download");
+
+    // The score the search showed is the score the row keeps.
+    let (_, found) = lib
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{id}/files/{fid}/subtitles/search?language=en"),
+            None,
+        )
+        .await;
+    let searched_score = found[0]["score"].clone();
+    assert_eq!(downloads_requested(&server).await, 0);
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            &download,
+            Some(json!({ "providerId": "90001", "language": "en", "kind": "normal" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    assert_eq!(reply["language"], "en");
+    assert_eq!(reply["kind"], "normal");
+    assert_eq!(reply["provider"], "opensubtitles");
+    assert_eq!(reply["score"], searched_score);
+    assert_eq!(
+        reply["relativePath"],
+        "The Matrix (1999) Bluray-1080p.en.srt"
+    );
+    assert_eq!(
+        fs::read(lib.movie_dir.join("The Matrix (1999) Bluray-1080p.en.srt")).unwrap(),
+        SUBTITLE_FILE
+    );
+    assert_eq!(downloads_requested(&server).await, 1);
+
+    // The same language and kind again: refused before quota is spent.
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            &download,
+            Some(json!({ "providerId": "90001", "language": "en", "kind": "normal" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "subtitle_exists");
+    assert_eq!(downloads_requested(&server).await, 1);
+
+    // The candidate is en/normal, not en/forced.
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            &download,
+            Some(json!({ "providerId": "90001", "language": "en", "kind": "forced" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "providerId");
+    assert_eq!(downloads_requested(&server).await, 1);
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            &download,
+            Some(json!({ "providerId": "90001", "language": "english", "kind": "normal" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "language");
+
+    // A manager may download; a reader may not.
+    let (_, reader, _) = lib
+        .app
+        .member("reader@example.com", &["library:read"])
+        .await;
+    let (status, _, reply) = lib
+        .app
+        .send(
+            Method::POST,
+            &download,
+            Some(&reader),
+            Some(json!({ "providerId": "90004", "language": "pt-BR", "kind": "normal" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(reply["requiredPermission"], "subtitles:manage");
+
+    let (_, manager, _) = lib
+        .app
+        .member("manager@example.com", &["subtitles:manage"])
+        .await;
+    let (status, _, reply) = lib
+        .app
+        .send(
+            Method::POST,
+            &download,
+            Some(&manager),
+            Some(json!({ "providerId": "90004", "language": "pt-BR", "kind": "normal" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    assert_eq!(reply["language"], "pt-BR");
+    assert_eq!(downloads_requested(&server).await, 2);
+
+    let (status, reply) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/movies/{id}/subtitles"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        listed(&reply),
+        [
+            "en/normal/The Matrix (1999) Bluray-1080p.en.srt",
+            "pt-BR/normal/The Matrix (1999) Bluray-1080p.pt-BR.srt",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn manual_download_stops_at_the_quota_and_says_when_it_resets() {
+    let server = MockServer::start().await;
+    let lib = library(&server, &[VIDEO]).await;
+    let id = adopt(&lib).await;
+    let fid = movie_file_id(&lib, id).await;
+    opensubtitles_settings(&lib).await;
+    // The download answer says no unit is left until 2099.
+    mount_opensubtitles(&server, DOWNLOAD_LAST, &[90001]).await;
+    let download = format!("/api/v1/movies/{id}/files/{fid}/subtitles/download");
+    let body = json!({ "providerId": "90001", "language": "en", "kind": "normal" });
+
+    // The last unit is spent by this download.
+    let (status, reply) = lib.app.owner(Method::POST, &download, Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    assert_eq!(downloads_requested(&server).await, 1);
+
+    // The stored quota stops the next download before the provider is called.
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            &download,
+            Some(json!({ "providerId": "90004", "language": "pt-BR", "kind": "normal" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{reply}");
+    assert_eq!(reply["code"], "subtitle_quota_exhausted");
+    assert!(
+        reply["detail"].as_str().unwrap().contains("2099"),
+        "{reply}"
+    );
+    assert_eq!(downloads_requested(&server).await, 1);
+    assert!(
+        !lib.movie_dir
+            .join("The Matrix (1999) Bluray-1080p.pt-BR.srt")
+            .exists()
+    );
+
+    let (_, reply) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/movies/{id}/subtitles"), None)
+        .await;
+    assert_eq!(
+        listed(&reply),
+        ["en/normal/The Matrix (1999) Bluray-1080p.en.srt"]
+    );
+}
+
+#[tokio::test]
+async fn a_subtitle_is_deleted_from_disk_and_forgotten() {
+    let server = MockServer::start().await;
+    let lib = library(
+        &server,
+        &[
+            VIDEO,
+            "The Matrix (1999) Bluray-1080p.en.srt",
+            "The Matrix (1999) Bluray-1080p.fr.srt",
+        ],
+    )
+    .await;
+    let id = adopt(&lib).await;
+    let (_, reply) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/movies/{id}/subtitles"), None)
+        .await;
+    let en = reply["subtitles"][0]["id"].as_i64().unwrap();
+    let fr = reply["subtitles"][1]["id"].as_i64().unwrap();
+    assert_eq!(reply["subtitles"][0]["language"], "en");
+
+    let (_, reader, _) = lib
+        .app
+        .member("reader@example.com", &["library:read"])
+        .await;
+    let (status, _, reply) = lib
+        .app
+        .send(
+            Method::DELETE,
+            &format!("/api/v1/movies/{id}/subtitles/{en}"),
+            Some(&reader),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(reply["requiredPermission"], "subtitles:manage");
+
+    let (status, _) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("/api/v1/movies/{id}/subtitles/{en}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(
+        !lib.movie_dir
+            .join("The Matrix (1999) Bluray-1080p.en.srt")
+            .exists()
+    );
+
+    // A subtitle whose file is already gone only loses its row.
+    fs::remove_file(lib.movie_dir.join("The Matrix (1999) Bluray-1080p.fr.srt")).unwrap();
+    let (status, _) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("/api/v1/movies/{id}/subtitles/{fr}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (_, reply) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/movies/{id}/subtitles"), None)
+        .await;
+    assert!(listed(&reply).is_empty(), "{reply}");
+
+    let (status, _) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("/api/v1/movies/{id}/subtitles/{en}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }

@@ -34,6 +34,9 @@ Status: reviewed (2026-11-16). Terms match Sonarr/Radarr unless the "Differs" co
 | Language profile | A named, ordered list of wanted subtitles (language and kind) with an optional cutoff. A movie has at most one. | Bazarr: "language profile" |
 | Subtitle provider | A source of subtitles. OpenSubtitles in V1. | Bazarr: "provider" |
 | Blocklist | Releases that failed and must not be grabbed again. | No |
+| Request | A native account's ask to add one movie or show that is not in the library yet. Approved requests are fulfilled through the normal add; the request itself adds nothing. Design: ADR 0013. | New. Seerr holds its own requests |
+| Requester | The user who created a request. | New |
+| Approver | A user with `requests:approve` who decides a request. Never the requester, except the Owner. | New |
 | User | An account. | Upstream has one user |
 | Owner | Built-in role with every permission. | New |
 | Role | A named set of permissions, created at runtime. | New |
@@ -287,6 +290,28 @@ come with the subtitle migration, see
   the Owner has to enter.
 - Absolute numbers for TMDB shows: derive them from the aired order, or leave
   anime on TMDB without them.
+
+## Requests and approvals (M11 design)
+
+Decided in the request design (#139, ADR 0013). Tables in
+[04-database.md](04-database.md), states in [06-state-machines.md](06-state-machines.md),
+routes in [05-api.md](05-api.md), permissions in [15-permissions.md](15-permissions.md).
+Implementation issues: #395, #396, #397, #398.
+
+- A **request** targets one movie (by TMDB id) or one show (by TVDB or TMDB id)
+  that is not in the library. It snapshots the title and ids from the lookup,
+  and carries a root folder, an optional quality profile and an optional
+  message from the requester. The root folder fixes the request's library.
+- A request adds nothing by itself. Approval fulfils it through the same add
+  logic as a direct add, under the approver's `library:add` at that moment.
+  A request for a quality profile on a title already in the library is out of
+  scope; that stays a direct add.
+- The requester is a native account with `requests:create` in the library.
+  Seerr users are not synced into accounts, and Seerr requests are not
+  imported. A title added through Seerr meanwhile fulfils a pending native
+  request for it instead of duplicating it.
+- A fulfilled request links to the movie or show it added (or found already
+  present). Denied, cancelled and expired requests link to nothing.
 
 ## Decisions (2026-11-15)
 

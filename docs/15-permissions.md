@@ -46,6 +46,28 @@ Fixed in code as a Rust enum in `crates/core`. Format `resource:action`.
 
 Every user manages their own API keys without a permission.
 
+## Request flow (design, ADR 0013)
+
+Decided in the request design (#139, ADR 0013); the permissions join the
+catalog above with their implementation (#395), so this section is not part of
+the catalog yet:
+
+| Planned permission | Meaning |
+|---|---|
+| `requests:create` | Create a request for a movie or show, list and cancel own requests, use the requester lookup; scoped per library |
+| `requests:approve` | See the approver inbox for a library, approve (which fulfils through the normal add), deny and retry fulfilment; scoped per library |
+
+Rules that come with them:
+
+- Approval needs `requests:approve` in the request's library, is refused for
+  the requester (the Owner may approve their own request), and fulfilment
+  additionally needs the approver's `library:add` in that library at that
+  moment. Nobody gains `library:add` from approving.
+- The Member template pre-fills `requests:create` instead of `library:add`
+  for new roles. Existing roles and grants do not change.
+- Escalation and library scoping follow the existing rules with no additions:
+  an editor can only grant `requests:*` they hold for the target libraries.
+
 ## Owner role
 
 - Built in. Has every permission, including ones added in later versions.
@@ -137,7 +159,7 @@ The generated OpenAPI document is authoritative. This table is the plan.
 | `/api-keys` (other users' keys) | `apikeys:manage` |
 | `GET /movies`, `/movies/{id}`, `/movies/{id}/files`, `/collections`, `/tags` | `library:read` |
 | `GET /language-profiles`, `/movies/{id}/subtitles`, `/settings/subtitles` | `library:read` |
-| `POST /language-profiles`, `PUT/DELETE /language-profiles/{id}`, `PUT /movies/{id}/language-profile`, `POST /movies/{id}/subtitles/scan`, `PUT /settings/subtitles` | `subtitles:manage` |
+| `POST /language-profiles`, `PUT/DELETE /language-profiles/{id}`, `PUT /movies/{id}/language-profile`, `POST /movies/{id}/subtitles/scan`, `GET /movies/{id}/files/{fid}/subtitles/search`, `POST /movies/{id}/files/{fid}/subtitles/download`, `DELETE /movies/{id}/subtitles/{sid}`, `PUT /settings/subtitles` | `subtitles:manage` |
 | `GET /movies/lookup`, `POST /movies`, `POST /movies/{id}/profiles` | `library:add` |
 | `PATCH /movies/{id}`, `PATCH /collections/{id}`, `POST/PATCH/DELETE /tags` | `library:edit` |
 | `DELETE /movies/{id}`, `DELETE /movies/{id}/profiles/{pid}`, `DELETE /movies/{id}/files/{fid}` | `library:delete` |
@@ -161,6 +183,9 @@ The generated OpenAPI document is authoritative. This table is the plan.
 | `GET/POST /backups`, `GET/DELETE /backups/{id}`, `POST /backups/{id}/restore` | `system:backup` |
 | `GET/PUT /settings/backup` | `settings:read` / `settings:manage` |
 | `/radarr/api/v3/*` | see [14-compatibility.md](14-compatibility.md) |
+| `POST /requests`, `GET /requests/lookup`, `POST /requests/{id}/cancel`, `GET /me/requests` | `requests:create` (planned, ADR 0013) |
+| `GET /requests`, `POST /requests/{id}/approve`, `/deny`, `/retry-fulfilment` | `requests:approve` (planned, ADR 0013) |
+| `GET /requests/{id}` | `requests:approve`, or the requester; the handler checks visibility and returns 404 outside it (planned, ADR 0013) |
 
 `GET /roles` for the user form: a user with `users:manage` but not
 `roles:manage` must still list roles. Decided (2026-11-24): a second read
@@ -199,12 +224,15 @@ Access is scoped per library, not per root folder or per movie.
 - Ownership transfer: yes, in V1.
 - Audit log: yes, in V1, with the permission `system:audit` (25 permissions
   in total).
-- Request and approval flow: wanted, after V1. Seerr covers it until then. A
-  design issue is in M11.
+- Request and approval flow: wanted, after V1. Seerr covers it until then. The
+  design is ADR 0013 (#139, 2026-12-10): new permissions `requests:create` and
+  `requests:approve`, per-library limits and expiry, compat API stays a
+  direct add. Implementation issues: #395, #396, #397, #398.
 - Admin template: every permission in the catalog when the role is created.
   It is only a form pre-fill; the Owner can untick anything.
 
 ## Open questions
 
-- Does a request flow need new permissions (`requests:create`,
-  `requests:approve`)? Decide in its design.
+None. Answered 2026-12-10 (#139, ADR 0013): a request flow needs
+`requests:create` and `requests:approve`, scoped per library like every other
+permission.

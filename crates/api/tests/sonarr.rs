@@ -1596,6 +1596,7 @@ async fn mount_tmdb_show(server: &MockServer) {
         ("/3/tv/1001/season/1", TMDB_TV_1001_SEASON_1),
         ("/3/tv/1001/season/2", TMDB_TV_1001_SEASON_2),
         ("/3/find/9999", TMDB_FIND_EMPTY),
+        ("/3/find/tt1000001", TMDB_FIND_TV),
     ] {
         Mock::given(method("GET"))
             .and(path(route))
@@ -1655,6 +1656,45 @@ async fn series_lookup_by_tvdb_and_title_uses_provider_and_library() {
     assert_eq!(missing.status, StatusCode::OK, "{}", missing.body);
     assert_eq!(missing.body, json!([]));
 
+    // `tmdb:` resolves through provider details, like the native shows
+    // lookup, and carries the external ids and seasons.
+    let by_tmdb = app
+        .send(
+            req(Method::GET, "/sonarr/api/v3/series/lookup?term=tmdb:1001")
+                .header("X-Api-Key", &key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(by_tmdb.status, StatusCode::OK, "{}", by_tmdb.body);
+    let found: Vec<SeriesResource> = serde_json::from_value(by_tmdb.body).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, 0);
+    assert_eq!(found[0].tvdb_id, 2001);
+    assert_eq!(found[0].tmdb_id, 1001);
+    assert_eq!(found[0].imdb_id, "tt1000001");
+    assert_eq!(found[0].seasons.len(), 2);
+
+    // `imdb:` resolves through the provider find endpoint and records the
+    // IMDb id the summary itself does not carry.
+    let by_imdb = app
+        .send(
+            req(
+                Method::GET,
+                "/sonarr/api/v3/series/lookup?term=imdb:tt1000001",
+            )
+            .header("X-Api-Key", &key)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(by_imdb.status, StatusCode::OK, "{}", by_imdb.body);
+    let found: Vec<SeriesResource> = serde_json::from_value(by_imdb.body).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, 0);
+    assert_eq!(found[0].tmdb_id, 1001);
+    assert_eq!(found[0].imdb_id, "tt1000001");
+
     // Title search maps provider summaries; a library show with the same
     // TMDB id is returned as the library resource in its place.
     let tv_dir = tempfile::tempdir().unwrap();
@@ -1698,12 +1738,13 @@ async fn series_lookup_by_tvdb_and_title_uses_provider_and_library() {
     assert_eq!(found[1].id, 0);
     assert_eq!(found[1].tmdb_id, 1002);
 
-    // Malformed or missing terms are validation errors on `term`; a `tmdb:`
-    // term is out of scope for Sonarr (Seerr uses `tvdb:` and titles).
+    // Malformed or missing terms are validation errors on `term`.
     for uri in [
         "/sonarr/api/v3/series/lookup",
         "/sonarr/api/v3/series/lookup?term=",
         "/sonarr/api/v3/series/lookup?term=tvdb:abc",
+        "/sonarr/api/v3/series/lookup?term=tmdb:abc",
+        "/sonarr/api/v3/series/lookup?term=imdb:abc",
     ] {
         let bad = app
             .send(
@@ -1716,7 +1757,10 @@ async fn series_lookup_by_tvdb_and_title_uses_provider_and_library() {
         assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{uri}");
         assert_eq!(bad.body[0]["propertyName"], "term", "{uri}");
     }
-    let unsupported = app
+
+    // Once the show is in the library, `tmdb:` returns the library resource
+    // without asking the provider.
+    let library_tmdb = app
         .send(
             req(Method::GET, "/sonarr/api/v3/series/lookup?term=tmdb:1001")
                 .header("X-Api-Key", &key)
@@ -1724,7 +1768,11 @@ async fn series_lookup_by_tvdb_and_title_uses_provider_and_library() {
                 .unwrap(),
         )
         .await;
-    assert_eq!(unsupported.status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(library_tmdb.status, StatusCode::OK, "{}", library_tmdb.body);
+    let found: Vec<SeriesResource> = serde_json::from_value(library_tmdb.body).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, library_id);
+    assert_eq!(found[0].title, "Library Test Show");
 }
 
 #[tokio::test]

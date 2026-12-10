@@ -434,3 +434,33 @@ async fn other_users_keys_need_apikeys_manage() {
         StatusCode::UNAUTHORIZED
     );
 }
+
+#[tokio::test]
+async fn a_key_mutation_ignores_origin_but_a_cookie_mutation_does_not() {
+    let app = App::new().await;
+    let (_, cookie, _) = app.member("origin@example.com", &["library:edit"]).await;
+    let (key, _) = app.key(&cookie, &["library:edit"]).await;
+
+    // API-key requests present no cookie, so a foreign Origin is irrelevant.
+    let by_key = Request::post("/api/v1/test/write")
+        .header(header::HOST, HOST)
+        .header("X-Api-Key", &key)
+        .header(header::ORIGIN, "https://evil.example.com")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.router.clone().oneshot(by_key).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // The same request with the session cookie is refused by the Origin check.
+    let by_cookie = Request::post("/api/v1/test/write")
+        .header(header::HOST, HOST)
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, "https://evil.example.com")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.router.clone().oneshot(by_cookie).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["code"], "invalid_origin");
+}

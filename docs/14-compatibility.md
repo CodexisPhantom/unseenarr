@@ -96,6 +96,15 @@ bodies (`application/json`): `401` returns `{ "error": "Unauthorized" }`,
 `403` returns `{ "message": "Forbidden", "description": ..., "requiredPermission": ... }`,
 `404` returns `{ "message": "NotFound" }`, and `400` validation errors return
 an array of `{ propertyName, errorMessage, attemptedValue, severity, errorCode }`.
+That includes request bodies that fail to parse (malformed JSON, a wrong field
+type, an unknown enum value such as a bad `minimumAvailability`): they return a
+one-element array whose `propertyName` is the failing field path where the
+parser reports one (empty for a whole-body failure, for example when the body
+is not JSON at all), whose `attemptedValue` is the JSON value at that path when
+the body is readable JSON, and whose `errorCode` is `JsonParseValidator`. A
+native validation problem without an `errors[]` list (the Recyclarr custom
+format and quality profile writes) is mapped the same way, with the native
+problem code as `errorCode`.
 
 V1 client: Seerr. Endpoint list taken from Seerr's source,
 `seerr-team/seerr` branch `develop` at commit `fc53b3d` (2026-11-15):
@@ -116,7 +125,7 @@ V1 client: Seerr. Endpoint list taken from Seerr's source,
 | `POST /movie` | V1 | Seerr request | `library:add` |
 | `PUT /movie` | V1 | Seerr re-monitor | `library:edit` |
 | `DELETE /movie/{id}` | V1 | Seerr remove | `library:delete` |
-| `POST /command` (`MoviesSearch`) | Next wave (still `501`) | Seerr | `search:run` |
+| `POST /command` (`MoviesSearch`) | V1 | Seerr | `search:run` |
 | `POST /command` (`RefreshMonitoredDownloads`) | V1 | Seerr download tracker | `queue:read` |
 | `GET /queue` | V1 | Seerr download tracker | `queue:read` |
 | `GET /health`, `/diskspace`, `/calendar`, `/wanted/missing` | Later | Homarr, Homepage | to define |
@@ -129,6 +138,47 @@ V1 client: Seerr. Endpoint list taken from Seerr's source,
 `search:run`. Decided: the add succeeds and the search is skipped with one
 `warn` log line when the key lacks `search:run` (one route, one permission;
 the search is a side effect, not the operation, verified in M6).
+
+The native request flow (ADR 0013, #139) does not change this table. Seerr
+approves in Seerr and then posts the approved title; Unseenarr adds it
+directly under the key's `library:add`. No compat endpoint creates a native
+request, and a key with `requests:create` but without `library:add` gets 403
+here and creates nothing (#398 pins both). The bypass is the design: the
+compat caller acts for Seerr's own approval, with a dedicated, revocable key
+whose permission subset the Owner chose. Owners who want every add approved
+inside Unseenarr must not give a long-lived key `library:add` — Seerr then
+cannot add at all. The alternative, returning a pending request where Seerr
+expects a movie resource, would break its availability sync.
+
+`POST /command` is the one multi-permission route: the route gate accepts
+`search:run` or `queue:read`, and the handler enforces the permission for the
+command name (`search:run` for `MoviesSearch`, `queue:read` for
+`RefreshMonitoredDownloads`), returning `403` naming the missing permission.
+Any other command name returns `501` JSON. A handled command returns `201`
+with a queued `CommandResource` whose `id` is `0` (there is no command store
+and no `GET /command/{id}` polling); the work runs in a spawned task, as
+search-on-add does. `MoviesSearch` searches each id in `movieIds` in order;
+an unknown id, or one outside the key's libraries, is skipped with a `warn`
+log line. `RefreshMonitoredDownloads` polls the download clients once.
+
+`GET /queue` returns one page (`page`, `pageSize`, `sortKey`,
+`sortDirection`; defaults page 1, size 10) of active downloads with live
+client progress, newest grab first unless sorted. `sizeleft` follows the
+live progress and `timeleft` is the client's ETA. Stored states map as
+follows:
+
+| Stored state | `status` | `trackedDownloadStatus` | `trackedDownloadState` |
+|---|---|---|---|
+| `queued` | `queued` | `ok` | `downloading` |
+| `downloading` | `downloading` | `ok` | `downloading` |
+| `paused` | `paused` | `ok` | `downloading` |
+| `completed` | `completed` | `ok` | `importPending` |
+| `importing` | `completed` | `ok` | `importing` |
+| `importFailed` | `failed` | `error` | `importBlocked` |
+
+`customFormatScore` is the stored score; `customFormats` is empty (matched
+formats are not recomputed for downloads). Final states (`imported`,
+`failed`, `removed`) are not listed, as in the native queue.
 
 ### Sonarr endpoints (M8)
 
@@ -146,28 +196,32 @@ Every call Seerr makes to Sonarr is in the table. Paths shared with Radarr
 | `GET /tag` | M8 | Seerr | `library:read` |
 | `POST /tag` | M8 | Seerr (tag per requester) | `library:edit` |
 | `PUT /tag/{id}` | M8 | Seerr | `library:edit` |
-| `GET /queue?includeEpisode=true` | M8 | Seerr download tracker | `queue:read` |
-| `POST /command` (`RefreshMonitoredDownloads`) | M8 | Seerr download tracker | `queue:read` |
+| `GET /queue?includeEpisode=true` | Not implemented (501, #79) | Seerr download tracker | `queue:read` |
+| `POST /command` (`RefreshMonitoredDownloads`) | Not implemented (501, #79) | Seerr download tracker | `queue:read` |
 | `GET /series` | M8 | Seerr library scan | `library:read` |
 | `GET /series?tvdbId=` | M8 | Seerr | `library:read` |
 | `GET /series/{id}` | M8 | Seerr availability sync | `library:read` |
 | `GET /series/lookup?term=tvdb:{id}` | M8 | Seerr, before every add | `library:read` |
 | `GET /series/lookup?term=<title>` | M8 | Seerr | `library:read` |
+| `GET /series/lookup?term=tmdb:{id}`, `?term=imdb:{id}` | M8 | Same providers as the native shows lookup | `library:read` |
 | `POST /series` | M8 | Seerr request | `library:add` |
 | `PUT /series` | M8 | Seerr, request for a series already in the library | `library:edit` |
 | `DELETE /series/{id}?deleteFiles=true&addImportExclusion=false` | M8 | Seerr remove | `library:delete` |
 | `GET /episode?seriesId=` | M8 | Seerr, after a series update | `library:read` |
 | `PUT /episode/monitor` | M8 | Seerr, re-monitor requested seasons | `library:edit` |
-| `POST /command` (`MissingEpisodeSearch`, `seriesId`) | M8 | Seerr | `search:run` |
+| `POST /command` (`MissingEpisodeSearch`, `seriesId`) | Not implemented (501, #79) | Seerr | `search:run` |
 | `GET /languageprofile` | Stub | Seerr settings page | `profiles:read` |
 
 Notes:
 
 - Seerr asks for `/qualityProfile` with that capitalisation. Paths are
   case-insensitive here, so one route serves it.
-- `GET /series/lookup` accepts `tvdb:{id}` and plain titles (Seerr's two
-  forms). `tmdb:{id}` and `imdb:{id}` terms return `501` Not Implemented;
-  an empty or malformed term returns a `400` validation array on `term`.
+- `GET /series/lookup` accepts `tvdb:{id}`, plain titles (Seerr's two
+  forms), and `tmdb:{id}` and `imdb:{id}`, resolved through the same ordered
+  metadata providers as the native `GET /api/v1/shows/lookup`; a series
+  already in the visible library is returned as its library resource, other
+  results carry `id` 0. An empty or malformed term returns a `400`
+  validation array on `term`.
 - `POST /series` with `addOptions.searchForMissingEpisodes = true` also needs
   `search:run`. Same decided answer as `POST /movie` above: the add succeeds
   and the search is skipped with a `warn` log line.
@@ -194,8 +248,7 @@ Notes:
   `400` validation array (`SeriesExistsValidator`).
 - `POST /series` with `addOptions.searchForMissingEpisodes = true`: the add
   succeeds and the search is skipped with a `warn` log line, both when the
-  key lacks `search:run` and (until the compat command work, #79) when it
-  has it. `DELETE /series/{id}` accepts and ignores `addImportExclusion`;
+  key lacks `search:run` and while the Sonarr compat command is unimplemented. `DELETE /series/{id}` accepts and ignores `addImportExclusion`;
   with `deleteFiles=true` the library record is removed first and the show
   folder discarded after it (compat handler only; the native shows delete
   discards first and is unchanged), so a failed discard leaves an orphan
@@ -317,7 +370,7 @@ Notes:
 - Custom format specifications keep their Radarr metadata (through the native `extra` fields). A specification that cannot be parsed is returned with its readable name, implementation, negate, required and field name/value pairs instead of being dropped.
 - Quality profile `formatItems` lists every custom format with this profile's score (zero when unassigned). `items` keep Radarr's order and quality ids; the member `allowed` flags of a group collapse to the group's flag because Unseenarr stores one flag per group.
 - Quality definitions use Radarr's top-level id and weight = position + 1; `quality.id` is Radarr's quality id. Sizes are MB per minute of runtime; `null` means no limit or no preference.
-- A movie file's `customFormats` are the formats that match its file name and metadata and `customFormatScore` is their sum in the movie's primary profile. The queue resource carries custom format data but the compat `/queue` route is not implemented yet.
+- A movie file's `customFormats` are the formats that match its file name and metadata and `customFormatScore` is their sum in the movie's primary profile. A queue record carries only the download's stored `customFormatScore`; its `customFormats` list is empty.
 - A real Recyclarr run was not possible here (no .NET SDK; Docker exists but no live server and config to point it at). Idempotence is covered by `recyclarr_sync_sequence_is_idempotent` in `crates/api/tests/radarr_recyclarr.rs`, which replays the request sequence twice and asserts the second pass writes nothing.
 
 ## Field mapping: Radarr MovieResource
@@ -396,16 +449,19 @@ are written with their M6 issues.
   primary one.
 - Custom formats are exposed through the Recyclarr compat endpoints (M11); movie
   resources still show no custom formats, only movie files do.
-- `POST /command` (`MoviesSearch`) returns `501` until the next wave; a
-  completed download tracked by Seerr is picked up by its download tracker
-  (`RefreshMonitoredDownloads`, `GET /queue`) instead.
-- Commands other than the two listed return 501.
-- The compat `/queue` route is not implemented; the queue resource mapping
-  carries custom format data for when it is.
+- Commands other than `MoviesSearch` and `RefreshMonitoredDownloads` return
+  501. Command resources carry `id: 0` and no `GET /command/{id}` polling;
+  Seerr follows progress through `GET /queue` instead.
+- Queue deletes are not implemented (out of scope for #79); downloads are
+  removed through Unseenarr's own queue.
 - `PUT /movie` ignores `rootFolderPath`: the root folder is set once at add
   time (V1 limitation).
 - A duplicate `POST /movie` (TMDB id already in the library) returns a `400`
   Radarr validation array (`MovieExistsValidator`), not a `409`.
+- Compat adds bypass the native request flow (ADR 0013): a key holding
+  `library:add` adds directly, as Seerr needs. Native requests live only on
+  `/api/v1/requests`; a title added through the compat API fulfils a pending
+  native request for it instead of duplicating the title.
 
 ## Decisions (2026-11-15)
 
@@ -427,7 +483,7 @@ Source: `seerr-team/seerr` at `fc53b3d`, `server/api/servarr/base.ts` and
   `addOptions.searchForMovie`.
 - A movie with `hasFile == true` is never written to.
 - A monitored movie without a file is never written to either; Seerr sends a
-  separate `MoviesSearch` command instead (`POST /command`, next wave).
+  separate `MoviesSearch` command instead (`POST /command`).
 - An unmonitored movie is re-monitored with `PUT /movie` carrying the whole
   resource (no `/{id}`): `monitored`, `tags` as the union of both sides, and
   `addOptions`. The compat `PUT` accepts the whole resource and applies

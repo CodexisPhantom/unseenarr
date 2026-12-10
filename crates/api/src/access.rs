@@ -7,8 +7,8 @@ use std::ops::Deref;
 
 use axum::Router;
 use axum::extract::{FromRequestParts, Query, Request, State};
-use axum::http::Method;
 use axum::http::request::Parts;
+use axum::http::{Method, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::MethodRouter;
@@ -358,12 +358,76 @@ async fn enforce(
         Ok(caller) => caller,
         Err(problem) => return problem.into_response(),
     };
+    if origin_mismatch(&parts, &caller, state.base_origin.as_deref()) {
+        let mut problem = Problem::refused("invalid_origin", "Invalid origin");
+        problem.detail = Some("request Origin does not match the expected origin".to_owned());
+        return problem.into_response();
+    }
     if let Access::Permission(permission) = access
         && !caller.has(permission)
     {
         return Problem::forbidden(permission).into_response();
     }
     next.run(Request::from_parts(parts, body)).await
+}
+
+/// CSRF guard for `/api/v1` (docs/11-security.md): `true` when a
+/// cookie-authenticated, state-changing request carries an `Origin` that does
+/// not match the expected origin.
+///
+/// Exempt: safe methods (GET/HEAD/OPTIONS), API-key callers (no cookie is
+/// presented, so there is nothing to forge), and requests with no `Origin`
+/// header (non-browser clients; browsers always send `Origin` on
+/// state-changing requests). A present but malformed `Origin`, or one that
+/// cannot be compared because no expected origin is derivable, counts as a
+/// mismatch. The expected origin is the configured base origin when
+/// `UNSEENARR_BASE_URL` parses, otherwise the request authority: the `Host`
+/// header, falling back to the request URI authority.
+fn origin_mismatch(parts: &Parts, caller: &Caller, base_origin: Option<&str>) -> bool {
+    if caller.api_key().is_some()
+        || matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS)
+    {
+        return false;
+    }
+    let Some(origin) = parts.headers.get(header::ORIGIN) else {
+        return false;
+    };
+    let Some(origin) = origin.to_str().ok().and_then(parse_origin) else {
+        return true;
+    };
+    if let Some(expected) = base_origin {
+        return parse_origin(expected).map(|expected| expected.origin()) != Some(origin.origin());
+    }
+    let Some(host) = request_host(parts) else {
+        return true;
+    };
+    parse_origin(&format!("{}://{host}", origin.scheme())).map(|expected| expected.origin())
+        != Some(origin.origin())
+}
+
+/// Parses an `Origin` header value: a bare http(s) origin, nothing else.
+fn parse_origin(value: &str) -> Option<url::Url> {
+    let url = url::Url::parse(value.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+    {
+        return None;
+    }
+    Some(url)
+}
+
+fn request_host(parts: &Parts) -> Option<&str> {
+    parts
+        .headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+        .or_else(|| parts.uri.authority().map(|authority| authority.as_str()))
 }
 
 /// One registered HTTP operation and its declared access rule.
@@ -701,6 +765,8 @@ fn openapi_path_item_operations(item: &PathItem) -> Vec<(String, &Operation)> {
 
 #[cfg(test)]
 mod tests {
+    use axum::body::Body;
+    use axum::http::Request;
     use axum::routing::get;
     use utoipa_axum::routes;
 
@@ -885,5 +951,193 @@ mod tests {
         let errors = router.verify().unwrap_err();
         assert!(errors.iter().any(|error| error.starts_with("QUERY ")));
         assert!(errors.iter().any(|error| error.starts_with("MKCOL ")));
+    }
+
+    fn parts(method: Method, headers: &[(&str, &str)]) -> Parts {
+        let mut builder = Request::builder().method(method).uri("/api/v1/test/items");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        builder.body(Body::empty()).unwrap().into_parts().0
+    }
+
+    fn caller(api_key: Option<i32>) -> Caller {
+        Caller {
+            user_id: "user-1".to_owned(),
+            permissions: EffectivePermissions::new(true, Vec::<&str>::new()),
+            session_id: api_key.is_none().then(|| "session-1".to_owned()),
+            api_key,
+        }
+    }
+
+    #[test]
+    fn origin_check_uses_the_configured_base_origin() {
+        let expected = Some("https://unseenarr.example.com");
+        let cookie = caller(None);
+        // The Host matches neither case below: only the configured origin counts.
+        assert!(!origin_mismatch(
+            &parts(
+                Method::POST,
+                &[
+                    ("host", "unseenarr.test"),
+                    ("origin", "https://unseenarr.example.com"),
+                ],
+            ),
+            &cookie,
+            expected,
+        ));
+        // A default port written out still matches.
+        assert!(!origin_mismatch(
+            &parts(
+                Method::POST,
+                &[
+                    ("host", "unseenarr.test"),
+                    ("origin", "https://unseenarr.example.com:443"),
+                ],
+            ),
+            &cookie,
+            expected,
+        ));
+        assert!(origin_mismatch(
+            &parts(
+                Method::POST,
+                &[
+                    ("host", "unseenarr.test"),
+                    ("origin", "https://evil.example.com"),
+                ],
+            ),
+            &cookie,
+            expected,
+        ));
+        // Same-site subdomain, and an origin matching only the Host, are refused.
+        assert!(origin_mismatch(
+            &parts(
+                Method::POST,
+                &[
+                    ("host", "unseenarr.test"),
+                    ("origin", "https://app.unseenarr.example.com"),
+                ],
+            ),
+            &cookie,
+            expected,
+        ));
+        assert!(origin_mismatch(
+            &parts(
+                Method::POST,
+                &[
+                    ("host", "unseenarr.test"),
+                    ("origin", "http://unseenarr.test")
+                ],
+            ),
+            &cookie,
+            expected,
+        ));
+    }
+
+    #[test]
+    fn origin_check_without_base_origin_compares_with_the_host() {
+        let cookie = caller(None);
+        assert!(!origin_mismatch(
+            &parts(
+                Method::POST,
+                &[
+                    ("host", "unseenarr.test"),
+                    ("origin", "http://unseenarr.test")
+                ],
+            ),
+            &cookie,
+            None,
+        ));
+        assert!(origin_mismatch(
+            &parts(
+                Method::POST,
+                &[
+                    ("host", "unseenarr.test"),
+                    ("origin", "https://evil.example.com")
+                ],
+            ),
+            &cookie,
+            None,
+        ));
+        // A subdomain is a different origin even when the host suffix matches.
+        assert!(origin_mismatch(
+            &parts(
+                Method::POST,
+                &[
+                    ("host", "unseenarr.test"),
+                    ("origin", "http://sub.unseenarr.test"),
+                ],
+            ),
+            &cookie,
+            None,
+        ));
+        assert!(origin_mismatch(
+            &parts(
+                Method::POST,
+                &[
+                    ("host", "unseenarr.test:8080"),
+                    ("origin", "http://unseenarr.test"),
+                ],
+            ),
+            &cookie,
+            None,
+        ));
+        // No Host to compare against: a present Origin cannot match.
+        assert!(origin_mismatch(
+            &parts(Method::POST, &[("origin", "http://unseenarr.test")]),
+            &cookie,
+            None,
+        ));
+    }
+
+    #[test]
+    fn origin_check_exempts_safe_methods_absent_origin_and_api_keys() {
+        let expected = Some("https://unseenarr.example.com");
+        let foreign = [("origin", "https://evil.example.com")];
+        assert!(!origin_mismatch(
+            &parts(Method::GET, &foreign),
+            &caller(None),
+            expected,
+        ));
+        assert!(!origin_mismatch(
+            &parts(Method::HEAD, &foreign),
+            &caller(None),
+            expected,
+        ));
+        assert!(!origin_mismatch(
+            &parts(Method::POST, &[]),
+            &caller(None),
+            expected,
+        ));
+        assert!(!origin_mismatch(
+            &parts(Method::POST, &foreign),
+            &caller(Some(7)),
+            expected,
+        ));
+        assert!(origin_mismatch(
+            &parts(Method::DELETE, &foreign),
+            &caller(None),
+            expected,
+        ));
+    }
+
+    #[test]
+    fn origin_check_rejects_malformed_origin_values() {
+        let expected = Some("https://unseenarr.example.com");
+        for origin in [
+            "null",
+            "https://unseenarr.example.com/path",
+            "https://user@unseenarr.example.com",
+            "not a url",
+        ] {
+            assert!(
+                origin_mismatch(
+                    &parts(Method::POST, &[("origin", origin)]),
+                    &caller(None),
+                    expected,
+                ),
+                "{origin}"
+            );
+        }
     }
 }

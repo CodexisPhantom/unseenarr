@@ -236,11 +236,24 @@ async fn missing_fails_on_the_second_poll() {
     let (state, error, _) = app.state_of(id).await;
     assert_eq!(state, "queued");
     assert_eq!(error, None);
+    // Not lost yet, so not blocklisted yet.
+    assert!(
+        db::downloads::list_blocklist_for_movie(&app.state.db, movie_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     poller.poll(&app.state, 2000, 2).await.unwrap();
     let (state, error, _) = app.state_of(id).await;
     assert_eq!(state, "failed");
     assert!(error.unwrap().contains("no longer"));
+    // Lost from the client blocklists the release.
+    let blocked = db::downloads::list_blocklist_for_movie(&app.state.db, movie_id)
+        .await
+        .unwrap();
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0].release_title, "The.Matrix.1999.1080p.BluRay");
 }
 
 #[tokio::test]
@@ -313,6 +326,13 @@ async fn stalled_download_fails_past_the_limit() {
     let (state, error, _) = app.state_of(id).await;
     assert_eq!(state, "failed");
     assert!(error.unwrap().contains("no progress"));
+    // Stalled blocklists the release.
+    let blocked = db::downloads::list_blocklist_for_movie(&app.state.db, movie_id)
+        .await
+        .unwrap();
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0].release_title, "The.Matrix.1999.1080p.BluRay");
+    assert!(blocked[0].reason.contains("no progress"));
 }
 
 #[tokio::test]
@@ -378,6 +398,13 @@ async fn errored_torrent_fails() {
     let (state, error, _) = app.state_of(id).await;
     assert_eq!(state, "failed");
     assert!(error.unwrap().contains("qBittorrent"));
+    // A client error blocklists the release.
+    let blocked = db::downloads::list_blocklist_for_movie(&app.state.db, movie_id)
+        .await
+        .unwrap();
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0].release_title, "The.Matrix.1999.1080p.BluRay");
+    assert!(blocked[0].reason.contains("qBittorrent"));
 }
 
 #[tokio::test]

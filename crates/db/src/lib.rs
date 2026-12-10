@@ -536,6 +536,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn migrates_on_top_of_m26_and_collapses_blocklist_variants_onto_the_normalized_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        migration::Migrator::up(&db, Some(26)).await.unwrap();
+        let backend = db.get_database_backend();
+        db.execute_raw(Statement::from_string(
+            backend,
+            "INSERT INTO root_folders (path, created_at) VALUES ('/movies', '2026-01-01T00:00:00.000Z'); \
+             INSERT INTO movies (tmdb_id, title, sort_title, year, status, root_folder_id, folder_name, monitored, minimum_availability, added_at, updated_at) \
+             SELECT 603, 'The Matrix', 'matrix', 1999, 'released', id, 'The Matrix (1999)', 1, 'released', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z' FROM root_folders WHERE path = '/movies'; \
+             INSERT INTO blocklist (movie_id, release_title, reason, created_at) \
+             SELECT id, 'The.Matrix.1999.1080p.BluRay', 'stalled', '2026-01-01T00:00:00.000Z' FROM movies WHERE tmdb_id = 603; \
+             INSERT INTO blocklist (movie_id, release_title, reason, created_at) \
+             SELECT id, 'THE_MATRIX_1999_1080p_BluRay', 'lost', '2026-01-02T00:00:00.000Z' FROM movies WHERE tmdb_id = 603; \
+             INSERT INTO blocklist (movie_id, release_title, reason, created_at) \
+             SELECT id, 'The.Matrix.1999.720p.BluRay', 'stalled', '2026-01-03T00:00:00.000Z' FROM movies WHERE tmdb_id = 603;"
+                .to_owned(),
+        ))
+        .await
+        .unwrap();
+        db.close().await.unwrap();
+
+        // Reopening runs the remaining migrations, including m0027.
+        let db = connect(dir.path()).await.unwrap();
+        let blocked = downloads::list_blocklist(&db).await.unwrap();
+        // The 1080p variant pair collapses onto the lowest id, keeping the
+        // first seen original title; the 720p release is untouched.
+        assert_eq!(blocked.len(), 2);
+        let first = blocked
+            .iter()
+            .find(|row| row.reason == "stalled" && row.release_title.contains("1080p"))
+            .expect("the collapsed 1080p entry");
+        assert_eq!(first.release_title, "The.Matrix.1999.1080p.BluRay");
+        assert_eq!(
+            first.release_title_normalized,
+            "the matrix 1999 1080p bluray"
+        );
+    }
+
+    #[tokio::test]
     async fn the_prowlarr_rebuild_keeps_import_source_order_options_and_map() {
         let dir = tempfile::tempdir().unwrap();
         let db = open(dir.path()).await.unwrap();
