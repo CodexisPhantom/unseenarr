@@ -1964,20 +1964,26 @@ async fn put_series_applies_monitored_and_seasons_and_ignores_the_rest() {
     assert!(!episodes[0].monitored);
     assert!(episodes[1].monitored);
 
-    // An unknown season is a 404 before any write: monitored stays false.
+    // An unknown season is a 400 on `seasons` before any write: neither the
+    // show patch nor the valid season ahead of it in the list is applied.
     let bad_season = app
         .send(json_req(
             Method::PUT,
             "/sonarr/api/v3/series",
             &key,
-            json!({ "id": show_id, "monitored": true, "seasons": [{ "seasonNumber": 99, "monitored": true }] }),
+            json!({ "id": show_id, "monitored": true, "seasons": [{ "seasonNumber": 1, "monitored": true }, { "seasonNumber": 99, "monitored": true }] }),
         ))
         .await;
     assert_eq!(
         bad_season.status,
-        StatusCode::NOT_FOUND,
+        StatusCode::BAD_REQUEST,
         "{}",
         bad_season.body
+    );
+    assert_eq!(bad_season.body[0]["propertyName"], "seasons");
+    assert_eq!(
+        bad_season.body[0]["errorMessage"],
+        "must be season numbers of the series"
     );
     assert!(
         !db::shows::find(&app.state.db, show_id)
@@ -1986,6 +1992,11 @@ async fn put_series_applies_monitored_and_seasons_and_ignores_the_rest() {
             .unwrap()
             .monitored
     );
+    let episodes = db::shows::episodes_of(&app.state.db, show_id)
+        .await
+        .unwrap();
+    assert!(!episodes[0].monitored);
+    assert!(episodes[1].monitored);
 
     let missing_id = app
         .send(json_req(
@@ -2198,4 +2209,61 @@ async fn series_writes_honour_library_scope() {
         ))
         .await;
     assert_eq!(allowed_put.status, StatusCode::OK, "{}", allowed_put.body);
+}
+
+#[tokio::test]
+async fn delete_series_with_files_succeeds_when_folder_discard_fails() {
+    let app = App::new().await;
+    let key = app.create_key(&app.owner, &["library:delete"]).await;
+    let tv_dir = tempfile::tempdir().unwrap();
+    let root_path = tv_dir.path().to_string_lossy().into_owned();
+    let root = db::root_folders::create(&app.state.db, root_path.clone())
+        .await
+        .unwrap();
+    let show_id = add_show(&app, root.id, 81189, "Breaking Bad").await;
+    let show_dir = tv_dir.path().join("Breaking Bad");
+    std::fs::create_dir_all(&show_dir).unwrap();
+    std::fs::write(show_dir.join("ep.mkv"), b"video").unwrap();
+
+    // Force the discard to fail: a recycle bin path overlapping the root
+    // folder is refused by `recycle_bin::discard`.
+    db::settings::set_string(&app.state.db, "recycle_bin.path", &root_path)
+        .await
+        .unwrap();
+
+    let capture = CaptureLayer::default();
+    let subscriber = tracing_subscriber::registry().with(capture.clone());
+    let reply = app
+        .send(
+            req(
+                Method::DELETE,
+                &format!("/sonarr/api/v3/series/{show_id}?deleteFiles=true"),
+            )
+            .header("X-Api-Key", &key)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .with_subscriber(subscriber)
+        .await;
+    // The record is removed first, so the removal still succeeds; the
+    // folder is left behind as an orphan and the failure is logged.
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+    assert!(
+        db::shows::find(&app.state.db, show_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(show_dir.exists());
+    let errors = capture.events.lock().unwrap();
+    assert!(
+        errors.iter().any(|event| {
+            event.level == tracing::Level::ERROR
+                && event
+                    .fields
+                    .get("path")
+                    .is_some_and(|path| path.contains("Breaking Bad"))
+        }),
+        "expected an error log naming the orphan folder: {errors:?}"
+    );
 }

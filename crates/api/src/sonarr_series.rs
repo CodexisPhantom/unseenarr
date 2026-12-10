@@ -674,7 +674,17 @@ pub async fn create_series(
         None => "all".to_owned(),
     };
     let folder_name = unseenarr_core::naming::movie_folder_name(&metadata.title, metadata.year);
-    let created = db::shows::create(
+    // The season overrides ride in the create transaction: the show, its
+    // seasons and its episodes are stored together or not at all.
+    let season_flags: Vec<(i32, bool)> = if apply_seasons {
+        add.seasons
+            .iter()
+            .map(|season| (season.season_number, season.monitored))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let created = db::shows::create_with_season_flags(
         &state.db,
         db::shows::NewShow {
             metadata,
@@ -685,6 +695,7 @@ pub async fn create_series(
             monitor_new_items: add.monitor_new_items.wire().to_owned(),
             monitor_option,
         },
+        &season_flags,
     )
     .await
     .map_err(|error| match error {
@@ -696,18 +707,6 @@ pub async fn create_series(
             CompatError::internal()
         }
     })?;
-    if apply_seasons {
-        for season in &add.seasons {
-            db::shows::set_season_monitored(
-                &state.db,
-                created.id,
-                season.season_number,
-                season.monitored,
-            )
-            .await
-            .map_err(db_failed)?;
-        }
-    }
 
     let event = Event::new("show.created").target("show", created.id).data(
         json!({ "title": created.title, "tmdbId": created.tmdb_id, "tvdbId": created.tvdb_id }),
@@ -772,12 +771,26 @@ pub async fn update_series(
             .iter()
             .any(|season| !known.contains(&season.season_number))
         {
-            return Err(CompatError::not_found());
+            return Err(CompatError::validation(
+                "seasons",
+                "must be season numbers of the series",
+            ));
         }
     }
     let before_monitored = show.monitored;
     let before_monitor_new_items = show.monitor_new_items.clone();
-    let updated = db::shows::update(
+    // Show patch and season flags share one transaction: a failure midway
+    // (for example a season deleted since the check above) rolls both
+    // back, leaving the stored series unchanged.
+    let has_seasons = update.seasons.is_some();
+    let season_flags: Vec<(i32, bool)> = update
+        .seasons
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|season| (season.season_number, season.monitored))
+        .collect();
+    let updated = db::shows::update_with_seasons(
         &state.db,
         update.id,
         db::shows::Patch {
@@ -786,9 +799,13 @@ pub async fn update_series(
                 .monitor_new_items
                 .map(|value| value.wire().to_owned()),
         },
+        &season_flags,
     )
     .await
     .map_err(|error| match error {
+        db::shows::ShowError::NotFound if has_seasons => {
+            CompatError::validation("seasons", "must be season numbers of the series")
+        }
         db::shows::ShowError::NotFound => CompatError::not_found(),
         db::shows::ShowError::Db(error) => db_failed(error),
         other => {
@@ -799,18 +816,6 @@ pub async fn update_series(
             CompatError::internal()
         }
     })?;
-    if let Some(seasons) = &update.seasons {
-        for season in seasons {
-            db::shows::set_season_monitored(
-                &state.db,
-                update.id,
-                season.season_number,
-                season.monitored,
-            )
-            .await
-            .map_err(db_failed)?;
-        }
-    }
     let event = Event::new("show.updated").target("show", update.id).data(
         Changes::new()
             .field("monitored", before_monitored, updated.monitored)
@@ -836,9 +841,12 @@ pub(crate) struct DeleteSeriesQuery {
 
 /// `DELETE /sonarr/api/v3/series/{id}` (`library:delete`).
 /// `addImportExclusion` is accepted and ignored (V1 has no import
-/// exclusions). With `deleteFiles=true` the show folder is discarded first,
-/// mirroring the native shows delete; a failed discard leaves the show in
-/// the library so the request can be retried.
+/// exclusions). With `deleteFiles=true` the library record goes first and
+/// the folder is discarded after it (mirroring the Radarr compat delete):
+/// a failed discard leaves an orphan folder on disk, logged with its path,
+/// and the removal still reports success — an orphan folder is recoverable,
+/// a library entry pointing at deleted files is not. Only this compat
+/// handler does it in that order; the native shows delete is unchanged.
 pub async fn delete_series(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
@@ -865,7 +873,8 @@ pub async fn delete_series(
     .await?;
     let _ = params.add_import_exclusion;
     let delete_files = params.delete_files.unwrap_or(false);
-    if delete_files {
+    // Resolve the folder before any change, so a bad path changes nothing.
+    let dir = if delete_files {
         let root = db::root_folders::find(&state.db, show.root_folder_id)
             .await
             .map_err(db_failed)?
@@ -874,17 +883,18 @@ pub async fn delete_series(
                 CompatError::internal()
             })?
             .path;
-        let dir = crate::movies::movie_dir(&root, &show.folder_name).ok_or_else(|| {
-            tracing::error!("sonarr compat series delete: unsafe folder name");
-            CompatError::internal()
-        })?;
-        crate::recycle_bin::discard(&state, dir, &show.folder_name)
-            .await
-            .map_err(|error| {
-                tracing::error!(series_id = id, %error, "sonarr compat series delete: folder discard failed");
+        Some(
+            crate::movies::movie_dir(&root, &show.folder_name).ok_or_else(|| {
+                tracing::error!("sonarr compat series delete: unsafe folder name");
                 CompatError::internal()
-            })?;
-    }
+            })?,
+        )
+    } else {
+        None
+    };
+    // The library record goes first: if discarding the folder afterwards
+    // fails, only an orphan folder is left behind (logged with its path),
+    // while the series is gone either way.
     db::shows::delete(&state.db, id)
         .await
         .map_err(|error| match error {
@@ -898,6 +908,17 @@ pub async fn delete_series(
                 CompatError::internal()
             }
         })?;
+    if let Some(dir) = dir {
+        let path = dir.display().to_string();
+        if let Err(error) = crate::recycle_bin::discard(&state, dir, &show.folder_name).await {
+            tracing::error!(
+                series_id = id,
+                path,
+                %error,
+                "sonarr compat series delete: series deleted, folder left behind"
+            );
+        }
+    }
     let event = Event::new("show.deleted")
         .target("show", id)
         .data(json!({ "title": show.title, "deleteFiles": delete_files }));
