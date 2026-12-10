@@ -11,15 +11,18 @@ use std::task::{Context, Poll};
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{Extension, FromRequestParts, OriginalUri, Request, State};
+use axum::body::Bytes;
+use axum::extract::{Extension, FromRequest, FromRequestParts, OriginalUri, Request, State};
 use axum::handler::Handler;
 use axum::http::request::Parts;
-use axum::http::{Method, StatusCode, Uri};
+use axum::http::{Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::MethodRouter;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use serde_path_to_error::Segment;
 use tower::Service;
 use unseenarr_core::permission::Permission;
 
@@ -190,6 +193,109 @@ impl IntoResponse for CompatError {
                 Json(json!({ "message": "Internal server error" })),
             )
                 .into_response(),
+        }
+    }
+}
+
+/// Stable `errorCode` carried by every body-parse failure from [`CompatJson`].
+pub const JSON_PARSE_ERROR_CODE: &str = "JsonParseValidator";
+
+fn json_parse_failure(
+    property_name: String,
+    message: String,
+    attempted_value: Value,
+) -> CompatError {
+    CompatError::validation_errors(vec![
+        ValidationFailure::new(property_name, message)
+            .attempted_value(attempted_value)
+            .error_code(JSON_PARSE_ERROR_CODE),
+    ])
+}
+
+fn has_json_content_type(req: &Request) -> bool {
+    let Some(content_type) = req.headers().get(header::CONTENT_TYPE) else {
+        return false;
+    };
+    let Ok(content_type) = content_type.to_str() else {
+        return false;
+    };
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    mime.starts_with("application/") && (mime == "application/json" || mime.ends_with("+json"))
+}
+
+fn property_name(path: &serde_path_to_error::Path) -> String {
+    let rendered = path.to_string();
+    if rendered == "." {
+        String::new()
+    } else {
+        rendered
+    }
+}
+
+fn attempted_value(bytes: &[u8], path: &serde_path_to_error::Path) -> Value {
+    let Ok(mut current) = serde_json::from_slice::<Value>(bytes) else {
+        return Value::Null;
+    };
+    for segment in path {
+        let next = match segment {
+            Segment::Map { key } | Segment::Enum { variant: key } => current.get(key),
+            Segment::Seq { index } => current.get(*index),
+            Segment::Unknown => None,
+        };
+        match next {
+            Some(value) => current = value.clone(),
+            None => return Value::Null,
+        }
+    }
+    current
+}
+
+/// JSON request body for compatibility routes.
+///
+/// Parses like Axum's [`Json`] extractor (an `application/json` content type
+/// is required) but reports failures the Radarr way (docs/14-compatibility.md,
+/// section D): a one-element validation array whose `propertyName` is the
+/// serde error path where one is available (`""` for a whole-body failure,
+/// for example a body that is not JSON at all), whose `attemptedValue` is the raw JSON value at that
+/// path when the body parses as JSON, and whose `errorCode` is
+/// [`JSON_PARSE_ERROR_CODE`].
+#[derive(Debug)]
+pub struct CompatJson<T>(pub T);
+
+impl<T, S> FromRequest<S> for CompatJson<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = CompatError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        if !has_json_content_type(&req) {
+            return Err(json_parse_failure(
+                String::new(),
+                "Missing `Content-Type: application/json` header".to_owned(),
+                Value::Null,
+            ));
+        }
+        let bytes = Bytes::from_request(req, state)
+            .await
+            .map_err(|error| json_parse_failure(String::new(), error.body_text(), Value::Null))?;
+        let mut deserializer = serde_json::Deserializer::from_slice(&bytes);
+        match serde_path_to_error::deserialize(&mut deserializer) {
+            Ok(value) => deserializer
+                .end()
+                .map(|()| Self(value))
+                .map_err(|error| json_parse_failure(String::new(), error.to_string(), Value::Null)),
+            Err(error) => Err(json_parse_failure(
+                property_name(error.path()),
+                error.inner().to_string(),
+                attempted_value(&bytes, error.path()),
+            )),
         }
     }
 }

@@ -10,7 +10,6 @@ use arr_compat::sonarr::map::{
     series_resource,
 };
 use axum::Json;
-use axum::extract::rejection::JsonRejection;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use db::entities::shows::Model as StoredShow;
@@ -20,7 +19,7 @@ use unseenarr_core::permission::Permission;
 use crate::AppState;
 use crate::access::{Caller, LibraryEdit, LibraryRead};
 use crate::audit::{Actor, ClientIp, Event, record};
-use crate::compat::{CompatError, RequireApiKey};
+use crate::compat::{CompatError, CompatJson, RequireApiKey};
 use crate::radarr_movies::query_param;
 
 fn db_failed(error: impl std::fmt::Display) -> CompatError {
@@ -223,9 +222,9 @@ pub async fn monitor_episodes(
     caller: RequireApiKey<LibraryEdit>,
     State(state): State<AppState>,
     ip: ClientIp,
-    body: Result<Json<EpisodeMonitorRequest>, JsonRejection>,
+    body: Result<CompatJson<EpisodeMonitorRequest>, CompatError>,
 ) -> Result<StatusCode, CompatError> {
-    let Json(body) = body.map_err(|err| CompatError::bad_request(err.body_text()))?;
+    let CompatJson(body) = body?;
     let monitor = body.into_monitor().map_err(map_error)?;
     let mut ids = monitor.episode_ids;
     ids.sort_unstable();

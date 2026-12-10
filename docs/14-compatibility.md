@@ -96,6 +96,15 @@ bodies (`application/json`): `401` returns `{ "error": "Unauthorized" }`,
 `403` returns `{ "message": "Forbidden", "description": ..., "requiredPermission": ... }`,
 `404` returns `{ "message": "NotFound" }`, and `400` validation errors return
 an array of `{ propertyName, errorMessage, attemptedValue, severity, errorCode }`.
+That includes request bodies that fail to parse (malformed JSON, a wrong field
+type, an unknown enum value such as a bad `minimumAvailability`): they return a
+one-element array whose `propertyName` is the failing field path where the
+parser reports one (empty for a whole-body failure, for example when the body
+is not JSON at all), whose `attemptedValue` is the JSON value at that path when
+the body is readable JSON, and whose `errorCode` is `JsonParseValidator`. A
+native validation problem without an `errors[]` list (the Recyclarr custom
+format and quality profile writes) is mapped the same way, with the native
+problem code as `errorCode`.
 
 V1 client: Seerr. Endpoint list taken from Seerr's source,
 `seerr-team/seerr` branch `develop` at commit `fc53b3d` (2026-11-15):

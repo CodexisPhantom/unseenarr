@@ -1075,7 +1075,7 @@ async fn post_movie_rejects_bad_input_and_wrong_keys() {
     assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{bad:?}");
     assert_eq!(bad.body[0]["propertyName"], "rootFolderPath");
 
-    // Malformed JSON is a 400 with a message.
+    // Malformed JSON is a 400 Radarr validation array, not a `{message}`.
     let malformed = lib
         .app
         .send(
@@ -1088,7 +1088,9 @@ async fn post_movie_rejects_bad_input_and_wrong_keys() {
         )
         .await;
     assert_eq!(malformed.status, StatusCode::BAD_REQUEST, "{malformed:?}");
-    assert!(malformed.body.get("message").is_some());
+    let failures = malformed.body.as_array().expect("validation array");
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["errorCode"], "JsonParseValidator");
 
     // Without `library:add` the route is forbidden.
     let cookie = lib

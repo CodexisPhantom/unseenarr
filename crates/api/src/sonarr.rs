@@ -17,7 +17,7 @@ use arr_compat::sonarr::dto::{
 };
 use arr_compat::sonarr::map::{self, MapError, ProfileView, RootFolderView, SystemView};
 use axum::Json;
-use axum::extract::rejection::{JsonRejection, PathRejection};
+use axum::extract::rejection::PathRejection;
 use axum::extract::{Path as UrlPath, State};
 use axum::http::{Method, StatusCode};
 use db::tags::TagError;
@@ -29,7 +29,7 @@ use unseenarr_core::root_folder;
 use crate::AppState;
 use crate::access::{LibraryEdit, LibraryRead, ProfilesRead, SettingsRead};
 use crate::audit::{Actor, ClientIp, Event, record};
-use crate::compat::{CompatError, CompatRouter, RequireApiKey};
+use crate::compat::{CompatError, CompatJson, CompatRouter, RequireApiKey};
 
 /// Mount prefix for the Sonarr v3 compatibility router.
 pub const API_BASE: &str = "/sonarr/api/v3";
@@ -315,9 +315,9 @@ async fn create_tag(
     caller: RequireApiKey<LibraryEdit>,
     State(state): State<AppState>,
     ip: ClientIp,
-    body: Result<Json<TagResource>, JsonRejection>,
+    body: Result<CompatJson<TagResource>, CompatError>,
 ) -> Result<(StatusCode, Json<TagResource>), CompatError> {
-    let Json(body) = body.map_err(|err| CompatError::bad_request(err.body_text()))?;
+    let CompatJson(body) = body?;
     let label = parse_tag_label(&body)?;
     let created = db::tags::create(&state.db, label)
         .await
@@ -338,10 +338,10 @@ async fn update_tag(
     State(state): State<AppState>,
     ip: ClientIp,
     id: Result<UrlPath<i32>, PathRejection>,
-    body: Result<Json<TagResource>, JsonRejection>,
+    body: Result<CompatJson<TagResource>, CompatError>,
 ) -> Result<Json<TagResource>, CompatError> {
     let UrlPath(id) = id.map_err(|err| CompatError::bad_request(err.body_text()))?;
-    let Json(body) = body.map_err(|err| CompatError::bad_request(err.body_text()))?;
+    let CompatJson(body) = body?;
     let label = parse_tag_label(&body)?;
     let before = db::tags::find(&state.db, id)
         .await
