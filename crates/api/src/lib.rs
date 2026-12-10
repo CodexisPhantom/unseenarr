@@ -78,6 +78,10 @@ pub struct AppState {
     pub db: DatabaseConnection,
     /// The mount prefix from UNSEENARR_BASE_URL; empty at the root.
     pub base_path: String,
+    /// The origin (scheme, host, port) of UNSEENARR_BASE_URL, when it parses.
+    /// The CSRF Origin check compares cookie mutations against this; without
+    /// one it compares against the request `Host` instead (docs/11-security.md).
+    pub base_origin: Option<String>,
     pub auth: auth::Auth,
     pub policy: auth::Policy,
     pub setup: setup::Setup,
@@ -343,6 +347,7 @@ impl AppState {
             events: events::EventBus::new(),
             db,
             base_path,
+            base_origin: base_url.and_then(base_path::origin),
             auth,
             policy,
             setup: setup::Setup::default(),

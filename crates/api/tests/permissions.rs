@@ -183,6 +183,37 @@ impl TestApp {
         .unwrap();
     }
 
+    fn request_with_origin(
+        &self,
+        method: &str,
+        path: &str,
+        cookie: &str,
+        origin: Option<&str>,
+    ) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, HOST)
+            .header(header::COOKIE, cookie);
+        if let Some(origin) = origin {
+            builder = builder.header(header::ORIGIN, origin);
+        }
+        builder.body(Body::empty()).unwrap()
+    }
+
+    /// Signs in a fresh user and makes them Owner, so every permission passes.
+    async fn owner_cookie(&self, router: &Router, email: &str) -> String {
+        let (user_id, cookie) = self.create_user_and_sign_in(router, email).await;
+        let owner_role = roles::Entity::find()
+            .filter(roles::Column::IsOwner.eq(true))
+            .one(&self.state.db)
+            .await
+            .unwrap()
+            .expect("Owner role seeded by migration");
+        self.assign_role(&user_id, owner_role.id).await;
+        cookie
+    }
+
     async fn grant_direct(&self, user_id: &str, perm: &str) {
         user_permissions::ActiveModel {
             user_id: Set(user_id.into()),
@@ -1191,4 +1222,102 @@ async fn require_extractor_works_directly() {
         .await;
     assert_eq!(allowed.status, StatusCode::OK);
     assert_eq!(allowed.body["userId"], user_id);
+}
+
+#[tokio::test]
+async fn cookie_mutation_with_foreign_origin_is_refused() {
+    let app = TestApp::new(None).await;
+    let router = app.mount(sample_api_router());
+    let cookie = app.owner_cookie(&router, "origin@example.com").await;
+
+    // No base URL is configured, so the Origin is compared with the Host
+    // (`unseenarr.test`): a foreign origin is refused before the handler runs.
+    let foreign = app
+        .send(
+            &router,
+            app.request_with_origin(
+                "POST",
+                "/api/v1/test/items",
+                &cookie,
+                Some("https://evil.example.com"),
+            ),
+        )
+        .await;
+    assert_eq!(foreign.status, StatusCode::FORBIDDEN);
+    assert_eq!(foreign.content_type, "application/problem+json");
+    assert_eq!(foreign.body["code"], "invalid_origin");
+
+    let matching = app
+        .send(
+            &router,
+            app.request_with_origin("POST", "/api/v1/test/items", &cookie, Some(&app.origin)),
+        )
+        .await;
+    assert_eq!(matching.status, StatusCode::CREATED, "{}", matching.body);
+
+    // No Origin header (a non-browser client) is accepted, as on the auth routes.
+    let absent = app
+        .send(
+            &router,
+            app.request_with_origin("POST", "/api/v1/test/items", &cookie, None),
+        )
+        .await;
+    assert_eq!(absent.status, StatusCode::CREATED, "{}", absent.body);
+
+    // Safe methods are exempt.
+    let read = app
+        .send(
+            &router,
+            app.request_with_origin(
+                "GET",
+                "/api/v1/test/me",
+                &cookie,
+                Some("https://evil.example.com"),
+            ),
+        )
+        .await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+}
+
+#[tokio::test]
+async fn cookie_mutation_origin_must_match_the_configured_base_url() {
+    let app = TestApp::new(Some("https://unseenarr.example.com")).await;
+    let router = app.mount(sample_api_router());
+    let cookie = app
+        .owner_cookie(&router, "configured-origin@example.com")
+        .await;
+
+    // Matches the Host header but not the configured base URL: refused.
+    let host_only = app
+        .send(
+            &router,
+            app.request_with_origin(
+                "POST",
+                "/api/v1/test/items",
+                &cookie,
+                Some("http://unseenarr.test"),
+            ),
+        )
+        .await;
+    assert_eq!(host_only.status, StatusCode::FORBIDDEN);
+    assert_eq!(host_only.body["code"], "invalid_origin");
+
+    // The configured origin passes even though it differs from the Host header.
+    let configured = app
+        .send(
+            &router,
+            app.request_with_origin(
+                "POST",
+                "/api/v1/test/items",
+                &cookie,
+                Some("https://unseenarr.example.com"),
+            ),
+        )
+        .await;
+    assert_eq!(
+        configured.status,
+        StatusCode::CREATED,
+        "{}",
+        configured.body
+    );
 }

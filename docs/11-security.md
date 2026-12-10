@@ -71,10 +71,18 @@ every password.
   `INVALID_ORIGIN`; a request without `Origin` is accepted (curl, companion
   tools); the body must be `application/json` or
   `application/x-www-form-urlencoded`, anything else returns 415.
-- `/api/v1`: cookie requests that change state must carry `Origin` matching
-  the base URL, and `Content-Type: application/json`. Kept to confirm in M1:
-  the check is written with the permission extractor (#31), and no route
-  that changes state exists before it.
+- `/api/v1`: the permission middleware (`enforce` in
+  `crates/api/src/access.rs`, #315) checks cookie-authenticated requests that
+  change state (all methods except GET, HEAD and OPTIONS). When an `Origin`
+  header is present it must match the origin of `UNSEENARR_BASE_URL`; when no
+  base URL is configured it must match the request `Host`. A present but
+  mismatching or malformed `Origin` (including `null`) returns 403
+  `invalid_origin`. A request without `Origin` is accepted, as on the auth
+  endpoints: browsers always send `Origin` on state-changing requests, so an
+  absent header means a non-browser client. Routes with a body also require
+  `Content-Type: application/json` through the JSON extractor. The public
+  setup route is not cookie-authenticated and is not covered; it only answers
+  while no user exists.
 - API-key requests have no cookie and need no CSRF check.
 
 ## Secrets at rest
