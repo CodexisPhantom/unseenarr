@@ -544,6 +544,21 @@ fn app_router_passes_route_coverage() {
                 Permission::SearchRun
             ),
             profiles(
+                Method::GET,
+                "/api/v1/episodes/{episode_id}/releases",
+                Permission::SearchRun
+            ),
+            profiles(
+                Method::GET,
+                "/api/v1/shows/{id}/seasons/{season_number}/releases",
+                Permission::SearchRun
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/shows/{id}/search",
+                Permission::SearchRun
+            ),
+            profiles(
                 Method::POST,
                 "/api/v1/movies/{id}/search",
                 Permission::SearchRun

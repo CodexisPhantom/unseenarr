@@ -1,0 +1,694 @@
+//! Manual release search for episodes and season packs
+//! (docs/05-api.md, docs/07-release-scoring.md, docs/08-integrations.md).
+//!
+//! Queries every enabled Torznab indexer with `t=tvsearch`, parses each
+//! result with the TV parser, resolves it to the show's episodes, scores it
+//! against a quality profile, and caches the results so a grab can
+//! reference them by id. The missing search and RSS sync reuse the same
+//! path with automatic rules.
+
+use std::collections::HashMap;
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use chrono::Utc;
+use db::secret::decrypt;
+use serde::Serialize;
+use tokio::task::JoinSet;
+use unseenarr_core::permission::Permission;
+use unseenarr_core::profile::{Item, Profile, default_tv_profile};
+use unseenarr_core::quality::{Quality, SizeLimits};
+use unseenarr_core::scoring::{
+    self, Candidate, Existing, ReleaseRef, TvContext, TvEpisode, TvExisting, TvShow, TvTarget,
+};
+use unseenarr_core::search::{CachedRelease, CachedTarget};
+use unseenarr_core::torznab::{TorznabClient, TvQuery};
+use unseenarr_core::tv_release::TvReleaseType;
+use utoipa::{IntoParams, ToSchema};
+
+use crate::AppState;
+use crate::access::{Require, SearchRun, ensure_root_folder_access};
+use crate::auth::hex;
+use crate::error::Problem;
+use crate::proxy::indexer_client;
+use crate::releases::{IndexerSearchError, ReleaseRejection, ReleaseScore};
+
+/// Query of the TV release searches.
+#[derive(Debug, Default, serde::Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(rename_all = "camelCase")]
+pub struct TvSearchParams {
+    /// Quality profile id. Defaults to the stored `Any` profile, else the
+    /// first profile, else Sonarr's default TV profile.
+    profile_id: Option<i32>,
+}
+
+/// One parsed and scored TV release returned from a manual search.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TvRelease {
+    /// Short-lived cache reference id to pass to grab.
+    pub id: String,
+    pub guid: String,
+    pub title: String,
+    pub indexer_id: i32,
+    pub indexer_name: String,
+    /// Radarr quality id (`0` is `Unknown`).
+    pub quality_id: i32,
+    /// Radarr quality name, e.g. `WEBDL-1080p`.
+    pub quality_name: String,
+    /// Size in bytes, if reported by the indexer.
+    pub size: Option<u64>,
+    pub seeders: Option<u32>,
+    pub leechers: Option<u32>,
+    /// UTC ISO 8601 publish timestamp, if reported by the indexer.
+    pub published_at: Option<String>,
+    /// Age in hours since `published_at`.
+    pub age_hours: Option<f64>,
+    /// Download protocol (`torrent`).
+    pub protocol: String,
+    /// Lowercase ISO 639-1 language codes (or `multi`) parsed from the title.
+    pub languages: Vec<String>,
+    pub release_group: Option<String>,
+    pub proper: bool,
+    pub repack: bool,
+    pub accepted: bool,
+    /// Empty when `accepted` is true; otherwise every broken rule in order.
+    pub rejections: Vec<ReleaseRejection>,
+    pub score: ReleaseScore,
+    /// Episodes the release covers, in show order.
+    pub episode_ids: Vec<i32>,
+    /// `episode`, `multi_episode`, `season_pack`, `multi_season_pack` or
+    /// `unknown`.
+    pub release_type: String,
+}
+
+/// Result of a manual TV release search.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TvReleases {
+    pub show_id: i32,
+    /// Set for an episode search.
+    pub episode_id: Option<i32>,
+    /// Set for a season search.
+    pub season_number: Option<i32>,
+    /// The quality profile the releases were scored against (`0` for the
+    /// built-in default TV profile).
+    pub quality_profile_id: i32,
+    /// Accepted releases first, then rejected releases, sorted best-first.
+    pub releases: Vec<TvRelease>,
+    /// Per-indexer failures; a failing indexer does not fail the search.
+    pub indexer_errors: Vec<IndexerSearchError>,
+}
+
+fn failed(error: impl std::fmt::Display) -> Problem {
+    tracing::error!(%error, "tv releases");
+    Problem::internal()
+}
+
+fn release_type_name(kind: TvReleaseType) -> &'static str {
+    match kind {
+        TvReleaseType::Unknown => "unknown",
+        TvReleaseType::Episode => "episode",
+        TvReleaseType::MultiEpisode => "multi_episode",
+        TvReleaseType::SeasonPack => "season_pack",
+        TvReleaseType::MultiSeasonPack => "multi_season_pack",
+    }
+}
+
+/// The quality profile facts a TV search scores against.
+pub(crate) struct TvScoringInput {
+    pub quality_profile_id: i32,
+    pub profile: Profile,
+    pub upgrade_allowed: bool,
+    pub size_limits: HashMap<Quality, SizeLimits>,
+}
+
+/// Resolves the profile for a TV search: the given quality profile, else
+/// the stored `Any` profile, else the first stored profile, else Sonarr's
+/// default TV profile.
+pub(crate) async fn tv_scoring_input(
+    state: &AppState,
+    profile_id: Option<i32>,
+) -> Result<TvScoringInput, Problem> {
+    let models = db::profiles::list(&state.db).await.map_err(failed)?;
+    let chosen = match profile_id {
+        Some(id) => Some(
+            models
+                .iter()
+                .find(|model| model.id == id)
+                .ok_or_else(|| Problem::validation("profileId", "no such quality profile"))?,
+        ),
+        None => models
+            .iter()
+            .find(|model| model.name == "Any")
+            .or_else(|| models.first()),
+    };
+    let (quality_profile_id, profile, upgrade_allowed) = match chosen {
+        Some(model) => {
+            let items: Vec<Item> = serde_json::from_value(model.items.clone()).map_err(failed)?;
+            (
+                model.id,
+                Profile {
+                    name: model.name.clone(),
+                    items,
+                    cutoff_quality_id: model.cutoff_quality_id,
+                    language: model.language.clone(),
+                    min_format_score: model.min_format_score,
+                    cutoff_format_score: model.cutoff_format_score,
+                    min_upgrade_format_score: model.min_upgrade_format_score,
+                },
+                model.upgrade_allowed,
+            )
+        }
+        None => (0, default_tv_profile(), true),
+    };
+    let size_limits: HashMap<Quality, SizeLimits> = db::quality_definitions::list(&state.db)
+        .await
+        .map_err(failed)?
+        .into_iter()
+        .filter_map(|row| {
+            Quality::from_id(row.quality_id).map(|quality| {
+                (
+                    quality,
+                    SizeLimits {
+                        min: row.min_size,
+                        preferred: row.preferred_size,
+                        max: row.max_size,
+                    },
+                )
+            })
+        })
+        .collect();
+    Ok(TvScoringInput {
+        quality_profile_id,
+        profile,
+        upgrade_allowed,
+        size_limits,
+    })
+}
+
+/// The scoring view of episode rows.
+pub(crate) fn tv_episode_refs(episodes: &[db::entities::episodes::Model]) -> Vec<TvEpisode<'_>> {
+    episodes
+        .iter()
+        .map(|episode| TvEpisode {
+            id: episode.id,
+            season: episode.season_number,
+            episode: episode.episode_number,
+            absolute: episode.absolute_number,
+            air_date: episode.air_date.as_deref(),
+            air_date_utc: episode.air_date_utc.as_deref(),
+            runtime_minutes: episode
+                .runtime
+                .and_then(|minutes| u32::try_from(minutes).ok()),
+            monitored: episode.monitored,
+        })
+        .collect()
+}
+
+/// The managed file of each episode that has one: the highest-quality file
+/// covering it, with how many episodes that file covers.
+pub(crate) async fn existing_episode_files(
+    state: &AppState,
+    show_id: i32,
+) -> Result<HashMap<i32, TvExisting>, Problem> {
+    let files = db::shows::files_of(&state.db, show_id)
+        .await
+        .map_err(failed)?;
+    let mut by_episode: HashMap<i32, TvExisting> = HashMap::new();
+    for file in &files {
+        let linked = db::shows::episodes_of_file(&state.db, file.id)
+            .await
+            .map_err(failed)?;
+        let name = file
+            .scene_name
+            .clone()
+            .unwrap_or_else(|| file.relative_path.clone());
+        let parsed = unseenarr_core::tv_release::parse(&name);
+        let candidate = TvExisting {
+            existing: Existing {
+                quality: Quality::from_id(file.quality_id).unwrap_or(Quality::Unknown),
+                version: parsed.version,
+                custom_format_score: 0,
+            },
+            covers: linked.len(),
+        };
+        for link in &linked {
+            let replace = by_episode
+                .get(&link.id)
+                .is_none_or(|current| candidate.existing.quality > current.existing.quality);
+            if replace {
+                by_episode.insert(link.id, candidate);
+            }
+        }
+    }
+    Ok(by_episode)
+}
+
+struct Fetched {
+    indexer_id: i32,
+    indexer_name: String,
+    indexer_priority: i32,
+    indexer_tags: Vec<i32>,
+    release: unseenarr_core::torznab::Release,
+}
+
+struct IndexerOutcome {
+    order: usize,
+    indexer_id: i32,
+    indexer_name: String,
+    indexer_priority: i32,
+    indexer_tags: Vec<i32>,
+    result: Result<Vec<unseenarr_core::torznab::Release>, String>,
+}
+
+/// Queries all enabled Torznab indexers for one episode or season, scores
+/// every result, and caches them for a later grab. The caller checks
+/// access; the missing search and RSS sync use this too.
+pub(crate) async fn search_tv(
+    state: AppState,
+    show: db::entities::shows::Model,
+    episodes: Vec<db::entities::episodes::Model>,
+    target: TvTarget,
+    profile_id: Option<i32>,
+    manual_override: bool,
+) -> Result<TvReleases, Problem> {
+    let input = tv_scoring_input(&state, profile_id).await?;
+    let existing = existing_episode_files(&state, show.id).await?;
+    let active: Vec<i32> = db::downloads::list_active(&state.db)
+        .await
+        .map_err(failed)?
+        .into_iter()
+        .filter(|row| row.show_id == Some(show.id))
+        .flat_map(|row| row.episode_ids)
+        .collect();
+
+    let tv_episodes = tv_episode_refs(&episodes);
+
+    let (season_param, episode_param) = match target {
+        TvTarget::Episode(id) => {
+            let episode = episodes
+                .iter()
+                .find(|episode| episode.id == id)
+                .ok_or_else(Problem::not_found)?;
+            (
+                u16::try_from(episode.season_number).ok(),
+                u16::try_from(episode.episode_number).ok(),
+            )
+        }
+        TvTarget::Season(season) => (u16::try_from(season).ok(), None),
+    };
+
+    let enabled_indexers: Vec<_> = db::indexers::list(&state.db)
+        .await
+        .map_err(failed)?
+        .into_iter()
+        .filter(|indexer| indexer.model.enabled)
+        .collect();
+    let proxied_client = if enabled_indexers.iter().any(|i| i.model.use_proxy) {
+        Some(indexer_client(&state, true).await)
+    } else {
+        None
+    };
+    let direct_client = if enabled_indexers.iter().any(|i| !i.model.use_proxy) {
+        Some(indexer_client(&state, false).await)
+    } else {
+        None
+    };
+
+    let mut ordered_errors: Vec<(usize, IndexerSearchError)> = Vec::new();
+    let mut join_set: JoinSet<IndexerOutcome> = JoinSet::new();
+    for (order, indexer) in enabled_indexers.into_iter().enumerate() {
+        let model = indexer.model;
+        if model.kind != "torznab" {
+            ordered_errors.push((
+                order,
+                IndexerSearchError {
+                    indexer_id: model.id,
+                    indexer_name: model.name,
+                    message: "TV search needs a Torznab indexer".to_owned(),
+                },
+            ));
+            continue;
+        }
+        let api_key = match decrypt(&state.secrets, &model.api_key) {
+            Ok(key) => key,
+            Err(_) => {
+                ordered_errors.push((
+                    order,
+                    IndexerSearchError {
+                        indexer_id: model.id,
+                        indexer_name: model.name,
+                        message: "The stored API key cannot be read; enter it again".to_owned(),
+                    },
+                ));
+                continue;
+            }
+        };
+        let categories: Vec<i32> = match serde_json::from_value(model.categories.clone()) {
+            Ok(categories) => categories,
+            Err(_) => {
+                ordered_errors.push((
+                    order,
+                    IndexerSearchError {
+                        indexer_id: model.id,
+                        indexer_name: model.name,
+                        message: "The stored categories could not be read".to_owned(),
+                    },
+                ));
+                continue;
+            }
+        };
+        let client_res = if model.use_proxy {
+            proxied_client.as_ref().expect("built for proxied indexers")
+        } else {
+            direct_client.as_ref().expect("built for direct indexers")
+        };
+        let http = match client_res {
+            Ok(http) => http.clone(),
+            Err(problem) => {
+                ordered_errors.push((
+                    order,
+                    IndexerSearchError {
+                        indexer_id: model.id,
+                        indexer_name: model.name,
+                        message: problem
+                            .detail
+                            .clone()
+                            .unwrap_or_else(|| problem.title.clone()),
+                    },
+                ));
+                continue;
+            }
+        };
+        let indexer_id = model.id;
+        let indexer_name = model.name.clone();
+        let indexer_url = model.url.clone();
+        let indexer_priority = model.priority;
+        let indexer_tags = indexer.tags.clone();
+        let query = TvQuery {
+            tvdb_id: show.tvdb_id,
+            tmdb_id: show.tmdb_id,
+            imdb_id: show.imdb_id.clone(),
+            title: show.title.clone(),
+            season: season_param,
+            episode: episode_param,
+            categories,
+        };
+        join_set.spawn(async move {
+            let client = TorznabClient::new(http, &indexer_url, api_key.expose());
+            let result = async {
+                let caps = client.caps().await?;
+                client.search_tv(&caps, &query).await
+            }
+            .await
+            .map_err(|error| error.to_string());
+            IndexerOutcome {
+                order,
+                indexer_id,
+                indexer_name,
+                indexer_priority,
+                indexer_tags,
+                result,
+            }
+        });
+    }
+
+    let mut fetched_batches: Vec<(usize, Vec<Fetched>)> = Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(outcome) => match outcome.result {
+                Ok(found) => {
+                    let batch = found
+                        .into_iter()
+                        .map(|release| Fetched {
+                            indexer_id: outcome.indexer_id,
+                            indexer_name: outcome.indexer_name.clone(),
+                            indexer_priority: outcome.indexer_priority,
+                            indexer_tags: outcome.indexer_tags.clone(),
+                            release,
+                        })
+                        .collect();
+                    fetched_batches.push((outcome.order, batch));
+                }
+                Err(message) => {
+                    tracing::warn!(
+                        indexer_id = outcome.indexer_id,
+                        indexer = %outcome.indexer_name,
+                        error = %message,
+                        "indexer TV search failed"
+                    );
+                    ordered_errors.push((
+                        outcome.order,
+                        IndexerSearchError {
+                            indexer_id: outcome.indexer_id,
+                            indexer_name: outcome.indexer_name,
+                            message,
+                        },
+                    ));
+                }
+            },
+            Err(error) => {
+                tracing::error!(%error, "indexer TV search task failed");
+            }
+        }
+    }
+    fetched_batches.sort_by_key(|(order, _)| *order);
+    let fetched: Vec<Fetched> = fetched_batches
+        .into_iter()
+        .flat_map(|(_, batch)| batch)
+        .collect();
+    ordered_errors.sort_by_key(|(order, _)| *order);
+    let indexer_errors: Vec<IndexerSearchError> =
+        ordered_errors.into_iter().map(|(_, error)| error).collect();
+
+    let now = Utc::now();
+    let today = now.format("%Y-%m-%d").to_string();
+    let context = TvContext {
+        show: TvShow {
+            title: &show.title,
+            original_title: show.original_title.as_deref(),
+            year: u16::try_from(show.year).ok(),
+            runtime_minutes: show.runtime.and_then(|minutes| u32::try_from(minutes).ok()),
+        },
+        episodes: &tv_episodes,
+        target,
+        profile: &input.profile,
+        upgrade_allowed: input.upgrade_allowed,
+        size_limits: &input.size_limits,
+        existing: &existing,
+        active_episode_ids: &active,
+        blocklisted: &[],
+        manual_override,
+        today: &today,
+    };
+    let ranked = scoring::rank_tv_entries(
+        &context,
+        fetched.iter().map(|item| {
+            (
+                item,
+                Candidate {
+                    release: ReleaseRef::Torrent(&item.release),
+                    indexer_priority: item.indexer_priority,
+                    indexer_tags: &item.indexer_tags,
+                },
+            )
+        }),
+    );
+
+    let now_secs = now.timestamp();
+    let mut releases = Vec::with_capacity(ranked.len());
+    let mut cache_entries = Vec::with_capacity(ranked.len());
+    for (index, (fetched_item, decision)) in ranked.into_iter().enumerate() {
+        let release_id = hex(&rand::random::<[u8; 16]>());
+        let raw = &fetched_item.release;
+        let accepted = decision.accepted();
+        let published = raw.published;
+        let published_at = published.map(|dt| dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
+        let age_hours = published.map(|dt| {
+            let elapsed = (now_secs - dt.timestamp()).max(0);
+            elapsed as f64 / 3600.0
+        });
+        let leechers = raw
+            .peers
+            .zip(raw.seeders)
+            .map(|(peers, seeders)| peers.saturating_sub(seeders));
+        let languages = decision
+            .parsed
+            .languages
+            .iter()
+            .map(|language| language.code().to_owned())
+            .collect();
+        let rejections = decision
+            .rejections
+            .iter()
+            .map(|rejection| ReleaseRejection {
+                code: rejection.code().to_owned(),
+                reason: rejection.reason().to_owned(),
+            })
+            .collect();
+        let score = ReleaseScore {
+            rank: u32::try_from(index + 1).unwrap_or(u32::MAX),
+            quality_rank: decision
+                .quality_rank()
+                .and_then(|rank| u32::try_from(rank).ok()),
+            custom_format_score: decision.custom_format_score(),
+            revision: decision.parsed.version,
+            indexer_priority: fetched_item.indexer_priority,
+            seeder_score: decision.seeder_score(),
+            preferred_size_distance: decision.preferred_distance(),
+        };
+        cache_entries.push((
+            release_id.clone(),
+            CachedRelease {
+                target: CachedTarget::Tv {
+                    show_id: show.id,
+                    episode_ids: decision.covered_episode_ids.clone(),
+                    quality_profile_id: input.quality_profile_id,
+                },
+                indexer_id: fetched_item.indexer_id,
+                indexer_name: fetched_item.indexer_name.clone(),
+                guid: raw.guid.clone(),
+                title: raw.title.clone(),
+                download_url: raw.download_url.clone(),
+                magnet_url: raw.magnet_url.clone(),
+                info_hash: raw.info_hash.clone(),
+                size: raw.size,
+                quality_id: decision.quality.id(),
+                custom_format_score: 0,
+                protocol: "torrent".to_owned(),
+                accepted,
+            },
+        ));
+        releases.push(TvRelease {
+            id: release_id,
+            guid: raw.guid.clone(),
+            title: raw.title.clone(),
+            indexer_id: fetched_item.indexer_id,
+            indexer_name: fetched_item.indexer_name.clone(),
+            quality_id: decision.quality.id(),
+            quality_name: decision.quality.name().to_owned(),
+            size: raw.size,
+            seeders: raw.seeders,
+            leechers,
+            published_at,
+            age_hours,
+            protocol: "torrent".to_owned(),
+            languages,
+            release_group: decision.parsed.release_group.clone(),
+            proper: decision.parsed.proper,
+            repack: decision.parsed.repack,
+            accepted,
+            rejections,
+            score,
+            episode_ids: decision.covered_episode_ids.clone(),
+            release_type: release_type_name(decision.parsed.release_type).to_owned(),
+        });
+    }
+    state.search_cache.insert_batch(cache_entries);
+
+    let (episode_id, season_number) = match target {
+        TvTarget::Episode(id) => (Some(id), None),
+        TvTarget::Season(season) => (None, Some(season)),
+    };
+    Ok(TvReleases {
+        show_id: show.id,
+        episode_id,
+        season_number,
+        quality_profile_id: input.quality_profile_id,
+        releases,
+        indexer_errors,
+    })
+}
+
+async fn load_show(state: &AppState, show_id: i32) -> Result<db::entities::shows::Model, Problem> {
+    db::shows::find(&state.db, show_id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)
+}
+
+/// Searches the releases of one episode now.
+#[utoipa::path(
+    get,
+    path = "/api/v1/episodes/{episode_id}/releases",
+    tag = "releases",
+    params(
+        ("episode_id" = i32, Path, description = "Episode id"),
+        TvSearchParams,
+    ),
+    responses(
+        (status = 200, description = "Scored releases and per-indexer errors", body = TvReleases),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such episode or show", body = Problem),
+        (status = 422, description = "Invalid profileId", body = Problem),
+    )
+)]
+pub async fn search_episode_releases(
+    caller: Require<SearchRun>,
+    State(state): State<AppState>,
+    Path(episode_id): Path<i32>,
+    Query(params): Query<TvSearchParams>,
+) -> Result<Json<TvReleases>, Problem> {
+    let episode = db::shows::episodes_by_ids(&state.db, &[episode_id])
+        .await
+        .map_err(failed)?
+        .pop()
+        .ok_or_else(Problem::not_found)?;
+    let show = load_show(&state, episode.show_id).await?;
+    ensure_root_folder_access(&state, &caller, Permission::SearchRun, show.root_folder_id).await?;
+    let episodes = db::shows::episodes_of(&state.db, show.id)
+        .await
+        .map_err(failed)?;
+    let result = search_tv(
+        state,
+        show,
+        episodes,
+        TvTarget::Episode(episode_id),
+        params.profile_id,
+        true,
+    )
+    .await?;
+    Ok(Json(result))
+}
+
+/// Searches the releases of one season (packs and its episodes) now.
+#[utoipa::path(
+    get,
+    path = "/api/v1/shows/{id}/seasons/{season_number}/releases",
+    tag = "releases",
+    params(
+        ("id" = i32, Path, description = "Show id"),
+        ("season_number" = i32, Path, description = "Season number"),
+        TvSearchParams,
+    ),
+    responses(
+        (status = 200, description = "Scored releases and per-indexer errors", body = TvReleases),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such show", body = Problem),
+        (status = 422, description = "Invalid profileId", body = Problem),
+    )
+)]
+pub async fn search_season_releases(
+    caller: Require<SearchRun>,
+    State(state): State<AppState>,
+    Path((id, season_number)): Path<(i32, i32)>,
+    Query(params): Query<TvSearchParams>,
+) -> Result<Json<TvReleases>, Problem> {
+    let show = load_show(&state, id).await?;
+    ensure_root_folder_access(&state, &caller, Permission::SearchRun, show.root_folder_id).await?;
+    let episodes = db::shows::episodes_of(&state.db, show.id)
+        .await
+        .map_err(failed)?;
+    let result = search_tv(
+        state,
+        show,
+        episodes,
+        TvTarget::Season(season_number),
+        params.profile_id,
+        true,
+    )
+    .await?;
+    Ok(Json(result))
+}

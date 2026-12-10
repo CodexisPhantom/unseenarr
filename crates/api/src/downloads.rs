@@ -113,7 +113,7 @@ impl Poller {
                     .or_insert_with(|| Tracking::new(seen_progress, now));
                 let decision = poll(*current, &tracking, &observation, settings, now);
                 self.tracking.insert(row.download.id, decision.tracking);
-                let library = folder_library.get(&row.movie_root_folder_id).copied();
+                let library = folder_library.get(&row.root_folder_id).copied();
                 if decision.state != *current {
                     let reason = decision
                         .error
@@ -154,40 +154,63 @@ impl Poller {
                                 "failed download was blocklisted but not removed from the client"
                             );
                         }
-                        crate::notifications::notify(
-                            state,
-                            "failed",
-                            serde_json::json!({
-                                "movieId": after.movie_id,
-                                "movieTitle": row.movie_title,
+                        let failed_payload = match (row.movie_id, row.show_id) {
+                            (Some(movie_id), _) => serde_json::json!({
+                                "movieId": movie_id,
+                                "movieTitle": row.title,
                                 "downloadId": row.download.id,
                                 "releaseTitle": after.release_title,
                                 "message": decision.error.clone().unwrap_or_default(),
                             }),
-                        )
-                        .await;
+                            (None, Some(show_id)) => serde_json::json!({
+                                "showId": show_id,
+                                "showTitle": row.title,
+                                "episodeIds": row.episode_ids,
+                                "downloadId": row.download.id,
+                                "releaseTitle": after.release_title,
+                                "message": decision.error.clone().unwrap_or_default(),
+                            }),
+                            (None, None) => serde_json::json!({
+                                "downloadId": row.download.id,
+                                "releaseTitle": after.release_title,
+                                "message": decision.error.clone().unwrap_or_default(),
+                            }),
+                        };
+                        crate::notifications::notify(state, "failed", failed_payload).await;
                         // The failed release is blocklisted, so look for another.
-                        match db::movies::find(&state.db, row.movie_id).await {
-                            Ok(Some(movie)) => {
-                                if let Err(problem) =
-                                    crate::missing_search::search_movie(state, &movie).await
-                                {
+                        if let Some(movie_id) = row.movie_id {
+                            match db::movies::find(&state.db, movie_id).await {
+                                Ok(Some(movie)) => {
+                                    if let Err(problem) =
+                                        crate::missing_search::search_movie(state, &movie).await
+                                    {
+                                        tracing::warn!(
+                                            movie_id = movie.model.id,
+                                            download_id = row.download.id,
+                                            detail = %problem.title,
+                                            "re-search after failed download failed"
+                                        );
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(error) => {
                                     tracing::warn!(
-                                        movie_id = movie.model.id,
                                         download_id = row.download.id,
-                                        detail = %problem.title,
-                                        "re-search after failed download failed"
+                                        %error,
+                                        "movie lookup after failed download failed"
                                     );
                                 }
                             }
-                            Ok(None) => {}
-                            Err(error) => {
-                                tracing::warn!(
-                                    download_id = row.download.id,
-                                    %error,
-                                    "movie lookup after failed download failed"
-                                );
-                            }
+                        } else if row.show_id.is_some()
+                            && let Err(error) =
+                                crate::missing_search::search_tv_episodes(state, &row.episode_ids)
+                                    .await
+                        {
+                            tracing::warn!(
+                                download_id = row.download.id,
+                                %error,
+                                "re-search after failed show download failed"
+                            );
                         }
                     }
                     match library {
