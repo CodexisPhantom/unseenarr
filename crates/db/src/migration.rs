@@ -35,7 +35,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0024Notifications),
             Box::new(M0025TrashGuideItems),
             Box::new(M0026BlocklistUniqueRelease),
-<            Box::new(M0027BlocklistNormalizedKey),
+            Box::new(M0027BlocklistNormalizedKey),
             Box::new(M0028RateLimitCounters),
         ]
     }
@@ -1359,7 +1359,7 @@ impl MigrationTrait for M0026BlocklistUniqueRelease {
     }
 }
 
-<struct M0027BlocklistNormalizedKey;
+struct M0027BlocklistNormalizedKey;
 
 impl MigrationName for M0027BlocklistNormalizedKey {
     fn name(&self) -> &str {

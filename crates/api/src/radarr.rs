@@ -24,7 +24,7 @@ use unseenarr_core::profile::Item;
 
 use crate::AppState;
 use crate::audit::{Actor, ClientIp, Event, record};
-<use crate::compat::{ApiKeyCaller, CompatError, CompatJson, CompatRouter, ValidationFailure};
+use crate::compat::{ApiKeyCaller, CompatError, CompatJson, CompatRouter, ValidationFailure};
 use crate::queue::QueueItem;
 use crate::radarr_movies::{allowed_folders_for_read, load_movie_views, query_param};
 use crate::tags::{LabelError, validate_label};

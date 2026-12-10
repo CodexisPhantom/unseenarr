@@ -139,7 +139,7 @@ V1 client: Seerr. Endpoint list taken from Seerr's source,
 `warn` log line when the key lacks `search:run` (one route, one permission;
 the search is a side effect, not the operation, verified in M6).
 
-<The native request flow (ADR 0013, #139) does not change this table. Seerr
+The native request flow (ADR 0013, #139) does not change this table. Seerr
 approves in Seerr and then posts the approved title; Unseenarr adds it
 directly under the key's `library:add`. No compat endpoint creates a native
 request, and a key with `requests:create` but without `library:add` gets 403
