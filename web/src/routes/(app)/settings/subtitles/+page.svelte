@@ -10,6 +10,7 @@
 	import { Switch } from '#lib/components/ui/switch/index.js';
 	import { session } from '#lib/session.svelte.js';
 	import {
+		credentialsRemovalPatch,
 		problemMessage,
 		settingsChanges,
 		settingsDraftOf,
@@ -237,16 +238,14 @@
 							Remove the API key
 						</Button>
 					{/if}
-					{#if current.hasCredentials}
-						<Button
-							type="button"
-							variant="outline"
-							disabled={save.isPending}
-							onclick={() => save.mutate({ username: '', password: '' })}
-						>
-							Remove the credentials
-						</Button>
-					{/if}
+					<Button
+						type="button"
+						variant="outline"
+						disabled={save.isPending}
+						onclick={() => save.mutate(credentialsRemovalPatch())}
+					>
+						Remove stored credentials
+					</Button>
 				</div>
 			{/if}
 		</form>

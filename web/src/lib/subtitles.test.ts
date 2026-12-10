@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+	credentialsRemovalPatch,
 	cutoffLabel,
 	draftOf,
 	draftPayload,
@@ -202,6 +203,10 @@ describe('settings changes', () => {
 			apiKey: 'key',
 			username: 'user'
 		});
+	});
+
+	it('clears both stored credentials, even a lone username or password', () => {
+		expect(credentialsRemovalPatch()).toEqual({ username: '', password: '' });
 	});
 
 	it('flags a minimum score outside 0 to 100', () => {

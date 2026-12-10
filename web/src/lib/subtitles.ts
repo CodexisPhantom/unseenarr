@@ -208,3 +208,13 @@ export function settingsChanges(draft: SettingsDraft, settings: SubtitleSettings
 	if (draft.password.trim()) body.password = draft.password.trim();
 	return body;
 }
+
+/**
+ * The patch that removes the stored OpenSubtitles username and password.
+ * The API removes a secret sent as an empty value and keeps one that is
+ * absent, so both fields are sent empty; `hasCredentials` is true only when
+ * both are stored, which would hide removal of a lone stored secret.
+ */
+export function credentialsRemovalPatch(): SubtitleSettingsPatch {
+	return { username: '', password: '' };
+}
