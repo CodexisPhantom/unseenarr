@@ -17,7 +17,7 @@ export const navEntries: readonly NavEntry[] = [
 	{
 		title: 'Settings',
 		path: 'settings',
-		anyOf: ['settings:read', 'profiles:read', 'indexers:read', 'clients:read']
+		anyOf: ['settings:read', 'profiles:read', 'indexers:read', 'clients:read', 'library:read']
 	},
 	{ title: 'Profiles', path: 'settings/profiles', anyOf: ['profiles:read'] },
 	{ title: 'Quality sizes', path: 'settings/quality-sizes', anyOf: ['profiles:read'] },
@@ -25,6 +25,8 @@ export const navEntries: readonly NavEntry[] = [
 	{ title: 'TRaSH guides', path: 'settings/trash-guides', anyOf: ['profiles:read'] },
 	{ title: 'Indexers', path: 'settings/indexers', anyOf: ['indexers:read'] },
 	{ title: 'Notifications', path: 'settings/notifications', anyOf: ['settings:read'] },
+	{ title: 'Language profiles', path: 'settings/language-profiles', anyOf: ['library:read'] },
+	{ title: 'Subtitles', path: 'settings/subtitles', anyOf: ['library:read'] },
 	{ title: 'Users', path: 'users', anyOf: ['users:manage'] },
 	{ title: 'Roles', path: 'roles', anyOf: ['roles:manage'] },
 	{
