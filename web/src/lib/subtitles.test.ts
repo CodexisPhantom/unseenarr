@@ -2,11 +2,13 @@ import { describe, expect, it } from 'vitest';
 import {
 	cutoffLabel,
 	draftOf,
+	draftPayload,
 	draftProblem,
 	isLanguageCode,
 	itemLabel,
 	itemsSummary,
 	moveDraftItem,
+	newDraftItem,
 	problemMessage,
 	removeDraftItem,
 	settingsChanges,
@@ -101,7 +103,7 @@ describe('isLanguageCode', () => {
 describe('draftProblem', () => {
 	const draft = (overrides: Partial<Draft>): Draft => ({
 		name: 'English',
-		items: [{ language: 'en', kind: 'normal' }],
+		items: [newDraftItem()],
 		cutoff: null,
 		...overrides
 	});
@@ -114,18 +116,9 @@ describe('draftProblem', () => {
 	it('names the first broken rule', () => {
 		expect(draftProblem(draft({ name: ' ' }))).toContain('name');
 		expect(draftProblem(draft({ items: [] }))).toContain('at least one');
-		expect(draftProblem(draft({ items: [{ language: 'EN', kind: 'normal' }] }))).toContain(
-			'language code'
-		);
+		expect(draftProblem(draft({ items: [newDraftItem('EN')] }))).toContain('language code');
 		expect(
-			draftProblem(
-				draft({
-					items: [
-						{ language: 'en', kind: 'normal' },
-						{ language: 'en', kind: 'normal' }
-					]
-				})
-			)
+			draftProblem(draft({ items: [newDraftItem(), newDraftItem()] }))
 		).toContain('repeats');
 		expect(draftProblem(draft({ cutoff: 1 }))).toContain('cutoff');
 	});
@@ -145,6 +138,29 @@ describe('moving and removing items', () => {
 		expect(removeDraftItem(base, 0).cutoff).toBe(0);
 		expect(removeDraftItem(base, 1).cutoff).toBeNull();
 		expect(removeDraftItem(base, 2).cutoff).toBe(1);
+	});
+
+	it('gives every draft item a stable unique id that follows the item', () => {
+		const ids = base.items.map((item) => item.id);
+		expect(new Set(ids).size).toBe(ids.length);
+		expect(ids.every((id) => id !== '')).toBe(true);
+		expect(moveDraftItem(base, 0, 2).items.map((item) => item.id)).toEqual([
+			ids[1],
+			ids[2],
+			ids[0]
+		]);
+		expect(removeDraftItem(base, 1).items.map((item) => item.id)).toEqual([ids[0], ids[2]]);
+		expect(newDraftItem().id).not.toBe(newDraftItem().id);
+	});
+
+	it('keeps row ids out of the payload and trims the name and languages', () => {
+		const payload = draftPayload({ ...base, name: '  English and French  ' });
+		expect(payload).toEqual({
+			name: 'English and French',
+			items: profile.items,
+			cutoff: profile.cutoff
+		});
+		expect(payload.items.every((item) => !('id' in item))).toBe(true);
 	});
 });
 

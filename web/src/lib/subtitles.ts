@@ -79,19 +79,46 @@ export function isLanguageCode(text: string): boolean {
 	return region === undefined || /^[A-Z]{2}$/.test(region);
 }
 
+/** A wanted subtitle in a draft. `id` keys the row in the form; it is never sent to the API. */
+export interface DraftItem extends LanguageItem {
+	id: string;
+}
+
+let draftItemCounter = 0;
+
+function nextDraftItemId(): string {
+	draftItemCounter += 1;
+	return `draft-item-${draftItemCounter}`;
+}
+
+export function newDraftItem(language = 'en', kind: SubtitleKind = 'normal'): DraftItem {
+	return { id: nextDraftItemId(), language, kind };
+}
+
 export interface Draft {
 	name: string;
-	items: LanguageItem[];
+	items: DraftItem[];
 	/** Index into `items`; null looks for every item. */
 	cutoff: number | null;
 }
 
 export function draftOf(profile: LanguageProfile | null): Draft {
-	if (!profile) return { name: '', items: [{ language: 'en', kind: 'normal' }], cutoff: null };
+	if (!profile) return { name: '', items: [newDraftItem()], cutoff: null };
 	return {
 		name: profile.name,
-		items: profile.items.map((item) => ({ ...item })),
+		items: profile.items.map((item) => ({ ...item, id: nextDraftItemId() })),
 		cutoff: profile.cutoff ?? null
+	};
+}
+
+export type LanguageProfileInput = components['schemas']['NewLanguageProfile'];
+
+/** The body to send for a draft, without the form-only row ids. */
+export function draftPayload(draft: Draft): LanguageProfileInput {
+	return {
+		name: draft.name.trim(),
+		items: draft.items.map((item) => ({ language: item.language.trim(), kind: item.kind })),
+		cutoff: draft.cutoff
 	};
 }
 
