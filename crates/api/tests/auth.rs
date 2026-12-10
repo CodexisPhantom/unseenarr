@@ -218,9 +218,10 @@ async fn wrong_password_is_refused() {
 async fn repeated_failed_sign_ins_are_rate_limited() {
     let app = App::new(None).await;
     app.seed_user().await;
+    let wrong = format!("{PASSWORD}-wrong");
     // The library rule for sign-in paths: 3 requests per 10 seconds.
     for attempt in 1..=3 {
-        let reply = app.sign_in("wrong password").await;
+        let reply = app.sign_in(&wrong).await;
         assert_eq!(
             reply.status,
             StatusCode::UNAUTHORIZED,
@@ -228,7 +229,7 @@ async fn repeated_failed_sign_ins_are_rate_limited() {
             reply.body
         );
     }
-    let reply = app.sign_in("wrong password").await;
+    let reply = app.sign_in(&wrong).await;
     assert_eq!(
         reply.status,
         StatusCode::TOO_MANY_REQUESTS,
