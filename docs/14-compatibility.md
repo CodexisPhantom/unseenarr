@@ -165,6 +165,9 @@ Notes:
 
 - Seerr asks for `/qualityProfile` with that capitalisation. Paths are
   case-insensitive here, so one route serves it.
+- `GET /series/lookup` accepts `tvdb:{id}` and plain titles (Seerr's two
+  forms). `tmdb:{id}` and `imdb:{id}` terms return `501` Not Implemented;
+  an empty or malformed term returns a `400` validation array on `term`.
 - `POST /series` with `addOptions.searchForMissingEpisodes = true` also needs
   `search:run`. Same decided answer as `POST /movie` above: the add succeeds
   and the search is skipped with a `warn` log line.
@@ -181,17 +184,23 @@ Notes:
   episodes). `qualityProfileId`, `tags`, `seriesType` and `seasonFolder`
   are accepted and ignored: a show has no quality profile or tags in
   Unseenarr, so series resources read back `qualityProfileId: 0` and
-  `tags: []`.
+  `tags: []`. The show change and the season list are stored in one
+  transaction. A season number the series does not have returns a `400`
+  validation array on `seasons` and changes nothing.
 - `POST /series`: unless `addOptions.monitor` is sent, the `seasons` list
   decides which seasons and episodes start out monitored (an explicit
-  `addOptions.monitor` wins over the list). A duplicate TVDB id returns a
+  `addOptions.monitor` wins over the list); those overrides are stored in
+  the same transaction as the show itself. A duplicate TVDB id returns a
   `400` validation array (`SeriesExistsValidator`).
 - `POST /series` with `addOptions.searchForMissingEpisodes = true`: the add
   succeeds and the search is skipped with a `warn` log line, both when the
   key lacks `search:run` and (until the compat command work, #79) when it
   has it. `DELETE /series/{id}` accepts and ignores `addImportExclusion`;
-  with `deleteFiles=true` the show folder is discarded before the library
-  record goes, so a failed discard leaves the series in place to retry.
+  with `deleteFiles=true` the library record is removed first and the show
+  folder discarded after it (compat handler only; the native shows delete
+  discards first and is unchanged), so a failed discard leaves an orphan
+  folder on disk — logged as an `error` with its path — and the removal
+  still succeeds.
 - The pinned Sonarr OpenAPI document is `v5.0.0.3041` (commit `03f822c`,
   `src/Sonarr.Api.V3/openapi.json`), stored as
   `fixtures/sonarr/openapi-5.0.0.3041.json`. `SONARR_VERSION` in
