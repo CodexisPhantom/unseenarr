@@ -66,6 +66,7 @@ RFC 9457 problem details, `Content-Type: application/problem+json`:
 | 400 | Malformed request |
 | 401 | No valid session or API key |
 | 403 | Authenticated, permission missing. Body names the required permission. |
+| 403 | Cookie-authenticated mutation with a foreign `Origin` (`code: "invalid_origin"`, docs/11-security.md) |
 | 404 | Resource does not exist |
 | 409 | Conflict, for example duplicate TMDB id |
 | 422 | Validation failed |
