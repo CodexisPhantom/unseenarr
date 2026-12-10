@@ -1,0 +1,183 @@
+import { moveItem } from './profiles.js';
+import type { components } from './api/schema.js';
+
+export type LanguageProfile = components['schemas']['LanguageProfile'];
+export type LanguageItem = components['schemas']['LanguageItem'];
+export type SubtitleKind = components['schemas']['SubtitleKind'];
+export type MovieSubtitle = components['schemas']['Subtitle'];
+export type MovieSubtitles = components['schemas']['MovieSubtitles'];
+export type SubtitleSettings = components['schemas']['SubtitleSettings'];
+export type SubtitleSettingsPatch = components['schemas']['SubtitleSettingsPatch'];
+
+export const subtitleKinds: readonly { value: SubtitleKind; label: string }[] = [
+	{ value: 'normal', label: 'Normal' },
+	{ value: 'hi', label: 'Hearing impaired' },
+	{ value: 'forced', label: 'Forced' }
+];
+
+export function kindLabel(kind: string): string {
+	return subtitleKinds.find((candidate) => candidate.value === kind)?.label ?? kind;
+}
+
+/** `en`, `en (hearing impaired)` or `fr (forced)`. */
+export function itemLabel(item: LanguageItem): string {
+	const kind = kindLabel(item.kind).toLowerCase();
+	return item.kind === 'normal' ? item.language : `${item.language} (${kind})`;
+}
+
+/** Wanted subtitles in preference order, for a table cell. */
+export function itemsSummary(items: readonly LanguageItem[]): string {
+	return items.map(itemLabel).join(', ');
+}
+
+/** The cutoff item of a profile, or what looking for every item says. */
+export function cutoffLabel(profile: Pick<LanguageProfile, 'items' | 'cutoff'>): string {
+	if (profile.cutoff == null) return 'Every item';
+	const item = profile.items[profile.cutoff];
+	return item ? itemLabel(item) : '—';
+}
+
+/** A name for a stored subtitle kind, which the API sends as plain text. */
+export function sourceLabel(subtitle: Pick<MovieSubtitle, 'provider'>): string {
+	return subtitle.provider ? subtitle.provider : 'On disk';
+}
+
+/**
+ * Subtitles ordered by the movie file they belong to (in `fileIds` order,
+ * unknown files last), then by file name.
+ */
+export function sortSubtitles(
+	subtitles: readonly MovieSubtitle[],
+	fileIds: readonly number[]
+): MovieSubtitle[] {
+	const rank = (subtitle: MovieSubtitle) => {
+		const index = fileIds.indexOf(subtitle.movieFileId);
+		return index === -1 ? fileIds.length : index;
+	};
+	return [...subtitles].sort(
+		(a, b) => rank(a) - rank(b) || a.relativePath.localeCompare(b.relativePath)
+	);
+}
+
+/** The API problem as one message, with field errors when the server sent any. */
+export function problemMessage(error: {
+	detail?: string | null;
+	title?: string | null;
+	errors?: Array<{ field: string; message: string }> | null;
+}): string {
+	if (error.errors && error.errors.length > 0) {
+		return error.errors.map((entry) => `${entry.field}: ${entry.message}`).join('; ');
+	}
+	return error.detail ?? error.title ?? 'The request failed.';
+}
+
+/** A lower case ISO 639-1 code, with an upper case region (`en`, `pt-BR`). */
+export function isLanguageCode(text: string): boolean {
+	const [language, region, ...rest] = text.split('-');
+	if (rest.length > 0) return false;
+	if (!/^[a-z]{2}$/.test(language)) return false;
+	return region === undefined || /^[A-Z]{2}$/.test(region);
+}
+
+export interface Draft {
+	name: string;
+	items: LanguageItem[];
+	/** Index into `items`; null looks for every item. */
+	cutoff: number | null;
+}
+
+export function draftOf(profile: LanguageProfile | null): Draft {
+	if (!profile) return { name: '', items: [{ language: 'en', kind: 'normal' }], cutoff: null };
+	return {
+		name: profile.name,
+		items: profile.items.map((item) => ({ ...item })),
+		cutoff: profile.cutoff ?? null
+	};
+}
+
+/** The first rule the draft breaks, as the server words it, or an empty string. */
+export function draftProblem(draft: Draft): string {
+	if (!draft.name.trim()) return 'The name must not be empty.';
+	if (draft.items.length === 0) return 'Add at least one wanted subtitle.';
+	const seen = new Set<string>();
+	for (const item of draft.items) {
+		if (!isLanguageCode(item.language))
+			return `\`${item.language}\` is not a language code such as \`en\` or \`pt-BR\`.`;
+		const key = `${item.language}|${item.kind}`;
+		if (seen.has(key)) return `The list repeats ${itemLabel(item)}.`;
+		seen.add(key);
+	}
+	if (draft.cutoff !== null && (draft.cutoff < 0 || draft.cutoff >= draft.items.length))
+		return 'Choose a cutoff that is in the list.';
+	return '';
+}
+
+/** The draft with the item at `from` moved to `to`; the cutoff follows its item. */
+export function moveDraftItem(draft: Draft, from: number, to: number): Draft {
+	const items = moveItem(draft.items, from, to);
+	let cutoff = draft.cutoff;
+	if (cutoff !== null) {
+		if (cutoff === from) cutoff = to;
+		else if (from < to && cutoff > from && cutoff <= to) cutoff -= 1;
+		else if (to < from && cutoff >= to && cutoff < from) cutoff += 1;
+	}
+	return { ...draft, items, cutoff };
+}
+
+/** The draft without the item at `index`. A removed cutoff looks for every item. */
+export function removeDraftItem(draft: Draft, index: number): Draft {
+	const items = draft.items.filter((_, i) => i !== index);
+	let cutoff = draft.cutoff;
+	if (cutoff !== null) {
+		if (cutoff === index) cutoff = null;
+		else if (cutoff > index) cutoff -= 1;
+	}
+	return { ...draft, items, cutoff };
+}
+
+export interface SettingsDraft {
+	defaultProfileId: number | null;
+	minimumScore: number;
+	excludeMachineTranslated: boolean;
+	/** Empty keeps the stored secret. */
+	apiKey: string;
+	username: string;
+	password: string;
+}
+
+export function settingsDraftOf(settings: SubtitleSettings): SettingsDraft {
+	return {
+		defaultProfileId: settings.defaultProfileId ?? null,
+		minimumScore: settings.minimumScore,
+		excludeMachineTranslated: settings.excludeMachineTranslated,
+		apiKey: '',
+		username: '',
+		password: ''
+	};
+}
+
+/** The first rule the settings draft breaks, or an empty string. */
+export function settingsProblem(draft: SettingsDraft): string {
+	if (!Number.isInteger(draft.minimumScore) || draft.minimumScore < 0 || draft.minimumScore > 100)
+		return 'Minimum score must be a whole number between 0 and 100.';
+	return '';
+}
+
+/**
+ * The fields to send: only what changed. A secret is sent only when a new
+ * one was typed; an empty secret field keeps the stored one.
+ */
+export function settingsChanges(draft: SettingsDraft, settings: SubtitleSettings): SubtitleSettingsPatch {
+	const body: SubtitleSettingsPatch = {};
+	if (draft.defaultProfileId !== (settings.defaultProfileId ?? null)) {
+		body.defaultProfileId = draft.defaultProfileId;
+	}
+	if (draft.minimumScore !== settings.minimumScore) body.minimumScore = draft.minimumScore;
+	if (draft.excludeMachineTranslated !== settings.excludeMachineTranslated) {
+		body.excludeMachineTranslated = draft.excludeMachineTranslated;
+	}
+	if (draft.apiKey.trim()) body.apiKey = draft.apiKey.trim();
+	if (draft.username.trim()) body.username = draft.username.trim();
+	if (draft.password.trim()) body.password = draft.password.trim();
+	return body;
+}

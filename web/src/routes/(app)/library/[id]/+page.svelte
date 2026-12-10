@@ -7,6 +7,7 @@
 	import MovieDeleteDialog from '#lib/components/movie-delete-dialog.svelte';
 	import MovieEditDialog from '#lib/components/movie-edit-dialog.svelte';
 	import MovieSearchDialog from '#lib/components/movie-search-dialog.svelte';
+	import MovieSubtitles from '#lib/components/movie-subtitles.svelte';
 	import NoAccess from '#lib/components/no-access.svelte';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
@@ -292,6 +293,8 @@
 				</Table.Body>
 			</Table.Root>
 		{/if}
+
+		<MovieSubtitles movieId={id} files={files.data ?? []} />
 
 		{#if search}
 			<MovieSearchDialog
