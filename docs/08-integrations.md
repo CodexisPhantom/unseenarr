@@ -269,6 +269,34 @@ subtitle stays wanted and the manual search in the UI lists every
 candidate with its score. A hash match plus the TMDB id is enough (70); the
 id plus the release group and the source is enough (60); the id alone is not.
 
+### Manual search, download and delete
+
+One movie file at a time, all under `subtitles:manage` (and the caller's
+library scope, as for the scan):
+
+| Route | Does |
+|---|---|
+| `GET /movies/{id}/files/{fid}/subtitles/search?language=&kind=` | Every candidate the provider offers for the file, with its score, best first (ties by download count). `language` and `kind` are optional filters and are validated. No download quota is used. |
+| `POST /movies/{id}/files/{fid}/subtitles/download` | Downloads the candidate named by `providerId`, `language` and `kind`, writes it next to the video and records the row with the score from the search. |
+| `DELETE /movies/{id}/subtitles/{sid}` | Removes the subtitle file and its row (see [09-filesystem.md](09-filesystem.md)). |
+
+A manual search lists every candidate, also below `subtitles.minimum_score`
+and machine or AI translated ones: the score is shown so the user can judge.
+Downloading is the explicit choice, so it does not apply the minimum score or
+the machine-translation exclusion. The candidate is looked up again with the
+given language and kind; one that is not a candidate for them is a 422 on
+`providerId`. When the file already has a subtitle for that language and kind
+the answer is 409 `subtitle_exists`, before any quota is spent, and a file on
+disk is never overwritten. A missing provider configuration is 409
+`subtitle_provider_not_configured`. Provider failures are 502 with a
+`subtitle_provider_*` code; an exhausted download quota is 429
+`subtitle_quota_exhausted` with the reset time in the detail, and the quota is
+stored so later downloads stop until it resets, as for the automatic fetch.
+
+Deleting a subtitle does not change what the language profile wants: while
+the item is still wanted, the scheduled fetch may download a subtitle for it
+again.
+
 ### Download flow
 
 1. For a wanted item, search with the movie's ids and the hash of the file.
