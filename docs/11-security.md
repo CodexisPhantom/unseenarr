@@ -49,7 +49,13 @@ Measured on the mounted router (#30, tests in `crates/api/tests/auth.rs`):
 ## Passwords
 
 Hashed by the auth library. Minimum length 10. No composition rules. Login
-is rate limited per IP and per account.
+is rate limited per client IP and path: 3 sign-in requests per 10 seconds
+from one client, then 429 (sign-up allows 20 per minute; it stays closed by
+policy and only admitted sign-ups succeed). The limiter is enabled
+explicitly in `auth::build`, not via `NODE_ENV`, and its
+counters live in the database (`rate_limit` table), so they survive a
+restart. Limiting is per IP, not per account: an attacker who rotates
+addresses is slowed only by the per-IP rule and Argon2id hashing.
 
 Measured on the spike server (2026-11-16):
 

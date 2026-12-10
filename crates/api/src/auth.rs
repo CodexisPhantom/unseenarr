@@ -6,9 +6,11 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use crate::base_path;
 use async_trait::async_trait;
+use better_auth::middleware::{RateLimitConfig, RateLimitStorageKind};
 use better_auth::plugins::endpoint_context::EndpointContext;
 use better_auth::plugins::user_admission::{
     UserValidationAction, UserValidationData, UserValidationRejection, ValidateUserInfo,
@@ -213,6 +215,18 @@ pub async fn build(
     };
     let auth = BetterAuth::<AppAuthSchema>::new(config)
         .store(store)
+        // On explicitly, with database counters: the library default follows
+        // `NODE_ENV`, which nothing sets (#316). Sign-in keeps the library
+        // rule (3 per 10 seconds); sign-up gets a wider window because it is
+        // closed by `Policy` and only admitted sign-ups (first-run setup,
+        // admin-created users) legitimately arrive in bursts.
+        .rate_limit(
+            RateLimitConfig::new()
+                .enabled(true)
+                .storage(RateLimitStorageKind::Database)
+                .endpoint("/sign-in/email", Duration::from_secs(10), 3.0)
+                .endpoint("/sign-up/email", Duration::from_secs(60), 20.0),
+        )
         .validate_user_info(Arc::new(policy.clone()))
         .plugin(
             // Sign-up stays enabled in the library; `Policy` closes it.
