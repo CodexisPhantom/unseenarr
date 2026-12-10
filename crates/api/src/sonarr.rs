@@ -2,11 +2,12 @@
 //! (docs/14-compatibility.md, section D "Sonarr endpoints (M8)").
 //!
 //! Shared endpoints (`system/status`, `qualityprofile`, `rootfolder`,
-//! `languageprofile`, and `tag`) are served here, the series read endpoints
-//! live in [`crate::sonarr_series`], and the episode endpoints live in
-//! [`crate::sonarr_episodes`]. Series add, update, delete and lookup, plus
-//! `queue` and `command`, await the shows CRUD layer (#88) and downloads queue
-//! (#63) and fall through to the logged `501 Not Implemented` fallback.
+//! `languageprofile`, and `tag`) are served here, the series endpoints
+//! (reads, lookup, add, update and delete) live in
+//! [`crate::sonarr_series`], and the episode endpoints live in
+//! [`crate::sonarr_episodes`]. `queue` and `command` await the compat
+//! command and queue work (#79) and fall through to the logged
+//! `501 Not Implemented` fallback.
 
 use std::path::Path;
 
@@ -81,6 +82,24 @@ pub fn routes() -> CompatRouter {
             Method::GET,
             "/series/{id}",
             crate::sonarr_series::get_series,
+        )
+        .require(
+            Permission::LibraryAdd,
+            Method::POST,
+            "/series",
+            crate::sonarr_series::create_series,
+        )
+        .require(
+            Permission::LibraryEdit,
+            Method::PUT,
+            "/series",
+            crate::sonarr_series::update_series,
+        )
+        .require(
+            Permission::LibraryDelete,
+            Method::DELETE,
+            "/series/{id}",
+            crate::sonarr_series::delete_series,
         )
         .require(
             Permission::LibraryRead,
