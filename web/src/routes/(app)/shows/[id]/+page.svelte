@@ -15,6 +15,7 @@
 	import {
 		defaultOpenSeason,
 		episodeCode,
+		isValidShowId,
 		monitorNewItemsNames,
 		monitoredEpisodes,
 		seasonLabel,
@@ -24,12 +25,13 @@
 	} from '#lib/shows.js';
 
 	const id = $derived(Number(page.params.id));
+	const validId = $derived(isValidShowId(id));
 	const read = $derived(session.can('library:read'));
 	const edit = $derived(session.can('library:edit'));
 
 	const show = createQuery(() => ({
 		queryKey: ['show', id],
-		enabled: read && Number.isInteger(id),
+		enabled: read && validId,
 		retry: false,
 		queryFn: async () => {
 			const { data, error, response } = await api.GET('/api/v1/shows/{id}', {
@@ -161,7 +163,9 @@
 {:else}
 	<p class="text-sm"><a class="underline" href={resolve('shows')}>← TV shows</a></p>
 
-	{#if show.isPending}
+	{#if !validId}
+		<p role="alert" class="mt-4 text-destructive">This show was not found</p>
+	{:else if show.isPending}
 		<p class="mt-4 text-muted-foreground">Loading…</p>
 	{:else if show.isError}
 		<p class="mt-4 text-destructive">{show.error.message}</p>

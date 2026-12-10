@@ -4,6 +4,7 @@ import {
 	defaultOpenSeason,
 	episodeCode,
 	existingShow,
+	isValidShowId,
 	matchesShow,
 	monitorNewItemsNames,
 	monitorOptionNames,
@@ -78,6 +79,17 @@ const dune = show({
 	tvdbId: 30
 });
 const all = [matrix, alien, dune];
+
+describe('isValidShowId', () => {
+	it('accepts positive integers only', () => {
+		expect(isValidShowId(1)).toBe(true);
+		expect(isValidShowId(0)).toBe(false);
+		expect(isValidShowId(-1)).toBe(false);
+		expect(isValidShowId(1.5)).toBe(false);
+		expect(isValidShowId(Number.NaN)).toBe(false);
+		expect(isValidShowId(Number.POSITIVE_INFINITY)).toBe(false);
+	});
+});
 
 describe('matchesShow', () => {
 	it('lets everything through without filters', () => {

@@ -16,6 +16,11 @@ export const noShowFilters: ShowFilters = {
 	monitored: 'all'
 };
 
+/** Whether `id` can identify a show in the library. */
+export function isValidShowId(id: number): boolean {
+	return Number.isInteger(id) && id > 0;
+}
+
 /** The episode choices on add (`monitorOption` in the API). */
 export const monitorOptionNames: Record<string, string> = {
 	all: 'All episodes',
