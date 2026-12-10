@@ -256,7 +256,7 @@ pub async fn list_series(
     State(state): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<Vec<SeriesResource>>, CompatError> {
-    let allowed = allowed_folders_for_read(&state, &caller).await?;
+    let allowed = allowed_folders_for_read(&state, &caller, Permission::LibraryRead).await?;
     let models = match query_param(&params, "tvdbId").map(str::trim) {
         Some(raw) if !raw.is_empty() => {
             let tvdb_id = raw
