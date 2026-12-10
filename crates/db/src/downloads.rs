@@ -345,9 +345,12 @@ pub async fn set_movie(
     Ok(Some(active.update(db).await?))
 }
 
-/// Adds a release to the movie's blocklist unless it is already listed. A
-/// unique index on (`movie_id`, `release_title`) makes the insert conflict-safe,
-/// so concurrent failures cannot create duplicate rows.
+/// Adds a release to the movie's blocklist unless it is already listed. The
+/// key is (`movie_id`, normalized `release_title`, docs/06-state-machines.md,
+/// "Blocklist"), so a case or separator variant of a listed release stays one
+/// entry; `release_title` keeps the first seen original for display. A unique
+/// index on the key makes the insert conflict-safe, so concurrent failures
+/// cannot create duplicate rows.
 async fn blocklist_release(
     txn: &DatabaseTransaction,
     movie_id: i32,
@@ -358,15 +361,21 @@ async fn blocklist_release(
     let insert = blocklist::Entity::insert(blocklist::ActiveModel {
         movie_id: Set(movie_id),
         release_title: Set(release_title.to_owned()),
+        release_title_normalized: Set(unseenarr_core::scoring::normalize_release_title(
+            release_title,
+        )),
         indexer_id: Set(indexer_id),
         reason: Set(reason.to_owned()),
         created_at: Set(crate::now()),
         ..Default::default()
     })
     .on_conflict(
-        OnConflict::columns([blocklist::Column::MovieId, blocklist::Column::ReleaseTitle])
-            .do_nothing()
-            .to_owned(),
+        OnConflict::columns([
+            blocklist::Column::MovieId,
+            blocklist::Column::ReleaseTitleNormalized,
+        ])
+        .do_nothing()
+        .to_owned(),
     )
     .exec(txn)
     .await;
@@ -376,8 +385,9 @@ async fn blocklist_release(
     }
 }
 
-/// Marks a download as `removed` and optionally adds its release to `blocklist`
-/// in one transaction. Returns the previous model, or `None` if not found or
+/// Marks a download as `removed` and, only when `add_to_blocklist` is set,
+/// adds its release to `blocklist` in one transaction (docs/06-state-machines.md,
+/// "Blocklist"). Returns the previous model, or `None` if not found or
 /// already in a final state.
 pub async fn mark_removed(
     db: &DatabaseConnection,
@@ -414,9 +424,12 @@ pub async fn mark_removed(
 }
 
 /// Moves a download to `failed`, records `error` with it, and adds its release
-/// to `blocklist` in one transaction. `Ok(None)` when the row is gone, is
-/// already failed, or the move is not allowed; otherwise the row before and
-/// after.
+/// to `blocklist` in one transaction. This is the `Failed` path only:
+/// stalled, client error and lost-from-client downloads land here and are
+/// blocklisted, while an import failure goes to `importFailed` through
+/// [`advance`] and is not blocklisted (docs/06-state-machines.md, "Blocklist").
+/// `Ok(None)` when the row is gone, is already failed, or the move is not
+/// allowed; otherwise the row before and after.
 pub async fn fail_and_blocklist(
     db: &DatabaseConnection,
     id: i32,
@@ -812,41 +825,56 @@ mod tests {
         let (db, _dir) = temp_db().await;
         let movie_id = seed_movie(&db).await;
 
-        // Separate transactions stand in for two concurrent failures.
-        for _ in 0..2 {
+        // Separate transactions stand in for two concurrent failures. The
+        // second failure names the same release under a case and separator
+        // variant: one key, one row, and the first title is kept.
+        for title in [
+            "The.Matrix.1999.1080p.BluRay",
+            "the matrix 1999 1080p bluray",
+        ] {
             let txn = db.begin().await.unwrap();
-            blocklist_release(
-                &txn,
-                movie_id,
-                "The.Matrix.1999.1080p.BluRay",
-                None,
-                "Removed from queue",
-            )
-            .await
-            .unwrap();
+            blocklist_release(&txn, movie_id, title, None, "Removed from queue")
+                .await
+                .unwrap();
             txn.commit().await.unwrap();
         }
 
         let listed = list_blocklist_for_movie(&db, movie_id).await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].release_title, "The.Matrix.1999.1080p.BluRay");
+        assert_eq!(
+            listed[0].release_title_normalized,
+            "the matrix 1999 1080p bluray"
+        );
     }
 
     #[tokio::test]
     async fn blocklist_unique_index_rejects_a_duplicate_row() {
         let (db, _dir) = temp_db().await;
         let movie_id = seed_movie(&db).await;
-        let new_row = || blocklist::ActiveModel {
+        let new_row = |release_title: &str| blocklist::ActiveModel {
             movie_id: Set(movie_id),
-            release_title: Set("The.Matrix.1999.1080p.BluRay".into()),
+            release_title: Set(release_title.to_owned()),
+            release_title_normalized: Set(unseenarr_core::scoring::normalize_release_title(
+                release_title,
+            )),
             indexer_id: Set(None),
             reason: Set("Removed from queue".into()),
             created_at: Set(crate::now()),
             ..Default::default()
         };
 
-        new_row().insert(&db).await.unwrap();
-        assert!(new_row().insert(&db).await.is_err());
+        new_row("The.Matrix.1999.1080p.BluRay")
+            .insert(&db)
+            .await
+            .unwrap();
+        // A separator and case variant shares the normalized key and is refused.
+        assert!(
+            new_row("THE_MATRIX_1999_1080p_BluRay")
+                .insert(&db)
+                .await
+                .is_err()
+        );
 
         let listed = list_blocklist_for_movie(&db, movie_id).await.unwrap();
         assert_eq!(listed.len(), 1);
@@ -947,6 +975,68 @@ mod tests {
         assert_eq!(queued[0].movie_id, None);
         assert_eq!(queued[0].title, "Example Show");
         assert_eq!(queued[0].episode_ids, episode_ids);
+    }
+
+    #[tokio::test]
+    async fn failed_blocklists_but_import_failed_does_not() {
+        use unseenarr_core::download::DownloadState as S;
+        let (db, _dir) = temp_db().await;
+        let movie_id = seed_movie(&db).await;
+        let new_download = |id: &str, state: &str, release_title: &str| NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: id.into(),
+            release_title: release_title.into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 10_000_000_000,
+            state: state.into(),
+        };
+
+        // `Failed` (stalled, client error, lost) blocklists its release.
+        let failed = create(
+            &db,
+            new_download(
+                "hash-failed-kind",
+                "downloading",
+                "The.Matrix.1999.1080p.BluRay",
+            ),
+        )
+        .await
+        .unwrap();
+        let (_, after) = fail_and_blocklist(&db, failed.id, Some("no progress".into()), "stalled")
+            .await
+            .unwrap()
+            .expect("downloading -> failed moves");
+        assert_eq!(after.state, "failed");
+        let blocked = list_blocklist_for_movie(&db, movie_id).await.unwrap();
+        assert_eq!(blocked.len(), 1);
+        assert_eq!(blocked[0].reason, "stalled");
+
+        // `ImportFailed` keeps its release grabbable for a manual retry, so
+        // it adds no entry of its own.
+        let importing = create(
+            &db,
+            new_download(
+                "hash-import-kind",
+                "importing",
+                "The.Matrix.1999.720p.BluRay",
+            ),
+        )
+        .await
+        .unwrap();
+        let (_, after) = advance(&db, importing.id, S::ImportFailed, Some("disk full".into()))
+            .await
+            .unwrap()
+            .expect("importing -> importFailed moves");
+        assert_eq!(after.state, "importFailed");
+        assert_eq!(
+            list_blocklist_for_movie(&db, movie_id).await.unwrap().len(),
+            1,
+            "the import failure adds no second entry"
+        );
     }
 
     #[tokio::test]

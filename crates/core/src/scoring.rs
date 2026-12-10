@@ -225,7 +225,7 @@ pub struct Context<'a> {
     pub custom_formats: &'a [ScoredFormat],
     pub existing: Option<Existing>,
     /// Release titles on the movie's blocklist. A release whose title matches
-    /// one of these is rejected.
+    /// one of these after [`normalize_release_title`] is rejected.
     pub blocklisted: &'a [String],
     /// Effective protocol preference (use [`ProtocolPreference::resolve`] to
     /// combine a profile override with a global default).
@@ -480,6 +480,31 @@ fn cutoff_rank(profile: &Profile) -> Option<usize> {
     })
 }
 
+/// The blocklist key for one release title (docs/06-state-machines.md,
+/// "Blocklist"): lower case, every run of non-alphanumeric characters becomes
+/// one space, and leading and trailing separators are dropped. Titles that
+/// differ only in case or separators (`The.Matrix.1999`,
+/// `the matrix 1999`, `THE_MATRIX_1999`) share one key; different words do
+/// not. Normalizing an already normalized title returns it unchanged.
+#[must_use]
+pub fn normalize_release_title(title: &str) -> String {
+    let mut normalized = String::with_capacity(title.len());
+    let mut separator = true;
+    for character in title.chars().flat_map(char::to_lowercase) {
+        if character.is_alphanumeric() {
+            normalized.push(character);
+            separator = false;
+        } else if !separator {
+            normalized.push(' ');
+            separator = true;
+        }
+    }
+    if normalized.ends_with(' ') {
+        normalized.pop();
+    }
+    normalized
+}
+
 fn normalize(title: &str) -> String {
     title
         .chars()
@@ -643,7 +668,12 @@ pub fn evaluate<'a>(ctx: &Context<'a>, candidate: Candidate<'a>) -> Decision<'a>
     if !allowed {
         rejections.push(Rejection::QualityNotAllowed);
     }
-    if ctx.blocklisted.iter().any(|title| title == release.title()) {
+    let normalized_title = normalize_release_title(release.title());
+    if ctx
+        .blocklisted
+        .iter()
+        .any(|title| normalize_release_title(title) == normalized_title)
+    {
         rejections.push(Rejection::Blocklisted);
     }
     if let (Some(limits), Some(size)) = (limits, release.size()) {

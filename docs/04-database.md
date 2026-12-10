@@ -129,7 +129,12 @@ folder, quality profile, minimum availability) for movies added from it.
 | `download_clients` | `id` int PK, `name`, `kind` text (`qbittorrent`, `sabnzbd`), `url`, `username` null, `password` null (secret), `api_key` null (secret; required for sabnzbd), `category` text, `remote_path` text null, `local_path` text null, `remove_completed` bool default false, `enabled` bool, `created_at` | unique(`name`) |
 | `download_client_tags` | `download_client_id` FK cascade, `tag_id` FK cascade | PK(`download_client_id`, `tag_id`); index(`tag_id`) |
 | `downloads` | `id` int PK, `movie_id` int FK cascade, `movie_profile_id` int null FK set null, `indexer_id` int null FK set null, `download_client_id` int null FK set null, `client_download_id` text (torrent hash), `release_title`, `quality_id` int, `custom_format_score` int default 0, `size` int, `state` text, `error` null, `attempts` int default 0, `grabbed_at`, `completed_at` null, `imported_at` null | unique(`download_client_id`, `client_download_id`); index(`state`); index(`movie_id`) |
-| `blocklist` | `id` int PK, `movie_id` int FK cascade, `release_title`, `indexer_id` int null FK set null, `reason`, `created_at` | unique(`movie_id`, `release_title`); index(`movie_id`) |
+| `blocklist` | `id` int PK, `movie_id` int FK cascade, `release_title`, `release_title_normalized`, `indexer_id` int null FK set null, `reason`, `created_at` | unique(`movie_id`, `release_title_normalized`); index(`movie_id`) |
+
+`release_title_normalized` is the blocklist key: the title lower-cased with
+every run of non-alphanumeric characters replaced by one space (see
+[06-state-machines.md](06-state-machines.md#blocklist)). `release_title`
+keeps the first seen original title for display.
 | `history` | `id` int PK, `movie_id` int null FK set null, `event` text, `data` json, `created_at` | index(`movie_id`, `created_at`) |
 
 Deleting a movie deletes its download rows. Deleting a download client keeps

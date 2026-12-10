@@ -198,6 +198,16 @@ fn torznab_feed() -> String {
       <torznab:attr name="peers" value="60" />
       <torznab:attr name="category" value="2000" />
     </item>
+    <item>
+      <title>THE_MATRIX_1999_1080p_BluRay_x264-ALPHA</title>
+      <guid>alpha-bluray-variant</guid>
+      <size>{size}</size>
+      <enclosure url="http://alpha.test/dl/bluray-variant" length="{size}" type="application/x-bittorrent" />
+      <torznab:attr name="infohash" value="1111222233334444555566667777888899990000" />
+      <torznab:attr name="seeders" value="40" />
+      <torznab:attr name="peers" value="50" />
+      <torznab:attr name="category" value="2000" />
+    </item>
   </channel>
 </rss>
 "#,
@@ -296,6 +306,11 @@ async fn failed_release_is_rejected_until_its_blocklist_entry_is_deleted() {
     let blocked = release(&reply, "alpha-bluray");
     assert_eq!(blocked["accepted"], false, "{blocked}");
     assert_eq!(rejection_codes(blocked), ["blocklisted"]);
+    // The same release under a case and separator variant shares the
+    // normalized blocklist key.
+    let variant = release(&reply, "alpha-bluray-variant");
+    assert_eq!(variant["accepted"], false, "{variant}");
+    assert_eq!(rejection_codes(variant), ["blocklisted"]);
 
     let (status, list) = app.owner(Method::GET, "/api/v1/blocklist", None).await;
     assert_eq!(status, StatusCode::OK, "{list}");
@@ -334,6 +349,9 @@ async fn failed_release_is_rejected_until_its_blocklist_entry_is_deleted() {
     let allowed = release(&reply, "alpha-bluray");
     assert_eq!(allowed["accepted"], true, "{allowed}");
     assert_eq!(rejection_codes(allowed), Vec::<&str>::new());
+    let allowed_variant = release(&reply, "alpha-bluray-variant");
+    assert_eq!(allowed_variant["accepted"], true, "{allowed_variant}");
+    assert_eq!(rejection_codes(allowed_variant), Vec::<&str>::new());
 
     let (status, _) = app
         .owner(

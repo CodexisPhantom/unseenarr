@@ -542,6 +542,14 @@ async fn retry_imports_a_download_after_its_source_path_appears() {
             .is_some_and(|error| !error.is_empty()),
         "{item}"
     );
+    // An import failure is not blocklisted: the release stays grabbable
+    // after a manual retry.
+    assert!(
+        db::downloads::list_blocklist_for_movie(&app.state.db, movie_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     std::fs::write(&source, b"movie").unwrap();
     let (status, reply) = app
