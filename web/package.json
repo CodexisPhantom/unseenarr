@@ -30,7 +30,7 @@
 		"@types/node": "^26.6.11",
 		"@vitest/coverage-v8": "^4.1.12",
 		"better-auth": "1.7.29",
-		"bits-ui": "^2.22.0",
+		"bits-ui": "^2.24.0",
 		"cn": "^0.5.2",
 		"eslint": "^10.15.0",
 		"eslint-plugin-svelte": "^3.24.1",
