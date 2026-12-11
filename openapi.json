@@ -1885,6 +1885,88 @@
         "x-permission": "queue:read"
       }
     },
+    "/api/v1/import-exclusions": {
+      "get": {
+        "tags": [
+          "import-exclusions"
+        ],
+        "summary": "Every exclusion, by kind then title.",
+        "operationId": "list_exclusions",
+        "responses": {
+          "200": {
+            "description": "The exclusion list",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ImportExclusion"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:read"
+      }
+    },
+    "/api/v1/import-exclusions/{id}": {
+      "delete": {
+        "tags": [
+          "import-exclusions"
+        ],
+        "summary": "Removes one exclusion, so the title can be added again.",
+        "operationId": "delete_exclusion",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Exclusion id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed"
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such exclusion",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:delete"
+      }
+    },
     "/api/v1/import-sources": {
       "get": {
         "tags": [
@@ -3666,7 +3748,7 @@
             }
           },
           "409": {
-            "description": "The movie is already added (`movie_exists`), its folder name is taken (`folder_taken`) or the TMDB key is not set (`tmdb_not_configured`)",
+            "description": "The movie is already added (`movie_exists`), on the import exclusion list (`movie_excluded`), its folder name is taken (`folder_taken`) or the TMDB key is not set (`tmdb_not_configured`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -3832,7 +3914,7 @@
         "tags": [
           "movies"
         ],
-        "summary": "Removes a movie from the library. With `deleteFiles=true` the movie's\nfolder is deleted from disk too; by default the folder stays untouched.",
+        "summary": "Removes a movie from the library. With `deleteFiles=true` the movie's\nfolder is deleted from disk too; by default the folder stays untouched.\nWith `addImportExclusion=true` the movie joins the import exclusion\nlist, so no add path re-adds it until the entry is removed.",
         "operationId": "delete_movie",
         "parameters": [
           {
@@ -3849,6 +3931,15 @@
             "name": "deleteFiles",
             "in": "query",
             "description": "Also delete the movie's folder on disk. Default `false`.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "addImportExclusion",
+            "in": "query",
+            "description": "Put the movie on the import exclusion list, so no add path re-adds\nit. Default `false`.",
             "required": false,
             "schema": {
               "type": "boolean"
@@ -4877,8 +4968,8 @@
             }
           }
         },
-        "x-permission": "authenticated",
-        "x-owner-only": true
+        "x-owner-only": true,
+        "x-permission": "authenticated"
       }
     },
     "/api/v1/permissions": {
@@ -7453,7 +7544,7 @@
             }
           },
           "409": {
-            "description": "The show is already added (`show_exists`) or no metadata provider key is set (`provider_not_configured`)",
+            "description": "The show is already added (`show_exists`), on the import exclusion list (`show_excluded`) or no metadata provider key is set (`provider_not_configured`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -7619,7 +7710,7 @@
         "tags": [
           "shows"
         ],
-        "summary": "Removes a show from the library. With `deleteFiles=true` the show's\nfolder is deleted from disk too; by default the folder stays untouched.",
+        "summary": "Removes a show from the library. With `deleteFiles=true` the show's\nfolder is deleted from disk too; by default the folder stays untouched.\nWith `addImportExclusion=true` the show joins the import exclusion\nlist, so no add path re-adds it until the entry is removed.",
         "operationId": "delete_show",
         "parameters": [
           {
@@ -7636,6 +7727,15 @@
             "name": "deleteFiles",
             "in": "query",
             "description": "Also delete the show's folder on disk. Default `false`.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "addImportExclusion",
+            "in": "query",
+            "description": "Put the show on the import exclusion list, so no add path re-adds\nit. Default `false`.",
             "required": false,
             "schema": {
               "type": "boolean"
@@ -10351,6 +10451,46 @@
           }
         ],
         "description": "One Radarr custom format object or an array of them."
+      },
+      "ImportExclusion": {
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "title",
+          "createdAt"
+        ],
+        "properties": {
+          "createdAt": {
+            "type": "string"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`movie` or `show`."
+          },
+          "title": {
+            "type": "string",
+            "description": "The title the movie or show had when it was excluded."
+          },
+          "tmdbId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "tvdbId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          }
+        }
       },
       "ImportSettings": {
         "type": "object",
