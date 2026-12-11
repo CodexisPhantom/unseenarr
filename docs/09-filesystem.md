@@ -412,6 +412,17 @@ byte-identical, which is the test of #92.
 - Recycle bin: set an absolute folder under Settings. Replaced and deleted
   files move to `<bin>/<UTC timestamp>/<relative path>`, and the cleanup task
   deletes timestamp folders older than the retention (7 days by default). An
-  empty setting keeps the old behaviour: files are deleted.
+  empty setting keeps the old behaviour: files are deleted. The bin may be
+  on a different filesystem than the library (a common Docker split): a
+  discard whose rename is refused there is copied into the bin instead —
+  a folder recursively, with everything in it, sidecar subtitles included —
+  and the original is removed only after the copy. When a discard fails,
+  the delete that asked for it deletes nothing: no file is discarded and
+  no library row is removed, and the response is 500
+  `recycle_bin_discard_failed` with a detail saying so, so the surviving
+  record is not a silently lost delete. Retrying after fixing the bin path
+  or permissions completes it. There is no restore from the UI (#136 put
+  it out of scope); a discarded entry is moved back by hand from
+  `<bin>/<UTC timestamp>/<relative path>` while it is still retained.
 - Extra files: sidecar subtitles only, in V1.
 - Case-insensitive and Windows filesystems: supported.
