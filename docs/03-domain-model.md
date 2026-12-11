@@ -87,6 +87,9 @@ Decided 2026-11-15, see ADR 0010.
 - Files found on disk that belong to no profile (a second cut, an old copy)
   are kept as unmanaged files. Unseenarr lists them and never upgrades or
   deletes them on its own.
+- A disk rescan reconciles the movie folders with the stored files: files
+  gone from disk are removed, and new files fill profiles that have no
+  file or stay unmanaged. See [09-filesystem.md](09-filesystem.md#rescanning-disk).
 - Editions are a property of a file, not a separate slot. To keep two
   editions on purpose, use two profiles or leave one unmanaged.
 
@@ -112,8 +115,9 @@ for the provider and [09-filesystem.md](09-filesystem.md) for the names.
   profile and a file, and an item of the profile up to the cutoff has no
   subtitle yet.
 - Subtitle files found next to a video are subtitles too: they are
-  recorded at import and by a library scan, with no provider. A downloaded
-  subtitle never replaces one that was imported or added by the user.
+  recorded at import, by a library scan and by a disk rescan, with no
+  provider. A downloaded subtitle never replaces one that was imported or
+  added by the user.
 - Replacing the video file keeps its subtitles: they are renamed with the
   new file. A subtitle that came from a provider is searched again only when
   the user asks. Not for V1: syncing subtitles to a new cut of the film.
