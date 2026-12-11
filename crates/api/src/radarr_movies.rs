@@ -818,7 +818,10 @@ pub async fn update_movie(
     state.publish_movie_changed_in_library(update.id, library_id);
 
     // Upstream `PUT /movie/{id}` answers 202; Seerr's body-id form keeps it.
-    Ok((StatusCode::ACCEPTED, Json(movie_resource_of(&state, &stored).await?)))
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(movie_resource_of(&state, &stored).await?),
+    ))
 }
 
 #[derive(Debug, Deserialize, Default)]

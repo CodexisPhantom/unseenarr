@@ -12,9 +12,9 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use arr_compat::radarr::{COMPAT_ENDPOINTS, RADARR_VERSION};
 use arr_compat::radarr::dto::*;
 use arr_compat::radarr::map::{self, *};
+use arr_compat::radarr::{COMPAT_ENDPOINTS, RADARR_VERSION};
 use serde::Serialize;
 use serde_json::{Value, json};
 use unseenarr_core::profile::Item;
@@ -815,7 +815,11 @@ const FIXTURE_SHAPES: &[(&str, &str, bool)] = &[
     ("system_status.json", "SystemResource", false),
     ("movie.json", "MovieResource", true),
     ("qualityprofile.json", "QualityProfileResource", true),
-    ("qualityprofile-schema.json", "QualityProfileResource", false),
+    (
+        "qualityprofile-schema.json",
+        "QualityProfileResource",
+        false,
+    ),
     ("rootfolder.json", "RootFolderResource", true),
     ("tag.json", "TagResource", true),
     ("language.json", "LanguageResource", true),
@@ -901,9 +905,7 @@ fn sample_for(schema: &str) -> Value {
         }))
         .unwrap(),
         "TagResource" => serde_json::to_value(map::tag(1, "4k")).unwrap(),
-        "LanguageResource" => {
-            serde_json::to_value(&map::language_resources()[0]).unwrap()
-        }
+        "LanguageResource" => serde_json::to_value(&map::language_resources()[0]).unwrap(),
         "QueueResourcePagingResource" => serde_json::to_value(page(
             vec![queue_item(&queue(), "2026-11-25")],
             1,
@@ -1004,9 +1006,7 @@ fn compare_keys(recorded: &Value, ours: &Value, path: &str, problems: &mut Vec<S
                     continue;
                 }
                 let dotted = format!("{path}.{key}");
-                if RECORDED_OMITS.contains(&dotted.as_str())
-                    || RECORDED_OMITS_ANY.contains(&path)
-                {
+                if RECORDED_OMITS.contains(&dotted.as_str()) || RECORDED_OMITS_ANY.contains(&path) {
                     continue;
                 }
                 problems.push(format!("{dotted}: in ours but not recorded"));
@@ -1085,8 +1085,8 @@ fn every_implemented_endpoint_has_a_fixture_and_the_pinned_status() {
         } else {
             format!("/api/v3{rest}")
         };
-        let operation = &document["paths"][&upstream_path]
-            [endpoint.method.to_ascii_lowercase().as_str()];
+        let operation =
+            &document["paths"][&upstream_path][endpoint.method.to_ascii_lowercase().as_str()];
         assert!(
             !operation.is_null(),
             "{} {}: no such path in the pinned document",

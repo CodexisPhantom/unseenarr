@@ -1084,7 +1084,12 @@ async fn seerr_request_sequence_test_lookup_add_command_queue() {
         .await;
     assert_eq!(status.status, StatusCode::OK, "{}", status.body);
     assert_eq!(status.body["appName"], "Radarr");
-    assert!(!status.body["version"].as_str().unwrap_or_default().is_empty());
+    assert!(
+        !status.body["version"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty()
+    );
     let profiles = lib
         .app
         .send(req("/radarr/api/v3/qualityprofile", &lib.key))
@@ -1172,7 +1177,14 @@ async fn seerr_request_sequence_test_lookup_add_command_queue() {
     // 7. Seerr's download tracker reads the paged queue.
     let queue = lib.app.send(req("/radarr/api/v3/queue", &lib.key)).await;
     assert_eq!(queue.status, StatusCode::OK, "{}", queue.body);
-    for key in ["page", "pageSize", "sortKey", "sortDirection", "totalRecords", "records"] {
+    for key in [
+        "page",
+        "pageSize",
+        "sortKey",
+        "sortDirection",
+        "totalRecords",
+        "records",
+    ] {
         assert!(queue.body.get(key).is_some(), "queue missing {key}");
     }
     assert!(queue.body["records"].is_array());
