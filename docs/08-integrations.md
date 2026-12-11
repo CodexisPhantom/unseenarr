@@ -41,7 +41,7 @@ Open question: ship a shared TMDB key, or require the Owner's own key.
 
 Use only the search modes and parameters that `caps` advertises.
 
-Proxy: one optional proxy (HTTP, HTTPS or SOCKS5, with optional credentials)
+Proxy: one optional proxy (HTTP, HTTPS, SOCKS5 or SOCKS5h, with optional credentials)
 in settings. It applies to indexer traffic only. Each indexer has a "use
 proxy" switch, default on. Local addresses bypass the proxy by default.
 TMDB, download clients and import sources are never proxied.

@@ -121,12 +121,18 @@ resource, and never appear in logs or in the audit log.
 Indexers, download clients and import sources are often on the local
 network, so private addresses cannot be blocked. The check is:
 
-- Scheme `http` or `https` only (proxy: also `socks5`).
+- Scheme `http` or `https` only (proxy: also `socks5` and `socks5h`).
 - No link-local addresses (`169.254.0.0/16`, `fe80::/10`), which include the
   cloud metadata address, and no unspecified, broadcast or multicast
   addresses.
 - The check runs on the resolved IP address at connect time, not only on
   the text of the URL, so a DNS name cannot point at a blocked address.
+  Through a proxy the target name is resolved by the proxy, so this
+  resolved-address check does not apply to a proxied target; the check on
+  the URL text itself still does. A target that bypasses the proxy gets
+  the resolved-address check.
+- Proxy environment variables (`HTTP_PROXY` and others) are ignored; the
+  only proxy is the one in settings, and it applies to indexer traffic only.
 - Redirects are followed only to the same host, at most 5.
 - "Test" endpoints return a status and a short message, never the raw
   response body.
