@@ -3067,6 +3067,58 @@
         "x-permission": "import:run"
       }
     },
+    "/api/v1/library/rescan": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Reconciles the stored files of the movies of one root folder with what\nis on disk now: files deleted by hand stop counting as present, a file\nreplaced at the same path gets its new size, new video files are stored\n(the largest ones become the file of a profile that has none, the rest\nare unmanaged) and subtitle sidecars are synced. Nothing on disk is\nmoved, renamed or deleted. A movie folder that cannot be read is\nskipped and left as stored.",
+        "operationId": "rescan",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScanRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "What the rescan changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RescanSummary"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "No such root folder",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "import:run"
+      }
+    },
     "/api/v1/library/scan": {
       "post": {
         "tags": [
@@ -12789,6 +12841,56 @@
           },
           "tags": {
             "$ref": "#/components/schemas/Counts"
+          }
+        }
+      },
+      "RescanSummary": {
+        "type": "object",
+        "description": "What one disk rescan did.",
+        "required": [
+          "moviesScanned",
+          "moviesSkipped",
+          "filesRemoved",
+          "filesUpdated",
+          "filesAdded",
+          "filesMatched"
+        ],
+        "properties": {
+          "filesAdded": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Video files found on disk that the movie did not have stored.",
+            "minimum": 0
+          },
+          "filesMatched": {
+            "type": "integer",
+            "format": "int32",
+            "description": "New files assigned to a movie profile that had no file.",
+            "minimum": 0
+          },
+          "filesRemoved": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Stored files whose file is gone from disk.",
+            "minimum": 0
+          },
+          "filesUpdated": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Stored files whose size on disk changed.",
+            "minimum": 0
+          },
+          "moviesScanned": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Movie folders that could be read and were reconciled.",
+            "minimum": 0
+          },
+          "moviesSkipped": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Movies left untouched because their folder could not be read.",
+            "minimum": 0
           }
         }
       },

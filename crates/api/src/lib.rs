@@ -515,6 +515,7 @@ pub fn routes() -> ApiRouter {
         )
         .require(Permission::ImportRun, routes!(library::scan))
         .require(Permission::ImportRun, routes!(library::adopt))
+        .require(Permission::ImportRun, routes!(library::rescan))
         .require(
             Permission::ImportRun,
             routes!(import_sources::list_sources, import_sources::create_source),
