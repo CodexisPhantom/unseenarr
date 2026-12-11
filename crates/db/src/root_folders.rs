@@ -5,7 +5,7 @@ use sea_orm::{
     QueryFilter, QueryOrder, QuerySelect, Set, SqlErr,
 };
 
-use crate::entities::{movies, root_folders};
+use crate::entities::{movies, root_folders, shows};
 
 #[derive(Debug)]
 pub enum RootFolderError {
@@ -96,6 +96,17 @@ pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<(), RootFolderEr
         return Err(RootFolderError::NotFound);
     }
     Ok(())
+}
+
+/// The folder names of the shows in a root folder.
+pub async fn show_folder_names(db: &DatabaseConnection, id: i32) -> Result<Vec<String>, DbErr> {
+    shows::Entity::find()
+        .select_only()
+        .column(shows::Column::FolderName)
+        .filter(shows::Column::RootFolderId.eq(id))
+        .into_tuple()
+        .all(db)
+        .await
 }
 
 /// The folder names of the movies in a root folder.
