@@ -124,6 +124,24 @@ TMDB is asked before anything is stored, so a TMDB failure leaves the
 collection as it was; send the request again to retry. The scheduled check
 for new movies of a monitored collection is M5.
 
+## Release search and grab
+
+A manual search (`GET /movies/{id}/releases`, the TV equivalents) scores
+every release against one movie profile (or show profile) and stores the
+results in a short-lived in-memory cache: 15 minutes by default, bounded
+in size, so a grab can refer to a result by id without asking an indexer
+again or exposing indexer download URLs to clients. A cache id is spent
+by a successful grab; a failed grab leaves it usable until it expires.
+
+Acceptance is judged at search time. A later grab rechecks only the facts
+that can change while the cache entry lives: the profile must still have
+no active download, the release must not have been blocklisted since, and
+the profile must still be wanted (no file, or a file below its cutoff
+while upgrades are allowed). A grab that fails these rechecks answers 422
+and sends nothing to a download client, whatever the cached verdict was.
+The RSS sync and the automatic searches grab only freshly scored releases,
+per wanted movie profile; they go through the same rechecks.
+
 ## Requests (design, ADR 0013)
 
 Routes land with #396. The permission catalog entries land with #395; until
