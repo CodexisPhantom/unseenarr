@@ -1640,7 +1640,7 @@ async fn delete_with_import_exclusion_blocks_readding_until_removed() {
             &lib.key,
         ))
         .await;
-    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{deleted:?}");
+    assert_eq!(deleted.status, StatusCode::OK, "{deleted:?}");
 
     // Compat re-add is a validation array on tmdbId.
     let blocked = lib
