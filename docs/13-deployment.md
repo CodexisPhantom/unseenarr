@@ -145,7 +145,14 @@ are still there.
 ## Health
 
 `GET /api/v1/health` returns 200 with version and database status. Public.
-The Docker image declares it as `HEALTHCHECK`.
+With a sub-path `UNSEENARR_BASE_URL` it also answers at that root path, while
+every other route serves only under the prefix.
+
+The Docker image declares it as `HEALTHCHECK` via `/healthcheck.sh`, which
+derives the host and port from `UNSEENARR_BIND` (default `0.0.0.0:7979`; a
+wildcard bind host is probed as `localhost`). A custom bind port or a sub-path
+base URL therefore does not mark a correctly running container unhealthy.
+Map the published port to the bind port when `UNSEENARR_BIND` changes.
 
 ## Backup and restore
 

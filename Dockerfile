@@ -45,9 +45,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /unseenarr /usr/local/bin/unseenarr
 COPY docker/entrypoint.sh /entrypoint.sh
+COPY --chmod=755 docker/healthcheck.sh /healthcheck.sh
 ENV PUID=1000 PGID=1000 UMASK=022 TZ=UTC
 VOLUME /config
 EXPOSE 7979
+# /healthcheck.sh derives host and port from UNSEENARR_BIND; health answers at
+# the root even under a sub-path base URL, so both stay healthy (#377).
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
-    CMD curl -fsS http://localhost:7979/api/v1/health || exit 1
+    CMD ["/healthcheck.sh"]
 ENTRYPOINT ["/entrypoint.sh"]

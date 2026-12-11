@@ -22,8 +22,13 @@ in the UI. There is no config file.
 | `TZ` | `UTC` | Time zone for logs and schedules |
 
 `PUID`, `PGID` and `UMASK` are read by the entrypoint of the Docker image,
-not by the binary. The image's `HEALTHCHECK` calls port 7979: keep the port
-of `UNSEENARR_BIND` in a container and change the published port instead.
+not by the binary. The image's `HEALTHCHECK` (`/healthcheck.sh`) derives the
+host and port from `UNSEENARR_BIND` (default `0.0.0.0:7979`; a wildcard bind
+host is probed as `localhost`), so a custom bind port inside the container
+stays healthy; the published port in the compose or `docker run` mapping must
+match it. Health answers at `/api/v1/health` at the root and, with a sub-path
+`UNSEENARR_BASE_URL`, also under that prefix; every other route serves only
+under the prefix.
 
 State after the auth mount (#30): the binary reads `UNSEENARR_DATA_DIR`,
 `UNSEENARR_BIND`, `UNSEENARR_SECRET` and `UNSEENARR_BASE_URL`; the image handles
