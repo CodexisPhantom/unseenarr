@@ -59,6 +59,7 @@ Season episodes follow `links.next` page by page, at most 21 pages.
 
 Use only the search modes and parameters that `caps` advertises.
 
+
 The API key travels in the `apikey` query parameter, as the protocol
 requires, so no error text may carry the request URL. Indexer error
 descriptions, HTTP error body snippets and transport errors have the
@@ -67,7 +68,7 @@ or a log line (the same scrubbing the Newznab client applies), so a hostile
 or faulty endpoint that echoes `apikey=...` cannot leak the write-only
 secret into caller-visible errors or downloadable log files.
 
-Proxy: one optional proxy (HTTP, HTTPS or SOCKS5, with optional credentials)
+Proxy: one optional proxy (HTTP, HTTPS, SOCKS5 or SOCKS5h, with optional credentials)
 in settings. It applies to indexer traffic only. Each indexer has a "use
 proxy" switch, default on. Local addresses bypass the proxy by default.
 TMDB, download clients and import sources are never proxied.
