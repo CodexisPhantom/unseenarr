@@ -132,8 +132,14 @@ V1 client: Seerr. Endpoint list taken from Seerr's source,
 | `POST /command` (`MoviesSearch`) | V1 | Seerr | `search:run` |
 | `POST /command` (`RefreshMonitoredDownloads`) | V1 | Seerr download tracker | `queue:read` |
 | `GET /queue` | V1 | Seerr download tracker | `queue:read` |
-| `GET /health`, `/diskspace`, `/calendar`, `/wanted/missing` | Later | Homarr, Homepage | to define |
-| `GET /history`, `/movie/lookup?term=<text>` | Later | Dashboards, other request tools | to define |
+| `GET /queue/status`, `/queue/details` | #114 | Homepage queue block | `queue:read` |
+| `GET /health` | #114 | Homarr, Homepage | `settings:read` |
+| `GET /diskspace` | #114 | Homarr, Homepage | `settings:read` |
+| `GET /calendar` | #114 | Homarr calendar, Homepage | `library:read` |
+| `GET /wanted/missing` | #114 | Homarr missing widget | `library:read` |
+| `GET /history` | #114 | Dashboards | `queue:read` |
+| `GET /movie/lookup?term=<text>` | Later | Dashboards, other request tools | to define |
+| `GET /radarr/feed/v3/calendar/radarr.ics` | #114 | Calendar apps (ICS) | `library:read` |
 | Recyclarr endpoints (custom formats, quality profiles, quality definitions) | M11 | Recyclarr | `profiles:read`, `profiles:manage` |
 | `/notification`, `/config/*`, `/indexer`, `/downloadclient` writes | Never | | |
 | `/sonarr/api/v3/*` | M8 | Seerr | See the Sonarr table below |
@@ -184,6 +190,38 @@ follows:
 formats are not recomputed for downloads). Final states (`imported`,
 `failed`, `removed`) are not listed, as in the native queue.
 
+Dashboard reads (#114, endpoint lists from Homarr's Radarr integration and
+Homepage's `radarr` widget): `GET /queue/status` counts the same records
+(`totalCount` all, `count` with a movie, `unknownCount` without, and the
+error/warning flags split the same way, as upstream counts them) and
+`GET /queue/details` returns them all unpaged. `GET /health` returns only
+the checks that are not passing (the database not answering, a root folder
+in the caller's scope not accessible), so an empty list is healthy.
+`GET /diskspace` returns one entry per such root folder: the free and
+total space of its disk, both zero while it is not accessible. `GET
+/calendar` returns the movies with a cinema, digital or physical release
+in the window (`start`/`end`, defaulting to today and today plus two days),
+monitored ones unless `unmonitored=true`, narrowed by the `tags` labels
+when sent, ordered by those three dates. `GET /wanted/missing` pages the
+movies whose primary profile has no file: `monitored` matches upstream
+exactly (true lists only monitored movies, false only unmonitored ones;
+default true), sorted by sort title unless `sortKey` names `year` or a
+release date. `GET /history` pages movie history newest first
+(`sortDirection=ascending` reverses): stored `grabbed`, `imported` and
+`failed` read `grabbed`, `downloadFolderImported` and `downloadFailed`;
+`blocklisted` has no Radarr name and reads `unknown` with its payload kept
+in `data`. `sourceTitle` and `quality` come from the payload, `downloadId`
+is the download client's id (read from the download row when the payload
+kept only the internal id), and `languages`, `customFormats`,
+`customFormatScore` and `qualityCutoffNotMet` take their defaults (not
+stored per history row). `eventType` takes the pinned enum integers,
+`downloadId` and `movieIds` (comma-separated) filter, and
+`includeMovie=true` embeds the movie. The ICS feed at
+`/radarr/feed/v3/calendar/radarr.ics` (`pastDays`/`futureDays` default
+7/28, plus `tags`, `unmonitored` and `releaseTypes`) carries one event per
+release type in the window, `TENTATIVE` while the movie is only announced;
+the key may ride in `?apikey=` as calendar apps send it.
+
 ### Sonarr endpoints (M8)
 
 Base: `/sonarr/api/v3`, same auth and rules as above. Endpoint list taken from
@@ -200,7 +238,14 @@ Every call Seerr makes to Sonarr is in the table. Paths shared with Radarr
 | `GET /tag` | M8 | Seerr | `library:read` |
 | `POST /tag` | M8 | Seerr (tag per requester) | `library:edit` |
 | `PUT /tag/{id}` | M8 | Seerr | `library:edit` |
-| `GET /queue?includeEpisode=true` | Not implemented (501, #79) | Seerr download tracker | `queue:read` |
+| `GET /queue` (`includeSeries`, `includeEpisode`) | #114 | Seerr download tracker, Homarr, Homepage | `queue:read` |
+| `GET /queue/status`, `/queue/details` | #114 | Homepage queue block | `queue:read` |
+| `GET /health` | #114 | Homarr, Homepage | `settings:read` |
+| `GET /diskspace` | #114 | Homarr, Homepage | `settings:read` |
+| `GET /calendar` | #114 | Homarr calendar, Homepage | `library:read` |
+| `GET /wanted/missing` | #114 | Homarr missing widget, Homepage | `library:read` |
+| `GET /history` | #114 | Dashboards | `queue:read` |
+| `GET /sonarr/feed/v3/calendar/sonarr.ics` | #114 | Calendar apps (ICS) | `library:read` |
 | `POST /command` (`RefreshMonitoredDownloads`) | Not implemented (501, #79) | Seerr download tracker | `queue:read` |
 | `GET /series` | M8 | Seerr library scan | `library:read` |
 | `GET /series?tvdbId=` | M8 | Seerr | `library:read` |
@@ -270,6 +315,30 @@ Notes:
   and `QualityProfileQualityItemResource.quality` allowed as `null` when
   absent). Quality ids translate bidirectionally across the four differing TV
   qualities listed in [07-release-scoring.md](07-release-scoring.md).
+- Dashboard reads (#114, endpoint lists from Homarr's Sonarr integration
+  and Homepage's `sonarr` widget) mirror the Radarr ones: `GET /health`
+  and `/diskspace` from the database and the root folders in scope;
+  `GET /queue` pages show downloads with the Radarr state mapping above
+  (a season pack reads as its first episode; `seriesId`/`episodeId` are
+  always sent and the `series`/`episode` objects only with
+  `includeSeries`/`includeEpisode`), with `/queue/status` and
+  `/queue/details` counting and listing the same records; `GET /calendar`
+  returns episodes whose `airDateUtc` is in the window (today to today
+  plus two days by default), monitored ones unless `unmonitored=true`,
+  earliest first, embedding series and episode files only when asked
+  (`includeEpisodeImages` is accepted and stays empty: episode images
+  are not stored); `GET /wanted/missing` pages episodes without a file
+  (`monitored=true` means episode and series monitored, false the rest,
+  as upstream filters them; default sort `airDateUtc`). A `tags` filter
+  on calendar, wanted or the feed matches nothing: shows carry no tags
+  in Unseenarr. `GET /history` follows the Radarr history rules above
+  (show rows; episode and series ids from the payload, then from the
+  download and its episodes, else 0; `includeEpisode`/`includeSeries`
+  embed them; `seriesIds`, `episodeId`, `eventType` and `downloadId`
+  filter). The ICS feed at `/sonarr/feed/v3/calendar/sonarr.ics`
+  (`pastDays`/`futureDays` 7/28, `unmonitored`, `premieresOnly`,
+  `asAllDay`) carries one event per episode in the window, tentative
+  until the episode has a file.
 
 ### Webhook payloads
 
@@ -460,6 +529,9 @@ are written with their M6 issues.
   Seerr follows progress through `GET /queue` instead.
 - Queue deletes are not implemented (out of scope for #79); downloads are
   removed through Unseenarr's own queue.
+- History `languages` and `quality` filters are not applied on either
+  mount; the listed history parameters are. A Sonarr history row whose
+  payload and download kept no episode or series id reads both as 0.
 - `PUT /movie` ignores `rootFolderPath`: the root folder is set once at add
   time (V1 limitation).
 - A duplicate `POST /movie` (TMDB id already in the library) returns a `400`
