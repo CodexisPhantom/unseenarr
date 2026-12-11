@@ -16,7 +16,7 @@ use crate::audit::{Actor, ClientIp, Event, record};
 use crate::auth::hex;
 use crate::error::Problem;
 use crate::me::PermissionName;
-use crate::roles::{escalation, known, parse_permissions, valid_name};
+use crate::roles::{known, parse_permissions, valid_name};
 
 /// Characters of the key kept for display.
 const PREFIX_LEN: usize = 8;
@@ -130,7 +130,12 @@ pub async fn create_own(
     }
     let name = valid_name(&body.name)?;
     let permissions = parse_permissions(&body.permissions)?;
-    escalation(&caller, permissions.iter().copied())?;
+    // Unlike role content, a key inherits its owner's library scope for each
+    // permission when it authenticates, so holding the permission (at any
+    // scope) suffices here; the key can never exceed the owner's scope.
+    if let Some(missing) = permissions.iter().copied().find(|p| !caller.has(*p)) {
+        return Err(Problem::forbidden(missing));
+    }
 
     let key = hex(&rand::random::<[u8; 16]>());
     let stored = permissions.iter().map(|p| p.as_str().to_owned()).collect();
