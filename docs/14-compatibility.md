@@ -333,10 +333,11 @@ today, `originalLanguage` is `{id: 0, name: "Unknown"}` (no language is
 stored on a movie or a show), and `deletedFiles` entries send
 `languages: []`, the default `mediaInfo`, `sourcePath: ""` and
 `recycleBinPath: ""` (the replaced file's stored languages and media are not
-carried through). The Sonarr grab/download
-builders are wired for when TV downloads exist; today only `Test` works
-for the Sonarr kind, and a movie download for a Sonarr target is dropped
-with a warning.
+carried through). Sonarr targets receive `Grab` for episode grabs and one
+`Download` per imported episode file, with `isUpgrade` and `deletedFiles`
+when the file replaces an existing one; a movie download for a Sonarr
+target is dropped with a warning, and an episode download for a Radarr
+target likewise.
 
 ### Recyclarr endpoints (M11)
 
