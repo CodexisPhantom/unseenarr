@@ -641,6 +641,10 @@ async fn list_queue(
 ) -> Result<Json<QueueResourcePagingResource>, CompatError> {
     let page = paging_param(&params, "page", 1)?;
     let page_size = paging_param(&params, "pageSize", 10)?;
+    // Same page-size bound as the dashboard paging reads (docs/14).
+    if page_size > crate::dashboard::MAX_PAGE_SIZE {
+        return Err(CompatError::validation("pageSize", "must be 1 to 500"));
+    }
     let sort_key = query_param(&params, "sortKey")
         .unwrap_or_default()
         .to_owned();

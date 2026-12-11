@@ -10,7 +10,8 @@ use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
 use db::downloads::NewDownload;
 use db::entities::{
-    episode_file_episodes, episode_files, episodes, movie_files, quality_profiles, seasons, shows,
+    episode_file_episodes, episode_files, episodes, movie_files, quality_profiles,
+    role_permissions, roles, seasons, shows, user_role_libraries, user_roles,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -172,6 +173,65 @@ impl App {
             .await;
         assert_eq!(status, StatusCode::CREATED, "{reply}");
         reply["key"].as_str().unwrap().to_owned()
+    }
+
+    /// An API key owned by a member whose `permissions` are scoped to the
+    /// one library: the key inherits that scope, as a dashboard key
+    /// handed to a restricted account would.
+    async fn scoped_key(&self, email: &str, permissions: &[&str], library_id: i32) -> String {
+        self.state.policy.admit_next_signup();
+        let (status, _, cookie, body) = self
+            .raw(
+                Method::POST,
+                "/api/auth/sign-up/email",
+                None,
+                None,
+                Some(json!({
+                    "email": email,
+                    "password": PASSWORD,
+                    "name": "Scoped",
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let user_id = body["user"]["id"].as_str().unwrap().to_owned();
+        let cookie = cookie.expect("signup session cookie");
+        let role = roles::ActiveModel {
+            name: Set(format!("Role of {email}")),
+            is_owner: Set(false),
+            created_at: Set(db::now()),
+            updated_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap();
+        for permission in permissions {
+            role_permissions::ActiveModel {
+                role_id: Set(role.id),
+                permission: Set((*permission).into()),
+            }
+            .insert(&self.state.db)
+            .await
+            .unwrap();
+        }
+        user_roles::ActiveModel {
+            user_id: Set(user_id.clone()),
+            role_id: Set(role.id),
+            all_libraries: Set(false),
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap();
+        user_role_libraries::ActiveModel {
+            user_id: Set(user_id),
+            role_id: Set(role.id),
+            library_id: Set(library_id),
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap();
+        self.create_key(&cookie, permissions).await
     }
 }
 
@@ -1322,4 +1382,374 @@ async fn sonarr_ics_feed_serves_episode_events() {
         .get_text(Method::GET, "/sonarr/feed/v3/calendar/sonarr.ics", None)
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn dashboard_page_size_is_capped_at_500() {
+    let app = App::new().await;
+    let key = app
+        .create_key(&app.owner, &["queue:read", "library:read"])
+        .await;
+
+    // 500 is accepted on every paged dashboard read.
+    for path in [
+        "/radarr/api/v3/history?pageSize=500",
+        "/sonarr/api/v3/history?pageSize=500",
+        "/radarr/api/v3/wanted/missing?pageSize=500",
+        "/sonarr/api/v3/wanted/missing?pageSize=500",
+        "/radarr/api/v3/queue?pageSize=500",
+        "/sonarr/api/v3/queue?pageSize=500",
+    ] {
+        let (status, body) = app.with_key(Method::GET, path, &key).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+    }
+
+    // Anything larger is a 400 validation error naming pageSize, the
+    // same bound as the native history and audit listings.
+    for path in [
+        "/radarr/api/v3/history?pageSize=501",
+        "/sonarr/api/v3/history?pageSize=501",
+        "/radarr/api/v3/wanted/missing?pageSize=501",
+        "/sonarr/api/v3/wanted/missing?pageSize=501",
+        "/radarr/api/v3/queue?pageSize=501",
+        "/sonarr/api/v3/queue?pageSize=501",
+        "/radarr/api/v3/history?pageSize=2147483647",
+    ] {
+        let (status, body) = app.with_key(Method::GET, path, &key).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_eq!(body[0]["propertyName"], "pageSize", "{path}: {body}");
+        assert_eq!(
+            body[0]["errorMessage"], "must be 1 to 500",
+            "{path}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn scoped_history_paging_totals_and_filters_do_not_leak_other_libraries() {
+    let app = App::new().await;
+    let kids = db::libraries::create(&app.state.db, "Kids".into())
+        .await
+        .unwrap()
+        .library;
+    let kids_folder =
+        db::root_folders::create_in_library(&app.state.db, "/kids-movies".into(), kids.id)
+            .await
+            .unwrap()
+            .id;
+    let adult_folder = seed_folder(&app, "/movies").await;
+    let movie_seed = |title: &'static str, tmdb_id: i32| MovieSeed {
+        title,
+        tmdb_id,
+        monitored: true,
+        status: "released",
+        in_cinemas: None,
+        digital: Some(day(-1)),
+        physical: None,
+    };
+    let kids1 = seed_movie(&app, kids_folder, movie_seed("Kids One", 201)).await;
+    let kids2 = seed_movie(&app, kids_folder, movie_seed("Kids Two", 202)).await;
+    let kids3 = seed_movie(&app, kids_folder, movie_seed("Kids Three", 203)).await;
+    let adult1 = seed_movie(&app, adult_folder, movie_seed("Adult One", 204)).await;
+    let adult2 = seed_movie(&app, adult_folder, movie_seed("Adult Two", 205)).await;
+    let kids_download = seed_download(&app, kids1, "kids-hash", "imported", 1_000).await;
+    let adult_download = seed_download(&app, adult1, "adult-hash", "imported", 1_000).await;
+    let k_grabbed = db::history::record_grabbed(
+        &app.state.db,
+        kids1,
+        json!({ "downloadId": kids_download }).to_string(),
+    )
+    .await
+    .unwrap();
+    let k_imported = db::history::record_imported(
+        &app.state.db,
+        kids2,
+        json!({ "clientDownloadId": "kids-hash" }).to_string(),
+    )
+    .await
+    .unwrap();
+    let k_failed = db::history::record_failed(&app.state.db, kids3, "{}".into())
+        .await
+        .unwrap();
+    db::history::record_grabbed(
+        &app.state.db,
+        adult1,
+        json!({ "downloadId": adult_download }).to_string(),
+    )
+    .await
+    .unwrap();
+    // Same client id string as the kids rows, but in the other library.
+    db::history::record_imported(
+        &app.state.db,
+        adult2,
+        json!({ "clientDownloadId": "kids-hash" }).to_string(),
+    )
+    .await
+    .unwrap();
+
+    let scoped = app
+        .scoped_key("kid@example.com", &["queue:read"], kids.id)
+        .await;
+    let owner_key = app.create_key(&app.owner, &["queue:read"]).await;
+
+    // Radarr, scoped: totals and pages count kids rows only, newest
+    // first by default and oldest first when ascending.
+    let (status, body) = app
+        .with_key(
+            Method::GET,
+            "/radarr/api/v3/history?page=1&pageSize=2",
+            &scoped,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["totalRecords"], 3, "{body}");
+    assert_eq!(
+        ids(body["records"].as_array().unwrap()),
+        vec![k_failed.id, k_imported.id],
+        "{body}"
+    );
+    let (status, body) = app
+        .with_key(
+            Method::GET,
+            "/radarr/api/v3/history?page=2&pageSize=2",
+            &scoped,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["totalRecords"], 3, "{body}");
+    let records = body["records"].as_array().unwrap();
+    assert_eq!(ids(records), vec![k_grabbed.id], "{body}");
+    assert_eq!(records[0]["downloadId"], "kids-hash", "{body}");
+    let (status, body) = app
+        .with_key(
+            Method::GET,
+            "/radarr/api/v3/history?page=1&pageSize=2&sortDirection=ascending",
+            &scoped,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["totalRecords"], 3, "{body}");
+    assert_eq!(
+        ids(body["records"].as_array().unwrap()),
+        vec![k_grabbed.id, k_imported.id],
+        "{body}"
+    );
+
+    // The client-download and movie filters stay inside the scope: the
+    // same client id in the other library is not counted, and naming
+    // the other library's download or movie matches nothing.
+    for (query, want) in [
+        ("downloadId=kids-hash".to_owned(), 2),
+        ("downloadId=adult-hash".to_owned(), 0),
+        (format!("movieIds={adult1}"), 0),
+        (format!("movieIds={kids1},{adult1}"), 1),
+    ] {
+        let (status, body) = app
+            .with_key(
+                Method::GET,
+                &format!("/radarr/api/v3/history?{query}"),
+                &scoped,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["totalRecords"], want, "{query}: {body}");
+    }
+    // Unscoped, the same client id matches in both libraries.
+    let (status, body) = app
+        .with_key(
+            Method::GET,
+            "/radarr/api/v3/history?downloadId=kids-hash",
+            &owner_key,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["totalRecords"], 3, "{body}");
+
+    // Sonarr, scoped the same way. Rows resolve their series and
+    // episode through the payload and through their downloads.
+    let kids_tv = db::root_folders::create_in_library(&app.state.db, "/kids-tv".into(), kids.id)
+        .await
+        .unwrap()
+        .id;
+    let adult_tv = seed_folder(&app, "/tv").await;
+    let kids_show = add_show(&app, kids_tv, 9601, "Kids Show", true).await;
+    let adult_show = add_show(&app, adult_tv, 9602, "Adult Show", true).await;
+    for show_id in [kids_show, adult_show] {
+        seasons::ActiveModel {
+            show_id: Set(show_id),
+            season_number: Set(1),
+            monitored: Set(true),
+        }
+        .insert(&app.state.db)
+        .await
+        .unwrap();
+    }
+    let kids_ep1 = add_episode(&app, kids_show, 1, 1, "Pilot", &instant(1), true).await;
+    let kids_ep2 = add_episode(&app, kids_show, 1, 2, "Second", &instant(2), true).await;
+    let adult_ep1 = add_episode(&app, adult_show, 1, 1, "Pilot", &instant(1), true).await;
+    let kids_dl = db::downloads::create_for_show(
+        &app.state.db,
+        db::downloads::NewShowDownload {
+            show_id: kids_show,
+            episode_ids: vec![kids_ep1],
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "kids-tv-hash".into(),
+            release_title: "Kids.Show.S01E01-GRP".into(),
+            quality_id: 3,
+            custom_format_score: 0,
+            size: 1_000,
+            state: "downloading".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let adult_dl = db::downloads::create_for_show(
+        &app.state.db,
+        db::downloads::NewShowDownload {
+            show_id: adult_show,
+            episode_ids: vec![adult_ep1],
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "adult-tv-hash".into(),
+            release_title: "Adult.Show.S01E01-GRP".into(),
+            quality_id: 3,
+            custom_format_score: 0,
+            size: 1_000,
+            state: "downloading".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let s_grabbed = db::history::record_grabbed_show(
+        &app.state.db,
+        json!({ "downloadId": kids_dl.id }).to_string(),
+    )
+    .await
+    .unwrap();
+    let s_imported = db::history::record_imported_show(
+        &app.state.db,
+        json!({ "episodeIds": [kids_ep2] }).to_string(),
+    )
+    .await
+    .unwrap();
+    let s_failed = db::history::record_failed_show(
+        &app.state.db,
+        json!({
+            "showId": kids_show,
+            "episodeIds": [kids_ep1],
+            "clientDownloadId": "kids-tv-hash",
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    let s_unresolved = db::history::record_grabbed_show(&app.state.db, "{}".into())
+        .await
+        .unwrap();
+    db::history::record_grabbed_show(
+        &app.state.db,
+        json!({ "downloadId": adult_dl.id }).to_string(),
+    )
+    .await
+    .unwrap();
+    db::history::record_imported_show(
+        &app.state.db,
+        json!({ "showId": adult_show, "episodeIds": [adult_ep1] }).to_string(),
+    )
+    .await
+    .unwrap();
+
+    // Scoped Sonarr history: only the three resolvable kids rows count;
+    // the unresolved row and every adult row stay out, in both orders.
+    let (status, body) = app
+        .with_key(
+            Method::GET,
+            "/sonarr/api/v3/history?page=1&pageSize=2",
+            &scoped,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["totalRecords"], 3, "{body}");
+    let records = body["records"].as_array().unwrap();
+    assert_eq!(ids(records), vec![s_failed.id, s_imported.id], "{body}");
+    assert!(records.iter().all(|r| r["seriesId"] == kids_show), "{body}");
+    let (status, body) = app
+        .with_key(
+            Method::GET,
+            "/sonarr/api/v3/history?page=2&pageSize=2",
+            &scoped,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["totalRecords"], 3, "{body}");
+    let records = body["records"].as_array().unwrap();
+    assert_eq!(ids(records), vec![s_grabbed.id], "{body}");
+    assert_eq!(records[0]["episodeId"], kids_ep1, "{body}");
+    assert_eq!(records[0]["seriesId"], kids_show, "{body}");
+    assert_eq!(records[0]["downloadId"], "kids-tv-hash", "{body}");
+    let (status, body) = app
+        .with_key(
+            Method::GET,
+            "/sonarr/api/v3/history?page=1&pageSize=2&sortDirection=ascending",
+            &scoped,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["totalRecords"], 3, "{body}");
+    assert_eq!(
+        ids(body["records"].as_array().unwrap()),
+        vec![s_grabbed.id, s_imported.id],
+        "{body}"
+    );
+
+    // Series, episode and download filters cannot reach the other
+    // library through a scoped key, however they would resolve.
+    for (query, want) in [
+        (format!("seriesIds={adult_show}"), 0),
+        (format!("seriesIds={kids_show}"), 3),
+        (format!("episodeId={adult_ep1}"), 0),
+        (format!("episodeId={kids_ep2}"), 1),
+        (format!("episodeId={kids_ep1}"), 2),
+        ("downloadId=adult-tv-hash".to_owned(), 0),
+        ("downloadId=kids-tv-hash".to_owned(), 2),
+    ] {
+        let (status, body) = app
+            .with_key(
+                Method::GET,
+                &format!("/sonarr/api/v3/history?{query}"),
+                &scoped,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{query}: {body}");
+        assert_eq!(body["totalRecords"], want, "{query}: {body}");
+    }
+
+    // Unscoped, all six rows read, the unresolved one with ids 0.
+    let (status, body) = app
+        .with_key(
+            Method::GET,
+            "/sonarr/api/v3/history?pageSize=100",
+            &owner_key,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["totalRecords"], 6, "{body}");
+    let unresolved = body["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == s_unresolved.id)
+        .expect("the unresolved row");
+    assert_eq!(unresolved["seriesId"], 0, "{body}");
+    assert_eq!(unresolved["episodeId"], 0, "{body}");
+    let (status, body) = app
+        .with_key(
+            Method::GET,
+            &format!("/sonarr/api/v3/history?seriesIds={adult_show}"),
+            &owner_key,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["totalRecords"], 2, "{body}");
 }

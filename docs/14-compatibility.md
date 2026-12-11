@@ -173,7 +173,13 @@ log line. `RefreshMonitoredDownloads` polls the download clients once.
 
 `GET /queue` returns one page (`page`, `pageSize`, `sortKey`,
 `sortDirection`; defaults page 1, size 10) of active downloads with live
-client progress, newest grab first unless sorted. `sizeleft` follows the
+client progress, newest grab first unless sorted. Every paged dashboard
+read (`/queue`, `/wanted/missing`, `/history` on both mounts) caps
+`pageSize` at 500: a larger value is a `400` validation error on
+`pageSize`, the same bound the native history and audit listings use
+(the pinned upstream documents state no bound). History filtering,
+ordering and paging happen in the database, so `totalRecords` counts
+exactly the rows the filters and the caller's library scope admit. `sizeleft` follows the
 live progress and `timeleft` is the client's ETA. Stored states map as
 follows:
 

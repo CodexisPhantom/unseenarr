@@ -65,9 +65,17 @@ impl Direction {
     }
 }
 
+/// The largest `pageSize` a dashboard paging read accepts. The native
+/// history and audit listings cap at the same 500 and reject larger
+/// values (docs/14 section D); Homarr and Homepage pages sit far below
+/// it, and the pinned upstream documents state no bound, so this is
+/// Unseenarr's own aligning with its native listings.
+pub(crate) const MAX_PAGE_SIZE: i32 = 500;
+
 /// `page`/`pageSize`/`sortKey`/`sortDirection` as the *arr paging
-/// endpoints read them (defaults page 1, size 10; the direction `default`
-/// when the caller sends none).
+/// endpoints read them (defaults page 1, size 10 and at most
+/// [`MAX_PAGE_SIZE`]; the direction `default` when the caller sends
+/// none).
 pub(crate) struct Paging {
     pub page: i32,
     pub page_size: i32,
@@ -107,9 +115,13 @@ pub(crate) fn paging(params: &HashMap<String, String>) -> Result<Paging, CompatE
             ));
         }
     };
+    let page_size = positive_int(params, "pageSize", 10)?;
+    if page_size > MAX_PAGE_SIZE {
+        return Err(CompatError::validation("pageSize", "must be 1 to 500"));
+    }
     Ok(Paging {
         page: positive_int(params, "page", 1)?,
-        page_size: positive_int(params, "pageSize", 10)?,
+        page_size,
         sort_key: query_param(params, "sortKey")
             .unwrap_or_default()
             .trim()
@@ -451,6 +463,13 @@ mod tests {
         assert_eq!(parsed.direction.to_sonarr(), SonarrSortDirection::Default);
         let parsed = paging(&params(&[("page", "2"), ("pageSize", "0")]));
         assert!(parsed.is_err());
+        assert_eq!(
+            paging(&params(&[("pageSize", "500")])).unwrap().page_size,
+            MAX_PAGE_SIZE
+        );
+        let oversized = paging(&params(&[("pageSize", "501")]));
+        assert!(oversized.is_err());
+        assert!(paging(&params(&[("pageSize", "2147483647")])).is_err());
         assert_eq!(
             int_list(&params(&[("eventType", "1, 3")]), "eventType").unwrap(),
             vec![1, 3]
