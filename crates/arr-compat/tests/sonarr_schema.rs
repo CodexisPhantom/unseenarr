@@ -12,9 +12,9 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use arr_compat::sonarr::SONARR_VERSION;
 use arr_compat::sonarr::dto::*;
 use arr_compat::sonarr::map::{self, *};
+use arr_compat::sonarr::{COMPAT_ENDPOINTS, SONARR_VERSION, UNIMPLEMENTED_ENDPOINTS};
 use serde::Serialize;
 use serde_json::{Value, json};
 use unseenarr_core::profile::Item;
@@ -678,4 +678,351 @@ fn commands_and_system_have_every_field() {
     assert_eq!(status.url_base, "/sonarr");
     assert_valid("SystemResource", &status);
     assert_valid("SystemResource", &SystemResource::default());
+}
+
+// ------------------------------------------- recorded-fixture contract (#96)
+
+/// Fixture file -> (schema, top-level shape). Every non-empty `fixture` in
+/// `COMPAT_ENDPOINTS` appears here. No real Sonarr was available to record
+/// from, so each fixture is shaped from the pinned schema (the same
+/// fallback `fixtures/prowlarr` and the Radarr `queue.json` use) until
+/// `scripts/record_sonarr.py` replaces it with a recording from a real
+/// Sonarr of the pinned version (docs/12-testing.md). Values are plausible
+/// (`/tv`, The Expanse) but carry no operator's paths or secrets.
+const FIXTURE_SHAPES: &[(&str, &str, bool)] = &[
+    ("system_status.json", "SystemResource", false),
+    ("qualityprofile.json", "QualityProfileResource", true),
+    ("rootfolder.json", "RootFolderResource", true),
+    ("languageprofile.json", "LanguageProfileResource", true),
+    ("series.json", "SeriesResource", true),
+    ("episode.json", "EpisodeResource", true),
+    ("tag.json", "TagResource", true),
+];
+
+fn fixture_text(file: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/sonarr")
+        .join(file);
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("fixture {file} at {path:?}: {error}"))
+}
+
+fn fixture_rows(file: &str, is_array: bool) -> Vec<Value> {
+    let value: Value = serde_json::from_str(&fixture_text(file)).unwrap();
+    if is_array {
+        value
+            .as_array()
+            .unwrap_or_else(|| panic!("{file} should be a JSON array"))
+            .clone()
+    } else {
+        vec![value]
+    }
+}
+
+/// A serialised resource of `schema` with nested objects populated, so the
+/// key-set comparison sees every key our DTOs can emit.
+fn sample_for(schema: &str) -> Value {
+    let value: Value = match schema {
+        "SystemResource" => serde_json::to_value(system(&SystemView {
+            start_time: "2026-11-25T09:00:00Z".to_owned(),
+            startup_path: "/app".to_owned(),
+            app_data: "/data".to_owned(),
+            os_name: "debian".to_owned(),
+            os_version: "13".to_owned(),
+            sqlite_version: "3.46.0".to_owned(),
+        }))
+        .unwrap(),
+        "QualityProfileResource" => {
+            let mut profile = quality_profile(&ProfileView {
+                id: 4,
+                name: "HD-1080p".to_owned(),
+                upgrade_allowed: true,
+                cutoff_quality_id: CoreQuality::Remux1080p.id(),
+                items: vec![
+                    Item::Quality {
+                        quality_id: CoreQuality::Bluray480p.id(),
+                        allowed: false,
+                    },
+                    Item::Group {
+                        id: 1000,
+                        name: "WEB 1080p".to_owned(),
+                        quality_ids: vec![
+                            CoreQuality::WebDl1080p.id(),
+                            CoreQuality::WebRip1080p.id(),
+                        ],
+                        allowed: true,
+                    },
+                    Item::Quality {
+                        quality_id: CoreQuality::Remux1080p.id(),
+                        allowed: true,
+                    },
+                ],
+                min_format_score: 0,
+                cutoff_format_score: 10,
+                min_upgrade_format_score: 1,
+            });
+            profile.format_items = vec![ProfileFormatItemResource {
+                id: 1,
+                format: 2,
+                name: "x265".to_owned(),
+                score: 50,
+            }];
+            serde_json::to_value(profile).unwrap()
+        }
+        "RootFolderResource" => serde_json::to_value(root_folder(&RootFolderView {
+            id: 1,
+            path: "/tv".to_owned(),
+            accessible: true,
+            free_space: Some(1_000_000),
+            total_space: Some(2_000_000),
+            unmapped: vec!["Stray".to_owned()],
+        }))
+        .unwrap(),
+        "LanguageProfileResource" => serde_json::to_value(language_profile(&LanguageProfileView {
+            id: 1,
+            name: "English".to_owned(),
+            upgrade_allowed: true,
+            cutoff: "en".to_owned(),
+            languages: vec![("en".to_owned(), true), ("ja".to_owned(), false)],
+        }))
+        .unwrap(),
+        "SeriesResource" => serde_json::to_value(full_series()).unwrap(),
+        "EpisodeResource" => {
+            let mut episode = episode_resource(&episode_view(), "/tv/The Expanse");
+            episode.last_search_time = Some(Timestamp::parse("2026-11-20"));
+            episode.series = Some(full_series());
+            episode.images = vec![MediaCover {
+                cover_type: MediaCoverTypes::Screenshot,
+                url: "https://image.tmdb.org/t/p/original/ep1.jpg".to_owned(),
+                remote_url: "https://image.tmdb.org/t/p/original/ep1.jpg".to_owned(),
+            }];
+            let file = episode.episode_file.as_mut().unwrap();
+            file.custom_formats = vec![CustomFormatResource {
+                id: 1,
+                name: "x265".to_owned(),
+                include_custom_format_when_renaming: Some(false),
+                specifications: vec![CustomFormatSpecificationSchema {
+                    id: 1,
+                    name: "x265".to_owned(),
+                    implementation: "ReleaseTitleSpecification".to_owned(),
+                    presets: vec![CustomFormatSpecificationSchema::default()],
+                    ..CustomFormatSpecificationSchema::default()
+                }],
+            }];
+            file.indexer_flags = Some(0);
+            serde_json::to_value(episode).unwrap()
+        }
+        "TagResource" => serde_json::to_value(map::tag(1, "seerr")).unwrap(),
+        other => panic!("no sample for schema {other}"),
+    };
+    value
+}
+
+fn kind_of(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn compare_keys(recorded: &Value, ours: &Value, path: &str, problems: &mut Vec<String>) {
+    match (recorded, ours) {
+        (Value::Object(recorded_map), Value::Object(our_map)) => {
+            for key in recorded_map.keys() {
+                if !our_map.contains_key(key) {
+                    problems.push(format!("{path}.{key}: recorded but missing in ours"));
+                }
+            }
+            for key in our_map.keys() {
+                if !recorded_map.contains_key(key) {
+                    problems.push(format!("{path}.{key}: in ours but not recorded"));
+                }
+            }
+            for (key, recorded_inner) in recorded_map {
+                if let Some(our_inner) = our_map.get(key) {
+                    compare_keys(
+                        recorded_inner,
+                        our_inner,
+                        &format!("{path}.{key}"),
+                        problems,
+                    );
+                }
+            }
+        }
+        (Value::Array(recorded_items), Value::Array(our_items)) => {
+            let element_path = format!("{path}[]");
+            if let (Some(recorded_first), Some(our_first)) =
+                (recorded_items.first(), our_items.first())
+            {
+                compare_keys(recorded_first, our_first, &element_path, problems);
+            }
+            // Later recorded elements must not carry keys our first element
+            // lacks; their own nested shapes are covered by the schema check.
+            if let Some(our_first) = our_items.first().and_then(Value::as_object) {
+                for (index, item) in recorded_items.iter().enumerate().skip(1) {
+                    if let Value::Object(map) = item {
+                        for key in map.keys() {
+                            if !our_first.contains_key(key) {
+                                problems.push(format!(
+                                    "{element_path}[{index}].{key}: recorded but missing in ours"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            if !recorded.is_null() && !ours.is_null() && kind_of(recorded) != kind_of(ours) {
+                problems.push(format!(
+                    "{path}: recorded {} but ours {}",
+                    kind_of(recorded),
+                    kind_of(ours)
+                ));
+            }
+        }
+    }
+}
+
+/// The success statuses our handlers return that the pinned document does
+/// not list: it documents `200` for every write, while a create answers
+/// `201` (as Radarr's does) and a delete with no body answers `204`.
+const STATUS_DEVIATIONS: &[(&str, &str, u16)] = &[
+    ("POST", "/sonarr/api/v3/series", 201),
+    ("POST", "/sonarr/api/v3/tag", 201),
+    ("DELETE", "/sonarr/api/v3/series/{id}", 204),
+];
+
+/// The upstream path for an inventory path: `PUT /series` is Seerr's
+/// body-id form of upstream `PUT /series/{id}`.
+fn upstream_path(method: &str, path: &str) -> String {
+    let rest = path
+        .strip_prefix("/sonarr/api/v3")
+        .unwrap_or_else(|| panic!("{path} is not under /sonarr/api/v3"));
+    if method == "PUT" && rest == "/series" {
+        "/api/v3/series/{id}".to_owned()
+    } else {
+        format!("/api/v3{rest}")
+    }
+}
+
+#[test]
+fn every_implemented_endpoint_has_a_fixture_and_the_pinned_status() {
+    let document = pinned();
+    let mut seen = BTreeSet::new();
+    for endpoint in COMPAT_ENDPOINTS {
+        assert!(
+            seen.insert((endpoint.method, endpoint.path)),
+            "duplicate inventory entry {} {}",
+            endpoint.method,
+            endpoint.path
+        );
+        let upstream = upstream_path(endpoint.method, endpoint.path);
+        let operation =
+            &document["paths"][&upstream][endpoint.method.to_ascii_lowercase().as_str()];
+        assert!(
+            !operation.is_null(),
+            "{} {}: no such path in the pinned document",
+            endpoint.method,
+            endpoint.path
+        );
+        let statuses: Vec<&str> = operation["responses"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .filter(|code| code.starts_with('2'))
+            .collect();
+        let deviation =
+            STATUS_DEVIATIONS.contains(&(endpoint.method, endpoint.path, endpoint.status));
+        assert!(
+            statuses.contains(&endpoint.status.to_string().as_str()) || deviation,
+            "{} {}: inventory status {} but the pinned document has {statuses:?} \
+             (not a listed deviation)",
+            endpoint.method,
+            endpoint.path,
+            endpoint.status
+        );
+        if !endpoint.fixture.is_empty() {
+            assert!(
+                FIXTURE_SHAPES
+                    .iter()
+                    .any(|(file, _, _)| *file == endpoint.fixture),
+                "{} {}: fixture {} has no shape entry",
+                endpoint.method,
+                endpoint.path,
+                endpoint.fixture
+            );
+            let _ = fixture_text(endpoint.fixture);
+        }
+    }
+    // Every fixture shape is named by an inventory row, so no fixture can
+    // drift unreferenced.
+    for (file, _, _) in FIXTURE_SHAPES {
+        assert!(
+            COMPAT_ENDPOINTS.iter().any(|e| e.fixture == *file),
+            "fixture {file} has no inventory row"
+        );
+    }
+    // Every `STATUS_DEVIATIONS` row still names a registered deviation.
+    for (method, path, status) in STATUS_DEVIATIONS {
+        assert!(
+            COMPAT_ENDPOINTS
+                .iter()
+                .any(|e| e.method == *method && e.path == *path && e.status == *status),
+            "stale status deviation {method} {path} {status}"
+        );
+    }
+}
+
+#[test]
+fn every_unimplemented_docs14_row_exists_upstream_and_is_not_registered() {
+    let document = pinned();
+    assert!(!UNIMPLEMENTED_ENDPOINTS.is_empty());
+    for endpoint in UNIMPLEMENTED_ENDPOINTS {
+        assert!(
+            !COMPAT_ENDPOINTS
+                .iter()
+                .any(|e| e.method == endpoint.method && e.path == endpoint.path),
+            "{} {} is both implemented and unimplemented",
+            endpoint.method,
+            endpoint.path
+        );
+        let upstream = upstream_path(endpoint.method, endpoint.path);
+        let operation =
+            &document["paths"][&upstream][endpoint.method.to_ascii_lowercase().as_str()];
+        assert!(
+            !operation.is_null(),
+            "{} {}: no such path in the pinned document",
+            endpoint.method,
+            endpoint.path
+        );
+    }
+}
+
+#[test]
+fn recorded_fixtures_validate_and_match_our_key_sets() {
+    let checker = Checker::new(false);
+    for (file, schema, is_array) in FIXTURE_SHAPES {
+        let rows = fixture_rows(file, *is_array);
+        assert!(!rows.is_empty(), "{file} should not be empty");
+        let ours = sample_for(schema);
+        for (index, row) in rows.iter().enumerate() {
+            let problems = checker.problems(schema, row);
+            assert!(
+                problems.is_empty(),
+                "{file}[{index}] ({schema}) vs pinned schema: {problems:#?}"
+            );
+            let mut key_problems = Vec::new();
+            compare_keys(row, &ours, schema, &mut key_problems);
+            assert!(
+                key_problems.is_empty(),
+                "{file}[{index}] ({schema}) vs our DTO keys: {key_problems:#?}"
+            );
+        }
+    }
 }

@@ -1,0 +1,146 @@
+[
+  {
+    "id": 7,
+    "title": "The Expanse",
+    "alternateTitles": [
+      {
+        "title": "Expanse",
+        "seasonNumber": 1,
+        "sceneSeasonNumber": 1,
+        "sceneOrigin": "tvdb",
+        "comment": "short"
+      }
+    ],
+    "sortTitle": "expanse",
+    "status": "ended",
+    "ended": true,
+    "profileName": "HD-1080p",
+    "overview": "A detective and a rogue ship's crew.",
+    "nextAiring": null,
+    "previousAiring": "2022-01-14T00:00:00Z",
+    "network": "Prime Video",
+    "airTime": "00:00",
+    "images": [
+      {
+        "coverType": "poster",
+        "url": "/expanse.jpg",
+        "remoteUrl": "https://image.tmdb.org/t/p/original/expanse.jpg"
+      }
+    ],
+    "language": {
+      "id": 1,
+      "name": "English"
+    },
+    "originalLanguage": {
+      "id": 1,
+      "name": "English"
+    },
+    "remotePoster": "https://image.tmdb.org/t/p/original/expanse.jpg",
+    "seasonType": "official",
+    "seasons": [
+      {
+        "seasonNumber": 1,
+        "monitored": true,
+        "title": "Season 1",
+        "statistics": {
+          "nextAiring": null,
+          "previousAiring": "2016-02-02T03:00:00Z",
+          "episodeFileCount": 1,
+          "episodeCount": 1,
+          "totalEpisodeCount": 1,
+          "sizeOnDisk": 4000000000,
+          "releaseGroups": [
+            "GRP"
+          ],
+          "percentOfEpisodes": 100.0
+        },
+        "images": []
+      }
+    ],
+    "seasonTypes": [
+      {
+        "name": "Aired Order",
+        "type": "official",
+        "seasonNumbers": [
+          1
+        ],
+        "episodeCount": 1
+      }
+    ],
+    "translations": [
+      {
+        "language": {
+          "id": 2,
+          "name": "French"
+        },
+        "title": "L'Expanse",
+        "overview": "Synopsis"
+      }
+    ],
+    "year": 2015,
+    "path": "/tv/The Expanse",
+    "pendingPath": null,
+    "qualityProfileId": 1,
+    "seasonFolder": true,
+    "monitored": true,
+    "monitorNewItems": "all",
+    "useSceneNumbering": false,
+    "runtime": 45,
+    "tvdbId": 280619,
+    "tvRageId": 0,
+    "tvMazeId": 0,
+    "tmdbId": 63639,
+    "firstAired": "2015-12-14T00:00:00Z",
+    "lastAired": "2022-01-14T00:00:00Z",
+    "seriesType": "standard",
+    "cleanTitle": "theexpanse",
+    "originalTitle": "The Expanse",
+    "cleanOriginalTitle": "theexpanse",
+    "imdbId": "tt3230854",
+    "titleSlug": "280619",
+    "rootFolderPath": "/tv",
+    "folder": "The Expanse",
+    "folders": [
+      {
+        "language": {
+          "id": 1,
+          "name": "English"
+        },
+        "folder": "The Expanse"
+      }
+    ],
+    "certification": "TV-14",
+    "genres": [
+      "Science Fiction",
+      "Drama"
+    ],
+    "tags": [
+      1
+    ],
+    "added": "2026-11-16T20:15:13.123Z",
+    "addOptions": {
+      "ignoreEpisodesWithFiles": true,
+      "ignoreEpisodesWithoutFiles": false,
+      "monitor": "all",
+      "searchForMissingEpisodes": false,
+      "searchForCutoffUnmetEpisodes": false
+    },
+    "ratings": {
+      "votes": 120000,
+      "value": 8.5
+    },
+    "statistics": {
+      "seasonCount": 1,
+      "episodeFileCount": 1,
+      "episodeCount": 1,
+      "totalEpisodeCount": 1,
+      "sizeOnDisk": 4000000000,
+      "releaseGroups": [
+        "GRP"
+      ],
+      "percentOfEpisodes": 100.0
+    },
+    "episodesChanged": false,
+    "languageProfileId": 1
+  }
+]
