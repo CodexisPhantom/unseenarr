@@ -2090,11 +2090,20 @@ export interface components {
             kind: string;
             name: string;
             reason?: string | null;
+            /** @description Every score this change sets that differs from the current one. */
+            scoreChanges: components["schemas"]["ScoreChange"][];
             trashId: string;
         };
         ApplyItem: {
             keepInSync?: boolean;
             kind: string;
+            /**
+             * Format: int32
+             * @description For a `quality_profile` item: write the guide profile onto this
+             *     existing local profile instead of creating the guide's profile.
+             *     Ignored items still create or update by guide trash id linkage.
+             */
+            targetProfileId?: number | null;
             trashId: string;
         };
         ApplyRequest: {
@@ -2429,8 +2438,20 @@ export interface components {
             downloadId: number;
         };
         GuideItem: {
+            /** @description The snapshot taken when the item was last applied, when present. */
+            appliedLocal: Record<string, never>;
+            /**
+             * @description The current local object, present only for `changed_locally` and
+             *     `update_available` items so the browser can diff it.
+             */
+            currentLocal: Record<string, never>;
             description?: string | null;
             guideCommit: string;
+            /**
+             * @description The guide content in the same shape as `currentLocal`, present only
+             *     for `update_available` items so the browser can diff the change.
+             */
+            guideData: Record<string, never>;
             /** Format: int32 */
             id: number;
             keepInSync: boolean;
@@ -2439,7 +2460,18 @@ export interface components {
             /** @description `not_applied`, `applied`, `synced`, `update_available` or `changed_locally`. */
             state: string;
             trashId: string;
+            /** @description The item's page in the TRaSH guides, when the guide JSON carries one. */
+            trashUrl?: string | null;
             updatedAt: string;
+        };
+        /** @description The guide items plus when they were last synced successfully. */
+        GuideList: {
+            items: components["schemas"]["GuideItem"][];
+            /**
+             * @description The last completed sync (scheduled or manual), or `null` before the
+             *     first one finishes.
+             */
+            lastSyncAt?: string | null;
         };
         Health: {
             database: components["schemas"]["DatabaseStatus"];
@@ -3605,6 +3637,19 @@ export interface components {
              */
             libraryIds?: number[] | null;
             permission: components["schemas"]["Permission"];
+        };
+        /** @description One custom format score a profile change sets. */
+        ScoreChange: {
+            name: string;
+            /** Format: int32 */
+            newScore: number;
+            /**
+             * Format: int32
+             * @description The score in the target profile before the change; `null` when the
+             *     profile or the format did not exist yet.
+             */
+            oldScore?: number | null;
+            trashId: string;
         };
         /** @description What one search did. */
         SearchSummary: {
@@ -10467,7 +10512,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["GuideItem"][];
+                    "application/json": components["schemas"]["GuideList"];
                 };
             };
             /** @description Permission denied */

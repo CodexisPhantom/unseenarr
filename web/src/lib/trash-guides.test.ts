@@ -4,12 +4,16 @@ import {
 	changeActionLabel,
 	changeActionVariant,
 	changeSummary,
+	diffLines,
 	effectiveChanges,
 	groupGuideItems,
 	guideKinds,
 	guideKey,
+	hasDiff,
 	kindLabel,
+	lastSyncLabel,
 	matchesGuideQuery,
+	scoreChangeLabel,
 	stateBadgeVariant,
 	stateLabel,
 	syncSummary,
@@ -18,6 +22,7 @@ import {
 	updatedLabel,
 	type AppliedChange,
 	type GuideItem,
+	type ScoreChange,
 	type SyncResult
 } from './trash-guides.js';
 
@@ -27,6 +32,10 @@ const item = (over: Partial<GuideItem> = {}): GuideItem => ({
 	trashId: 'radarr-quality-profile-hd-bluray',
 	name: 'HD Bluray + WEB',
 	description: null,
+	trashUrl: null,
+	guideData: null,
+	appliedLocal: null,
+	currentLocal: null,
 	state: 'not_applied',
 	keepInSync: false,
 	guideCommit: 'abc1234',
@@ -39,6 +48,7 @@ const change = (over: Partial<AppliedChange> = {}): AppliedChange => ({
 	kind: 'custom_format',
 	name: 'HDR10',
 	reason: null,
+	scoreChanges: [],
 	trashId: 'radarr-custom-format-hdr10',
 	...over
 });
@@ -181,6 +191,93 @@ describe('applyItems', () => {
 		expect(applyItems([stored, changed], { 'quality_profile:two': true })[1].keepInSync).toBe(
 			true
 		);
+	});
+});
+
+describe('applyItems with a target profile', () => {
+	it('sends the target only with quality profiles', () => {
+		const profile = item({ trashId: 'profile' });
+		const format = item({ kind: 'custom_format', trashId: 'format' });
+
+		expect(applyItems([profile, format], {}, 42)).toEqual([
+			{ kind: 'quality_profile', trashId: 'profile', keepInSync: false, targetProfileId: 42 },
+			{ kind: 'custom_format', trashId: 'format', keepInSync: false }
+		]);
+		expect(applyItems([profile], {}, null)).toEqual([
+			{ kind: 'quality_profile', trashId: 'profile', keepInSync: false }
+		]);
+	});
+});
+
+describe('scoreChangeLabel', () => {
+	const score = (over: Partial<ScoreChange> = {}): ScoreChange => ({
+		trashId: 'hdr',
+		name: 'HDR',
+		oldScore: 0,
+		newScore: 500,
+		...over
+	});
+
+	it('shows old and new scores', () => {
+		expect(scoreChangeLabel(score())).toBe('HDR: 0 → 500');
+	});
+
+	it('marks a score with no previous value as new', () => {
+		expect(scoreChangeLabel(score({ oldScore: null }))).toBe('HDR: new score 500');
+	});
+});
+
+describe('lastSyncLabel', () => {
+	it('prompts to sync before the first sync', () => {
+		expect(lastSyncLabel(null)).toBe('Not synced yet');
+		expect(lastSyncLabel(undefined)).toBe('Not synced yet');
+	});
+
+	it('keeps an unparseable stamp readable', () => {
+		expect(lastSyncLabel('not a date')).toBe('Last synced not a date');
+	});
+});
+
+describe('hasDiff', () => {
+	it('needs the snapshots for the item state', () => {
+		expect(hasDiff(item({ state: 'not_applied' }))).toBe(false);
+		expect(
+			hasDiff(item({ state: 'changed_locally', currentLocal: { name: 'HDR' } }))
+		).toBe(false);
+		expect(
+			hasDiff(
+				item({
+					state: 'changed_locally',
+					appliedLocal: { name: 'HDR' },
+					currentLocal: { name: 'HDR' }
+				})
+			)
+		).toBe(true);
+		expect(
+			hasDiff(
+				item({
+					state: 'update_available',
+					appliedLocal: { name: 'HDR' },
+					guideData: { name: 'HDR' }
+				})
+			)
+		).toBe(true);
+	});
+});
+
+describe('diffLines', () => {
+	it('lists nested leaves that differ, including added keys', () => {
+		const before = { name: 'HDR', specs: [{ value: 'a' }, { value: 'b' }], gone: 1 };
+		const after = { name: 'HDR', specs: [{ value: 'a' }, { value: 'c' }], added: true };
+		expect(diffLines(before, after)).toEqual([
+			{ path: 'specs[1].value', before: '"b"', after: '"c"' },
+			{ path: 'gone', before: '1', after: '(absent)' },
+			{ path: 'added', before: '(absent)', after: 'true' }
+		]);
+	});
+
+	it('reports no lines for equal snapshots', () => {
+		expect(diffLines({ a: [1, 2] }, { a: [1, 2] })).toEqual([]);
 	});
 });
 

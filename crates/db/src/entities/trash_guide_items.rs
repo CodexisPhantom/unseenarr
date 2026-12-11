@@ -9,6 +9,7 @@ pub struct Model {
     pub trash_id: String,
     pub name: String,
     pub description: Option<String>,
+    pub trash_url: Option<String>,
     pub data: Json,
     pub guide_commit: String,
     pub keep_in_sync: bool,

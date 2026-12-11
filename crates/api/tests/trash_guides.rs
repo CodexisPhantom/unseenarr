@@ -250,7 +250,7 @@ async fn synced_app() -> (App, MockServer) {
 }
 
 fn state_of(items: &Value, trash_id: &str) -> String {
-    items
+    items["items"]
         .as_array()
         .unwrap()
         .iter()
@@ -259,6 +259,15 @@ fn state_of(items: &Value, trash_id: &str) -> String {
         .as_str()
         .unwrap()
         .to_owned()
+}
+
+fn guide_item<'a>(items: &'a Value, trash_id: &str) -> &'a Value {
+    items["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["trashId"] == trash_id)
+        .unwrap()
 }
 
 #[tokio::test]
@@ -278,6 +287,16 @@ async fn sync_stores_every_item_and_a_second_sync_changes_nothing() {
     assert_eq!(first["added"], 6);
 
     let items = get(&app, "/api/v1/trash-guides").await;
+    // The profile fixture carries a trash_url; the sync that just ran stamps
+    // lastSyncAt (#131).
+    let profile = guide_item(&items, PROFILE);
+    assert_eq!(
+        profile["trashUrl"],
+        "https://trash-guides.info/Radarr/radarr-setup-quality-profiles/#hd-bluray-web"
+    );
+    assert!(guide_item(&items, HDR)["trashUrl"].is_null());
+    assert!(!items["lastSyncAt"].is_null(), "{items}");
+    let items = items["items"].clone();
     let items = items.as_array().unwrap();
     assert_eq!(items.len(), 6);
     let count = |kind: &str| items.iter().filter(|item| item["kind"] == kind).count();
@@ -375,6 +394,23 @@ async fn a_locally_edited_synced_format_is_reported_and_not_overwritten() {
 
     let items = get(&app, "/api/v1/trash-guides").await;
     assert_eq!(state_of(&items, HDR), "changed_locally");
+    // The diff view gets both snapshots for a locally edited item (#131).
+    let hdr = guide_item(&items, HDR);
+    assert!(hdr["guideData"].is_null(), "{hdr}");
+    assert_eq!(
+        hdr["appliedLocal"]["specifications"]
+            .as_array()
+            .unwrap()
+            .len(),
+        7
+    );
+    assert_eq!(
+        hdr["currentLocal"]["specifications"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 
     let (status, reply) = apply(&app, body).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
@@ -558,6 +594,181 @@ async fn trash_guides_use_the_documented_permissions() {
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_profile_preview_lists_every_score_change() {
+    let (app, _server) = synced_app().await;
+    let body = json!({
+        "items": [{ "kind": "quality_profile", "trashId": PROFILE }],
+        "dryRun": true
+    });
+    let (status, reply) = apply(&app, body).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let changes = reply["changes"].as_array().unwrap();
+    // Every referenced format is created, and the profile change carries
+    // each score it will set with no previous score (#131).
+    let created: Vec<&str> = changes
+        .iter()
+        .filter(|c| c["kind"] == "custom_format" && c["action"] == "create")
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(created.len(), 3, "{reply}");
+    let profile = changes
+        .iter()
+        .find(|c| c["kind"] == "quality_profile")
+        .unwrap();
+    let scores = profile["scoreChanges"].as_array().unwrap();
+    let score = |name: &str, reply: &Value| {
+        scores
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no score change for {name}: {reply}"))
+            .clone()
+    };
+    assert_eq!(score("HDR", &reply)["oldScore"], Value::Null);
+    assert_eq!(score("HDR", &reply)["newScore"], 500);
+    assert_eq!(score("WEB Tier 01", &reply)["newScore"], 1700);
+    assert_eq!(score("1080p", &reply)["newScore"], 50);
+    assert_eq!(scores.len(), 3, "{reply}");
+    // The real apply returns the same preview.
+    let (status, real) = apply(
+        &app,
+        json!({ "items": [{ "kind": "quality_profile", "trashId": PROFILE }] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{real}");
+    assert_eq!(real["changes"], reply["changes"]);
+}
+
+#[tokio::test]
+async fn applying_to_a_target_profile_keeps_its_name_and_links_the_guide() {
+    let (app, _server) = synced_app().await;
+    let target_id = db::profiles::create(
+        &app.state.db,
+        db::profiles::Values {
+            name: "Mine".to_owned(),
+            upgrade_allowed: false,
+            cutoff_quality_id: 7,
+            items: json!([]),
+            language: "any".to_owned(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_format_score: 1,
+            format_scores: Vec::new(),
+        },
+    )
+    .await
+    .unwrap()
+    .id;
+    let item = json!({
+        "kind": "quality_profile",
+        "trashId": PROFILE,
+        "targetProfileId": target_id
+    });
+    let (status, dry) = apply(&app, json!({ "items": [item.clone()], "dryRun": true })).await;
+    assert_eq!(status, StatusCode::OK, "{dry}");
+    assert_eq!(dry["changes"].as_array().unwrap().len(), 4, "{dry}");
+    let profile_change = dry["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == "quality_profile")
+        .unwrap();
+    assert_eq!(profile_change["action"], "update");
+
+    let (status, reply) = apply(&app, json!({ "items": [item] })).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let profiles = get(&app, "/api/v1/quality-profiles").await;
+    let names: Vec<&str> = profiles
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"Mine"), "{names:?}");
+    assert!(!names.contains(&"HD Bluray + WEB"), "{names:?}");
+    let profile = get(&app, &format!("/api/v1/quality-profiles/{target_id}")).await;
+    assert_eq!(profile["name"], "Mine");
+    assert_eq!(profile["items"].as_array().unwrap().len(), 4);
+    assert_eq!(profile["formatScores"].as_array().unwrap().len(), 3);
+    // Linked by trash id, so the guide item reads applied, not updatable.
+    let items = get(&app, "/api/v1/trash-guides").await;
+    assert_eq!(state_of(&items, PROFILE), "applied");
+}
+
+#[tokio::test]
+async fn a_target_profile_id_is_validated() {
+    let (app, _server) = synced_app().await;
+    // Only quality profiles take a target.
+    let (status, reply) = apply(
+        &app,
+        json!({ "items": [{ "kind": "custom_format", "trashId": HDR, "targetProfileId": 1 }] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    // An unknown target profile is a 404.
+    let (status, reply) = apply(
+        &app,
+        json!({ "items": [{ "kind": "quality_profile", "trashId": PROFILE, "targetProfileId": 99999 }] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+}
+
+#[tokio::test]
+async fn an_out_of_date_applied_item_exposes_the_new_guide_data() {
+    let (app, server) = synced_app().await;
+    let (status, _) = apply(
+        &app,
+        json!({ "items": [{ "kind": "custom_format", "trashId": HDR }] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    server.reset().await;
+    let updated = json!({
+        "trash_id": HDR,
+        "name": "HDR",
+        "includeCustomFormatWhenRenaming": false,
+        "specifications": [{
+            "name": "HDR10",
+            "implementation": "ReleaseTitleSpecification",
+            "negate": false,
+            "required": false,
+            "fields": { "value": "\\b(HDR10)\\b" }
+        }]
+    })
+    .to_string();
+    let archive = zip_fixture(&[("docs/json/radarr/cf/hdr.json", updated.as_bytes())]);
+    mount_guide(
+        &server,
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "\"v2\"",
+        archive,
+    )
+    .await;
+    sync(&app).await;
+
+    let items = get(&app, "/api/v1/trash-guides").await;
+    assert_eq!(state_of(&items, HDR), "update_available");
+    let hdr = guide_item(&items, HDR);
+    // The browser diffs appliedLocal against guideData for this item (#131).
+    assert_eq!(
+        hdr["appliedLocal"]["specifications"]
+            .as_array()
+            .unwrap()
+            .len(),
+        7
+    );
+    assert_eq!(
+        hdr["guideData"]["specifications"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        hdr["guideData"]["specifications"][0]["fields"],
+        json!([{ "name": "value", "value": "\\b(HDR10)\\b" }])
+    );
+    assert_eq!(hdr["currentLocal"], hdr["appliedLocal"]);
 }
 
 #[tokio::test]

@@ -25,6 +25,7 @@ use crate::error::Problem;
 
 pub const SYNC_TASK: &str = "trash.sync";
 pub const SYNC_INTERVAL_KEY: &str = "trash.sync_interval_hours";
+const LAST_SYNC_KEY: &str = "trash.last_sync_at";
 const ETAG_KEY: &str = "trash.etag";
 const COMMIT_KEY: &str = "trash.commit";
 /// The largest guide archive downloaded.
@@ -38,11 +39,34 @@ pub struct GuideItem {
     trash_id: String,
     name: String,
     description: Option<String>,
+    /// The item's page in the TRaSH guides, when the guide JSON carries one.
+    trash_url: Option<String>,
     /// `not_applied`, `applied`, `synced`, `update_available` or `changed_locally`.
     state: String,
     keep_in_sync: bool,
     guide_commit: String,
     updated_at: String,
+    /// The guide content in the same shape as `currentLocal`, present only
+    /// for `update_available` items so the browser can diff the change.
+    #[schema(value_type = Object)]
+    guide_data: Option<Value>,
+    /// The snapshot taken when the item was last applied, when present.
+    #[schema(value_type = Object)]
+    applied_local: Option<Value>,
+    /// The current local object, present only for `changed_locally` and
+    /// `update_available` items so the browser can diff it.
+    #[schema(value_type = Object)]
+    current_local: Option<Value>,
+}
+
+/// The guide items plus when they were last synced successfully.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GuideList {
+    items: Vec<GuideItem>,
+    /// The last completed sync (scheduled or manual), or `null` before the
+    /// first one finishes.
+    last_sync_at: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, ToSchema)]
@@ -52,6 +76,11 @@ pub struct ApplyItem {
     trash_id: String,
     #[serde(default)]
     keep_in_sync: bool,
+    /// For a `quality_profile` item: write the guide profile onto this
+    /// existing local profile instead of creating the guide's profile.
+    /// Ignored items still create or update by guide trash id linkage.
+    #[serde(default)]
+    target_profile_id: Option<i32>,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -60,6 +89,18 @@ pub struct ApplyRequest {
     items: Vec<ApplyItem>,
     #[serde(default)]
     dry_run: bool,
+}
+
+/// One custom format score a profile change sets.
+#[derive(Serialize, Clone, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ScoreChange {
+    trash_id: String,
+    name: String,
+    /// The score in the target profile before the change; `null` when the
+    /// profile or the format did not exist yet.
+    old_score: Option<i32>,
+    new_score: i32,
 }
 
 #[derive(Serialize, Clone, ToSchema)]
@@ -71,6 +112,8 @@ pub struct AppliedChange {
     /// `create`, `update` or `skip`.
     action: String,
     reason: Option<String>,
+    /// Every score this change sets that differs from the current one.
+    score_changes: Vec<ScoreChange>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -109,7 +152,7 @@ fn unavailable(detail: impl ToString) -> Problem {
 // ---------------------------------------------------------------------------
 // Snapshots
 
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct ProfileSnapshot {
     name: String,
@@ -398,6 +441,53 @@ async fn guide_hash(state: &AppState, row: &trash_guide_items::Model) -> Result<
     Ok(trash::hash(&row.data))
 }
 
+/// The guide content of an item in the same JSON shape [`current_local`]
+/// produces, so the browser can diff one against the other. A profile keeps
+/// the name it was applied under, when it has one, so a targeted profile does
+/// not show a spurious rename.
+fn guide_snapshot(
+    row: &trash_guide_items::Model,
+    cf_rows: &HashMap<String, &trash_guide_items::Model>,
+) -> Option<Value> {
+    match Kind::parse(&row.kind)? {
+        Kind::CustomFormat => {
+            let guide = serde_json::from_value::<GuideCustomFormat>(row.data.clone()).ok()?;
+            serde_json::to_value(&guide.format).ok()
+        }
+        Kind::QualityProfile => {
+            let guide = serde_json::from_value::<GuideProfile>(row.data.clone()).ok()?;
+            let mut snapshot = guide_profile(&guide, &format_map(&guide, cf_rows)).ok()?;
+            if let Some(name) = row
+                .applied_local
+                .as_ref()
+                .and_then(|value| value.get("name"))
+                .and_then(Value::as_str)
+            {
+                snapshot.name = name.to_owned();
+            }
+            Some(json!(snapshot))
+        }
+        Kind::QualitySize => {
+            let guide = serde_json::from_value::<QualitySize>(row.data.clone()).ok()?;
+            let mut rows: Vec<SizeRow> = guide
+                .qualities
+                .iter()
+                .filter_map(|entry| {
+                    quality_by_name(&entry.quality).map(|quality| SizeRow {
+                        quality_id: quality.id(),
+                        min: entry.min,
+                        preferred: entry.preferred,
+                        max: entry.max,
+                    })
+                })
+                .collect();
+            rows.sort_by_key(|entry| entry.quality_id);
+            Some(json!(rows))
+        }
+        Kind::CfGroup => None,
+    }
+}
+
 async fn state_of(
     state: &AppState,
     row: &trash_guide_items::Model,
@@ -467,6 +557,7 @@ fn plan(
     reason: Option<&str>,
     operation: Operation,
     unchanged: Option<Value>,
+    score_changes: Vec<ScoreChange>,
 ) -> Planned {
     Planned {
         change: AppliedChange {
@@ -475,6 +566,7 @@ fn plan(
             name: row.name.clone(),
             action: action.to_owned(),
             reason: reason.map(str::to_owned),
+            score_changes,
         },
         operation,
         keep_in_sync,
@@ -485,7 +577,15 @@ fn plan(
 }
 
 fn skip(row: &trash_guide_items::Model, keep: bool, reason: &str) -> Planned {
-    plan(row, keep, "skip", Some(reason), Operation::None, None)
+    plan(
+        row,
+        keep,
+        "skip",
+        Some(reason),
+        Operation::None,
+        None,
+        Vec::new(),
+    )
 }
 
 /// A stored item that was applied and whose local object no longer matches.
@@ -524,6 +624,7 @@ async fn plan_custom_format(
                 values: cf_values(row, &guide)?,
             },
             None,
+            Vec::new(),
         ));
     };
     let current = cf_snapshot(&local);
@@ -538,6 +639,7 @@ async fn plan_custom_format(
             Some("unchanged"),
             Operation::None,
             Some(current),
+            Vec::new(),
         ));
     }
     Ok(plan(
@@ -550,6 +652,7 @@ async fn plan_custom_format(
             values: cf_values(row, &guide)?,
         },
         None,
+        Vec::new(),
     ))
 }
 
@@ -570,6 +673,7 @@ async fn plan_profile(
     state: &AppState,
     row: &trash_guide_items::Model,
     keep: bool,
+    target_profile_id: Option<i32>,
     cf_rows: &HashMap<String, &trash_guide_items::Model>,
     planned: &mut Vec<Planned>,
 ) -> Result<(), Problem> {
@@ -600,7 +704,26 @@ async fn plan_profile(
     let by_trash_id = db::profiles::find_by_trash_id(&state.db, &row.trash_id)
         .await
         .map_err(failed)?;
-    if by_trash_id.is_none() {
+    // The profile this apply writes to: the chosen target when one is given,
+    // else the profile already linked to this guide item. A target keeps its
+    // own name; only its settings and scores come from the guide.
+    let mut existing = by_trash_id;
+    if let Some(target_id) = target_profile_id {
+        let target = db::profiles::find(&state.db, target_id)
+            .await
+            .map_err(failed)?
+            .ok_or_else(Problem::not_found)?;
+        if existing
+            .as_ref()
+            .is_some_and(|linked| linked.id != target.id)
+        {
+            planned.push(skip(row, keep, "target_taken"));
+            return Ok(());
+        }
+        snapshot.name = target.name.clone();
+        existing = Some(target);
+    }
+    if existing.is_none() {
         let taken = db::profiles::list(&state.db)
             .await
             .map_err(failed)?
@@ -612,17 +735,24 @@ async fn plan_profile(
         }
     }
 
-    // Taken before the retain: it must equal `guide_hash`.
-    let full_hash = trash::hash(&json!(snapshot));
+    // Taken before the retain and before any target rename: it must equal
+    // `guide_hash`, which is computed from the guide snapshot as published.
+    let mut guide_named = snapshot.clone();
+    guide_named.name = guide.name.clone();
+    let full_hash = trash::hash(&json!(guide_named));
 
-    // Create the referenced custom formats that are missing.
+    // Create the referenced custom formats that are missing. `present`
+    // tracks formats that already exist locally before this apply, so the
+    // preview can tell a changed score from a brand-new one.
     let mut exists = HashSet::new();
+    let mut present = HashSet::new();
     for trash_id in snapshot.format_scores.keys() {
         let local = db::custom_formats::find_by_trash_id(&state.db, trash_id)
             .await
             .map_err(failed)?;
         if local.is_some() {
             exists.insert(trash_id.clone());
+            present.insert(trash_id.clone());
             continue;
         }
         let already = planned
@@ -646,7 +776,7 @@ async fn plan_profile(
     snapshot.format_scores.retain(|key, _| exists.contains(key));
     let keys: Vec<String> = snapshot.format_scores.keys().cloned().collect();
 
-    if let Some(local) = &by_trash_id {
+    let score_changes = if let Some(local) = &existing {
         if row.applied_at.is_some() {
             let current = local_profile(&state.db, local, &applied_keys(row, &keys)).await?;
             if edited(row, &json!(current)) {
@@ -663,23 +793,59 @@ async fn plan_profile(
                 Some("unchanged"),
                 Operation::None,
                 Some(json!(current)),
+                Vec::new(),
             );
             item.data_hash = full_hash;
             planned.push(item);
             return Ok(());
         }
-    }
+        snapshot
+            .format_scores
+            .iter()
+            .filter_map(|(trash_id, new_score)| {
+                let old_score = present.contains(trash_id).then(|| {
+                    current
+                        .format_scores
+                        .get(trash_id)
+                        .copied()
+                        .unwrap_or_default()
+                });
+                (old_score != Some(*new_score)).then(|| ScoreChange {
+                    trash_id: trash_id.clone(),
+                    name: formats
+                        .get(trash_id)
+                        .map_or_else(|| trash_id.clone(), |format| format.format.name.clone()),
+                    old_score,
+                    new_score: *new_score,
+                })
+            })
+            .collect()
+    } else {
+        // A new profile has no scores yet: every score it will carry is new.
+        snapshot
+            .format_scores
+            .iter()
+            .map(|(trash_id, new_score)| ScoreChange {
+                trash_id: trash_id.clone(),
+                name: formats
+                    .get(trash_id)
+                    .map_or_else(|| trash_id.clone(), |format| format.format.name.clone()),
+                old_score: None,
+                new_score: *new_score,
+            })
+            .collect()
+    };
     let mut item = plan(
         row,
         keep,
-        if by_trash_id.is_some() {
+        if existing.is_some() {
             "update"
         } else {
             "create"
         },
         None,
         Operation::Profile {
-            id: by_trash_id.map(|local| local.id),
+            id: existing.as_ref().map(|local| local.id),
             values: ProfileValues {
                 name: snapshot.name,
                 upgrade_allowed: snapshot.upgrade_allowed,
@@ -693,6 +859,7 @@ async fn plan_profile(
             },
         },
         None,
+        score_changes,
     );
     item.data_hash = full_hash;
     planned.push(item);
@@ -760,6 +927,7 @@ async fn plan_quality_size(
             Some("unchanged"),
             Operation::None,
             Some(current),
+            Vec::new(),
         ));
     }
     Ok(plan(
@@ -769,6 +937,7 @@ async fn plan_quality_size(
         None,
         Operation::QualitySize { rows },
         None,
+        Vec::new(),
     ))
 }
 
@@ -792,16 +961,22 @@ async fn plan_items(state: &AppState, items: &[ApplyItem]) -> Result<Vec<Planned
     for item in items {
         let kind = Kind::parse(&item.kind)
             .ok_or_else(|| Problem::validation("kind", "is not a guide item kind"))?;
+        if item.target_profile_id.is_some() && kind != Kind::QualityProfile {
+            return Err(Problem::validation(
+                "targetProfileId",
+                "only quality profiles take a target profile",
+            ));
+        }
         let row = rows
             .iter()
             .find(|row| row.kind == item.kind && row.trash_id == item.trash_id)
             .ok_or_else(Problem::not_found)?;
-        requested.push((kind, row, item.keep_in_sync));
+        requested.push((kind, row, item.keep_in_sync, item.target_profile_id));
     }
-    requested.sort_by_key(|(kind, _, _)| rank(*kind));
+    requested.sort_by_key(|(kind, _, _, _)| rank(*kind));
 
     let mut planned: Vec<Planned> = Vec::new();
-    for (kind, row, keep) in requested {
+    for (kind, row, keep, target_profile_id) in requested {
         match kind {
             Kind::CustomFormat => {
                 let seen = planned.iter().any(|p| {
@@ -811,7 +986,9 @@ async fn plan_items(state: &AppState, items: &[ApplyItem]) -> Result<Vec<Planned
                     planned.push(plan_custom_format(state, row, keep).await?);
                 }
             }
-            Kind::QualityProfile => plan_profile(state, row, keep, &cf_rows, &mut planned).await?,
+            Kind::QualityProfile => {
+                plan_profile(state, row, keep, target_profile_id, &cf_rows, &mut planned).await?
+            }
             Kind::QualitySize => planned.push(plan_quality_size(state, row, keep).await?),
             Kind::CfGroup => planned.push(skip(row, keep, "browse_only")),
         }
@@ -970,6 +1147,7 @@ mod tests {
                     trash_id: "cf".to_owned(),
                     name: "Format".to_owned(),
                     description: None,
+                    trash_url: None,
                     data: json!({}),
                     guide_commit: "c".to_owned(),
                 },
@@ -978,6 +1156,7 @@ mod tests {
                     trash_id: "profile".to_owned(),
                     name: "Taken".to_owned(),
                     description: None,
+                    trash_url: None,
                     data: json!({}),
                     guide_commit: "c".to_owned(),
                 },
@@ -1005,6 +1184,7 @@ mod tests {
                     },
                 },
                 None,
+                Vec::new(),
             ),
             plan(
                 profile,
@@ -1026,6 +1206,7 @@ mod tests {
                     },
                 },
                 None,
+                Vec::new(),
             ),
         ];
 
@@ -1057,31 +1238,60 @@ mod tests {
     operation_id = "list_trash_guides",
     tag = "trash-guides",
     responses(
-        (status = 200, description = "Guide items", body = Vec<GuideItem>),
+        (status = 200, description = "Guide items", body = GuideList),
         (status = 403, description = "Permission denied", body = Problem),
     )
 )]
 pub async fn list(
     _: Require<ProfilesRead>,
     State(state): State<AppState>,
-) -> Result<Json<Vec<GuideItem>>, Problem> {
+) -> Result<Json<GuideList>, Problem> {
     let rows = db::trash_guides::list(&state.db).await.map_err(failed)?;
+    let cf_rows: HashMap<String, &trash_guide_items::Model> = rows
+        .iter()
+        .filter(|row| row.kind == trash::CUSTOM_FORMAT)
+        .map(|row| (row.trash_id.clone(), row))
+        .collect();
     let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let item_state = state_of(&state, &row).await?;
+    for row in &rows {
+        let item_state = state_of(&state, row).await?;
+        // Diff payloads are only worth their size for items the user must
+        // choose about: locally edited or superseded by a guide update.
+        let diffable = matches!(item_state, "changed_locally" | "update_available");
+        let (guide_data, applied_local, current_local) = if diffable {
+            (
+                (item_state == "update_available")
+                    .then(|| guide_snapshot(row, &cf_rows))
+                    .flatten(),
+                row.applied_local.clone(),
+                current_local(&state, row).await?,
+            )
+        } else {
+            (None, None, None)
+        };
         out.push(GuideItem {
             id: row.id,
-            kind: row.kind,
-            trash_id: row.trash_id,
-            name: row.name,
-            description: row.description,
+            kind: row.kind.clone(),
+            trash_id: row.trash_id.clone(),
+            name: row.name.clone(),
+            description: row.description.clone(),
+            trash_url: trash::valid_trash_url(row.trash_url.as_deref()),
             state: item_state.to_owned(),
             keep_in_sync: row.keep_in_sync,
-            guide_commit: row.guide_commit,
-            updated_at: row.updated_at,
+            guide_commit: row.guide_commit.clone(),
+            updated_at: row.updated_at.clone(),
+            guide_data,
+            applied_local,
+            current_local,
         });
     }
-    Ok(Json(out))
+    let last_sync_at = db::settings::get_string(&state.db, LAST_SYNC_KEY)
+        .await
+        .map_err(failed)?;
+    Ok(Json(GuideList {
+        items: out,
+        last_sync_at,
+    }))
 }
 
 /// Plans and applies guide items; `dryRun` returns the plan only.
@@ -1147,6 +1357,14 @@ pub async fn sync_now(
 // ---------------------------------------------------------------------------
 // Sync
 
+/// Records a completed sync in `trash.last_sync_at` (issue #131). A failed
+/// download never reaches this, so the stamp only moves on success.
+async fn mark_synced(state: &AppState) -> Result<(), Problem> {
+    db::settings::set_string(&state.db, LAST_SYNC_KEY, &db::now())
+        .await
+        .map_err(failed)
+}
+
 pub(crate) async fn run_sync(state: &AppState) -> Result<SyncResult, Problem> {
     let _guard = state.trash_sync.lock().await;
     let etag = db::settings::get_string(&state.db, ETAG_KEY)
@@ -1175,6 +1393,7 @@ pub(crate) async fn run_sync(state: &AppState) -> Result<SyncResult, Problem> {
     }
     let response = request.send().await.map_err(unavailable)?;
     if response.status().as_u16() == 304 {
+        mark_synced(state).await?;
         return Ok(unchanged(stored_commit));
     }
     if !response.status().is_success() {
@@ -1206,6 +1425,7 @@ pub(crate) async fn run_sync(state: &AppState) -> Result<SyncResult, Problem> {
                 .await
                 .map_err(failed)?;
         }
+        mark_synced(state).await?;
         return Ok(unchanged(Some(commit)));
     }
 
@@ -1248,6 +1468,7 @@ pub(crate) async fn run_sync(state: &AppState) -> Result<SyncResult, Problem> {
             trash_id: item.trash_id,
             name: item.name,
             description: item.description,
+            trash_url: item.trash_url,
             data: item.data,
             guide_commit: commit.clone(),
         })
@@ -1263,6 +1484,7 @@ pub(crate) async fn run_sync(state: &AppState) -> Result<SyncResult, Problem> {
     db::settings::set_string(&state.db, COMMIT_KEY, &commit)
         .await
         .map_err(failed)?;
+    mark_synced(state).await?;
 
     // Re-apply the items kept in sync whose guide data changed.
     let mut applied = Vec::new();
@@ -1278,6 +1500,7 @@ pub(crate) async fn run_sync(state: &AppState) -> Result<SyncResult, Problem> {
             kind: row.kind.clone(),
             trash_id: row.trash_id.clone(),
             keep_in_sync: true,
+            target_profile_id: None,
         };
         let planned = plan_items(state, std::slice::from_ref(&item)).await?;
         applied.extend(
