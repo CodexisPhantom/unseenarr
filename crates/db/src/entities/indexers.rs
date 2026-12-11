@@ -1,6 +1,10 @@
+use std::fmt;
+
 use sea_orm::entity::prelude::*;
 
-#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+use crate::secret::REDACTED;
+
+#[derive(Clone, PartialEq, Eq, DeriveEntityModel)]
 #[sea_orm(table_name = "indexers")]
 pub struct Model {
     #[sea_orm(primary_key)]
@@ -8,7 +12,7 @@ pub struct Model {
     pub name: String,
     pub kind: String,
     pub url: String,
-    /// Encrypted (`v1:...`), never plain text.
+    /// Encrypted (`v1:...`), never plain text. Empty while no key is set.
     pub api_key: String,
     pub categories: Json,
     pub priority: i32,
@@ -19,6 +23,26 @@ pub struct Model {
     pub rss_last_seen_guid: Option<String>,
     /// Publish timestamp of that item, as an ISO 8601 string.
     pub rss_last_seen_at: Option<String>,
+}
+
+// Manual `Debug`: the derived one would print the stored API key (ADR 0011).
+impl fmt::Debug for Model {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Model")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("url", &self.url)
+            .field("api_key", &REDACTED)
+            .field("categories", &self.categories)
+            .field("priority", &self.priority)
+            .field("use_proxy", &self.use_proxy)
+            .field("enabled", &self.enabled)
+            .field("created_at", &self.created_at)
+            .field("rss_last_seen_guid", &self.rss_last_seen_guid)
+            .field("rss_last_seen_at", &self.rss_last_seen_at)
+            .finish()
+    }
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

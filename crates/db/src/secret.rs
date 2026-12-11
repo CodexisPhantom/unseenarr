@@ -61,6 +61,23 @@ impl fmt::Debug for Secret {
     }
 }
 
+/// Shown in place of a stored secret in `Debug` output, so a log line can
+/// never carry a secret value, encrypted or not.
+pub const REDACTED: &str = "<redacted>";
+
+/// Whether `stored` has the shape [`encrypt`] returns:
+/// `v1:<nonce>:<ciphertext>` with both parts present. Repository write
+/// boundaries use this to refuse plain text. The shape alone does not prove
+/// the value decrypts: that still depends on the key, see [`decrypt`].
+pub fn is_ciphertext(stored: &str) -> bool {
+    let mut parts = stored.split(':');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(VERSION), Some(nonce), Some(ciphertext), None)
+            if !nonce.is_empty() && !ciphertext.is_empty()
+    )
+}
+
 /// The stored value is not valid or the key does not match: the secret must
 /// be entered again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +158,19 @@ mod tests {
         flipped.push('A');
         if flipped != stored {
             assert_eq!(decrypt(&key, &flipped), Err(Unreadable));
+        }
+    }
+
+    #[test]
+    fn ciphertext_shape_accepts_encrypted_values_and_refuses_plain_text() {
+        let key = SecretKey::derive("root");
+        let stored = encrypt(&key, &Secret::new("x"));
+        assert!(is_ciphertext(&stored));
+        assert!(is_ciphertext("v1:x:y"));
+        for bad in [
+            "", "plain", "hunter2", "v2:a:b", "v1:a", "v1:a:b:c", "v1::b", "v1:a:", "v1:",
+        ] {
+            assert!(!is_ciphertext(bad), "{bad}");
         }
     }
 

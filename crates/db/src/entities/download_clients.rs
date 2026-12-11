@@ -1,6 +1,10 @@
+use std::fmt;
+
 use sea_orm::entity::prelude::*;
 
-#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+use crate::secret::REDACTED;
+
+#[derive(Clone, PartialEq, Eq, DeriveEntityModel)]
 #[sea_orm(table_name = "download_clients")]
 pub struct Model {
     #[sea_orm(primary_key)]
@@ -19,6 +23,28 @@ pub struct Model {
     pub remove_completed: bool,
     pub enabled: bool,
     pub created_at: String,
+}
+
+// Manual `Debug`: the derived one would print the stored password and API
+// key (ADR 0011).
+impl fmt::Debug for Model {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Model")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("url", &self.url)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| REDACTED))
+            .field("api_key", &self.api_key.as_ref().map(|_| REDACTED))
+            .field("category", &self.category)
+            .field("remote_path", &self.remote_path)
+            .field("local_path", &self.local_path)
+            .field("remove_completed", &self.remove_completed)
+            .field("enabled", &self.enabled)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
