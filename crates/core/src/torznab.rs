@@ -490,6 +490,24 @@ impl TorznabClient {
         }
     }
 
+    /// Replaces the configured key wherever the indexer echoed it back. The key
+    /// travels in the query string and indexer text is untrusted, so error text
+    /// could otherwise leak the key to a caller or a log line.
+    fn scrub_key(&self, error: TorznabError) -> TorznabError {
+        if self.api_key.is_empty() {
+            return error;
+        }
+        let redact = |text: String| text.replace(self.api_key.as_str(), "[redacted]");
+        match error {
+            TorznabError::Indexer { code, description } => TorznabError::Indexer {
+                code,
+                description: redact(description),
+            },
+            TorznabError::Unavailable(reason) => TorznabError::Unavailable(redact(reason)),
+            other => other,
+        }
+    }
+
     async fn get(&self, params: &[(&'static str, String)]) -> Result<String, TorznabError> {
         let response = self
             .http
@@ -498,7 +516,7 @@ impl TorznabClient {
             .query(params)
             .send()
             .await
-            .map_err(unavailable)?;
+            .map_err(|error| self.scrub_key(unavailable(error)))?;
         let status = response.status();
         let retry_after = response
             .headers()
@@ -506,26 +524,30 @@ impl TorznabClient {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.trim().parse().ok())
             .map(Duration::from_secs);
-        let body = response.text().await.map_err(unavailable)?;
+        let body = response
+            .text()
+            .await
+            .map_err(|error| self.scrub_key(unavailable(error)))?;
         // Indexers put the error element on 200 and on 4xx alike.
         if let Ok(document) = Document::parse(&body)
             && let Some(error) = error_element(document.root_element())
         {
-            return Err(error);
+            return Err(self.scrub_key(error));
         }
         match status {
             StatusCode::TOO_MANY_REQUESTS => Err(TorznabError::RateLimited { retry_after }),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(TorznabError::ApiKey),
             status if status.is_success() => Ok(body),
-            status => Err(TorznabError::Unavailable(format!(
+            status => Err(self.scrub_key(TorznabError::Unavailable(format!(
                 "answered HTTP {status}: {}",
                 snippet(&body)
-            ))),
+            )))),
         }
     }
 
     pub async fn caps(&self) -> Result<Caps, TorznabError> {
         parse_caps(&self.get(&[("t", "caps".to_owned())]).await?)
+            .map_err(|error| self.scrub_key(error))
     }
 
     pub async fn search_movie(
@@ -534,6 +556,7 @@ impl TorznabClient {
         query: &MovieQuery,
     ) -> Result<Vec<Release>, TorznabError> {
         parse_feed(&self.get(&movie_params(caps, query)?).await?)
+            .map_err(|error| self.scrub_key(error))
     }
 
     pub async fn search_tv(
@@ -542,6 +565,7 @@ impl TorznabClient {
         query: &TvQuery,
     ) -> Result<Vec<Release>, TorznabError> {
         parse_feed(&self.get(&tv_params(caps, query)?).await?)
+            .map_err(|error| self.scrub_key(error))
     }
 
     /// The newest releases, for RSS sync.
@@ -551,6 +575,7 @@ impl TorznabClient {
         category_ids: &[i32],
     ) -> Result<Vec<Release>, TorznabError> {
         parse_feed(&self.get(&feed_params(caps, category_ids)?).await?)
+            .map_err(|error| self.scrub_key(error))
     }
 
     /// Reads `caps` and then asks for the feed with `limit=1`, because some
@@ -560,7 +585,7 @@ impl TorznabClient {
         let caps = self.caps().await?;
         let mut params = feed_params(&caps, &[])?;
         params.push(("limit", "1".to_owned()));
-        parse_feed(&self.get(&params).await?)?;
+        parse_feed(&self.get(&params).await?).map_err(|error| self.scrub_key(error))?;
         Ok(caps)
     }
 }
