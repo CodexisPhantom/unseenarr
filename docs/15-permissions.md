@@ -172,7 +172,7 @@ The generated OpenAPI document is authoritative. This table is the plan.
 | `POST /trash-guides/sync` | `system:tasks` |
 | `GET /root-folders`, `GET /libraries`, `/settings` | `settings:read` |
 | `POST/PATCH/DELETE /root-folders`, `POST/PATCH/DELETE /libraries`, `PATCH /settings` | `settings:manage` |
-| `POST /library/scan`, `/library/adopt`, `/library/rescan`, `/import-sources/*` | `import:run` |
+| `POST /library/scan`, `/library/adopt`, `/library/rescan`, `/library/shows/scan`, `/library/shows/adopt`, `/import-sources/*` | `import:run` |
 | `GET /indexers` | `indexers:read` |
 | `POST/PATCH/DELETE /indexers`, `/indexers/{id}/test` | `indexers:manage` |
 | `GET /movies/{id}/releases`, `POST /movies/{id}/search` | `search:run` |

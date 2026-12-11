@@ -834,6 +834,53 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/library/shows/adopt": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Adopts the confirmed show folders: each becomes a show that keeps its
+         *     folder name, its `Season N` layout and its file names. Every video
+         *     file matched to episodes is stored with its links; a file that
+         *     matches none is counted as unmatched and not stored. Nothing on disk
+         *     is moved, renamed or deleted. A folder that cannot be adopted is
+         *     reported and the others still are.
+         */
+        post: operations["adopt_shows"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/library/shows/scan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Lists the folders of a root folder that no show uses, with a proposed
+         *     provider match for each and, for a match, the episodes every video
+         *     file covers. Adoption never moves, renames or deletes anything, so a
+         *     Sonarr library stays byte-identical (docs/09-filesystem.md, "Adopting
+         *     a Sonarr library").
+         */
+        post: operations["scan_shows"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/logs": {
         parameters: {
             query?: never;
@@ -1519,7 +1566,7 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** Deletes a root folder that no movie uses. The folder on disk stays. */
+        /** Deletes a root folder that no movie or show uses. The folder on disk stays. */
         delete: operations["delete_root_folder"];
         options?: never;
         head?: never;
@@ -2191,6 +2238,15 @@ export interface components {
             folderName: string;
             /** Format: int32 */
             movieId: number;
+        };
+        AdoptedShow: {
+            /** @description Files matched to episodes and stored. */
+            fileCount: number;
+            folderName: string;
+            /** Format: int32 */
+            showId: number;
+            /** @description Video files that matched no episode; listed, not stored. */
+            unmatchedFileCount: number;
         };
         ApiKey: {
             createdAt: string;
@@ -3800,7 +3856,7 @@ export interface components {
             /** Format: int32 */
             libraryId: number;
             path: string;
-            /** @description Sub-folders on disk that no movie uses, sorted. */
+            /** @description Sub-folders on disk that no movie or show uses, sorted. */
             unmappedFolders: string[];
         };
         RootFolderPatch: {
@@ -3937,6 +3993,38 @@ export interface components {
             /** Format: int32 */
             year: number;
         };
+        ShowAdoptItem: {
+            /** @description A sub-folder of the root folder. */
+            folderName: string;
+            /**
+             * Format: int32
+             * @description TMDB id of the show; used when both ids are given.
+             */
+            tmdbId?: number | null;
+            /**
+             * Format: int32
+             * @description TVDB id of the show, for scanners that know no TMDB id.
+             */
+            tvdbId?: number | null;
+        };
+        ShowAdoptRequest: {
+            /** @description `all` or `none`: how episodes that air later are monitored. */
+            monitorNewItems?: string;
+            /**
+             * @description `all`, `future`, `missing` or `none`, as on the show add form.
+             *     `missing` does not monitor episodes that have a file.
+             */
+            monitorOption?: string;
+            monitored?: boolean;
+            /** Format: int32 */
+            rootFolderId: number;
+            shows: components["schemas"]["ShowAdoptItem"][];
+        };
+        ShowAdoptResult: {
+            adopted: components["schemas"]["AdoptedShow"][];
+            /** @description Folders that were not adopted. The others are adopted anyway. */
+            failed: components["schemas"]["AdoptFailure"][];
+        };
         ShowLookup: {
             /** @description `YYYY-MM-DD`. */
             firstAirDate?: string | null;
@@ -3963,6 +4051,50 @@ export interface components {
             monitorNewItems?: string | null;
             monitored?: boolean | null;
         };
+        /** @description One episode a scanned show file covers. */
+        ShowScanEpisode: {
+            /** Format: int32 */
+            episodeNumber: number;
+            /** Format: int32 */
+            seasonNumber: number;
+        };
+        /** @description A video file of a show folder, with the episodes its name covers. */
+        ShowScanFile: {
+            /**
+             * @description The episodes the file covers; empty when none matches, in which
+             *     case adoption lists the file as unmatched and does not store it.
+             */
+            episodes: components["schemas"]["ShowScanEpisode"][];
+            /** @description Relative to the show folder. */
+            relativePath: string;
+            /** Format: int64 */
+            size: number;
+        };
+        ShowScanFolder: {
+            /** @description Video files, the largest first, each with its episodes. */
+            files: components["schemas"]["ShowScanFile"][];
+            folderName: string;
+            matchTitle?: string | null;
+            /** Format: int32 */
+            matchYear?: number | null;
+            posterPath?: string | null;
+            /** @description True when a video file sits in a `Season N` or `Specials` folder. */
+            seasonFolder: boolean;
+            status: components["schemas"]["ShowScanStatus"];
+            /** @description What the folder name says. */
+            title: string;
+            /** Format: int32 */
+            tmdbId?: number | null;
+            /** Format: int32 */
+            tvdbId?: number | null;
+            /** Format: int32 */
+            year?: number | null;
+        };
+        ShowScanResult: {
+            folders: components["schemas"]["ShowScanFolder"][];
+        };
+        /** @enum {string} */
+        ShowScanStatus: "matched" | "unmatched" | "duplicate" | "noVideo";
         /** @description The order the sources are listed and run in, first to last. */
         SourceOrder: {
             /** @description Every source id, once. */
@@ -6932,6 +7064,117 @@ export interface operations {
             };
         };
     };
+    adopt_shows: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ShowAdoptRequest"];
+            };
+        };
+        responses: {
+            /** @description What was adopted and what was not */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ShowAdoptResult"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No metadata provider key is set (`provider_not_configured`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    scan_shows: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScanRequest"];
+            };
+        };
+        responses: {
+            /** @description The folders no show uses */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ShowScanResult"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No metadata provider key is set (`provider_not_configured`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such root folder, or it cannot be read */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Every configured metadata provider failed */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     list_logs: {
         parameters: {
             query?: {
@@ -9079,7 +9322,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description A movie lives in the root folder */
+            /** @description A movie or show lives in the root folder */
             409: {
                 headers: {
                     [name: string]: unknown;

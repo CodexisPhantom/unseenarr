@@ -255,11 +255,14 @@ fn tree(root: &Path) {
     write(root, "Empty (2000)/readme.txt", 5);
 }
 
-/// Every path under `root` with size and modification time. A directory's
-/// modification time is not recorded: Windows updates it lazily after a child
-/// changes, so it is not evidence that a file changed.
-fn snapshot(root: &Path) -> Vec<(String, u64, std::time::SystemTime)> {
-    fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, u64, std::time::SystemTime)>) {
+/// Every path under `root` with size, modification time and, for files,
+/// the full contents: the byte-identical guarantee adoption makes is
+/// about the bytes, so the snapshot must compare them, not just sizes
+/// and times. A directory's modification time is not recorded: Windows
+/// updates it lazily after a child changes, so it is not evidence that a
+/// file changed.
+fn snapshot(root: &Path) -> Vec<(String, u64, std::time::SystemTime, Vec<u8>)> {
+    fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, u64, std::time::SystemTime, Vec<u8>)>) {
         for entry in fs::read_dir(dir).unwrap() {
             let entry = entry.unwrap();
             let meta = entry.metadata().unwrap();
@@ -269,12 +272,12 @@ fn snapshot(root: &Path) -> Vec<(String, u64, std::time::SystemTime)> {
                 .unwrap()
                 .display()
                 .to_string();
-            let modified = if meta.is_dir() {
-                std::time::UNIX_EPOCH
+            let (modified, contents) = if meta.is_dir() {
+                (std::time::UNIX_EPOCH, Vec::new())
             } else {
-                meta.modified().unwrap()
+                (meta.modified().unwrap(), fs::read(entry.path()).unwrap())
             };
-            out.push((name, meta.len(), modified));
+            out.push((name, meta.len(), modified, contents));
             if meta.is_dir() {
                 walk(&entry.path(), root, out);
             }
@@ -904,7 +907,7 @@ async fn scan_and_adopt_need_import_run() {
             &["library:add", "library:read", "settings:manage"],
         )
         .await;
-    for path in ["scan", "adopt", "rescan"] {
+    for path in ["scan", "adopt", "rescan", "shows/scan", "shows/adopt"] {
         let (status, _, reply) = lib
             .app
             .send(
@@ -928,4 +931,623 @@ async fn scan_and_adopt_need_import_run() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
+}
+
+fn tv_result(id: i64, title: &str, date: &str) -> Value {
+    json!({ "id": id, "name": title, "original_name": title, "overview": "",
+            "first_air_date": date, "poster_path": null })
+}
+
+fn tv_episode(id: i64, number: i64, name: &str, date: &str) -> Value {
+    json!({ "id": id, "episode_number": number, "name": name, "overview": "",
+            "air_date": date, "runtime": 45 })
+}
+
+async fn tv_search(server: &MockServer, query: &str, results: Vec<Value>) {
+    Mock::given(method("GET"))
+        .and(path("/3/search/tv"))
+        .and(query_param("query", query))
+        .respond_with(json_body(
+            &json!({ "page": 1, "results": results, "total_pages": 1, "total_results": 0 })
+                .to_string(),
+            200,
+        ))
+        .mount(server)
+        .await;
+}
+
+/// One show on the mock TMDB, with the given seasons and episodes.
+async fn mount_show(
+    server: &MockServer,
+    id: i64,
+    title: &str,
+    tvdb: i64,
+    seasons: &[(i64, Vec<Value>)],
+) {
+    let details = json!({
+        "id": id,
+        "name": title,
+        "original_name": title,
+        "overview": "A show for tests.",
+        "first_air_date": "2020-01-01",
+        "poster_path": null,
+        "status": "Ended",
+        "episode_run_time": [45],
+        "networks": [],
+        "genres": [],
+        "external_ids": { "imdb_id": format!("tt{id:07}"), "tvdb_id": tvdb },
+        "seasons": seasons
+            .iter()
+            .map(|(number, _)| json!({ "season_number": number, "name": format!("Season {number}") }))
+            .collect::<Vec<_>>(),
+    });
+    Mock::given(method("GET"))
+        .and(path(format!("/3/tv/{id}")))
+        .and(query_param("append_to_response", "external_ids"))
+        .respond_with(json_body(&details.to_string(), 200))
+        .mount(server)
+        .await;
+    for (number, episodes) in seasons {
+        let body = json!({ "season_number": number, "episodes": episodes });
+        Mock::given(method("GET"))
+            .and(path(format!("/3/tv/{id}/season/{number}")))
+            .respond_with(json_body(&body.to_string(), 200))
+            .mount(server)
+            .await;
+    }
+}
+
+/// TMDB with Test Show (1001) and Flat Show (1002) as TV shows.
+async fn tmdb_tv(server: &MockServer) {
+    mount_show(
+        server,
+        1001,
+        "Test Show",
+        2001,
+        &[
+            (0, vec![tv_episode(9001, 1, "Special", "2019-12-24")]),
+            (
+                1,
+                vec![
+                    tv_episode(101, 1, "Pilot", "2020-01-01"),
+                    tv_episode(102, 2, "Second", "2020-01-08"),
+                    tv_episode(103, 3, "Third", "2020-01-15"),
+                ],
+            ),
+            (2, vec![tv_episode(201, 1, "Return", "2021-06-01")]),
+        ],
+    )
+    .await;
+    mount_show(
+        server,
+        1002,
+        "Flat Show",
+        2002,
+        &[(1, vec![tv_episode(211, 1, "Pilot", "2020-02-01")])],
+    )
+    .await;
+    tv_search(
+        server,
+        "Test Show",
+        vec![tv_result(1001, "Test Show", "2020-01-01")],
+    )
+    .await;
+    tv_search(
+        server,
+        "Flat Show",
+        vec![tv_result(1002, "Flat Show", "2020-01-01")],
+    )
+    .await;
+}
+
+/// A tree named with Sonarr's default templates: the show folder is the
+/// series title alone, seasons sit in `Season N` folders and files carry
+/// the standard episode name with `{Quality Full}`.
+fn show_tree(root: &Path) {
+    let pilot = "Test Show/Season 1/Test Show - S01E01 - Pilot WEBDL-1080p.mkv";
+    write(root, pilot, 3000);
+    write(
+        root,
+        "Test Show/Season 1/Test Show - S01E02 - Second WEBDL-1080p.mkv",
+        2000,
+    );
+    write(
+        root,
+        "Test Show/Season 1/Test Show - S01E01-E02 - Both WEBDL-720p.mkv",
+        1500,
+    );
+    write(
+        root,
+        "Test Show/Season 2/Test Show - S02E01 - Return WEBDL-720p.mkv",
+        1800,
+    );
+    write(
+        root,
+        "Test Show/Specials/Test Show - S00E01 - Special WEBDL-1080p.mkv",
+        900,
+    );
+    // No episode matches either of these two files.
+    write(root, "Test Show/Season 1/random extras.mkv", 100);
+    write(
+        root,
+        "Test Show/Season 1/Test Show - S01E09 - Ghost WEBDL-1080p.mkv",
+        100,
+    );
+    write(root, "Test Show/poster.jpg", 50);
+    // A show whose files sit in the show folder, without season folders.
+    write(
+        root,
+        "Flat Show/Flat Show - S01E01 - Pilot WEBDL-1080p.mkv",
+        500,
+    );
+    write(root, "Empty Show (2000)/readme.txt", 5);
+}
+
+async fn scan_shows(lib: &Library) -> Value {
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("{LIBRARY}/shows/scan"),
+            Some(json!({ "rootFolderId": lib.root })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    reply
+}
+
+fn show_folder<'a>(scan: &'a Value, name: &str) -> &'a Value {
+    scan["folders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["folderName"] == name)
+        .unwrap_or_else(|| panic!("{name} is not listed in {scan}"))
+}
+
+fn file_episodes(file: &Value) -> Vec<(i64, i64)> {
+    file["episodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["seasonNumber"].as_i64().unwrap(),
+                e["episodeNumber"].as_i64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn scanned_file<'a>(folder: &'a Value, relative: &str) -> &'a Value {
+    folder["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["relativePath"] == relative)
+        .unwrap_or_else(|| panic!("{relative} is not listed in {folder}"))
+}
+
+fn show_adopt_body(lib: &Library, shows: Value, monitor_option: &str) -> Value {
+    json!({ "rootFolderId": lib.root, "monitorOption": monitor_option, "shows": shows })
+}
+
+#[tokio::test]
+async fn a_sonarr_tree_scan_matches_shows_and_maps_files_to_episodes() {
+    let server = MockServer::start().await;
+    tmdb_tv(&server).await;
+    let lib = library(&server).await;
+    show_tree(lib.dir.path());
+
+    let reply = scan_shows(&lib).await;
+    assert_eq!(reply["folders"].as_array().unwrap().len(), 3);
+
+    let test = show_folder(&reply, "Test Show");
+    assert_eq!(test["status"], "matched");
+    assert_eq!(test["tmdbId"], 1001);
+    assert_eq!(test["tvdbId"], 2001);
+    assert_eq!(test["matchTitle"], "Test Show");
+    assert_eq!(test["seasonFolder"], true);
+    let pilot = scanned_file(test, "Season 1/Test Show - S01E01 - Pilot WEBDL-1080p.mkv");
+    assert_eq!(file_episodes(pilot), [(1, 1)]);
+    let both = scanned_file(
+        test,
+        "Season 1/Test Show - S01E01-E02 - Both WEBDL-720p.mkv",
+    );
+    assert_eq!(file_episodes(both), [(1, 1), (1, 2)]);
+    let special = scanned_file(
+        test,
+        "Specials/Test Show - S00E01 - Special WEBDL-1080p.mkv",
+    );
+    assert_eq!(file_episodes(special), [(0, 1)]);
+    // Files without a matching episode are listed with none.
+    let random = scanned_file(test, "Season 1/random extras.mkv");
+    assert_eq!(file_episodes(random), Vec::<(i64, i64)>::new());
+    let ghost = scanned_file(test, "Season 1/Test Show - S01E09 - Ghost WEBDL-1080p.mkv");
+    assert_eq!(file_episodes(ghost), Vec::<(i64, i64)>::new());
+
+    let flat = show_folder(&reply, "Flat Show");
+    assert_eq!(flat["status"], "matched");
+    assert_eq!(flat["seasonFolder"], false);
+    assert_eq!(
+        file_episodes(scanned_file(
+            flat,
+            "Flat Show - S01E01 - Pilot WEBDL-1080p.mkv"
+        )),
+        [(1, 1)]
+    );
+    assert_eq!(
+        show_folder(&reply, "Empty Show (2000)")["status"],
+        "noVideo"
+    );
+}
+
+#[tokio::test]
+async fn adopting_a_sonarr_tree_stays_byte_identical_and_stores_the_episodes() {
+    let server = MockServer::start().await;
+    tmdb_tv(&server).await;
+    let lib = library(&server).await;
+    show_tree(lib.dir.path());
+    let before = snapshot(lib.dir.path());
+
+    let (status, adopted) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("{LIBRARY}/shows/adopt"),
+            Some(show_adopt_body(
+                &lib,
+                json!([
+                    { "folderName": "Test Show", "tmdbId": 1001 },
+                    { "folderName": "Flat Show", "tmdbId": 1002 },
+                ]),
+                "all",
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{adopted}");
+    assert_eq!(adopted["failed"], json!([]));
+    let adopted = adopted["adopted"].as_array().unwrap();
+    assert_eq!(adopted.len(), 2);
+    assert_eq!(adopted[0]["fileCount"], 5);
+    assert_eq!(adopted[0]["unmatchedFileCount"], 2);
+    assert_eq!(adopted[1]["fileCount"], 1);
+
+    assert_eq!(snapshot(lib.dir.path()), before);
+
+    let show_id = adopted[0]["showId"].as_i64().unwrap() as i32;
+    let stored = db::shows::find(&lib.app.state.db, show_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.folder_name, "Test Show");
+    assert!(stored.season_folder);
+    let files = db::shows::files_of(&lib.app.state.db, show_id)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 5);
+    let pilot = files
+        .iter()
+        .find(|f| f.relative_path == "Season 1/Test Show - S01E01 - Pilot WEBDL-1080p.mkv")
+        .unwrap();
+    // WEBDL-1080p is quality 3; the multi-episode file links both episodes.
+    assert_eq!(pilot.quality_id, 3);
+    let both = files
+        .iter()
+        .find(|f| f.relative_path == "Season 1/Test Show - S01E01-E02 - Both WEBDL-720p.mkv")
+        .unwrap();
+    let covered = db::shows::episodes_of_file(&lib.app.state.db, both.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        covered
+            .iter()
+            .map(|e| (e.season_number, e.episode_number))
+            .collect::<Vec<_>>(),
+        [(1, 1), (1, 2)]
+    );
+    let flat_id = adopted[1]["showId"].as_i64().unwrap() as i32;
+    let flat = db::shows::find(&lib.app.state.db, flat_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!flat.season_folder);
+
+    // A second scan lists only the folder that was never adopted.
+    let again = scan_shows(&lib).await;
+    let left: Vec<_> = again["folders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["folderName"].as_str().unwrap())
+        .collect();
+    assert_eq!(left, ["Empty Show (2000)"]);
+}
+
+#[tokio::test]
+async fn adopting_with_missing_skips_the_episodes_that_have_a_file() {
+    let server = MockServer::start().await;
+    tmdb_tv(&server).await;
+    let lib = library(&server).await;
+    show_tree(lib.dir.path());
+
+    let (status, adopted) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("{LIBRARY}/shows/adopt"),
+            Some(show_adopt_body(
+                &lib,
+                json!([{ "folderName": "Test Show", "tmdbId": 1001 }]),
+                "missing",
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{adopted}");
+    let show_id = adopted["adopted"][0]["showId"].as_i64().unwrap() as i32;
+    let episodes = db::shows::episodes_of(&lib.app.state.db, show_id)
+        .await
+        .unwrap();
+    let monitored = |season: i32, episode: i32| {
+        episodes
+            .iter()
+            .find(|e| e.season_number == season && e.episode_number == episode)
+            .unwrap()
+            .monitored
+    };
+    assert!(!monitored(1, 1));
+    assert!(!monitored(1, 2));
+    assert!(!monitored(2, 1));
+    // S01E03 has no file, so `missing` keeps it monitored.
+    assert!(monitored(1, 3));
+}
+
+#[tokio::test]
+async fn adopt_shows_reports_each_folder_it_cannot_adopt_and_adopts_the_rest() {
+    let server = MockServer::start().await;
+    tmdb_tv(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/3/tv/999999"))
+        .respond_with(json_body(
+            r#"{"status_code":34,"status_message":"not found"}"#,
+            404,
+        ))
+        .mount(&server)
+        .await;
+    let lib = library(&server).await;
+    show_tree(lib.dir.path());
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("{LIBRARY}/shows/adopt"),
+            Some(show_adopt_body(
+                &lib,
+                json!([
+                    { "folderName": "Test Show", "tmdbId": 1001 },
+                    { "folderName": "../escape", "tmdbId": 1001 },
+                    { "folderName": "Nowhere", "tmdbId": 1001 },
+                    { "folderName": "Empty Show (2000)", "tmdbId": 1001 },
+                    { "folderName": "Flat Show", "tmdbId": 999999 },
+                ]),
+                "all",
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["adopted"].as_array().unwrap().len(), 1);
+    let codes: Vec<_> = reply["failed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["folderName"].as_str().unwrap(),
+                f["code"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            ("../escape", "folder_not_found"),
+            ("Nowhere", "folder_not_found"),
+            ("Empty Show (2000)", "no_video_file"),
+            ("Flat Show", "provider_not_found"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn show_scan_without_a_provider_key_is_a_409() {
+    let server = MockServer::start().await;
+    let app = App::new(&server).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (_, root) = app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({ "path": dir.path().to_str().unwrap() })),
+        )
+        .await;
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("{LIBRARY}/shows/scan"),
+            Some(json!({ "rootFolderId": root["id"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(reply["code"], "provider_not_configured");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlinked_show_folder_is_neither_scanned_nor_adopted() {
+    use std::os::unix::fs::symlink;
+
+    let server = MockServer::start().await;
+    tmdb_tv(&server).await;
+    let lib = library(&server).await;
+    let root = lib.dir.path();
+
+    // Outside the root: a real show folder a symlink in the root points
+    // at. It must not enter the scan, however good its files look.
+    let outside = tempfile::tempdir().unwrap();
+    write(
+        outside.path(),
+        "Test Show/Season 1/Test Show - S01E01 - Pilot WEBDL-1080p.mkv",
+        3000,
+    );
+    symlink(outside.path().join("Test Show"), root.join("Test Show")).unwrap();
+
+    // A real folder with one real file and one file that is a symlink to
+    // a file outside it: only the real file may be listed or stored.
+    let linked_file = outside.path().join("elsewhere.mkv");
+    fs::write(&linked_file, vec![b'y'; 900]).unwrap();
+    write(
+        root,
+        "Flat Show/Flat Show - S01E01 - Pilot WEBDL-1080p.mkv",
+        500,
+    );
+    symlink(
+        &linked_file,
+        root.join("Flat Show/Flat Show - S01E01 - Linked WEBDL-1080p.mkv"),
+    )
+    .unwrap();
+
+    let reply = scan_shows(&lib).await;
+    let names: Vec<_> = reply["folders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["folderName"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Flat Show"]);
+    let flat = show_folder(&reply, "Flat Show");
+    let files: Vec<_> = flat["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["relativePath"].as_str().unwrap())
+        .collect();
+    assert_eq!(files, ["Flat Show - S01E01 - Pilot WEBDL-1080p.mkv"]);
+
+    // Adopt re-checks the disk itself: the symlink and a path that climbs
+    // out of the root are refused, the real folder is adopted.
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("{LIBRARY}/shows/adopt"),
+            Some(show_adopt_body(
+                &lib,
+                json!([
+                    { "folderName": "Test Show", "tmdbId": 1001 },
+                    { "folderName": "../outside", "tmdbId": 1001 },
+                    { "folderName": "Flat Show", "tmdbId": 1002 },
+                ]),
+                "all",
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["adopted"].as_array().unwrap().len(), 1);
+    assert_eq!(reply["adopted"][0]["folderName"], "Flat Show");
+    assert_eq!(reply["adopted"][0]["fileCount"], 1);
+    assert_eq!(reply["adopted"][0]["unmatchedFileCount"], 0);
+    let codes: Vec<_> = reply["failed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["folderName"].as_str().unwrap(),
+                f["code"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            ("../outside", "folder_not_found"),
+            ("Test Show", "folder_not_found"),
+        ]
+    );
+    let shows = db::shows::list(&lib.app.state.db).await.unwrap();
+    assert_eq!(shows.len(), 1);
+    assert_eq!(shows[0].folder_name, "Flat Show");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlinked_movie_folder_is_neither_scanned_nor_adopted() {
+    use std::os::unix::fs::symlink;
+
+    let server = MockServer::start().await;
+    tmdb(&server).await;
+    let lib = library(&server).await;
+    let root = lib.dir.path();
+
+    let outside = tempfile::tempdir().unwrap();
+    write(
+        outside.path(),
+        "The Matrix (1999)/The Matrix (1999) Bluray-1080p.mkv",
+        3000,
+    );
+    symlink(
+        outside.path().join("The Matrix (1999)"),
+        root.join("The Matrix (1999)"),
+    )
+    .unwrap();
+    write(root, "Dune (2021)/Dune (2021) WEBDL-1080p.mkv", 2000);
+
+    let reply = scan(&lib).await;
+    let names: Vec<_> = reply["folders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["folderName"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Dune (2021)"]);
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("{LIBRARY}/adopt"),
+            Some(adopt_body(
+                &lib,
+                json!([
+                    { "folderName": "The Matrix (1999)", "tmdbId": 603 },
+                    { "folderName": "../outside", "tmdbId": 603 },
+                    { "folderName": "Dune (2021)", "tmdbId": 438631 },
+                ]),
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["adopted"].as_array().unwrap().len(), 1);
+    assert_eq!(reply["adopted"][0]["folderName"], "Dune (2021)");
+    let codes: Vec<_> = reply["failed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["folderName"].as_str().unwrap(),
+                f["code"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            ("../outside", "folder_not_found"),
+            ("The Matrix (1999)", "folder_not_found"),
+        ]
+    );
+    let ids = db::movies::tmdb_ids(&lib.app.state.db).await.unwrap();
+    assert_eq!(ids, [438631]);
 }

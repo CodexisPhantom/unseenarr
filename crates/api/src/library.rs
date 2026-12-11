@@ -17,18 +17,23 @@ use serde_json::json;
 use tokio::task::JoinSet;
 use unseenarr_core::backfill::{file_languages, file_quality};
 use unseenarr_core::library::{
-    FolderGuess, confident_match, guess_folder, is_extras_folder, is_movie_video,
+    FolderGuess, KnownEpisode, confident_match, confident_show_match, folder_season_number,
+    guess_folder, is_extras_folder, is_movie_video, match_episode_file,
 };
-use unseenarr_core::metadata::{MetadataError, MetadataProvider, MovieSummary};
+use unseenarr_core::metadata::{
+    MetadataError, MetadataProvider, MovieSummary, ShowSummary, TvMetadataProvider,
+};
 use unseenarr_core::permission::Permission;
+use unseenarr_core::quality::Quality;
 use unseenarr_core::root_folder;
+use unseenarr_core::tv_release;
 use utoipa::ToSchema;
 
 use crate::AppState;
 use crate::access::{Caller, ImportRun, Require};
 use crate::audit::{Actor, ClientIp, Event, record};
 use crate::error::Problem;
-use crate::tmdb::{client, provider_error};
+use crate::tmdb::{client, provider_error, tv_client, tv_provider_error};
 
 /// Scheduled task that reconciles the movie folders with the database.
 pub const DISK_SCAN_TASK: &str = "library.disk_scan";
@@ -105,9 +110,17 @@ struct DiskFile {
 }
 
 /// The movie video files below `folder`, largest first. Skips extras
-/// folders, samples and anything that is not a video. Does not follow
-/// directory links.
+/// folders, samples and anything that is not a video. Symlinks are not
+/// followed: a symlinked folder or file is left out (see `contained_dir`).
 fn video_files(folder: &FsPath) -> std::io::Result<Vec<DiskFile>> {
+    // The folder itself must be a real folder, not a link to one: a
+    // symlink below the root could point anywhere.
+    if std::fs::symlink_metadata(folder)?.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "folder is a symlink",
+        ));
+    }
     fn walk(
         dir: &FsPath,
         prefix: &str,
@@ -124,12 +137,19 @@ fn video_files(folder: &FsPath) -> std::io::Result<Vec<DiskFile>> {
             } else {
                 format!("{prefix}/{name}")
             };
-            if entry.file_type()?.is_dir() {
+            // `file_type` does not follow links, so a symlinked folder is
+            // not recursed into and a symlinked file is left out. Sizes
+            // come from `symlink_metadata`, which does not follow either.
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
                 if depth < DEPTH && !is_extras_folder(&name) {
                     walk(&entry.path(), &relative, depth + 1, out)?;
                 }
             } else if is_movie_video(&name)
-                && let Ok(metadata) = entry.metadata()
+                && let Ok(metadata) = std::fs::symlink_metadata(entry.path())
                 && metadata.is_file()
             {
                 out.push(DiskFile {
@@ -150,10 +170,21 @@ fn video_files(folder: &FsPath) -> std::io::Result<Vec<DiskFile>> {
     Ok(files)
 }
 
-fn list_dir_names(path: &FsPath) -> std::io::Result<Vec<String>> {
-    Ok(std::fs::read_dir(path)?
+/// The names of the real sub-folders of `root`. Symlinked folders are
+/// left out, and every folder's canonical path must stay under the
+/// canonical root, so a link cannot pull a folder outside the root into
+/// the scan. `symlink_metadata` does not follow the final component, so
+/// a symlink to a folder is not a folder here.
+fn list_dir_names(root: &FsPath, canonical_root: &FsPath) -> std::io::Result<Vec<String>> {
+    Ok(std::fs::read_dir(root)?
         .filter_map(Result::ok)
-        .filter(|entry| entry.path().is_dir())
+        .filter(|entry| {
+            let path = entry.path();
+            std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir())
+                && path
+                    .canonicalize()
+                    .is_ok_and(|c| c.starts_with(canonical_root) && c.as_path() != canonical_root)
+        })
         .filter_map(|entry| entry.file_name().into_string().ok())
         .collect())
 }
@@ -260,7 +291,8 @@ pub async fn scan(
     let tmdb: Arc<dyn MetadataProvider> = Arc::from(client(&state).await?);
 
     let found = tokio::task::spawn_blocking(move || {
-        let names = list_dir_names(&root)?;
+        let canonical_root = root.canonicalize()?;
+        let names = list_dir_names(&root, &canonical_root)?;
         let folders: Vec<_> = root_folder::unmapped(names, &known)
             .into_iter()
             .map(|name| {
@@ -397,6 +429,23 @@ fn plain_folder(name: &str) -> bool {
     matches!(parts.next(), Some(Component::Normal(_))) && parts.next().is_none()
 }
 
+/// The sub-folder `name` of `root` when it is a real folder under the
+/// canonical root; `None` when it is missing, a symlink, or resolves
+/// outside the root. Adoption re-checks the client-supplied name with
+/// this instead of trusting the scan (or the client).
+fn contained_dir(root: &FsPath, canonical_root: &FsPath, name: &str) -> Option<PathBuf> {
+    if !plain_folder(name) {
+        return None;
+    }
+    let folder = root.join(name);
+    if !std::fs::symlink_metadata(&folder).is_ok_and(|m| m.file_type().is_dir()) {
+        return None;
+    }
+    let canonical = folder.canonicalize().ok()?;
+    (canonical.starts_with(canonical_root) && canonical.as_path() != canonical_root)
+        .then_some(folder)
+}
+
 /// Adopts the confirmed folders: each becomes a movie that keeps its folder
 /// name and file names. The largest video file belongs to the primary
 /// profile; other video files are stored as unmanaged files. The quality of
@@ -457,13 +506,14 @@ pub async fn adopt(
     }
     let disk_root = root.clone();
     let on_disk = tokio::task::spawn_blocking(move || {
+        let canonical_root = disk_root.canonicalize().ok();
         items
             .into_iter()
             .map(|item| {
-                let folder = disk_root.join(&item.folder_name);
-                let files = folder
-                    .is_dir()
-                    .then(|| video_files(&folder).unwrap_or_default());
+                let files = canonical_root
+                    .as_deref()
+                    .and_then(|cr| contained_dir(&disk_root, cr, &item.folder_name))
+                    .map(|folder| video_files(&folder).unwrap_or_default());
                 (item, files)
             })
             .collect::<Vec<_>>()
@@ -601,6 +651,645 @@ pub async fn adopt(
         }
     }
     Ok(Json(AdoptResult {
+        adopted,
+        failed: failed_items,
+    }))
+}
+
+/// One episode a scanned show file covers.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ShowScanEpisode {
+    season_number: i32,
+    episode_number: i32,
+}
+
+/// A video file of a show folder, with the episodes its name covers.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ShowScanFile {
+    /// Relative to the show folder.
+    relative_path: String,
+    size: i64,
+    /// The episodes the file covers; empty when none matches, in which
+    /// case adoption lists the file as unmatched and does not store it.
+    episodes: Vec<ShowScanEpisode>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum ShowScanStatus {
+    /// One confident provider match; ready to adopt.
+    Matched,
+    /// No confident match. Unseenarr does not guess.
+    Unmatched,
+    /// The match is a show that the library has already, or that another
+    /// folder of this scan matched first.
+    Duplicate,
+    /// The folder holds no show video file.
+    NoVideo,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ShowScanFolder {
+    folder_name: String,
+    /// What the folder name says.
+    title: String,
+    year: Option<i32>,
+    status: ShowScanStatus,
+    tmdb_id: Option<i32>,
+    tvdb_id: Option<i32>,
+    match_title: Option<String>,
+    match_year: Option<i32>,
+    poster_path: Option<String>,
+    /// True when a video file sits in a `Season N` or `Specials` folder.
+    season_folder: bool,
+    /// Video files, the largest first, each with its episodes.
+    files: Vec<ShowScanFile>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ShowScanResult {
+    folders: Vec<ShowScanFolder>,
+}
+
+fn known_episodes(metadata: &db::shows::Metadata) -> Vec<KnownEpisode> {
+    metadata
+        .seasons
+        .iter()
+        .flat_map(|season| {
+            season.episodes.iter().map(|episode| KnownEpisode {
+                season_number: season.season_number,
+                episode_number: episode.episode_number,
+                absolute_number: None,
+                air_date: episode.air_date.clone(),
+            })
+        })
+        .collect()
+}
+
+/// The name of the folder directly holding `relative_path`, if any.
+fn parent_folder(relative_path: &str) -> Option<&str> {
+    relative_path
+        .rsplit_once('/')
+        .map(|(parent, _)| parent.rsplit('/').next().unwrap_or(parent))
+}
+
+fn file_season(relative_path: &str) -> Option<i32> {
+    parent_folder(relative_path).and_then(folder_season_number)
+}
+
+fn in_season_folder(relative_path: &str) -> bool {
+    relative_path
+        .split('/')
+        .next()
+        .and_then(folder_season_number)
+        .is_some()
+}
+
+fn scanned_files(files: &[DiskFile], episodes: &[KnownEpisode]) -> Vec<ShowScanFile> {
+    files
+        .iter()
+        .map(|file| {
+            let name = file
+                .relative_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&file.relative_path);
+            let parsed = tv_release::parse(name);
+            ShowScanFile {
+                relative_path: file.relative_path.clone(),
+                size: i64::try_from(file.size).unwrap_or(i64::MAX),
+                episodes: match_episode_file(&parsed, episodes, file_season(&file.relative_path))
+                    .into_iter()
+                    .map(|(season_number, episode_number)| ShowScanEpisode {
+                        season_number,
+                        episode_number,
+                    })
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+/// How a show is keyed for duplicate detection: its TMDB id when it has
+/// one, else its TVDB id.
+fn show_identity(tmdb_id: Option<i32>, tvdb_id: Option<i32>) -> Option<String> {
+    match (tmdb_id.filter(|id| *id > 0), tvdb_id) {
+        (Some(id), _) => Some(format!("t{id}")),
+        (None, Some(id)) => Some(format!("v{id}")),
+        (None, None) => None,
+    }
+}
+
+/// The show for a folder: the TVDB tag, else the TMDB tag, else the IMDb
+/// tag, else a confident text match through the providers in their
+/// configured order.
+async fn resolve_show(
+    provider: &dyn TvMetadataProvider,
+    guess: &FolderGuess,
+) -> Result<Option<ShowSummary>, MetadataError> {
+    if let Some(id) = guess.tvdb_id {
+        let mut found = provider.find_shows_by_tvdb_id(id).await?;
+        if found.len() == 1 {
+            return Ok(found.pop());
+        }
+    }
+    if let Some(id) = guess.tmdb_id {
+        match provider.show_details(id).await {
+            Ok(details) => return Ok(Some(details.summary)),
+            Err(MetadataError::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if let Some(imdb) = &guess.imdb_id {
+        let mut found = provider.find_shows_by_imdb_id(imdb).await?;
+        if found.len() == 1 {
+            return Ok(found.pop());
+        }
+    }
+    if guess.title.is_empty() {
+        return Ok(None);
+    }
+    let results = provider.search_shows(&guess.title).await?;
+    Ok(confident_show_match(guess, &results).cloned())
+}
+
+/// The full show metadata for one of the two ids; the TMDB path is used
+/// when both are given, as in `POST /shows`.
+async fn show_metadata(
+    provider: &dyn TvMetadataProvider,
+    tmdb_id: Option<i32>,
+    tvdb_id: Option<i32>,
+) -> Result<db::shows::Metadata, db::shows::ShowError> {
+    match tmdb_id.filter(|id| *id > 0) {
+        Some(id) => db::shows::Metadata::fetch(provider, id).await,
+        None => {
+            db::shows::Metadata::fetch_by_tvdb_id(
+                provider,
+                tvdb_id.expect("one show id was checked by the caller"),
+            )
+            .await
+        }
+    }
+}
+
+/// Lists the folders of a root folder that no show uses, with a proposed
+/// provider match for each and, for a match, the episodes every video
+/// file covers. Adoption never moves, renames or deletes anything, so a
+/// Sonarr library stays byte-identical (docs/09-filesystem.md, "Adopting
+/// a Sonarr library").
+#[utoipa::path(
+    post,
+    path = "/api/v1/library/shows/scan",
+    tag = "library",
+    request_body = ScanRequest,
+    responses(
+        (status = 200, description = "The folders no show uses", body = ShowScanResult),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 409, description = "No metadata provider key is set (`provider_not_configured`)", body = Problem),
+        (status = 422, description = "No such root folder, or it cannot be read", body = Problem),
+        (status = 502, description = "Every configured metadata provider failed", body = Problem),
+    )
+)]
+pub async fn scan_shows(
+    caller: Require<ImportRun>,
+    State(state): State<AppState>,
+    Json(body): Json<ScanRequest>,
+) -> Result<Json<ShowScanResult>, Problem> {
+    let root = root_path(&state, &caller, body.root_folder_id).await?;
+    let known = db::root_folders::show_folder_names(&state.db, body.root_folder_id)
+        .await
+        .map_err(failed)?;
+    let mut taken: HashSet<String> = db::shows::list(&state.db)
+        .await
+        .map_err(failed)?
+        .iter()
+        .filter_map(|show| show_identity(show.tmdb_id, show.tvdb_id))
+        .collect();
+    let provider: Arc<dyn TvMetadataProvider> = Arc::from(tv_client(&state).await?);
+
+    let found = tokio::task::spawn_blocking(move || {
+        let canonical_root = root.canonicalize()?;
+        let names = list_dir_names(&root, &canonical_root)?;
+        let folders: Vec<_> = root_folder::unmapped(names, &known)
+            .into_iter()
+            .map(|name| {
+                let files = video_files(&root.join(&name)).unwrap_or_else(|error| {
+                    tracing::warn!(%error, folder = %name, "show library scan");
+                    Vec::new()
+                });
+                (name, files)
+            })
+            .collect();
+        std::io::Result::Ok(folders)
+    })
+    .await
+    .map_err(failed)?
+    .map_err(|_| Problem::validation("rootFolderId", "cannot be read"))?;
+
+    // Folders without a video need no provider call.
+    let lookups: Vec<_> = found
+        .iter()
+        .map(|(name, files)| (!files.is_empty()).then(|| guess_folder(name)))
+        .collect();
+    let resolving = provider.clone();
+    let resolved = in_parallel(lookups.clone(), move |guess| {
+        let resolving = resolving.clone();
+        async move {
+            match guess {
+                Some(guess) => resolve_show(&*resolving, &guess).await,
+                None => Ok(None),
+            }
+        }
+    })
+    .await;
+
+    // The episodes of a matched show, so each file can be mapped in the
+    // review. A show without a first air date cannot be adopted, so it
+    // is listed unmatched and needs no fetch.
+    let fetches: Vec<_> = resolved
+        .iter()
+        .zip(found.iter())
+        .map(|(summary, (_, files))| match summary {
+            Ok(Some(show)) if !files.is_empty() && show.year().is_some() => {
+                Some((show.tmdb_id, show.tvdb_id))
+            }
+            _ => None,
+        })
+        .collect();
+    let fetching = provider.clone();
+    let fetched = in_parallel(fetches, move |ids| {
+        let fetching = fetching.clone();
+        async move {
+            match ids {
+                Some((tmdb_id, tvdb_id)) => {
+                    Some(show_metadata(&*fetching, Some(tmdb_id), tvdb_id).await)
+                }
+                None => None,
+            }
+        }
+    })
+    .await;
+
+    let mut folders = Vec::with_capacity(found.len());
+    for (((name, files), guess), (resolved, fetched)) in found
+        .into_iter()
+        .zip(lookups)
+        .zip(resolved.into_iter().zip(fetched))
+    {
+        let guess = guess.unwrap_or_else(|| guess_folder(&name));
+        let matched = resolved.map_err(tv_provider_error)?;
+        let mut tmdb_id = matched
+            .as_ref()
+            .map(|show| show.tmdb_id)
+            .filter(|id| *id > 0);
+        let mut tvdb_id = matched.as_ref().and_then(|show| show.tvdb_id);
+        let season_folder = files
+            .iter()
+            .any(|file| in_season_folder(&file.relative_path));
+        let known: Vec<KnownEpisode> = match (fetched, &matched) {
+            (Some(Ok(metadata)), Some(_)) => {
+                // The details know ids a search result cannot carry.
+                if metadata.tmdb_id > 0 {
+                    tmdb_id = Some(metadata.tmdb_id);
+                }
+                tvdb_id = metadata.tvdb_id.or(tvdb_id);
+                known_episodes(&metadata)
+            }
+            (Some(Err(db::shows::ShowError::Provider(error))), _) => {
+                return Err(tv_provider_error(error));
+            }
+            (Some(Err(error)), _) => return Err(failed(format!("{error:?}"))),
+            _ => Vec::new(),
+        };
+        let duplicate = show_identity(tmdb_id, tvdb_id).is_some_and(|key| !taken.insert(key));
+        let status = match (&matched, files.is_empty()) {
+            (_, true) => ShowScanStatus::NoVideo,
+            (None, _) => ShowScanStatus::Unmatched,
+            (_, _) if duplicate || matched.as_ref().is_some_and(|show| show.year().is_none()) => {
+                if duplicate {
+                    ShowScanStatus::Duplicate
+                } else {
+                    ShowScanStatus::Unmatched
+                }
+            }
+            _ => ShowScanStatus::Matched,
+        };
+        let mapped = matches!(status, ShowScanStatus::Matched);
+        folders.push(ShowScanFolder {
+            folder_name: name,
+            title: guess.title,
+            year: guess.year,
+            status,
+            tmdb_id,
+            tvdb_id,
+            match_title: matched.as_ref().map(|show| show.title.clone()),
+            match_year: matched.as_ref().and_then(ShowSummary::year),
+            poster_path: matched.and_then(|show| show.poster_path),
+            season_folder,
+            files: scanned_files(&files, if mapped { &known } else { &[] }),
+        });
+    }
+    Ok(Json(ShowScanResult { folders }))
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ShowAdoptItem {
+    /// A sub-folder of the root folder.
+    folder_name: String,
+    /// TMDB id of the show; used when both ids are given.
+    #[serde(default)]
+    tmdb_id: Option<i32>,
+    /// TVDB id of the show, for scanners that know no TMDB id.
+    #[serde(default)]
+    tvdb_id: Option<i32>,
+}
+
+fn default_all() -> String {
+    "all".to_owned()
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ShowAdoptRequest {
+    root_folder_id: i32,
+    #[serde(default = "default_true")]
+    monitored: bool,
+    /// `all` or `none`: how episodes that air later are monitored.
+    #[serde(default = "default_all")]
+    monitor_new_items: String,
+    /// `all`, `future`, `missing` or `none`, as on the show add form.
+    /// `missing` does not monitor episodes that have a file.
+    #[serde(default = "default_all")]
+    monitor_option: String,
+    shows: Vec<ShowAdoptItem>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AdoptedShow {
+    folder_name: String,
+    show_id: i32,
+    /// Files matched to episodes and stored.
+    file_count: usize,
+    /// Video files that matched no episode; listed, not stored.
+    unmatched_file_count: usize,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ShowAdoptResult {
+    adopted: Vec<AdoptedShow>,
+    /// Folders that were not adopted. The others are adopted anyway.
+    failed: Vec<AdoptFailure>,
+}
+
+/// The failure code and message for a show that cannot be fetched or
+/// created, in the shape the review page shows.
+fn show_failure(folder_name: &str, error: &db::shows::ShowError) -> AdoptFailure {
+    use db::shows::ShowError;
+    let (code, message) = match error {
+        ShowError::TmdbTaken | ShowError::TvdbTaken => {
+            ("show_exists", "The show is already in the library")
+        }
+        ShowError::Excluded => ("show_excluded", "The show is on the import exclusion list"),
+        ShowError::NoYear => ("no_year", "The show has no first air date yet, so no year"),
+        ShowError::Provider(MetadataError::NotFound) => {
+            ("provider_not_found", "The show is not on TMDB or TVDB")
+        }
+        ShowError::Provider(_) => ("provider_unavailable", "A metadata provider failed"),
+        ShowError::NotFound | ShowError::NoTmdbId => {
+            ("provider_not_found", "The show is not on TMDB or TVDB")
+        }
+        ShowError::Db(_) => ("provider_unavailable", "A metadata provider failed"),
+    };
+    failure(folder_name, code, message)
+}
+
+/// Adopts the confirmed show folders: each becomes a show that keeps its
+/// folder name, its `Season N` layout and its file names. Every video
+/// file matched to episodes is stored with its links; a file that
+/// matches none is counted as unmatched and not stored. Nothing on disk
+/// is moved, renamed or deleted. A folder that cannot be adopted is
+/// reported and the others still are.
+#[utoipa::path(
+    post,
+    path = "/api/v1/library/shows/adopt",
+    tag = "library",
+    request_body = ShowAdoptRequest,
+    responses(
+        (status = 200, description = "What was adopted and what was not", body = ShowAdoptResult),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 409, description = "No metadata provider key is set (`provider_not_configured`)", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
+    )
+)]
+pub async fn adopt_shows(
+    caller: Require<ImportRun>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Json(body): Json<ShowAdoptRequest>,
+) -> Result<Json<ShowAdoptResult>, Problem> {
+    crate::shows::check_monitor_option(&body.monitor_option)?;
+    crate::shows::check_monitor_new_items(&body.monitor_new_items)?;
+    let root = root_path(&state, &caller, body.root_folder_id).await?;
+    let library_id = db::root_folders::find(&state.db, body.root_folder_id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(|| Problem::validation("rootFolderId", "must be the id of a root folder"))?
+        .library_id;
+    let provider: Arc<dyn TvMetadataProvider> = Arc::from(tv_client(&state).await?);
+    let mut taken_folders: HashSet<String> =
+        db::root_folders::show_folder_names(&state.db, body.root_folder_id)
+            .await
+            .map_err(failed)?
+            .into_iter()
+            .collect();
+
+    // Read the disk again: the client's view may be old, and its folder
+    // names are untrusted.
+    let mut failed_items = Vec::new();
+    let mut items = Vec::new();
+    for item in body.shows {
+        if !plain_folder(&item.folder_name) {
+            failed_items.push(failure(
+                &item.folder_name,
+                "folder_not_found",
+                "The folder is not a sub-folder of the root folder",
+            ));
+        } else if item.tmdb_id.filter(|id| *id > 0).is_none()
+            && item.tvdb_id.filter(|id| *id > 0).is_none()
+        {
+            failed_items.push(failure(
+                &item.folder_name,
+                "provider_not_found",
+                "Choose the show this folder is",
+            ));
+        } else {
+            items.push(item);
+        }
+    }
+    let disk_root = root.clone();
+    let on_disk = tokio::task::spawn_blocking(move || {
+        let canonical_root = disk_root.canonicalize().ok();
+        items
+            .into_iter()
+            .map(|item| {
+                let files = canonical_root
+                    .as_deref()
+                    .and_then(|cr| contained_dir(&disk_root, cr, &item.folder_name))
+                    .map(|folder| video_files(&folder).unwrap_or_default());
+                (item, files)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(failed)?;
+
+    let mut ready = Vec::new();
+    for (item, files) in on_disk {
+        match files {
+            None => failed_items.push(failure(
+                &item.folder_name,
+                "folder_not_found",
+                "The folder does not exist in the root folder",
+            )),
+            Some(files) if files.is_empty() => failed_items.push(failure(
+                &item.folder_name,
+                "no_video_file",
+                "The folder holds no show video file",
+            )),
+            Some(_) if taken_folders.contains(&item.folder_name) => {
+                failed_items.push(failure(
+                    &item.folder_name,
+                    "folder_taken",
+                    "Another show in this root folder has this folder name",
+                ));
+            }
+            Some(files) => ready.push((item, files)),
+        }
+    }
+
+    let fetching = provider.clone();
+    let fetched = in_parallel(
+        ready
+            .iter()
+            .map(|(item, _)| (item.tmdb_id, item.tvdb_id))
+            .collect(),
+        move |(tmdb_id, tvdb_id)| {
+            let fetching = fetching.clone();
+            async move { show_metadata(&*fetching, tmdb_id, tvdb_id).await }
+        },
+    )
+    .await;
+
+    let actor = Actor::of(&state, &caller).await;
+    let mut adopted = Vec::new();
+    for ((item, files), fetched) in ready.into_iter().zip(fetched) {
+        let metadata = match fetched {
+            Ok(metadata) => metadata,
+            Err(error) if matches!(error, db::shows::ShowError::Db(_)) => {
+                return Err(failed(format!("{error:?}")));
+            }
+            Err(error) => {
+                failed_items.push(show_failure(&item.folder_name, &error));
+                continue;
+            }
+        };
+        let known = known_episodes(&metadata);
+        let metadata_provider = if item.tmdb_id.filter(|id| *id > 0).is_some() {
+            "tmdb"
+        } else {
+            "tvdb"
+        };
+        let mut stored = Vec::new();
+        let mut unmatched_file_count = 0usize;
+        for file in &files {
+            let name = file
+                .relative_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&file.relative_path);
+            let parsed = tv_release::parse(name);
+            let episodes = match_episode_file(&parsed, &known, file_season(&file.relative_path));
+            if episodes.is_empty() {
+                unmatched_file_count += 1;
+                continue;
+            }
+            let quality = if parsed.quality == Quality::Unknown {
+                file_quality(&file.relative_path, &item.folder_name)
+            } else {
+                parsed.quality
+            };
+            stored.push(db::shows::AdoptedEpisodeFile {
+                relative_path: file.relative_path.clone(),
+                size: i64::try_from(file.size).unwrap_or(i64::MAX),
+                quality_id: quality.id(),
+                release_group: parsed.release_group.clone(),
+                scene_name: None,
+                episodes,
+            });
+        }
+        let season_folder = files
+            .iter()
+            .any(|file| in_season_folder(&file.relative_path));
+        let file_count = stored.len();
+        let show = db::shows::create_with_episode_files(
+            &state.db,
+            db::shows::NewShow {
+                metadata,
+                metadata_provider: metadata_provider.to_owned(),
+                root_folder_id: body.root_folder_id,
+                folder_name: item.folder_name.clone(),
+                monitored: body.monitored,
+                monitor_new_items: body.monitor_new_items.clone(),
+                monitor_option: body.monitor_option.clone(),
+            },
+            season_folder,
+            &stored,
+        )
+        .await;
+        let show = match show {
+            Ok(show) => show,
+            Err(db::shows::ShowError::Db(error))
+                if error.to_string().contains("unknown episode") =>
+            {
+                failed_items.push(failure(
+                    &item.folder_name,
+                    "provider_not_found",
+                    "A file covers an episode the provider does not list",
+                ));
+                continue;
+            }
+            Err(error @ db::shows::ShowError::Db(_)) => return Err(failed(format!("{error:?}"))),
+            Err(error) => {
+                failed_items.push(show_failure(&item.folder_name, &error));
+                continue;
+            }
+        };
+        // `missing` was handled inside the create transaction: either the
+        // covered episodes are unmonitored now or nothing was stored.
+        let event = Event::new("show.adopted")
+            .target("show", show.id)
+            .data(json!({
+                "title": show.title,
+                "tmdbId": show.tmdb_id,
+                "tvdbId": show.tvdb_id,
+                "folderName": item.folder_name,
+            }));
+        record(&state, &actor, &ip, event).await;
+        state.publish_show_changed_in_library(show.id, library_id);
+        taken_folders.insert(item.folder_name.clone());
+        adopted.push(AdoptedShow {
+            folder_name: item.folder_name,
+            show_id: show.id,
+            file_count,
+            unmatched_file_count,
+        });
+    }
+    Ok(Json(ShowAdoptResult {
         adopted,
         failed: failed_items,
     }))
