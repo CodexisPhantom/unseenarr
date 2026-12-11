@@ -92,6 +92,7 @@ pub async fn list_history(
     let filter = db::history::Filter {
         movie_id: params.movie_id,
         event: params.event,
+        ..Default::default()
     };
     let (rows, total) =
         db::history::list_page(&state.db, &filter, allowed.as_ref(), page, page_size)

@@ -8,6 +8,8 @@
 //! and `quality` of a quality group. Sonarr leaves them out; Unseenarr sends
 //! `null` so that the key is present. The schema test lists them.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 /// A string enum with the wire names of the upstream schema. The first
@@ -174,6 +176,22 @@ wire_enum!(UpdateMechanism {
     External = "external",
     Apt = "apt",
     Docker = "docker",
+});
+wire_enum!(HealthCheckResult {
+    Ok = "ok",
+    Notice = "notice",
+    Warning = "warning",
+    Error = "error",
+});
+wire_enum!(EpisodeHistoryEventType {
+    Unknown = "unknown",
+    Grabbed = "grabbed",
+    SeriesFolderImported = "seriesFolderImported",
+    DownloadFolderImported = "downloadFolderImported",
+    DownloadFailed = "downloadFailed",
+    EpisodeFileDeleted = "episodeFileDeleted",
+    EpisodeFileRenamed = "episodeFileRenamed",
+    DownloadIgnored = "downloadIgnored",
 });
 
 /// An ISO 8601 date-time. Sonarr's value for "no date" in a field that
@@ -778,4 +796,67 @@ impl Default for SystemResource {
             database_type: DatabaseType::SqLite,
         }
     }
+}
+
+/// One entry of `GET /health`: a check that is not passing. Sonarr returns
+/// only the checks with a problem, so an empty list is a healthy server.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct HealthResource {
+    pub id: i32,
+    pub source: Option<String>,
+    #[serde(rename = "type")]
+    pub kind: HealthCheckResult,
+    pub message: Option<String>,
+    pub wiki_url: Option<String>,
+}
+
+/// One entry of `GET /diskspace`: the space of one root folder's disk.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DiskSpaceResource {
+    pub id: i32,
+    pub path: Option<String>,
+    pub label: Option<String>,
+    pub free_space: i64,
+    pub total_space: i64,
+}
+
+/// One entry of `GET /history`. `episode` and `series` are present only
+/// when the caller asked to include them, as in Sonarr.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct HistoryResource {
+    pub id: i32,
+    pub episode_id: i32,
+    pub series_id: i32,
+    pub source_title: Option<String>,
+    pub languages: Vec<Language>,
+    pub quality: QualityModel,
+    pub custom_formats: Vec<CustomFormatResource>,
+    pub custom_format_score: i32,
+    pub quality_cutoff_not_met: bool,
+    pub date: Timestamp,
+    pub download_id: Option<String>,
+    pub event_type: EpisodeHistoryEventType,
+    pub data: Option<BTreeMap<String, Option<String>>>,
+    pub episode: Option<EpisodeResource>,
+    pub series: Option<SeriesResource>,
+}
+
+pub type HistoryResourcePagingResource = Paging<HistoryResource>;
+
+/// `GET /queue/status`: how many queue records there are and whether any
+/// of them is in error or warning, split by whether the series is known.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct QueueStatusResource {
+    pub id: i32,
+    pub total_count: i32,
+    pub count: i32,
+    pub unknown_count: i32,
+    pub errors: bool,
+    pub warnings: bool,
+    pub unknown_errors: bool,
+    pub unknown_warnings: bool,
 }

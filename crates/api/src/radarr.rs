@@ -6,12 +6,13 @@ use std::collections::{HashMap, HashSet};
 
 use arr_compat::radarr::dto::{
     CommandResource, CommandStatus, DownloadProtocol, LanguageResource, QualityProfileResource,
-    QueueResource, QueueResourcePagingResource, QueueStatus, RootFolderResource, SortDirection,
-    SystemResource, TagResource, TrackedDownloadState, TrackedDownloadStatus,
+    QueueResource, QueueResourcePagingResource, QueueStatus, QueueStatusResource,
+    RootFolderResource, SortDirection, SystemResource, TagResource, TrackedDownloadState,
+    TrackedDownloadStatus,
 };
 use arr_compat::radarr::map::{
-    self, CommandKind, CommandRequest, CommandView, ProfileFormatScoreView, ProfileView, QueueView,
-    RootFolderView, SystemView,
+    self, CommandKind, CommandRequest, CommandView, ProfileFormatScoreView, ProfileView,
+    QueueStatusView, QueueView, RootFolderView, SystemView,
 };
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, PathRejection};
@@ -32,6 +33,10 @@ use crate::{downloads, missing_search, radarr_movies, radarr_recyclarr};
 
 /// Mount prefix for the Radarr v3 compatibility router.
 pub const API_BASE: &str = "/radarr/api/v3";
+
+/// Mount prefix for the Radarr calendar feed, outside `/api/v3` like
+/// upstream (`/feed/v3/calendar/radarr.ics`).
+pub const FEED_BASE: &str = "/radarr/feed/v3";
 
 /// Every Radarr v3 compatibility route is registered here with its required
 /// permission. Routes are served case-insensitively with API-key-only auth;
@@ -101,6 +106,18 @@ pub fn routes() -> CompatRouter {
             radarr_movies::delete_movie,
         )
         .require(Permission::QueueRead, Method::GET, "/queue", list_queue)
+        .require(
+            Permission::QueueRead,
+            Method::GET,
+            "/queue/status",
+            queue_status,
+        )
+        .require(
+            Permission::QueueRead,
+            Method::GET,
+            "/queue/details",
+            queue_details,
+        )
         .require_any(
             &[Permission::SearchRun, Permission::QueueRead],
             Method::POST,
@@ -115,6 +132,7 @@ pub fn routes() -> CompatRouter {
             "/tag/{id}",
             update_tag,
         )
+        .merge(crate::radarr_dashboard::routes())
         .merge(radarr_recyclarr::routes())
 }
 
@@ -552,6 +570,68 @@ fn paging_param(
     }
 }
 
+/// The queue views every Radarr queue read shares (`/queue`,
+/// `/queue/status`, `/queue/details`): active downloads in the caller's
+/// libraries with live client progress, newest grab first. Downloads
+/// without a movie (show downloads) keep `movie: null`, as before.
+async fn load_queue_views(
+    caller: &ApiKeyCaller,
+    state: &AppState,
+) -> Result<Vec<QueueView>, CompatError> {
+    let allowed = allowed_folders_for_read(state, caller, Permission::QueueRead).await?;
+    let rows = db::downloads::list_active(&state.db)
+        .await
+        .map_err(failed)?;
+    let rows_by_id: HashMap<i32, db::downloads::QueuedDownload> = rows
+        .iter()
+        .map(|row| (row.download.id, row.clone()))
+        .collect();
+    let rows: Vec<_> = match allowed {
+        None => rows,
+        Some(allowed) => rows
+            .into_iter()
+            .filter(|row| allowed.contains(&row.root_folder_id))
+            .collect(),
+    };
+    let items = crate::queue::active_queue_items(state, rows).await;
+
+    let movie_ids: Vec<i32> = items
+        .iter()
+        .filter_map(|item| item.movie_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let mut stored = Vec::new();
+    for movie_id in movie_ids {
+        if let Some(movie) = db::movies::find(&state.db, movie_id)
+            .await
+            .map_err(failed)?
+        {
+            stored.push(movie);
+        }
+    }
+    let movies: HashMap<i32, arr_compat::radarr::map::MovieView> = load_movie_views(state, &stored)
+        .await?
+        .into_iter()
+        .map(|view| (view.id, view))
+        .collect();
+
+    let views: Vec<QueueView> = items
+        .iter()
+        .filter_map(|item| {
+            rows_by_id.get(&item.id).map(|row| {
+                queue_view(
+                    item,
+                    row,
+                    item.movie_id
+                        .and_then(|movie_id| movies.get(&movie_id).cloned()),
+                )
+            })
+        })
+        .collect();
+    Ok(views)
+}
+
 /// `GET /radarr/api/v3/queue`: one page of active downloads with live client
 /// progress, mapped like Radarr's queue records (docs/14).
 async fn list_queue(
@@ -561,6 +641,10 @@ async fn list_queue(
 ) -> Result<Json<QueueResourcePagingResource>, CompatError> {
     let page = paging_param(&params, "page", 1)?;
     let page_size = paging_param(&params, "pageSize", 10)?;
+    // Same page-size bound as the dashboard paging reads (docs/14).
+    if page_size > crate::dashboard::MAX_PAGE_SIZE {
+        return Err(CompatError::validation("pageSize", "must be 1 to 500"));
+    }
     let sort_key = query_param(&params, "sortKey")
         .unwrap_or_default()
         .to_owned();
@@ -580,67 +664,14 @@ async fn list_queue(
             ));
         }
     };
-
-    let allowed = allowed_folders_for_read(&state, &caller, Permission::QueueRead).await?;
-    let rows = db::downloads::list_active(&state.db)
-        .await
-        .map_err(failed)?;
-    let rows_by_id: HashMap<i32, db::downloads::QueuedDownload> = rows
-        .iter()
-        .map(|row| (row.download.id, row.clone()))
-        .collect();
-    let rows: Vec<_> = match allowed {
-        None => rows,
-        Some(allowed) => rows
-            .into_iter()
-            .filter(|row| allowed.contains(&row.root_folder_id))
-            .collect(),
-    };
-    let items = crate::queue::active_queue_items(&state, rows).await;
-
-    let movie_ids: Vec<i32> = items
-        .iter()
-        .filter_map(|item| item.movie_id)
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    let mut stored = Vec::new();
-    for movie_id in movie_ids {
-        if let Some(movie) = db::movies::find(&state.db, movie_id)
-            .await
-            .map_err(failed)?
-        {
-            stored.push(movie);
-        }
-    }
-    let movies: HashMap<i32, arr_compat::radarr::map::MovieView> =
-        load_movie_views(&state, &stored)
-            .await?
-            .into_iter()
-            .map(|view| (view.id, view))
-            .collect();
-
-    let now = db::now();
-    let mut views: Vec<QueueView> = items
-        .iter()
-        .filter_map(|item| {
-            rows_by_id.get(&item.id).map(|row| {
-                queue_view(
-                    item,
-                    row,
-                    item.movie_id
-                        .and_then(|movie_id| movies.get(&movie_id).cloned()),
-                )
-            })
-        })
-        .collect();
+    let mut views = load_queue_views(&caller, &state).await?;
     // Radarr treats the default direction as ascending for a named sort key.
     sort_queue(
         &mut views,
         &sort_key,
         sort_direction == SortDirection::Descending,
     );
-
+    let now = db::now();
     let total = i32::try_from(views.len()).unwrap_or(i32::MAX);
     let start = (page - 1).saturating_mul(page_size).max(0) as usize;
     let page_records: Vec<QueueResource> = views
@@ -657,6 +688,46 @@ async fn list_queue(
         &sort_key,
         sort_direction,
     )))
+}
+
+/// `GET /radarr/api/v3/queue/details`: every queue record, unpaged, in
+/// stored order (Homepage's queue block reads this).
+async fn queue_details(
+    caller: ApiKeyCaller,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<QueueResource>>, CompatError> {
+    let views = load_queue_views(&caller, &state).await?;
+    let now = db::now();
+    Ok(Json(
+        views
+            .iter()
+            .map(|view| map::queue_item(view, &now))
+            .collect(),
+    ))
+}
+
+/// `GET /radarr/api/v3/queue/status`: totals and error/warning flags,
+/// split by whether the movie is known, as upstream counts them.
+async fn queue_status(
+    caller: ApiKeyCaller,
+    State(state): State<AppState>,
+) -> Result<Json<QueueStatusResource>, CompatError> {
+    let views = load_queue_views(&caller, &state).await?;
+    let known = |view: &QueueView| view.movie.is_some();
+    let is_error = |view: &QueueView| view.tracked_status == TrackedDownloadStatus::Error;
+    let is_warning = |view: &QueueView| view.tracked_status == TrackedDownloadStatus::Warning;
+    let count = |pick: &dyn Fn(&QueueView) -> bool| {
+        i32::try_from(views.iter().filter(|view| pick(view)).count()).unwrap_or(i32::MAX)
+    };
+    Ok(Json(map::queue_status(&QueueStatusView {
+        total_count: count(&|_| true),
+        count: count(&|view| known(view)),
+        unknown_count: count(&|view| !known(view)),
+        errors: views.iter().any(|view| known(view) && is_error(view)),
+        warnings: views.iter().any(|view| known(view) && is_warning(view)),
+        unknown_errors: views.iter().any(|view| !known(view) && is_error(view)),
+        unknown_warnings: views.iter().any(|view| !known(view) && is_warning(view)),
+    })))
 }
 
 #[cfg(test)]

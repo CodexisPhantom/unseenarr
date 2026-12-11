@@ -33,9 +33,11 @@ pub struct CompatEndpoint {
     pub status: u16,
 }
 
-/// Every Sonarr compat route `crates/api` registers. Keep in step with
-/// `sonarr::routes()`; the API-side inventory test compares this list
-/// against the live router entries.
+/// Every Sonarr compat route `crates/api` registers under `/api/v3`.
+/// Keep in step with `sonarr::routes()` (which merges the dashboard
+/// reads in `sonarr_dashboard::routes()`); the API-side inventory test
+/// compares this list against the live router entries. The ICS feed
+/// outside `/api/v3` is [`FEED_ENDPOINTS`], as on the Radarr side.
 pub const COMPAT_ENDPOINTS: &[CompatEndpoint] = &[
     CompatEndpoint {
         method: "GET",
@@ -129,14 +131,75 @@ pub const COMPAT_ENDPOINTS: &[CompatEndpoint] = &[
         fixture: "tag.json",
         status: 200,
     },
+    // Dashboard reads (#114): Homarr's Sonarr integration and Homepage's
+    // `sonarr` widget, mirroring the Radarr dashboard rows above.
+    CompatEndpoint {
+        method: "GET",
+        path: "/sonarr/api/v3/health",
+        fixture: "health.json",
+        status: 200,
+    },
+    CompatEndpoint {
+        method: "GET",
+        path: "/sonarr/api/v3/diskspace",
+        fixture: "diskspace.json",
+        status: 200,
+    },
+    CompatEndpoint {
+        method: "GET",
+        path: "/sonarr/api/v3/calendar",
+        fixture: "calendar.json",
+        status: 200,
+    },
+    CompatEndpoint {
+        method: "GET",
+        path: "/sonarr/api/v3/wanted/missing",
+        fixture: "wanted-missing.json",
+        status: 200,
+    },
+    CompatEndpoint {
+        method: "GET",
+        path: "/sonarr/api/v3/history",
+        fixture: "history.json",
+        status: 200,
+    },
+    CompatEndpoint {
+        method: "GET",
+        path: "/sonarr/api/v3/queue",
+        fixture: "queue.json",
+        status: 200,
+    },
+    CompatEndpoint {
+        method: "GET",
+        path: "/sonarr/api/v3/queue/status",
+        fixture: "queue-status.json",
+        status: 200,
+    },
+    CompatEndpoint {
+        method: "GET",
+        path: "/sonarr/api/v3/queue/details",
+        fixture: "queue-details.json",
+        status: 200,
+    },
 ];
+
+/// The Sonarr calendar feed (`/feed/v3/calendar/sonarr.ics` upstream),
+/// served outside `/api/v3` like upstream. It has no JSON body to fixture;
+/// the API tests pin its text shape. The pinned document lists `200` for
+/// it, which is what our handler answers.
+pub const FEED_ENDPOINTS: &[CompatEndpoint] = &[CompatEndpoint {
+    method: "GET",
+    path: "/sonarr/feed/v3/calendar/sonarr.ics",
+    fixture: "",
+    status: 200,
+}];
 
 /// One Sonarr endpoint in the docs/14 table that is deliberately not
 /// implemented: after API-key authentication it returns the logged `501`
 /// fallback, and a test pins that (issue #96).
 pub struct UnimplementedEndpoint {
     pub method: &'static str,
-    /// Full path as a client sends it, e.g. `/sonarr/api/v3/queue`.
+    /// Full path as a client sends it, e.g. `/sonarr/api/v3/command`.
     pub path: &'static str,
     /// Why the row is unimplemented (the docs/14 status cell).
     pub reason: &'static str,
@@ -144,16 +207,11 @@ pub struct UnimplementedEndpoint {
 
 /// Every docs/14 Sonarr row that is not implemented (#79). `POST /command`
 /// is one route for both Seerr commands; the API test sends each command
-/// name and pins `501` for both.
-pub const UNIMPLEMENTED_ENDPOINTS: &[UnimplementedEndpoint] = &[
-    UnimplementedEndpoint {
-        method: "GET",
-        path: "/sonarr/api/v3/queue",
-        reason: "Not implemented (501, #79)",
-    },
-    UnimplementedEndpoint {
-        method: "POST",
-        path: "/sonarr/api/v3/command",
-        reason: "Not implemented (501, #79)",
-    },
-];
+/// name and pins `501` for both. (`GET /queue` held this status in the
+/// docs/14 table until #114 implemented it as a dashboard read, so it is
+/// now a [`COMPAT_ENDPOINTS`] row.)
+pub const UNIMPLEMENTED_ENDPOINTS: &[UnimplementedEndpoint] = &[UnimplementedEndpoint {
+    method: "POST",
+    path: "/sonarr/api/v3/command",
+    reason: "Not implemented (501, #79)",
+}];

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use api::compat::CompatRouteEntry;
-use api::{AppState, router, sonarr_routes};
+use api::{AppState, router, sonarr_feed_routes, sonarr_routes};
 use arr_compat::sonarr::SONARR_VERSION;
 use arr_compat::sonarr::dto::{
     EpisodeResource, LanguageProfileResource, QualityProfileResource, ReleaseType,
@@ -434,6 +434,46 @@ fn sonarr_routes_declare_expected_permissions() {
                 path: "/sonarr/api/v3/tag/{id}".to_owned(),
                 permission: Some(Permission::LibraryEdit),
             },
+            CompatRouteEntry {
+                method: Method::GET,
+                path: "/sonarr/api/v3/health".to_owned(),
+                permission: Some(Permission::SettingsRead),
+            },
+            CompatRouteEntry {
+                method: Method::GET,
+                path: "/sonarr/api/v3/diskspace".to_owned(),
+                permission: Some(Permission::SettingsRead),
+            },
+            CompatRouteEntry {
+                method: Method::GET,
+                path: "/sonarr/api/v3/calendar".to_owned(),
+                permission: Some(Permission::LibraryRead),
+            },
+            CompatRouteEntry {
+                method: Method::GET,
+                path: "/sonarr/api/v3/wanted/missing".to_owned(),
+                permission: Some(Permission::LibraryRead),
+            },
+            CompatRouteEntry {
+                method: Method::GET,
+                path: "/sonarr/api/v3/history".to_owned(),
+                permission: Some(Permission::QueueRead),
+            },
+            CompatRouteEntry {
+                method: Method::GET,
+                path: "/sonarr/api/v3/queue".to_owned(),
+                permission: Some(Permission::QueueRead),
+            },
+            CompatRouteEntry {
+                method: Method::GET,
+                path: "/sonarr/api/v3/queue/status".to_owned(),
+                permission: Some(Permission::QueueRead),
+            },
+            CompatRouteEntry {
+                method: Method::GET,
+                path: "/sonarr/api/v3/queue/details".to_owned(),
+                permission: Some(Permission::QueueRead),
+            },
         ]
     );
 }
@@ -448,10 +488,12 @@ fn every_registered_sonarr_route_has_a_fixture_in_the_inventory() {
     let registered: Vec<String> = sonarr_routes()
         .entries()
         .iter()
+        .chain(sonarr_feed_routes().entries().iter())
         .map(|entry| format!("{} {}", entry.method, entry.path))
         .collect();
     let inventoried: Vec<String> = arr_compat::sonarr::COMPAT_ENDPOINTS
         .iter()
+        .chain(arr_compat::sonarr::FEED_ENDPOINTS)
         .map(|endpoint| format!("{} {}", endpoint.method, endpoint.path))
         .collect();
     assert_eq!(registered.len(), inventoried.len(), "route count differs");
@@ -550,9 +592,12 @@ async fn unimplemented_sonarr_routes_return_501_and_log_one_warn() {
     let subscriber = tracing_subscriber::registry().with(capture.clone());
     let reply = app
         .send(
-            req(Method::GET, &format!("/Sonarr/API/v3/Queue?apikey={key}"))
-                .body(Body::empty())
-                .unwrap(),
+            req(
+                Method::GET,
+                &format!("/Sonarr/API/v3/Wanted/Cutoff?apikey={key}"),
+            )
+            .body(Body::empty())
+            .unwrap(),
         )
         .with_subscriber(subscriber)
         .await;
@@ -563,7 +608,7 @@ async fn unimplemented_sonarr_routes_return_501_and_log_one_warn() {
         json!({
             "message": "Not implemented",
             "method": "GET",
-            "path": "/Sonarr/API/v3/Queue",
+            "path": "/Sonarr/API/v3/Wanted/Cutoff",
         })
     );
     let warns = capture.warns();
@@ -574,7 +619,7 @@ async fn unimplemented_sonarr_routes_return_501_and_log_one_warn() {
     );
     assert_eq!(
         warns[0].fields.get("path").map(String::as_str),
-        Some("/Sonarr/API/v3/Queue")
+        Some("/Sonarr/API/v3/Wanted/Cutoff")
     );
     assert!(
         !warns[0].fields.values().any(|value| value.contains(&key)),
@@ -584,10 +629,11 @@ async fn unimplemented_sonarr_routes_return_501_and_log_one_warn() {
 }
 
 /// Every docs/14 Sonarr row marked "Not implemented (501, #79)" returns
-/// the logged 501 fallback after authentication (#96): the download
-/// tracker's `GET /queue` and both of its `POST /command` names. The
-/// one-warn-per-request logging is pinned by
-/// `unimplemented_sonarr_routes_return_501_and_log_one_warn` above.
+/// the logged 501 fallback after authentication (#96): both of Seerr's
+/// `POST /command` names (the download tracker's `GET /queue` row left
+/// the 501 table when #114 implemented it). The one-warn-per-request
+/// logging is pinned by `unimplemented_sonarr_routes_return_501_and_log_one_warn`
+/// above.
 #[tokio::test]
 async fn unimplemented_docs14_sonarr_rows_return_501() {
     let app = App::new().await;
@@ -618,7 +664,7 @@ async fn unimplemented_docs14_sonarr_rows_return_501() {
             other => panic!("unexpected unimplemented method {other}"),
         }
     }
-    assert_eq!(cases.len(), 3, "queue plus both command names");
+    assert_eq!(cases.len(), 2, "both command names");
 
     for (method, uri, body) in cases {
         let request = if method == Method::GET {
@@ -678,6 +724,14 @@ async fn every_implemented_route_enforces_its_permission() {
         ),
         (Method::POST, "/sonarr/api/v3/tag", "library:edit"),
         (Method::PUT, "/sonarr/api/v3/tag/1", "library:edit"),
+        (Method::GET, "/sonarr/api/v3/health", "settings:read"),
+        (Method::GET, "/sonarr/api/v3/diskspace", "settings:read"),
+        (Method::GET, "/sonarr/api/v3/calendar", "library:read"),
+        (Method::GET, "/sonarr/api/v3/wanted/missing", "library:read"),
+        (Method::GET, "/sonarr/api/v3/history", "queue:read"),
+        (Method::GET, "/sonarr/api/v3/queue", "queue:read"),
+        (Method::GET, "/sonarr/api/v3/queue/status", "queue:read"),
+        (Method::GET, "/sonarr/api/v3/queue/details", "queue:read"),
     ];
 
     for (method, path, expected_perm) in cases {
@@ -1086,9 +1140,10 @@ async fn seerr_sonarr_connection_test_sequence_passes() {
 /// entry (docs/14, "Sonarr endpoints (M8)"), in one test (#96):
 /// connection test, tag per requester, library scan, lookup, add,
 /// availability sync, re-monitor with its episode reads and monitor
-/// write, removal. The tracker calls (`GET /queue`, `POST /command`)
-/// are the documented 501 rows and are pinned by
-/// `unimplemented_docs14_sonarr_rows_return_501`.
+/// write, removal. The remaining tracker call (`POST /command`) is the
+/// documented 501 row and is pinned by
+/// `unimplemented_docs14_sonarr_rows_return_501`; `GET /queue` is a
+/// dashboard read since #114.
 #[tokio::test]
 async fn seerr_sonarr_request_sequence_lookup_add_sync_update_delete() {
     let server = MockServer::start().await;

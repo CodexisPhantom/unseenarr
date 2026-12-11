@@ -36,9 +36,11 @@ Status: reviewed (2026-11-16).
   with a recording from a real Sonarr of the pinned version; values are
   plausible without carrying any operator's secrets or paths. The
   `languageprofile.json` fixture is shaped the same way, although the
-  handler itself returns the empty list docs/14 specifies. `queue` and
-  `command` have no fixture: docs/14 marks them not implemented, and the
-  API tests pin the `501` instead (#79, #96).
+  handler itself returns the empty list docs/14 specifies. `command` has
+  no fixture: docs/14 marks it not implemented, and the API tests pin the
+  `501` instead (#79, #96). `GET /queue` had no fixture on the same terms
+  until #114 implemented it (with the other dashboard reads and the ICS
+  feed, inventoried like Radarr's).
 - `fixtures/prowlarr`: a v1 GET /api/v1/indexer answer, shaped from the API schema.
 - The release-name table in [07-release-scoring.md](07-release-scoring.md) is
   a data file read by the tests and by the doc check.
@@ -68,8 +70,9 @@ Status: reviewed (2026-11-16).
    Sonarr inventory (`COMPAT_ENDPOINTS` in `arr_compat::sonarr`) gates
    `crates/api`'s registered routes the same way, and every docs/14 Sonarr
    row is accounted for: either an inventory row with a fixture, or a row in
-   `UNIMPLEMENTED_ENDPOINTS` (`GET /queue`, `POST /command`) that the API
-   tests pin as `501`. One deliberate difference from Radarr: the pinned
+   `UNIMPLEMENTED_ENDPOINTS` (`POST /command`; `GET /queue` left that list
+   when #114 implemented it) that the API tests pin as `501`. One deliberate
+   difference from Radarr: the pinned
    Sonarr document answers `200` to every write, so our `201` creates and
    `204` series delete are listed as status deviations in
    `crates/arr-compat/tests/sonarr_schema.rs` rather than matching it.

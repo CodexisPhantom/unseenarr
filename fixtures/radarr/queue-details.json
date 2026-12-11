@@ -1,0 +1,46 @@
+[
+  {
+    "id": 1,
+    "movieId": 1,
+    "movie": null,
+    "languages": [
+      {
+        "id": 1,
+        "name": "English"
+      }
+    ],
+    "quality": {
+      "quality": {
+        "id": 7,
+        "name": "Bluray-1080p",
+        "source": "bluray",
+        "resolution": 1080,
+        "modifier": "none"
+      },
+      "revision": {
+        "version": 1,
+        "real": 0,
+        "isRepack": false
+      }
+    },
+    "customFormats": [],
+    "customFormatScore": 0,
+    "size": 8000000000.0,
+    "title": "The.Matrix.1999.1080p.BluRay.x264-GRP",
+    "estimatedCompletionTime": null,
+    "added": "2026-11-25T08:00:00Z",
+    "status": "downloading",
+    "trackedDownloadStatus": "ok",
+    "trackedDownloadState": "downloading",
+    "statusMessages": [],
+    "errorMessage": null,
+    "downloadId": "ABCDEF",
+    "protocol": "torrent",
+    "downloadClient": "qBittorrent",
+    "downloadClientHasPostImportCategory": false,
+    "indexer": null,
+    "outputPath": "/downloads/The.Matrix.1999.1080p.BluRay.x264-GRP",
+    "sizeleft": 2000000000.0,
+    "timeleft": "1.02:03:04"
+  }
+]

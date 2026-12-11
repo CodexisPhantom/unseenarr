@@ -2,6 +2,7 @@
 //! endpoints (M8)"). `arr-compat` never touches the database, so the `*View`
 //! structs hold what the API layer has read; they follow the `db` models.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::Deserialize;
@@ -1166,6 +1167,161 @@ pub fn page<T>(
     }
 }
 
+/// `GET /queue/status`, counted by the API layer from the queue views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct QueueStatusView {
+    pub total_count: i32,
+    pub count: i32,
+    pub unknown_count: i32,
+    pub errors: bool,
+    pub warnings: bool,
+    pub unknown_errors: bool,
+    pub unknown_warnings: bool,
+}
+
+pub fn queue_status(view: &QueueStatusView) -> QueueStatusResource {
+    QueueStatusResource {
+        id: 0,
+        total_count: view.total_count,
+        count: view.count,
+        unknown_count: view.unknown_count,
+        errors: view.errors,
+        warnings: view.warnings,
+        unknown_errors: view.unknown_errors,
+        unknown_warnings: view.unknown_warnings,
+    }
+}
+
+// ------------------------------------------------------------- dashboard
+// Health, disk space and history reads used by dashboard widgets
+// (Homarr, Homepage; docs/14 section D).
+
+/// One failing health check.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HealthView {
+    pub id: i32,
+    pub source: Option<String>,
+    pub kind: HealthCheckResult,
+    pub message: Option<String>,
+    pub wiki_url: Option<String>,
+}
+
+pub fn health(view: &HealthView) -> HealthResource {
+    HealthResource {
+        id: view.id,
+        source: view.source.clone(),
+        kind: view.kind,
+        message: view.message.clone(),
+        wiki_url: view.wiki_url.clone(),
+    }
+}
+
+/// The disk of one root folder (`GET /diskspace`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DiskSpaceView {
+    pub id: i32,
+    pub path: String,
+    pub label: String,
+    pub free_space: i64,
+    pub total_space: i64,
+}
+
+pub fn disk_space(view: &DiskSpaceView) -> DiskSpaceResource {
+    DiskSpaceResource {
+        id: view.id,
+        path: Some(view.path.clone()),
+        label: Some(view.label.clone()),
+        free_space: view.free_space,
+        total_space: view.total_space,
+    }
+}
+
+/// How an Unseenarr history event name reads to a Sonarr client. History
+/// Unseenarr records for its own bookkeeping (`blocklisted` here) has no
+/// Sonarr name and reads `unknown`; its payload is kept in `data`.
+pub fn history_event_type(event: &str) -> EpisodeHistoryEventType {
+    match event {
+        "grabbed" => EpisodeHistoryEventType::Grabbed,
+        "imported" => EpisodeHistoryEventType::DownloadFolderImported,
+        "failed" => EpisodeHistoryEventType::DownloadFailed,
+        _ => EpisodeHistoryEventType::Unknown,
+    }
+}
+
+/// The event type with this index in the pinned schema's enum order (the
+/// `eventType` query values of `GET /history` are enum integers).
+pub fn history_event_type_from_index(index: i32) -> Option<EpisodeHistoryEventType> {
+    usize::try_from(index)
+        .ok()
+        .and_then(|index| EpisodeHistoryEventType::ALL.get(index).copied())
+}
+
+/// A history payload as Sonarr's `data`: an object whose values are
+/// strings (or null). Numbers and booleans become their text, nested
+/// values their JSON text. A payload that is not an object has no `data`.
+pub fn history_data(payload: &serde_json::Value) -> Option<BTreeMap<String, Option<String>>> {
+    let serde_json::Value::Object(map) = payload else {
+        return None;
+    };
+    Some(
+        map.iter()
+            .map(|(key, value)| {
+                let text = match value {
+                    serde_json::Value::Null => None,
+                    serde_json::Value::String(text) => Some(text.clone()),
+                    serde_json::Value::Bool(flag) => Some(flag.to_string()),
+                    serde_json::Value::Number(number) => Some(number.to_string()),
+                    nested => Some(nested.to_string()),
+                };
+                (key.clone(), text)
+            })
+            .collect(),
+    )
+}
+
+/// One history row (`GET /history`). Languages, custom formats and the
+/// cutoff flag are not stored per history row and take their defaults.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HistoryView {
+    pub id: i32,
+    pub episode_id: i32,
+    pub series_id: i32,
+    pub source_title: Option<String>,
+    /// Unseenarr (Radarr) quality id of the recorded release; 0 when none
+    /// was kept. Translated to Sonarr's id on output.
+    pub quality_id: i32,
+    pub date: String,
+    /// The download client's id of the release, when known.
+    pub download_id: Option<String>,
+    pub event_type: EpisodeHistoryEventType,
+    pub data: Option<BTreeMap<String, Option<String>>>,
+    /// Set only when the caller asked to include the episode.
+    pub episode: Option<EpisodeView>,
+    /// Set only when the caller asked to include the series.
+    pub series: Option<SeriesView>,
+}
+
+pub fn history_item(view: &HistoryView) -> HistoryResource {
+    let show_path = view.series.as_ref().map(series_path).unwrap_or_default();
+    HistoryResource {
+        id: view.id,
+        episode_id: view.episode_id,
+        series_id: view.series_id,
+        source_title: view.source_title.clone(),
+        quality: quality_model(view.quality_id),
+        date: Timestamp::parse(&view.date),
+        download_id: view.download_id.clone(),
+        event_type: view.event_type,
+        data: view.data.clone(),
+        episode: view
+            .episode
+            .as_ref()
+            .map(|episode| episode_resource(episode, &show_path)),
+        series: view.series.as_ref().map(series_resource),
+        ..HistoryResource::default()
+    }
+}
+
 // ---------------------------------------------------------------- commands
 
 /// The body of `POST /command`. `seriesId` is not in the upstream `Command`
@@ -1854,6 +2010,38 @@ mod tests {
         assert_eq!(folder.total_space, Some(1_000));
         assert_eq!(folder.unmapped_folders[0].path, r"D:\TV\Stray");
         assert_eq!(folder.unmapped_folders[0].relative_path, "Stray");
+    }
+
+    #[test]
+    fn history_events_and_data_map_to_sonarr_names() {
+        assert_eq!(
+            history_event_type("grabbed"),
+            EpisodeHistoryEventType::Grabbed
+        );
+        assert_eq!(
+            history_event_type("imported"),
+            EpisodeHistoryEventType::DownloadFolderImported
+        );
+        assert_eq!(
+            history_event_type("failed"),
+            EpisodeHistoryEventType::DownloadFailed
+        );
+        assert_eq!(
+            history_event_type("blocklisted"),
+            EpisodeHistoryEventType::Unknown
+        );
+        assert_eq!(
+            history_event_type_from_index(2),
+            Some(EpisodeHistoryEventType::SeriesFolderImported)
+        );
+        assert_eq!(history_event_type_from_index(-1), None);
+        let data = history_data(&serde_json::json!({
+            "releaseTitle": "A.B", "qualityId": 7, "note": null
+        }))
+        .unwrap();
+        assert_eq!(data.get("qualityId").unwrap().as_deref(), Some("7"));
+        assert_eq!(data.get("note"), Some(&None));
+        assert_eq!(history_data(&serde_json::json!([1])), None);
     }
 
     #[test]

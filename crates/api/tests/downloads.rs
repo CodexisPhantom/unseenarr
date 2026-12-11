@@ -325,6 +325,7 @@ async fn missing_fails_on_the_second_poll() {
         &db::history::Filter {
             movie_id: Some(movie_id),
             event: Some("failed".into()),
+            ..Default::default()
         },
         None,
         1,
@@ -339,6 +340,7 @@ async fn missing_fails_on_the_second_poll() {
         &db::history::Filter {
             movie_id: Some(movie_id),
             event: Some("blocklisted".into()),
+            ..Default::default()
         },
         None,
         1,

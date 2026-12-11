@@ -14,7 +14,9 @@ use std::path::PathBuf;
 
 use arr_compat::sonarr::dto::*;
 use arr_compat::sonarr::map::{self, *};
-use arr_compat::sonarr::{COMPAT_ENDPOINTS, SONARR_VERSION, UNIMPLEMENTED_ENDPOINTS};
+use arr_compat::sonarr::{
+    COMPAT_ENDPOINTS, FEED_ENDPOINTS, SONARR_VERSION, UNIMPLEMENTED_ENDPOINTS,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use unseenarr_core::profile::Item;
@@ -22,11 +24,13 @@ use unseenarr_core::quality::Quality as CoreQuality;
 
 /// `Schema.property` pairs that may be `null` although the schema says they
 /// cannot: an object that stands for "nothing here" (docs/14).
-const NULL_OBJECTS: [&str; 5] = [
+const NULL_OBJECTS: [&str; 7] = [
     "EpisodeResource.episodeFile",
     "EpisodeResource.series",
     "QueueResource.series",
     "QueueResource.episode",
+    "HistoryResource.episode",
+    "HistoryResource.series",
     "QualityProfileQualityItemResource.quality",
 ];
 
@@ -290,6 +294,8 @@ fn every_enum_has_the_names_of_the_schema() {
         DatabaseType,
         AuthenticationType,
         UpdateMechanism,
+        HealthCheckResult,
+        EpisodeHistoryEventType,
     );
 }
 
@@ -648,6 +654,70 @@ fn the_queue_has_every_field() {
 }
 
 #[test]
+fn dashboard_and_history_resources_have_every_field() {
+    let health = health(&HealthView {
+        id: 1,
+        source: Some("RootFolder".to_owned()),
+        kind: HealthCheckResult::Warning,
+        message: Some("/tv is not accessible".to_owned()),
+        wiki_url: None,
+    });
+    assert_valid("HealthResource", &health);
+    assert_valid("HealthResource", &HealthResource::default());
+    let disk = disk_space(&DiskSpaceView {
+        id: 1,
+        path: "/tv".to_owned(),
+        label: "/tv".to_owned(),
+        free_space: 1_000,
+        total_space: 2_000,
+    });
+    assert_valid("DiskSpaceResource", &disk);
+    assert_valid("DiskSpaceResource", &DiskSpaceResource::default());
+    let row = history_item(&HistoryView {
+        id: 5,
+        episode_id: 101,
+        series_id: 7,
+        source_title: Some("The.Expanse.S01E01-GRP".to_owned()),
+        quality_id: CoreQuality::Remux1080p.id(),
+        date: "2026-11-25T08:00:00Z".to_owned(),
+        download_id: Some("ABCDEF".to_owned()),
+        event_type: EpisodeHistoryEventType::Grabbed,
+        data: Some(
+            map::history_data(&json!({ "releaseTitle": "The.Expanse.S01E01-GRP" })).unwrap(),
+        ),
+        episode: Some(episode_view()),
+        series: Some(show_view()),
+    });
+    assert_valid("HistoryResource", &row);
+    assert_valid(
+        "HistoryResource",
+        &history_item(&HistoryView {
+            date: "2026-11-25T08:00:00Z".to_owned(),
+            ..HistoryView::default()
+        }),
+    );
+    assert_valid(
+        "HistoryResourcePagingResource",
+        &page(vec![row], 1, 10, 1, "date", SortDirection::Descending),
+    );
+    assert_valid(
+        "HistoryResourcePagingResource",
+        &HistoryResourcePagingResource::default(),
+    );
+    let status = queue_status(&QueueStatusView {
+        total_count: 3,
+        count: 2,
+        unknown_count: 1,
+        errors: true,
+        warnings: false,
+        unknown_errors: false,
+        unknown_warnings: true,
+    });
+    assert_valid("QueueStatusResource", &status);
+    assert_valid("QueueStatusResource", &QueueStatusResource::default());
+}
+
+#[test]
 fn commands_and_system_have_every_field() {
     let done = command(&CommandView {
         id: 3,
@@ -697,6 +767,18 @@ const FIXTURE_SHAPES: &[(&str, &str, bool)] = &[
     ("series.json", "SeriesResource", true),
     ("episode.json", "EpisodeResource", true),
     ("tag.json", "TagResource", true),
+    ("health.json", "HealthResource", true),
+    ("diskspace.json", "DiskSpaceResource", true),
+    ("calendar.json", "EpisodeResource", true),
+    (
+        "wanted-missing.json",
+        "EpisodeResourcePagingResource",
+        false,
+    ),
+    ("history.json", "HistoryResourcePagingResource", false),
+    ("queue.json", "QueueResourcePagingResource", false),
+    ("queue-status.json", "QueueStatusResource", false),
+    ("queue-details.json", "QueueResource", true),
 ];
 
 fn fixture_text(file: &str) -> String {
@@ -717,6 +799,35 @@ fn fixture_rows(file: &str, is_array: bool) -> Vec<Value> {
     } else {
         vec![value]
     }
+}
+
+/// An episode resource with nested objects populated (series, images and
+/// a file with custom formats), so the key-set comparison sees every key
+/// our DTOs can emit.
+fn full_episode() -> EpisodeResource {
+    let mut episode = episode_resource(&episode_view(), "/tv/The Expanse");
+    episode.last_search_time = Some(Timestamp::parse("2026-11-20"));
+    episode.series = Some(full_series());
+    episode.images = vec![MediaCover {
+        cover_type: MediaCoverTypes::Screenshot,
+        url: "https://image.tmdb.org/t/p/original/ep1.jpg".to_owned(),
+        remote_url: "https://image.tmdb.org/t/p/original/ep1.jpg".to_owned(),
+    }];
+    let file = episode.episode_file.as_mut().unwrap();
+    file.custom_formats = vec![CustomFormatResource {
+        id: 1,
+        name: "x265".to_owned(),
+        include_custom_format_when_renaming: Some(false),
+        specifications: vec![CustomFormatSpecificationSchema {
+            id: 1,
+            name: "x265".to_owned(),
+            implementation: "ReleaseTitleSpecification".to_owned(),
+            presets: vec![CustomFormatSpecificationSchema::default()],
+            ..CustomFormatSpecificationSchema::default()
+        }],
+    }];
+    file.indexer_flags = Some(0);
+    episode
 }
 
 /// A serialised resource of `schema` with nested objects populated, so the
@@ -787,32 +898,77 @@ fn sample_for(schema: &str) -> Value {
         }))
         .unwrap(),
         "SeriesResource" => serde_json::to_value(full_series()).unwrap(),
-        "EpisodeResource" => {
-            let mut episode = episode_resource(&episode_view(), "/tv/The Expanse");
-            episode.last_search_time = Some(Timestamp::parse("2026-11-20"));
-            episode.series = Some(full_series());
-            episode.images = vec![MediaCover {
-                cover_type: MediaCoverTypes::Screenshot,
-                url: "https://image.tmdb.org/t/p/original/ep1.jpg".to_owned(),
-                remote_url: "https://image.tmdb.org/t/p/original/ep1.jpg".to_owned(),
-            }];
-            let file = episode.episode_file.as_mut().unwrap();
-            file.custom_formats = vec![CustomFormatResource {
-                id: 1,
-                name: "x265".to_owned(),
-                include_custom_format_when_renaming: Some(false),
-                specifications: vec![CustomFormatSpecificationSchema {
-                    id: 1,
-                    name: "x265".to_owned(),
-                    implementation: "ReleaseTitleSpecification".to_owned(),
-                    presets: vec![CustomFormatSpecificationSchema::default()],
-                    ..CustomFormatSpecificationSchema::default()
-                }],
-            }];
-            file.indexer_flags = Some(0);
-            serde_json::to_value(episode).unwrap()
-        }
+        "EpisodeResource" => serde_json::to_value(full_episode()).unwrap(),
+        "EpisodeResourcePagingResource" => serde_json::to_value(page(
+            vec![full_episode()],
+            1,
+            10,
+            1,
+            "airDateUtc",
+            SortDirection::Descending,
+        ))
+        .unwrap(),
         "TagResource" => serde_json::to_value(map::tag(1, "seerr")).unwrap(),
+        "HealthResource" => serde_json::to_value(health(&HealthView {
+            id: 1,
+            source: Some("RootFolder".to_owned()),
+            kind: HealthCheckResult::Warning,
+            message: Some("/tv is not accessible".to_owned()),
+            wiki_url: None,
+        }))
+        .unwrap(),
+        "DiskSpaceResource" => serde_json::to_value(disk_space(&DiskSpaceView {
+            id: 1,
+            path: "/tv".to_owned(),
+            label: "/tv".to_owned(),
+            free_space: 123_456_789,
+            total_space: 987_654_321,
+        }))
+        .unwrap(),
+        "HistoryResourcePagingResource" => serde_json::to_value(page(
+            vec![history_item(&HistoryView {
+                id: 5,
+                episode_id: 101,
+                series_id: 7,
+                source_title: Some("The.Expanse.S01E01-GRP".to_owned()),
+                quality_id: CoreQuality::Remux1080p.id(),
+                date: "2026-11-25T08:00:00Z".to_owned(),
+                download_id: Some("ABCDEF".to_owned()),
+                event_type: EpisodeHistoryEventType::Grabbed,
+                data: Some(
+                    map::history_data(&json!({ "releaseTitle": "The.Expanse.S01E01-GRP" }))
+                        .unwrap(),
+                ),
+                episode: Some(episode_view()),
+                series: Some(show_view()),
+            })],
+            1,
+            10,
+            1,
+            "date",
+            SortDirection::Descending,
+        ))
+        .unwrap(),
+        "QueueResourcePagingResource" => serde_json::to_value(page(
+            vec![queue_item(&queue_view())],
+            1,
+            10,
+            1,
+            "timeleft",
+            SortDirection::Default,
+        ))
+        .unwrap(),
+        "QueueStatusResource" => serde_json::to_value(queue_status(&QueueStatusView {
+            total_count: 3,
+            count: 2,
+            unknown_count: 1,
+            errors: true,
+            warnings: false,
+            unknown_errors: false,
+            unknown_warnings: true,
+        }))
+        .unwrap(),
+        "QueueResource" => serde_json::to_value(queue_item(&queue_view())).unwrap(),
         other => panic!("no sample for schema {other}"),
     };
     value
@@ -943,11 +1099,15 @@ const STATUS_DEVIATIONS: &[(&str, &str, u16)] = &[
 ];
 
 /// The upstream path for an inventory path: `PUT /series` is Seerr's
-/// body-id form of upstream `PUT /series/{id}`.
+/// body-id form of upstream `PUT /series/{id}`, and the feed lives
+/// outside `/api/v3` upstream too.
 fn upstream_path(method: &str, path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("/sonarr/feed") {
+        return format!("/feed{rest}");
+    }
     let rest = path
         .strip_prefix("/sonarr/api/v3")
-        .unwrap_or_else(|| panic!("{path} is not under /sonarr/api/v3"));
+        .unwrap_or_else(|| panic!("{path} is not under /sonarr/api/v3 or /sonarr/feed"));
     if method == "PUT" && rest == "/series" {
         "/api/v3/series/{id}".to_owned()
     } else {
@@ -959,7 +1119,7 @@ fn upstream_path(method: &str, path: &str) -> String {
 fn every_implemented_endpoint_has_a_fixture_and_the_pinned_status() {
     let document = pinned();
     let mut seen = BTreeSet::new();
-    for endpoint in COMPAT_ENDPOINTS {
+    for endpoint in COMPAT_ENDPOINTS.iter().chain(FEED_ENDPOINTS) {
         assert!(
             seen.insert((endpoint.method, endpoint.path)),
             "duplicate inventory entry {} {}",

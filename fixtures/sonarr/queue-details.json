@@ -1,0 +1,251 @@
+[
+  {
+    "id": 9,
+    "seriesId": 7,
+    "episodeId": 101,
+    "seasonNumber": 1,
+    "series": {
+      "id": 7,
+      "title": "The Expanse",
+      "alternateTitles": [
+        {
+          "title": "Expanse",
+          "seasonNumber": null,
+          "sceneSeasonNumber": null,
+          "sceneOrigin": "",
+          "comment": ""
+        }
+      ],
+      "sortTitle": "expanse",
+      "status": "ended",
+      "ended": true,
+      "profileName": "",
+      "overview": "A detective and a rogue ship's crew.",
+      "nextAiring": null,
+      "previousAiring": "2022-01-14T00:00:00Z",
+      "network": "Prime Video",
+      "airTime": "",
+      "images": [
+        {
+          "coverType": "poster",
+          "url": "https://image.tmdb.org/t/p/original/expanse.jpg",
+          "remoteUrl": "https://image.tmdb.org/t/p/original/expanse.jpg"
+        }
+      ],
+      "language": {
+        "id": 1,
+        "name": "English"
+      },
+      "originalLanguage": {
+        "id": 1,
+        "name": "English"
+      },
+      "remotePoster": "https://image.tmdb.org/t/p/original/expanse.jpg",
+      "seasonType": "",
+      "seasons": [
+        {
+          "seasonNumber": 1,
+          "monitored": true,
+          "title": "Season 1",
+          "statistics": {
+            "nextAiring": null,
+            "previousAiring": "2016-02-02T03:00:00Z",
+            "episodeFileCount": 10,
+            "episodeCount": 10,
+            "totalEpisodeCount": 10,
+            "sizeOnDisk": 40000000000,
+            "releaseGroups": [
+              "GRP"
+            ],
+            "percentOfEpisodes": 100.0
+          },
+          "images": []
+        }
+      ],
+      "seasonTypes": [],
+      "translations": [],
+      "year": 2015,
+      "path": "/media/tv/The Expanse",
+      "pendingPath": "",
+      "qualityProfileId": 4,
+      "seasonFolder": true,
+      "monitored": true,
+      "monitorNewItems": "all",
+      "useSceneNumbering": false,
+      "runtime": 45,
+      "tvdbId": 280619,
+      "tvRageId": 0,
+      "tvMazeId": 0,
+      "tmdbId": 63639,
+      "firstAired": "2015-12-14T00:00:00Z",
+      "lastAired": "2022-01-14T00:00:00Z",
+      "seriesType": "standard",
+      "cleanTitle": "theexpanse",
+      "originalTitle": "The Expanse",
+      "cleanOriginalTitle": "theexpanse",
+      "imdbId": "tt3230854",
+      "titleSlug": "280619",
+      "rootFolderPath": "/media/tv",
+      "folder": "The Expanse",
+      "folders": [],
+      "certification": "",
+      "genres": [],
+      "tags": [
+        2,
+        5
+      ],
+      "added": "2026-11-16T20:15:13.123Z",
+      "addOptions": {
+        "ignoreEpisodesWithFiles": false,
+        "ignoreEpisodesWithoutFiles": false,
+        "monitor": "unknown",
+        "searchForMissingEpisodes": false,
+        "searchForCutoffUnmetEpisodes": false
+      },
+      "ratings": {
+        "votes": 0,
+        "value": 0.0
+      },
+      "statistics": {
+        "seasonCount": 1,
+        "episodeFileCount": 10,
+        "episodeCount": 10,
+        "totalEpisodeCount": 10,
+        "sizeOnDisk": 40000000000,
+        "releaseGroups": [
+          "GRP"
+        ],
+        "percentOfEpisodes": 100.0
+      },
+      "episodesChanged": null,
+      "languageProfileId": 1
+    },
+    "episode": {
+      "id": 101,
+      "seriesId": 7,
+      "tvdbId": 5000001,
+      "episodeFileId": 201,
+      "seasonNumber": 1,
+      "episodeNumber": 1,
+      "title": "Dulcinea",
+      "airDate": "2015-12-14",
+      "airDateUtc": "2015-12-15T03:00:00Z",
+      "lastSearchTime": null,
+      "runtime": 46,
+      "finaleType": "",
+      "overview": "In the asteroid belt, Detective Miller searches for Julie Mao.",
+      "episodeFile": {
+        "id": 201,
+        "seriesId": 7,
+        "seasonNumber": 1,
+        "relativePath": "Season 1/The Expanse - S01E01 - Dulcinea Bluray-1080p.mkv",
+        "path": "/media/tv/The Expanse/Season 1/The Expanse - S01E01 - Dulcinea Bluray-1080p.mkv",
+        "size": 4000000000,
+        "dateAdded": "2026-11-17T08:00:00.000Z",
+        "sceneName": "The.Expanse.S01E01.1080p.BluRay.REMUX-GRP",
+        "releaseGroup": "GRP",
+        "languages": [
+          {
+            "id": 1,
+            "name": "English"
+          },
+          {
+            "id": 2,
+            "name": "French"
+          }
+        ],
+        "quality": {
+          "quality": {
+            "id": 20,
+            "name": "Bluray-1080p Remux",
+            "source": "blurayRaw",
+            "resolution": 1080
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "customFormats": [],
+        "customFormatScore": 0,
+        "indexerFlags": null,
+        "releaseType": "singleEpisode",
+        "mediaInfo": {
+          "id": 1,
+          "audioBitrate": 640000,
+          "audioChannels": 5.1,
+          "audioCodec": "AC3",
+          "audioLanguages": "",
+          "audioStreamCount": 0,
+          "videoBitDepth": 0,
+          "videoBitrate": 0,
+          "videoCodec": "x264",
+          "videoFps": 0.0,
+          "videoDynamicRange": "",
+          "videoDynamicRangeType": "",
+          "resolution": "1920x1080",
+          "runTime": "00:46:00",
+          "scanType": "",
+          "subtitles": ""
+        },
+        "qualityCutoffNotMet": false
+      },
+      "hasFile": true,
+      "monitored": true,
+      "absoluteEpisodeNumber": 1,
+      "sceneAbsoluteEpisodeNumber": null,
+      "sceneEpisodeNumber": null,
+      "sceneSeasonNumber": null,
+      "unverifiedSceneNumbering": false,
+      "series": null,
+      "images": []
+    },
+    "languages": [
+      {
+        "id": 1,
+        "name": "English"
+      }
+    ],
+    "quality": {
+      "quality": {
+        "id": 20,
+        "name": "Bluray-1080p Remux",
+        "source": "blurayRaw",
+        "resolution": 1080
+      },
+      "revision": {
+        "version": 1,
+        "real": 0,
+        "isRepack": false
+      }
+    },
+    "customFormats": [],
+    "customFormatScore": 0,
+    "size": 4000000000.0,
+    "title": "The.Expanse.S01E01.1080p.BluRay.REMUX-GRP",
+    "estimatedCompletionTime": "2026-11-26T10:00:00Z",
+    "added": "2026-11-25T08:00:00Z",
+    "status": "downloading",
+    "trackedDownloadStatus": "warning",
+    "trackedDownloadState": "downloading",
+    "statusMessages": [
+      {
+        "title": "Stalled",
+        "messages": [
+          "No seeds"
+        ]
+      }
+    ],
+    "errorMessage": "none",
+    "downloadId": "ABCDEF",
+    "protocol": "torrent",
+    "downloadClient": "qBittorrent",
+    "downloadClientHasPostImportCategory": false,
+    "indexer": "Indexer",
+    "outputPath": "/downloads/x",
+    "episodeHasFile": true,
+    "sizeleft": 1000000000.0,
+    "timeleft": "1.02:03:04"
+  }
+]

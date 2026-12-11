@@ -201,4 +201,58 @@ pub const COMPAT_ENDPOINTS: &[CompatEndpoint] = &[
         fixture: "qualitydefinition.json",
         status: 200,
     },
+    CompatEndpoint {
+        method: "GET",
+        path: "/radarr/api/v3/health",
+        fixture: "health.json",
+        status: 200,
+    },
+    CompatEndpoint {
+        method: "GET",
+        path: "/radarr/api/v3/diskspace",
+        fixture: "diskspace.json",
+        status: 200,
+    },
+    CompatEndpoint {
+        method: "GET",
+        path: "/radarr/api/v3/calendar",
+        fixture: "calendar.json",
+        status: 200,
+    },
+    CompatEndpoint {
+        method: "GET",
+        path: "/radarr/api/v3/wanted/missing",
+        fixture: "wanted-missing.json",
+        status: 200,
+    },
+    CompatEndpoint {
+        method: "GET",
+        path: "/radarr/api/v3/history",
+        fixture: "history.json",
+        status: 200,
+    },
+    CompatEndpoint {
+        method: "GET",
+        path: "/radarr/api/v3/queue/status",
+        fixture: "queue-status.json",
+        status: 200,
+    },
+    CompatEndpoint {
+        method: "GET",
+        path: "/radarr/api/v3/queue/details",
+        fixture: "queue-details.json",
+        status: 200,
+    },
 ];
+
+/// The Radarr calendar feed (`/feed/v3/calendar/radarr.ics` upstream),
+/// served outside `/api/v3` like upstream. It has no JSON body to fixture;
+/// the API tests pin its text shape. The pinned document lists only a
+/// `204` response for it, but upstream answers `200 text/calendar`
+/// (its `CalendarFeedController`), so `status` is 200 here.
+pub const FEED_ENDPOINTS: &[CompatEndpoint] = &[CompatEndpoint {
+    method: "GET",
+    path: "/radarr/feed/v3/calendar/radarr.ics",
+    fixture: "",
+    status: 200,
+}];

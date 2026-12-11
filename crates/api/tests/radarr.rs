@@ -1192,10 +1192,12 @@ fn every_registered_radarr_route_has_a_fixture_in_the_inventory() {
     let registered: Vec<String> = api::radarr_routes()
         .entries()
         .iter()
+        .chain(api::radarr_feed_routes().entries())
         .map(|entry| format!("{} {}", entry.method, entry.path))
         .collect();
     let inventoried: Vec<String> = arr_compat::radarr::COMPAT_ENDPOINTS
         .iter()
+        .chain(arr_compat::radarr::FEED_ENDPOINTS)
         .map(|endpoint| format!("{} {}", endpoint.method, endpoint.path))
         .collect();
     assert_eq!(registered.len(), inventoried.len(), "route count differs");

@@ -217,21 +217,23 @@ async fn insert_profile(
 
 /// Which movies [`load`] reads.
 #[derive(Clone, Copy)]
-enum Scope {
+enum Scope<'a> {
     Library,
     Movie(i32),
     Tmdb(i32),
     Collection(i32),
+    Ids(&'a [i32]),
 }
 
 /// Loads movies with their relations.
-async fn load(db: &DatabaseConnection, scope: Scope) -> Result<Vec<Movie>, DbErr> {
+async fn load(db: &DatabaseConnection, scope: Scope<'_>) -> Result<Vec<Movie>, DbErr> {
     let mut query = movies::Entity::find().order_by_asc(movies::Column::SortTitle);
     match scope {
         Scope::Library => {}
         Scope::Movie(id) => query = query.filter(movies::Column::Id.eq(id)),
         Scope::Tmdb(tmdb_id) => query = query.filter(movies::Column::TmdbId.eq(tmdb_id)),
         Scope::Collection(id) => query = query.filter(movies::Column::CollectionId.eq(id)),
+        Scope::Ids(ids) => query = query.filter(movies::Column::Id.is_in(ids.iter().copied())),
     }
     let models = query.all(db).await?;
 
@@ -297,6 +299,17 @@ pub async fn list(db: &DatabaseConnection) -> Result<Vec<Movie>, DbErr> {
 
 pub async fn find(db: &DatabaseConnection, id: i32) -> Result<Option<Movie>, DbErr> {
     Ok(load(db, Scope::Movie(id)).await?.pop())
+}
+
+/// Loads the movies with one of `ids` and their relations, by sort title
+/// (as [`list`] orders them). Ids with no row are skipped; an empty list
+/// loads nothing. One batched load however many ids, so a page of
+/// history rows embeds its movies without a load per row.
+pub async fn find_by_ids(db: &DatabaseConnection, ids: &[i32]) -> Result<Vec<Movie>, DbErr> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    load(db, Scope::Ids(ids)).await
 }
 
 /// One wanted item: a profile of a monitored movie that has no file, or has a
@@ -1541,5 +1554,34 @@ mod lifecycle_tests {
             refresh(&db, &provider, 999).await,
             Err(RefreshError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn find_by_ids_loads_only_the_asked_movies_with_profiles() {
+        let (db, _dir) = temp_db().await;
+        let root = root(&db).await;
+        let hd = profile(&db, "HD").await;
+        let alien = create(&db, new_movie(679, "Alien", root), &[hd], &[])
+            .await
+            .unwrap();
+        let matrix = create(&db, new_movie(603, "The Matrix", root), &[hd], &[])
+            .await
+            .unwrap();
+        create(&db, new_movie(680, "Pulp Fiction", root), &[hd], &[])
+            .await
+            .unwrap();
+
+        let found = find_by_ids(&db, &[matrix.model.id, 9999, alien.model.id])
+            .await
+            .unwrap();
+
+        // By sort title as `list` orders them, unknown ids skipped, and
+        // relations loaded (the primary profile is present).
+        assert_eq!(
+            found.iter().map(|m| m.model.id).collect::<Vec<_>>(),
+            vec![alien.model.id, matrix.model.id]
+        );
+        assert!(found.iter().all(|m| !m.profiles.is_empty()));
+        assert!(find_by_ids(&db, &[]).await.unwrap().is_empty());
     }
 }
