@@ -50,6 +50,15 @@ export function pickId(remembered: number | null, offered: readonly number[]): n
 	return offered[0] ?? null;
 }
 
+/** True when a query the add dialog needs failed to load, so Add stays disabled and the page must say why. */
+export function configsFailed(
+	kind: 'movie' | 'show',
+	rootFoldersFailed: boolean,
+	profilesFailed: boolean
+): boolean {
+	return rootFoldersFailed || (kind === 'movie' && profilesFailed);
+}
+
 /** A lookup result's year, from the release date when `year` is missing. */
 export function lookupYear(result: MovieLookup): number | null {
 	if (result.year != null) return result.year;

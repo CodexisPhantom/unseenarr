@@ -1,8 +1,13 @@
 import type { QueryClient, QueryKey } from '@tanstack/svelte-query';
+import { withBase } from './base-path.js';
 import { patchQueueProgress, type QueueItem } from './queue.js';
 import { session } from './session.svelte.js';
 
-export const EVENTS_URL = '/api/v1/events';
+/** The events URL, prefixed for sub-path hosting like the API and auth clients. */
+export function eventsUrl(): string {
+	return withBase('/api/v1/events');
+}
+
 export const INITIAL_BACKOFF_MS = 1_000;
 export const MAX_BACKOFF_MS = 30_000;
 
@@ -94,7 +99,7 @@ class Events {
 		if (!this.active || typeof EventSource === 'undefined') return;
 		this.closeSource();
 
-		const source = new EventSource(EVENTS_URL);
+		const source = new EventSource(eventsUrl());
 		this.source = source;
 
 		source.onopen = () => {
