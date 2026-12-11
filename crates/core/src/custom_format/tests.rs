@@ -651,3 +651,195 @@ fn validate_rejects_empty_name_and_invalid_regex_with_position() {
     )]);
     assert!(good_lookbehind.validate().is_ok());
 }
+
+#[test]
+fn validate_rejects_unknown_implementations_with_the_specification_index() {
+    let format = test_format(vec![
+        test_specification(
+            "ReleaseTitleSpecification",
+            true,
+            false,
+            fields(&[("value", string("x265"))]),
+        ),
+        test_specification(
+            "FutureSpecification",
+            false,
+            true,
+            fields(&[("value", number(1))]),
+        ),
+    ]);
+    let err = format.validate().unwrap_err();
+    assert_eq!(err.field, "specifications[1].implementation");
+    assert!(
+        err.message.contains("FutureSpecification"),
+        "expected the unknown type in: {}",
+        err.message
+    );
+
+    // A mistyped known type is unknown too (matching is exact).
+    let mistyped = test_format(vec![test_specification(
+        "ReleaseTitleSpecifications",
+        true,
+        false,
+        fields(&[("value", string("x265"))]),
+    )]);
+    let err = mistyped.validate().unwrap_err();
+    assert_eq!(err.field, "specifications[0].implementation");
+}
+
+#[test]
+fn validate_accepts_every_supported_implementation() {
+    let cases: Vec<Specification> = vec![
+        test_specification(
+            "ReleaseTitleSpecification",
+            true,
+            false,
+            fields(&[("value", string("x"))]),
+        ),
+        test_specification(
+            "ReleaseGroupSpecification",
+            true,
+            false,
+            fields(&[("value", string("x"))]),
+        ),
+        test_specification(
+            "EditionSpecification",
+            true,
+            false,
+            fields(&[("value", string("x"))]),
+        ),
+        test_specification(
+            "LanguageSpecification",
+            true,
+            false,
+            fields(&[("value", number(1))]),
+        ),
+        test_specification(
+            "SourceSpecification",
+            true,
+            false,
+            fields(&[("value", number(9))]),
+        ),
+        test_specification(
+            "ResolutionSpecification",
+            true,
+            false,
+            fields(&[("value", number(1080))]),
+        ),
+        test_specification(
+            "QualityModifierSpecification",
+            true,
+            false,
+            fields(&[("value", number(5))]),
+        ),
+        test_specification(
+            "SizeSpecification",
+            true,
+            false,
+            fields(&[("min", number(10)), ("max", number(20))]),
+        ),
+        test_specification(
+            "IndexerFlagSpecification",
+            true,
+            false,
+            fields(&[("value", number(1))]),
+        ),
+        test_specification(
+            "YearSpecification",
+            true,
+            false,
+            fields(&[("min", number(2000)), ("max", number(2010))]),
+        ),
+    ];
+    for specification in cases {
+        let format = test_format(vec![specification]);
+        assert!(
+            format.validate().is_ok(),
+            "{} should validate",
+            format.specifications[0].implementation
+        );
+    }
+}
+
+#[test]
+fn validate_rejects_empty_and_missing_regex_patterns() {
+    for fields in [
+        fields(&[("value", string("   "))]),
+        fields(&[("value", string(""))]),
+        Vec::new(),
+    ] {
+        let format = test_format(vec![test_specification(
+            "ReleaseGroupSpecification",
+            true,
+            false,
+            fields,
+        )]);
+        let err = format.validate().unwrap_err();
+        assert_eq!(err.field, "specifications[0].fields.value");
+    }
+}
+
+#[test]
+fn validate_rejects_size_ranges_that_cannot_match() {
+    let cases: Vec<Vec<Field>> = vec![
+        // min == max: the lower bound is exclusive, so no size matches.
+        fields(&[("min", number(10)), ("max", number(10))]),
+        fields(&[("min", number(20)), ("max", number(10))]),
+        // Missing max (0): no size is at most 0 and above min.
+        fields(&[("min", number(10))]),
+        fields(&[("min", number(0)), ("max", number(0))]),
+        Vec::new(),
+    ];
+    for fields in cases {
+        let format = test_format(vec![test_specification(
+            "SizeSpecification",
+            true,
+            false,
+            fields,
+        )]);
+        let err = format.validate().unwrap_err();
+        assert_eq!(err.field, "specifications[0].fields.max");
+    }
+
+    let satisfiable = test_format(vec![test_specification(
+        "SizeSpecification",
+        true,
+        false,
+        fields(&[("min", number(0)), ("max", number(20))]),
+    )]);
+    assert!(satisfiable.validate().is_ok());
+}
+
+#[test]
+fn validate_rejects_year_ranges_that_cannot_match() {
+    let cases: Vec<Vec<Field>> = vec![
+        fields(&[("min", number(2010)), ("max", number(2000))]),
+        // Missing max (0) with a real min.
+        fields(&[("min", number(2000))]),
+        // Both missing.
+        Vec::new(),
+    ];
+    for fields in cases {
+        let format = test_format(vec![test_specification(
+            "YearSpecification",
+            true,
+            false,
+            fields,
+        )]);
+        let err = format.validate().unwrap_err();
+        assert_eq!(err.field, "specifications[0].fields.max");
+    }
+
+    for fields in [
+        fields(&[("min", number(2000)), ("max", number(2000))]),
+        fields(&[("min", number(0)), ("max", number(2020))]),
+    ] {
+        let format = test_format(vec![test_specification(
+            "YearSpecification",
+            true,
+            false,
+            fields,
+        )]);
+        assert!(format.validate().is_ok());
+    }
+}
