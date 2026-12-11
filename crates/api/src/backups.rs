@@ -389,6 +389,13 @@ async fn restore(data_dir: &Path, dir: &Path, raw: &[u8]) -> io::Result<String> 
     if !is_file(&candidate).await {
         return Err(io::Error::other("the backup file is missing"));
     }
+    if let Ok(version) = db::file_schema_version(&candidate).await
+        && version > db::current_schema_version()
+    {
+        return Err(io::Error::other(
+            "the backup is from a newer schema version",
+        ));
+    }
     if !db::check_file(&candidate).await.is_ok_and(|ok| ok) {
         return Err(io::Error::other("the backup fails its integrity check"));
     }
@@ -625,6 +632,14 @@ pub async fn restore_backup(
     if !is_file(&dir.join(&id)).await {
         return Err(Problem::not_found());
     }
+    if let Ok(version) = db::file_schema_version(&dir.join(&id)).await
+        && version > db::current_schema_version()
+    {
+        return Err(Problem::validation(
+            "id",
+            "is from a newer Unseenarr schema version",
+        ));
+    }
     if !db::check_file(&dir.join(&id)).await.is_ok_and(|ok| ok) {
         return Err(Problem::validation(
             "id",
@@ -852,6 +867,54 @@ mod tests {
         apply_pending_restore(data).await.unwrap();
 
         assert!(!marker_path(&dir).exists());
+    }
+
+    #[tokio::test]
+    async fn a_newer_schema_backup_is_not_applied() {
+        use sea_orm::{ConnectionTrait, Statement};
+
+        let (db, dir) = db::testing::temp_db().await;
+        let data = dir.path();
+        let backups = data.join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        // A backup from a newer build: a recorded migration this build does
+        // not know. The copy carries the record inside itself.
+        db.execute_raw(Statement::from_string(
+            db.get_database_backend(),
+            "INSERT INTO seaql_migrations (version, applied_at) \
+             VALUES ('m9999_from_the_future', 0)",
+        ))
+        .await
+        .unwrap();
+        let id = "unseenarr-2026-11-30T12-34-56-123Z.db";
+        db::vacuum_into(&db, &backups.join(id)).await.unwrap();
+        std::fs::write(
+            marker_path(&backups),
+            serde_json::json!({ "id": id }).to_string(),
+        )
+        .unwrap();
+        db.close().await.unwrap();
+        let live = std::fs::read(data.join(DB_FILE)).unwrap();
+
+        apply_pending_restore(data).await.unwrap();
+
+        assert!(!marker_path(&backups).exists());
+        let failed = std::fs::read_dir(&backups)
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .any(|name| name.starts_with("restore-pending.failed-"));
+        assert!(failed);
+        // The live database is untouched and no safety copy was made.
+        assert_eq!(std::fs::read(data.join(DB_FILE)).unwrap(), live);
+        assert!(
+            !std::fs::read_dir(&backups)
+                .unwrap()
+                .flatten()
+                .any(|entry| entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("{DB_FILE}.before-restore-")))
+        );
     }
 
     #[tokio::test]
