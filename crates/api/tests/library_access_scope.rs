@@ -931,3 +931,117 @@ async fn scoped_escalation_and_library_deletion_cannot_widen_access() {
     assert_eq!(status, StatusCode::OK);
     assert!(movies.as_array().unwrap().is_empty(), "{movies}");
 }
+
+#[tokio::test]
+async fn scoped_roles_manage_holder_cannot_edit_server_wide_role_content() {
+    let app = App::new().await;
+    let (status, kids_lib) = app
+        .owner(
+            Method::POST,
+            "/api/v1/libraries",
+            Some(json!({ "name": "Kids" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{kids_lib}");
+    let kids_lib_id = kids_lib["id"].as_i64().unwrap() as i32;
+
+    // The editor holds roles:manage and library:read only for Kids, and
+    // queue:read for all libraries.
+    let editor_role = app
+        .create_role("Scoped Editor", &["roles:manage", "library:read"])
+        .await;
+    let all_reader_role = app.create_role("All Reader", &["queue:read"]).await;
+    let (_editor_id, editor_cookie) = app
+        .create_user(
+            "editor@example.com",
+            json!([
+                { "roleId": editor_role, "libraryIds": [kids_lib_id] },
+                { "roleId": all_reader_role, "libraryIds": null },
+            ]),
+        )
+        .await;
+    let victim_role = app.create_role("Victim", &["library:read"]).await;
+    let victim_path = format!("/api/v1/roles/{victim_role}");
+
+    // Creating a role with a Kids-only permission (or with roles:manage
+    // itself) is refused: role content applies server-wide.
+    for permissions in [["library:read"].as_slice(), ["roles:manage"].as_slice()] {
+        let (status, _, reply) = app
+            .send(
+                Method::POST,
+                "/api/v1/roles",
+                Some(&editor_cookie),
+                None,
+                Some(json!({ "name": "Nope", "permissions": permissions })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+        assert_eq!(reply["requiredPermission"], permissions[0]);
+    }
+
+    // A permission held for all libraries can be put in a role.
+    let (status, _, created) = app
+        .send(
+            Method::POST,
+            "/api/v1/roles",
+            Some(&editor_cookie),
+            None,
+            Some(json!({ "name": "Queue Readers", "permissions": ["queue:read"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let queue_path = format!("/api/v1/roles/{}", created["id"]);
+
+    // Editing that role to add a Kids-only permission is refused.
+    let (status, _, reply) = app
+        .send(
+            Method::PATCH,
+            &queue_path,
+            Some(&editor_cookie),
+            None,
+            Some(json!({ "permissions": ["queue:read", "library:read"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+
+    // Editing or deleting a role whose current content the editor holds only
+    // for Kids is refused, including stripping its permissions or renaming it.
+    for (method, body) in [
+        (Method::PATCH, Some(json!({ "permissions": [] }))),
+        (
+            Method::PATCH,
+            Some(json!({ "name": "Renamed", "permissions": ["library:read"] })),
+        ),
+        (Method::DELETE, None),
+    ] {
+        let (status, _, reply) = app
+            .send(method, &victim_path, Some(&editor_cookie), None, body)
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+        assert_eq!(reply["requiredPermission"], "library:read");
+    }
+
+    // The victim role is unchanged for its holders.
+    let (status, roles) = app.owner(Method::GET, "/api/v1/roles", None).await;
+    assert_eq!(status, StatusCode::OK, "{roles}");
+    let victim = roles
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|role| role["id"] == victim_role)
+        .expect("victim role still exists");
+    assert_eq!(victim["name"], "Victim");
+    assert_eq!(victim["permissions"], json!(["library:read"]));
+
+    // Deleting the role whose content the editor holds for all libraries works.
+    let (status, _, reply) = app
+        .send(
+            Method::DELETE,
+            &queue_path,
+            Some(&editor_cookie),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+}
