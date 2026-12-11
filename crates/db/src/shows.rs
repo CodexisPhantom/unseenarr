@@ -413,6 +413,56 @@ pub async fn episodes_of_download(
         .await
 }
 
+/// The episode ids the given downloads target, grouped by download id,
+/// each list by season then episode number (as [`episodes_of_download`]
+/// orders one download). Downloads with no episode links are absent from
+/// the map. Two queries however many downloads, so a page of history
+/// rows resolves all of its downloads at once instead of one query per
+/// download.
+pub async fn episode_ids_of_downloads(
+    db: &DatabaseConnection,
+    download_ids: &[i32],
+) -> Result<HashMap<i32, Vec<i32>>, DbErr> {
+    if download_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let links = download_episodes::Entity::find()
+        .filter(download_episodes::Column::DownloadId.is_in(download_ids.iter().copied()))
+        .all(db)
+        .await?;
+    if links.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let episode_ids: Vec<i32> = links
+        .iter()
+        .map(|link| link.episode_id)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    // Episodes arrive in season/episode order; rank each id by it, then
+    // order every download's list by that rank.
+    let rank: HashMap<i32, usize> = episodes_by_ids(db, &episode_ids)
+        .await?
+        .iter()
+        .enumerate()
+        .map(|(index, episode)| (episode.id, index))
+        .collect();
+    let mut grouped: HashMap<i32, Vec<i32>> = HashMap::new();
+    for link in links {
+        if rank.contains_key(&link.episode_id) {
+            grouped
+                .entry(link.download_id)
+                .or_default()
+                .push(link.episode_id);
+        }
+    }
+    for ids in grouped.values_mut() {
+        ids.sort_by_key(|id| rank.get(id).copied().unwrap_or(usize::MAX));
+        ids.dedup();
+    }
+    Ok(grouped)
+}
+
 /// A show with its seasons and episodes, as the metadata provider lists them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Metadata {
@@ -1463,6 +1513,41 @@ mod tests {
         let eps = episodes_of_download(&db, download.id).await.unwrap();
 
         assert_eq!(eps.iter().map(|e| e.id).collect::<Vec<_>>(), [ep]);
+    }
+
+    #[tokio::test]
+    async fn episode_ids_of_downloads_groups_and_orders_in_one_call() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let show_id = show(&db, Some(1), None, "alpha", root).await;
+        season(&db, show_id, 1, true).await;
+        season(&db, show_id, 2, true).await;
+        let e1 = episode(&db, show_id, 1, 1, true).await;
+        let e2 = episode(&db, show_id, 1, 2, true).await;
+        let e3 = episode(&db, show_id, 2, 1, true).await;
+        let pack = insert_download(&db, None, Some(show_id), "hash-pack")
+            .await
+            .unwrap();
+        // Links stored out of episode order on purpose.
+        link_download(&db, pack.id, e3).await;
+        link_download(&db, pack.id, e1).await;
+        link_download(&db, pack.id, e2).await;
+        let single = insert_download(&db, None, Some(show_id), "hash-single")
+            .await
+            .unwrap();
+        link_download(&db, single.id, e2).await;
+        let unlinked = insert_download(&db, None, Some(show_id), "hash-none")
+            .await
+            .unwrap();
+
+        let grouped = episode_ids_of_downloads(&db, &[pack.id, single.id, unlinked.id, 9999])
+            .await
+            .unwrap();
+
+        assert_eq!(grouped.get(&pack.id), Some(&vec![e1, e2, e3]));
+        assert_eq!(grouped.get(&single.id), Some(&vec![e2]));
+        assert!(!grouped.contains_key(&unlinked.id));
+        assert!(episode_ids_of_downloads(&db, &[]).await.unwrap().is_empty());
     }
 
     #[tokio::test]

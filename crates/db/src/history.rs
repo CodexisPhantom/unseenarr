@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, PaginatorTrait,
     QueryFilter, QueryOrder, Select, Set,
+    sea_query::{Expr, ExprTrait, Query},
 };
 
 use crate::entities::{history, movies, shows};
@@ -106,7 +107,9 @@ pub enum Kind {
 }
 
 /// Narrows a history listing. Every set field must match; `None` (and an
-/// empty list) does not narrow.
+/// empty list) does not narrow. All filtering (including the resolved
+/// episode, series and client-download filters below) happens in SQL, so
+/// a listing only reads the page it returns plus a `COUNT` of matches.
 #[derive(Debug, Default, Clone)]
 pub struct Filter {
     pub movie_id: Option<i32>,
@@ -117,7 +120,51 @@ pub struct Filter {
     /// to the stored event names).
     pub events: Vec<String>,
     pub kind: Kind,
+    /// Oldest first instead of newest first (`sortDirection=ascending`).
+    pub ascending: bool,
+    /// Rows whose resolved client download id matches: the payload's
+    /// `clientDownloadId`, else the `client_download_id` of the download
+    /// the payload names (the compat `downloadId`).
+    pub client_download_id: Option<String>,
+    /// Rows whose resolved episode id matches, in the Sonarr compat
+    /// handler's order: the payload's first `episodeIds` entry, else the
+    /// first episode (by season, then episode number) of the payload's
+    /// download. Show rows only.
+    pub episode_id: Option<i32>,
+    /// Rows whose resolved series id is in this list (the Sonarr compat
+    /// `seriesIds`), resolved as the payload's `showId`, else the show of
+    /// the resolved episode, else the payload download's show. Show rows
+    /// only; an empty list does not narrow.
+    pub series_ids: Vec<i32>,
 }
+
+/// SQL for a show history row's resolved episode id (see
+/// [`Filter::episode_id`]). `data` names the outer `history` row; no
+/// table joined here has a column of that name.
+const RESOLVED_EPISODE_SQL: &str = "COALESCE(json_extract(data, '$.episodeIds[0]'), \
+    (SELECT episodes.id FROM download_episodes \
+    JOIN episodes ON episodes.id = download_episodes.episode_id \
+    WHERE download_episodes.download_id = json_extract(data, '$.downloadId') \
+    ORDER BY episodes.season_number, episodes.episode_number, episodes.id LIMIT 1))";
+
+/// SQL for a show history row's resolved series id (see
+/// [`Filter::series_ids`]), with the same precedence the Sonarr compat
+/// handler resolves in memory.
+fn resolved_series_sql() -> String {
+    format!(
+        "COALESCE(json_extract(data, '$.showId'), \
+        (SELECT episodes.show_id FROM episodes WHERE episodes.id = {RESOLVED_EPISODE_SQL}), \
+        (SELECT downloads.show_id FROM downloads \
+        WHERE downloads.id = json_extract(data, '$.downloadId')))"
+    )
+}
+
+/// SQL for a history row's resolved client download id (see
+/// [`Filter::client_download_id`]).
+const RESOLVED_CLIENT_DOWNLOAD_SQL: &str = "COALESCE(\
+    NULLIF(json_extract(data, '$.clientDownloadId'), ''), \
+    (SELECT downloads.client_download_id FROM downloads \
+    WHERE downloads.id = json_extract(data, '$.downloadId')))";
 
 impl Filter {
     fn apply(&self, mut query: Select<history::Entity>) -> Select<history::Entity> {
@@ -139,6 +186,17 @@ impl Filter {
             Kind::Movies => query.filter(history::Column::MovieId.is_not_null()),
             Kind::Shows => query.filter(history::Column::MovieId.is_null()),
         };
+        if let Some(episode_id) = self.episode_id {
+            query = query.filter(Expr::cust(RESOLVED_EPISODE_SQL).eq(episode_id));
+        }
+        if !self.series_ids.is_empty() {
+            query = query
+                .filter(Expr::cust(resolved_series_sql()).is_in(self.series_ids.iter().copied()));
+        }
+        if let Some(client_download_id) = &self.client_download_id {
+            query = query
+                .filter(Expr::cust(RESOLVED_CLIENT_DOWNLOAD_SQL).eq(client_download_id.clone()));
+        }
         query
     }
 }
@@ -156,11 +214,18 @@ pub struct Entry {
     pub show_title: Option<String>,
 }
 
-/// One page of matching rows, newest first, and the number of matches.
-/// `page` starts at 1. When `allowed_root_folders` is set, only rows of
-/// movies in those folders are visible; rows without a movie (TV events,
-/// and events whose movie was deleted) stay hidden from a scoped caller,
-/// so a scoped account cannot probe other libraries. `None` sees all.
+/// One page of matching rows and the number of matches: newest first,
+/// or oldest first when [`Filter::ascending`] is set. `page` starts at 1
+/// and `page_size` must be at least 1. The total comes from a `COUNT`
+/// of the same filtered query, so paging never reads rows outside the
+/// page. When `allowed_root_folders` is set, only rows of the caller's
+/// libraries are visible: movie rows by their movie's folder, show rows
+/// by their resolved series' folder (see [`Filter::series_ids`]). Rows
+/// without a movie stay hidden from a scoped movie or mixed listing as
+/// before, and a show row whose series cannot be resolved (payload,
+/// episode and download all silent) stays hidden from a scoped show
+/// listing, so a scoped account cannot probe other libraries. `None`
+/// sees all.
 pub async fn list_page(
     db: &DatabaseConnection,
     filter: &Filter,
@@ -168,32 +233,39 @@ pub async fn list_page(
     page: u64,
     page_size: u64,
 ) -> Result<(Vec<Entry>, u64), DbErr> {
-    let allowed_movie_ids = match allowed_root_folders {
-        None => None,
-        Some(allowed) if allowed.is_empty() => return Ok((Vec::new(), 0)),
-        Some(allowed) => {
-            let folders: Vec<i32> = allowed.iter().copied().collect();
-            let rows = movies::Entity::find()
-                .filter(movies::Column::RootFolderId.is_in(folders))
-                .all(db)
-                .await?;
-            Some(rows.into_iter().map(|movie| movie.id).collect::<Vec<i32>>())
-        }
-    };
+    if let Some(allowed) = allowed_root_folders
+        && allowed.is_empty()
+    {
+        return Ok((Vec::new(), 0));
+    }
 
     let mut query = filter.apply(history::Entity::find());
-    // Show rows have no movie to scope by folder; a caller listing only
-    // shows filters by show itself (the Sonarr compat handler), so the
-    // folder restriction applies to movie and mixed listings only.
-    if filter.kind != Kind::Shows
-        && let Some(movie_ids) = &allowed_movie_ids
-    {
-        if movie_ids.is_empty() {
-            return Ok((Vec::new(), 0));
-        }
-        query = query.filter(history::Column::MovieId.is_in(movie_ids.iter().copied()));
+    if let Some(allowed) = allowed_root_folders {
+        let folders: Vec<i32> = allowed.iter().copied().collect();
+        query = match filter.kind {
+            Kind::Shows => {
+                let mut shows_in_folders = Query::select();
+                shows_in_folders
+                    .column(shows::Column::Id)
+                    .from(shows::Entity)
+                    .and_where(shows::Column::RootFolderId.is_in(folders));
+                query.filter(Expr::cust(resolved_series_sql()).in_subquery(shows_in_folders))
+            }
+            Kind::All | Kind::Movies => {
+                let mut movies_in_folders = Query::select();
+                movies_in_folders
+                    .column(movies::Column::Id)
+                    .from(movies::Entity)
+                    .and_where(movies::Column::RootFolderId.is_in(folders));
+                query.filter(history::Column::MovieId.in_subquery(movies_in_folders))
+            }
+        };
     }
-    let query = query.order_by_desc(history::Column::Id);
+    let query = if filter.ascending {
+        query.order_by_asc(history::Column::Id)
+    } else {
+        query.order_by_desc(history::Column::Id)
+    };
     let paginator = query.paginate(db, page_size);
     let total = paginator.num_items().await?;
     let rows = paginator.fetch_page(page.saturating_sub(1)).await?;
@@ -343,28 +415,56 @@ mod tests {
         (movie.model.id, folder.id)
     }
 
-    async fn seed_show(db: &DatabaseConnection) -> i32 {
+    async fn seed_show(
+        db: &DatabaseConnection,
+        path: &str,
+        tvdb_id: i32,
+        title: &str,
+    ) -> (i32, i32) {
         let folder = root_folders::ActiveModel {
-            path: Set("/shows".into()),
+            path: Set(path.into()),
             created_at: Set(crate::now()),
             ..Default::default()
         }
         .insert(db)
         .await
         .unwrap();
-        shows::ActiveModel {
-            tvdb_id: Set(Some(78804)),
+        let show = shows::ActiveModel {
+            tvdb_id: Set(Some(tvdb_id)),
             tmdb_id: Set(None),
             metadata_provider: Set("tvdb".into()),
-            title: Set("Example Show".into()),
-            sort_title: Set("example show".into()),
+            title: Set(title.into()),
+            sort_title: Set(title.to_lowercase()),
             year: Set(2026),
             status: Set("continuing".into()),
             series_type: Set("standard".into()),
             root_folder_id: Set(folder.id),
-            folder_name: Set("Example Show".into()),
+            folder_name: Set(title.into()),
             monitored: Set(true),
             monitor_new_items: Set("all".into()),
+            added_at: Set(crate::now()),
+            updated_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        (show.id, folder.id)
+    }
+
+    async fn seed_episode(
+        db: &DatabaseConnection,
+        show_id: i32,
+        season_number: i32,
+        episode_number: i32,
+    ) -> i32 {
+        use crate::entities::episodes;
+        episodes::ActiveModel {
+            show_id: Set(show_id),
+            season_number: Set(season_number),
+            episode_number: Set(episode_number),
+            title: Set(format!("Episode {episode_number}")),
+            monitored: Set(true),
             added_at: Set(crate::now()),
             updated_at: Set(crate::now()),
             ..Default::default()
@@ -447,7 +547,7 @@ mod tests {
         let (db, _dir) = temp_db().await;
         let (first, first_folder) = seed_movie(&db, 603, "/movies", "The Matrix").await;
         let (second, _) = seed_movie(&db, 604, "/movies2", "Other Movie").await;
-        let show_id = seed_show(&db).await;
+        let (show_id, show_folder) = seed_show(&db, "/shows", 78804, "Example Show").await;
 
         record_grabbed(&db, first, "{}".into()).await.unwrap();
         record_grabbed(&db, second, "{}".into()).await.unwrap();
@@ -488,12 +588,20 @@ mod tests {
         );
 
         // Kind and list filters (the compat history listings): show rows
-        // are not folder-scoped by movie, and the event list narrows.
+        // are scoped by their resolved series' folder, and the event list
+        // narrows. The show lives in another folder than the movie's, so
+        // the movie folder sees no show rows.
         let shows = Filter {
             kind: Kind::Shows,
             ..Default::default()
         };
         let (rows, total) = list_page(&db, &shows, Some(&allowed), 1, 50).await.unwrap();
+        assert_eq!(total, 0);
+        assert!(rows.is_empty());
+        let show_allowed: BTreeSet<i32> = [show_folder].into_iter().collect();
+        let (rows, total) = list_page(&db, &shows, Some(&show_allowed), 1, 50)
+            .await
+            .unwrap();
         assert_eq!(total, 1);
         assert_eq!(rows[0].entry.event, "failed");
         let movies = Filter {
@@ -509,5 +617,246 @@ mod tests {
         let (rows, total) = list_page(&db, &by_ids, None, 1, 50).await.unwrap();
         assert_eq!(total, 1);
         assert_eq!(rows[0].entry.movie_id, Some(second));
+    }
+
+    #[tokio::test]
+    async fn resolved_filters_match_in_sql_and_page_in_both_directions() {
+        use crate::downloads::{NewDownload, NewShowDownload, create, create_for_show};
+        use crate::entities::seasons;
+
+        let (db, _dir) = temp_db().await;
+        let (movie, _) = seed_movie(&db, 603, "/movies", "The Matrix").await;
+        let (show_a, folder_a) = seed_show(&db, "/shows-a", 78804, "Show A").await;
+        let (show_b, folder_b) = seed_show(&db, "/shows-b", 78805, "Show B").await;
+        for show_id in [show_a, show_b] {
+            seasons::ActiveModel {
+                show_id: Set(show_id),
+                season_number: Set(1),
+                monitored: Set(true),
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+        }
+        let ep_a1 = seed_episode(&db, show_a, 1, 1).await;
+        let ep_a2 = seed_episode(&db, show_a, 1, 2).await;
+        let ep_b1 = seed_episode(&db, show_b, 1, 1).await;
+        // Links are stored out of episode order on purpose: the first
+        // episode of a download is its earliest by season and number.
+        let download_a = create_for_show(
+            &db,
+            NewShowDownload {
+                show_id: show_a,
+                episode_ids: vec![ep_a2, ep_a1],
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "hash-a".into(),
+                release_title: "Show.A.S01.1080p".into(),
+                quality_id: 3,
+                custom_format_score: 0,
+                size: 1_000,
+                state: "downloading".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let download_b = create_for_show(
+            &db,
+            NewShowDownload {
+                show_id: show_b,
+                episode_ids: vec![ep_b1],
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "hash-b".into(),
+                release_title: "Show.B.S01.1080p".into(),
+                quality_id: 3,
+                custom_format_score: 0,
+                size: 1_000,
+                state: "downloading".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        // No showId and no episodeIds: both resolve through the download.
+        let grabbed = record_grabbed_show(&db, format!("{{\"downloadId\":{}}}", download_a.id))
+            .await
+            .unwrap();
+        // The series resolves through the payload episode.
+        let imported = record_imported_show(&db, format!("{{\"episodeIds\":[{ep_a2}]}}"))
+            .await
+            .unwrap();
+        // Every source present; the payload client id wins over the
+        // download row's.
+        let failed_b = record_failed_show(
+            &db,
+            format!(
+                "{{\"showId\":{show_b},\"episodeIds\":[{ep_b1}],\"downloadId\":{},\"clientDownloadId\":\"payload-b\"}}",
+                download_b.id
+            ),
+        )
+        .await
+        .unwrap();
+        let unresolved = record_grabbed_show(&db, "{}".into()).await.unwrap();
+        // The payload showId wins over the download's show.
+        let payload_wins = record_failed_show(
+            &db,
+            format!("{{\"showId\":{show_b},\"downloadId\":{}}}", download_a.id),
+        )
+        .await
+        .unwrap();
+
+        let shows_only = |extra: Filter| Filter {
+            kind: Kind::Shows,
+            ..extra
+        };
+        let ids_of = |rows: &[Entry]| rows.iter().map(|row| row.entry.id).collect::<Vec<i32>>();
+
+        // Both directions page in SQL with a correct total.
+        let ascending = Filter {
+            ascending: true,
+            ..shows_only(Filter::default())
+        };
+        let (page, total) = list_page(&db, &ascending, None, 1, 2).await.unwrap();
+        assert_eq!(total, 5);
+        assert_eq!(ids_of(&page), vec![grabbed.id, imported.id]);
+        let (page, total) = list_page(&db, &ascending, None, 3, 2).await.unwrap();
+        assert_eq!(total, 5);
+        assert_eq!(ids_of(&page), vec![payload_wins.id]);
+        let descending = shows_only(Filter::default());
+        let (page, _) = list_page(&db, &descending, None, 3, 2).await.unwrap();
+        assert_eq!(ids_of(&page), vec![grabbed.id]);
+
+        // Series filter, by each resolution source and by precedence.
+        for (series_ids, want) in [
+            (vec![show_a], vec![imported.id, grabbed.id]),
+            (vec![show_b], vec![payload_wins.id, failed_b.id]),
+            (
+                vec![show_a, show_b],
+                vec![payload_wins.id, failed_b.id, imported.id, grabbed.id],
+            ),
+        ] {
+            let filter = Filter {
+                series_ids,
+                ..descending.clone()
+            };
+            let (rows, total) = list_page(&db, &filter, None, 1, 50).await.unwrap();
+            assert_eq!(ids_of(&rows), want);
+            assert_eq!(total, u64::try_from(want.len()).unwrap());
+        }
+
+        // Episode filter: payload first, else the download's first episode.
+        for (episode_id, want) in [
+            (ep_a1, vec![payload_wins.id, grabbed.id]),
+            (ep_a2, vec![imported.id]),
+            (ep_b1, vec![failed_b.id]),
+        ] {
+            let filter = Filter {
+                episode_id: Some(episode_id),
+                ..descending.clone()
+            };
+            let (rows, total) = list_page(&db, &filter, None, 1, 50).await.unwrap();
+            assert_eq!(ids_of(&rows), want);
+            assert_eq!(total, u64::try_from(want.len()).unwrap());
+        }
+
+        // Client download filter: payload id, else the download row's.
+        for (client_download_id, want) in [
+            ("hash-a", vec![payload_wins.id, grabbed.id]),
+            ("payload-b", vec![failed_b.id]),
+            ("hash-b", vec![]),
+        ] {
+            let filter = Filter {
+                client_download_id: Some(client_download_id.to_owned()),
+                ..descending.clone()
+            };
+            let (rows, total) = list_page(&db, &filter, None, 1, 50).await.unwrap();
+            assert_eq!(ids_of(&rows), want);
+            assert_eq!(total, u64::try_from(want.len()).unwrap());
+        }
+
+        // Scoped to folder A: only resolved-A rows, however they resolved.
+        // The payload-wins row stays out despite its folder-A download,
+        // and the unresolved row stays out entirely.
+        let allowed_a: BTreeSet<i32> = [folder_a].into_iter().collect();
+        let (rows, total) = list_page(&db, &descending, Some(&allowed_a), 1, 1)
+            .await
+            .unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(ids_of(&rows), vec![imported.id]);
+        let (rows, _) = list_page(&db, &descending, Some(&allowed_a), 2, 1)
+            .await
+            .unwrap();
+        assert_eq!(ids_of(&rows), vec![grabbed.id]);
+        let allowed_b: BTreeSet<i32> = [folder_b].into_iter().collect();
+        let scoped_series = Filter {
+            series_ids: vec![show_a],
+            ..descending.clone()
+        };
+        assert_eq!(
+            list_page(&db, &scoped_series, Some(&allowed_b), 1, 50)
+                .await
+                .unwrap()
+                .1,
+            0
+        );
+        let scoped_episode = Filter {
+            episode_id: Some(ep_a1),
+            ..descending.clone()
+        };
+        let (rows, total) = list_page(&db, &scoped_episode, Some(&allowed_a), 1, 50)
+            .await
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(ids_of(&rows), vec![grabbed.id]);
+        assert_eq!(unresolved.event, "grabbed");
+
+        // Movie rows resolve the client download id the same way.
+        let movie_download = create(
+            &db,
+            NewDownload {
+                movie_id: movie,
+                movie_profile_id: None,
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "hash-movie".into(),
+                release_title: "The.Matrix.1080p".into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 1_000,
+                state: "downloading".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let via_download = record_grabbed(
+            &db,
+            movie,
+            format!("{{\"downloadId\":{}}}", movie_download.id),
+        )
+        .await
+        .unwrap();
+        let via_payload =
+            record_imported(&db, movie, "{\"clientDownloadId\":\"hash-movie\"}".into())
+                .await
+                .unwrap();
+        record_failed(
+            &db,
+            movie,
+            format!(
+                "{{\"downloadId\":{},\"clientDownloadId\":\"other\"}}",
+                movie_download.id
+            ),
+        )
+        .await
+        .unwrap();
+        let by_client = Filter {
+            kind: Kind::Movies,
+            client_download_id: Some("hash-movie".into()),
+            ..Default::default()
+        };
+        let (rows, total) = list_page(&db, &by_client, None, 1, 50).await.unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(ids_of(&rows), vec![via_payload.id, via_download.id]);
     }
 }

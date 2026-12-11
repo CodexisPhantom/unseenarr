@@ -177,6 +177,23 @@ pub async fn find(db: &DatabaseConnection, id: i32) -> Result<Option<downloads::
     downloads::Entity::find_by_id(id).one(db).await
 }
 
+/// Loads the downloads with one of `ids`, in no particular order. Ids with
+/// no row are skipped; an empty list loads nothing. One query however
+/// many ids, so a page of history rows enriches its downloads in bulk
+/// instead of one query per row.
+pub async fn find_by_ids(
+    db: &DatabaseConnection,
+    ids: &[i32],
+) -> Result<Vec<downloads::Model>, DbErr> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    downloads::Entity::find()
+        .filter(downloads::Column::Id.is_in(ids.iter().copied()))
+        .all(db)
+        .await
+}
+
 /// Every non-final download, newest grabbed first, with its movie or show
 /// and client.
 pub async fn list_active(db: &DatabaseConnection) -> Result<Vec<QueuedDownload>, DbErr> {
@@ -1037,6 +1054,38 @@ mod tests {
             1,
             "the import failure adds no second entry"
         );
+    }
+
+    #[tokio::test]
+    async fn find_by_ids_loads_only_the_asked_downloads() {
+        let (db, _dir) = temp_db().await;
+        let movie_id = seed_movie(&db).await;
+        let new_download = |client_id: &str| NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: client_id.into(),
+            release_title: client_id.into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 1_000,
+            state: "downloading".into(),
+        };
+        let first = create(&db, new_download("hash-first")).await.unwrap();
+        let second = create(&db, new_download("hash-second")).await.unwrap();
+        create(&db, new_download("hash-other")).await.unwrap();
+
+        let mut ids: Vec<i32> = find_by_ids(&db, &[second.id, 9999, first.id])
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.id)
+            .collect();
+        ids.sort_unstable();
+
+        assert_eq!(ids, vec![first.id, second.id]);
+        assert!(find_by_ids(&db, &[]).await.unwrap().is_empty());
     }
 
     #[tokio::test]
