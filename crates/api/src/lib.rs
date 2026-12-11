@@ -543,6 +543,8 @@ pub fn routes() -> ApiRouter {
         )
         .require(Permission::ImportRun, routes!(library::scan))
         .require(Permission::ImportRun, routes!(library::adopt))
+        .require(Permission::ImportRun, routes!(library::scan_shows))
+        .require(Permission::ImportRun, routes!(library::adopt_shows))
         .require(Permission::ImportRun, routes!(library::rescan))
         .require(
             Permission::ImportRun,

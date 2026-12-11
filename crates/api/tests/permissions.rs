@@ -487,6 +487,16 @@ fn app_router_passes_route_coverage() {
             profiles(Method::POST, "/api/v1/library/adopt", Permission::ImportRun),
             profiles(
                 Method::POST,
+                "/api/v1/library/shows/scan",
+                Permission::ImportRun
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/library/shows/adopt",
+                Permission::ImportRun
+            ),
+            profiles(
+                Method::POST,
                 "/api/v1/library/rescan",
                 Permission::ImportRun
             ),

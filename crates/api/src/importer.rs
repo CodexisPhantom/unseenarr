@@ -1071,15 +1071,7 @@ pub(crate) async fn import_with(
 /// The season a folder name says (`Season 1`, `Specials`), for a file whose
 /// own name carries no season.
 fn folder_season(name: &str) -> Option<i32> {
-    let lower = name.trim().to_lowercase();
-    if lower == "specials" {
-        return Some(0);
-    }
-    let rest = lower
-        .strip_prefix("season")?
-        .trim_start_matches([' ', '-', '_', '.']);
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok()
+    unseenarr_core::library::folder_season_number(name)
 }
 
 /// Every non-sample video file of a completed download, sorted by path.

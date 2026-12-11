@@ -603,6 +603,19 @@ async fn scoped_user_cannot_see_or_mutate_items_of_another_library() {
             Some(json!({ "rootFolderId": adult_rf_id })),
         ),
         (
+            Method::POST,
+            "/api/v1/library/shows/scan".to_owned(),
+            Some(json!({ "rootFolderId": adult_rf_id })),
+        ),
+        (
+            Method::POST,
+            "/api/v1/library/shows/adopt".to_owned(),
+            Some(json!({
+                "rootFolderId": adult_rf_id,
+                "shows": [],
+            })),
+        ),
+        (
             Method::GET,
             format!("/api/v1/collections/{}", col_adult.id),
             None,

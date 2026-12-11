@@ -5,13 +5,13 @@ use sea_orm::{
     QueryFilter, QueryOrder, QuerySelect, Set, SqlErr,
 };
 
-use crate::entities::{movies, root_folders};
+use crate::entities::{movies, root_folders, shows};
 
 #[derive(Debug)]
 pub enum RootFolderError {
     NotFound,
     PathTaken,
-    /// A movie lives in the root folder.
+    /// A movie or show lives in the root folder.
     InUse,
     Db(DbErr),
 }
@@ -78,13 +78,17 @@ pub async fn set_library(
     Ok(active.update(db).await?)
 }
 
-/// Deletes a root folder that no movie uses.
+/// Deletes a root folder that no movie or show uses.
 pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<(), RootFolderError> {
     let used = movies::Entity::find()
         .filter(movies::Column::RootFolderId.eq(id))
         .count(db)
         .await?;
-    if used > 0 {
+    let shows_used = shows::Entity::find()
+        .filter(shows::Column::RootFolderId.eq(id))
+        .count(db)
+        .await?;
+    if used > 0 || shows_used > 0 {
         return Err(RootFolderError::InUse);
     }
     if root_folders::Entity::delete_by_id(id)
@@ -96,6 +100,17 @@ pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<(), RootFolderEr
         return Err(RootFolderError::NotFound);
     }
     Ok(())
+}
+
+/// The folder names of the shows in a root folder.
+pub async fn show_folder_names(db: &DatabaseConnection, id: i32) -> Result<Vec<String>, DbErr> {
+    shows::Entity::find()
+        .select_only()
+        .column(shows::Column::FolderName)
+        .filter(shows::Column::RootFolderId.eq(id))
+        .into_tuple()
+        .all(db)
+        .await
 }
 
 /// The folder names of the movies in a root folder.

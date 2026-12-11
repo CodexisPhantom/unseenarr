@@ -3358,6 +3358,140 @@
         "x-permission": "import:run"
       }
     },
+    "/api/v1/library/shows/adopt": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Adopts the confirmed show folders: each becomes a show that keeps its\nfolder name, its `Season N` layout and its file names. Every video\nfile matched to episodes is stored with its links; a file that\nmatches none is counted as unmatched and not stored. Nothing on disk\nis moved, renamed or deleted. A folder that cannot be adopted is\nreported and the others still are.",
+        "operationId": "adopt_shows",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ShowAdoptRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "What was adopted and what was not",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShowAdoptResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No metadata provider key is set (`provider_not_configured`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "import:run"
+      }
+    },
+    "/api/v1/library/shows/scan": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Lists the folders of a root folder that no show uses, with a proposed\nprovider match for each and, for a match, the episodes every video\nfile covers. Adoption never moves, renames or deletes anything, so a\nSonarr library stays byte-identical (docs/09-filesystem.md, \"Adopting\na Sonarr library\").",
+        "operationId": "scan_shows",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScanRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The folders no show uses",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShowScanResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No metadata provider key is set (`provider_not_configured`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "No such root folder, or it cannot be read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Every configured metadata provider failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "import:run"
+      }
+    },
     "/api/v1/logs": {
       "get": {
         "tags": [
@@ -4968,8 +5102,8 @@
             }
           }
         },
-        "x-owner-only": true,
-        "x-permission": "authenticated"
+        "x-permission": "authenticated",
+        "x-owner-only": true
       }
     },
     "/api/v1/permissions": {
@@ -6095,7 +6229,7 @@
         "tags": [
           "root-folders"
         ],
-        "summary": "Deletes a root folder that no movie uses. The folder on disk stays.",
+        "summary": "Deletes a root folder that no movie or show uses. The folder on disk stays.",
         "operationId": "delete_root_folder",
         "parameters": [
           {
@@ -6134,7 +6268,7 @@
             }
           },
           "409": {
-            "description": "A movie lives in the root folder",
+            "description": "A movie or show lives in the root folder",
             "content": {
               "application/json": {
                 "schema": {
@@ -9087,6 +9221,34 @@
           "movieId": {
             "type": "integer",
             "format": "int32"
+          }
+        }
+      },
+      "AdoptedShow": {
+        "type": "object",
+        "required": [
+          "folderName",
+          "showId",
+          "fileCount",
+          "unmatchedFileCount"
+        ],
+        "properties": {
+          "fileCount": {
+            "type": "integer",
+            "description": "Files matched to episodes and stored.",
+            "minimum": 0
+          },
+          "folderName": {
+            "type": "string"
+          },
+          "showId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "unmatchedFileCount": {
+            "type": "integer",
+            "description": "Video files that matched no episode; listed, not stored.",
+            "minimum": 0
           }
         }
       },
@@ -13618,7 +13780,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Sub-folders on disk that no movie uses, sorted."
+            "description": "Sub-folders on disk that no movie or show uses, sorted."
           }
         }
       },
@@ -14045,6 +14207,86 @@
           }
         }
       },
+      "ShowAdoptItem": {
+        "type": "object",
+        "required": [
+          "folderName"
+        ],
+        "properties": {
+          "folderName": {
+            "type": "string",
+            "description": "A sub-folder of the root folder."
+          },
+          "tmdbId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "TMDB id of the show; used when both ids are given."
+          },
+          "tvdbId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "TVDB id of the show, for scanners that know no TMDB id."
+          }
+        }
+      },
+      "ShowAdoptRequest": {
+        "type": "object",
+        "required": [
+          "rootFolderId",
+          "shows"
+        ],
+        "properties": {
+          "monitorNewItems": {
+            "type": "string",
+            "description": "`all` or `none`: how episodes that air later are monitored."
+          },
+          "monitorOption": {
+            "type": "string",
+            "description": "`all`, `future`, `missing` or `none`, as on the show add form.\n`missing` does not monitor episodes that have a file."
+          },
+          "monitored": {
+            "type": "boolean"
+          },
+          "rootFolderId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "shows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ShowAdoptItem"
+            }
+          }
+        }
+      },
+      "ShowAdoptResult": {
+        "type": "object",
+        "required": [
+          "adopted",
+          "failed"
+        ],
+        "properties": {
+          "adopted": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AdoptedShow"
+            }
+          },
+          "failed": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AdoptFailure"
+            },
+            "description": "Folders that were not adopted. The others are adopted anyway."
+          }
+        }
+      },
       "ShowLookup": {
         "type": "object",
         "required": [
@@ -14128,6 +14370,146 @@
             ]
           }
         }
+      },
+      "ShowScanEpisode": {
+        "type": "object",
+        "description": "One episode a scanned show file covers.",
+        "required": [
+          "seasonNumber",
+          "episodeNumber"
+        ],
+        "properties": {
+          "episodeNumber": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "seasonNumber": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
+      "ShowScanFile": {
+        "type": "object",
+        "description": "A video file of a show folder, with the episodes its name covers.",
+        "required": [
+          "relativePath",
+          "size",
+          "episodes"
+        ],
+        "properties": {
+          "episodes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ShowScanEpisode"
+            },
+            "description": "The episodes the file covers; empty when none matches, in which\ncase adoption lists the file as unmatched and does not store it."
+          },
+          "relativePath": {
+            "type": "string",
+            "description": "Relative to the show folder."
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "ShowScanFolder": {
+        "type": "object",
+        "required": [
+          "folderName",
+          "title",
+          "status",
+          "seasonFolder",
+          "files"
+        ],
+        "properties": {
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ShowScanFile"
+            },
+            "description": "Video files, the largest first, each with its episodes."
+          },
+          "folderName": {
+            "type": "string"
+          },
+          "matchTitle": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "matchYear": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "posterPath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seasonFolder": {
+            "type": "boolean",
+            "description": "True when a video file sits in a `Season N` or `Specials` folder."
+          },
+          "status": {
+            "$ref": "#/components/schemas/ShowScanStatus"
+          },
+          "title": {
+            "type": "string",
+            "description": "What the folder name says."
+          },
+          "tmdbId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "tvdbId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          }
+        }
+      },
+      "ShowScanResult": {
+        "type": "object",
+        "required": [
+          "folders"
+        ],
+        "properties": {
+          "folders": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ShowScanFolder"
+            }
+          }
+        }
+      },
+      "ShowScanStatus": {
+        "type": "string",
+        "enum": [
+          "matched",
+          "unmatched",
+          "duplicate",
+          "noVideo"
+        ]
       },
       "SourceOrder": {
         "type": "object",

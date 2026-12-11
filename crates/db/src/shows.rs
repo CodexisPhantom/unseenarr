@@ -215,6 +215,16 @@ pub async fn set_episodes_monitored(
     ids: &[i32],
     monitored: bool,
 ) -> Result<(), DbErr> {
+    set_episodes_monitored_in(db, ids, monitored).await
+}
+
+/// `set_episodes_monitored` on an existing connection, so callers can run
+/// it inside a larger transaction. The caller commits or rolls back.
+async fn set_episodes_monitored_in<C: ConnectionTrait>(
+    db: &C,
+    ids: &[i32],
+    monitored: bool,
+) -> Result<(), DbErr> {
     if ids.is_empty() {
         return Ok(());
     }
@@ -333,6 +343,19 @@ pub struct NewEpisodeFile {
     pub release_group: Option<String>,
     pub scene_name: Option<String>,
     pub episode_ids: Vec<i32>,
+}
+
+/// One file of a show being adopted with its existing files on disk: the
+/// path is relative to the show folder, and `episodes` holds the
+/// `(season, episode)` pairs it covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptedEpisodeFile {
+    pub relative_path: String,
+    pub size: i64,
+    pub quality_id: i32,
+    pub release_group: Option<String>,
+    pub scene_name: Option<String>,
+    pub episodes: Vec<(i32, i32)>,
 }
 
 /// Records one imported episode file and the episodes it covers, in one
@@ -694,30 +717,112 @@ pub async fn create_with_season_flags(
     new: NewShow,
     season_flags: &[(i32, bool)],
 ) -> Result<shows::Model, ShowError> {
-    let flag_overrides: HashMap<i32, bool> = season_flags.iter().copied().collect();
-    if new.metadata.tmdb_id != 0 && find_by_tmdb_id(db, new.metadata.tmdb_id).await?.is_some() {
+    check_can_create(db, &new.metadata).await?;
+    let txn = db.begin().await?;
+    let (show, _) = insert_show(&txn, new, season_flags, true).await?;
+    txn.commit().await?;
+    Ok(show)
+}
+
+/// Adds a show with its existing episode files in one transaction, as
+/// library adoption does: the show row, its seasons and episodes, the
+/// files and their episode links are stored together or not at all.
+/// `season_folder` is the value read from disk (docs/09-filesystem.md).
+/// A file that covers an episode the metadata does not list fails the
+/// whole create. With `monitor_option` `missing`, the episodes a file
+/// covers are unmonitored in the same transaction (they are not missing
+/// any more), so a failure there rolls the whole create back too.
+pub async fn create_with_episode_files(
+    db: &DatabaseConnection,
+    new: NewShow,
+    season_folder: bool,
+    files: &[AdoptedEpisodeFile],
+) -> Result<shows::Model, ShowError> {
+    check_can_create(db, &new.metadata).await?;
+    let unmonitor_covered = new.monitor_option == "missing";
+    let txn = db.begin().await?;
+    let (show, episode_ids) = insert_show(&txn, new, &[], season_folder).await?;
+    for file in files {
+        let stored = episode_files::ActiveModel {
+            show_id: Set(show.id),
+            relative_path: Set(file.relative_path.clone()),
+            size: Set(file.size),
+            quality_id: Set(file.quality_id),
+            release_group: Set(file.release_group.clone()),
+            scene_name: Set(file.scene_name.clone()),
+            added_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(&txn)
+        .await?;
+        let mut seen = std::collections::HashSet::new();
+        for key in &file.episodes {
+            if !seen.insert(*key) {
+                continue;
+            }
+            let episode_id = episode_ids.get(key).ok_or_else(|| {
+                ShowError::Db(DbErr::Custom(format!(
+                    "adopted file {} covers unknown episode S{:02}E{:02}",
+                    file.relative_path, key.0, key.1
+                )))
+            })?;
+            episode_file_episodes::ActiveModel {
+                episode_file_id: Set(stored.id),
+                episode_id: Set(*episode_id),
+            }
+            .insert(&txn)
+            .await?;
+        }
+    }
+    if unmonitor_covered {
+        let covered: Vec<i32> = files
+            .iter()
+            .flat_map(|file| &file.episodes)
+            .filter_map(|key| episode_ids.get(key))
+            .copied()
+            .collect();
+        set_episodes_monitored_in(&txn, &covered, false).await?;
+    }
+    txn.commit().await?;
+    Ok(show)
+}
+
+/// The taken and excluded checks every add path goes through (see
+/// `movies::create_with_files`). A metadata TMDB id of 0 means absent.
+async fn check_can_create(db: &DatabaseConnection, metadata: &Metadata) -> Result<(), ShowError> {
+    if metadata.tmdb_id != 0 && find_by_tmdb_id(db, metadata.tmdb_id).await?.is_some() {
         return Err(ShowError::TmdbTaken);
     }
-    if let Some(tvdb) = new.metadata.tvdb_id
+    if let Some(tvdb) = metadata.tvdb_id
         && find_by_tvdb_id(db, tvdb).await?.is_some()
     {
         return Err(ShowError::TvdbTaken);
     }
-    // Enforced here, in the one place every add path goes through (see
-    // `movies::create_with_files`). A metadata TMDB id of 0 means absent.
     if crate::import_exclusions::is_show_excluded(
         db,
-        (new.metadata.tmdb_id != 0).then_some(new.metadata.tmdb_id),
-        new.metadata.tvdb_id,
+        (metadata.tmdb_id != 0).then_some(metadata.tmdb_id),
+        metadata.tvdb_id,
     )
     .await?
     {
         return Err(ShowError::Excluded);
     }
+    Ok(())
+}
+
+/// Inserts the show, its seasons and its episodes on `db`, and returns
+/// the show with the id of every inserted episode by `(season, episode)`.
+async fn insert_show<C: ConnectionTrait>(
+    db: &C,
+    new: NewShow,
+    season_flags: &[(i32, bool)],
+    season_folder: bool,
+) -> Result<(shows::Model, HashMap<(i32, i32), i32>), ShowError> {
+    let flag_overrides: HashMap<i32, bool> = season_flags.iter().copied().collect();
     let now = crate::now();
     let mut meta = new.metadata;
     let seasons = std::mem::take(&mut meta.seasons);
-    let txn = db.begin().await?;
+    let mut episode_ids: HashMap<(i32, i32), i32> = HashMap::new();
     let show = shows::ActiveModel {
         tvdb_id: Set(meta.tvdb_id),
         tmdb_id: Set(if meta.tmdb_id == 0 {
@@ -737,7 +842,7 @@ pub async fn create_with_season_flags(
         series_type: Set("standard".into()),
         network: Set(meta.network),
         poster_path: Set(meta.poster_path),
-        season_folder: Set(true),
+        season_folder: Set(season_folder),
         root_folder_id: Set(new.root_folder_id),
         folder_name: Set(new.folder_name),
         monitored: Set(new.monitored),
@@ -747,7 +852,7 @@ pub async fn create_with_season_flags(
         updated_at: Set(now.clone()),
         ..Default::default()
     }
-    .insert(&txn)
+    .insert(db)
     .await
     .map_err(|error| match error.sql_err() {
         Some(SqlErr::UniqueConstraintViolation(_)) => ShowError::TmdbTaken,
@@ -763,7 +868,7 @@ pub async fn create_with_season_flags(
             season_number: Set(season.season_number),
             monitored: Set(season_monitored),
         }
-        .insert(&txn)
+        .insert(db)
         .await?;
         for episode in &season.episodes {
             let monitored = override_flag.unwrap_or_else(|| {
@@ -775,13 +880,13 @@ pub async fn create_with_season_flags(
                     &now[..10],
                 )
             });
-            new_episode(show.id, season.season_number, episode, monitored, &now)
-                .insert(&txn)
+            let inserted = new_episode(show.id, season.season_number, episode, monitored, &now)
+                .insert(db)
                 .await?;
+            episode_ids.insert((season.season_number, episode.episode_number), inserted.id);
         }
     }
-    txn.commit().await?;
-    Ok(show)
+    Ok((show, episode_ids))
 }
 
 /// The editable parts of a show. `None` keeps the stored value.

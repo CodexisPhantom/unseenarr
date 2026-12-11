@@ -23,7 +23,7 @@ This document explains the conventions. The compat APIs are in
 | Custom formats | `/custom-formats`, `/custom-formats/import`, `/custom-formats/test` | M3 |
 | TRaSH guides | `/trash-guides`, `/trash-guides/apply`, `/trash-guides/sync` | M5 |
 | Logs | `/logs` | M5 |
-| Library adoption and rescan | `/library/scan`, `/library/adopt`, `/library/rescan` | M2 |
+| Library adoption and rescan | `/library/scan`, `/library/adopt`, `/library/rescan`, `/library/shows/scan`, `/library/shows/adopt` | M2, M8 |
 | Indexers | `/indexers`, `/indexers/{id}/test` | M3 |
 | Releases | `/movies/{id}/releases`, `/episodes/{episode_id}/releases`, `/shows/{id}/seasons/{season_number}/releases`, `/releases/grab` | M3, M4, M7 |
 | Download clients | `/download-clients` | M4 |

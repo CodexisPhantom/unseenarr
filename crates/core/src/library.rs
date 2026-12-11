@@ -7,8 +7,10 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::metadata::MovieSummary;
+use crate::metadata::{MovieSummary, ShowSummary};
 use crate::release;
+use crate::scoring::{TvEpisode, matched_episode_ids};
+use crate::tv_release::ParsedTvRelease;
 
 /// What the name of a movie folder says.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +21,9 @@ pub struct FolderGuess {
     pub tmdb_id: Option<i32>,
     /// From `{imdb-tt123}`, `[imdbid-tt123]` and the like; lower case.
     pub imdb_id: Option<String>,
+    /// From `{tvdb-123}`, `[tvdbid-123]` and the like. Shows only; a movie
+    /// folder never carries one.
+    pub tvdb_id: Option<i32>,
 }
 
 fn re(pattern: &str) -> Regex {
@@ -29,6 +34,8 @@ static TMDB_TAG: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?i)\s*[\{\[]\s*tmdb(?:id)?\s*[-=: ]\s*(\d+)\s*[\}\]]"));
 static IMDB_TAG: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?i)\s*[\{\[]\s*imdb(?:id)?\s*[-=: ]\s*(tt\d+)\s*[\}\]]"));
+static TVDB_TAG: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)\s*[\{\[]\s*tvdb(?:id)?\s*[-=: ]\s*(\d+)\s*[\}\]]"));
 /// Radarr's default folder name: `Title (2020)`.
 static TITLE_YEAR: LazyLock<Regex> = LazyLock::new(|| re(r"^(.*?)\s*\((\d{4})\)\s*$"));
 
@@ -41,8 +48,12 @@ pub fn guess_folder(name: &str) -> FolderGuess {
     let imdb_id = IMDB_TAG
         .captures(name)
         .map(|found| found[1].to_ascii_lowercase());
+    let tvdb_id = TVDB_TAG
+        .captures(name)
+        .and_then(|found| found[1].parse().ok());
     let stripped = TMDB_TAG.replace_all(name, "");
     let stripped = IMDB_TAG.replace_all(&stripped, "");
+    let stripped = TVDB_TAG.replace_all(&stripped, "");
     let stripped = stripped.trim();
     let (title, year) = match TITLE_YEAR.captures(stripped) {
         Some(found) if !found[1].trim().is_empty() => {
@@ -58,6 +69,7 @@ pub fn guess_folder(name: &str) -> FolderGuess {
         year,
         tmdb_id,
         imdb_id,
+        tvdb_id,
     }
 }
 
@@ -132,6 +144,104 @@ pub fn confident_match<'a>(
     });
     let first = found.next()?;
     found.next().is_none().then_some(first)
+}
+
+/// The one show result assumed for a show folder, or `None`. A Sonarr
+/// show folder is the series title alone, without a year, so a yearless
+/// folder needs exactly one result with its title; a folder with a year
+/// needs that title in that year, as [`confident_match`] does for movies.
+pub fn confident_show_match<'a>(
+    guess: &FolderGuess,
+    results: &'a [ShowSummary],
+) -> Option<&'a ShowSummary> {
+    let mut found = results.iter().filter(|show| {
+        (same_title(&show.title, &guess.title) || same_title(&show.original_title, &guess.title))
+            && guess.year.is_none_or(|year| show.year() == Some(year))
+    });
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
+}
+
+/// The season a folder name says (`Season 1`, `Specials` -> 0), for a file
+/// whose own name carries no season (docs/09-filesystem.md, "Adopting a
+/// Sonarr library").
+pub fn folder_season_number(name: &str) -> Option<i32> {
+    let lower = name.trim().to_lowercase();
+    if lower == "specials" {
+        return Some(0);
+    }
+    let rest = lower
+        .strip_prefix("season")?
+        .trim_start_matches([' ', '-', '_', '.']);
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+/// An episode of a show as it is known before the show is stored: enough
+/// to say which episodes a file name covers, without a database row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownEpisode {
+    pub season_number: i32,
+    pub episode_number: i32,
+    pub absolute_number: Option<i32>,
+    /// `YYYY-MM-DD` for daily shows.
+    pub air_date: Option<String>,
+}
+
+impl KnownEpisode {
+    pub fn new(season_number: i32, episode_number: i32) -> Self {
+        Self {
+            season_number,
+            episode_number,
+            absolute_number: None,
+            air_date: None,
+        }
+    }
+}
+
+/// The episodes a parsed file name covers, as `(season, episode)` pairs in
+/// show order. The number and air-date rules are
+/// [`matched_episode_ids`], as at download import; when the name carries
+/// episode numbers but no season, the season folder supplies it.
+/// A partial-season or unnumbered name matches nothing.
+pub fn match_episode_file(
+    parsed: &ParsedTvRelease,
+    episodes: &[KnownEpisode],
+    folder_season: Option<i32>,
+) -> Vec<(i32, i32)> {
+    let known: Vec<TvEpisode<'_>> = episodes
+        .iter()
+        .enumerate()
+        .map(|(index, episode)| TvEpisode {
+            id: index as i32,
+            season: episode.season_number,
+            episode: episode.episode_number,
+            absolute: episode.absolute_number,
+            air_date: episode.air_date.as_deref(),
+            air_date_utc: None,
+            runtime_minutes: None,
+            monitored: true,
+        })
+        .collect();
+    let matched = matched_episode_ids(parsed, &known);
+    if !matched.is_empty() {
+        return matched
+            .iter()
+            .filter_map(|index| episodes.get(*index as usize))
+            .map(|episode| (episode.season_number, episode.episode_number))
+            .collect();
+    }
+    let Some(season) = folder_season.filter(|_| !parsed.episodes.is_empty()) else {
+        return Vec::new();
+    };
+    episodes
+        .iter()
+        .filter(|episode| {
+            episode.season_number == season
+                && parsed.episodes.contains(&(episode.episode_number as u16))
+        })
+        .map(|episode| (episode.season_number, episode.episode_number))
+        .collect()
 }
 
 #[cfg(test)]
@@ -279,5 +389,103 @@ mod tests {
         ];
         assert!(confident_match(&guess_folder("Dune (2021)"), &twice).is_none());
         assert!(confident_match(&guess_folder("Dune (2021)"), &[]).is_none());
+    }
+
+    #[test]
+    fn tvdb_tags_are_read_and_removed_from_the_title() {
+        let found = guess_folder("Test Show {tvdb-2001}");
+        assert_eq!(found.tvdb_id, Some(2001));
+        assert_eq!(found.title, "Test Show");
+        let found = guess_folder("Test Show (2020) [tvdbid-2001]");
+        assert_eq!(
+            (found.title.as_str(), found.year, found.tvdb_id),
+            ("Test Show", Some(2020), Some(2001))
+        );
+    }
+
+    fn show_summary(id: i32, title: &str, date: &str) -> ShowSummary {
+        ShowSummary {
+            tmdb_id: id,
+            tvdb_id: None,
+            title: title.to_owned(),
+            original_title: title.to_owned(),
+            overview: String::new(),
+            first_air_date: Some(date.to_owned()),
+            poster_path: None,
+        }
+    }
+
+    #[test]
+    fn a_show_needs_one_title_match_and_the_year_when_given() {
+        let results = [
+            show_summary(1, "Test Show", "2020-01-01"),
+            show_summary(2, "Test Show", "1999-01-01"),
+            show_summary(3, "Other Show", "2020-01-01"),
+        ];
+        // No year in a Sonarr show folder: two hits are not confident.
+        assert!(confident_show_match(&guess_folder("Test Show"), &results).is_none());
+        // With a year only the show of that year qualifies.
+        let found = confident_show_match(&guess_folder("Test Show (2020)"), &results);
+        assert_eq!(found.map(|show| show.tmdb_id), Some(1));
+        assert!(confident_show_match(&guess_folder("Missing"), &results).is_none());
+        let one = [show_summary(7, "Alone Show", "2015-05-05")];
+        let found = confident_show_match(&guess_folder("Alone Show"), &one);
+        assert_eq!(found.map(|show| show.tmdb_id), Some(7));
+    }
+
+    #[test]
+    fn season_folder_names_give_their_season() {
+        assert_eq!(folder_season_number("Season 1"), Some(1));
+        assert_eq!(folder_season_number("Season 12"), Some(12));
+        assert_eq!(folder_season_number("Specials"), Some(0));
+        assert_eq!(folder_season_number("specials"), Some(0));
+        assert_eq!(folder_season_number("Extras"), None);
+        assert_eq!(folder_season_number("The Show"), None);
+        assert_eq!(folder_season_number("Season"), None);
+    }
+
+    #[test]
+    fn a_file_matches_the_episodes_its_name_covers() {
+        let episodes = vec![
+            KnownEpisode::new(0, 1),
+            KnownEpisode::new(1, 1),
+            KnownEpisode::new(1, 2),
+            KnownEpisode::new(1, 3),
+            KnownEpisode::new(2, 1),
+        ];
+        let matched = |name: &str, folder: Option<i32>| {
+            match_episode_file(&crate::tv_release::parse(name), &episodes, folder)
+        };
+        assert_eq!(
+            matched("Test Show - S01E02 - Second WEBDL-1080p.mkv", None),
+            [(1, 2)]
+        );
+        assert_eq!(
+            matched("Test Show - S01E01-E02 - Both WEBDL-1080p.mkv", None),
+            [(1, 1), (1, 2)]
+        );
+        assert_eq!(
+            matched("Test Show - S00E01 - Special WEBDL-1080p.mkv", Some(0)),
+            [(0, 1)]
+        );
+        // Episode numbers without a season take the season folder's.
+        let mut seasonless = crate::tv_release::parse("Test Show - S01E03.mkv");
+        seasonless.seasons.clear();
+        assert_eq!(
+            match_episode_file(&seasonless, &episodes, Some(1)),
+            [(1, 3)]
+        );
+        assert!(match_episode_file(&seasonless, &episodes, None).is_empty());
+        assert!(matched("random.mkv", Some(1)).is_empty());
+        assert!(matched("Test Show - S09E01.mkv", None).is_empty());
+    }
+
+    #[test]
+    fn a_daily_file_matches_by_air_date() {
+        let mut episode = KnownEpisode::new(1, 4);
+        episode.air_date = Some("2024-05-17".to_owned());
+        let episodes = [KnownEpisode::new(1, 3), episode];
+        let parsed = crate::tv_release::parse("Daily Show 2024-05-17 - Episode WEBDL-1080p.mkv");
+        assert_eq!(match_episode_file(&parsed, &episodes, None), [(1, 4)]);
     }
 }
