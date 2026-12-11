@@ -1378,3 +1378,173 @@ async fn show_scan_without_a_provider_key_is_a_409() {
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(reply["code"], "provider_not_configured");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlinked_show_folder_is_neither_scanned_nor_adopted() {
+    use std::os::unix::fs::symlink;
+
+    let server = MockServer::start().await;
+    tmdb_tv(&server).await;
+    let lib = library(&server).await;
+    let root = lib.dir.path();
+
+    // Outside the root: a real show folder a symlink in the root points
+    // at. It must not enter the scan, however good its files look.
+    let outside = tempfile::tempdir().unwrap();
+    write(
+        outside.path(),
+        "Test Show/Season 1/Test Show - S01E01 - Pilot WEBDL-1080p.mkv",
+        3000,
+    );
+    symlink(outside.path().join("Test Show"), root.join("Test Show")).unwrap();
+
+    // A real folder with one real file and one file that is a symlink to
+    // a file outside it: only the real file may be listed or stored.
+    let linked_file = outside.path().join("elsewhere.mkv");
+    fs::write(&linked_file, vec![b'y'; 900]).unwrap();
+    write(
+        root,
+        "Flat Show/Flat Show - S01E01 - Pilot WEBDL-1080p.mkv",
+        500,
+    );
+    symlink(
+        &linked_file,
+        root.join("Flat Show/Flat Show - S01E01 - Linked WEBDL-1080p.mkv"),
+    )
+    .unwrap();
+
+    let reply = scan_shows(&lib).await;
+    let names: Vec<_> = reply["folders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["folderName"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Flat Show"]);
+    let flat = show_folder(&reply, "Flat Show");
+    let files: Vec<_> = flat["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["relativePath"].as_str().unwrap())
+        .collect();
+    assert_eq!(files, ["Flat Show - S01E01 - Pilot WEBDL-1080p.mkv"]);
+
+    // Adopt re-checks the disk itself: the symlink and a path that climbs
+    // out of the root are refused, the real folder is adopted.
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("{LIBRARY}/shows/adopt"),
+            Some(show_adopt_body(
+                &lib,
+                json!([
+                    { "folderName": "Test Show", "tmdbId": 1001 },
+                    { "folderName": "../outside", "tmdbId": 1001 },
+                    { "folderName": "Flat Show", "tmdbId": 1002 },
+                ]),
+                "all",
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["adopted"].as_array().unwrap().len(), 1);
+    assert_eq!(reply["adopted"][0]["folderName"], "Flat Show");
+    assert_eq!(reply["adopted"][0]["fileCount"], 1);
+    assert_eq!(reply["adopted"][0]["unmatchedFileCount"], 0);
+    let codes: Vec<_> = reply["failed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["folderName"].as_str().unwrap(),
+                f["code"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            ("../outside", "folder_not_found"),
+            ("Test Show", "folder_not_found"),
+        ]
+    );
+    let shows = db::shows::list(&lib.app.state.db).await.unwrap();
+    assert_eq!(shows.len(), 1);
+    assert_eq!(shows[0].folder_name, "Flat Show");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlinked_movie_folder_is_neither_scanned_nor_adopted() {
+    use std::os::unix::fs::symlink;
+
+    let server = MockServer::start().await;
+    tmdb(&server).await;
+    let lib = library(&server).await;
+    let root = lib.dir.path();
+
+    let outside = tempfile::tempdir().unwrap();
+    write(
+        outside.path(),
+        "The Matrix (1999)/The Matrix (1999) Bluray-1080p.mkv",
+        3000,
+    );
+    symlink(
+        outside.path().join("The Matrix (1999)"),
+        root.join("The Matrix (1999)"),
+    )
+    .unwrap();
+    write(root, "Dune (2021)/Dune (2021) WEBDL-1080p.mkv", 2000);
+
+    let reply = scan(&lib).await;
+    let names: Vec<_> = reply["folders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["folderName"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Dune (2021)"]);
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("{LIBRARY}/adopt"),
+            Some(adopt_body(
+                &lib,
+                json!([
+                    { "folderName": "The Matrix (1999)", "tmdbId": 603 },
+                    { "folderName": "../outside", "tmdbId": 603 },
+                    { "folderName": "Dune (2021)", "tmdbId": 438631 },
+                ]),
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["adopted"].as_array().unwrap().len(), 1);
+    assert_eq!(reply["adopted"][0]["folderName"], "Dune (2021)");
+    let codes: Vec<_> = reply["failed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["folderName"].as_str().unwrap(),
+                f["code"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            ("../outside", "folder_not_found"),
+            ("The Matrix (1999)", "folder_not_found"),
+        ]
+    );
+    let ids = db::movies::tmdb_ids(&lib.app.state.db).await.unwrap();
+    assert_eq!(ids, [438631]);
+}

@@ -110,9 +110,17 @@ struct DiskFile {
 }
 
 /// The movie video files below `folder`, largest first. Skips extras
-/// folders, samples and anything that is not a video. Does not follow
-/// directory links.
+/// folders, samples and anything that is not a video. Symlinks are not
+/// followed: a symlinked folder or file is left out (see `contained_dir`).
 fn video_files(folder: &FsPath) -> std::io::Result<Vec<DiskFile>> {
+    // The folder itself must be a real folder, not a link to one: a
+    // symlink below the root could point anywhere.
+    if std::fs::symlink_metadata(folder)?.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "folder is a symlink",
+        ));
+    }
     fn walk(
         dir: &FsPath,
         prefix: &str,
@@ -129,12 +137,19 @@ fn video_files(folder: &FsPath) -> std::io::Result<Vec<DiskFile>> {
             } else {
                 format!("{prefix}/{name}")
             };
-            if entry.file_type()?.is_dir() {
+            // `file_type` does not follow links, so a symlinked folder is
+            // not recursed into and a symlinked file is left out. Sizes
+            // come from `symlink_metadata`, which does not follow either.
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
                 if depth < DEPTH && !is_extras_folder(&name) {
                     walk(&entry.path(), &relative, depth + 1, out)?;
                 }
             } else if is_movie_video(&name)
-                && let Ok(metadata) = entry.metadata()
+                && let Ok(metadata) = std::fs::symlink_metadata(entry.path())
                 && metadata.is_file()
             {
                 out.push(DiskFile {
@@ -155,10 +170,21 @@ fn video_files(folder: &FsPath) -> std::io::Result<Vec<DiskFile>> {
     Ok(files)
 }
 
-fn list_dir_names(path: &FsPath) -> std::io::Result<Vec<String>> {
-    Ok(std::fs::read_dir(path)?
+/// The names of the real sub-folders of `root`. Symlinked folders are
+/// left out, and every folder's canonical path must stay under the
+/// canonical root, so a link cannot pull a folder outside the root into
+/// the scan. `symlink_metadata` does not follow the final component, so
+/// a symlink to a folder is not a folder here.
+fn list_dir_names(root: &FsPath, canonical_root: &FsPath) -> std::io::Result<Vec<String>> {
+    Ok(std::fs::read_dir(root)?
         .filter_map(Result::ok)
-        .filter(|entry| entry.path().is_dir())
+        .filter(|entry| {
+            let path = entry.path();
+            std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir())
+                && path
+                    .canonicalize()
+                    .is_ok_and(|c| c.starts_with(canonical_root) && c.as_path() != canonical_root)
+        })
         .filter_map(|entry| entry.file_name().into_string().ok())
         .collect())
 }
@@ -265,7 +291,8 @@ pub async fn scan(
     let tmdb: Arc<dyn MetadataProvider> = Arc::from(client(&state).await?);
 
     let found = tokio::task::spawn_blocking(move || {
-        let names = list_dir_names(&root)?;
+        let canonical_root = root.canonicalize()?;
+        let names = list_dir_names(&root, &canonical_root)?;
         let folders: Vec<_> = root_folder::unmapped(names, &known)
             .into_iter()
             .map(|name| {
@@ -402,6 +429,23 @@ fn plain_folder(name: &str) -> bool {
     matches!(parts.next(), Some(Component::Normal(_))) && parts.next().is_none()
 }
 
+/// The sub-folder `name` of `root` when it is a real folder under the
+/// canonical root; `None` when it is missing, a symlink, or resolves
+/// outside the root. Adoption re-checks the client-supplied name with
+/// this instead of trusting the scan (or the client).
+fn contained_dir(root: &FsPath, canonical_root: &FsPath, name: &str) -> Option<PathBuf> {
+    if !plain_folder(name) {
+        return None;
+    }
+    let folder = root.join(name);
+    if !std::fs::symlink_metadata(&folder).is_ok_and(|m| m.file_type().is_dir()) {
+        return None;
+    }
+    let canonical = folder.canonicalize().ok()?;
+    (canonical.starts_with(canonical_root) && canonical.as_path() != canonical_root)
+        .then_some(folder)
+}
+
 /// Adopts the confirmed folders: each becomes a movie that keeps its folder
 /// name and file names. The largest video file belongs to the primary
 /// profile; other video files are stored as unmanaged files. The quality of
@@ -462,13 +506,14 @@ pub async fn adopt(
     }
     let disk_root = root.clone();
     let on_disk = tokio::task::spawn_blocking(move || {
+        let canonical_root = disk_root.canonicalize().ok();
         items
             .into_iter()
             .map(|item| {
-                let folder = disk_root.join(&item.folder_name);
-                let files = folder
-                    .is_dir()
-                    .then(|| video_files(&folder).unwrap_or_default());
+                let files = canonical_root
+                    .as_deref()
+                    .and_then(|cr| contained_dir(&disk_root, cr, &item.folder_name))
+                    .map(|folder| video_files(&folder).unwrap_or_default());
                 (item, files)
             })
             .collect::<Vec<_>>()
@@ -826,7 +871,8 @@ pub async fn scan_shows(
     let provider: Arc<dyn TvMetadataProvider> = Arc::from(tv_client(&state).await?);
 
     let found = tokio::task::spawn_blocking(move || {
-        let names = list_dir_names(&root)?;
+        let canonical_root = root.canonicalize()?;
+        let names = list_dir_names(&root, &canonical_root)?;
         let folders: Vec<_> = root_folder::unmapped(names, &known)
             .into_iter()
             .map(|name| {
@@ -1087,13 +1133,14 @@ pub async fn adopt_shows(
     }
     let disk_root = root.clone();
     let on_disk = tokio::task::spawn_blocking(move || {
+        let canonical_root = disk_root.canonicalize().ok();
         items
             .into_iter()
             .map(|item| {
-                let folder = disk_root.join(&item.folder_name);
-                let files = folder
-                    .is_dir()
-                    .then(|| video_files(&folder).unwrap_or_default());
+                let files = canonical_root
+                    .as_deref()
+                    .and_then(|cr| contained_dir(&disk_root, cr, &item.folder_name))
+                    .map(|folder| video_files(&folder).unwrap_or_default());
                 (item, files)
             })
             .collect::<Vec<_>>()
