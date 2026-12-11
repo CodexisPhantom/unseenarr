@@ -10,6 +10,7 @@ use std::path::{Component, Path, PathBuf};
 
 use axum::Json;
 use axum::extract::State;
+use axum::http::StatusCode;
 use chrono::{DateTime, Duration, NaiveDateTime, Utc};
 use db::settings::{set_i64, set_string};
 use serde::{Deserialize, Serialize};
@@ -100,9 +101,10 @@ fn relative_target(relative: &str, source: &Path) -> PathBuf {
     target
 }
 
-/// Moves `source` into `bin` under a timestamp directory. A cross-device
-/// rename falls back to copy and remove for a file; a folder cannot be copied
-/// this way, so the error is returned and the source stays in place.
+/// Moves `source` into `bin` under a timestamp directory. When the rename
+/// is refused — the usual case when the bin is on another filesystem than
+/// the library, a common Docker split — the entry is copied recursively
+/// and the source removed after the copy, for folders as well as files.
 pub(crate) fn move_into(
     bin: &Path,
     source: &Path,
@@ -125,23 +127,60 @@ pub(crate) fn move_into(
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    match std::fs::rename(source, &target) {
-        Ok(()) => Ok(()),
-        Err(rename_error) => {
-            if std::fs::symlink_metadata(source).is_ok_and(|meta| meta.is_dir()) {
-                return Err(rename_error);
-            }
-            std::fs::copy(source, &target)?;
-            if let Err(error) = std::fs::remove_file(source) {
-                let _ = std::fs::remove_file(&target);
-                return Err(io::Error::other(format!(
-                    "could not remove source {}: {error}",
-                    source.display()
-                )));
-            }
-            Ok(())
-        }
+    rename_or_copy(source, &target, |from, to| std::fs::rename(from, to))
+}
+
+/// Renames `source` to `target`, falling back to copy-then-remove when the
+/// rename is refused. A failed copy removes the partial target and leaves
+/// the source in place; a failed source removal likewise drops the copy,
+/// so a duplicate is never left behind to be mistaken for the original.
+fn rename_or_copy(
+    source: &Path,
+    target: &Path,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    if rename(source, target).is_ok() {
+        return Ok(());
     }
+    if let Err(error) = copy_tree(source, target) {
+        let _ = remove(target);
+        return Err(error);
+    }
+    if let Err(error) = remove(source) {
+        let _ = remove(target);
+        return Err(io::Error::other(format!(
+            "could not remove source {}: {error}",
+            source.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Copies a file or a folder tree to `target`, creating folders as needed.
+/// A symlink is copied as the content it points at; a dangling symlink
+/// fails like any other unreadable entry and the caller drops the target.
+fn copy_tree(source: &Path, target: &Path) -> io::Result<()> {
+    let meta = std::fs::symlink_metadata(source)?;
+    let is_dir = if meta.file_type().is_symlink() {
+        std::fs::metadata(source).is_ok_and(|followed| followed.is_dir())
+    } else {
+        meta.is_dir()
+    };
+    if !is_dir {
+        if let Some(parent) = target.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(source, target)?;
+        return Ok(());
+    }
+    std::fs::create_dir_all(target)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        copy_tree(&entry.path(), &target.join(entry.file_name()))?;
+    }
+    Ok(())
 }
 
 /// Moves a file or folder into the bin, or deletes it when the bin is off.
@@ -173,6 +212,27 @@ pub async fn discard(state: &AppState, source: PathBuf, relative: &str) -> io::R
     tokio::task::spawn_blocking(move || discard_with(bin.as_deref(), &source, &relative))
         .await
         .map_err(|error| io::Error::other(error.to_string()))?
+}
+
+/// The problem for a failed discard. Discarding runs before the library
+/// row is deleted, so a failure deletes nothing the user asked to remove;
+/// the detail says so instead of a bare internal error, so the surviving
+/// record is not mistaken for a silently lost delete. The underlying
+/// error is logged, not returned, like the other internal failures.
+pub(crate) fn discard_failed(error: impl std::fmt::Display) -> Problem {
+    tracing::error!(%error, "recycle bin discard");
+    let mut problem = Problem::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "recycle_bin_discard_failed",
+        "Could not discard the files",
+    );
+    problem.detail = Some(
+        "Nothing was deleted: the files could not be moved to the recycle bin \
+         (or removed when the bin is off). Check the recycle bin path and \
+         permissions, then try again."
+            .into(),
+    );
+    problem
 }
 
 /// Deletes timestamp directories older than `retention_days`. A missing bin
@@ -564,6 +624,79 @@ mod tests {
     fn a_missing_bin_is_nothing_to_clean() {
         let dir = tempfile::tempdir().unwrap();
         cleanup_dir(&dir.path().join("absent"), 7, Utc::now()).unwrap();
+    }
+
+    /// A rename that is refused (another filesystem) with a closure, as
+    /// the importer tests simulate a cross-device hardlink.
+    fn refused(source: &Path, target: &Path) -> io::Result<()> {
+        let _ = (source, target);
+        Err(io::Error::other("rename refused: cross-device move"))
+    }
+
+    #[test]
+    fn a_file_whose_rename_is_refused_is_copied_then_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("movie.mkv");
+        std::fs::write(&source, b"movie").unwrap();
+        let target = dir.path().join("copy").join("movie.mkv");
+        rename_or_copy(&source, &target, refused).unwrap();
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"movie");
+    }
+
+    #[test]
+    fn a_folder_whose_rename_is_refused_is_copied_recursively_then_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("The Movie (2020)");
+        std::fs::create_dir_all(source.join("Season 1")).unwrap();
+        std::fs::create_dir_all(source.join("empty")).unwrap();
+        std::fs::write(source.join("movie.mkv"), b"movie").unwrap();
+        std::fs::write(source.join("movie.en.srt"), b"subs").unwrap();
+        std::fs::write(source.join("Season 1/episode.mkv"), b"episode").unwrap();
+        let target = dir.path().join("copy").join("The Movie (2020)");
+        rename_or_copy(&source, &target, refused).unwrap();
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(target.join("movie.mkv")).unwrap(), b"movie");
+        assert_eq!(std::fs::read(target.join("movie.en.srt")).unwrap(), b"subs");
+        assert_eq!(
+            std::fs::read(target.join("Season 1/episode.mkv")).unwrap(),
+            b"episode"
+        );
+        assert!(target.join("empty").is_dir());
+    }
+
+    #[test]
+    fn a_failed_copy_of_a_missing_source_leaves_no_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("absent-folder");
+        let target = dir.path().join("copy").join("absent-folder");
+        let error = rename_or_copy(&source, &target, refused).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(!target.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tree_with_a_dangling_symlink_fails_the_copy_and_leaves_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("The Movie (2020)");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("movie.mkv"), b"movie").unwrap();
+        std::os::unix::fs::symlink("nowhere.mkv", source.join("dangling.mkv")).unwrap();
+        let target = dir.path().join("copy").join("The Movie (2020)");
+        assert!(rename_or_copy(&source, &target, refused).is_err());
+        assert_eq!(std::fs::read(source.join("movie.mkv")).unwrap(), b"movie");
+        assert!(!target.exists(), "the partial copy is dropped");
+    }
+
+    #[test]
+    fn a_failed_discard_problem_says_nothing_was_deleted() {
+        let problem = discard_failed(io::Error::other("the bin is full"));
+        assert_eq!(problem.status, 500);
+        assert_eq!(problem.code, "recycle_bin_discard_failed");
+        assert_eq!(problem.title, "Could not discard the files");
+        let detail = problem.detail.as_deref().unwrap_or_default();
+        assert!(detail.starts_with("Nothing was deleted"), "{detail}");
     }
 
     #[test]
