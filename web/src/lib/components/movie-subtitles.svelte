@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import SubtitleSearchDialog from '#lib/components/subtitle-search-dialog.svelte';
+	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
 	import * as Select from '#lib/components/ui/select/index.js';
@@ -13,6 +15,7 @@
 		scanFinishedMessage,
 		sortSubtitles,
 		sourceLabel,
+		type MovieSubtitle,
 		type MovieSubtitles
 	} from '#lib/subtitles.js';
 
@@ -27,7 +30,11 @@
 	const read = $derived(session.can('library:read'));
 	const manage = $derived(session.can('subtitles:manage'));
 	let failure = $state('');
-	let scanStatus = $state('');
+	let status = $state('');
+	let searchFile = $state<{ id: number; relativePath: string } | null>(null);
+	let searchOpen = $state(false);
+	let deleting = $state<MovieSubtitle | null>(null);
+	let deleteFailure = $state('');
 
 	const subtitles = createQuery(() => ({
 		queryKey: ['movie', movieId, 'subtitles'],
@@ -67,12 +74,12 @@
 		},
 		onSuccess: (data: MovieSubtitles) => {
 			failure = '';
-			scanStatus = scanFinishedMessage(data.subtitles.length);
+			status = scanFinishedMessage(data.subtitles.length);
 			queryClient.setQueryData<MovieSubtitles>(['movie', movieId, 'subtitles'], data);
 		},
 		onError: (error) => {
 			failure = error.message;
-			scanStatus = '';
+			status = '';
 		}
 	}));
 
@@ -87,10 +94,36 @@
 		},
 		onSuccess: (data: MovieSubtitles) => {
 			failure = '';
-			scanStatus = '';
+			status = '';
 			queryClient.setQueryData<MovieSubtitles>(['movie', movieId, 'subtitles'], data);
 		},
 		onError: (error) => (failure = error.message)
+	}));
+
+	const remove = createMutation(() => ({
+		mutationFn: async (subtitle: MovieSubtitle) => {
+			const { error } = await api.DELETE('/api/v1/movies/{id}/subtitles/{sid}', {
+				params: { path: { id: movieId, sid: subtitle.id } }
+			});
+			if (error) throw new Error(problemMessage(error ?? {}));
+			return subtitle;
+		},
+		onSuccess: (subtitle) => {
+			deleting = null;
+			failure = '';
+			status = `Deleted ${subtitle.relativePath}.`;
+			queryClient.setQueryData<MovieSubtitles>(['movie', movieId, 'subtitles'], (current) =>
+				current
+					? {
+							...current,
+							subtitles: current.subtitles.filter((entry) => entry.id !== subtitle.id)
+						}
+					: current
+			);
+		},
+		onError: (error) => {
+			deleteFailure = error.message;
+		}
 	}));
 
 	const rows = $derived(sortSubtitles(subtitles.data?.subtitles ?? [], files.map((file) => file.id)));
@@ -115,7 +148,7 @@
 						? 'none'
 						: String(subtitles.data.languageProfileId)}
 					onValueChange={(value) => {
-						scanStatus = '';
+						status = '';
 						setProfile.mutate(value === 'none' ? null : Number(value));
 					}}
 					disabled={setProfile.isPending}
@@ -142,7 +175,7 @@
 				size="sm"
 				disabled={scan.isPending}
 				onclick={() => {
-					scanStatus = '';
+					status = '';
 					scan.mutate();
 				}}
 			>
@@ -153,8 +186,8 @@
 	{#if failure}
 		<p role="alert" class="mt-2 text-sm text-destructive">{failure}</p>
 	{/if}
-	{#if scanStatus}
-		<p role="status" class="mt-2 text-sm text-muted-foreground">{scanStatus}</p>
+	{#if status}
+		<p role="status" class="mt-2 text-sm text-muted-foreground">{status}</p>
 	{/if}
 	{#if profiles.isError}
 		<p class="mt-2 text-sm text-destructive">{profiles.error.message}</p>
@@ -176,6 +209,9 @@
 					<Table.Head>Source</Table.Head>
 					<Table.Head class="text-end">Score</Table.Head>
 					<Table.Head>Added</Table.Head>
+					{#if manage}
+						<Table.Head><span class="sr-only">Delete</span></Table.Head>
+					{/if}
 				</Table.Row>
 			</Table.Header>
 			<Table.Body>
@@ -188,9 +224,95 @@
 						<Table.Cell class="text-muted-foreground">{sourceLabel(subtitle)}</Table.Cell>
 						<Table.Cell class="text-end tabular-nums">{subtitle.score ?? '—'}</Table.Cell>
 						<Table.Cell class="text-muted-foreground">{formatDate(subtitle.addedAt)}</Table.Cell>
+						{#if manage}
+							<Table.Cell class="text-end">
+								<Button
+									variant="outline"
+									size="xs"
+									aria-label={`Delete subtitle ${subtitle.relativePath}`}
+									onclick={() => {
+										status = '';
+										deleteFailure = '';
+										deleting = subtitle;
+									}}
+								>
+									Delete
+								</Button>
+							</Table.Cell>
+						{/if}
 					</Table.Row>
 				{/each}
 			</Table.Body>
 		</Table.Root>
 	{/if}
+
+	{#if manage && files.length > 0}
+		<div class="mt-4 grid gap-2">
+			<p class="text-sm font-medium">Search subtitles for a video file</p>
+			{#each files as file (file.id)}
+				<div class="flex flex-wrap items-center gap-3">
+					<span class="min-w-0 flex-1 break-all text-sm">{file.relativePath}</span>
+					<Button
+						variant="outline"
+						size="sm"
+						aria-label={`Search subtitles for ${file.relativePath}`}
+						onclick={() => {
+							status = '';
+							searchFile = file;
+							searchOpen = true;
+						}}
+					>
+						Search subtitles
+					</Button>
+				</div>
+			{/each}
+		</div>
+	{/if}
+{/if}
+
+{#if manage && searchFile}
+	{#key searchFile.id}
+		<SubtitleSearchDialog
+			bind:open={searchOpen}
+			{movieId}
+			file={searchFile}
+			existing={subtitles.data?.subtitles ?? []}
+		/>
+	{/key}
+{/if}
+
+{#if manage}
+	<AlertDialog.Root
+		open={deleting !== null}
+		onOpenChange={(open) => {
+			if (!open) deleting = null;
+		}}
+	>
+		<AlertDialog.Content>
+			<AlertDialog.Header>
+				<AlertDialog.Title>Delete this subtitle?</AlertDialog.Title>
+				<AlertDialog.Description>
+					The file <code class="break-all">{deleting?.relativePath}</code> is discarded: moved to
+					the recycle bin when one is set, erased when one is not. Its record is removed too.
+					This cannot be undone.
+				</AlertDialog.Description>
+			</AlertDialog.Header>
+			{#if deleteFailure}
+				<p role="alert" class="text-sm text-destructive">{deleteFailure}</p>
+			{/if}
+			<AlertDialog.Footer>
+				<AlertDialog.Cancel>Cancel</AlertDialog.Cancel>
+				<AlertDialog.Action
+					disabled={remove.isPending || !deleting}
+					onclick={(event) => {
+						// Stay open until the request answers, so a failure is visible.
+						event.preventDefault();
+						if (deleting) remove.mutate(deleting);
+					}}
+				>
+					Delete
+				</AlertDialog.Action>
+			</AlertDialog.Footer>
+		</AlertDialog.Content>
+	</AlertDialog.Root>
 {/if}
