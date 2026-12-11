@@ -126,9 +126,19 @@ no systemd unit yet.
 ## Upgrades and migrations
 
 - Pull the new image and restart. Migrations run at startup.
-- Before a migration runs, Unseenarr copies the database to
-  `/config/backups/pre-migration-<version>.db`.
-- Downgrades are not supported. Restore the pre-migration backup instead.
+- Before pending migrations run on an existing database, Unseenarr copies it
+  with `VACUUM INTO` to
+  `/config/backups/pre-migration-<schema-version>-<timestamp>.db`, where
+  `<schema-version>` is the number of migrations the database has applied
+  (the version it is leaving). A fresh database gets no copy. If the copy
+  cannot be written, the migration does not run.
+- The schema version of a database or backup is the set of migrations
+  recorded in its `seaql_migrations` table, inside the file itself, so it
+  survives being copied by hand. A newer schema version than the running
+  build supports is newer than its migration list.
+- Downgrades are not supported: a build refuses to start on a database
+  whose recorded schema version is newer than it supports. Restore the
+  pre-migration backup instead (see Backup and restore).
 - If a migration fails, the process exits with a clear error and does not serve.
 
 ## Logging
@@ -161,11 +171,18 @@ The Docker image declares it as `HEALTHCHECK`.
   `unseenarr.db.before-restore-<timestamp>` (a safety copy), puts the backup in
   place of `unseenarr.db` before opening it, and removes the marker. A failed
   restore keeps the current database and renames the marker aside.
-- A backup from a newer Unseenarr version is not supported: downgrades are not
-  supported. The `unseenarr.db.before-restore-*` copy stays in
-  `/config/backups` and can be copied back by hand once the version matches.
-  Delete old `unseenarr.db.before-restore-*` files by hand once the restore is
-  verified.
+- A backup whose recorded schema version is newer than the running build
+  supports is not supported: downgrades are not supported. Staging a restore
+  of one is refused, applying a staged one at the next start is refused and
+  keeps the current database, and an older-schema backup restores normally
+  (its pending migrations, and their pre-migration copy, run at that start).
+- The `pre-migration-*` and `unseenarr.db.before-restore-*` copies are not
+  listed on the Backups page and are not pruned by retention; they are for
+  hand recovery. To restore one by hand: stop the container, replace
+  `/config/unseenarr.db` with the copy, and delete any
+  `unseenarr.db-wal`, `unseenarr.db-shm` and `unseenarr.db-journal` beside it
+  (they belong to the replaced database). Delete the copies by hand once the
+  restore is verified.
 - A backup holds the encrypted integration secrets. Restore it on an instance
   with the same generated secret file, otherwise those secrets must be entered
   again.
