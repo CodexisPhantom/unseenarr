@@ -804,6 +804,16 @@ impl Run<'_> {
                     }
                 }
                 None => {
+                    // Checked here as well as in the create itself, so a
+                    // preview counts an excluded movie as skipped, not as
+                    // one a run would create.
+                    if db::import_exclusions::is_movie_excluded(&self.state.db, movie.tmdb_id)
+                        .await
+                        .map_err(failed)?
+                    {
+                        self.skip_movie(movie, "it is on the import exclusion list");
+                        continue;
+                    }
                     self.create_movie(movie, profile_id, &incoming_tags, availability)
                         .await?;
                 }
@@ -865,6 +875,9 @@ impl Run<'_> {
                         self.remember(store::MOVIE_FILE, file.id, row.id).await?;
                     }
                 }
+            }
+            Err(MovieError::Excluded) => {
+                self.skip_movie(movie, "it is on the import exclusion list");
             }
             Err(MovieError::TmdbTaken | MovieError::FolderTaken) => {
                 self.skip_movie(movie, "its folder name is already used in the root folder");

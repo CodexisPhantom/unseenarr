@@ -16,6 +16,7 @@ pub mod error;
 pub mod events;
 mod grab;
 mod health;
+mod import_exclusions;
 mod import_settings;
 pub mod import_sources;
 pub mod importer;
@@ -533,6 +534,14 @@ pub fn routes() -> ApiRouter {
         )
         .require(Permission::ImportRun, routes!(import_sources::run_source))
         .require(Permission::LibraryAdd, routes!(lookup::lookup))
+        .require(
+            Permission::LibraryRead,
+            routes!(import_exclusions::list_exclusions),
+        )
+        .require(
+            Permission::LibraryDelete,
+            routes!(import_exclusions::delete_exclusion),
+        )
         .require(Permission::LibraryAdd, routes!(lookup::lookup_shows))
         .require(Permission::LibraryRead, routes!(movies::list_movies))
         .require(Permission::LibraryAdd, routes!(movies::create_movie))

@@ -521,6 +521,17 @@ fn duplicate_tmdb(tmdb_id: i32) -> CompatError {
     ])
 }
 
+fn excluded_tmdb(tmdb_id: i32) -> CompatError {
+    CompatError::validation_errors(vec![
+        ValidationFailure::new(
+            "tmdbId",
+            "A movie with this TMDB ID is on the import exclusion list",
+        )
+        .attempted_value(tmdb_id)
+        .error_code("ImportExclusionValidator"),
+    ])
+}
+
 /// The library owning `root_folder_id`, or a scoped `404` when the folder is
 /// unknown to the key (ADR 0012, mirroring native handlers).
 async fn library_of_folder(
@@ -630,6 +641,12 @@ pub async fn create_movie(
     {
         return Err(duplicate_tmdb(add.tmdb_id));
     }
+    if db::import_exclusions::is_movie_excluded(&state.db, add.tmdb_id)
+        .await
+        .map_err(db_failed)?
+    {
+        return Err(excluded_tmdb(add.tmdb_id));
+    }
 
     let provider = crate::tmdb::client(&state).await.map_err(|problem| {
         tracing::warn!(code = %problem.code, "radarr compat movie add: tmdb client unavailable");
@@ -679,6 +696,7 @@ pub async fn create_movie(
     .await
     .map_err(|error| match error {
         db::movies::MovieError::TmdbTaken => duplicate_tmdb(add.tmdb_id),
+        db::movies::MovieError::Excluded => excluded_tmdb(add.tmdb_id),
         db::movies::MovieError::FolderTaken => CompatError::validation(
             "folderName",
             "Another movie in this root folder has the same folder name",
@@ -827,8 +845,9 @@ pub(crate) struct DeleteMovieQuery {
     add_import_exclusion: Option<bool>,
 }
 
-/// `DELETE /radarr/api/v3/movie/{id}`. `addImportExclusion` is accepted and
-/// ignored (V1 has no import exclusions).
+/// `DELETE /radarr/api/v3/movie/{id}`. With `addImportExclusion=true` the
+/// movie joins the import exclusion list once its library record is gone,
+/// so no add path (native, compat or instance import) re-adds it.
 pub async fn delete_movie(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
@@ -854,7 +873,7 @@ pub async fn delete_movie(
         movie.root_folder_id,
     )
     .await?;
-    let _ = params.add_import_exclusion;
+    let add_import_exclusion = params.add_import_exclusion.unwrap_or(false);
     let delete_files = params.delete_files.unwrap_or(false);
     // Resolve the folder before any change, so a bad path changes nothing.
     let dir = if delete_files {
@@ -889,6 +908,13 @@ pub async fn delete_movie(
                 CompatError::internal()
             }
         })?;
+    // Recorded right after the library record goes, so a failed folder
+    // discard below does not lose the exclusion.
+    if add_import_exclusion {
+        db::import_exclusions::exclude_movie(&state.db, movie.tmdb_id, &movie.title)
+            .await
+            .map_err(db_failed)?;
+    }
     let mut discard_failed = false;
     if let Some(dir) = dir {
         let path = dir.display().to_string();
@@ -904,7 +930,7 @@ pub async fn delete_movie(
     }
     let event = Event::new("movie.deleted")
         .target("movie", id)
-        .data(json!({ "title": movie.title, "deleteFiles": delete_files }));
+        .data(json!({ "title": movie.title, "deleteFiles": delete_files, "addImportExclusion": add_import_exclusion }));
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     state.publish_movie_changed_in_library(id, library_id);
     if discard_failed {

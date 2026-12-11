@@ -332,9 +332,11 @@ pub(crate) async fn add_missing(
                     }));
                 record(state, actor, ip, event).await;
             }
-            // Another movie holds the folder name; the user can add this
-            // one by hand with a name of their choice.
-            Err(MovieError::TmdbTaken | MovieError::FolderTaken) => {}
+            // Another movie holds the folder name (the user can add this
+            // one by hand with a name of their choice), or the movie is on
+            // the import exclusion list: either way the collection refresh
+            // leaves it out.
+            Err(MovieError::TmdbTaken | MovieError::FolderTaken | MovieError::Excluded) => {}
             Err(error) => return Err(failed(format!("{error:?}"))),
         }
     }

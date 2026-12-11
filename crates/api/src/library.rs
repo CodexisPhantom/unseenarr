@@ -584,6 +584,11 @@ pub async fn adopt(
                 "folder_taken",
                 "Another movie in this root folder has this folder name",
             )),
+            Err(MovieError::Excluded) => failed_items.push(failure(
+                &item.folder_name,
+                "movie_excluded",
+                "The movie is on the import exclusion list",
+            )),
             Err(error) => return Err(failed(format!("{error:?}"))),
         }
     }
