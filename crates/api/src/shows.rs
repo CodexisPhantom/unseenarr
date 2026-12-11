@@ -203,6 +203,9 @@ pub struct EpisodePatch {
 pub struct DeleteParams {
     /// Also delete the show's folder on disk. Default `false`.
     delete_files: Option<bool>,
+    /// Put the show on the import exclusion list, so no add path re-adds
+    /// it. Default `false`.
+    add_import_exclusion: Option<bool>,
 }
 
 fn failed(error: impl std::fmt::Display) -> Problem {
@@ -215,6 +218,9 @@ fn show_error(error: ShowError) -> Problem {
         ShowError::NotFound => Problem::not_found(),
         ShowError::TmdbTaken | ShowError::TvdbTaken => {
             Problem::conflict("show_exists", "The show is already added")
+        }
+        ShowError::Excluded => {
+            Problem::conflict("show_excluded", "The show is on the import exclusion list")
         }
         ShowError::NoYear => Problem::validation("tmdbId", "has no first air date yet, so no year"),
         ShowError::NoTmdbId => failed("show without TMDB id"),
@@ -338,7 +344,7 @@ pub async fn get_show(
     responses(
         (status = 201, description = "The new show", body = Show),
         (status = 403, description = "Permission denied", body = Problem),
-        (status = 409, description = "The show is already added (`show_exists`) or no metadata provider key is set (`provider_not_configured`)", body = Problem),
+        (status = 409, description = "The show is already added (`show_exists`), on the import exclusion list (`show_excluded`) or no metadata provider key is set (`provider_not_configured`)", body = Problem),
         (status = 422, description = "Validation failed", body = Problem),
         (status = 502, description = "Every configured metadata provider failed (`provider_unavailable`, `provider_rate_limited` or `provider_key_rejected`)", body = Problem),
     )
@@ -379,6 +385,12 @@ pub async fn create_show(
             .is_some()
     {
         return Err(show_error(ShowError::TvdbTaken));
+    }
+    if db::import_exclusions::is_show_excluded(&state.db, body.tmdb_id, body.tvdb_id)
+        .await
+        .map_err(failed)?
+    {
+        return Err(show_error(ShowError::Excluded));
     }
 
     // With both ids the TMDB path is used; its details carry the TVDB id too.
@@ -508,6 +520,8 @@ async fn root_path(state: &AppState, show: &shows::Model) -> Result<String, Prob
 
 /// Removes a show from the library. With `deleteFiles=true` the show's
 /// folder is deleted from disk too; by default the folder stays untouched.
+/// With `addImportExclusion=true` the show joins the import exclusion
+/// list, so no add path re-adds it until the entry is removed.
 #[utoipa::path(
     delete,
     path = "/api/v1/shows/{id}",
@@ -544,9 +558,15 @@ pub async fn delete_show(
             .map_err(failed)?;
     }
     db::shows::delete(&state.db, id).await.map_err(show_error)?;
+    let add_import_exclusion = params.add_import_exclusion.unwrap_or(false);
+    if add_import_exclusion {
+        db::import_exclusions::exclude_show(&state.db, show.tmdb_id, show.tvdb_id, &show.title)
+            .await
+            .map_err(failed)?;
+    }
     let event = Event::new("show.deleted")
         .target("show", id)
-        .data(json!({ "title": show.title, "deleteFiles": delete_files }));
+        .data(json!({ "title": show.title, "deleteFiles": delete_files, "addImportExclusion": add_import_exclusion }));
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     state.publish_show_changed_in_library(id, library_id);
     Ok(StatusCode::NO_CONTENT)

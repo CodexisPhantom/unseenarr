@@ -139,6 +139,8 @@ pub enum MovieError {
     NotFound,
     /// The movie is in the library already.
     TmdbTaken,
+    /// The movie is on the import exclusion list.
+    Excluded,
     /// Another movie of the root folder has this folder name, ignoring case.
     FolderTaken,
     /// A root folder, quality profile or tag id does not exist.
@@ -417,6 +419,12 @@ pub async fn create_with_files(
         .is_some()
     {
         return Err(MovieError::TmdbTaken);
+    }
+    // Enforced here, in the one place every add path goes through, so a
+    // native, compat, instance-import, adoption or collection add cannot
+    // re-add an excluded movie by forgetting its own check.
+    if crate::import_exclusions::is_movie_excluded(&txn, new.metadata.tmdb_id).await? {
+        return Err(MovieError::Excluded);
     }
     let wanted = new.folder_name.to_lowercase();
     let clash = movies::Entity::find()
@@ -1232,6 +1240,35 @@ mod lifecycle_tests {
             find_by_tmdb_id(&db, 700).await.unwrap().is_none(),
             "nothing stored"
         );
+    }
+
+    #[tokio::test]
+    async fn create_refuses_an_excluded_movie_and_accepts_it_once_unexcluded() {
+        let (db, _dir) = temp_db().await;
+        let root = root(&db).await;
+        let hd = profile(&db, "HD").await;
+        crate::import_exclusions::exclude_movie(&db, 603, "The Matrix")
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            create(&db, new_movie(603, "The Matrix", root), &[hd], &[]).await,
+            Err(MovieError::Excluded)
+        ));
+        assert!(
+            find_by_tmdb_id(&db, 603).await.unwrap().is_none(),
+            "nothing stored"
+        );
+
+        let rows = crate::import_exclusions::list(&db).await.unwrap();
+        assert!(
+            crate::import_exclusions::delete(&db, rows[0].id)
+                .await
+                .unwrap()
+        );
+        create(&db, new_movie(603, "The Matrix", root), &[hd], &[])
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

@@ -336,6 +336,17 @@ fn duplicate_tmdb(tmdb_id: i32) -> CompatError {
     ])
 }
 
+fn excluded_tvdb(tvdb_id: i32) -> CompatError {
+    CompatError::validation_errors(vec![
+        ValidationFailure::new(
+            "tvdbId",
+            "A series with this TVDB ID is on the import exclusion list",
+        )
+        .attempted_value(tvdb_id)
+        .error_code("ImportExclusionValidator"),
+    ])
+}
+
 /// The library owning `root_folder_id`, or a scoped `404` when the folder is
 /// unknown to the key (mirroring the Radarr compat writers).
 async fn library_of_folder(
@@ -646,6 +657,12 @@ pub async fn create_series(
     {
         return Err(duplicate_tmdb(tmdb_id));
     }
+    if db::import_exclusions::is_show_excluded(&state.db, add.tmdb_id, Some(add.tvdb_id))
+        .await
+        .map_err(db_failed)?
+    {
+        return Err(excluded_tvdb(add.tvdb_id));
+    }
 
     let provider = tv_provider(&state).await?;
     let metadata = match db::shows::Metadata::fetch_by_tvdb_id(provider.as_ref(), add.tvdb_id).await
@@ -737,6 +754,7 @@ pub async fn create_series(
     .map_err(|error| match error {
         db::shows::ShowError::TvdbTaken => duplicate_tvdb(fetched_tvdb_id),
         db::shows::ShowError::TmdbTaken => duplicate_tmdb(fetched_tmdb_id),
+        db::shows::ShowError::Excluded => excluded_tvdb(fetched_tvdb_id),
         db::shows::ShowError::Db(error) => db_failed(error),
         other => {
             tracing::error!(?other, "sonarr compat series add: unexpected create error");
@@ -876,8 +894,9 @@ pub(crate) struct DeleteSeriesQuery {
 }
 
 /// `DELETE /sonarr/api/v3/series/{id}` (`library:delete`).
-/// `addImportExclusion` is accepted and ignored (V1 has no import
-/// exclusions). With `deleteFiles=true` the library record goes first and
+/// With `addImportExclusion=true` the show joins the import exclusion list
+/// once its library record is gone, so no add path re-adds it. With
+/// `deleteFiles=true` the library record goes first and
 /// the folder is discarded after it (mirroring the Radarr compat delete):
 /// a failed discard leaves an orphan folder on disk, logged with its path,
 /// and the removal still reports success — an orphan folder is recoverable,
@@ -907,7 +926,7 @@ pub async fn delete_series(
         show.root_folder_id,
     )
     .await?;
-    let _ = params.add_import_exclusion;
+    let add_import_exclusion = params.add_import_exclusion.unwrap_or(false);
     let delete_files = params.delete_files.unwrap_or(false);
     // Resolve the folder before any change, so a bad path changes nothing.
     let dir = if delete_files {
@@ -944,6 +963,13 @@ pub async fn delete_series(
                 CompatError::internal()
             }
         })?;
+    // Recorded right after the library record goes, so a failed folder
+    // discard below does not lose the exclusion.
+    if add_import_exclusion {
+        db::import_exclusions::exclude_show(&state.db, show.tmdb_id, show.tvdb_id, &show.title)
+            .await
+            .map_err(db_failed)?;
+    }
     if let Some(dir) = dir {
         let path = dir.display().to_string();
         if let Err(error) = crate::recycle_bin::discard(&state, dir, &show.folder_name).await {
@@ -957,7 +983,7 @@ pub async fn delete_series(
     }
     let event = Event::new("show.deleted")
         .target("show", id)
-        .data(json!({ "title": show.title, "deleteFiles": delete_files }));
+        .data(json!({ "title": show.title, "deleteFiles": delete_files, "addImportExclusion": add_import_exclusion }));
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     state.publish_show_changed_in_library(id, library_id);
     Ok(StatusCode::NO_CONTENT)

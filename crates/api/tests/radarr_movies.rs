@@ -1493,6 +1493,12 @@ async fn delete_movie_respects_delete_files_and_permissions() {
     assert_eq!(deleted.status, StatusCode::OK, "{deleted:?}");
     assert!(!std::path::Path::new(&path).exists());
     assert!(std::path::Path::new(&lib.root_path).exists());
+    assert!(
+        !db::import_exclusions::is_movie_excluded(&lib.app.state.db, 603)
+            .await
+            .unwrap(),
+        "addImportExclusion=false records nothing"
+    );
     let gone = lib
         .app
         .send(req(&format!("/radarr/api/v3/movie/{id}"), &lib.key))
@@ -1513,7 +1519,8 @@ async fn delete_movie_respects_delete_files_and_permissions() {
     let path = created.body["path"].as_str().unwrap().to_owned();
     std::fs::create_dir_all(&path).unwrap();
 
-    // `addImportExclusion` is accepted and ignored: the folder still stays.
+    // `addImportExclusion=true` records the exclusion; without
+    // `deleteFiles` the folder still stays.
     let deleted = lib
         .app
         .send(delete_req(
@@ -1523,6 +1530,11 @@ async fn delete_movie_respects_delete_files_and_permissions() {
         .await;
     assert_eq!(deleted.status, StatusCode::OK, "{deleted:?}");
     assert!(std::path::Path::new(&path).exists());
+    assert!(
+        db::import_exclusions::is_movie_excluded(&lib.app.state.db, 603)
+            .await
+            .unwrap()
+    );
 
     // Missing movie is a compat 404.
     let missing = lib
@@ -1603,6 +1615,143 @@ async fn delete_movie_removes_the_library_entry_before_discarding_files() {
         .send(req(&format!("/radarr/api/v3/movie/{id}"), &lib.key))
         .await;
     assert_eq!(gone.status, StatusCode::NOT_FOUND, "{gone:?}");
+}
+
+#[tokio::test]
+async fn delete_with_import_exclusion_blocks_readding_until_removed() {
+    let (lib, _server) = write_lib(&["library:add", "library:delete", "library:read"]).await;
+    let root_folder_id = db::root_folders::list(&lib.app.state.db).await.unwrap()[0].id;
+
+    let created = lib
+        .app
+        .send(post_json(
+            "/radarr/api/v3/movie",
+            &lib.key,
+            seerr_add_body(&lib, true, false),
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.body["id"].as_i64().unwrap();
+
+    let deleted = lib
+        .app
+        .send(delete_req(
+            &format!("/radarr/api/v3/movie/{id}?addImportExclusion=true"),
+            &lib.key,
+        ))
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{deleted:?}");
+
+    // Compat re-add is a validation array on tmdbId.
+    let blocked = lib
+        .app
+        .send(post_json(
+            "/radarr/api/v3/movie",
+            &lib.key,
+            seerr_add_body(&lib, true, false),
+        ))
+        .await;
+    assert_eq!(blocked.status, StatusCode::BAD_REQUEST, "{}", blocked.body);
+    let errors = blocked.body.as_array().unwrap();
+    assert_eq!(errors[0]["propertyName"], "tmdbId");
+    assert_eq!(errors[0]["errorCode"], "ImportExclusionValidator");
+    assert_eq!(errors[0]["attemptedValue"], 603);
+
+    // The native add path refuses it too.
+    let native_blocked = lib
+        .app
+        .send(owner_post(
+            "/api/v1/movies",
+            &lib.app.owner,
+            json!({
+                "tmdbId": 603,
+                "rootFolderId": root_folder_id,
+                "qualityProfileIds": [lib.profile],
+            }),
+        ))
+        .await;
+    assert_eq!(
+        native_blocked.status,
+        StatusCode::CONFLICT,
+        "{}",
+        native_blocked.body
+    );
+    assert_eq!(native_blocked.body["code"], "movie_excluded");
+
+    // The exclusion is listed natively and removing it unblocks the add.
+    let listed = lib
+        .app
+        .send(native_get(
+            "/api/v1/import-exclusions".to_owned(),
+            &lib.app.owner,
+        ))
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let rows = listed.body.as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["kind"], "movie");
+    assert_eq!(rows[0]["tmdbId"], 603);
+    assert_eq!(rows[0]["title"], "The Matrix");
+    let exclusion_id = rows[0]["id"].as_i64().unwrap();
+
+    let removed = lib
+        .app
+        .send(
+            Request::delete(format!("/api/v1/import-exclusions/{exclusion_id}"))
+                .header(header::HOST, HOST)
+                .header(header::COOKIE, &lib.app.owner)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT, "{removed:?}");
+
+    let recreated = lib
+        .app
+        .send(post_json(
+            "/radarr/api/v3/movie",
+            &lib.key,
+            seerr_add_body(&lib, true, false),
+        ))
+        .await;
+    assert_eq!(recreated.status, StatusCode::CREATED, "{}", recreated.body);
+    let id = recreated.body["id"].as_i64().unwrap();
+
+    // The native delete honours the same parameter.
+    let native_deleted = lib
+        .app
+        .send(
+            Request::delete(format!("/api/v1/movies/{id}?addImportExclusion=true"))
+                .header(header::HOST, HOST)
+                .header(header::COOKIE, &lib.app.owner)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        native_deleted.status,
+        StatusCode::NO_CONTENT,
+        "{native_deleted:?}"
+    );
+    assert!(
+        db::import_exclusions::is_movie_excluded(&lib.app.state.db, 603)
+            .await
+            .unwrap()
+    );
+    let blocked_again = lib
+        .app
+        .send(post_json(
+            "/radarr/api/v3/movie",
+            &lib.key,
+            seerr_add_body(&lib, true, false),
+        ))
+        .await;
+    assert_eq!(
+        blocked_again.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        blocked_again.body
+    );
 }
 
 #[tokio::test]

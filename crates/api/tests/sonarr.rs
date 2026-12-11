@@ -2147,6 +2147,146 @@ async fn delete_series_removes_record_and_folder_only_when_asked() {
 }
 
 #[tokio::test]
+async fn delete_with_import_exclusion_blocks_readding_until_removed() {
+    let server = MockServer::start().await;
+    mount_tmdb_show(&server).await;
+    let app = App::with_tmdb_url(server.uri()).await;
+    app.configure_tmdb_key().await;
+    let tv_dir = tempfile::tempdir().unwrap();
+    let root_path = tv_dir.path().to_string_lossy().into_owned();
+    let root = db::root_folders::create(&app.state.db, root_path.clone())
+        .await
+        .unwrap();
+    let profile = db::profiles::list(&app.state.db)
+        .await
+        .unwrap()
+        .first()
+        .expect("seeded profile")
+        .id;
+    let key = app
+        .create_key(
+            &app.owner,
+            &["library:add", "library:delete", "library:read"],
+        )
+        .await;
+    let seerr_body = json!({
+        "tvdbId": 2001,
+        "title": "Test Show",
+        "qualityProfileId": profile,
+        "seasons": [{ "seasonNumber": 1, "monitored": true }],
+        "monitored": true,
+        "monitorNewItems": "all",
+        "rootFolderPath": root_path,
+        "seriesType": "standard",
+        "addOptions": { "searchForMissingEpisodes": false },
+    });
+
+    let created = app
+        .send(json_req(
+            Method::POST,
+            "/sonarr/api/v3/series",
+            &key,
+            seerr_body.clone(),
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.body["id"].as_i64().unwrap();
+
+    let deleted = app
+        .send(
+            req(
+                Method::DELETE,
+                &format!("/sonarr/api/v3/series/{id}?addImportExclusion=true"),
+            )
+            .header("X-Api-Key", &key)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    assert!(
+        db::import_exclusions::is_show_excluded(&app.state.db, Some(1001), Some(2001))
+            .await
+            .unwrap()
+    );
+
+    // Compat re-add is a validation array on tvdbId.
+    let blocked = app
+        .send(json_req(
+            Method::POST,
+            "/sonarr/api/v3/series",
+            &key,
+            seerr_body.clone(),
+        ))
+        .await;
+    assert_eq!(blocked.status, StatusCode::BAD_REQUEST, "{}", blocked.body);
+    let errors = blocked.body.as_array().unwrap();
+    assert_eq!(errors[0]["propertyName"], "tvdbId");
+    assert_eq!(errors[0]["errorCode"], "ImportExclusionValidator");
+    assert_eq!(errors[0]["attemptedValue"], 2001);
+
+    // The native add path refuses it by TMDB id too.
+    let native_body = json!({ "tmdbId": 1001, "rootFolderId": root.id });
+    let native_blocked = app
+        .send(
+            req(Method::POST, "/api/v1/shows")
+                .header(header::COOKIE, &app.owner)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(native_body.to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        native_blocked.status,
+        StatusCode::CONFLICT,
+        "{}",
+        native_blocked.body
+    );
+    assert_eq!(native_blocked.body["code"], "show_excluded");
+
+    // Removing the entry natively unblocks the add.
+    let listed = app
+        .send(
+            req(Method::GET, "/api/v1/import-exclusions")
+                .header(header::COOKIE, &app.owner)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let rows = listed.body.as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["kind"], "show");
+    assert_eq!(rows[0]["tmdbId"], 1001);
+    assert_eq!(rows[0]["tvdbId"], 2001);
+    let exclusion_id = rows[0]["id"].as_i64().unwrap();
+
+    let removed = app
+        .send(
+            req(
+                Method::DELETE,
+                &format!("/api/v1/import-exclusions/{exclusion_id}"),
+            )
+            .header(header::COOKIE, &app.owner)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.body);
+
+    let recreated = app
+        .send(
+            req(Method::POST, "/api/v1/shows")
+                .header(header::COOKIE, &app.owner)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(native_body.to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(recreated.status, StatusCode::CREATED, "{}", recreated.body);
+}
+
+#[tokio::test]
 async fn series_writes_honour_library_scope() {
     let app = App::new().await;
     let allowed_dir = tempfile::tempdir().unwrap();
