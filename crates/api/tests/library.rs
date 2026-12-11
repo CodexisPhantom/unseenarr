@@ -255,11 +255,14 @@ fn tree(root: &Path) {
     write(root, "Empty (2000)/readme.txt", 5);
 }
 
-/// Every path under `root` with size and modification time. A directory's
-/// modification time is not recorded: Windows updates it lazily after a child
-/// changes, so it is not evidence that a file changed.
-fn snapshot(root: &Path) -> Vec<(String, u64, std::time::SystemTime)> {
-    fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, u64, std::time::SystemTime)>) {
+/// Every path under `root` with size, modification time and, for files,
+/// the full contents: the byte-identical guarantee adoption makes is
+/// about the bytes, so the snapshot must compare them, not just sizes
+/// and times. A directory's modification time is not recorded: Windows
+/// updates it lazily after a child changes, so it is not evidence that a
+/// file changed.
+fn snapshot(root: &Path) -> Vec<(String, u64, std::time::SystemTime, Vec<u8>)> {
+    fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, u64, std::time::SystemTime, Vec<u8>)>) {
         for entry in fs::read_dir(dir).unwrap() {
             let entry = entry.unwrap();
             let meta = entry.metadata().unwrap();
@@ -269,12 +272,12 @@ fn snapshot(root: &Path) -> Vec<(String, u64, std::time::SystemTime)> {
                 .unwrap()
                 .display()
                 .to_string();
-            let modified = if meta.is_dir() {
-                std::time::UNIX_EPOCH
+            let (modified, contents) = if meta.is_dir() {
+                (std::time::UNIX_EPOCH, Vec::new())
             } else {
-                meta.modified().unwrap()
+                (meta.modified().unwrap(), fs::read(entry.path()).unwrap())
             };
-            out.push((name, meta.len(), modified));
+            out.push((name, meta.len(), modified, contents));
             if meta.is_dir() {
                 walk(&entry.path(), root, out);
             }
