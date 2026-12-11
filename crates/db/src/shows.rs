@@ -215,6 +215,16 @@ pub async fn set_episodes_monitored(
     ids: &[i32],
     monitored: bool,
 ) -> Result<(), DbErr> {
+    set_episodes_monitored_in(db, ids, monitored).await
+}
+
+/// `set_episodes_monitored` on an existing connection, so callers can run
+/// it inside a larger transaction. The caller commits or rolls back.
+async fn set_episodes_monitored_in<C: ConnectionTrait>(
+    db: &C,
+    ids: &[i32],
+    monitored: bool,
+) -> Result<(), DbErr> {
     if ids.is_empty() {
         return Ok(());
     }
@@ -719,7 +729,9 @@ pub async fn create_with_season_flags(
 /// files and their episode links are stored together or not at all.
 /// `season_folder` is the value read from disk (docs/09-filesystem.md).
 /// A file that covers an episode the metadata does not list fails the
-/// whole create.
+/// whole create. With `monitor_option` `missing`, the episodes a file
+/// covers are unmonitored in the same transaction (they are not missing
+/// any more), so a failure there rolls the whole create back too.
 pub async fn create_with_episode_files(
     db: &DatabaseConnection,
     new: NewShow,
@@ -727,6 +739,7 @@ pub async fn create_with_episode_files(
     files: &[AdoptedEpisodeFile],
 ) -> Result<shows::Model, ShowError> {
     check_can_create(db, &new.metadata).await?;
+    let unmonitor_covered = new.monitor_option == "missing";
     let txn = db.begin().await?;
     let (show, episode_ids) = insert_show(&txn, new, &[], season_folder).await?;
     for file in files {
@@ -760,6 +773,15 @@ pub async fn create_with_episode_files(
             .insert(&txn)
             .await?;
         }
+    }
+    if unmonitor_covered {
+        let covered: Vec<i32> = files
+            .iter()
+            .flat_map(|file| &file.episodes)
+            .filter_map(|key| episode_ids.get(key))
+            .copied()
+            .collect();
+        set_episodes_monitored_in(&txn, &covered, false).await?;
     }
     txn.commit().await?;
     Ok(show)

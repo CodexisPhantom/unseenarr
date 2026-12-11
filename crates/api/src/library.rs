@@ -1205,7 +1205,6 @@ pub async fn adopt_shows(
             "tvdb"
         };
         let mut stored = Vec::new();
-        let mut covered: HashSet<(i32, i32)> = HashSet::new();
         let mut unmatched_file_count = 0usize;
         for file in &files {
             let name = file
@@ -1224,7 +1223,6 @@ pub async fn adopt_shows(
             } else {
                 parsed.quality
             };
-            covered.extend(episodes.iter().copied());
             stored.push(db::shows::AdoptedEpisodeFile {
                 relative_path: file.relative_path.clone(),
                 size: i64::try_from(file.size).unwrap_or(i64::MAX),
@@ -1271,24 +1269,8 @@ pub async fn adopt_shows(
                 continue;
             }
         };
-        // `missing` monitors episodes without a file (docs/09). The
-        // create counted every episode as missing, so the covered ones
-        // are unmonitored now that their files are stored.
-        if body.monitor_option == "missing" && !covered.is_empty() {
-            let episodes = db::shows::episodes_of(&state.db, show.id)
-                .await
-                .map_err(failed)?;
-            let ids: Vec<i32> = episodes
-                .iter()
-                .filter(|episode| {
-                    covered.contains(&(episode.season_number, episode.episode_number))
-                })
-                .map(|episode| episode.id)
-                .collect();
-            if let Err(error) = db::shows::set_episodes_monitored(&state.db, &ids, false).await {
-                tracing::warn!(%error, show_id = show.id, "adopted show: could not unmonitor covered episodes");
-            }
-        }
+        // `missing` was handled inside the create transaction: either the
+        // covered episodes are unmonitored now or nothing was stored.
         let event = Event::new("show.adopted")
             .target("show", show.id)
             .data(json!({

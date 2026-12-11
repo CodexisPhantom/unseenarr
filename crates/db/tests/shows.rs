@@ -3,7 +3,7 @@
 use db::entities::{root_folders, shows};
 use db::shows::{Metadata, NewShow};
 use db::testing::temp_db;
-use sea_orm::{ActiveModelTrait, DatabaseConnection, Set};
+use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseConnection, Set, Statement};
 use unseenarr_core::http::OutboundClient;
 use unseenarr_core::tmdb::TmdbClient;
 use wiremock::matchers::{method, path, query_param};
@@ -395,6 +395,48 @@ async fn create_with_episode_files_rolls_back_for_an_unknown_episode() {
             release_group: None,
             scene_name: None,
             episodes: vec![(9, 9)],
+        }],
+    )
+    .await;
+    assert!(created.is_err());
+    assert!(db::shows::list(&db).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn create_with_episode_files_rolls_back_when_unmonitoring_covered_episodes_fails() {
+    let server = MockServer::start().await;
+    mount_show(&server).await;
+    let (db, _dir) = temp_db().await;
+    let metadata = Metadata::fetch(&tmdb(&server), 1001).await.unwrap();
+    // Force the `missing` unmonitoring UPDATE to fail, after the show and
+    // its files are already inside the transaction: the whole adoption
+    // must roll back, not report success with the wrong monitoring.
+    db.execute_raw(Statement::from_string(
+        db.get_database_backend(),
+        "CREATE TRIGGER fail_unmonitor BEFORE UPDATE OF monitored ON episodes \
+         BEGIN SELECT RAISE(ABORT, 'forced failure'); END",
+    ))
+    .await
+    .unwrap();
+    let created = db::shows::create_with_episode_files(
+        &db,
+        NewShow {
+            metadata,
+            metadata_provider: "tmdb".into(),
+            root_folder_id: root_folder(&db).await,
+            folder_name: "Test Show".into(),
+            monitored: true,
+            monitor_new_items: "all".into(),
+            monitor_option: "missing".into(),
+        },
+        false,
+        &[db::shows::AdoptedEpisodeFile {
+            relative_path: "S01E01.mkv".into(),
+            size: 1,
+            quality_id: 3,
+            release_group: None,
+            scene_name: None,
+            episodes: vec![(1, 1)],
         }],
     )
     .await;
