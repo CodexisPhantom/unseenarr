@@ -176,6 +176,18 @@ impl DeletedFile {
             added_at: file.added_at.clone(),
         }
     }
+
+    fn of_episode(file: &db::entities::episode_files::Model) -> Self {
+        Self {
+            id: file.id,
+            relative_path: file.relative_path.clone(),
+            size: file.size,
+            quality_id: file.quality_id,
+            release_group: file.release_group.clone(),
+            scene_name: file.scene_name.clone(),
+            added_at: file.added_at.clone(),
+        }
+    }
 }
 
 /// What one successful import placed.
@@ -193,11 +205,19 @@ pub struct Outcome {
     pub skipped_sidecars: Vec<PathBuf>,
 }
 
+/// One file a show import placed, with the files it replaced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TvFileOutcome {
+    pub file_id: i32,
+    /// Episode files removed because this file took over their episodes.
+    pub deleted_files: Vec<DeletedFile>,
+}
+
 /// What one successful show import placed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TvOutcome {
     pub show_id: i32,
-    pub file_ids: Vec<i32>,
+    pub files: Vec<TvFileOutcome>,
     pub targets: Vec<PathBuf>,
     pub hardlinked: bool,
     pub already: bool,
@@ -597,20 +617,35 @@ async fn attempt_tv(
             {
                 Ok(Some((_, after))) => {
                     publish_state(state, download.id, &before, &after.state, library_id);
-                    crate::notifications::notify(
-                        state,
-                        "imported",
-                        serde_json::json!({
-                            "showId": outcome.show_id,
-                            "showTitle": show_title,
-                            "downloadId": download.id,
-                            "releaseTitle": download.release_title,
-                            "hardlinked": outcome.hardlinked,
-                            "episodeFileIds": outcome.file_ids,
-                            "skipped": outcome.skipped,
-                        }),
-                    )
-                    .await;
+                    // One notification per placed file, as the Sonarr
+                    // Download payload carries a single episode file.
+                    for file in &outcome.files {
+                        crate::notifications::notify(
+                            state,
+                            "imported",
+                            serde_json::json!({
+                                "showId": outcome.show_id,
+                                "showTitle": show_title,
+                                "downloadId": download.id,
+                                "releaseTitle": download.release_title,
+                                "hardlinked": outcome.hardlinked,
+                                "fileId": file.file_id,
+                                "episodeFileIds": [file.file_id],
+                                "isUpgrade": !file.deleted_files.is_empty(),
+                                "deletedFiles": file.deleted_files.iter().map(|deleted| serde_json::json!({
+                                    "id": deleted.id,
+                                    "relativePath": deleted.relative_path,
+                                    "size": deleted.size,
+                                    "qualityId": deleted.quality_id,
+                                    "releaseGroup": deleted.release_group,
+                                    "sceneName": deleted.scene_name,
+                                    "addedAt": deleted.added_at,
+                                })).collect::<Vec<_>>(),
+                                "skipped": outcome.skipped,
+                            }),
+                        )
+                        .await;
+                    }
                 }
                 Ok(None) => {
                     tracing::warn!(download = download.id, "could not finish import");
@@ -628,7 +663,7 @@ async fn attempt_tv(
             tracing::info!(
                 download = download.id,
                 show = outcome.show_id,
-                files = outcome.file_ids.len(),
+                files = outcome.files.len(),
                 hardlinked = outcome.hardlinked,
                 already = outcome.already,
                 skipped = outcome.skipped.len(),
@@ -1096,6 +1131,7 @@ struct TvPlaced {
     target: PathBuf,
     hardlinked: bool,
     already: bool,
+    deleted_files: Vec<DeletedFile>,
 }
 
 /// Imports one show download: every video file lands in its season folder
@@ -1299,6 +1335,7 @@ pub(crate) async fn import_tv_with(
                     target,
                     hardlinked,
                     already: true,
+                    deleted_files: Vec::new(),
                 });
                 continue;
             }
@@ -1437,6 +1474,7 @@ pub(crate) async fn import_tv_with(
 
         // Upgrade: detach each covered episode from its previous file, and
         // remove a file that covers nothing any more.
+        let mut deleted_files = Vec::new();
         for episode_id in &ids {
             let covering = db::shows::files_of_episode(context.db, *episode_id)
                 .await
@@ -1452,6 +1490,7 @@ pub(crate) async fn import_tv_with(
                     .await
                     .map_err(failed)?;
                 if remaining.is_empty() {
+                    deleted_files.push(DeletedFile::of_episode(&old));
                     let old_path = show_dir.join(&old.relative_path);
                     let bin = context.recycle_bin.clone();
                     let rel = old.relative_path.clone();
@@ -1490,6 +1529,7 @@ pub(crate) async fn import_tv_with(
             target,
             hardlinked: placement.hardlinked,
             already: false,
+            deleted_files,
         });
     }
 
@@ -1517,7 +1557,13 @@ pub(crate) async fn import_tv_with(
     }
     Ok(TvOutcome {
         show_id,
-        file_ids: placed.iter().map(|placed| placed.file_id).collect(),
+        files: placed
+            .iter()
+            .map(|placed| TvFileOutcome {
+                file_id: placed.file_id,
+                deleted_files: placed.deleted_files.clone(),
+            })
+            .collect(),
         targets: placed.iter().map(|placed| placed.target.clone()).collect(),
         hardlinked: placed.iter().any(|placed| placed.hardlinked),
         already: placed.iter().all(|placed| placed.already),
