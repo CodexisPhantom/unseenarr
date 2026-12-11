@@ -167,6 +167,7 @@ dependencies = [
  "fs4",
  "futures-util",
  "hkdf 0.13.0",
+ "ipnet",
  "libc",
  "rand 0.8.8",
  "rust-embed",

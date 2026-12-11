@@ -83,6 +83,9 @@ pub struct AppState {
     /// The CSRF Origin check compares cookie mutations against this; without
     /// one it compares against the request `Host` instead (docs/11-security.md).
     pub base_origin: Option<String>,
+    /// CIDRs from `UNSEENARR_TRUSTED_PROXIES` whose `X-Forwarded-For` chain
+    /// is trusted when resolving the client address (docs/10-configuration.md).
+    pub trusted_proxies: Arc<[ipnet::IpNet]>,
     pub auth: auth::Auth,
     pub policy: auth::Policy,
     pub setup: setup::Setup,
@@ -337,7 +340,13 @@ impl AppState {
         base_url: Option<&str>,
     ) -> AuthResult<Self> {
         let base_path = base_path::from_url(base_url);
-        let (auth, policy) = auth::build(db.clone(), secret, base_url).await?;
+        let trusted_proxies = audit::parse_trusted_proxies(
+            std::env::var("UNSEENARR_TRUSTED_PROXIES").ok().as_deref(),
+        )
+        .map_err(|error| {
+            AuthError::internal(format!("parse UNSEENARR_TRUSTED_PROXIES: {error}"))
+        })?;
+        let (auth, policy) = auth::build(db.clone(), secret, base_url, &trusted_proxies).await?;
         let disabled = db::users::disabled_ids(&db)
             .await
             .map_err(|error| AuthError::internal(format!("load disabled users: {error}")))?;
@@ -349,6 +358,7 @@ impl AppState {
             db,
             base_path,
             base_origin: base_url.and_then(base_path::origin),
+            trusted_proxies,
             auth,
             policy,
             setup: setup::Setup::default(),
@@ -398,6 +408,16 @@ impl AppState {
     #[must_use]
     pub fn with_backups_dir(mut self, dir: PathBuf) -> Self {
         self.backups_dir = dir;
+        self
+    }
+
+    /// Overrides the trusted proxies used to resolve the client address.
+    /// Production reads `UNSEENARR_TRUSTED_PROXIES` in [`AppState::new`],
+    /// which also gives the list to the auth rate limiter; this exists so
+    /// tests can set it without the environment.
+    #[must_use]
+    pub fn with_trusted_proxies(mut self, trusted_proxies: Arc<[ipnet::IpNet]>) -> Self {
+        self.trusted_proxies = trusted_proxies;
         self
     }
 }
