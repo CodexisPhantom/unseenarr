@@ -1,10 +1,10 @@
 import type { QueryClient } from '@tanstack/svelte-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-	EVENTS_URL,
 	INITIAL_BACKOFF_MS,
 	MAX_BACKOFF_MS,
 	events,
+	eventsUrl,
 	movieUpdatedQueryKeys,
 	showUpdatedQueryKeys
 } from './events.svelte.js';
@@ -78,7 +78,22 @@ describe('events', () => {
 		events.disconnect();
 		vi.useRealTimers();
 		vi.restoreAllMocks();
+		vi.unstubAllGlobals();
 		globalThis.EventSource = originalEventSource;
+	});
+
+	it('prefixes the events URL with the sub-path base', () => {
+		const { client } = makeQueryClient();
+
+		expect(eventsUrl()).toBe('/api/v1/events');
+
+		vi.stubGlobal('document', {
+			querySelector: () => ({ getAttribute: () => '/unseenarr' })
+		});
+		expect(eventsUrl()).toBe('/unseenarr/api/v1/events');
+
+		events.connect(client);
+		expect(MockEventSource.instances[0]?.url).toBe('/unseenarr/api/v1/events');
 	});
 
 	it('opens a single EventSource and tracks connected state', () => {
@@ -88,7 +103,7 @@ describe('events', () => {
 		events.connect(client);
 
 		expect(MockEventSource.instances).toHaveLength(1);
-		expect(MockEventSource.instances[0]?.url).toBe(EVENTS_URL);
+		expect(MockEventSource.instances[0]?.url).toBe(eventsUrl());
 		expect(events.connected).toBe(false);
 
 		MockEventSource.instances[0]?.emitOpen();
