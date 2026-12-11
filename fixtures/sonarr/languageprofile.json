@@ -1,0 +1,29 @@
+[
+  {
+    "id": 1,
+    "name": "English",
+    "upgradeAllowed": true,
+    "cutoff": {
+      "id": 1,
+      "name": "English"
+    },
+    "languages": [
+      {
+        "id": 0,
+        "language": {
+          "id": 1,
+          "name": "English"
+        },
+        "allowed": true
+      },
+      {
+        "id": 0,
+        "language": {
+          "id": 7,
+          "name": "Japanese"
+        },
+        "allowed": false
+      }
+    ]
+  }
+]

@@ -8,6 +8,8 @@ export type MovieSubtitle = components['schemas']['Subtitle'];
 export type MovieSubtitles = components['schemas']['MovieSubtitles'];
 export type SubtitleSettings = components['schemas']['SubtitleSettings'];
 export type SubtitleSettingsPatch = components['schemas']['SubtitleSettingsPatch'];
+export type SubtitleCandidate = components['schemas']['SubtitleCandidate'];
+export type DownloadSubtitle = components['schemas']['DownloadSubtitle'];
 
 export const subtitleKinds: readonly { value: SubtitleKind; label: string }[] = [
 	{ value: 'normal', label: 'Normal' },
@@ -222,4 +224,86 @@ export function settingsChanges(draft: SettingsDraft, settings: SubtitleSettings
  */
 export function credentialsRemovalPatch(): SubtitleSettingsPatch {
 	return { username: '', password: '' };
+}
+
+/**
+ * The provider, language and kind that name one manual-search candidate.
+ * A download asks for exactly these three, so they are what the dialog
+ * remembers per candidate.
+ */
+export function candidateKey(
+	candidate: Pick<SubtitleCandidate, 'providerId' | 'language' | 'kind'>
+): string {
+	return `${candidate.providerId}|${candidate.language}|${candidate.kind}`;
+}
+
+/** The badges worth showing next to a candidate release. */
+export function candidateFlags(candidate: SubtitleCandidate): string[] {
+	const flags: string[] = [];
+	if (candidate.hashMatch) flags.push('Hash match');
+	if (candidate.trusted) flags.push('Trusted');
+	if (candidate.machineTranslated) flags.push('Machine translated');
+	return flags;
+}
+
+/** Whether a video file already has a subtitle of this language and kind. */
+export function fileHasSubtitle(
+	subtitles: readonly MovieSubtitle[],
+	movieFileId: number,
+	language: string,
+	kind: string
+): boolean {
+	return subtitles.some(
+		(subtitle) =>
+			subtitle.movieFileId === movieFileId &&
+			subtitle.language === language &&
+			subtitle.kind === kind
+	);
+}
+
+/** The body a manual download sends for one candidate. */
+export function downloadBody(candidate: SubtitleCandidate): DownloadSubtitle {
+	return { providerId: candidate.providerId, language: candidate.language, kind: candidate.kind };
+}
+
+/**
+ * Whether a candidate's Download button must stay disabled: it was already
+ * downloaded in this dialog, a download is running, or the file already
+ * has this language and kind (the API refuses those with 409).
+ */
+export function isDownloadDisabled(
+	downloaded: boolean,
+	pending: boolean,
+	alreadyPresent: boolean
+): boolean {
+	return downloaded || pending || alreadyPresent;
+}
+
+/** The Download button text for its current state. */
+export function downloadLabel(downloaded: boolean, pending: boolean): string {
+	if (downloaded) return 'Downloaded';
+	if (pending) return 'Downloading…';
+	return 'Download';
+}
+
+/** The confirmation shown after a manual download. */
+export function downloadedMessage(subtitle: MovieSubtitle): string {
+	return `Downloaded ${subtitle.relativePath}.`;
+}
+
+/** A candidate rating such as `4.7`, or a dash when there is none. */
+export function formatRating(rating: number): string {
+	return Number.isFinite(rating) ? rating.toFixed(1) : '—';
+}
+
+/**
+ * The problem with a manual-search language filter, or an empty string.
+ * An empty filter searches every language.
+ */
+export function searchLanguageProblem(language: string): string {
+	const trimmed = language.trim();
+	if (trimmed === '') return '';
+	return isLanguageCode(trimmed)
+		? ''
+		: `\`${trimmed}\` is not a language code such as \`en\` or \`pt-BR\`.`;
 }

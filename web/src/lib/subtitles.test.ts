@@ -1,10 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import {
+	candidateFlags,
+	candidateKey,
 	credentialsRemovalPatch,
 	cutoffLabel,
+	downloadBody,
+	downloadLabel,
+	downloadedMessage,
 	draftOf,
 	draftPayload,
 	draftProblem,
+	fileHasSubtitle,
+	formatRating,
+	isDownloadDisabled,
 	isLanguageCode,
 	itemLabel,
 	itemsSummary,
@@ -13,6 +21,7 @@ import {
 	problemMessage,
 	removeDraftItem,
 	scanFinishedMessage,
+	searchLanguageProblem,
 	settingsChanges,
 	settingsDraftOf,
 	settingsProblem,
@@ -21,6 +30,7 @@ import {
 	type Draft,
 	type LanguageProfile,
 	type MovieSubtitle,
+	type SubtitleCandidate,
 	type SubtitleSettings
 } from './subtitles.js';
 
@@ -219,5 +229,85 @@ describe('settings changes', () => {
 		const draft = settingsDraftOf(settings);
 		expect(settingsProblem({ ...draft, minimumScore: 101 })).toContain('Minimum score');
 		expect(settingsProblem({ ...draft, minimumScore: 60 })).toBe('');
+	});
+});
+
+describe('manual search candidates', () => {
+	const candidate: SubtitleCandidate = {
+		providerId: '12345',
+		language: 'en',
+		kind: 'normal',
+		release: 'Movie.2024.1080p.mkv',
+		score: 92,
+		hashMatch: true,
+		trusted: false,
+		downloadCount: 42,
+		rating: 4.666,
+		machineTranslated: false
+	};
+
+	it('names a candidate by provider, language and kind', () => {
+		expect(candidateKey(candidate)).toBe('12345|en|normal');
+		expect(downloadBody(candidate)).toEqual({
+			providerId: '12345',
+			language: 'en',
+			kind: 'normal'
+		});
+	});
+
+	it('lists only the flags a candidate has, in a fixed order', () => {
+		expect(candidateFlags(candidate)).toEqual(['Hash match']);
+		expect(candidateFlags({ ...candidate, hashMatch: false })).toEqual([]);
+		expect(
+			candidateFlags({ ...candidate, trusted: true, machineTranslated: true })
+		).toEqual(['Hash match', 'Trusted', 'Machine translated']);
+	});
+
+	it('sees the subtitle a file already has, by language and kind', () => {
+		const existing: MovieSubtitle[] = [
+			{
+				id: 1,
+				movieFileId: 7,
+				language: 'en',
+				kind: 'normal',
+				relativePath: 'Movie.en.srt',
+				provider: null,
+				score: null,
+				addedAt: '2026-01-01T00:00:00Z'
+			}
+		];
+		expect(fileHasSubtitle(existing, 7, 'en', 'normal')).toBe(true);
+		expect(fileHasSubtitle(existing, 7, 'en', 'hi')).toBe(false);
+		expect(fileHasSubtitle(existing, 7, 'fr', 'normal')).toBe(false);
+		expect(fileHasSubtitle(existing, 8, 'en', 'normal')).toBe(false);
+		expect(fileHasSubtitle([], 7, 'en', 'normal')).toBe(false);
+	});
+
+	it('disables Download once downloaded, while pending, or already present', () => {
+		expect(isDownloadDisabled(false, false, false)).toBe(false);
+		expect(isDownloadDisabled(true, false, false)).toBe(true);
+		expect(isDownloadDisabled(false, true, false)).toBe(true);
+		expect(isDownloadDisabled(false, false, true)).toBe(true);
+		expect(downloadLabel(false, false)).toBe('Download');
+		expect(downloadLabel(false, true)).toBe('Downloading…');
+		expect(downloadLabel(true, true)).toBe('Downloaded');
+	});
+
+	it('formats a rating and confirms a download by its file name', () => {
+		expect(formatRating(4.666)).toBe('4.7');
+		expect(formatRating(5)).toBe('5.0');
+		expect(formatRating(Number.NaN)).toBe('—');
+		expect(downloadedMessage({ relativePath: 'Movie.en.srt' } as MovieSubtitle)).toBe(
+			'Downloaded Movie.en.srt.'
+		);
+	});
+
+	it('accepts an empty or well-formed language filter only', () => {
+		expect(searchLanguageProblem('')).toBe('');
+		expect(searchLanguageProblem('  ')).toBe('');
+		expect(searchLanguageProblem('en')).toBe('');
+		expect(searchLanguageProblem(' pt-BR ')).toBe('');
+		expect(searchLanguageProblem('EN')).toContain('language code');
+		expect(searchLanguageProblem('english')).toContain('language code');
 	});
 });
