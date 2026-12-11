@@ -46,10 +46,36 @@ async fn api_routes_are_served_only_under_the_base_path() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
 
-    let (status, _) = app.get("/api/v1/health").await;
+    // Health is the one exception: it also answers at the root, so the Docker
+    // HEALTHCHECK probing the container port stays green under a sub-path
+    // (#377). Every other route stays under the prefix only.
+    let (status, body) = app.get("/api/v1/health").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+
+    let (status, _) = app.get("/api/auth/ok").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = app.get("/unseenarrfoo/api/v1/health").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn degenerate_base_path_prefixing_health_still_serves_under_the_prefix() {
+    // "/api" prefixes "/api/v1/health": the root alias must not conflict with
+    // the nest (router construction would panic on a route conflict).
+    let app = App::new(Some("http://unseenarr.test/api"), true).await;
+    let (status, body) = app.get("/api/api/v1/health").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+}
+
+#[tokio::test]
+async fn health_at_the_root_answers_before_setup_under_a_base_path() {
+    // The HEALTHCHECK runs from container start, before any Owner exists.
+    let app = App::new(Some("http://unseenarr.test/unseenarr"), false).await;
+    let (status, body) = app.get("/api/v1/health").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["database"], "ok");
 }
 
 #[tokio::test]
