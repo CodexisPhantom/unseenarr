@@ -14,20 +14,31 @@ services:
       # Downloads and library under one mount, so hardlinks work.
       - /data:/data
     ports:
-      - "7979:7979"
+      # Localhost only. Finish first setup at http://localhost:7979 before
+      # exposing the server anywhere else: while no user exists, only the
+      # setup endpoint answers. After setup, widen this bind for LAN access
+      # (for example "7979:7979") or put a reverse proxy in front — see
+      # docs/13-deployment.md, "Reverse proxy".
+      - "127.0.0.1:7979:7979"
+    # The app handles SIGTERM gracefully. 30s lets in-progress imports and
+    # backups finish instead of being cut off by Docker's default 10s SIGKILL.
+    stop_grace_period: 30s
     restart: unless-stopped
 
   gluetun:
-    image: qmcgaw/gluetun
+    # Pinned sidecar tags: bump deliberately, not on every `up`.
+    image: qmcgaw/gluetun:v3.41.3
     cap_add: [NET_ADMIN]
     environment:
       - VPN_SERVICE_PROVIDER=... # see the Gluetun wiki for your provider
     ports:
-      - "8080:8080" # qBittorrent WebUI, reached by Unseenarr
+      # qBittorrent WebUI, reached by Unseenarr over the compose network.
+      # Localhost bind so the WebUI is not published on the LAN.
+      - "127.0.0.1:8080:8080"
     restart: unless-stopped
 
   qbittorrent:
-    image: lscr.io/linuxserver/qbittorrent
+    image: lscr.io/linuxserver/qbittorrent:5.3.1_v2.1.3-ls492
     network_mode: "service:gluetun"
     environment:
       - PUID=1000
@@ -40,13 +51,16 @@ services:
 
   # SABnzbd setup: see docs/13-deployment.md, "SABnzbd (Usenet)".
   sabnzbd:
-    image: lscr.io/linuxserver/sabnzbd
+    image: lscr.io/linuxserver/sabnzbd:5.1.3-ls285
     environment:
       - PUID=1000
       - PGID=1000
       - TZ=Europe/Paris
     ports:
-      - "8081:8080" # SABnzbd WebUI on host 8081; container/compose-network port 8080
+      # Localhost only. By default the SABnzbd WebUI is protected by its API
+      # key alone — do not publish it on the LAN or WAN. Widen this bind only
+      # behind your own authentication (for example a reverse proxy).
+      - "127.0.0.1:8081:8080" # SABnzbd WebUI on host 8081; container/compose-network port 8080
     volumes:
       - ./config/sabnzbd:/config
       - /data/usenet:/data/usenet

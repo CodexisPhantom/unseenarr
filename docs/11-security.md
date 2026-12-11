@@ -182,9 +182,19 @@ VPN and reaches qBittorrent on the Gluetun container's published port.
 
 ## Reverse proxy
 
-- Set `UNSEENARR_BASE_URL` and `UNSEENARR_TRUSTED_PROXIES`.
+Run first setup before exposing the server (see "Network exposure" above;
+the compose example binds `127.0.0.1` for this reason). Worked Caddy and
+nginx examples are in [13-deployment.md](13-deployment.md), "Reverse
+proxy".
+
+- Set `UNSEENARR_BASE_URL` to the public https URL. It drives secure
+  cookies and the CSRF origin check.
+- `UNSEENARR_TRUSTED_PROXIES` is not read yet, so the audit log and the
+  per-IP login rate limit see the proxy's address, not the client's.
 - The proxy must not buffer `/api/v1/events` (SSE).
-- Sub-path hosting (`/unseenarr`) is not supported in V1. Use a subdomain.
+- Use a subdomain. Sub-path hosting (`/unseenarr`) works through the base
+  URL path; the proxy must then forward the full prefix without stripping
+  it.
 
 ## Backups
 
