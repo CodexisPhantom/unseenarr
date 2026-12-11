@@ -2,6 +2,8 @@
 //! "Notification tables"). The URL arrives and leaves encrypted: this module
 //! never sees plain text.
 
+use std::fmt;
+
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
     QuerySelect, Set, SqlErr,
@@ -29,7 +31,7 @@ impl From<DbErr> for NotificationError {
 }
 
 /// What a caller sets on a target.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Values {
     pub name: String,
     pub kind: String,
@@ -37,6 +39,20 @@ pub struct Values {
     pub url: String,
     pub events: Vec<String>,
     pub enabled: bool,
+}
+
+// Manual `Debug`: the derived one would print the stored URL, which can
+// carry a secret token (ADR 0011).
+impl fmt::Debug for Values {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Values")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("url", &crate::secret::REDACTED)
+            .field("events", &self.events)
+            .field("enabled", &self.enabled)
+            .finish()
+    }
 }
 
 /// Every target, by name.
@@ -54,10 +70,23 @@ pub async fn find(
     notification_targets::Entity::find_by_id(id).one(db).await
 }
 
+/// Refuses a plain-text URL at the write boundary (ADR 0011). The error
+/// names only the field, never the value.
+fn check_url(url: &str) -> Result<(), DbErr> {
+    if crate::secret::is_ciphertext(url) {
+        Ok(())
+    } else {
+        Err(DbErr::Custom(
+            "notification target url is not encrypted".into(),
+        ))
+    }
+}
+
 pub async fn create(
     db: &DatabaseConnection,
     values: Values,
 ) -> Result<notification_targets::Model, NotificationError> {
+    check_url(&values.url)?;
     Ok(notification_targets::ActiveModel {
         name: Set(values.name),
         kind: Set(values.kind),
@@ -77,6 +106,7 @@ pub async fn update(
     id: i32,
     values: Values,
 ) -> Result<notification_targets::Model, NotificationError> {
+    check_url(&values.url)?;
     let mut target: notification_targets::ActiveModel = find(db, id)
         .await?
         .ok_or(NotificationError::NotFound)?
@@ -205,7 +235,7 @@ mod tests {
         Values {
             name: name.into(),
             kind: "webhook".into(),
-            url: "v1:x:y".into(),
+            url: "v1:needle-7890:y".into(),
             events: vec!["grabbed".into(), "failed".into()],
             enabled: true,
         }
@@ -255,6 +285,42 @@ mod tests {
             Err(NotificationError::NotFound)
         ));
         assert!(find(&db, beta.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn plain_text_url_is_refused_and_debug_redacts_it() {
+        let (db, _dir) = temp_db().await;
+
+        let mut plain = values("Plain");
+        plain.url = "https://hooks.example/hunter2-token".into();
+        let plain_debug = format!("{plain:?}");
+        assert!(!plain_debug.contains("hunter2-token"), "{plain_debug}");
+        let refused = create(&db, plain).await.unwrap_err();
+        assert!(
+            !format!("{refused:?}").contains("hunter2-token"),
+            "the error must not carry the value: {refused:?}"
+        );
+        assert!(
+            list(&db).await.unwrap().is_empty(),
+            "a refused create leaves nothing behind"
+        );
+
+        let created = create(&db, values("Encrypted")).await.unwrap();
+        let model_debug = format!("{created:?}");
+        assert!(!model_debug.contains("needle-7890"), "{model_debug}");
+        assert!(
+            model_debug.contains(crate::secret::REDACTED),
+            "{model_debug}"
+        );
+
+        let mut plain_update = values("Encrypted");
+        plain_update.url = "https://hooks.example/hunter2-token".into();
+        assert!(update(&db, created.id, plain_update).await.is_err());
+        assert_eq!(
+            find(&db, created.id).await.unwrap().unwrap().url,
+            "v1:needle-7890:y",
+            "a refused update keeps the stored url"
+        );
     }
 
     #[tokio::test]

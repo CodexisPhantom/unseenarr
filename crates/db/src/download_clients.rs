@@ -3,6 +3,7 @@
 //! sees plain text.
 
 use std::collections::HashMap;
+use std::fmt;
 
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait,
@@ -19,7 +20,7 @@ pub struct Client {
 }
 
 /// What a caller sets on an client.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Values {
     pub name: String,
     pub kind: String,
@@ -37,6 +38,33 @@ pub struct Values {
     /// reached (qBittorrent only; SABnzbd has no seeding).
     pub remove_completed: bool,
     pub tags: Vec<i32>,
+}
+
+// Manual `Debug`: the derived one would print the stored password and API
+// key (ADR 0011).
+impl fmt::Debug for Values {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Values")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("url", &self.url)
+            .field("username", &self.username)
+            .field(
+                "password",
+                &self.password.as_ref().map(|_| crate::secret::REDACTED),
+            )
+            .field(
+                "api_key",
+                &self.api_key.as_ref().map(|_| crate::secret::REDACTED),
+            )
+            .field("category", &self.category)
+            .field("remote_path", &self.remote_path)
+            .field("local_path", &self.local_path)
+            .field("enabled", &self.enabled)
+            .field("remove_completed", &self.remove_completed)
+            .field("tags", &self.tags)
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -121,7 +149,25 @@ async fn set_tags(txn: &DatabaseTransaction, id: i32, tags: &[i32]) -> Result<()
     Ok(())
 }
 
+/// Refuses a plain-text secret at the write boundary (ADR 0011). `None`
+/// means unset. The error names only the field, never the value.
+fn check_encrypted(value: &Option<String>, field: &str) -> Result<(), DbErr> {
+    match value {
+        None => Ok(()),
+        Some(stored) if crate::secret::is_ciphertext(stored) => Ok(()),
+        Some(_) => Err(DbErr::Custom(format!(
+            "download client {field} is not encrypted"
+        ))),
+    }
+}
+
+fn check_secrets(values: &Values) -> Result<(), DbErr> {
+    check_encrypted(&values.password, "password")?;
+    check_encrypted(&values.api_key, "api_key")
+}
+
 pub async fn create(db: &DatabaseConnection, values: Values) -> Result<Client, ClientError> {
+    check_secrets(&values)?;
     let txn = db.begin().await?;
     let model = download_clients::ActiveModel {
         name: Set(values.name),
@@ -151,6 +197,7 @@ pub async fn update(
     id: i32,
     values: Values,
 ) -> Result<Client, ClientError> {
+    check_secrets(&values)?;
     let txn = db.begin().await?;
     let mut client: download_clients::ActiveModel = download_clients::Entity::find_by_id(id)
         .one(&txn)
@@ -198,8 +245,8 @@ mod tests {
             kind: "qbittorrent".into(),
             url: "http://qbittorrent:8080".into(),
             username: Some("admin".into()),
-            password: Some("v1:x:y".into()),
-            api_key: None,
+            password: Some("v1:pw-needle-5678:y".into()),
+            api_key: Some("v1:key-needle-9012:y".into()),
             category: "radarr".into(),
             remote_path: None,
             local_path: None,
@@ -276,5 +323,54 @@ mod tests {
         ));
         let links = download_client_tags::Entity::find().all(&db).await.unwrap();
         assert!(links.is_empty(), "tag links are deleted with the client");
+    }
+
+    #[tokio::test]
+    async fn plain_text_secrets_are_refused_and_debug_redacts_them() {
+        let (db, _dir) = temp_db().await;
+
+        for (name, plain) in [("PlainPw", "pw-hunter2"), ("PlainKey", "key-hunter2")] {
+            let mut refused_values = values(name);
+            if name == "PlainPw" {
+                refused_values.password = Some(plain.into());
+            } else {
+                refused_values.api_key = Some(plain.into());
+            }
+            let debug = format!("{refused_values:?}");
+            assert!(!debug.contains(plain), "{debug}");
+            let refused = create(&db, refused_values).await.unwrap_err();
+            assert!(
+                !format!("{refused:?}").contains(plain),
+                "the error must not carry the value: {refused:?}"
+            );
+        }
+        assert!(
+            list(&db).await.unwrap().is_empty(),
+            "a refused create leaves nothing behind"
+        );
+
+        let created = create(&db, values("Encrypted")).await.unwrap();
+        let model_debug = format!("{:?}", created.model);
+        assert!(!model_debug.contains("pw-needle-5678"), "{model_debug}");
+        assert!(!model_debug.contains("key-needle-9012"), "{model_debug}");
+        assert!(
+            model_debug.contains(crate::secret::REDACTED),
+            "{model_debug}"
+        );
+
+        let mut plain_update = values("Encrypted");
+        plain_update.password = Some("pw-hunter2".into());
+        assert!(update(&db, created.model.id, plain_update).await.is_err());
+        assert_eq!(
+            find(&db, created.model.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .model
+                .password
+                .as_deref(),
+            Some("v1:pw-needle-5678:y"),
+            "a refused update keeps the stored password"
+        );
     }
 }

@@ -2,6 +2,7 @@
 //! API key arrives and leaves encrypted: this module never sees plain text.
 
 use std::collections::HashMap;
+use std::fmt;
 
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait,
@@ -18,18 +19,36 @@ pub struct Indexer {
 }
 
 /// What a caller sets on an indexer.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Values {
     pub name: String,
     pub kind: String,
     pub url: String,
-    /// The encrypted key, as `secret::encrypt` returns it.
+    /// The encrypted key, as `secret::encrypt` returns it. Empty means no
+    /// key is set yet, as for an indexer imported without one.
     pub api_key: String,
     pub categories: serde_json::Value,
     pub priority: i32,
     pub use_proxy: bool,
     pub enabled: bool,
     pub tags: Vec<i32>,
+}
+
+// Manual `Debug`: the derived one would print the stored API key (ADR 0011).
+impl fmt::Debug for Values {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Values")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("url", &self.url)
+            .field("api_key", &crate::secret::REDACTED)
+            .field("categories", &self.categories)
+            .field("priority", &self.priority)
+            .field("use_proxy", &self.use_proxy)
+            .field("enabled", &self.enabled)
+            .field("tags", &self.tags)
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -112,7 +131,19 @@ async fn set_tags(txn: &DatabaseTransaction, id: i32, tags: &[i32]) -> Result<()
     Ok(())
 }
 
+/// Refuses a plain-text key at the write boundary (ADR 0011). An empty key
+/// is the unset sentinel for an imported indexer that has no key yet. The
+/// error names only the field, never the value.
+fn check_api_key(api_key: &str) -> Result<(), DbErr> {
+    if api_key.is_empty() || crate::secret::is_ciphertext(api_key) {
+        Ok(())
+    } else {
+        Err(DbErr::Custom("indexer api_key is not encrypted".into()))
+    }
+}
+
 pub async fn create(db: &DatabaseConnection, values: Values) -> Result<Indexer, IndexerError> {
+    check_api_key(&values.api_key)?;
     let txn = db.begin().await?;
     let model = indexers::ActiveModel {
         name: Set(values.name),
@@ -139,6 +170,7 @@ pub async fn update(
     id: i32,
     values: Values,
 ) -> Result<Indexer, IndexerError> {
+    check_api_key(&values.api_key)?;
     let txn = db.begin().await?;
     let mut indexer: indexers::ActiveModel = indexers::Entity::find_by_id(id)
         .one(&txn)
@@ -201,7 +233,7 @@ mod tests {
             name: name.into(),
             kind: "torznab".into(),
             url: "http://indexer.test/api".into(),
-            api_key: "v1:x:y".into(),
+            api_key: "v1:needle-1234:y".into(),
             categories: json!([2000]),
             priority: 25,
             use_proxy: true,
@@ -272,5 +304,55 @@ mod tests {
         ));
         let links = indexer_tags::Entity::find().all(&db).await.unwrap();
         assert!(links.is_empty(), "tag links are deleted with the indexer");
+    }
+
+    #[tokio::test]
+    async fn plain_text_api_key_is_refused_and_debug_redacts_the_key() {
+        let (db, _dir) = temp_db().await;
+
+        let mut plain = values("Plain");
+        plain.api_key = "hunter2-plain".into();
+        let plain_debug = format!("{plain:?}");
+        assert!(!plain_debug.contains("hunter2-plain"), "{plain_debug}");
+        assert!(
+            plain_debug.contains(crate::secret::REDACTED),
+            "{plain_debug}"
+        );
+        let refused = create(&db, plain).await.unwrap_err();
+        assert!(
+            !format!("{refused:?}").contains("hunter2-plain"),
+            "the error must not carry the value: {refused:?}"
+        );
+        assert!(
+            list(&db).await.unwrap().is_empty(),
+            "a refused create leaves nothing behind"
+        );
+
+        let created = create(&db, values("Encrypted")).await.unwrap();
+        let model_debug = format!("{:?}", created.model);
+        assert!(!model_debug.contains("needle-1234"), "{model_debug}");
+        assert!(
+            model_debug.contains(crate::secret::REDACTED),
+            "{model_debug}"
+        );
+
+        let mut plain_update = values("Encrypted");
+        plain_update.api_key = "hunter2-plain".into();
+        assert!(update(&db, created.model.id, plain_update).await.is_err());
+        assert_eq!(
+            find(&db, created.model.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .model
+                .api_key,
+            "v1:needle-1234:y",
+            "a refused update keeps the stored key"
+        );
+
+        // Empty is the unset sentinel for an indexer imported without a key.
+        let mut unset = values("Unset");
+        unset.api_key = String::new();
+        create(&db, unset).await.unwrap();
     }
 }
