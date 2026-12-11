@@ -466,6 +466,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The activity history, newest first. */
+        get: operations["list_history"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/import-exclusions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Every exclusion, by kind then title. */
+        get: operations["list_exclusions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/import-exclusions/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Removes one exclusion, so the title can be added again. */
+        delete: operations["delete_exclusion"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/import-sources": {
         parameters: {
             query?: never;
@@ -737,6 +788,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/library/rescan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reconciles the stored files of the movies of one root folder with what
+         *     is on disk now: files deleted by hand stop counting as present, a file
+         *     replaced at the same path gets its new size, new video files are stored
+         *     (the largest ones become the file of a profile that has none, the rest
+         *     are unmanaged) and subtitle sidecars are synced. Nothing on disk is
+         *     moved, renamed or deleted. A movie folder that cannot be read is
+         *     skipped and left as stored.
+         */
+        post: operations["rescan"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/library/scan": {
         parameters: {
             query?: never;
@@ -908,6 +984,8 @@ export interface paths {
         /**
          * Removes a movie from the library. With `deleteFiles=true` the movie's
          *     folder is deleted from disk too; by default the folder stays untouched.
+         *     With `addImportExclusion=true` the movie joins the import exclusion
+         *     list, so no add path re-adds it until the entry is removed.
          */
         delete: operations["delete_movie"];
         options?: never;
@@ -1449,6 +1527,28 @@ export interface paths {
         patch: operations["update_root_folder"];
         trace?: never;
     };
+    "/api/v1/settings/auth": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The auth settings. */
+        get: operations["get_auth"];
+        /**
+         * Changes the auth settings. Turning enforcement on does not lock anyone
+         *     out: the sign-in enrolment routes and `GET /api/v1/me` stay reachable, so
+         *     an unenrolled user can still set up a second factor (docs/11-security.md).
+         */
+        put: operations["update_auth"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/settings/backup": {
         parameters: {
             query?: never;
@@ -1764,6 +1864,8 @@ export interface paths {
         /**
          * Removes a show from the library. With `deleteFiles=true` the show's
          *     folder is deleted from disk too; by default the folder stays untouched.
+         *     With `addImportExclusion=true` the show joins the import exclusion
+         *     list, so no add path re-adds it until the entry is removed.
          */
         delete: operations["delete_show"];
         options?: never;
@@ -2026,6 +2128,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/users/{id}/two-factor-reset": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Resets a user's authenticator enrolment, so a locked-out user signs in
+         *     with the password alone and enrols again (#325). Owner-assisted only:
+         *     the caller must hold the Owner role, whatever permissions they also have.
+         *     The user's sessions end at once; their passkeys stay.
+         */
+        post: operations["reset_two_factor"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -2090,11 +2214,20 @@ export interface components {
             kind: string;
             name: string;
             reason?: string | null;
+            /** @description Every score this change sets that differs from the current one. */
+            scoreChanges: components["schemas"]["ScoreChange"][];
             trashId: string;
         };
         ApplyItem: {
             keepInSync?: boolean;
             kind: string;
+            /**
+             * Format: int32
+             * @description For a `quality_profile` item: write the guide profile onto this
+             *     existing local profile instead of creating the guide's profile.
+             *     Ignored items still create or update by guide trash id linkage.
+             */
+            targetProfileId?: number | null;
             trashId: string;
         };
         ApplyRequest: {
@@ -2130,6 +2263,21 @@ export interface components {
             pageSize: number;
             /** Format: int64 */
             total: number;
+        };
+        /** @description The auth settings. */
+        AuthSettings: {
+            /**
+             * @description Fields set by an environment variable (`UNSEENARR_SETTING_...`). They
+             *     are read-only: a change is refused with 409 `setting_overridden`.
+             */
+            overridden: string[];
+            /** @description `off`, `owners` or `all`: who must have a second factor. */
+            requireTwoFactor: string;
+        };
+        /** @description A field that is absent keeps the stored value. */
+        AuthSettingsPatch: {
+            /** @description `off`, `owners` or `all`. */
+            requireTwoFactor?: string | null;
         };
         /** @description One backup file. */
         BackupInfo: {
@@ -2429,8 +2577,20 @@ export interface components {
             downloadId: number;
         };
         GuideItem: {
+            /** @description The snapshot taken when the item was last applied, when present. */
+            appliedLocal: Record<string, never>;
+            /**
+             * @description The current local object, present only for `changed_locally` and
+             *     `update_available` items so the browser can diff it.
+             */
+            currentLocal: Record<string, never>;
             description?: string | null;
             guideCommit: string;
+            /**
+             * @description The guide content in the same shape as `currentLocal`, present only
+             *     for `update_available` items so the browser can diff the change.
+             */
+            guideData: Record<string, never>;
             /** Format: int32 */
             id: number;
             keepInSync: boolean;
@@ -2439,15 +2599,68 @@ export interface components {
             /** @description `not_applied`, `applied`, `synced`, `update_available` or `changed_locally`. */
             state: string;
             trashId: string;
+            /** @description The item's page in the TRaSH guides, when the guide JSON carries one. */
+            trashUrl?: string | null;
             updatedAt: string;
+        };
+        /** @description The guide items plus when they were last synced successfully. */
+        GuideList: {
+            items: components["schemas"]["GuideItem"][];
+            /**
+             * @description The last completed sync (scheduled or manual), or `null` before the
+             *     first one finishes.
+             */
+            lastSyncAt?: string | null;
         };
         Health: {
             database: components["schemas"]["DatabaseStatus"];
             /** @description Version of the running binary. */
             version: string;
         };
+        HistoryItem: {
+            createdAt: string;
+            /** @description The event payload as written (release title, import path, message). */
+            data: Record<string, never>;
+            /** @description `grabbed`, `imported`, `failed` or `blocklisted`. */
+            event: string;
+            /** Format: int32 */
+            id: number;
+            /** Format: int32 */
+            movieId?: number | null;
+            movieTitle?: string | null;
+            /** Format: int32 */
+            movieYear?: number | null;
+            /**
+             * Format: int32
+             * @description Set for a show event when the payload recorded it.
+             */
+            showId?: number | null;
+            showTitle?: string | null;
+        };
+        HistoryPage: {
+            items: components["schemas"]["HistoryItem"][];
+            /** Format: int64 */
+            page: number;
+            /** Format: int64 */
+            pageSize: number;
+            /** Format: int64 */
+            total: number;
+        };
         /** @description One Radarr custom format object or an array of them. */
         ImportCustomFormatsRequest: components["schemas"]["RadarrCustomFormat"][] | components["schemas"]["RadarrCustomFormat"];
+        ImportExclusion: {
+            createdAt: string;
+            /** Format: int32 */
+            id: number;
+            /** @description `movie` or `show`. */
+            kind: string;
+            /** @description The title the movie or show had when it was excluded. */
+            title: string;
+            /** Format: int32 */
+            tmdbId?: number | null;
+            /** Format: int32 */
+            tvdbId?: number | null;
+        };
         /** @description The import settings. */
         ImportSettings: {
             /**
@@ -2708,6 +2921,12 @@ export interface components {
             id: string;
             name: string;
             twoFactorEnabled: boolean;
+            /**
+             * @description The `auth.require_two_factor` setting covers this user and they have
+             *     no second factor yet, so the API refuses everything except this
+             *     route and the enrolment routes (#325).
+             */
+            twoFactorRequired: boolean;
         };
         /** @description A movie of the collection that is not in the library. */
         MissingMovie: {
@@ -3490,6 +3709,39 @@ export interface components {
             rootFolders: components["schemas"]["Counts"];
             tags: components["schemas"]["Counts"];
         };
+        /** @description What one disk rescan did. */
+        RescanSummary: {
+            /**
+             * Format: int32
+             * @description Video files found on disk that the movie did not have stored.
+             */
+            filesAdded: number;
+            /**
+             * Format: int32
+             * @description New files assigned to a movie profile that had no file.
+             */
+            filesMatched: number;
+            /**
+             * Format: int32
+             * @description Stored files whose file is gone from disk.
+             */
+            filesRemoved: number;
+            /**
+             * Format: int32
+             * @description Stored files whose size on disk changed.
+             */
+            filesUpdated: number;
+            /**
+             * Format: int32
+             * @description Movie folders that could be read and were reconciled.
+             */
+            moviesScanned: number;
+            /**
+             * Format: int32
+             * @description Movies left untouched because their folder could not be read.
+             */
+            moviesSkipped: number;
+        };
         /** @description What a manual import retry did. */
         RetryResult: {
             error?: string | null;
@@ -3605,6 +3857,19 @@ export interface components {
              */
             libraryIds?: number[] | null;
             permission: components["schemas"]["Permission"];
+        };
+        /** @description One custom format score a profile change sets. */
+        ScoreChange: {
+            name: string;
+            /** Format: int32 */
+            newScore: number;
+            /**
+             * Format: int32
+             * @description The score in the target profile before the change; `null` when the
+             *     profile or the format did not exist yet.
+             */
+            oldScore?: number | null;
+            trashId: string;
         };
         /** @description What one search did. */
         SearchSummary: {
@@ -3976,6 +4241,8 @@ export interface components {
             roles: components["schemas"]["MeRole"][];
             /** @description Direct grants with their library scopes, in catalog order. */
             scopedPermissions: components["schemas"]["ScopedPermission"][];
+            /** @description An authenticator app is enrolled. Passkeys are not counted here. */
+            twoFactorEnabled: boolean;
         };
         UserPatch: {
             /** @description Disabling signs the user out everywhere. */
@@ -5414,6 +5681,121 @@ export interface operations {
             };
         };
     };
+    list_history: {
+        parameters: {
+            query?: {
+                /** @description Only rows of this movie. */
+                movieId?: number;
+                /** @description For example `grabbed`, `imported`, `failed`, `blocklisted`. */
+                event?: string;
+                /** @description Starts at 1. */
+                page?: number;
+                /** @description 1 to 500. Default 50. */
+                pageSize?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One page of history rows */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HistoryPage"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_exclusions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The exclusion list */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportExclusion"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_exclusion: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Exclusion id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such exclusion */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     list_sources: {
         parameters: {
             query?: never;
@@ -6448,6 +6830,48 @@ export interface operations {
             };
         };
     };
+    rescan: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScanRequest"];
+            };
+        };
+        responses: {
+            /** @description What the rescan changed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RescanSummary"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such root folder */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     scan: {
         parameters: {
             query?: never;
@@ -6813,7 +7237,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The movie is already added (`movie_exists`), its folder name is taken (`folder_taken`) or the TMDB key is not set (`tmdb_not_configured`) */
+            /** @description The movie is already added (`movie_exists`), on the import exclusion list (`movie_excluded`), its folder name is taken (`folder_taken`) or the TMDB key is not set (`tmdb_not_configured`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -6947,6 +7371,11 @@ export interface operations {
             query?: {
                 /** @description Also delete the movie's folder on disk. Default `false`. */
                 deleteFiles?: boolean;
+                /**
+                 * @description Put the movie on the import exclusion list, so no add path re-adds
+                 *     it. Default `false`.
+                 */
+                addImportExclusion?: boolean;
             };
             header?: never;
             path: {
@@ -8715,6 +9144,86 @@ export interface operations {
             };
         };
     };
+    get_auth: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuthSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_auth: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AuthSettingsPatch"];
+            };
+        };
+        responses: {
+            /** @description The settings after the change */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuthSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The environment sets this setting */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     get_backup_settings: {
         parameters: {
             query?: never;
@@ -9764,7 +10273,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The show is already added (`show_exists`) or no metadata provider key is set (`provider_not_configured`) */
+            /** @description The show is already added (`show_exists`), on the import exclusion list (`show_excluded`) or no metadata provider key is set (`provider_not_configured`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -9898,6 +10407,11 @@ export interface operations {
             query?: {
                 /** @description Also delete the show's folder on disk. Default `false`. */
                 deleteFiles?: boolean;
+                /**
+                 * @description Put the show on the import exclusion list, so no add path re-adds
+                 *     it. Default `false`.
+                 */
+                addImportExclusion?: boolean;
             };
             header?: never;
             path: {
@@ -10467,7 +10981,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["GuideItem"][];
+                    "application/json": components["schemas"]["GuideList"];
                 };
             };
             /** @description Permission denied */
@@ -10815,6 +11329,47 @@ export interface operations {
             };
             /** @description Validation failed */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    reset_two_factor: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description User id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The user after the reset */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["User"];
+                };
+            };
+            /** @description Only an Owner can reset two-factor authentication */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such user */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

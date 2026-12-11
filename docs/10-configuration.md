@@ -14,7 +14,7 @@ in the UI. There is no config file.
 | `UNSEENARR_BIND` | `0.0.0.0:7979` | Listen address |
 | `UNSEENARR_BASE_URL` | none | Public URL, for example `https://unseenarr.example.com`. It may include a sub-path, for example `https://unseenarr.example.com/unseenarr`; the app then serves every route, the API, auth and the UI under that prefix. Needed for secure cookies behind a proxy. |
 | `UNSEENARR_SECRET` | generated and stored in the data dir on first run | Root secret. The auth signing key and the key that encrypts integration secrets are derived from it. Without it the stored integration secrets cannot be read. |
-| `UNSEENARR_TRUSTED_PROXIES` | none | CIDRs whose `X-Forwarded-*` headers are trusted |
+| `UNSEENARR_TRUSTED_PROXIES` | none | Comma-separated CIDRs (a bare IP is one host) of reverse proxies whose `X-Forwarded-For` header is trusted. When the peer is in this list, the client address is the rightmost untrusted entry of that header; it is what the audit log records and what the sign-in rate limiter keys on. When the peer is not in the list, the header is ignored. An entry that is neither an IP nor a CIDR stops the server at startup |
 | `UNSEENARR_LOG_LEVEL` | `info` | `error`, `warn`, `info`, `debug`, `trace` |
 | `UNSEENARR_LOG_FORMAT` | `text` | `text` or `json` |
 | `PUID`, `PGID` | `1000` | User and group of the process in Docker |
@@ -22,15 +22,20 @@ in the UI. There is no config file.
 | `TZ` | `UTC` | Time zone for logs and schedules |
 
 `PUID`, `PGID` and `UMASK` are read by the entrypoint of the Docker image,
-not by the binary. The image's `HEALTHCHECK` calls port 7979: keep the port
-of `UNSEENARR_BIND` in a container and change the published port instead.
+not by the binary. The image's `HEALTHCHECK` (`/healthcheck.sh`) derives the
+host and port from `UNSEENARR_BIND` (default `0.0.0.0:7979`; a wildcard bind
+host is probed as `localhost`), so a custom bind port inside the container
+stays healthy; the published port in the compose or `docker run` mapping must
+match it. Health answers at `/api/v1/health` at the root and, with a sub-path
+`UNSEENARR_BASE_URL`, also under that prefix; every other route serves only
+under the prefix.
 
 State after the auth mount (#30): the binary reads `UNSEENARR_DATA_DIR`,
-`UNSEENARR_BIND`, `UNSEENARR_SECRET` and `UNSEENARR_BASE_URL`; the image handles
+`UNSEENARR_BIND`, `UNSEENARR_SECRET`, `UNSEENARR_BASE_URL` and
+`UNSEENARR_TRUSTED_PROXIES`; the image handles
 `PUID`, `PGID`, `UMASK` and `TZ`. The generated secret is the file `secret`
 in the data directory. Each other variable is read from the issue that needs
-it: `UNSEENARR_TRUSTED_PROXIES` with the first use of the
-client address (M1), `UNSEENARR_LOG_LEVEL` and `UNSEENARR_LOG_FORMAT` with the log
+it: `UNSEENARR_LOG_LEVEL` and `UNSEENARR_LOG_FORMAT` with the log
 files (M5). Until then the log level is `info` and the format is text.
 
 ## Database settings (table `settings`)
@@ -42,6 +47,8 @@ Settings. A missing row means the default below.
 |---|---|---|
 | `tmdb.api_key` | none (secret) | `settings:manage` |
 | `tmdb.language` | `en-US` | `settings:manage` |
+| `tvdb.api_key` | none (secret) | `settings:manage` |
+| `metadata.provider_order` | `tmdb,tvdb` | `settings:manage` |
 | `naming.movie_folder` | `{Movie Title} ({Release Year})` | `settings:manage` |
 | `naming.movie_file` | `{Movie Title} ({Release Year}) {Quality Full}` | `settings:manage` |
 | `naming.rename_movies` | `false` | `settings:manage` |
@@ -75,12 +82,14 @@ Settings. A missing row means the default below.
 | `tasks.metadata_refresh_interval_hours` | `24` | `settings:manage` |
 | `tasks.backup_interval_hours` | `24` | `settings:manage` |
 | `auth.session_days` | `30` | `settings:manage` |
+| `auth.require_two_factor` | `off` (`off`, `owners`, `all`) | `settings:manage` |
 | `subtitles.default_profile_id` | none | `subtitles:manage` |
 | `subtitles.minimum_score` | `60` | `settings:manage` |
 | `subtitles.exclude_machine_translated` | `true` | `settings:manage` |
 | `subtitles.opensubtitles.api_key`, `.username`, `.password` | none (secrets) | `settings:manage` |
 | `subtitles.opensubtitles.quota` | none; written by Unseenarr from the provider's last answer | not editable |
 | `tasks.subtitle_search_interval_hours` | `24` | `settings:manage` |
+| `tasks.disk_scan_interval_hours` | `24` | `settings:manage` |
 | `requests.max_open_per_user` | `20`; `0` is unlimited; counted per library (design, ADR 0013) | `settings:manage` |
 | `requests.expiry_days` | `7`; `0` is never; applied at creation (design, ADR 0013) | `settings:manage` |
 | `tasks.requests_expire_interval_hours` | `24` (design, ADR 0013) | `settings:manage` |
@@ -98,7 +107,9 @@ their column is set; they are managed with the library, under
 `UNSEENARR_SETTING_<KEY>` sets a key of the `settings` table from the
 environment. `<KEY>` is the key in upper case with `.` written as `_`:
 `tmdb.api_key` is `UNSEENARR_SETTING_TMDB_API_KEY`, `tmdb.language` is
-`UNSEENARR_SETTING_TMDB_LANGUAGE`. Variables are read once at startup; an empty
+`UNSEENARR_SETTING_TMDB_LANGUAGE`, `tvdb.api_key` is
+`UNSEENARR_SETTING_TVDB_API_KEY` and `metadata.provider_order` is
+`UNSEENARR_SETTING_METADATA_PROVIDER_ORDER`. Variables are read once at startup; an empty
 value does not override.
 
 - The environment value wins over the table. The table is never written for
@@ -109,6 +120,15 @@ value does not override.
   can show them as read-only.
 - Only settings, not tables: indexers, clients, profiles and the rest cannot
   be declared in the environment.
+
+`auth.require_two_factor` decides who must have a second factor (an
+authenticator app or a passkey) before the API answers: nobody (`off`, the
+default), every Owner (`owners`), or every user (`all`). It is read on every
+request, so a change applies at once, and the environment variable
+`UNSEENARR_SETTING_AUTH_REQUIRE_TWO_FACTOR` overrides the table like every
+other setting. The refusal, the routes that stay open while it applies, and
+the recovery paths are in [11-security.md](11-security.md), "Two-factor
+authentication and passkeys".
 
 ## Decisions (2026-11-15)
 

@@ -506,7 +506,7 @@ pub fn normalize_release_title(title: &str) -> String {
 }
 
 fn normalize(title: &str) -> String {
-    title
+    crate::naming::remove_diacritics(title)
         .chars()
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)

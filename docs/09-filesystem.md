@@ -125,6 +125,37 @@ Probing the file with ffprobe is not part of this.
 Adoption never moves, renames or deletes anything. Renaming to the template
 is a separate, explicit action with a preview.
 
+## Rescanning disk
+
+Files changed outside Unseenarr are reconciled by a disk rescan:
+`POST /library/rescan` for one root folder (permission `import:run`), and
+the scheduled `library.disk_scan` task for every root folder. A rescan
+reads each movie folder the same way adoption does (samples and extras
+skipped) and changes only the database:
+
+- A stored file that is gone from disk is removed, so its movie profile
+  counts as missing and is searched again. Subtitles of a removed file go
+  with it.
+- A file still at its stored path gets its current size stored.
+- A new video file is stored, with its quality and languages read from the
+  names as at adoption. The largest new files become the file of a movie
+  profile that has none, primary profile first; any others are stored as
+  unmanaged files. A new file therefore also settles a renamed replacement:
+  the old path is removed and the new one takes the empty profile.
+- Subtitle sidecars of the stored files are synced, as by
+  `POST /movies/{id}/subtitles/scan`: new sidecars are recorded and
+  sidecars gone from disk are forgotten; a subtitle with a provider is
+  never changed.
+
+A movie folder that cannot be read is skipped and left exactly as stored,
+so a disk that is offline for one run loses no records. An empty but
+readable folder removes every stored file of the movie. The result counts
+movies scanned and skipped and files removed, updated, added and matched
+to a profile.
+
+This covers movies. Episode files of shows are not reconciled by a rescan
+yet.
+
 ## Import
 
 1. Find the video files of a completed download (skip samples and extras).

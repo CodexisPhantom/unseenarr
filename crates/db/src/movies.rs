@@ -139,6 +139,8 @@ pub enum MovieError {
     NotFound,
     /// The movie is in the library already.
     TmdbTaken,
+    /// The movie is on the import exclusion list.
+    Excluded,
     /// Another movie of the root folder has this folder name, ignoring case.
     FolderTaken,
     /// A root folder, quality profile or tag id does not exist.
@@ -417,6 +419,12 @@ pub async fn create_with_files(
         .is_some()
     {
         return Err(MovieError::TmdbTaken);
+    }
+    // Enforced here, in the one place every add path goes through, so a
+    // native, compat, instance-import, adoption or collection add cannot
+    // re-add an excluded movie by forgetting its own check.
+    if crate::import_exclusions::is_movie_excluded(&txn, new.metadata.tmdb_id).await? {
+        return Err(MovieError::Excluded);
     }
     let wanted = new.folder_name.to_lowercase();
     let clash = movies::Entity::find()
@@ -734,6 +742,20 @@ pub async fn delete_file(db: &DatabaseConnection, file_id: i32) -> Result<(), Db
     Ok(())
 }
 
+/// Stores the size a file on disk has now (a disk scan found the file at the
+/// same path, larger or smaller than the stored size).
+pub async fn set_file_size(db: &DatabaseConnection, file_id: i32, size: i64) -> Result<(), DbErr> {
+    movie_files::Entity::update_many()
+        .col_expr(
+            movie_files::Column::Size,
+            sea_orm::sea_query::Expr::value(size),
+        )
+        .filter(movie_files::Column::Id.eq(file_id))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
 #[derive(Debug)]
 pub enum RefreshError {
     NotFound,
@@ -999,6 +1021,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn set_file_size_stores_the_size_found_on_disk() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let id = movie(&db, 603, root).await.unwrap();
+        let file_id = adopt_files(&db, id, &[new_file("a.mkv")]).await.unwrap()[0];
+
+        set_file_size(&db, file_id, 42).await.unwrap();
+        assert_eq!(files_of(&db, id).await.unwrap()[0].size, 42);
+        // An unknown id changes nothing and is not an error.
+        set_file_size(&db, 999, 1).await.unwrap();
+        assert_eq!(files_of(&db, id).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn the_managed_file_moves_and_clears() {
         let (db, _dir) = temp_db().await;
         let root = root_folder(&db).await;
@@ -1204,6 +1240,35 @@ mod lifecycle_tests {
             find_by_tmdb_id(&db, 700).await.unwrap().is_none(),
             "nothing stored"
         );
+    }
+
+    #[tokio::test]
+    async fn create_refuses_an_excluded_movie_and_accepts_it_once_unexcluded() {
+        let (db, _dir) = temp_db().await;
+        let root = root(&db).await;
+        let hd = profile(&db, "HD").await;
+        crate::import_exclusions::exclude_movie(&db, 603, "The Matrix")
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            create(&db, new_movie(603, "The Matrix", root), &[hd], &[]).await,
+            Err(MovieError::Excluded)
+        ));
+        assert!(
+            find_by_tmdb_id(&db, 603).await.unwrap().is_none(),
+            "nothing stored"
+        );
+
+        let rows = crate::import_exclusions::list(&db).await.unwrap();
+        assert!(
+            crate::import_exclusions::delete(&db, rows[0].id)
+                .await
+                .unwrap()
+        );
+        create(&db, new_movie(603, "The Matrix", root), &[hd], &[])
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

@@ -368,6 +368,23 @@ async fn enforce(
     {
         return Problem::forbidden(permission).into_response();
     }
+    // Two-factor enforcement (#325): an unenrolled user the setting covers
+    // keeps `GET /api/v1/me` (so the UI can say why) and the library's
+    // enrolment routes under `/api/auth`, which this layer never sees.
+    if parts.uri.path() != "/api/v1/me"
+        && match crate::auth_settings::required(&state, &caller).await {
+            Ok(required) => required,
+            Err(problem) => return problem.into_response(),
+        }
+    {
+        let mut problem = Problem::refused(
+            "two_factor_required",
+            "Two-factor authentication is required",
+        );
+        problem.detail =
+            Some("set up an authenticator app or a passkey, then try again".to_owned());
+        return problem.into_response();
+    }
     next.run(Request::from_parts(parts, body)).await
 }
 

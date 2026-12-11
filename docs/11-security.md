@@ -70,6 +70,71 @@ length of 10. Both are set in the auth issue in M1 (#30), before the first
 user exists, because the hasher cannot be changed later without resetting
 every password.
 
+## Two-factor authentication and passkeys
+
+Handled by the auth library's two-factor and passkey plugins (ADR 0006),
+with the account security page in the settings area of the UI.
+
+- TOTP: a user enrols an authenticator app with their password, verifies a
+  code, and is then challenged after the password at every sign-in.
+- Recovery codes: enrolment generates 10 backup codes. The UI shows them
+  once, after the first verification; each code works once at the sign-in
+  challenge ("Use a recovery code instead"). They are the way back when the
+  authenticator is lost.
+- Passkeys: a user registers a passkey and can sign in with it instead of
+  the password on the sign-in page. The relying party is derived from
+  `UNSEENARR_BASE_URL`: the RP ID is its host and the allowed origin is its
+  scheme, host and port. A sub-path in the base URL never reaches either, so
+  passkeys registered at the root keep working under a prefix and the other
+  way round. Without a base URL the library takes the RP ID from the request
+  host.
+- Enforcement: `auth.require_two_factor` (`off` by default, `owners`, or
+  `all`; docs/10) makes the setting part of the gate for `/api/v1`. A covered
+  user with no second factor — neither an enrolled authenticator nor a
+  passkey — gets 403 `two_factor_required` on every route except
+  `GET /api/v1/me`, which reports `twoFactorRequired`. The UI sends such a
+  user to the account security page. The library's enrolment routes under
+  `/api/auth` are a separate mount and stay open, so enrolment and a recovery
+  code remain reachable. API-key callers are exempt: a key is a machine
+  credential with scoped permissions, and companion tools cannot enrol.
+  Turning enforcement on locks nobody out of sign-in; it only refuses the
+  API until the second factor exists.
+
+Measured in the integration tests (`crates/api/tests/auth.rs`, #325): TOTP
+enrolment challenges the next password sign-in, a recovery code finishes it
+once and is then refused, passkey registration options carry the base URL
+host as RP ID under a sub-path, enforcement blocks `/api/v1` until enrolment
+(or a passkey) satisfies it, and the Owner reset below clears the
+enrolment. A passkey sign-in ceremony itself needs a browser authenticator
+and is not covered there; the server side it talks to (option generation
+with the right RP ID and origin) is.
+
+### Locked out: the way back in
+
+In order:
+
+1. A recovery code at the sign-in challenge (above).
+2. Owner-assisted reset: an Owner calls
+   `POST /api/v1/users/{id}/two-factor-reset` (Users page, "Reset 2FA"; the
+   Owner role only, recorded as `user.two_factor_reset`). It deletes the
+   enrolment and its recovery codes and ends the user's sessions. Passkeys
+   stay. The user then signs in with the password alone and enrols again.
+   This needs an Owner who can sign in — for a locked-out Owner, another
+   Owner.
+3. The sole Owner with neither factor nor recovery code has no web path.
+   The operator path, with the server stopped and a backup of the database
+   at hand, is to clear the enrolment in SQLite and re-enrol after sign-in:
+
+   ```
+   sqlite3 unseenarr.db "DELETE FROM twoFactor WHERE userId =
+   (SELECT id FROM \"user\" WHERE email = 'owner@example.com');
+   UPDATE \"user\" SET twoFactorEnabled = 0
+   WHERE email = 'owner@example.com';"
+   ```
+
+   Sessions issued before stay issued; revoke them from the users API (a
+   password change ends them) if needed.
+
 ## CSRF
 
 - Auth endpoints: the library's origin check. Measured on the spike server
@@ -108,6 +173,11 @@ Encryption of integration secrets:
   allows a later key or cipher change.
 - One helper in `crates/db` encrypts on write and decrypts on read. No other
   code sees ciphertext.
+- The `crates/db` repositories refuse to write a secret that is not in
+  `v1:...` ciphertext form, and the secret-bearing entities redact those
+  fields in `Debug` output, so a plain-text secret cannot be stored or
+  logged by accident. An indexer imported without a key stores an empty
+  value until the user enters one.
 - A value that cannot be decrypted (wrong or lost `UNSEENARR_SECRET`) is
   reported as "secret must be re-entered"; the app still starts.
 - A backup needs both the database and the secret. A stolen database file
@@ -121,12 +191,18 @@ resource, and never appear in logs or in the audit log.
 Indexers, download clients and import sources are often on the local
 network, so private addresses cannot be blocked. The check is:
 
-- Scheme `http` or `https` only (proxy: also `socks5`).
+- Scheme `http` or `https` only (proxy: also `socks5` and `socks5h`).
 - No link-local addresses (`169.254.0.0/16`, `fe80::/10`), which include the
   cloud metadata address, and no unspecified, broadcast or multicast
   addresses.
 - The check runs on the resolved IP address at connect time, not only on
   the text of the URL, so a DNS name cannot point at a blocked address.
+  Through a proxy the target name is resolved by the proxy, so this
+  resolved-address check does not apply to a proxied target; the check on
+  the URL text itself still does. A target that bypasses the proxy gets
+  the resolved-address check.
+- Proxy environment variables (`HTTP_PROXY` and others) are ignored; the
+  only proxy is the one in settings, and it applies to indexer traffic only.
 - Redirects are followed only to the same host, at most 5.
 - "Test" endpoints return a status and a short message, never the raw
   response body.
@@ -137,7 +213,8 @@ Append-only table `audit_log`. Read with `system:audit` at
 `GET /api/v1/audit-log` and on a page in the system section.
 
 Recorded: sign-in and failed sign-in, sign-out, setup, ownership transfer;
-create, change, disable and delete of users; role and direct-grant changes;
+create, change, disable and delete of users, and every two-factor reset of a
+user; role and direct-grant changes;
 API key creation and revocation; settings changes; create, change and delete
 of indexers, download clients, import sources, root folders, quality
 profiles and custom formats; movie deletion with files; backup and restore;
@@ -152,7 +229,7 @@ Secret values are never written, only the fact that a secret changed.
 
 Action names are `area.verb`: `auth.sign_in`, `auth.sign_in_failed`,
 `auth.sign_out`, `setup.completed`, `user.created`, `user.updated`,
-`user.deleted`, `user.permissions_changed`, `owner.transferred`, `role.created`, `role.updated`,
+`user.deleted`, `user.two_factor_reset`, `user.permissions_changed`, `owner.transferred`, `role.created`, `role.updated`,
 `role.deleted`, `quality_profile.created`, `quality_profile.updated`,
 `quality_profile.deleted`, `root_folder.created`, `root_folder.deleted`,
 `setting.updated`, `api_key.created`, `api_key.revoked`,
@@ -161,7 +238,9 @@ Action names are `area.verb`: `auth.sign_in`, `auth.sign_in_failed`,
 `request.fulfilled`, `request.failed`, `request.expired` (design, ADR 0013;
 the expiry task's actor is the system). A failed sign-in names
 the email that was tried and no user. The address is the peer of the
-connection; `UNSEENARR_TRUSTED_PROXIES` is not read yet. Nothing in the app
+connection, or, when that peer is in `UNSEENARR_TRUSTED_PROXIES`, the
+rightmost untrusted entry of its `X-Forwarded-For` header (the same
+resolution the sign-in rate limiter above uses). Nothing in the app
 updates or deletes a row; retention is still open (docs/04).
 
 Note: the compat API accepts `?apikey=` because Seerr sends it that way. Keys
@@ -182,9 +261,19 @@ VPN and reaches qBittorrent on the Gluetun container's published port.
 
 ## Reverse proxy
 
-- Set `UNSEENARR_BASE_URL` and `UNSEENARR_TRUSTED_PROXIES`.
+Run first setup before exposing the server (see "Network exposure" above;
+the compose example binds `127.0.0.1` for this reason). Worked Caddy and
+nginx examples are in [13-deployment.md](13-deployment.md), "Reverse
+proxy".
+
+- Set `UNSEENARR_BASE_URL` to the public https URL. It drives secure
+  cookies and the CSRF origin check.
+- `UNSEENARR_TRUSTED_PROXIES` is not read yet, so the audit log and the
+  per-IP login rate limit see the proxy's address, not the client's.
 - The proxy must not buffer `/api/v1/events` (SSE).
-- Sub-path hosting (`/unseenarr`) is not supported in V1. Use a subdomain.
+- Use a subdomain. Sub-path hosting (`/unseenarr`) works through the base
+  URL path; the proxy must then forward the full prefix without stripping
+  it.
 
 ## Backups
 

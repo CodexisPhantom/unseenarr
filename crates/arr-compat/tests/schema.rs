@@ -12,9 +12,9 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use arr_compat::radarr::RADARR_VERSION;
 use arr_compat::radarr::dto::*;
 use arr_compat::radarr::map::{self, *};
+use arr_compat::radarr::{COMPAT_ENDPOINTS, RADARR_VERSION};
 use serde::Serialize;
 use serde_json::{Value, json};
 use unseenarr_core::profile::Item;
@@ -801,5 +801,346 @@ fn custom_format_schema_matches_recorded_contract() {
     ] {
         assert!(fixture[0].get(value).is_some(), "fixture missing {value}");
         assert!(release_title.get(value).is_some(), "schema missing {value}");
+    }
+}
+
+// ------------------------------------------- recorded-fixture contract (#80)
+
+/// Fixture file -> (schema, top-level shape). Every non-empty `fixture` in
+/// `COMPAT_ENDPOINTS` appears here; `queue.json`, `command.json`,
+/// `language.json` and `qualityprofile-schema.json` are shaped from the
+/// pinned schema until `scripts/record_radarr.py` replaces them with a
+/// recording from a real Radarr (docs/12-testing.md).
+const FIXTURE_SHAPES: &[(&str, &str, bool)] = &[
+    ("system_status.json", "SystemResource", false),
+    ("movie.json", "MovieResource", true),
+    ("qualityprofile.json", "QualityProfileResource", true),
+    (
+        "qualityprofile-schema.json",
+        "QualityProfileResource",
+        false,
+    ),
+    ("rootfolder.json", "RootFolderResource", true),
+    ("tag.json", "TagResource", true),
+    ("language.json", "LanguageResource", true),
+    ("queue.json", "QueueResourcePagingResource", false),
+    ("command.json", "CommandResource", false),
+    ("customformat.json", "CustomFormatResource", true),
+    (
+        "customformat-schema.json",
+        "CustomFormatSpecificationSchema",
+        true,
+    ),
+    ("qualitydefinition.json", "QualityDefinitionResource", true),
+];
+
+fn fixture_text(file: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/radarr")
+        .join(file);
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("fixture {file} at {path:?}: {error}"))
+}
+
+fn fixture_rows(file: &str, is_array: bool) -> Vec<Value> {
+    let value: Value = serde_json::from_str(&fixture_text(file)).unwrap();
+    if is_array {
+        value
+            .as_array()
+            .unwrap_or_else(|| panic!("{file} should be a JSON array"))
+            .clone()
+    } else {
+        vec![value]
+    }
+}
+
+/// A serialised resource of `schema` with nested objects populated, so the
+/// key-set comparison sees every key our DTOs can emit.
+fn sample_for(schema: &str) -> Value {
+    let value: Value = match schema {
+        "SystemResource" => serde_json::to_value(SystemResource::default()).unwrap(),
+        "MovieResource" => serde_json::to_value(full_movie()).unwrap(),
+        "QualityProfileResource" => {
+            let mut profile = quality_profile(&ProfileView {
+                id: 4,
+                name: "HD-1080p".to_owned(),
+                upgrade_allowed: true,
+                cutoff_quality_id: 1000,
+                items: vec![
+                    Item::Quality {
+                        quality_id: 7,
+                        allowed: false,
+                    },
+                    Item::Group {
+                        id: 1000,
+                        name: "WEB 1080p".to_owned(),
+                        quality_ids: vec![3, 15],
+                        allowed: true,
+                    },
+                ],
+                language: "en".to_owned(),
+                min_format_score: 0,
+                cutoff_format_score: 10,
+                min_upgrade_format_score: 1,
+                format_scores: vec![ProfileFormatScoreView {
+                    custom_format_id: 1,
+                    name: "x265".to_owned(),
+                    score: 50,
+                }],
+            });
+            profile.format_items = vec![ProfileFormatItemResource {
+                id: 1,
+                format: 2,
+                name: "x265".to_owned(),
+                score: 50,
+            }];
+            serde_json::to_value(profile).unwrap()
+        }
+        "RootFolderResource" => serde_json::to_value(root_folder(&RootFolderView {
+            id: 1,
+            path: "/media/movies".to_owned(),
+            accessible: true,
+            free_space: Some(1_000_000),
+            unmapped: vec!["Stray".to_owned()],
+        }))
+        .unwrap(),
+        "TagResource" => serde_json::to_value(map::tag(1, "4k")).unwrap(),
+        "LanguageResource" => serde_json::to_value(&map::language_resources()[0]).unwrap(),
+        "QueueResourcePagingResource" => serde_json::to_value(page(
+            vec![queue_item(&queue(), "2026-11-25")],
+            1,
+            10,
+            1,
+            "timeleft",
+            SortDirection::Default,
+        ))
+        .unwrap(),
+        "CommandResource" => serde_json::to_value(CommandResource::default()).unwrap(),
+        "CustomFormatResource" => serde_json::to_value(map::custom_format(&CustomFormatView {
+            id: 1,
+            name: "x265".to_owned(),
+            include_custom_format_when_renaming: false,
+            specifications: json!([{
+                "id": 1,
+                "name": "x265",
+                "implementation": "ReleaseTitleSpecification",
+                "implementationName": "Release Title",
+                "infoLink": "https://wiki.servarr.com/radarr/settings#custom-formats-2",
+                "negate": false,
+                "required": true,
+                "fields": [{ "name": "value", "value": "x265" }],
+                "presets": []
+            }]),
+        }))
+        .unwrap(),
+        "CustomFormatSpecificationSchema" => {
+            serde_json::to_value(&map::custom_format_schema()[0]).unwrap()
+        }
+        "QualityDefinitionResource" => {
+            serde_json::to_value(QualityDefinitionResource::default()).unwrap()
+        }
+        other => panic!("no sample for schema {other}"),
+    };
+    value
+}
+
+/// `path.key` pairs (arrays as `path[]`) that a recording may omit although
+/// we always send the key: Radarr drops null-valued members (docs/14) and
+/// the recorded rows predate a few schema additions. A key present in the
+/// recording but missing from our output is never allowed.
+const RECORDED_OMITS: &[&str] = &[
+    "MovieResource.addOptions",
+    "MovieResource.collection",
+    "MovieResource.digitalRelease",
+    "MovieResource.folder",
+    "MovieResource.lastSearchTime",
+    "MovieResource.movieFile",
+    "MovieResource.physicalRelease",
+    "MovieResource.physicalReleaseNote",
+    "MovieResource.releaseDate",
+    "MovieResource.remotePoster",
+    "MovieResource.secondaryYear",
+    "MovieResource.movieFile.mediaInfo.id",
+    "MovieResource.ratings.imdb",
+    "MovieResource.ratings.metacritic",
+    "MovieResource.ratings.rottenTomatoes",
+    "MovieResource.ratings.trakt",
+    "QualityProfileResource.formatItems[].id",
+    "QualityProfileResource.items[].id",
+    "QualityProfileResource.items[].name",
+    "QualityDefinitionResource.maxSize",
+    "QualityDefinitionResource.preferredSize",
+    "CustomFormatResource.specifications[].id",
+    "CustomFormatResource.specifications[].presets",
+];
+
+/// Paths whose recorded members carry only a subset of our fields: field
+/// definitions in schema/recorded specifications carry name/label/type
+/// (and, in custom formats, order/helpText/value), not the full `Field`.
+const RECORDED_OMITS_ANY: &[&str] = &[
+    "CustomFormatSpecificationSchema.fields[]",
+    "CustomFormatResource.specifications[].fields[]",
+];
+
+fn kind_of(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn compare_keys(recorded: &Value, ours: &Value, path: &str, problems: &mut Vec<String>) {
+    match (recorded, ours) {
+        (Value::Object(recorded_map), Value::Object(our_map)) => {
+            for key in recorded_map.keys() {
+                if !our_map.contains_key(key) {
+                    problems.push(format!("{path}.{key}: recorded but missing in ours"));
+                }
+            }
+            for key in our_map.keys() {
+                if recorded_map.contains_key(key) {
+                    continue;
+                }
+                let dotted = format!("{path}.{key}");
+                if RECORDED_OMITS.contains(&dotted.as_str()) || RECORDED_OMITS_ANY.contains(&path) {
+                    continue;
+                }
+                problems.push(format!("{dotted}: in ours but not recorded"));
+            }
+            for (key, recorded_inner) in recorded_map {
+                if let Some(our_inner) = our_map.get(key) {
+                    compare_keys(
+                        recorded_inner,
+                        our_inner,
+                        &format!("{path}.{key}"),
+                        problems,
+                    );
+                }
+            }
+        }
+        (Value::Array(recorded_items), Value::Array(our_items)) => {
+            let element_path = format!("{path}[]");
+            if let (Some(recorded_first), Some(our_first)) =
+                (recorded_items.first(), our_items.first())
+            {
+                compare_keys(recorded_first, our_first, &element_path, problems);
+            }
+            // Later recorded elements must not carry keys our first element
+            // lacks; their own nested shapes are covered by the schema check.
+            if let Some(our_first) = our_items.first().and_then(Value::as_object) {
+                for (index, item) in recorded_items.iter().enumerate().skip(1) {
+                    if let Value::Object(map) = item {
+                        for key in map.keys() {
+                            if !our_first.contains_key(key) {
+                                problems.push(format!(
+                                    "{element_path}[{index}].{key}: recorded but missing in ours"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            // Specification field values are untyped JSON upstream (a
+            // number for one implementation, a string for another).
+            let untyped_field_value = path.ends_with(".fields[].value");
+            if !untyped_field_value
+                && !recorded.is_null()
+                && !ours.is_null()
+                && kind_of(recorded) != kind_of(ours)
+            {
+                problems.push(format!(
+                    "{path}: recorded {} but ours {}",
+                    kind_of(recorded),
+                    kind_of(ours)
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn every_implemented_endpoint_has_a_fixture_and_the_pinned_status() {
+    let document = pinned();
+    let mut seen = BTreeSet::new();
+    for endpoint in COMPAT_ENDPOINTS {
+        assert!(
+            seen.insert((endpoint.method, endpoint.path)),
+            "duplicate inventory entry {} {}",
+            endpoint.method,
+            endpoint.path
+        );
+        let rest = endpoint
+            .path
+            .strip_prefix("/radarr/api/v3")
+            .unwrap_or_else(|| panic!("{} is not under /radarr/api/v3", endpoint.path));
+        // `PUT /movie` is Seerr's body-id form of upstream `PUT /movie/{id}`.
+        let upstream_path = if endpoint.method == "PUT" && rest == "/movie" {
+            "/api/v3/movie/{id}".to_owned()
+        } else {
+            format!("/api/v3{rest}")
+        };
+        let operation =
+            &document["paths"][&upstream_path][endpoint.method.to_ascii_lowercase().as_str()];
+        assert!(
+            !operation.is_null(),
+            "{} {}: no such path in the pinned document",
+            endpoint.method,
+            endpoint.path
+        );
+        let statuses: Vec<&str> = operation["responses"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .filter(|code| code.starts_with('2'))
+            .collect();
+        assert!(
+            statuses.contains(&endpoint.status.to_string().as_str()),
+            "{} {}: inventory status {} but the pinned document has {statuses:?}",
+            endpoint.method,
+            endpoint.path,
+            endpoint.status
+        );
+        if !endpoint.fixture.is_empty() {
+            assert!(
+                FIXTURE_SHAPES
+                    .iter()
+                    .any(|(file, _, _)| *file == endpoint.fixture),
+                "{} {}: fixture {} has no shape entry",
+                endpoint.method,
+                endpoint.path,
+                endpoint.fixture
+            );
+            let _ = fixture_text(endpoint.fixture);
+        }
+    }
+}
+
+#[test]
+fn recorded_fixtures_validate_and_match_our_key_sets() {
+    let checker = Checker::new(false);
+    for (file, schema, is_array) in FIXTURE_SHAPES {
+        let rows = fixture_rows(file, *is_array);
+        assert!(!rows.is_empty(), "{file} should not be empty");
+        let ours = sample_for(schema);
+        for (index, row) in rows.iter().enumerate() {
+            let problems = checker.problems(schema, row);
+            assert!(
+                problems.is_empty(),
+                "{file}[{index}] ({schema}) vs pinned schema: {problems:#?}"
+            );
+            let mut key_problems = Vec::new();
+            compare_keys(row, &ours, schema, &mut key_problems);
+            assert!(
+                key_problems.is_empty(),
+                "{file}[{index}] ({schema}) vs our DTO keys: {key_problems:#?}"
+            );
+        }
     }
 }

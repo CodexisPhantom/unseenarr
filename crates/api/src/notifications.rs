@@ -597,6 +597,37 @@ fn payload_id(payload: &Value, key: &str) -> Option<i32> {
         .and_then(|id| i32::try_from(id).ok())
 }
 
+/// The imported episode file of a payload: `fileId`, or the first of
+/// `episodeFileIds` on deliveries queued before per-file payloads existed.
+fn payload_file_id(payload: &Value) -> Option<i32> {
+    payload_id(payload, "fileId").or_else(|| {
+        payload
+            .get("episodeFileIds")?
+            .as_array()?
+            .first()?
+            .as_i64()
+            .and_then(|id| i32::try_from(id).ok())
+    })
+}
+
+fn episode_view(episode: &db::entities::episodes::Model) -> EpisodeView {
+    EpisodeView {
+        id: episode.id,
+        series_id: episode.show_id,
+        tvdb_id: episode.tvdb_id,
+        season_number: episode.season_number,
+        episode_number: episode.episode_number,
+        absolute_number: episode.absolute_number,
+        title: episode.title.clone(),
+        overview: episode.overview.clone(),
+        air_date: episode.air_date.clone(),
+        air_date_utc: episode.air_date_utc.clone(),
+        runtime: episode.runtime,
+        monitored: episode.monitored,
+        file: None,
+    }
+}
+
 fn radarr_deleted_files(folder: &str, payload: &Value) -> Vec<radarr_webhook::DeletedFileView> {
     payload
         .get("deletedFiles")
@@ -824,9 +855,9 @@ fn sonarr_deleted_files(folder: &str, payload: &Value) -> Vec<sonarr_webhook::De
         .unwrap_or_default()
 }
 
-/// The Sonarr-shaped body for one delivery. `None` drops the delivery: TV
-/// downloads do not exist yet, so anything but `test` needs a show the
-/// download does not point at.
+/// The Sonarr-shaped body for one delivery. `None` drops the delivery: a
+/// movie download, or the download, show or episode file it points at is
+/// gone.
 async fn build_sonarr(state: &AppState, event: &str, payload: &Value) -> Option<Value> {
     if event == "test" {
         return Some(sonarr_webhook::test_payload("Unseenarr", ""));
@@ -882,24 +913,7 @@ async fn build_sonarr(state: &AppState, event: &str, payload: &Value) -> Option<
             return None;
         }
     };
-    let views: Vec<EpisodeView> = episodes
-        .iter()
-        .map(|episode| EpisodeView {
-            id: episode.id,
-            series_id: episode.show_id,
-            tvdb_id: episode.tvdb_id,
-            season_number: episode.season_number,
-            episode_number: episode.episode_number,
-            absolute_number: episode.absolute_number,
-            title: episode.title.clone(),
-            overview: episode.overview.clone(),
-            air_date: episode.air_date.clone(),
-            air_date_utc: episode.air_date_utc.clone(),
-            runtime: episode.runtime,
-            monitored: episode.monitored,
-            file: None,
-        })
-        .collect();
+    let views: Vec<EpisodeView> = episodes.iter().map(episode_view).collect();
     let series = SeriesView {
         id: show.id,
         tvdb_id: show.tvdb_id,
@@ -978,14 +992,34 @@ async fn build_sonarr(state: &AppState, event: &str, payload: &Value) -> Option<
                     return None;
                 }
             };
-            let season = views.first().map_or(0, |episode| episode.season_number);
-            let file = payload_id(payload, "fileId")
-                .and_then(|id| files.iter().find(|file| file.id == id))
-                .map(|file| episode_file_view(file, season));
-            let Some(file) = file else {
+            let mut file_model = payload_file_id(payload)
+                .and_then(|id| files.iter().find(|file| file.id == id).cloned());
+            if file_model.is_none()
+                && let Some(first) = episodes.first()
+                && let Ok(covering) = db::shows::files_of_episode(&state.db, first.id).await
+            {
+                // The imported file was replaced before this delivery ran:
+                // send the file the episode has now, as the movie path does.
+                file_model = covering.into_iter().next();
+            }
+            let Some(file_model) = file_model else {
                 tracing::warn!(show = show_id, "notification import has no file; dropped");
                 return None;
             };
+            // A Download payload lists the episodes the file covers, which
+            // is one file of a pack, not the whole download.
+            let file_episodes = db::shows::episodes_of_file(&state.db, file_model.id)
+                .await
+                .unwrap_or_default();
+            let file_views: Vec<EpisodeView> = if file_episodes.is_empty() {
+                views.clone()
+            } else {
+                file_episodes.iter().map(episode_view).collect()
+            };
+            let season = file_views
+                .first()
+                .map_or(0, |episode| episode.season_number);
+            let file = episode_file_view(&file_model, season);
             let folder = if series.root_folder_path.is_empty() || series.folder_name.is_empty() {
                 String::new()
             } else {
@@ -996,7 +1030,7 @@ async fn build_sonarr(state: &AppState, event: &str, payload: &Value) -> Option<
                 indexer,
                 size: download.size,
                 indexer_flags: Vec::new(),
-                release_type: if views.len() == 1 { 1 } else { 2 },
+                release_type: if file_views.len() == 1 { 1 } else { 2 },
             };
             let is_upgrade = payload
                 .get("isUpgrade")
@@ -1009,7 +1043,13 @@ async fn build_sonarr(state: &AppState, event: &str, payload: &Value) -> Option<
                 Some(deleted)
             };
             Some(sonarr_webhook::download_payload(
-                &series, &views, &file, &release, is_upgrade, deleted, &context,
+                &series,
+                &file_views,
+                &file,
+                &release,
+                is_upgrade,
+                deleted,
+                &context,
             ))
         }
         other => {

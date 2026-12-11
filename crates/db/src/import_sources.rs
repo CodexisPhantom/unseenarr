@@ -9,6 +9,7 @@ use sea_orm::{
     Set, SqlErr, TransactionTrait, sea_query::OnConflict,
 };
 use std::collections::HashMap;
+use std::fmt;
 /// The resources an import maps. The value is stored in `import_map.resource`.
 pub const ROOT_FOLDER: &str = "root_folder";
 pub const QUALITY_PROFILE: &str = "quality_profile";
@@ -22,7 +23,7 @@ pub const INDEXER: &str = "indexer";
 pub const DOWNLOAD_CLIENT: &str = "download_client";
 
 /// What a caller sets on a new import source.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Values {
     pub kind: String,
     pub name: String,
@@ -36,6 +37,26 @@ pub struct Values {
     /// The resource groups to import, as a JSON array, or `None` for all.
     pub resources: Option<String>,
     pub import_quality_definitions: bool,
+}
+
+// Manual `Debug`: the derived one would print the stored API key (ADR 0011).
+impl fmt::Debug for Values {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Values")
+            .field("kind", &self.kind)
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("api_key", &crate::secret::REDACTED)
+            .field("target_quality_profile_id", &self.target_quality_profile_id)
+            .field("remote_path", &self.remote_path)
+            .field("local_path", &self.local_path)
+            .field("resources", &self.resources)
+            .field(
+                "import_quality_definitions",
+                &self.import_quality_definitions,
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -74,10 +95,23 @@ pub async fn find(
     import_sources::Entity::find_by_id(id).one(db).await
 }
 
+/// Refuses a plain-text key at the write boundary (ADR 0011). The error
+/// names only the field, never the value.
+fn check_api_key(api_key: &str) -> Result<(), DbErr> {
+    if crate::secret::is_ciphertext(api_key) {
+        Ok(())
+    } else {
+        Err(DbErr::Custom(
+            "import source api_key is not encrypted".into(),
+        ))
+    }
+}
+
 pub async fn create(
     db: &DatabaseConnection,
     values: Values,
 ) -> Result<import_sources::Model, SourceError> {
+    check_api_key(&values.api_key)?;
     let now = crate::now();
     let position = import_sources::Entity::find()
         .order_by_desc(import_sources::Column::Position)
@@ -229,7 +263,7 @@ mod tests {
             kind: "radarr".to_owned(),
             name: "Radarr 1080p".to_owned(),
             url: url.to_owned(),
-            api_key: "encrypted".to_owned(),
+            api_key: "v1:needle-3456:y".to_owned(),
             target_quality_profile_id: None,
             remote_path: None,
             local_path: None,
@@ -300,6 +334,33 @@ mod tests {
         );
         delete(&db, source.id).await.unwrap();
         assert_eq!(map_get(&db, source.id, MOVIE, 1).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn plain_text_api_key_is_refused_and_debug_redacts_the_key() {
+        let (db, _dir) = temp_db().await;
+
+        let mut plain = values("http://radarr:7878");
+        plain.api_key = "hunter2-plain".to_owned();
+        let plain_debug = format!("{plain:?}");
+        assert!(!plain_debug.contains("hunter2-plain"), "{plain_debug}");
+        let refused = create(&db, plain).await.unwrap_err();
+        assert!(
+            !format!("{refused:?}").contains("hunter2-plain"),
+            "the error must not carry the value: {refused:?}"
+        );
+        assert!(
+            list(&db).await.unwrap().is_empty(),
+            "a refused create leaves nothing behind"
+        );
+
+        let created = create(&db, values("http://radarr:7878")).await.unwrap();
+        let model_debug = format!("{created:?}");
+        assert!(!model_debug.contains("needle-3456"), "{model_debug}");
+        assert!(
+            model_debug.contains(crate::secret::REDACTED),
+            "{model_debug}"
+        );
     }
 
     #[tokio::test]

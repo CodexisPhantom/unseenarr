@@ -122,7 +122,7 @@ pub struct Scheduler {
 impl Scheduler {
     /// Registers the built-in work: download polling, metadata refresh and
     /// Registers the built-in work: download polling, metadata refresh, RSS
-    /// sync, subtitle search, backups and notification delivery.
+    /// sync, subtitle search, backups, notification delivery and disk scan.
     pub async fn new(state: AppState) -> Result<Arc<Self>, DbErr> {
         let poller = Arc::new(Mutex::new(Poller::new()));
         let download_state = state.clone();
@@ -271,6 +271,26 @@ impl Scheduler {
             })
         });
 
+        let disk_state = state.clone();
+        let disk_scan: TaskHandler = Arc::new(move || {
+            let state = disk_state.clone();
+            Box::pin(async move {
+                let summary = crate::library::run(&state, None).await?;
+                if summary.changed() {
+                    tracing::info!(
+                        scanned = summary.movies_scanned,
+                        skipped = summary.movies_skipped,
+                        removed = summary.files_removed,
+                        updated = summary.files_updated,
+                        added = summary.files_added,
+                        matched = summary.files_matched,
+                        "disk scan"
+                    );
+                }
+                Ok(None)
+            })
+        });
+
         let missing_state = state.clone();
         let missing: TaskHandler = Arc::new(move || {
             let state = missing_state.clone();
@@ -362,6 +382,15 @@ impl Scheduler {
                         default_seconds: crate::missing_search::DEFAULT_MISSING_SEARCH_HOURS,
                     },
                     missing,
+                ),
+                Task::new(
+                    crate::library::DISK_SCAN_TASK,
+                    Interval::Setting {
+                        key: crate::library::DISK_SCAN_INTERVAL_KEY,
+                        unit_seconds: 3600,
+                        default_seconds: crate::library::DEFAULT_DISK_SCAN_HOURS,
+                    },
+                    disk_scan,
                 ),
             ],
         )

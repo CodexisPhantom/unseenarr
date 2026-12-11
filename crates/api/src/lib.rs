@@ -4,6 +4,7 @@ pub mod access;
 mod api_keys;
 pub mod audit;
 pub mod auth;
+mod auth_settings;
 pub mod backups;
 pub mod base_path;
 mod blocklist;
@@ -16,6 +17,8 @@ pub mod error;
 pub mod events;
 mod grab;
 mod health;
+mod history;
+mod import_exclusions;
 mod import_settings;
 pub mod import_sources;
 pub mod importer;
@@ -83,6 +86,9 @@ pub struct AppState {
     /// The CSRF Origin check compares cookie mutations against this; without
     /// one it compares against the request `Host` instead (docs/11-security.md).
     pub base_origin: Option<String>,
+    /// CIDRs from `UNSEENARR_TRUSTED_PROXIES` whose `X-Forwarded-For` chain
+    /// is trusted when resolving the client address (docs/10-configuration.md).
+    pub trusted_proxies: Arc<[ipnet::IpNet]>,
     pub auth: auth::Auth,
     pub policy: auth::Policy,
     pub setup: setup::Setup,
@@ -94,6 +100,9 @@ pub struct AppState {
     pub tmdb_base_url: String,
     /// Tests point this at a mock server.
     pub tvdb_base_url: String,
+    /// The TVDB client from the last call, kept so its login token is reused
+    /// between requests (`crate::tvdb::tvdb_client`).
+    pub(crate) tvdb_cache: Arc<std::sync::Mutex<Option<tvdb::CachedTvdbClient>>>,
     /// Tests point this at a mock server.
     pub opensubtitles_base_url: String,
     /// The minimum delay between two OpenSubtitles calls; tests use zero.
@@ -337,7 +346,13 @@ impl AppState {
         base_url: Option<&str>,
     ) -> AuthResult<Self> {
         let base_path = base_path::from_url(base_url);
-        let (auth, policy) = auth::build(db.clone(), secret, base_url).await?;
+        let trusted_proxies = audit::parse_trusted_proxies(
+            std::env::var("UNSEENARR_TRUSTED_PROXIES").ok().as_deref(),
+        )
+        .map_err(|error| {
+            AuthError::internal(format!("parse UNSEENARR_TRUSTED_PROXIES: {error}"))
+        })?;
+        let (auth, policy) = auth::build(db.clone(), secret, base_url, &trusted_proxies).await?;
         let disabled = db::users::disabled_ids(&db)
             .await
             .map_err(|error| AuthError::internal(format!("load disabled users: {error}")))?;
@@ -349,6 +364,7 @@ impl AppState {
             db,
             base_path,
             base_origin: base_url.and_then(base_path::origin),
+            trusted_proxies,
             auth,
             policy,
             setup: setup::Setup::default(),
@@ -357,6 +373,7 @@ impl AppState {
                 .map_err(|error| AuthError::internal(format!("build http client: {error}")))?,
             tmdb_base_url: unseenarr_core::tmdb::DEFAULT_BASE_URL.to_owned(),
             tvdb_base_url: unseenarr_core::tvdb::DEFAULT_BASE_URL.to_owned(),
+            tvdb_cache: Arc::default(),
             opensubtitles_base_url: unseenarr_core::opensubtitles::DEFAULT_BASE_URL.to_owned(),
             subtitles_min_delay: unseenarr_core::opensubtitles::DEFAULT_MIN_DELAY,
             settings_overrides: db::settings::Overrides::from_env(),
@@ -398,6 +415,16 @@ impl AppState {
     #[must_use]
     pub fn with_backups_dir(mut self, dir: PathBuf) -> Self {
         self.backups_dir = dir;
+        self
+    }
+
+    /// Overrides the trusted proxies used to resolve the client address.
+    /// Production reads `UNSEENARR_TRUSTED_PROXIES` in [`AppState::new`],
+    /// which also gives the list to the auth rate limiter; this exists so
+    /// tests can set it without the environment.
+    #[must_use]
+    pub fn with_trusted_proxies(mut self, trusted_proxies: Arc<[ipnet::IpNet]>) -> Self {
+        self.trusted_proxies = trusted_proxies;
         self
     }
 }
@@ -451,6 +478,7 @@ pub fn routes() -> ApiRouter {
             Permission::UsersManage,
             routes!(users::update_user, users::delete_user),
         )
+        .require(Permission::UsersManage, routes!(users::reset_two_factor))
         .require(
             Permission::UsersManage,
             routes!(users::set_user_permissions),
@@ -515,6 +543,7 @@ pub fn routes() -> ApiRouter {
         )
         .require(Permission::ImportRun, routes!(library::scan))
         .require(Permission::ImportRun, routes!(library::adopt))
+        .require(Permission::ImportRun, routes!(library::rescan))
         .require(
             Permission::ImportRun,
             routes!(import_sources::list_sources, import_sources::create_source),
@@ -533,6 +562,14 @@ pub fn routes() -> ApiRouter {
         )
         .require(Permission::ImportRun, routes!(import_sources::run_source))
         .require(Permission::LibraryAdd, routes!(lookup::lookup))
+        .require(
+            Permission::LibraryRead,
+            routes!(import_exclusions::list_exclusions),
+        )
+        .require(
+            Permission::LibraryDelete,
+            routes!(import_exclusions::delete_exclusion),
+        )
         .require(Permission::LibraryAdd, routes!(lookup::lookup_shows))
         .require(Permission::LibraryRead, routes!(movies::list_movies))
         .require(Permission::LibraryAdd, routes!(movies::create_movie))
@@ -691,6 +728,11 @@ pub fn routes() -> ApiRouter {
             Permission::SettingsManage,
             routes!(notifications::test_target),
         )
+        .require(Permission::SettingsRead, routes!(auth_settings::get_auth))
+        .require(
+            Permission::SettingsManage,
+            routes!(auth_settings::update_auth),
+        )
         .require(Permission::SettingsRead, routes!(proxy::get_settings))
         .require(
             Permission::SettingsManage,
@@ -752,6 +794,7 @@ pub fn routes() -> ApiRouter {
             ),
         )
         .require(Permission::QueueRead, routes!(queue::list_queue))
+        .require(Permission::QueueRead, routes!(history::list_history))
         .require(
             Permission::QueueManage,
             routes!(queue::remove_queue_item, queue::retry_queue_item),
@@ -829,10 +872,22 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             setup::gate,
         ))
-        .with_state(state);
+        .with_state(state.clone());
     if base_path.is_empty() {
         app
-    } else {
+    } else if "/api/v1/health".starts_with(base_path.as_str()) {
+        // A degenerate prefix such as "/api" would overlap the root health
+        // route; keep the plain nest there instead of merging a conflict.
         Router::new().nest(&base_path, app)
+    } else {
+        // Health also answers at the root, outside the prefix: the Docker
+        // HEALTHCHECK probes the container port directly and must stay green
+        // under a sub-path base URL (#377, docs/13-deployment.md). Every other
+        // route stays under base_path only. The root route bypasses the setup
+        // gate, which health already bypasses via OPEN_DURING_SETUP.
+        let root_health = Router::new()
+            .route("/api/v1/health", axum::routing::get(health::health))
+            .with_state(state);
+        Router::new().nest(&base_path, app).merge(root_health)
     }
 }

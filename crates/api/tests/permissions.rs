@@ -369,6 +369,7 @@ fn app_router_passes_route_coverage() {
             users_manage(Method::POST, "/api/v1/users"),
             users_manage(Method::DELETE, "/api/v1/users/{id}"),
             users_manage(Method::PATCH, "/api/v1/users/{id}"),
+            users_manage(Method::POST, "/api/v1/users/{id}/two-factor-reset"),
             users_manage(Method::PUT, "/api/v1/users/{id}/permissions"),
             RouteEntry {
                 method: Method::GET,
@@ -484,6 +485,11 @@ fn app_router_passes_route_coverage() {
             ),
             profiles(Method::POST, "/api/v1/library/scan", Permission::ImportRun),
             profiles(Method::POST, "/api/v1/library/adopt", Permission::ImportRun),
+            profiles(
+                Method::POST,
+                "/api/v1/library/rescan",
+                Permission::ImportRun
+            ),
             profiles(Method::GET, "/api/v1/import-sources", Permission::ImportRun),
             profiles(
                 Method::POST,
@@ -516,6 +522,16 @@ fn app_router_passes_route_coverage() {
                 Permission::ImportRun
             ),
             profiles(Method::GET, "/api/v1/movies/lookup", Permission::LibraryAdd),
+            profiles(
+                Method::GET,
+                "/api/v1/import-exclusions",
+                Permission::LibraryRead
+            ),
+            profiles(
+                Method::DELETE,
+                "/api/v1/import-exclusions/{id}",
+                Permission::LibraryDelete
+            ),
             profiles(Method::GET, "/api/v1/shows/lookup", Permission::LibraryAdd),
             profiles(Method::GET, "/api/v1/movies", Permission::LibraryRead),
             profiles(Method::POST, "/api/v1/movies", Permission::LibraryAdd),
@@ -791,6 +807,16 @@ fn app_router_passes_route_coverage() {
             ),
             profiles(
                 Method::GET,
+                "/api/v1/settings/auth",
+                Permission::SettingsRead
+            ),
+            profiles(
+                Method::PUT,
+                "/api/v1/settings/auth",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::GET,
                 "/api/v1/settings/proxy",
                 Permission::SettingsRead
             ),
@@ -893,6 +919,7 @@ fn app_router_passes_route_coverage() {
                 Permission::ClientsManage
             ),
             profiles(Method::GET, "/api/v1/queue", Permission::QueueRead),
+            profiles(Method::GET, "/api/v1/history", Permission::QueueRead),
             profiles(
                 Method::DELETE,
                 "/api/v1/queue/{id}",

@@ -2,10 +2,11 @@ use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header, request};
-use better_auth::seaorm::sea_orm::EntityTrait;
-use db::auth_schema::{account, session, user};
+use better_auth::seaorm::sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use db::auth_schema::{account, passkey, session, two_factor, user};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use totp_rs::{Algorithm, Secret, TOTP};
 use tower::ServiceExt;
 
 const HOST: &str = "unseenarr.test";
@@ -14,8 +15,10 @@ const PASSWORD: &str = "correct horse";
 
 struct App {
     router: Router,
-    /// What a browser sends as `Origin`.
+    /// What a browser sends as `Origin`: scheme, host and port, never a path.
     origin: String,
+    /// The mount prefix a sub-path base URL puts in front of every route.
+    prefix: String,
     state: AppState,
     _dir: TempDir,
 }
@@ -40,6 +43,24 @@ impl Reply {
     fn session_pair(&self) -> &str {
         self.session_cookie().split(';').next().unwrap()
     }
+
+    /// A live session cookie was set (not a clearing one).
+    fn has_session(&self) -> bool {
+        self.cookies
+            .iter()
+            .any(|cookie| cookie.contains("session_token=") && !cookie.contains("Max-Age=0"))
+    }
+
+    /// Every live cookie as one `Cookie` header value, as a browser sends
+    /// them back. The two-factor challenge rides on its own cookie.
+    fn cookie_header(&self) -> String {
+        self.cookies
+            .iter()
+            .filter(|cookie| !cookie.contains("Max-Age=0"))
+            .map(|cookie| cookie.split(';').next().unwrap())
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
 }
 
 impl App {
@@ -48,7 +69,10 @@ impl App {
         let state = AppState::new(db, "test secret", base_url).await.unwrap();
         Self {
             router: router(state.clone()),
-            origin: base_url.unwrap_or("http://unseenarr.test").to_owned(),
+            origin: base_url
+                .and_then(api::base_path::origin)
+                .unwrap_or_else(|| "http://unseenarr.test".to_owned()),
+            prefix: api::base_path::from_url(base_url),
             state,
             _dir: dir,
         }
@@ -76,7 +100,7 @@ impl App {
     fn request(&self, method: &str, path: &str, cookie: Option<&str>) -> request::Builder {
         let mut request = Request::builder()
             .method(method)
-            .uri(path)
+            .uri(format!("{}{}", self.prefix, path))
             .header(header::HOST, HOST);
         if let Some(cookie) = cookie {
             request = request
@@ -89,6 +113,15 @@ impl App {
     async fn post(&self, path: &str, body: Value, cookie: Option<&str>) -> Reply {
         let request = self
             .request("POST", path, cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        self.send(request).await
+    }
+
+    async fn put(&self, path: &str, body: Value, cookie: Option<&str>) -> Reply {
+        let request = self
+            .request("PUT", path, cookie)
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_string()))
             .unwrap();
@@ -114,8 +147,77 @@ impl App {
     }
 
     async fn sign_in(&self, password: &str) -> Reply {
-        let body = json!({ "email": EMAIL, "password": password });
+        self.sign_in_as(EMAIL, password).await
+    }
+
+    async fn sign_in_as(&self, email: &str, password: &str) -> Reply {
+        let body = json!({ "email": email, "password": password });
         self.post("/api/auth/sign-in/email", body, None).await
+    }
+
+    /// A second user through one admitted sign-up. Returns the id and the
+    /// session cookie pair of that sign-up.
+    async fn create_member(&self, email: &str) -> (String, String) {
+        self.state.policy.admit_next_signup();
+        let body = json!({ "name": "Member", "email": email, "password": PASSWORD });
+        let reply = self.post("/api/auth/sign-up/email", body, None).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let id = reply.body["user"]["id"].as_str().unwrap().to_owned();
+        (id, reply.session_pair().to_owned())
+    }
+
+    /// Enrols TOTP for the signed-in cookie and verifies it. Returns the
+    /// recovery codes the library generated and the cookie header to use
+    /// next: verifying replaces the session, like a browser cookie jar sees.
+    async fn enrol_totp(&self, cookie: &str) -> (Vec<String>, String) {
+        let body = json!({ "password": PASSWORD, "method": "totp", "issuer": "Unseenarr" });
+        let reply = self
+            .post("/api/auth/two-factor/enable", body, Some(cookie))
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let codes: Vec<String> = reply.body["backupCodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|code| code.as_str().unwrap().to_owned())
+            .collect();
+        let uri = reply.body["totpURI"].as_str().unwrap();
+        let secret = uri
+            .split("secret=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap();
+        let totp = TOTP::new(
+            Algorithm::SHA1,
+            6,
+            1,
+            30,
+            Secret::Encoded(secret.to_owned()).to_bytes().unwrap(),
+            None,
+            String::new(),
+        )
+        .unwrap();
+        let code = totp.generate_current().unwrap();
+        let reply = self
+            .post(
+                "/api/auth/two-factor/verify-totp",
+                json!({ "code": code }),
+                Some(cookie),
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let cookie = if reply.has_session() {
+            reply.cookie_header()
+        } else {
+            cookie.to_owned()
+        };
+        (codes, cookie)
+    }
+
+    async fn me(&self, cookie: &str) -> Reply {
+        self.get("/api/v1/me", Some(cookie)).await
     }
 }
 
@@ -278,4 +380,327 @@ async fn unknown_auth_route_is_not_the_app() {
     app.seed_user().await;
     let reply = app.get("/api/auth/nope", None).await;
     assert_eq!(reply.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn totp_enrolment_challenges_sign_in_and_a_recovery_code_works_once() {
+    let app = App::new(None).await;
+    let owner_id = app.seed_user().await;
+    let signed_in = app.sign_in(PASSWORD).await;
+    assert_eq!(signed_in.status, StatusCode::OK, "{}", signed_in.body);
+    let pair = signed_in.session_pair().to_owned();
+
+    let (codes, pair) = app.enrol_totp(&pair).await;
+    assert_eq!(codes.len(), 10, "{codes:?}");
+    let found = user::Entity::find_by_id(&owner_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.two_factor_enabled, Some(true));
+
+    // Password sign-in now stops at the challenge: no session yet.
+    app.post("/api/auth/sign-out", json!({}), Some(&pair)).await;
+    let challenged = app.sign_in(PASSWORD).await;
+    assert_eq!(challenged.status, StatusCode::OK, "{}", challenged.body);
+    assert_eq!(challenged.body["twoFactorRedirect"], true);
+    assert!(!challenged.has_session(), "{:?}", challenged.cookies);
+    let challenge = challenged.cookie_header();
+
+    // A wrong authenticator code does not finish the sign-in.
+    let wrong = app
+        .post(
+            "/api/auth/two-factor/verify-totp",
+            json!({ "code": "000000" }),
+            Some(&challenge),
+        )
+        .await;
+    assert!(!wrong.status.is_success(), "{}", wrong.body);
+    assert!(!wrong.has_session());
+
+    // A recovery code does, once.
+    let verified = app
+        .post(
+            "/api/auth/two-factor/verify-backup-code",
+            json!({ "code": codes[0] }),
+            Some(&challenge),
+        )
+        .await;
+    assert_eq!(verified.status, StatusCode::OK, "{}", verified.body);
+    assert!(verified.has_session());
+    let pair = verified.session_pair().to_owned();
+    app.post("/api/auth/sign-out", json!({}), Some(&pair)).await;
+
+    let challenged = app.sign_in(PASSWORD).await;
+    assert_eq!(challenged.body["twoFactorRedirect"], true);
+    let replay = app
+        .post(
+            "/api/auth/two-factor/verify-backup-code",
+            json!({ "code": codes[0] }),
+            Some(&challenged.cookie_header()),
+        )
+        .await;
+    assert!(!replay.status.is_success(), "{}", replay.body);
+    assert!(!replay.has_session());
+}
+
+#[tokio::test]
+async fn passkey_register_options_use_the_base_url_host_despite_a_sub_path() {
+    let app = App::new(Some("https://unseenarr.example.com/unseenarr")).await;
+    app.seed_user().await;
+    let signed_in = app.sign_in(PASSWORD).await;
+    assert_eq!(signed_in.status, StatusCode::OK, "{}", signed_in.body);
+    let pair = signed_in.session_pair().to_owned();
+
+    let reply = app
+        .get("/api/auth/passkey/generate-register-options", Some(&pair))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.body["rp"]["id"], "unseenarr.example.com");
+    assert_eq!(reply.body["rp"]["name"], "Unseenarr");
+    assert!(
+        reply.body["challenge"]
+            .as_str()
+            .is_some_and(|c| !c.is_empty())
+    );
+
+    let reply = app
+        .get(
+            "/api/auth/passkey/generate-authenticate-options",
+            Some(&pair),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert!(
+        reply.body["challenge"]
+            .as_str()
+            .is_some_and(|c| !c.is_empty())
+    );
+}
+
+#[tokio::test]
+async fn require_two_factor_all_blocks_the_api_until_enrolment() {
+    let app = App::new(None).await;
+    app.seed_user().await;
+    let signed_in = app.sign_in(PASSWORD).await;
+    let pair = signed_in.session_pair().to_owned();
+    db::settings::set_string(&app.state.db, "auth.require_two_factor", "all")
+        .await
+        .unwrap();
+
+    // `/me` stays reachable and says what is missing.
+    let me = app.me(&pair).await;
+    assert_eq!(me.status, StatusCode::OK, "{}", me.body);
+    assert_eq!(me.body["user"]["twoFactorRequired"], true);
+    assert_eq!(me.body["user"]["twoFactorEnabled"], false);
+
+    let blocked = app.get("/api/v1/users", Some(&pair)).await;
+    assert_eq!(blocked.status, StatusCode::FORBIDDEN, "{}", blocked.body);
+    assert_eq!(blocked.body["code"], "two_factor_required");
+
+    // Enrolment runs on the library routes, which stay open.
+    let (_, pair) = app.enrol_totp(&pair).await;
+    let me = app.me(&pair).await;
+    assert_eq!(
+        me.body["user"]["twoFactorRequired"], false,
+        "status {} body {}",
+        me.status, me.body
+    );
+    let allowed = app.get("/api/v1/users", Some(&pair)).await;
+    assert_eq!(allowed.status, StatusCode::OK, "{}", allowed.body);
+}
+
+#[tokio::test]
+async fn require_two_factor_owners_leaves_other_users_alone() {
+    let app = App::new(None).await;
+    app.seed_user().await;
+    let (_, member_cookie) = app.create_member("member@example.com").await;
+    let owner = app.sign_in(PASSWORD).await;
+    let owner_pair = owner.session_pair().to_owned();
+
+    db::settings::set_string(&app.state.db, "auth.require_two_factor", "owners")
+        .await
+        .unwrap();
+    let me = app.me(&member_cookie).await;
+    assert_eq!(me.body["user"]["twoFactorRequired"], false);
+    let me = app.me(&owner_pair).await;
+    assert_eq!(me.body["user"]["twoFactorRequired"], true);
+    // The member is refused for the missing permission, not for 2FA.
+    let reply = app.get("/api/v1/users", Some(&member_cookie)).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    assert_eq!(reply.body["code"], "forbidden");
+
+    db::settings::set_string(&app.state.db, "auth.require_two_factor", "all")
+        .await
+        .unwrap();
+    let me = app.me(&member_cookie).await;
+    assert_eq!(me.body["user"]["twoFactorRequired"], true);
+}
+
+#[tokio::test]
+async fn a_passkey_counts_as_a_second_factor_for_enforcement() {
+    let app = App::new(None).await;
+    let owner_id = app.seed_user().await;
+    passkey::ActiveModel {
+        id: Set("pk1".into()),
+        name: Set(None),
+        public_key: Set("key".into()),
+        user_id: Set(owner_id),
+        credential_id: Set("cred1".into()),
+        counter: Set(0),
+        device_type: Set("single_device".into()),
+        backed_up: Set(false),
+        transports: Set(None),
+        created_at: Set(None),
+        aaguid: Set(None),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    db::settings::set_string(&app.state.db, "auth.require_two_factor", "all")
+        .await
+        .unwrap();
+
+    let signed_in = app.sign_in(PASSWORD).await;
+    let pair = signed_in.session_pair().to_owned();
+    let me = app.me(&pair).await;
+    assert_eq!(me.body["user"]["twoFactorRequired"], false);
+    let allowed = app.get("/api/v1/users", Some(&pair)).await;
+    assert_eq!(allowed.status, StatusCode::OK, "{}", allowed.body);
+}
+
+#[tokio::test]
+async fn auth_settings_endpoint_round_trips_and_refuses_bad_values() {
+    let app = App::new(None).await;
+    app.seed_user().await;
+    let (_, member_cookie) = app.create_member("member@example.com").await;
+    let signed_in = app.sign_in(PASSWORD).await;
+    let pair = signed_in.session_pair().to_owned();
+
+    let reply = app.get("/api/v1/settings/auth", Some(&pair)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.body["requireTwoFactor"], "off");
+    assert_eq!(reply.body["overridden"], json!([]));
+
+    let reply = app
+        .put(
+            "/api/v1/settings/auth",
+            json!({ "requireTwoFactor": "sometimes" }),
+            Some(&pair),
+        )
+        .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        reply.body
+    );
+    assert_eq!(reply.body["code"], "validation");
+    let reply = app.get("/api/v1/settings/auth", Some(&pair)).await;
+    assert_eq!(reply.body["requireTwoFactor"], "off");
+
+    let reply = app
+        .put(
+            "/api/v1/settings/auth",
+            json!({ "requireTwoFactor": "owners" }),
+            Some(&pair),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.body["requireTwoFactor"], "owners");
+
+    // Stored: `/me` now reports the Owner as required to enrol.
+    let me = app.me(&pair).await;
+    assert_eq!(me.body["user"]["twoFactorRequired"], true);
+
+    let reply = app.get("/api/v1/settings/auth", Some(&member_cookie)).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    assert_eq!(reply.body["code"], "forbidden");
+}
+
+#[tokio::test]
+async fn owner_assisted_reset_clears_enrolment_and_ends_sessions() {
+    let app = App::new(None).await;
+    app.seed_user().await;
+    let (member_id, member_cookie) = app.create_member("member@example.com").await;
+    let (_, member_cookie) = app.enrol_totp(&member_cookie).await;
+    let owner = app.sign_in(PASSWORD).await;
+    let owner_pair = owner.session_pair().to_owned();
+
+    // A non-Owner with `users:manage` still may not reset anyone.
+    let (manager_id, manager_cookie) = app.create_member("manager@example.com").await;
+    let role = db::entities::roles::ActiveModel {
+        name: Set("Manager".into()),
+        is_owner: Set(false),
+        created_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    db::entities::role_permissions::ActiveModel {
+        role_id: Set(role.id),
+        permission: Set("users:manage".into()),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    db::entities::user_roles::ActiveModel {
+        user_id: Set(manager_id.clone()),
+        role_id: Set(role.id),
+        all_libraries: Set(true),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    let refused = app
+        .post(
+            &format!("/api/v1/users/{member_id}/two-factor-reset"),
+            json!({}),
+            Some(&manager_cookie),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(refused.body["code"], "owner_only");
+
+    let reply = app
+        .post(
+            &format!("/api/v1/users/{member_id}/two-factor-reset"),
+            json!({}),
+            Some(&owner_pair),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.body["twoFactorEnabled"], false);
+    let found = user::Entity::find_by_id(&member_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(found.two_factor_enabled, Some(true));
+    let left = two_factor::Entity::find()
+        .filter(two_factor::Column::UserId.eq(&member_id))
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert!(left.is_empty());
+
+    // The member's sessions are gone, and password sign-in no longer
+    // challenges: the way back in is open.
+    let me = app.me(&member_cookie).await;
+    assert_eq!(me.status, StatusCode::UNAUTHORIZED);
+    let back = app.sign_in_as("member@example.com", PASSWORD).await;
+    assert_eq!(back.status, StatusCode::OK, "{}", back.body);
+    assert_ne!(back.body["twoFactorRedirect"], true);
+    assert!(back.has_session());
+
+    let missing = app
+        .post(
+            "/api/v1/users/nope/two-factor-reset",
+            json!({}),
+            Some(&owner_pair),
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.body);
 }

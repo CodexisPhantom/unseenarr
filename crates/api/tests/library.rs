@@ -525,6 +525,220 @@ async fn adopted_movies_keep_their_folder_name_and_files() {
     assert_eq!(other["qualityId"], 6);
 }
 
+async fn rescan(lib: &Library) -> Value {
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("{LIBRARY}/rescan"),
+            Some(json!({ "rootFolderId": lib.root })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    reply
+}
+
+async fn adopt_matrix(lib: &Library) -> i64 {
+    let (status, adopted) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("{LIBRARY}/adopt"),
+            Some(adopt_body(
+                lib,
+                json!([{ "folderName": "The Matrix (1999)", "tmdbId": 603 }]),
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{adopted}");
+    adopted["adopted"][0]["movieId"].as_i64().unwrap()
+}
+
+async fn movie_files(lib: &Library, movie_id: i64) -> Vec<Value> {
+    let (_, files) = lib
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{movie_id}/files"),
+            None,
+        )
+        .await;
+    files.as_array().unwrap().clone()
+}
+
+#[tokio::test]
+async fn a_rescan_forgets_a_file_deleted_from_disk() {
+    let server = MockServer::start().await;
+    tmdb(&server).await;
+    let lib = library(&server).await;
+    tree(lib.dir.path());
+    let movie_id = adopt_matrix(&lib).await;
+
+    fs::remove_file(
+        lib.dir
+            .path()
+            .join("The Matrix (1999)/The Matrix (1999) Bluray-1080p.mkv"),
+    )
+    .unwrap();
+    let summary = rescan(&lib).await;
+    assert_eq!(summary["moviesScanned"], 1);
+    assert_eq!(summary["moviesSkipped"], 0);
+    assert_eq!(summary["filesRemoved"], 1);
+    assert_eq!(summary["filesAdded"], 0);
+
+    // The profile has no file any more, so the movie is wanted again; the
+    // unmanaged 720p file stays stored.
+    let (_, movie) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/movies/{movie_id}"), None)
+        .await;
+    assert_eq!(movie["profiles"][0]["fileId"], Value::Null);
+    let files = movie_files(&lib, movie_id).await;
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        files[0]["relativePath"],
+        "The Matrix (1999) Bluray-720p.mkv"
+    );
+    assert_eq!(files[0]["managed"], false);
+}
+
+#[tokio::test]
+async fn a_rescan_stores_the_new_size_of_a_replaced_file() {
+    let server = MockServer::start().await;
+    tmdb(&server).await;
+    let lib = library(&server).await;
+    tree(lib.dir.path());
+    let movie_id = adopt_matrix(&lib).await;
+    let before = movie_files(&lib, movie_id).await;
+    let main_before = before
+        .iter()
+        .find(|f| f["managed"] == true)
+        .unwrap()
+        .clone();
+
+    write(
+        lib.dir.path(),
+        "The Matrix (1999)/The Matrix (1999) Bluray-1080p.mkv",
+        9000,
+    );
+    let summary = rescan(&lib).await;
+    assert_eq!(summary["filesUpdated"], 1);
+    assert_eq!(summary["filesRemoved"], 0);
+    assert_eq!(summary["filesAdded"], 0);
+
+    let after = movie_files(&lib, movie_id).await;
+    let main = after.iter().find(|f| f["managed"] == true).unwrap();
+    assert_eq!(main["id"], main_before["id"]);
+    assert_eq!(main["size"], 9000);
+}
+
+#[tokio::test]
+async fn a_rescan_matches_a_renamed_replacement_to_the_empty_profile() {
+    let server = MockServer::start().await;
+    tmdb(&server).await;
+    let lib = library(&server).await;
+    tree(lib.dir.path());
+    let movie_id = adopt_matrix(&lib).await;
+
+    fs::remove_file(
+        lib.dir
+            .path()
+            .join("The Matrix (1999)/The Matrix (1999) Bluray-1080p.mkv"),
+    )
+    .unwrap();
+    write(
+        lib.dir.path(),
+        "The Matrix (1999)/The Matrix (1999) Bluray-1080p REPLACED.mkv",
+        4000,
+    );
+    let summary = rescan(&lib).await;
+    assert_eq!(summary["filesRemoved"], 1);
+    assert_eq!(summary["filesAdded"], 1);
+    assert_eq!(summary["filesMatched"], 1);
+
+    let files = movie_files(&lib, movie_id).await;
+    let main = files.iter().find(|f| f["managed"] == true).unwrap();
+    assert_eq!(
+        main["relativePath"],
+        "The Matrix (1999) Bluray-1080p REPLACED.mkv"
+    );
+    assert_eq!(main["size"], 4000);
+}
+
+#[tokio::test]
+async fn a_new_file_is_unmanaged_while_its_profile_has_a_file() {
+    let server = MockServer::start().await;
+    tmdb(&server).await;
+    let lib = library(&server).await;
+    tree(lib.dir.path());
+    let movie_id = adopt_matrix(&lib).await;
+
+    write(
+        lib.dir.path(),
+        "The Matrix (1999)/The Matrix (1999) Directors Cut.mkv",
+        500,
+    );
+    let summary = rescan(&lib).await;
+    assert_eq!(summary["filesAdded"], 1);
+    assert_eq!(summary["filesMatched"], 0);
+
+    let files = movie_files(&lib, movie_id).await;
+    let extra = files
+        .iter()
+        .find(|f| f["relativePath"] == "The Matrix (1999) Directors Cut.mkv")
+        .unwrap();
+    assert_eq!(extra["managed"], false);
+}
+
+#[tokio::test]
+async fn a_rescan_skips_a_movie_whose_folder_is_gone_and_keeps_its_files() {
+    let server = MockServer::start().await;
+    tmdb(&server).await;
+    let lib = library(&server).await;
+    tree(lib.dir.path());
+    let movie_id = adopt_matrix(&lib).await;
+
+    fs::remove_dir_all(lib.dir.path().join("The Matrix (1999)")).unwrap();
+    let summary = rescan(&lib).await;
+    assert_eq!(summary["moviesScanned"], 0);
+    assert_eq!(summary["moviesSkipped"], 1);
+    assert_eq!(summary["filesRemoved"], 0);
+    assert_eq!(movie_files(&lib, movie_id).await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_rescan_records_a_sidecar_subtitle_added_by_hand() {
+    let server = MockServer::start().await;
+    tmdb(&server).await;
+    let lib = library(&server).await;
+    tree(lib.dir.path());
+    let movie_id = adopt_matrix(&lib).await;
+
+    write(
+        lib.dir.path(),
+        "The Matrix (1999)/The Matrix (1999) Bluray-1080p.en.srt",
+        12,
+    );
+    rescan(&lib).await;
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{movie_id}/subtitles"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["subtitles"].as_array().unwrap().len(), 1);
+    assert_eq!(reply["subtitles"][0]["language"], "en");
+    assert_eq!(reply["subtitles"][0]["kind"], "normal");
+    assert_eq!(
+        reply["subtitles"][0]["relativePath"],
+        "The Matrix (1999) Bluray-1080p.en.srt"
+    );
+    assert_eq!(reply["subtitles"][0]["provider"], Value::Null);
+}
+
 #[tokio::test]
 async fn a_scan_does_not_list_a_folder_of_a_movie_the_library_has_under_another_name() {
     let server = MockServer::start().await;
@@ -623,6 +837,15 @@ async fn bad_requests_are_rejected() {
         )
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("{LIBRARY}/rescan"),
+            Some(json!({ "rootFolderId": 999 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     for (field, body) in [
         (
             "qualityProfileIds",
@@ -681,7 +904,7 @@ async fn scan_and_adopt_need_import_run() {
             &["library:add", "library:read", "settings:manage"],
         )
         .await;
-    for path in ["scan", "adopt"] {
+    for path in ["scan", "adopt", "rescan"] {
         let (status, _, reply) = lib
             .app
             .send(

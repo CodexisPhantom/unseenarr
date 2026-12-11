@@ -23,7 +23,7 @@ This document explains the conventions. The compat APIs are in
 | Custom formats | `/custom-formats`, `/custom-formats/import`, `/custom-formats/test` | M3 |
 | TRaSH guides | `/trash-guides`, `/trash-guides/apply`, `/trash-guides/sync` | M5 |
 | Logs | `/logs` | M5 |
-| Library adoption | `/library/scan`, `/library/adopt` | M2 |
+| Library adoption and rescan | `/library/scan`, `/library/adopt`, `/library/rescan` | M2 |
 | Indexers | `/indexers`, `/indexers/{id}/test` | M3 |
 | Releases | `/movies/{id}/releases`, `/episodes/{episode_id}/releases`, `/shows/{id}/seasons/{season_number}/releases`, `/releases/grab` | M3, M4, M7 |
 | Download clients | `/download-clients` | M4 |
@@ -32,6 +32,7 @@ This document explains the conventions. The compat APIs are in
 | Tasks | `/tasks`, `/tasks/{name}/run` | M5 |
 | Blocklist, history | `/blocklist`, `/history` | M5 |
 | Import sources | `/import-sources`, `/import-sources/test`, `/import-sources/order`, `/import-sources/{id}/preview`, `/import-sources/{id}/run` | M6 |
+| Import exclusions | `/import-exclusions` | #355 |
 | Settings | `/settings` | M2 onward |
 | Requests | `/requests`, `/requests/lookup`, `/me/requests` | M11 design (ADR 0013), implementation #396 |
 
@@ -86,6 +87,20 @@ hide existence with 404 once per-library scoping exists.
 Maximum `pageSize` is 500. The movie list may return everything when
 `pageSize=0`. Open question: confirm, or always page.
 
+## History
+
+`GET /api/v1/history` (`queue:read`) returns one page of history rows,
+newest first: `{ items, page, pageSize, total }` with the same paging as
+the audit log (`page` from 1, `pageSize` 1 to 500, default 50).
+`?movieId=` narrows to one movie and `?event=` to one event (`grabbed`,
+`imported`, `failed`, `blocklisted`). Each item carries the row id, the
+movie (or show, when the payload recorded one) it belongs to with its
+title and year, the event, the JSON payload as written, and `createdAt`.
+The activity page shows this list under the queue. Rows are scoped per
+library like the queue: a caller limited to some libraries only sees
+rows of movies in those libraries. There is no show filter yet, because
+TV events carry no movie id.
+
 ## Permissions per route
 
 Each route declares one access rule through `ApiRouter` (`require`,
@@ -123,6 +138,24 @@ announced. The new movies are monitored and carry the collection's defaults.
 TMDB is asked before anything is stored, so a TMDB failure leaves the
 collection as it was; send the request again to retry. The scheduled check
 for new movies of a monitored collection is M5.
+
+## Release search and grab
+
+A manual search (`GET /movies/{id}/releases`, the TV equivalents) scores
+every release against one movie profile (or show profile) and stores the
+results in a short-lived in-memory cache: 15 minutes by default, bounded
+in size, so a grab can refer to a result by id without asking an indexer
+again or exposing indexer download URLs to clients. A cache id is spent
+by a successful grab; a failed grab leaves it usable until it expires.
+
+Acceptance is judged at search time. A later grab rechecks only the facts
+that can change while the cache entry lives: the profile must still have
+no active download, the release must not have been blocklisted since, and
+the profile must still be wanted (no file, or a file below its cutoff
+while upgrades are allowed). A grab that fails these rechecks answers 422
+and sends nothing to a download client, whatever the cached verdict was.
+The RSS sync and the automatic searches grab only freshly scored releases,
+per wanted movie profile; they go through the same rechecks.
 
 ## Requests (design, ADR 0013)
 

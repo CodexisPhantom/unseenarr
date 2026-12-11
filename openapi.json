@@ -1800,6 +1800,173 @@
         "x-permission": "public"
       }
     },
+    "/api/v1/history": {
+      "get": {
+        "tags": [
+          "queue"
+        ],
+        "summary": "The activity history, newest first.",
+        "operationId": "list_history",
+        "parameters": [
+          {
+            "name": "movieId",
+            "in": "query",
+            "description": "Only rows of this movie.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "event",
+            "in": "query",
+            "description": "For example `grabbed`, `imported`, `failed`, `blocklisted`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "Starts at 1.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "description": "1 to 500. Default 50.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of history rows",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HistoryPage"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "queue:read"
+      }
+    },
+    "/api/v1/import-exclusions": {
+      "get": {
+        "tags": [
+          "import-exclusions"
+        ],
+        "summary": "Every exclusion, by kind then title.",
+        "operationId": "list_exclusions",
+        "responses": {
+          "200": {
+            "description": "The exclusion list",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ImportExclusion"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:read"
+      }
+    },
+    "/api/v1/import-exclusions/{id}": {
+      "delete": {
+        "tags": [
+          "import-exclusions"
+        ],
+        "summary": "Removes one exclusion, so the title can be added again.",
+        "operationId": "delete_exclusion",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Exclusion id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed"
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such exclusion",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:delete"
+      }
+    },
     "/api/v1/import-sources": {
       "get": {
         "tags": [
@@ -3067,6 +3234,58 @@
         "x-permission": "import:run"
       }
     },
+    "/api/v1/library/rescan": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Reconciles the stored files of the movies of one root folder with what\nis on disk now: files deleted by hand stop counting as present, a file\nreplaced at the same path gets its new size, new video files are stored\n(the largest ones become the file of a profile that has none, the rest\nare unmanaged) and subtitle sidecars are synced. Nothing on disk is\nmoved, renamed or deleted. A movie folder that cannot be read is\nskipped and left as stored.",
+        "operationId": "rescan",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScanRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "What the rescan changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RescanSummary"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "No such root folder",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "import:run"
+      }
+    },
     "/api/v1/library/scan": {
       "post": {
         "tags": [
@@ -3529,7 +3748,7 @@
             }
           },
           "409": {
-            "description": "The movie is already added (`movie_exists`), its folder name is taken (`folder_taken`) or the TMDB key is not set (`tmdb_not_configured`)",
+            "description": "The movie is already added (`movie_exists`), on the import exclusion list (`movie_excluded`), its folder name is taken (`folder_taken`) or the TMDB key is not set (`tmdb_not_configured`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -3695,7 +3914,7 @@
         "tags": [
           "movies"
         ],
-        "summary": "Removes a movie from the library. With `deleteFiles=true` the movie's\nfolder is deleted from disk too; by default the folder stays untouched.",
+        "summary": "Removes a movie from the library. With `deleteFiles=true` the movie's\nfolder is deleted from disk too; by default the folder stays untouched.\nWith `addImportExclusion=true` the movie joins the import exclusion\nlist, so no add path re-adds it until the entry is removed.",
         "operationId": "delete_movie",
         "parameters": [
           {
@@ -3712,6 +3931,15 @@
             "name": "deleteFiles",
             "in": "query",
             "description": "Also delete the movie's folder on disk. Default `false`.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "addImportExclusion",
+            "in": "query",
+            "description": "Put the movie on the import exclusion list, so no add path re-adds\nit. Default `false`.",
             "required": false,
             "schema": {
               "type": "boolean"
@@ -5991,6 +6219,98 @@
         "x-permission": "settings:manage"
       }
     },
+    "/api/v1/settings/auth": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "The auth settings.",
+        "operationId": "get_auth",
+        "responses": {
+          "200": {
+            "description": "The settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:read"
+      },
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Changes the auth settings. Turning enforcement on does not lock anyone\nout: the sign-in enrolment routes and `GET /api/v1/me` stay reachable, so\nan unenrolled user can still set up a second factor (docs/11-security.md).",
+        "operationId": "update_auth",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuthSettingsPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The settings after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The environment sets this setting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      }
+    },
     "/api/v1/settings/backup": {
       "get": {
         "tags": [
@@ -7224,7 +7544,7 @@
             }
           },
           "409": {
-            "description": "The show is already added (`show_exists`) or no metadata provider key is set (`provider_not_configured`)",
+            "description": "The show is already added (`show_exists`), on the import exclusion list (`show_excluded`) or no metadata provider key is set (`provider_not_configured`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -7390,7 +7710,7 @@
         "tags": [
           "shows"
         ],
-        "summary": "Removes a show from the library. With `deleteFiles=true` the show's\nfolder is deleted from disk too; by default the folder stays untouched.",
+        "summary": "Removes a show from the library. With `deleteFiles=true` the show's\nfolder is deleted from disk too; by default the folder stays untouched.\nWith `addImportExclusion=true` the show joins the import exclusion\nlist, so no add path re-adds it until the entry is removed.",
         "operationId": "delete_show",
         "parameters": [
           {
@@ -7407,6 +7727,15 @@
             "name": "deleteFiles",
             "in": "query",
             "description": "Also delete the show's folder on disk. Default `false`.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "addImportExclusion",
+            "in": "query",
+            "description": "Put the show on the import exclusion list, so no add path re-adds\nit. Default `false`.",
             "required": false,
             "schema": {
               "type": "boolean"
@@ -8144,10 +8473,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/GuideItem"
-                  }
+                  "$ref": "#/components/schemas/GuideList"
                 }
               }
             }
@@ -8584,6 +8910,59 @@
         },
         "x-permission": "users:manage"
       }
+    },
+    "/api/v1/users/{id}/two-factor-reset": {
+      "post": {
+        "tags": [
+          "users"
+        ],
+        "summary": "Resets a user's authenticator enrolment, so a locked-out user signs in\nwith the password alone and enrols again (#325). Owner-assisted only:\nthe caller must hold the Owner role, whatever permissions they also have.\nThe user's sessions end at once; their passkeys stay.",
+        "operationId": "reset_two_factor",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "User id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The user after the reset",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/User"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an Owner can reset two-factor authentication",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "users:manage"
+      }
     }
   },
   "components": {
@@ -8764,7 +9143,8 @@
           "kind",
           "trashId",
           "name",
-          "action"
+          "action",
+          "scoreChanges"
         ],
         "properties": {
           "action": {
@@ -8783,6 +9163,13 @@
               "null"
             ]
           },
+          "scoreChanges": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ScoreChange"
+            },
+            "description": "Every score this change sets that differs from the current one."
+          },
           "trashId": {
             "type": "string"
           }
@@ -8800,6 +9187,14 @@
           },
           "kind": {
             "type": "string"
+          },
+          "targetProfileId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "For a `quality_profile` item: write the guide profile onto this\nexisting local profile instead of creating the guide's profile.\nIgnored items still create or update by guide trash id linkage."
           },
           "trashId": {
             "type": "string"
@@ -8934,6 +9329,40 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "AuthSettings": {
+        "type": "object",
+        "description": "The auth settings.",
+        "required": [
+          "requireTwoFactor",
+          "overridden"
+        ],
+        "properties": {
+          "overridden": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Fields set by an environment variable (`UNSEENARR_SETTING_...`). They\nare read-only: a change is refused with 409 `setting_overridden`."
+          },
+          "requireTwoFactor": {
+            "type": "string",
+            "description": "`off`, `owners` or `all`: who must have a second factor."
+          }
+        }
+      },
+      "AuthSettingsPatch": {
+        "type": "object",
+        "description": "A field that is absent keeps the stored value.",
+        "properties": {
+          "requireTwoFactor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`off`, `owners` or `all`."
           }
         }
       },
@@ -9820,9 +10249,20 @@
           "state",
           "keepInSync",
           "guideCommit",
-          "updatedAt"
+          "updatedAt",
+          "guideData",
+          "appliedLocal",
+          "currentLocal"
         ],
         "properties": {
+          "appliedLocal": {
+            "type": "object",
+            "description": "The snapshot taken when the item was last applied, when present."
+          },
+          "currentLocal": {
+            "type": "object",
+            "description": "The current local object, present only for `changed_locally` and\n`update_available` items so the browser can diff it."
+          },
           "description": {
             "type": [
               "string",
@@ -9831,6 +10271,10 @@
           },
           "guideCommit": {
             "type": "string"
+          },
+          "guideData": {
+            "type": "object",
+            "description": "The guide content in the same shape as `currentLocal`, present only\nfor `update_available` items so the browser can diff the change."
           },
           "id": {
             "type": "integer",
@@ -9852,8 +10296,37 @@
           "trashId": {
             "type": "string"
           },
+          "trashUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The item's page in the TRaSH guides, when the guide JSON carries one."
+          },
           "updatedAt": {
             "type": "string"
+          }
+        }
+      },
+      "GuideList": {
+        "type": "object",
+        "description": "The guide items plus when they were last synced successfully.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GuideItem"
+            }
+          },
+          "lastSyncAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The last completed sync (scheduled or manual), or `null` before the\nfirst one finishes."
           }
         }
       },
@@ -9873,6 +10346,98 @@
           }
         }
       },
+      "HistoryItem": {
+        "type": "object",
+        "required": [
+          "id",
+          "event",
+          "data",
+          "createdAt"
+        ],
+        "properties": {
+          "createdAt": {
+            "type": "string"
+          },
+          "data": {
+            "type": "object",
+            "description": "The event payload as written (release title, import path, message)."
+          },
+          "event": {
+            "type": "string",
+            "description": "`grabbed`, `imported`, `failed` or `blocklisted`."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "movieId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "movieTitle": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "movieYear": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "showId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Set for a show event when the payload recorded it."
+          },
+          "showTitle": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "HistoryPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "page",
+          "pageSize",
+          "total"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HistoryItem"
+            }
+          },
+          "page": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "pageSize": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "ImportCustomFormatsRequest": {
         "oneOf": [
           {
@@ -9886,6 +10451,46 @@
           }
         ],
         "description": "One Radarr custom format object or an array of them."
+      },
+      "ImportExclusion": {
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "title",
+          "createdAt"
+        ],
+        "properties": {
+          "createdAt": {
+            "type": "string"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`movie` or `show`."
+          },
+          "title": {
+            "type": "string",
+            "description": "The title the movie or show had when it was excluded."
+          },
+          "tmdbId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "tvdbId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          }
+        }
       },
       "ImportSettings": {
         "type": "object",
@@ -10581,7 +11186,8 @@
         "required": [
           "id",
           "name",
-          "twoFactorEnabled"
+          "twoFactorEnabled",
+          "twoFactorRequired"
         ],
         "properties": {
           "email": {
@@ -10598,6 +11204,10 @@
           },
           "twoFactorEnabled": {
             "type": "boolean"
+          },
+          "twoFactorRequired": {
+            "type": "boolean",
+            "description": "The `auth.require_two_factor` setting covers this user and they have\nno second factor yet, so the API refuses everything except this\nroute and the enrolment routes (#325)."
           }
         }
       },
@@ -12792,6 +13402,56 @@
           }
         }
       },
+      "RescanSummary": {
+        "type": "object",
+        "description": "What one disk rescan did.",
+        "required": [
+          "moviesScanned",
+          "moviesSkipped",
+          "filesRemoved",
+          "filesUpdated",
+          "filesAdded",
+          "filesMatched"
+        ],
+        "properties": {
+          "filesAdded": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Video files found on disk that the movie did not have stored.",
+            "minimum": 0
+          },
+          "filesMatched": {
+            "type": "integer",
+            "format": "int32",
+            "description": "New files assigned to a movie profile that had no file.",
+            "minimum": 0
+          },
+          "filesRemoved": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Stored files whose file is gone from disk.",
+            "minimum": 0
+          },
+          "filesUpdated": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Stored files whose size on disk changed.",
+            "minimum": 0
+          },
+          "moviesScanned": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Movie folders that could be read and were reconciled.",
+            "minimum": 0
+          },
+          "moviesSkipped": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Movies left untouched because their folder could not be read.",
+            "minimum": 0
+          }
+        }
+      },
       "RetryResult": {
         "type": "object",
         "description": "What a manual import retry did.",
@@ -13130,6 +13790,35 @@
           },
           "permission": {
             "$ref": "#/components/schemas/Permission"
+          }
+        }
+      },
+      "ScoreChange": {
+        "type": "object",
+        "description": "One custom format score a profile change sets.",
+        "required": [
+          "trashId",
+          "name",
+          "newScore"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "newScore": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "oldScore": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The score in the target profile before the change; `null` when the\nprofile or the format did not exist yet."
+          },
+          "trashId": {
+            "type": "string"
           }
         }
       },
@@ -14156,6 +14845,7 @@
           "name",
           "disabled",
           "isOwner",
+          "twoFactorEnabled",
           "roles",
           "permissions",
           "scopedPermissions",
@@ -14204,6 +14894,10 @@
               "$ref": "#/components/schemas/ScopedPermission"
             },
             "description": "Direct grants with their library scopes, in catalog order."
+          },
+          "twoFactorEnabled": {
+            "type": "boolean",
+            "description": "An authenticator app is enrolled. Passkeys are not counted here."
           }
         }
       },

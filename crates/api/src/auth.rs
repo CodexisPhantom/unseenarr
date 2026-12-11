@@ -186,10 +186,14 @@ async fn assign_first_owner(tx: &impl ConnectionTrait, user_id: &str) -> AuthRes
 
 /// Builds the auth instance on the migrated database. `secret` is the root
 /// secret from [`load_secret`]; `base_url` is `UNSEENARR_BASE_URL`.
+/// `trusted_proxies` is `UNSEENARR_TRUSTED_PROXIES`: the library then keys
+/// the rate limiter (and session IP) on the rightmost untrusted
+/// `X-Forwarded-For` entry behind those proxies, like the audit log.
 pub async fn build(
     db: DatabaseConnection,
     secret: &str,
     base_url: Option<&str>,
+    trusted_proxies: &[ipnet::IpNet],
 ) -> AuthResult<(Auth, Policy)> {
     let mut config = AuthConfig::new(signing_key(secret))
         .session_expires_in(chrono::Duration::days(SESSION_DAYS))
@@ -197,6 +201,8 @@ pub async fn build(
     // Set explicitly: the library otherwise decides from `NODE_ENV`.
     config.advanced.use_secure_cookies =
         Some(base_url.is_some_and(|url| url.starts_with("https://")));
+    config.advanced.ip_address.trusted_proxies =
+        trusted_proxies.iter().map(ToString::to_string).collect();
     if let Some(url) = base_url {
         config = config.base_url(base_path::origin(url).unwrap_or_else(|| url.to_owned()));
     }
@@ -243,6 +249,12 @@ pub async fn build(
 }
 
 /// The WebAuthn relying party: the host of `UNSEENARR_BASE_URL` and its origin.
+///
+/// A sub-path in the base URL never reaches the relying party: the RP ID is
+/// the host alone and the origin is scheme, host and port. WebAuthn binds
+/// credentials to that origin, so the same passkeys keep working whether the
+/// app is served at the root or under a prefix (#325).
+///
 /// Without a base URL the library takes the RP ID from the auth config (and
 /// fails when that is unset) and accepts the request's `Origin` header.
 fn passkey_relying_party(base_url: Option<&str>) -> (String, Option<String>) {
@@ -323,6 +335,37 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("secret")).unwrap();
         assert!(load_secret(None, dir.path()).is_err());
+    }
+
+    #[test]
+    fn passkey_relying_party_ignores_a_sub_path() {
+        assert_eq!(
+            passkey_relying_party(Some("https://unseenarr.example.com/unseenarr")),
+            (
+                "unseenarr.example.com".to_owned(),
+                Some("https://unseenarr.example.com".to_owned())
+            )
+        );
+        assert_eq!(
+            passkey_relying_party(Some("https://unseenarr.example.com/apps/unseenarr/")),
+            (
+                "unseenarr.example.com".to_owned(),
+                Some("https://unseenarr.example.com".to_owned())
+            )
+        );
+        // The port stays in the origin but never in the RP ID.
+        assert_eq!(
+            passkey_relying_party(Some("http://localhost:7979/unseenarr")),
+            (
+                "localhost".to_owned(),
+                Some("http://localhost:7979".to_owned())
+            )
+        );
+        assert_eq!(passkey_relying_party(None), (String::new(), None));
+        assert_eq!(
+            passkey_relying_party(Some("not a url")),
+            (String::new(), None)
+        );
     }
 
     #[test]

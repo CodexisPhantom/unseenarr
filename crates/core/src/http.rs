@@ -114,9 +114,15 @@ fn redirect_policy() -> Policy {
 fn is_local(host: url::Host<&str>) -> bool {
     match host {
         url::Host::Ipv4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
-        url::Host::Ipv6(ip) => {
-            ip.is_loopback() || ip.is_unicast_link_local() || (ip.segments()[0] & 0xfe00) == 0xfc00
-        }
+        // `::ffff:192.168.1.10` is a private address in IPv6 clothing.
+        url::Host::Ipv6(ip) => match ip.to_canonical() {
+            IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+            IpAddr::V6(ip) => {
+                ip.is_loopback()
+                    || ip.is_unicast_link_local()
+                    || (ip.segments()[0] & 0xfe00) == 0xfc00
+            }
+        },
         url::Host::Domain(name) => {
             let name = name.trim_end_matches('.').to_ascii_lowercase();
             !name.contains('.')
@@ -223,16 +229,15 @@ impl OutboundClient {
     /// the request still runs; a name is resolved by the proxy, so the
     /// address check on resolved names does not apply to the target.
     pub fn with_proxy(proxy: &Proxy) -> Result<Self, reqwest::Error> {
-        // No system proxy on top: the only proxy is the one in settings.
-        Self::builder()
-            .no_proxy()
-            .proxy(proxy.to_reqwest())
-            .build()
-            .map(Self)
+        Self::builder().proxy(proxy.to_reqwest()).build().map(Self)
     }
 
     fn builder() -> ClientBuilder {
         Client::builder()
+            // No system proxy: `HTTP_PROXY` and the other proxy variables are
+            // ignored, so the only proxy an indexer can use is the one in
+            // settings and a plain client never goes through one by surprise.
+            .no_proxy()
             .dns_resolver(Arc::new(GuardedResolver))
             .redirect(redirect_policy())
             .connect_timeout(Duration::from_secs(10))
@@ -320,6 +325,14 @@ mod tests {
             "http://[fd00::1]/",
             "http://nas.local/",
             "http://box.lan/",
+            "http://nas.internal/",
+            "http://printer.home.arpa/",
+            "http://NAS.LOCAL/",
+            "http://localhost./",
+            "http://169.254.1.1/",
+            "http://[fe80::1]/",
+            "http://[::ffff:192.168.1.10]/",
+            "http://[::ffff:127.0.0.1]/",
         ] {
             assert!(is_local(url(local).host().unwrap()), "{local}");
         }
@@ -327,6 +340,7 @@ mod tests {
             "http://indexer.example/",
             "http://8.8.8.8/",
             "http://[2001:db8::1]/",
+            "http://[::ffff:8.8.8.8]/",
         ] {
             assert!(!is_local(url(public).host().unwrap()), "{public}");
         }
@@ -336,6 +350,15 @@ mod tests {
     fn a_proxy_url_is_checked_and_shown_without_credentials() {
         let socks = Proxy::parse("socks5://user:secret@proxy.example:1080", true).unwrap();
         assert_eq!(socks.display(), "socks5h://proxy.example:1080");
+        // `socks5h` is accepted as written, and shown without credentials.
+        let socks_h = Proxy::parse("socks5h://user:secret@proxy.example:1080", true).unwrap();
+        assert_eq!(socks_h.display(), "socks5h://proxy.example:1080");
+        assert_eq!(
+            Proxy::parse("https://user:secret@proxy.example:8443", true)
+                .unwrap()
+                .display(),
+            "https://proxy.example:8443"
+        );
         assert!(socks.has_credentials());
         assert!(!format!("{socks:?}").contains("secret"));
         assert!(
@@ -404,6 +427,184 @@ mod tests {
             seen.lock().unwrap().as_slice(),
             ["GET http://indexer.example/api?t=caps HTTP/1.1"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_proxied_request_still_refuses_a_blocked_literal() {
+        let (proxy_addr, seen) = recording_proxy().await;
+        let proxy = Proxy::parse(&format!("http://{proxy_addr}"), true).unwrap();
+        let client = OutboundClient::with_proxy(&proxy).unwrap();
+        // The proxy resolves names, but the check on the URL text still runs:
+        // a blocked literal is refused before the proxy sees anything.
+        assert!(
+            client
+                .request(Method::GET, "http://169.254.169.254/")
+                .is_err()
+        );
+        assert!(
+            client
+                .request(Method::GET, "ftp://indexer.example/")
+                .is_err()
+        );
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// A SOCKS5 proxy that records the CONNECT target and the request line
+    /// sent through the tunnel, then answers 200.
+    async fn recording_socks5_proxy() -> (
+        SocketAddr,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        Arc<std::sync::Mutex<Option<String>>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let target = Arc::new(std::sync::Mutex::new(None));
+        let (lines_log, target_log) = (lines.clone(), target.clone());
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (lines, target) = (lines_log.clone(), target_log.clone());
+                tokio::spawn(async move {
+                    // Greeting: version, method count, methods. No auth.
+                    let mut greeting = [0u8; 2];
+                    socket.read_exact(&mut greeting).await.unwrap();
+                    let mut methods = vec![0u8; usize::from(greeting[1])];
+                    socket.read_exact(&mut methods).await.unwrap();
+                    socket.write_all(&[0x05, 0x00]).await.unwrap();
+                    // CONNECT request: version, command, reserved, address type.
+                    let mut header = [0u8; 4];
+                    socket.read_exact(&mut header).await.unwrap();
+                    let host = match header[3] {
+                        0x03 => {
+                            let mut len = [0u8; 1];
+                            socket.read_exact(&mut len).await.unwrap();
+                            let mut name = vec![0u8; usize::from(len[0])];
+                            socket.read_exact(&mut name).await.unwrap();
+                            String::from_utf8_lossy(&name).into_owned()
+                        }
+                        0x01 => {
+                            let mut ip = [0u8; 4];
+                            socket.read_exact(&mut ip).await.unwrap();
+                            std::net::Ipv4Addr::from(ip).to_string()
+                        }
+                        _ => {
+                            let mut ip = [0u8; 16];
+                            socket.read_exact(&mut ip).await.unwrap();
+                            std::net::Ipv6Addr::from(ip).to_string()
+                        }
+                    };
+                    let mut port = [0u8; 2];
+                    socket.read_exact(&mut port).await.unwrap();
+                    let port = u16::from_be_bytes(port);
+                    *target.lock().unwrap() = Some(format!("{host}:{port}"));
+                    // Success, bound address 127.0.0.1:0.
+                    socket
+                        .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                        .await
+                        .unwrap();
+                    let mut buffer = [0; 4096];
+                    let read = socket.read(&mut buffer).await.unwrap_or(0);
+                    let text = String::from_utf8_lossy(&buffer[..read]);
+                    lines
+                        .lock()
+                        .unwrap()
+                        .push(text.lines().next().unwrap_or_default().to_owned());
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nproxied")
+                        .await;
+                });
+            }
+        });
+        (addr, lines, target)
+    }
+
+    #[tokio::test]
+    async fn a_socks5_request_lets_the_proxy_resolve_the_name() {
+        let (proxy_addr, lines, target) = recording_socks5_proxy().await;
+        // `socks5://` is stored as written and sent as `socks5h://`, so the
+        // name goes to the proxy instead of being resolved here. The name
+        // does not resolve locally: only the proxy can answer.
+        let proxy = Proxy::parse(&format!("socks5://{proxy_addr}"), true).unwrap();
+        let client = OutboundClient::with_proxy(&proxy).unwrap();
+        let body = client
+            .request(Method::GET, "http://indexer.example:8080/api?t=caps")
+            .unwrap()
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "proxied");
+        // A domain CONNECT target (not an IP) proves remote resolution.
+        assert_eq!(
+            target.lock().unwrap().as_deref(),
+            Some("indexer.example:8080")
+        );
+        assert_eq!(
+            lines.lock().unwrap().as_slice(),
+            ["GET /api?t=caps HTTP/1.1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn system_proxy_environment_variables_are_ignored() {
+        // The child run (spawned below with the variables set) does the
+        // requests. Environment variables are process-wide and setting them
+        // needs `unsafe`, which this crate forbids, so they are set on the
+        // child process instead of racing the other tests in this one.
+        const CHILD: &str = "UNSEENARR_TEST_SYSTEM_PROXY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            // Both variables point at a dead proxy: honouring them would
+            // fail every request below.
+            let ok = serve("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".into()).await;
+            let client = OutboundClient::new().unwrap();
+            let response = client
+                .request(Method::GET, &format!("http://127.0.0.1:{}/", ok.port()))
+                .unwrap()
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+
+            let (proxy_addr, _) = recording_proxy().await;
+            let proxy = Proxy::parse(&format!("http://{proxy_addr}"), true).unwrap();
+            let client = OutboundClient::with_proxy(&proxy).unwrap();
+            let body = client
+                .request(Method::GET, "http://indexer.example/api?t=caps")
+                .unwrap()
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(body, "proxied");
+            return;
+        }
+
+        let dead = "http://127.0.0.1:1";
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "system_proxy_environment_variables_are_ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .envs([
+                ("HTTP_PROXY", dead),
+                ("http_proxy", dead),
+                ("HTTPS_PROXY", dead),
+                ("https_proxy", dead),
+                ("ALL_PROXY", dead),
+                ("all_proxy", dead),
+            ])
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .status()
+            .unwrap();
+        assert!(status.success(), "child test failed: {status}");
     }
 
     #[tokio::test]

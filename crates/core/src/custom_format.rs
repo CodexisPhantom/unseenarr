@@ -15,6 +15,22 @@ mod tests;
 
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
+/// The specification types the matcher implements (docs/07, "Custom
+/// formats"). Must mirror the arms of [`Specification::matches`]; the TV
+/// release-type type joins this list when TV formats land.
+const SUPPORTED_IMPLEMENTATIONS: [&str; 10] = [
+    "ReleaseTitleSpecification",
+    "ReleaseGroupSpecification",
+    "EditionSpecification",
+    "LanguageSpecification",
+    "SourceSpecification",
+    "ResolutionSpecification",
+    "QualityModifierSpecification",
+    "SizeSpecification",
+    "IndexerFlagSpecification",
+    "YearSpecification",
+];
+
 /// Radarr's language id for a movie's original language.
 pub const ORIGINAL_LANGUAGE_ID: i32 = -2;
 
@@ -203,7 +219,9 @@ impl CustomFormat {
         }
     }
 
-    /// Checks the format's name and specifications, including regex syntax.
+    /// Checks the format's name and specifications: the implementation must
+    /// be a supported type, regex patterns must be non-empty and compile, and
+    /// size and year ranges must be able to match a release.
     pub fn validate(&self) -> Result<(), ValidationError> {
         if self.name.trim().is_empty() {
             return Err(ValidationError {
@@ -218,14 +236,28 @@ impl CustomFormat {
                     message: "must not be empty".to_owned(),
                 });
             }
+            if !SUPPORTED_IMPLEMENTATIONS.contains(&specification.implementation.as_str()) {
+                return Err(ValidationError {
+                    field: format!("specifications[{index}].implementation"),
+                    message: format!(
+                        "unknown specification type `{}`",
+                        specification.implementation
+                    ),
+                });
+            }
             match specification.implementation.as_str() {
                 "ReleaseTitleSpecification"
                 | "ReleaseGroupSpecification"
                 | "EditionSpecification" => {
-                    if let Some(pattern) = text_field(specification, "value")
-                        && !pattern.trim().is_empty()
-                        && let Err(message) = validate_regex(pattern)
-                    {
+                    let Some(pattern) = text_field(specification, "value")
+                        .filter(|pattern| !pattern.trim().is_empty())
+                    else {
+                        return Err(ValidationError {
+                            field: format!("specifications[{index}].fields.value"),
+                            message: "must be a non-empty string".to_owned(),
+                        });
+                    };
+                    if let Err(message) = validate_regex(pattern) {
                         return Err(ValidationError {
                             field: format!("specifications[{index}].fields.value"),
                             message,
@@ -247,20 +279,30 @@ impl CustomFormat {
                             message: "must be 0 or greater".to_owned(),
                         });
                     }
-                    if max > 0.0 && min > max {
+                    // Matching needs min < size <= max, so max must exceed min;
+                    // a missing max (0) can never match.
+                    if max <= min {
                         return Err(ValidationError {
                             field: format!("specifications[{index}].fields.max"),
-                            message: "must be greater than or equal to min".to_owned(),
+                            message: "must be greater than min".to_owned(),
                         });
                     }
                 }
                 "YearSpecification" => {
                     let min = integer_field(specification, "min").unwrap_or(0);
                     let max = integer_field(specification, "max").unwrap_or(0);
-                    if min > 0 && max > 0 && min > max {
+                    if max < min {
                         return Err(ValidationError {
                             field: format!("specifications[{index}].fields.max"),
                             message: "must be greater than or equal to min".to_owned(),
+                        });
+                    }
+                    // Matching needs a year inside [min, max]; max 0 (missing
+                    // or explicit) admits no real year.
+                    if max == 0 {
+                        return Err(ValidationError {
+                            field: format!("specifications[{index}].fields.max"),
+                            message: "must be greater than 0".to_owned(),
                         });
                     }
                 }
@@ -328,6 +370,9 @@ impl Specification {
                 let max = integer_field(self, "max").unwrap_or(0);
                 year.is_some_and(|year| i64::from(year) >= min && i64::from(year) <= max)
             }
+            // Unreachable for validated formats. A stored format with an
+            // unknown type (written before validation existed) must never
+            // match, not even negated, and must not panic.
             _ => return false,
         };
         result != self.negate

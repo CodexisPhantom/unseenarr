@@ -29,6 +29,11 @@ Rules:
 - A movie is not searched before its minimum availability is reached.
 - One active download per movie profile.
 - After `Failed`, the release goes on the blocklist and the next search skips it.
+- The wanted check is per movie profile and shared by the scheduler, the
+  per-movie "search now", the poller's re-search after a failure and the
+  RSS sync: a profile is searched when it has no file, or when its file is
+  below the cutoff and upgrades are allowed. A grab rechecks this and the
+  blocklist at grab time (docs/05-api.md, "Release search and grab").
 
 ## Download
 

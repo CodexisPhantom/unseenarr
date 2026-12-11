@@ -493,6 +493,48 @@ async fn restore_refuses_a_file_that_is_not_a_database_and_delete_clears_the_mar
 }
 
 #[tokio::test]
+async fn restore_staging_refuses_a_backup_from_a_newer_schema() {
+    use better_auth::seaorm::sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use better_auth::seaorm::sea_orm::{ConnectionTrait, SqlxSqliteConnector, Statement};
+
+    let app = App::new().await;
+    let id = app.backup().await;
+    // Record a migration this build does not know in the backup file, as a
+    // newer build's backup would carry.
+    let path = app.backups_dir.join(&id);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(SqliteConnectOptions::new().filename(&path))
+        .await
+        .unwrap();
+    let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
+    conn.execute_raw(Statement::from_string(
+        conn.get_database_backend(),
+        "INSERT INTO seaql_migrations (version, applied_at) \
+         VALUES ('m9999_from_the_future', 0)",
+    ))
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+
+    let (status, body) = app
+        .owner(Method::POST, &format!("/api/v1/backups/{id}/restore"), None)
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "validation");
+    assert_eq!(body["errors"][0]["field"], "id");
+    assert!(
+        body["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("newer"),
+        "{body}"
+    );
+    let (_, list) = app.owner(Method::GET, "/api/v1/backups", None).await;
+    assert_eq!(list["pendingRestore"], Value::Null);
+}
+
+#[tokio::test]
 async fn retention_prunes_old_backups_but_never_the_safety_copies() {
     let app = App::new().await;
     set_i64(&app.state.db, "backups.retention", 1)

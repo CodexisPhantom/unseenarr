@@ -21,13 +21,31 @@ fallback to the next provider. The rest of the code depends on the trait only.
 
 | | |
 |---|---|
-| Endpoints | `GET /3/search/movie`, `GET /3/movie/{id}?append_to_response=external_ids,release_dates`, `GET /3/find/{imdb_id}`, `GET /3/collection/{id}`, `GET /3/configuration` |
-| Auth | API key or bearer token set by the Owner in settings |
-| Rate limits | About 40 requests per second per IP; back off on 429 with `Retry-After` |
+| Endpoints | `GET /3/search/movie`, `GET /3/search/tv`, `GET /3/movie/{id}?append_to_response=external_ids,release_dates`, `GET /3/tv/{id}?append_to_response=external_ids`, `GET /3/tv/{id}/season/{season_number}`, `GET /3/find/{external_id}` (`external_source=imdb_id` or `tvdb_id`), `GET /3/collection/{id}` |
+| Auth | The Owner's own key (`tmdb.api_key`, stored encrypted, or the `UNSEENARR_SETTING_TMDB_API_KEY` override). A value starting `eyJ` is a v4 read access token and is sent as a Bearer token; any other value is a v3 key and is sent as the `api_key` query parameter |
+| Rate limits | About 40 requests per second per IP; back off on 429 with `Retry-After` (3 retries, waits capped at 10 s) |
 | Failure | Add fails with 502. Refresh keeps the stored metadata. |
-| Mock | JSON fixtures per endpoint |
+| Mock | JSON fixtures per endpoint (`fixtures/tmdb/`) |
 
-Open question: ship a shared TMDB key, or require the Owner's own key.
+`GET /3/configuration` is not called: poster URLs use the fixed image host
+`https://image.tmdb.org/t/p/...` in the UI and the compat API, so no
+configuration answer is needed.
+
+No shared TMDB key is shipped (decided, #44): the Owner enters their own
+key, and lookups answer 409 `tmdb_not_configured` until one is set.
+
+## TVDB
+
+| | |
+|---|---|
+| Endpoints | `POST /login`, `GET /search?query=&type=series`, `GET /search/remoteid/{imdb_id}`, `GET /series/{id}/extended`, `GET /series/{id}/episodes/default?season=&page=` |
+| Auth | The Owner's TVDB API key (`tvdb.api_key`, stored encrypted, or the `UNSEENARR_SETTING_TVDB_API_KEY` override) is sent once to `POST /login` as `{"apikey": ...}`; the token it returns is sent as a Bearer token on every later call. Only the API key is entered and sent: no subscriber PIN |
+| Token cache | The client is cached in `AppState`, keyed by the configured key and base URL, so repeated lookups, adds and refreshes reuse the token. Clones of the client share the token. Changing the key in settings builds a fresh client on the next call. A 401 on a call logs in again once and repeats the call; a second 401 is `Unauthorized` |
+| Rate limits | Back off on 429 with `Retry-After` (3 retries, waits capped at 10 s, as for TMDB) |
+| Failure | In a lookup the next provider in `metadata.provider_order` is tried; the last provider's error is the answer (502). A refresh asks the numbering provider only |
+| Mock | JSON fixtures (`fixtures/tvdb/`): login, search, series extended, episodes default, remote id |
+
+Season episodes follow `links.next` page by page, at most 21 pages.
 
 ## Torznab (M3)
 
@@ -41,7 +59,16 @@ Open question: ship a shared TMDB key, or require the Owner's own key.
 
 Use only the search modes and parameters that `caps` advertises.
 
-Proxy: one optional proxy (HTTP, HTTPS or SOCKS5, with optional credentials)
+
+The API key travels in the `apikey` query parameter, as the protocol
+requires, so no error text may carry the request URL. Indexer error
+descriptions, HTTP error body snippets and transport errors have the
+configured key replaced with `[redacted]` before they reach an API response
+or a log line (the same scrubbing the Newznab client applies), so a hostile
+or faulty endpoint that echoes `apikey=...` cannot leak the write-only
+secret into caller-visible errors or downloadable log files.
+
+Proxy: one optional proxy (HTTP, HTTPS, SOCKS5 or SOCKS5h, with optional credentials)
 in settings. It applies to indexer traffic only. Each indexer has a "use
 proxy" switch, default on. Local addresses bypass the proxy by default.
 TMDB, download clients and import sources are never proxied.
@@ -98,6 +125,30 @@ profile's keep-in-sync flag. An applied
 item can be kept in sync: the task re-applies it when the guide changed, and an
 item whose local copy no longer equals the snapshot taken at apply time is
 reported as `changed_locally` and never overwritten.
+
+The browser-facing shapes carry the fields the preview and difference views
+need (issue #131):
+
+- `GET /api/v1/trash-guides` returns `{ items, lastSyncAt }`. `lastSyncAt` is
+  the last completed sync (scheduled or manual), recorded on every successful
+  sync and never on a failed download. Each item also carries `trashUrl` when
+  its guide JSON has one: the parser keeps it only for HTTPS URLs on
+  `trash-guides.info`, and the API re-checks it before serving it.
+- A profile change in the apply plan lists every score it sets that differs
+  (`scoreChanges`: format trash id and name, old score or `null` for a new
+  profile/format, new score), so a dry run previews each created format and
+  each changed score before anything is written.
+- A `quality_profile` apply item may carry `targetProfileId`: the guide
+  profile is written onto that existing local profile, which keeps its name
+  and gains the guide's trash id linkage. Without it the profile is created
+  (or updated through its existing trash id link). A target on any other kind
+  is a validation error; an unknown target is `404`; a guide item already
+  linked to a different profile reports `target_taken`.
+- Items in `changed_locally` or `update_available` state carry `appliedLocal`
+  (the snapshot from the last apply), `currentLocal` (the local object now)
+  and, for `update_available`, `guideData` (the new guide content). All three
+  use the same snapshot shape per kind, so the browser can diff them field by
+  field. Other items carry `null` to keep the list payload small.
 
 ## Newznab (M9)
 

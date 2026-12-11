@@ -9,7 +9,7 @@ use axum::http::StatusCode;
 use db::roles::{RoleChanges, RoleDetail, RoleError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use unseenarr_core::permission::Permission;
+use unseenarr_core::permission::{LibraryScope, Permission, can_grant_scoped};
 use utoipa::{IntoParams, ToSchema};
 
 use crate::AppState;
@@ -124,12 +124,18 @@ pub(crate) fn parse_permissions(names: &[String]) -> Result<BTreeSet<Permission>
         .collect()
 }
 
-/// A role may only hold permissions its editor holds.
+/// A role may only hold permissions its editor holds across all libraries:
+/// role content is server-wide, so a permission held only for some libraries
+/// does not suffice (ADR 0012). An Owner holds every permission for all
+/// libraries.
 pub(crate) fn escalation(
     caller: &Caller,
     permissions: impl IntoIterator<Item = Permission>,
 ) -> Result<(), Problem> {
-    match permissions.into_iter().find(|p| !caller.has(*p)) {
+    match permissions
+        .into_iter()
+        .find(|p| !can_grant_scoped(caller.permissions(), *p, &LibraryScope::All))
+    {
         Some(missing) => Err(Problem::forbidden(missing)),
         None => Ok(()),
     }

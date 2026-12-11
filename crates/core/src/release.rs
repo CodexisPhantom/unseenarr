@@ -247,14 +247,37 @@ static REVISION: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\b(proper|repack|re
 static HARDCODED_SUBS: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?i)\b(?:hc|subbed|hardsubs?|hardcoded|korsub)\b"));
 static THREE_D: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\b3d\b"));
-static HYPHEN_GROUP: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)-([a-z0-9]+)(?:\[\w+\])?\s*$"));
-/// Text after a last hyphen that is the end of a tag, not a group.
-static NOT_GROUP: LazyLock<Regex> = LazyLock::new(|| {
-    re(
-        r"(?i)^(?:dl|ray|rip|hd|x|ma|es|en|cat|eng|jap|ger|fra|fre|ita|hdrip|r|disk|\d{1,2}(?:bit)?|\d{3,4}[pi])$",
-    )
+/// Repost suffixes after the real group, as in the TV parser
+/// (`tv_release::REPOST_SUFFIX`): `-NTb-Obfuscated` is group `NTb`.
+static REPOST_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
+    re(concat!(
+        r"(?i)(?:-(?:rp|1|nzbgeek|\[n-z-b\]|obfuscated|scrambled|sample|pre|postbot|xpost",
+        r"|rakuv[a-z0-9]*|whiterev|buymore|asrequested|alternativetorequested|gerov",
+        r"|z0ids3n|chamele0n|4p|4planet|altezachen|repackpost))+$",
+    ))
 });
-static BRACKET_GROUP: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\[([a-z0-9.]+)\]\s*$"));
+static HYPHEN_GROUP_ONE: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)-([a-z0-9]+)(?:\[\w+\])?\s*$"));
+/// Two-part hyphen group at the end, as in the TV parser: `-YTS-MX`.
+static HYPHEN_GROUP_TWO: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)-([a-z0-9]+)-([a-z0-9]+)(?:\[\w+\])?\s*$"));
+/// Text after a last hyphen that is the end of a tag, not a group. The same
+/// list as the TV parser (`tv_release::NOT_GROUP_WORD`), so a trailing codec,
+/// source, audio, HDR, resolution, revision or language tag is never taken
+/// for the group.
+static NOT_GROUP: LazyLock<Regex> = LazyLock::new(|| {
+    re(concat!(
+        r"(?i)^(?:dl|ray|rip|hd|x|ma|es|en|cat|eng|jap|jpn|ger|fra|fre|ita|spa|esp|rus|pol|pl",
+        r"|hdrip|r|disk|bit|\d{1,2}(?:bit)?|\d{3,4}[pi]|[se]\d+|[0-9a-f]{8}",
+        r"|264|265|266|x264|x265|x266|h264|h265|hevc|avc|av1|xvid|divx",
+        r"|aac|ac3|eac3|dts|flac|opus|truehd|atmos|dd|ddp",
+        r"|hdr|hdr10|dv|dovi|sdr|remux|proper|repack|rerip|v\d",
+        r"|web|webdl|webrip|hdtv|sdtv|pdtv|dsr|dvd|dvdrip|bd|bdrip|brrip|bluray",
+        r"|batch|complete|subs?|dub|dubbed|dual|multi|raw|ova|ovd|special|unrated)$",
+    ))
+});
+static BRACKET_GROUP: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)\[([a-z0-9][a-z0-9 ._-]*)\]\s*$"));
 
 /// Lowercase language tag and its language.
 const LANGUAGES: &[(&str, Language)] = &[
@@ -315,18 +338,8 @@ pub fn parse(name: &str) -> ParsedRelease {
     };
 
     let rest = &name[tags_start..];
-    let group = HYPHEN_GROUP
-        .captures(rest)
-        .filter(|c| !NOT_GROUP.is_match(&c[1]))
-        .or_else(|| {
-            BRACKET_GROUP.captures(rest).filter(|c| {
-                !(RESOLUTION.is_match(&c[1]) || SOURCE.is_match(&c[1]) || CODEC.is_match(&c[1]))
-            })
-        });
-    let tags = match &group {
-        Some(c) => &rest[..c.get(0).map_or(rest.len(), |m| m.start())],
-        None => rest,
-    };
+    let (release_group, tags_owned) = extract_release_group(rest);
+    let tags: &str = &tags_owned;
 
     let (source, modifier) = source(tags);
     let mut parsed = ParsedRelease {
@@ -338,7 +351,7 @@ pub fn parse(name: &str) -> ParsedRelease {
         codec: codec(tags),
         audio: audio(tags),
         hdr: hdr(tags),
-        release_group: group.map(|c| c[1].to_string()),
+        release_group,
         edition: EDITION.find(tags).map(|m| m.as_str().replace('.', " ")),
         proper: false,
         repack: false,
@@ -357,6 +370,78 @@ pub fn parse(name: &str) -> ParsedRelease {
         parsed.version = parsed.version.max(1 + number);
     }
     parsed
+}
+
+/// The release group of the tags region and the region without the group
+/// token, mirroring the TV parser (`tv_release::extract_release_group`):
+/// repost suffixes (`-NTb-Obfuscated`) come off first, a trailing language
+/// word after the group (`-SKGTV English`) does not hide it but still counts
+/// as a language tag, two-part hyphen groups (`-YTS-MX`) are one group, and a
+/// trailing tag (`-x265`, `-PROPER`, `-1080p`, `[1080p]`) is no group. With no
+/// group the region is returned unchanged.
+fn extract_release_group(rest: &str) -> (Option<String>, String) {
+    let trimmed = rest.trim_end();
+    let without_repost = REPOST_SUFFIX
+        .find(trimmed)
+        .map_or(trimmed.len(), |m| m.start());
+    let mut search_end = trimmed[..without_repost]
+        .trim_end_matches([' ', '-', '.'])
+        .len();
+    // A trailing language word after `-GROUP` is not part of the group.
+    let candidate = &trimmed[..search_end];
+    if let Some(index) = candidate.rfind([' ', '.']) {
+        let last = &candidate[index + 1..];
+        if !last.is_empty() && !languages(last).is_empty() {
+            search_end = index;
+        }
+    }
+    let search = &trimmed[..search_end];
+
+    let found = HYPHEN_GROUP_TWO
+        .captures(search)
+        .filter(|c| is_valid_hyphen_group(&c[1]) && is_valid_hyphen_group(&c[2]))
+        .map(|c| (format!("{}-{}", &c[1], &c[2]), c.get(0).expect("group 0")))
+        .or_else(|| {
+            HYPHEN_GROUP_ONE
+                .captures(search)
+                .filter(|c| is_valid_hyphen_group(&c[1]))
+                .map(|c| (c[1].to_string(), c.get(0).expect("group 0")))
+        })
+        .or_else(|| {
+            BRACKET_GROUP.captures(search).and_then(|c| {
+                let group = c[1].trim();
+                is_valid_bracket_group(group)
+                    .then(|| (group.to_string(), c.get(0).expect("group 0")))
+            })
+        });
+    match found {
+        Some((group, matched)) => {
+            let mut tags = String::with_capacity(rest.len());
+            tags.push_str(&rest[..matched.start()]);
+            tags.push_str(&rest[matched.end()..]);
+            (Some(group), tags)
+        }
+        None => (None, rest.to_string()),
+    }
+}
+
+fn is_valid_hyphen_group(group: &str) -> bool {
+    !group.is_empty()
+        && !group.bytes().all(|b| b.is_ascii_digit())
+        && !NOT_GROUP.is_match(group)
+        && languages(group).is_empty()
+}
+
+fn is_valid_bracket_group(group: &str) -> bool {
+    !group.is_empty()
+        && !group.bytes().all(|b| b.is_ascii_digit())
+        && !NOT_GROUP.is_match(group)
+        && !RESOLUTION.is_match(group)
+        && !SOURCE.is_match(group)
+        && codec(group).is_none()
+        && audio(group).is_empty()
+        && hdr(group).is_empty()
+        && languages(group).is_empty()
 }
 
 /// Radarr quality name for parsed facts. Temporary: issue #40 adds the

@@ -3,7 +3,7 @@
 	import { resolve } from '$app/paths';
 	import { createQuery } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
-	import { lookupYear, type MovieLookup } from '#lib/add.js';
+	import { configsFailed, lookupYear, type MovieLookup } from '#lib/add.js';
 	import MovieAddDialog from '#lib/components/movie-add-dialog.svelte';
 	import NoAccess from '#lib/components/no-access.svelte';
 	import ShowAddDialog from '#lib/components/show-add-dialog.svelte';
@@ -139,6 +139,12 @@
 	const checkedReady = $derived(
 		(kind === 'show' ? rootFolders.isSuccess : rootFolders.isSuccess && profiles.isSuccess) && !ready
 	);
+	const failedConfigs = $derived(configsFailed(kind, rootFolders.isError, profiles.isError));
+
+	function retryConfigs() {
+		if (rootFolders.isError) void rootFolders.refetch();
+		if (kind === 'movie' && profiles.isError) void profiles.refetch();
+	}
 
 	function choose(result: MovieLookup) {
 		picked = result;
@@ -205,6 +211,21 @@
 					>{permission}</code
 				>{/each}. Ask an administrator to grant {missing.length > 1 ? 'them' : 'it'}.
 		</p>
+	{:else if failedConfigs}
+		<div class="mt-4 space-y-2">
+			<div role="alert" class="space-y-1 text-sm text-destructive">
+				{#if rootFolders.isError}
+					<p>{rootFolders.error.message}</p>
+				{/if}
+				{#if kind === 'movie' && profiles.isError}
+					<p>{profiles.error.message}</p>
+				{/if}
+			</div>
+			<p class="text-sm text-muted-foreground">
+				Add is disabled until the configuration can be loaded.
+			</p>
+			<Button variant="outline" size="sm" onclick={retryConfigs}>Retry</Button>
+		</div>
 	{:else if checkedReady}
 		<p class="mt-4 text-sm text-muted-foreground">
 			Add a root folder{kind === 'movie' ? ' and a quality profile' : ''} in Settings before adding {kind ===

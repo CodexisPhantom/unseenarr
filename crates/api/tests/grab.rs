@@ -331,6 +331,130 @@ async fn an_unknown_or_rejected_release_is_refused() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
 }
 
+/// A release that was accepted at search time but blocklisted before the
+/// grab is refused: the cached verdict is not trusted.
+#[tokio::test]
+async fn a_release_blocklisted_after_the_search_is_refused_at_grab() {
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 1).await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    app.add_client(&server).await;
+    app.state.search_cache.insert(
+        "rel1".into(),
+        cached_release(movie_id, movie_profile_id, true),
+    );
+    // The same release fails and lands on the blocklist after the search.
+    let download = db::downloads::create(
+        &app.state.db,
+        db::downloads::NewDownload {
+            movie_id,
+            movie_profile_id: Some(movie_profile_id),
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: HASH.into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 4_000_000_000,
+            state: "downloading".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::downloads::fail_and_blocklist(
+        &app.state.db,
+        download.id,
+        Some("no space".into()),
+        "Download failed",
+    )
+    .await
+    .unwrap()
+    .expect("the download moves to failed");
+
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["code"], "validation");
+    assert!(
+        reply["detail"].as_str().unwrap().contains("blocklist"),
+        "{reply}"
+    );
+    // The refusal does not spend the cached release.
+    assert!(app.state.search_cache.get("rel1").is_some());
+
+    let blocked = db::downloads::list_blocklist_for_movie(&app.state.db, movie_id)
+        .await
+        .unwrap();
+    assert_eq!(blocked.len(), 1);
+    assert!(
+        db::downloads::delete_blocklist(&app.state.db, blocked[0].id)
+            .await
+            .unwrap()
+    );
+
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    server.verify().await;
+}
+
+/// A release searched while the profile was wanted is refused once the
+/// profile's file meets the cutoff.
+#[tokio::test]
+async fn a_grab_once_the_cutoff_is_met_is_refused() {
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 0).await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    // Cutoff at Bluray-1080p (quality 7), and a file of that quality.
+    let profile = quality_profiles::Entity::find()
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut profile: quality_profiles::ActiveModel = profile.into();
+    profile.upgrade_allowed = Set(true);
+    profile.cutoff_quality_id = Set(7);
+    profile.items = Set(json!([
+        { "type": "quality", "qualityId": 3, "allowed": true },
+        { "type": "quality", "qualityId": 7, "allowed": true }
+    ]));
+    profile.update(&app.state.db).await.unwrap();
+    let file_ids = db::movies::adopt_files(
+        &app.state.db,
+        movie_id,
+        &[db::movies::NewFile {
+            relative_path: "The.Matrix.1999.1080p.mkv".into(),
+            size: 5_000_000_000,
+            quality_id: 7,
+            languages: Vec::new(),
+        }],
+    )
+    .await
+    .unwrap();
+    db::movies::set_managed_file(&app.state.db, movie_profile_id, Some(file_ids[0]))
+        .await
+        .unwrap();
+    app.state.search_cache.insert(
+        "rel1".into(),
+        cached_release(movie_id, movie_profile_id, true),
+    );
+
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert!(
+        reply["detail"].as_str().unwrap().contains("cutoff"),
+        "{reply}"
+    );
+    server.verify().await;
+}
+
 /// Two grabs of one movie profile run at the same time: the second waits for
 /// the first, sees its download, and is refused, so the client is asked once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -411,4 +535,65 @@ async fn a_failed_download_insert_takes_the_release_back() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// The same release grabbed for a second profile of the movie: the insert
+/// fails on the unique (client, hash), and the client item — now the first
+/// download's — is not taken back.
+#[tokio::test]
+async fn a_second_profile_grab_of_the_same_release_leaves_the_client_item() {
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 2).await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, first_profile_id) = app.seed_movie().await;
+    app.add_client(&server).await;
+    let profile = quality_profiles::Entity::find()
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut second: quality_profiles::ActiveModel = profile.into();
+    second.id = Default::default();
+    second.name = Set("Second profile".into());
+    let second = second.insert(&app.state.db).await.unwrap();
+    let movie = db::movies::add_profile(&app.state.db, movie_id, second.id)
+        .await
+        .unwrap();
+    let second_profile_id = movie
+        .profiles
+        .iter()
+        .find(|profile| profile.id != first_profile_id)
+        .unwrap()
+        .id;
+    app.state.search_cache.insert(
+        "rel1".into(),
+        cached_release(movie_id, first_profile_id, true),
+    );
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    app.state.search_cache.insert(
+        "rel2".into(),
+        cached_release(movie_id, second_profile_id, true),
+    );
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel2" })))
+        .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+    assert_eq!(
+        db::downloads::list_active(&app.state.db)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "only the first profile's download is recorded"
+    );
+    server.verify().await;
 }

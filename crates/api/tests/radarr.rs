@@ -1183,6 +1183,51 @@ fn compat_router_verify_catches_missing_and_duplicate_declarations() {
     );
 }
 
+/// Every registered Radarr compat route has an inventory row (and so a
+/// fixture, checked in `arr-compat`'s schema tests) and vice versa (#80):
+/// a new route without a row, or a row for a route that no longer exists,
+/// fails here.
+#[test]
+fn every_registered_radarr_route_has_a_fixture_in_the_inventory() {
+    let registered: Vec<String> = api::radarr_routes()
+        .entries()
+        .iter()
+        .map(|entry| format!("{} {}", entry.method, entry.path))
+        .collect();
+    let inventoried: Vec<String> = arr_compat::radarr::COMPAT_ENDPOINTS
+        .iter()
+        .map(|endpoint| format!("{} {}", endpoint.method, endpoint.path))
+        .collect();
+    assert_eq!(registered.len(), inventoried.len(), "route count differs");
+    for route in &registered {
+        assert!(
+            inventoried.contains(route),
+            "{route} is registered but has no fixture in COMPAT_ENDPOINTS"
+        );
+    }
+    for route in &inventoried {
+        assert!(
+            registered.contains(route),
+            "{route} is in COMPAT_ENDPOINTS but no such route is registered"
+        );
+    }
+    // Each inventoried fixture file exists under fixtures/radarr.
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/radarr");
+    for endpoint in arr_compat::radarr::COMPAT_ENDPOINTS {
+        if endpoint.fixture.is_empty() {
+            continue;
+        }
+        let path = dir.join(endpoint.fixture);
+        assert!(
+            path.is_file(),
+            "{} {}: fixture {} is missing",
+            endpoint.method,
+            endpoint.path,
+            path.display()
+        );
+    }
+}
+
 #[tokio::test]
 async fn radarr_tags_list_create_rename_match_fixture_and_appear_in_unseenarr_ui() {
     let app = App::new().await;

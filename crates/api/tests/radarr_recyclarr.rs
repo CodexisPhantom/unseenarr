@@ -382,7 +382,7 @@ async fn customformat_crud_round_trips_matches_schema_and_enforces_permission() 
             Some(renamed.clone()),
         )
         .await;
-    assert_eq!(updated.status, StatusCode::OK, "{}", updated.body);
+    assert_eq!(updated.status, StatusCode::ACCEPTED, "{}", updated.body);
     schema.assert_valid("CustomFormatResource", &updated.body);
     let list = app.call(Method::GET, BASE, Some(&read_key), None).await;
     let found = list
@@ -507,7 +507,7 @@ async fn customformat_put_without_rename_flag_keeps_stored_value() {
         .remove("includeCustomFormatWhenRenaming");
     let path = format!("{BASE}/{id}");
     let put = app.call(Method::PUT, &path, Some(&key), Some(update)).await;
-    assert_eq!(put.status, StatusCode::OK, "{}", put.body);
+    assert_eq!(put.status, StatusCode::ACCEPTED, "{}", put.body);
 
     let list = app.call(Method::GET, BASE, Some(&key), None).await;
     assert_eq!(list.body[0]["includeCustomFormatWhenRenaming"], true);
@@ -696,7 +696,7 @@ async fn qualityprofile_post_put_round_trips_and_enforces_permission() {
             Some(changed.clone()),
         )
         .await;
-    assert_eq!(updated.status, StatusCode::OK, "{}", updated.body);
+    assert_eq!(updated.status, StatusCode::ACCEPTED, "{}", updated.body);
     schema.assert_valid("QualityProfileResource", &updated.body);
     assert_eq!(updated.body["cutoffFormatScore"], 0);
 
@@ -983,7 +983,7 @@ async fn customformat_flags_survive_get_and_noop_put_and_bad_input_is_400() {
     let put = app
         .call(Method::PUT, &path, Some(&key), Some(got.body.clone()))
         .await;
-    assert_eq!(put.status, StatusCode::OK, "{}", put.body);
+    assert_eq!(put.status, StatusCode::ACCEPTED, "{}", put.body);
     check(&put.body);
     let again = app.call(Method::GET, &path, Some(&key), None).await;
     check(&again.body);

@@ -351,6 +351,45 @@ async fn an_unreadable_proxy_stops_indexer_traffic_instead_of_going_direct() {
 }
 
 #[tokio::test]
+async fn an_invalid_stored_proxy_stops_indexer_traffic_instead_of_going_direct() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    // Stored (readable) but not a usable proxy URL.
+    db::settings::set_secret(
+        &app.state.db,
+        &db::secret::SecretKey::derive("test secret"),
+        "proxy.url",
+        &db::secret::Secret::new("ftp://proxy:21"),
+    )
+    .await
+    .unwrap();
+    let id = indexer(&app, &server.uri(), true).await;
+    let (status, reply) = app
+        .owner(Method::POST, &format!("{INDEXERS}/{id}/test"), None)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "proxy_invalid");
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_dead_proxy_fails_instead_of_connecting_directly() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead.local_addr().unwrap();
+    drop(dead);
+    // The bypass stays off, so even a local indexer must use the proxy.
+    set_proxy(&app, dead_addr, false).await;
+    let id = indexer(&app, &server.uri(), true).await;
+    let (status, reply) = app
+        .owner(Method::POST, &format!("{INDEXERS}/{id}/test"), None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn the_proxy_test_sends_one_request_through_the_proxy() {
     let app = App::new().await;
     let test = format!("{SETTINGS}/test");

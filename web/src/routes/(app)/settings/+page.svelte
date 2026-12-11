@@ -2,10 +2,13 @@
 	import DownloadClientsSection from '#lib/components/download-clients-section.svelte';
 	import ImportSection from '#lib/components/import-section.svelte';
 	import LibrariesSection from '#lib/components/libraries-section.svelte';
+	import NamingSection from '#lib/components/naming-section.svelte';
 	import ProxySection from '#lib/components/proxy-section.svelte';
 	import RecycleBinSection from '#lib/components/recycle-bin-section.svelte';
 	import RootFoldersSection from '#lib/components/root-folders-section.svelte';
 	import SecuritySection from '#lib/components/security-section.svelte';
+	import TmdbSection from '#lib/components/tmdb-section.svelte';
+	import TvdbSection from '#lib/components/tvdb-section.svelte';
 	import { session } from '#lib/session.svelte.js';
 </script>
 
@@ -19,6 +22,8 @@
 	{#if session.can('settings:read')}
 		<LibrariesSection />
 		<RootFoldersSection />
+		<TmdbSection />
+		<TvdbSection />
 	{/if}
 	{#if session.can('settings:read')}
 		<ProxySection />
@@ -28,6 +33,9 @@
 	{/if}
 	{#if session.can('settings:read')}
 		<ImportSection />
+	{/if}
+	{#if session.can('settings:read')}
+		<NamingSection />
 	{/if}
 	{#if session.can('settings:read')}
 		<RecycleBinSection />

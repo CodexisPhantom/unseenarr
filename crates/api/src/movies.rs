@@ -161,6 +161,9 @@ pub struct NewMovieProfile {
 pub struct DeleteParams {
     /// Also delete the movie's folder on disk. Default `false`.
     delete_files: Option<bool>,
+    /// Put the movie on the import exclusion list, so no add path re-adds
+    /// it. Default `false`.
+    add_import_exclusion: Option<bool>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -215,6 +218,10 @@ fn movie_error(error: MovieError) -> Problem {
     match error {
         MovieError::NotFound => Problem::not_found(),
         MovieError::TmdbTaken => Problem::conflict("movie_exists", "The movie is already added"),
+        MovieError::Excluded => Problem::conflict(
+            "movie_excluded",
+            "The movie is on the import exclusion list",
+        ),
         MovieError::FolderTaken => Problem::conflict(
             "folder_taken",
             "Another movie in this root folder has the same folder name",
@@ -367,7 +374,7 @@ pub async fn get_movie(
     responses(
         (status = 201, description = "The new movie", body = Movie),
         (status = 403, description = "Permission denied", body = Problem),
-        (status = 409, description = "The movie is already added (`movie_exists`), its folder name is taken (`folder_taken`) or the TMDB key is not set (`tmdb_not_configured`)", body = Problem),
+        (status = 409, description = "The movie is already added (`movie_exists`), on the import exclusion list (`movie_excluded`), its folder name is taken (`folder_taken`) or the TMDB key is not set (`tmdb_not_configured`)", body = Problem),
         (status = 422, description = "Validation failed", body = Problem),
         (status = 502, description = "TMDB failed or refused the key", body = Problem),
     )
@@ -402,6 +409,12 @@ pub async fn create_movie(
         .is_some()
     {
         return Err(movie_error(MovieError::TmdbTaken));
+    }
+    if db::import_exclusions::is_movie_excluded(&state.db, body.tmdb_id)
+        .await
+        .map_err(failed)?
+    {
+        return Err(movie_error(MovieError::Excluded));
     }
 
     let provider = client(&state).await?;
@@ -541,6 +554,8 @@ pub(crate) async fn root_path(state: &AppState, movie: &movies::Model) -> Result
 
 /// Removes a movie from the library. With `deleteFiles=true` the movie's
 /// folder is deleted from disk too; by default the folder stays untouched.
+/// With `addImportExclusion=true` the movie joins the import exclusion
+/// list, so no add path re-adds it until the entry is removed.
 #[utoipa::path(
     delete,
     path = "/api/v1/movies/{id}",
@@ -579,9 +594,15 @@ pub async fn delete_movie(
     db::movies::delete(&state.db, id)
         .await
         .map_err(movie_error)?;
+    let add_import_exclusion = params.add_import_exclusion.unwrap_or(false);
+    if add_import_exclusion {
+        db::import_exclusions::exclude_movie(&state.db, movie.tmdb_id, &movie.title)
+            .await
+            .map_err(failed)?;
+    }
     let event = Event::new("movie.deleted")
         .target("movie", id)
-        .data(json!({ "title": movie.title, "deleteFiles": delete_files }));
+        .data(json!({ "title": movie.title, "deleteFiles": delete_files, "addImportExclusion": add_import_exclusion }));
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     state.publish_movie_changed_in_library(id, library_id);
     Ok(StatusCode::NO_CONTENT)

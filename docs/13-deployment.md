@@ -13,25 +13,27 @@ services:
       - PGID=1000
       - TZ=Europe/Paris
       # - UNSEENARR_BASE_URL=https://unseenarr.example.com
-      # Sub-path hosting: - UNSEENARR_BASE_URL=https://unseenarr.example.com/unseenarr
     volumes:
       - ./config/unseenarr:/config
       - /data:/data
     ports:
-      - "7979:7979"
+      # Localhost only until first setup is done; see "Reverse proxy" below.
+      - "127.0.0.1:7979:7979"
+    stop_grace_period: 30s
     restart: unless-stopped
 
   gluetun:
-    image: qmcgaw/gluetun
+    # Pinned sidecar tags: bump deliberately, not on every `up`.
+    image: qmcgaw/gluetun:v3.41.3
     cap_add: [NET_ADMIN]
     environment:
       - VPN_SERVICE_PROVIDER=...
     ports:
-      - "8080:8080"   # qBittorrent WebUI, reached by Unseenarr
+      - "127.0.0.1:8080:8080"   # qBittorrent WebUI, reached by Unseenarr
     restart: unless-stopped
 
   qbittorrent:
-    image: lscr.io/linuxserver/qbittorrent
+    image: lscr.io/linuxserver/qbittorrent:5.3.1_v2.1.3-ls492
     network_mode: "service:gluetun"
     environment:
       - PUID=1000
@@ -43,23 +45,38 @@ services:
     restart: unless-stopped
 
   sabnzbd:
-    image: lscr.io/linuxserver/sabnzbd
+    image: lscr.io/linuxserver/sabnzbd:5.1.3-ls285
     environment:
       - PUID=1000
       - PGID=1000
       - TZ=Europe/Paris
     ports:
-      - "8081:8080"   # SABnzbd WebUI on host 8081; container/compose-network port 8080
+      # Localhost only: the SABnzbd WebUI relies on its API key by default.
+      - "127.0.0.1:8081:8080"   # SABnzbd WebUI on host 8081; container/compose-network port 8080
     volumes:
       - ./config/sabnzbd:/config
       - /data/usenet:/data/usenet
     restart: unless-stopped
 ```
 
+The published ports bind `127.0.0.1` on purpose. Finish first setup at
+`http://localhost:7979` before exposing the server anywhere else: while no
+user exists, only the setup endpoint answers (see
+[11-security.md](11-security.md), "Network exposure"). After setup, widen
+the Unseenarr bind for LAN access or put a reverse proxy in front of it.
+The qBittorrent and SABnzbd WebUIs stay on localhost: Unseenarr reaches
+both over the compose network, and neither WebUI should be on the LAN or
+the WAN as published here. Sidecar images are pinned to exact tags; bump
+them deliberately and test before restarting the stack.
+
 ### SABnzbd (Usenet)
 
-Open the SABnzbd WebUI at `http://localhost:8081`. Inside the compose
-network it is port `8080`.
+Open the SABnzbd WebUI at `http://localhost:8081` on the Docker host.
+Inside the compose network it is port `8080`. The host port binds
+`127.0.0.1` only: by default the WebUI is protected by the SABnzbd API key
+alone, so do not publish it on the LAN or WAN. From another machine, use
+SSH forwarding (`ssh -L 8081:localhost:8081`) or your own authenticated
+reverse proxy.
 
 Under Config > Folders, set Temporary Download Folder and Completed
 Download Folder inside the shared mount, for example
@@ -96,6 +113,80 @@ a name, such as `SABnzbd`, in Name. Set Client to `SABnzbd`. Set Address to
 above. Leave both paths in the remote path mapping empty for this layout.
 Set Enabled on, Save, then Test.
 
+## Reverse proxy
+
+Finish first setup on `http://localhost:7979` before putting a proxy in
+front (see the compose example above). Then set the public URL and restart
+the container:
+
+```yaml
+      - UNSEENARR_BASE_URL=https://unseenarr.example.com
+```
+
+`UNSEENARR_BASE_URL` gives secure cookies over https and the origin the
+CSRF check compares against (see [10-configuration.md](10-configuration.md)
+and [11-security.md](11-security.md)). Use a subdomain. A sub-path such as
+`https://unseenarr.example.com/unseenarr` also works: the app serves under
+the base URL path, so the proxy must forward the full prefix without
+stripping it.
+
+Current behaviour: the binary does not read `UNSEENARR_TRUSTED_PROXIES`
+yet, so `X-Forwarded-For` does not change the client address the app sees —
+the audit log and the per-IP login rate limit record the proxy's address.
+Forward `Host` unchanged either way.
+
+### Caddy
+
+With the example compose file (Unseenarr published on the host at
+`127.0.0.1:7979`), the whole site is Caddy's automatic https plus one line.
+Caddy streams server-sent events without buffering, so `/api/v1/events`
+needs no extra configuration:
+
+```text
+unseenarr.example.com {
+	reverse_proxy 127.0.0.1:7979
+}
+```
+
+### nginx
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name unseenarr.example.com;
+
+    # ssl_certificate and ssl_certificate_key come from your certbot setup.
+
+    location / {
+        proxy_pass http://127.0.0.1:7979;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # Server-sent events: never buffer, and allow long-lived connections.
+    location /api/v1/events {
+        proxy_pass http://127.0.0.1:7979;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_read_timeout 86400s;
+    }
+}
+```
+
+### Proxy as a container
+
+If the proxy runs as a container on the same compose network, it reaches
+Unseenarr directly at `http://unseenarr:7979` and the published host port
+is not needed at all. Keep the other published WebUI ports
+(qBittorrent `8080`, SABnzbd `8081`) off the LAN and the WAN; proxying them
+publicly needs your own authentication in front, which these examples do
+not provide.
+
 ## Images
 
 Published to two registries with the same tags (`latest`, `x.y.z`, `x.y`):
@@ -126,9 +217,19 @@ no systemd unit yet.
 ## Upgrades and migrations
 
 - Pull the new image and restart. Migrations run at startup.
-- Before a migration runs, Unseenarr copies the database to
-  `/config/backups/pre-migration-<version>.db`.
-- Downgrades are not supported. Restore the pre-migration backup instead.
+- Before pending migrations run on an existing database, Unseenarr copies it
+  with `VACUUM INTO` to
+  `/config/backups/pre-migration-<schema-version>-<timestamp>.db`, where
+  `<schema-version>` is the number of migrations the database has applied
+  (the version it is leaving). A fresh database gets no copy. If the copy
+  cannot be written, the migration does not run.
+- The schema version of a database or backup is the set of migrations
+  recorded in its `seaql_migrations` table, inside the file itself, so it
+  survives being copied by hand. A newer schema version than the running
+  build supports is newer than its migration list.
+- Downgrades are not supported: a build refuses to start on a database
+  whose recorded schema version is newer than it supports. Restore the
+  pre-migration backup instead (see Backup and restore).
 - If a migration fails, the process exits with a clear error and does not serve.
 
 ## Logging
@@ -145,7 +246,14 @@ are still there.
 ## Health
 
 `GET /api/v1/health` returns 200 with version and database status. Public.
-The Docker image declares it as `HEALTHCHECK`.
+With a sub-path `UNSEENARR_BASE_URL` it also answers at that root path, while
+every other route serves only under the prefix.
+
+The Docker image declares it as `HEALTHCHECK` via `/healthcheck.sh`, which
+derives the host and port from `UNSEENARR_BIND` (default `0.0.0.0:7979`; a
+wildcard bind host is probed as `localhost`). A custom bind port or a sub-path
+base URL therefore does not mark a correctly running container unhealthy.
+Map the published port to the bind port when `UNSEENARR_BIND` changes.
 
 ## Backup and restore
 
@@ -161,11 +269,18 @@ The Docker image declares it as `HEALTHCHECK`.
   `unseenarr.db.before-restore-<timestamp>` (a safety copy), puts the backup in
   place of `unseenarr.db` before opening it, and removes the marker. A failed
   restore keeps the current database and renames the marker aside.
-- A backup from a newer Unseenarr version is not supported: downgrades are not
-  supported. The `unseenarr.db.before-restore-*` copy stays in
-  `/config/backups` and can be copied back by hand once the version matches.
-  Delete old `unseenarr.db.before-restore-*` files by hand once the restore is
-  verified.
+- A backup whose recorded schema version is newer than the running build
+  supports is not supported: downgrades are not supported. Staging a restore
+  of one is refused, applying a staged one at the next start is refused and
+  keeps the current database, and an older-schema backup restores normally
+  (its pending migrations, and their pre-migration copy, run at that start).
+- The `pre-migration-*` and `unseenarr.db.before-restore-*` copies are not
+  listed on the Backups page and are not pruned by retention; they are for
+  hand recovery. To restore one by hand: stop the container, replace
+  `/config/unseenarr.db` with the copy, and delete any
+  `unseenarr.db-wal`, `unseenarr.db-shm` and `unseenarr.db-journal` beside it
+  (they belong to the replaced database). Delete the copies by hand once the
+  restore is verified.
 - A backup holds the encrypted integration secrets. Restore it on an instance
   with the same generated secret file, otherwise those secrets must be entered
   again.

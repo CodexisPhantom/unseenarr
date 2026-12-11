@@ -1,7 +1,21 @@
 import type { components } from './api/schema.js';
 
-export type GuideItem = components['schemas']['GuideItem'];
+/**
+ * The generated snapshot fields are kind-specific JSON (objects for formats
+ * and profiles, arrays for quality sizes), so they are `unknown` here and
+ * narrowed by the diff helpers instead of a generated record type.
+ */
+export type GuideItem = Omit<
+	components['schemas']['GuideItem'],
+	'guideData' | 'appliedLocal' | 'currentLocal'
+> & {
+	guideData?: unknown;
+	appliedLocal?: unknown;
+	currentLocal?: unknown;
+};
+export type GuideList = components['schemas']['GuideList'];
 export type AppliedChange = components['schemas']['AppliedChange'];
+export type ScoreChange = components['schemas']['ScoreChange'];
 export type ApplyItem = components['schemas']['ApplyItem'];
 export type SyncResult = components['schemas']['SyncResult'];
 export type GuideBadgeVariant = 'destructive' | 'default' | 'secondary' | 'outline';
@@ -147,16 +161,97 @@ export function effectiveChanges(changes: AppliedChange[]): AppliedChange[] {
 	return changes.filter((change) => change.action !== 'skip');
 }
 
-/** The apply request body for the selected items, with their keep-in-sync choices. */
+/**
+ * The apply request body for the selected items, with their keep-in-sync
+ * choices. A chosen target profile is sent only with quality profiles (issue
+ * #131); other items create or update on their own.
+ */
 export function applyItems(
 	items: GuideItem[],
-	keepInSync: Record<string, boolean>
+	keepInSync: Record<string, boolean>,
+	targetProfileId?: number | null
 ): ApplyItem[] {
-	return items.map((item) => ({
-		kind: item.kind,
-		trashId: item.trashId,
-		keepInSync: keepInSync[guideKey(item)] ?? item.keepInSync
-	}));
+	return items.map((item) => {
+		const base: ApplyItem = {
+			kind: item.kind,
+			trashId: item.trashId,
+			keepInSync: keepInSync[guideKey(item)] ?? item.keepInSync
+		};
+		if (targetProfileId != null && item.kind === 'quality_profile') {
+			base.targetProfileId = targetProfileId;
+		}
+		return base;
+	});
+}
+
+/** The preview line for one changed custom-format score. */
+export function scoreChangeLabel(change: ScoreChange): string {
+	if (change.oldScore == null) return `${change.name}: new score ${change.newScore}`;
+	return `${change.name}: ${change.oldScore} → ${change.newScore}`;
+}
+
+/** The label for the last-sync time, or a prompt to sync when there is none. */
+export function lastSyncLabel(value: string | null | undefined): string {
+	if (!value) return 'Not synced yet';
+	const parsed = new Date(value);
+	if (Number.isNaN(parsed.getTime())) return `Last synced ${value}`;
+	return `Last synced ${parsed.toLocaleString()}`;
+}
+
+/** True when an item carries the snapshots needed to show what differs. */
+export function hasDiff(item: GuideItem): boolean {
+	if (item.appliedLocal == null) return false;
+	if (item.state === 'changed_locally') return item.currentLocal != null;
+	if (item.state === 'update_available') return item.guideData != null;
+	return false;
+}
+
+export interface DiffLine {
+	path: string;
+	before: string;
+	after: string;
+}
+
+function diffValue(value: unknown): string {
+	if (value === undefined) return '(absent)';
+	const text = JSON.stringify(value);
+	return text ?? '(absent)';
+}
+
+function collectDiff(before: unknown, after: unknown, path: string, lines: DiffLine[]): void {
+	if (Array.isArray(before) && Array.isArray(after)) {
+		const length = Math.max(before.length, after.length);
+		for (let index = 0; index < length; index += 1) {
+			collectDiff(before[index], after[index], `${path}[${index}]`, lines);
+		}
+		return;
+	}
+	if (
+		before !== null &&
+		after !== null &&
+		typeof before === 'object' &&
+		typeof after === 'object' &&
+		!Array.isArray(before) &&
+		!Array.isArray(after)
+	) {
+		const beforeRecord = before as Record<string, unknown>;
+		const afterRecord = after as Record<string, unknown>;
+		const keys = new Set([...Object.keys(beforeRecord), ...Object.keys(afterRecord)]);
+		for (const key of keys) {
+			collectDiff(beforeRecord[key], afterRecord[key], path === '' ? key : `${path}.${key}`, lines);
+		}
+		return;
+	}
+	if (diffValue(before) !== diffValue(after)) {
+		lines.push({ path: path === '' ? '(root)' : path, before: diffValue(before), after: diffValue(after) });
+	}
+}
+
+/** Every leaf that differs between two snapshots, in document order. */
+export function diffLines(before: unknown, after: unknown): DiffLine[] {
+	const lines: DiffLine[] = [];
+	collectDiff(before, after, '', lines);
+	return lines;
 }
 
 /** Adds or removes a selection key. */

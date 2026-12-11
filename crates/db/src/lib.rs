@@ -20,6 +20,7 @@ pub mod download_clients;
 pub mod downloads;
 pub mod entities;
 pub mod history;
+pub mod import_exclusions;
 pub mod import_sources;
 pub mod indexers;
 pub mod libraries;
@@ -64,10 +65,136 @@ pub async fn sqlite_version(db: &DatabaseConnection) -> Result<String, DbErr> {
     }
 }
 
+const DATABASE_FILE: &str = "unseenarr.db";
+
+/// The schema version this build supports: the number of migrations it
+/// knows, in application order. A database records the migrations it has
+/// applied in its `seaql_migrations` table, so every backup (a copy of the
+/// database file) carries its schema version inside itself, with no
+/// sidecar file to lose when a backup is copied by hand. A backup made by
+/// a newer build records migrations this build does not know.
+pub fn current_schema_version() -> u32 {
+    migration::Migrator::migrations().len() as u32
+}
+
+/// The schema version for recorded migration names: one past the newest
+/// known migration among them, or one past the newest known migration in
+/// total when any name is unknown (a newer build applied it). Zero when
+/// nothing is recorded.
+fn schema_version_for(applied: &[String]) -> u32 {
+    let known: Vec<String> = migration::Migrator::migrations()
+        .iter()
+        .map(|migration| migration.name().to_owned())
+        .collect();
+    if applied.iter().any(|version| !known.contains(version)) {
+        return known.len() as u32 + 1;
+    }
+    applied
+        .iter()
+        .filter_map(|version| known.iter().position(|known| known == version))
+        .map(|index| index as u32 + 1)
+        .max()
+        .unwrap_or(0)
+}
+
+async fn has_table(db: &DatabaseConnection, name: &str) -> Result<bool, DbErr> {
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = ?",
+            [name.into()],
+        ))
+        .await?;
+    Ok(row.is_some())
+}
+
+/// The migration names recorded in `db`, empty when the tracking table does
+/// not exist yet (a database no migration has touched).
+async fn applied_migrations(db: &DatabaseConnection) -> Result<Vec<String>, DbErr> {
+    if !has_table(db, "seaql_migrations").await? {
+        return Ok(Vec::new());
+    }
+    let rows = db
+        .query_all_raw(Statement::from_string(
+            db.get_database_backend(),
+            "SELECT version FROM seaql_migrations",
+        ))
+        .await?;
+    rows.iter().map(|row| row.try_get("", "version")).collect()
+}
+
+/// The schema version recorded in the open database `db`.
+pub async fn applied_schema_version(db: &DatabaseConnection) -> Result<u32, DbErr> {
+    Ok(schema_version_for(&applied_migrations(db).await?))
+}
+
+/// The schema version recorded in the database file at `path`, opened
+/// read-only. Returns an error when the file cannot be opened or read as
+/// SQLite.
+pub async fn file_schema_version(path: &Path) -> Result<u32, DbErr> {
+    let to_err = |error: sea_orm::sqlx::Error| DbErr::Conn(RuntimeErr::SqlxError(error.into()));
+    let options = SqliteConnectOptions::new().filename(path).read_only(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .map_err(to_err)?;
+    let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone());
+    let result = applied_schema_version(&db).await;
+    pool.close().await;
+    result
+}
+
+/// Copies the database about to be migrated to
+/// `backups/pre-migration-<from_version>-<timestamp>.db` under `data_dir`.
+/// A failure aborts the migration: upgrading without the copy would leave
+/// nothing to restore when a migration goes wrong.
+async fn backup_before_migrations(
+    db: &DatabaseConnection,
+    data_dir: &Path,
+    from_version: u32,
+) -> Result<(), DbErr> {
+    let dir = data_dir.join("backups");
+    std::fs::create_dir_all(&dir).map_err(|error| {
+        DbErr::Migration(format!(
+            "create backups directory {} before migrating: {error}",
+            dir.display()
+        ))
+    })?;
+    let stamp = sea_orm::prelude::ChronoUtc::now().format("%Y-%m-%dT%H-%M-%S-%3fZ");
+    let destination = dir.join(format!("pre-migration-{from_version}-{stamp}.db"));
+    vacuum_into(db, &destination).await.map_err(|error| {
+        DbErr::Migration(format!(
+            "back up database to {} before migrating: {error}",
+            destination.display()
+        ))
+    })
+}
+
 /// Opens `unseenarr.db` in `data_dir` (WAL mode, foreign keys on), creates it if
-/// it is missing, and applies every pending migration.
+/// it is missing, and applies every pending migration. Before migrating an
+/// existing database it takes a pre-migration copy in `backups/`; a database
+/// recorded with a newer schema than this build knows is refused
+/// (downgrades are not supported).
 pub async fn connect(data_dir: &Path) -> Result<DatabaseConnection, DbErr> {
+    let existed = data_dir.join(DATABASE_FILE).exists();
     let db = open(data_dir).await?;
+    let from_version = applied_schema_version(&db).await?;
+    if from_version > current_schema_version() {
+        return Err(DbErr::Migration(format!(
+            "database schema version {from_version} is newer than this build supports \
+             ({}) and downgrades are not supported; restore a backup from a supported \
+             schema version instead",
+            current_schema_version()
+        )));
+    }
+    let pending = migration::Migrator::get_pending_migrations(&db).await?;
+    // A fresh database has nothing to lose, so it gets no copy: only an
+    // existing one (recorded migrations, or a `movies` table from before
+    // tracking existed) with migrations still to run is copied first.
+    if existed && !pending.is_empty() && (from_version > 0 || has_table(&db, "movies").await?) {
+        backup_before_migrations(&db, data_dir, from_version).await?;
+    }
     migration::Migrator::up(&db, None).await?;
     profiles::seed_defaults(&db).await?;
     Ok(db)
@@ -75,7 +202,7 @@ pub async fn connect(data_dir: &Path) -> Result<DatabaseConnection, DbErr> {
 
 async fn open(data_dir: &Path) -> Result<DatabaseConnection, DbErr> {
     let options = SqliteConnectOptions::new()
-        .filename(data_dir.join("unseenarr.db"))
+        .filename(data_dir.join(DATABASE_FILE))
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
         .foreign_keys(true);
@@ -101,8 +228,10 @@ pub async fn vacuum_into(db: &DatabaseConnection, destination: &Path) -> Result<
 }
 
 /// Whether `path` is a SQLite database that passes `PRAGMA integrity_check`
-/// and holds an Unseenarr schema (a `movies` table). Opens the file read-only.
-/// Returns an error when the file cannot be opened or read as SQLite.
+/// and holds an Unseenarr schema (a `movies` table) at a schema version this
+/// build supports: a backup from a newer schema is not a usable restore.
+/// Opens the file read-only. Returns an error when the file cannot be opened
+/// or read as SQLite.
 pub async fn check_file(path: &Path) -> Result<bool, DbErr> {
     let to_err = |error: sea_orm::sqlx::Error| DbErr::Conn(RuntimeErr::SqlxError(error.into()));
     let options = SqliteConnectOptions::new().filename(path).read_only(true);
@@ -132,7 +261,10 @@ pub async fn check_file(path: &Path) -> Result<bool, DbErr> {
                 "SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'movies'",
             ))
             .await?;
-        Ok(movies.is_some())
+        if movies.is_none() {
+            return Ok(false);
+        }
+        Ok(applied_schema_version(&db).await? <= current_schema_version())
     }
     .await;
     pool.close().await;
@@ -187,6 +319,141 @@ mod tests {
         assert!(!check_file(&other).await.unwrap());
     }
 
+    fn known_migrations() -> Vec<String> {
+        migration::Migrator::migrations()
+            .iter()
+            .map(|migration| migration.name().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn schema_version_counts_applied_migrations_and_an_unknown_one_is_newer() {
+        let known = known_migrations();
+        assert_eq!(current_schema_version() as usize, known.len());
+        assert_eq!(schema_version_for(&[]), 0);
+        assert_eq!(schema_version_for(&known[..1]), 1);
+        assert_eq!(schema_version_for(&known), current_schema_version());
+        let mut future = known.clone();
+        future.push("m9999_from_the_future".to_owned());
+        assert_eq!(schema_version_for(&future), current_schema_version() + 1);
+    }
+
+    #[tokio::test]
+    async fn check_file_accepts_an_older_schema_but_rejects_a_newer_one() {
+        // A database at the fourth migration holds `movies` at an older
+        // schema version: still a usable restore.
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        migration::Migrator::up(&db, Some(4)).await.unwrap();
+        db.close().await.unwrap();
+        let path = dir.path().join("unseenarr.db");
+        assert_eq!(file_schema_version(&path).await.unwrap(), 4);
+        assert!(check_file(&path).await.unwrap());
+
+        // A recorded migration this build does not know marks the file as
+        // newer, and `check_file` refuses it.
+        let (db, dir) = testing::temp_db().await;
+        let copy = dir.path().join("future.db");
+        vacuum_into(&db, &copy).await.unwrap();
+        assert_eq!(
+            file_schema_version(&copy).await.unwrap(),
+            current_schema_version()
+        );
+        db.close().await.unwrap();
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().filename(&copy))
+            .await
+            .unwrap();
+        let reopened = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
+        reopened
+            .execute_raw(Statement::from_string(
+                reopened.get_database_backend(),
+                "INSERT INTO seaql_migrations (version, applied_at) \
+                 VALUES ('m9999_from_the_future', 0)",
+            ))
+            .await
+            .unwrap();
+        reopened.close().await.unwrap();
+        assert!(file_schema_version(&copy).await.unwrap() > current_schema_version());
+        assert!(!check_file(&copy).await.unwrap());
+    }
+
+    fn pre_migration_copies(dir: &Path) -> Vec<std::path::PathBuf> {
+        let backups = dir.join("backups");
+        let mut copies = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&backups) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("pre-migration-") && name.ends_with(".db") {
+                    copies.push(entry.path());
+                }
+            }
+        }
+        copies.sort();
+        copies
+    }
+
+    #[tokio::test]
+    async fn connect_backs_up_before_migrating_an_existing_database_only() {
+        // A fresh database gets no copy: there is nothing to lose.
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path()).await.unwrap();
+        assert!(pre_migration_copies(dir.path()).is_empty());
+        db.close().await.unwrap();
+
+        // A database part-way through its migrations is copied first, at
+        // the version it is leaving, and the copy passes `check_file` at
+        // that older version... once it holds `movies` (migration 4).
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        migration::Migrator::up(&db, Some(4)).await.unwrap();
+        db.close().await.unwrap();
+        let db = connect(dir.path()).await.unwrap();
+        let copies = pre_migration_copies(dir.path());
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        let name = copies[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(name.starts_with("pre-migration-4-"), "{name}");
+        assert!(check_file(&copies[0]).await.unwrap());
+        assert_eq!(file_schema_version(&copies[0]).await.unwrap(), 4);
+        assert_eq!(
+            applied_schema_version(&db).await.unwrap(),
+            current_schema_version()
+        );
+        db.close().await.unwrap();
+
+        // Nothing pending on the next start: no second copy.
+        let db = connect(dir.path()).await.unwrap();
+        assert_eq!(pre_migration_copies(dir.path()).len(), 1);
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_refuses_a_database_from_a_newer_schema() {
+        let (db, dir) = testing::temp_db().await;
+        db.execute_raw(Statement::from_string(
+            db.get_database_backend(),
+            "INSERT INTO seaql_migrations (version, applied_at) \
+             VALUES ('m9999_from_the_future', 0)",
+        ))
+        .await
+        .unwrap();
+        db.close().await.unwrap();
+
+        let error = connect(dir.path()).await.unwrap_err();
+        assert!(
+            matches!(error, DbErr::Migration(ref message) if message.contains("newer")),
+            "{error:?}"
+        );
+        // The refusal is not a migration: no pre-migration copy, no changes
+        // to the recorded migrations beyond the future one.
+        assert!(pre_migration_copies(dir.path()).is_empty());
+    }
+
     async fn tables(db: &DatabaseConnection) -> Vec<String> {
         let rows = db
             .query_all_raw(Statement::from_string(
@@ -219,6 +486,7 @@ mod tests {
             "episode_files",
             "episodes",
             "api_keys",
+            "import_exclusions",
             "import_map",
             "import_sources",
             "indexer_tags",

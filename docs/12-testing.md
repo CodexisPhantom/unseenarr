@@ -19,15 +19,32 @@ Status: reviewed (2026-11-16).
 
 - `fixtures/tmdb`, `fixtures/torznab`, `fixtures/qbittorrent`: recorded
   responses, secrets removed.
-- `fixtures/radarr`: recorded pairs per implemented endpoint, with the Radarr
-  version in the file name.
+- `fixtures/radarr`: recorded responses per implemented endpoint. The pinned
+  OpenAPI document carries the Radarr version in its file name; response
+  fixtures are named after the resource (`movie.json`, `queue.json`, ...).
+  `queue.json`, `command.json`, `language.json` and
+  `qualityprofile-schema.json` are shaped from the pinned schema (the same
+  fallback `fixtures/prowlarr` uses) until `scripts/record_radarr.py`
+  replaces them with a recording from a real Radarr of the pinned version.
 - `fixtures/prowlarr`: a v1 GET /api/v1/indexer answer, shaped from the API schema.
 - The release-name table in [07-release-scoring.md](07-release-scoring.md) is
   a data file read by the tests and by the doc check.
 
 ## Compat contract tests
 
-1. Record: a script calls a real Radarr and stores the pairs.
+1. Record: `scripts/record_radarr.py` calls a real Radarr and stores the
+   response bodies. Configuration is environment-only: `RADARR_BASE_URL`
+   (default `http://localhost:8989`) and `RADARR_API_KEY` (required). The key
+   is sent as a header, never printed or written; responses are scrubbed of
+   values under secret-looking keys (password, api key, token, secret) and a
+   file that contains the key anywhere is refused. `--dry-run` prints the
+   plan without calling Radarr. Each request is fixed, so the stored fixture
+   is the response body; write endpoints return the same resources the reads
+   record. The endpoint inventory (`COMPAT_ENDPOINTS` in `arr-compat`) is
+   the gate: registering a compat route without an inventory row and a
+   fixture, or letting a handler status drift from the pinned document,
+   fails the tests in `crates/arr-compat/tests/schema.rs` and
+   `crates/api/tests/radarr.rs`, which the Rust CI job runs.
 2. Schema check: each of our responses validates against the pinned Radarr
    OpenAPI document. No field in the upstream schema is omitted.
 3. Shape check: for the same request, our response has the same set of keys
@@ -56,8 +73,10 @@ Planned, not in the workflow yet:
 
 - The importer tests on Windows, when the importer exists (M4,
   [09-filesystem.md](09-filesystem.md)).
-- The compat schema check, with the contract tests (M6).
 - On `main` only: the Playwright tests, and the image push on a release (M6).
+
+The compat contract tests (#80) run in the Rust job: they need no Radarr
+instance, only the pinned document and recorded fixtures in the repository.
 
 ## Coverage
 

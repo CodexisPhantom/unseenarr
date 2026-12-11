@@ -289,9 +289,9 @@ impl EffectivePermissions {
     }
 }
 
-/// Whether `actor` may hand out or take away all of `permissions`, as a
-/// direct grant, as the content of a role being edited, or as a role being
-/// assigned or removed. The actor must hold every one of them.
+/// Whether `actor` may hand out or take away all of `permissions` at any
+/// scope. The actor must hold every one of them. Scoped checks add a library
+/// scope requirement; see [`can_grant_scoped`].
 ///
 /// This does not cover the Owner role itself: only an Owner may grant it,
 /// which callers check with [`EffectivePermissions::is_owner`].

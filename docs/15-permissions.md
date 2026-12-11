@@ -109,8 +109,11 @@ A permission can be given to one user without creating a role, for example
 
 ## Escalation rules
 
-- With `roles:manage`: a role may only contain permissions the editor holds.
-  Editing a role that contains a permission the editor lacks is refused.
+- With `roles:manage`: a role may only contain permissions the editor holds
+  across all libraries, or be held by the Owner. Role content is server-wide
+  (a role carries no library scope of its own), so creating, editing or
+  deleting a role whose current or new content contains a permission the
+  editor holds only for some libraries is refused.
 - With `users:manage`: only roles whose permissions the editor fully holds
   (including the target library scope) can be assigned or removed, and only
   permissions the editor holds for the target library scope can be granted
@@ -154,6 +157,7 @@ The generated OpenAPI document is authoritative. This table is the plan.
 | `/roles` (all methods) | `roles:manage` |
 | `GET /assignable-roles`, `GET /assignable-libraries` | `users:manage` |
 | `/users` (all methods), `PUT /users/{id}/permissions` | `users:manage` |
+| `POST /users/{id}/two-factor-reset` | `users:manage`; the handler requires the Owner role (docs/11-security.md) |
 | `POST /owner/transfer` | authenticated; the handler requires the Owner role and the password |
 | `GET /audit-log` | `system:audit` |
 | `/api-keys` (other users' keys) | `apikeys:manage` |
@@ -168,7 +172,7 @@ The generated OpenAPI document is authoritative. This table is the plan.
 | `POST /trash-guides/sync` | `system:tasks` |
 | `GET /root-folders`, `GET /libraries`, `/settings` | `settings:read` |
 | `POST/PATCH/DELETE /root-folders`, `POST/PATCH/DELETE /libraries`, `PATCH /settings` | `settings:manage` |
-| `POST /library/scan`, `/library/adopt`, `/import-sources/*` | `import:run` |
+| `POST /library/scan`, `/library/adopt`, `/library/rescan`, `/import-sources/*` | `import:run` |
 | `GET /indexers` | `indexers:read` |
 | `POST/PATCH/DELETE /indexers`, `/indexers/{id}/test` | `indexers:manage` |
 | `GET /movies/{id}/releases`, `POST /movies/{id}/search` | `search:run` |
@@ -203,6 +207,9 @@ Access is scoped per library, not per root folder or per movie.
   either applies to **all libraries** (`all_libraries = true`, the default) or
   to a chosen set of libraries (`user_role_libraries`,
   `user_permission_libraries`). The Owner role always applies to all libraries.
+- Deleting a library does not widen any assignment or grant: an assignment or
+  grant that listed only the deleted library keeps `all_libraries = false`
+  with an empty set, i.e. zero libraries, never all libraries.
 - A user's effective permission set maps each held permission to the union of
   the library scopes from all roles and direct grants that provide it. API keys
   inherit the owning user's library scope for each permission the key holds.

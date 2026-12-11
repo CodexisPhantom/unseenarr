@@ -1,11 +1,12 @@
 //! Automatic search for missing monitored movies and aired episodes
 //! (issue #69, #91, docs/06-state-machines.md).
 //!
-//! A wanted item is one movie profile without a file, or one monitored,
-//! aired episode of a monitored show without a file (or below its profile
-//! cutoff). The scheduler searches up to `search.missing_run_limit` wanted
-//! items per run, skips a movie before its minimum availability, searches a
-//! season as a pack first when every episode of it is wanted, and grabs the
+//! A wanted item is one movie profile without a file or below its profile
+//! cutoff, or one monitored, aired episode of a monitored show without a
+//! file (or below its profile cutoff). The scheduler searches up to
+//! `search.missing_run_limit` wanted items per run, skips a movie before its
+//! minimum availability, searches a season as a pack first when every
+//! episode of it is wanted, and grabs the
 //! best accepted release of each item. `POST /api/v1/movies/{id}/search`
 //! and `POST /api/v1/shows/{id}/search` run the same paths for one title.
 
@@ -110,25 +111,16 @@ pub async fn run(state: &AppState) -> Result<SearchSummary, String> {
         ) {
             continue;
         }
-        if item.profile.file_id.is_some() {
-            let input =
-                match crate::releases::scoring_input(state, movie, Some(item.profile.id)).await {
-                    Ok(input) => input,
-                    Err(problem) => {
-                        tracing::warn!(
-                            movie_id = movie.model.id,
-                            movie_profile_id = item.profile.id,
-                            detail = %problem.title,
-                            "missing search could not score the existing file"
-                        );
-                        continue;
-                    }
-                };
-            if !unseenarr_core::scoring::wants_file(
-                &input.profile,
-                input.upgrade_allowed,
-                input.existing,
-            ) {
+        match profile_wanted(state, movie, &item.profile).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(problem) => {
+                tracing::warn!(
+                    movie_id = movie.model.id,
+                    movie_profile_id = item.profile.id,
+                    detail = %problem.title,
+                    "missing search could not score the existing file"
+                );
                 continue;
             }
         }
@@ -424,8 +416,29 @@ async fn grab_best_tv(state: &AppState, releases: &[TvRelease]) -> u32 {
     }
 }
 
+/// Whether one movie profile is wanted: it has no file, or its file is
+/// below the profile cutoff while upgrades are allowed
+/// (`scoring::wants_file`). Shared by the scheduler run and the per-movie
+/// search, so a below-cutoff profile is searched by both.
+pub(crate) async fn profile_wanted(
+    state: &AppState,
+    movie: &db::movies::Movie,
+    profile: &db::movies::ProfileLink,
+) -> Result<bool, Problem> {
+    if profile.file_id.is_none() {
+        return Ok(true);
+    }
+    let input = crate::releases::scoring_input(state, movie, Some(profile.id)).await?;
+    Ok(unseenarr_core::scoring::wants_file(
+        &input.profile,
+        input.upgrade_allowed,
+        input.existing,
+    ))
+}
+
 /// Searches the wanted profiles of one movie now. Used by
-/// `POST /api/v1/movies/{id}/search` and by "search on add".
+/// `POST /api/v1/movies/{id}/search`, by "search on add", and by the
+/// poller's re-search after a failed download.
 pub(crate) async fn search_movie(
     state: &AppState,
     movie: &db::movies::Movie,
@@ -441,11 +454,10 @@ pub(crate) async fn search_movie(
         return Ok(SearchSummary::default());
     }
     let mut summary = SearchSummary::default();
-    for profile in movie
-        .profiles
-        .iter()
-        .filter(|profile| profile.file_id.is_none())
-    {
+    for profile in &movie.profiles {
+        if !profile_wanted(state, movie, profile).await? {
+            continue;
+        }
         let Some(_guard) = InFlightGuard::claim(format!("movie-profile:{}", profile.id)) else {
             continue;
         };

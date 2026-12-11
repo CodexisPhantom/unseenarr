@@ -1,8 +1,12 @@
 //! Sending a searched release to a download client (docs/05-api.md,
 //! docs/06-state-machines.md).
 //!
-//! The release comes from the short-lived search cache, so a grab never asks
-//! an indexer again and the indexer's download URL stays on the server.
+//! The release comes from the short-lived search cache (15 minutes by
+//! default), so a grab never asks an indexer again and the indexer's
+//! download URL stays on the server. The cached acceptance is a snapshot:
+//! a grab rechecks the blocklist and whether the movie profile is still
+//! wanted (no file, or below its cutoff) against the current database
+//! before anything is sent to a client.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -175,6 +179,42 @@ pub(crate) async fn send_to_client(
         };
         return Err(Problem::conflict("download_exists", message));
     }
+    // The cached `accepted` flag is a snapshot from search time and can be
+    // stale within the cache TTL: the release may have been blocklisted
+    // since, or another download may have imported a file that meets the
+    // profile cutoff. Recheck both against the current movie before the
+    // client is asked. A cache entry naming a profile the movie no longer
+    // has falls through: the insert below fails and the client add is
+    // taken back.
+    if let CachedTarget::Movie {
+        movie_profile_id, ..
+    } = &release.target
+        && let Resolved::Movie(movie) = &resolved
+        && movie
+            .profiles
+            .iter()
+            .any(|profile| profile.id == *movie_profile_id)
+    {
+        let input = crate::releases::scoring_input(state, movie, Some(*movie_profile_id)).await?;
+        let normalized = unseenarr_core::scoring::normalize_release_title(&release.title);
+        if input
+            .blocklisted
+            .iter()
+            .any(|title| unseenarr_core::scoring::normalize_release_title(title) == normalized)
+        {
+            return Err(Problem::validation("id", "the release is on the blocklist"));
+        }
+        if !unseenarr_core::scoring::wants_file(
+            &input.profile,
+            input.upgrade_allowed,
+            input.existing,
+        ) {
+            return Err(Problem::validation(
+                "id",
+                "the movie profile already meets its cutoff",
+            ));
+        }
+    }
     // Every database prerequisite is resolved before the client is asked, so a
     // failure here leaves the client untouched.
     let indexer_id = db::indexers::find(&state.db, release.indexer_id)
@@ -296,7 +336,27 @@ pub(crate) async fn send_to_client(
         Ok(download) => download,
         Err(error) => {
             // The client already holds the release: take it back, so the queue
-            // has no orphan and a retry is not refused as a duplicate.
+            // has no orphan and a retry is not refused as a duplicate. But
+            // when the insert failed because another download already
+            // references this client item (the same release grabbed for a
+            // second profile of the movie), the item belongs to that
+            // download: leave it in the client.
+            let referenced_elsewhere = db::downloads::list_active(&state.db)
+                .await
+                .map(|rows| {
+                    rows.iter().any(|row| {
+                        row.download.client_download_id == client_download_id
+                            && row.download.download_client_id == Some(client.model.id)
+                    })
+                })
+                .unwrap_or(false);
+            if referenced_elsewhere {
+                tracing::warn!(
+                    client_download_id = %client_download_id,
+                    "the client item is referenced by another download; leaving it in the client"
+                );
+                return Err(failed(error));
+            }
             let taken_back = match &connected {
                 ConnectedClient::Qbittorrent(qbittorrent) => qbittorrent
                     .delete(

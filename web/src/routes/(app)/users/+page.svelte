@@ -49,6 +49,7 @@
 	let formOpen = $state(false);
 	let editing = $state<User | null>(null);
 	let deleting = $state<User | null>(null);
+	let resetting = $state<User | null>(null);
 	let transferOpen = $state(false);
 	let failure = $state('');
 
@@ -68,6 +69,24 @@
 			if (error) throw new Error(error.detail ?? error.title);
 		},
 		onSuccess: () => (failure = ''),
+		onError: (error) => (failure = error.message),
+		onSettled: () => queryClient.invalidateQueries({ queryKey: ['users'] })
+	}));
+	const resetTwoFactor = createMutation(() => ({
+		mutationFn: async (user: User) => {
+			const { data, error } = await api.POST('/api/v1/users/{id}/two-factor-reset', {
+				params: { path: { id: user.id } }
+			});
+			if (!data)
+				throw new Error(
+					error?.detail ?? error?.title ?? 'Two-factor authentication could not be reset.'
+				);
+			return data;
+		},
+		onSuccess: () => {
+			failure = '';
+			resetting = null;
+		},
 		onError: (error) => (failure = error.message),
 		onSettled: () => queryClient.invalidateQueries({ queryKey: ['users'] })
 	}));
@@ -156,6 +175,19 @@
 							>
 								Edit
 							</Button>
+							{#if session.me?.isOwner}
+								<Button
+									variant="outline"
+									size="sm"
+									disabled={!user.twoFactorEnabled}
+									title={user.twoFactorEnabled
+										? undefined
+										: 'Two-factor authentication is not set up for this user'}
+									onclick={() => (resetting = user)}
+								>
+									Reset 2FA
+								</Button>
+							{/if}
 							<Button
 								variant="outline"
 								size="sm"
@@ -203,6 +235,33 @@
 				}}
 			>
 				Delete
+			</AlertDialog.Action>
+		</AlertDialog.Footer>
+	</AlertDialog.Content>
+</AlertDialog.Root>
+
+<AlertDialog.Root
+	open={resetting !== null}
+	onOpenChange={(open) => !open && (resetting = null)}
+>
+	<AlertDialog.Content>
+		<AlertDialog.Header>
+			<AlertDialog.Title>Reset two-factor authentication for {resetting?.name}?</AlertDialog.Title>
+			<AlertDialog.Description>
+				The authenticator app and the recovery codes stop working, and the user is signed out
+				everywhere. They sign in with their password and set it up again. Passkeys stay.
+			</AlertDialog.Description>
+		</AlertDialog.Header>
+		<AlertDialog.Footer>
+			<AlertDialog.Cancel>Cancel</AlertDialog.Cancel>
+			<AlertDialog.Action
+				disabled={resetTwoFactor.isPending}
+				onclick={() => {
+					if (resetting) resetTwoFactor.mutate(resetting);
+					resetting = null;
+				}}
+			>
+				Reset
 			</AlertDialog.Action>
 		</AlertDialog.Footer>
 	</AlertDialog.Content>

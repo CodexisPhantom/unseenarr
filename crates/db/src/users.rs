@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
-    QueryFilter, QueryOrder, Set, SqlErr, Statement, TransactionTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, Set, SqlErr, Statement, TransactionTrait,
 };
 
-use crate::auth_schema::{account, session, user};
+use crate::auth_schema::{account, passkey, session, two_factor, user};
 use crate::entities::{
     roles, user_permission_libraries, user_permissions, user_role_libraries, user_roles,
 };
@@ -409,6 +409,41 @@ pub async fn set_password(db: &DatabaseConnection, id: &str, hash: &str) -> Resu
     Ok(updated.rows_affected > 0)
 }
 
+/// Whether the user has a second factor: an enrolled authenticator app or at
+/// least one passkey. The `auth.require_two_factor` setting counts either
+/// (docs/11-security.md).
+pub async fn has_second_factor(db: &DatabaseConnection, id: &str) -> Result<bool, DbErr> {
+    let enrolled = user::Entity::find_by_id(id)
+        .one(db)
+        .await?
+        .and_then(|found| found.two_factor_enabled)
+        .unwrap_or(false);
+    if enrolled {
+        return Ok(true);
+    }
+    let passkeys = passkey::Entity::find()
+        .filter(passkey::Column::UserId.eq(id))
+        .count(db)
+        .await?;
+    Ok(passkeys > 0)
+}
+
+/// Clears the authenticator enrolment (the secret and every recovery code)
+/// and the enabled flag. The Owner-assisted reset (#325) then lets the user
+/// sign in with the password alone and enrol again. Passkeys stay.
+pub async fn reset_two_factor(db: &DatabaseConnection, id: &str) -> Result<(), DbErr> {
+    two_factor::Entity::delete_many()
+        .filter(two_factor::Column::UserId.eq(id))
+        .exec(db)
+        .await?;
+    user::Entity::update_many()
+        .col_expr(user::Column::TwoFactorEnabled, false.into())
+        .filter(user::Column::Id.eq(id))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
 /// Signs the user out everywhere.
 pub async fn delete_sessions(db: &DatabaseConnection, id: &str) -> Result<(), DbErr> {
     session::Entity::delete_many()
@@ -521,5 +556,61 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn reset_two_factor_clears_the_enrolment_and_a_passkey_counts_as_one() {
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "u1").await;
+        assert!(!has_second_factor(&db, "u1").await.unwrap());
+
+        user::Entity::update_many()
+            .col_expr(user::Column::TwoFactorEnabled, true.into())
+            .filter(user::Column::Id.eq("u1"))
+            .exec(&db)
+            .await
+            .unwrap();
+        two_factor::ActiveModel {
+            id: Set("tf1".into()),
+            secret: Set("secret".into()),
+            backup_codes: Set("[]".into()),
+            user_id: Set("u1".into()),
+            verified: Set(Some(true)),
+            failed_verification_count: Set(None),
+            locked_until: Set(None),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        assert!(has_second_factor(&db, "u1").await.unwrap());
+
+        reset_two_factor(&db, "u1").await.unwrap();
+        assert!(!has_second_factor(&db, "u1").await.unwrap());
+        assert!(
+            two_factor::Entity::find()
+                .all(&db)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // A passkey alone also counts as a second factor.
+        passkey::ActiveModel {
+            id: Set("pk1".into()),
+            name: Set(None),
+            public_key: Set("key".into()),
+            user_id: Set("u1".into()),
+            credential_id: Set("cred1".into()),
+            counter: Set(0),
+            device_type: Set("single_device".into()),
+            backed_up: Set(false),
+            transports: Set(None),
+            created_at: Set(None),
+            aaguid: Set(None),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        assert!(has_second_factor(&db, "u1").await.unwrap());
     }
 }

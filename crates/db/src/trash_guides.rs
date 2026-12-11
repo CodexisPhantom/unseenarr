@@ -16,6 +16,7 @@ pub struct Values {
     pub trash_id: String,
     pub name: String,
     pub description: Option<String>,
+    pub trash_url: Option<String>,
     pub data: serde_json::Value,
     pub guide_commit: String,
 }
@@ -75,6 +76,7 @@ pub async fn sync(db: &DatabaseConnection, items: Vec<Values>) -> Result<Counts,
                     trash_id: Set(item.trash_id),
                     name: Set(item.name),
                     description: Set(item.description),
+                    trash_url: Set(item.trash_url),
                     data: Set(item.data),
                     guide_commit: Set(item.guide_commit),
                     keep_in_sync: Set(false),
@@ -88,11 +90,13 @@ pub async fn sync(db: &DatabaseConnection, items: Vec<Values>) -> Result<Counts,
             Some(row) => {
                 let differs = row.name != item.name
                     || row.description != item.description
+                    || row.trash_url != item.trash_url
                     || row.data != item.data;
                 if differs {
                     let mut active: trash_guide_items::ActiveModel = row.into();
                     active.name = Set(item.name);
                     active.description = Set(item.description);
+                    active.trash_url = Set(item.trash_url);
                     active.data = Set(item.data);
                     active.guide_commit = Set(item.guide_commit);
                     active.updated_at = Set(now.clone());
@@ -170,6 +174,7 @@ mod tests {
             trash_id: trash_id.to_owned(),
             name: trash_id.to_owned(),
             description: None,
+            trash_url: None,
             data,
             guide_commit: "c1".to_owned(),
         }

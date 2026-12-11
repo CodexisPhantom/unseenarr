@@ -18,11 +18,15 @@ pub const DEFAULT_BASE_URL: &str = "https://api4.thetvdb.com/v4";
 /// Mirrors the TMDB client (including its `retry_wait`).
 const MAX_RETRIES: u32 = 3;
 
+/// Clones share one login-token cache, so a client kept between requests
+/// (the API caches one in `AppState`, docs/08-integrations.md) logs in once
+/// instead of once per call. A 401 answer makes the next call log in again.
+#[derive(Clone)]
 pub struct TvdbClient {
     http: OutboundClient,
     base_url: String,
     api_key: String,
-    token: std::sync::Mutex<Option<String>>,
+    token: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl fmt::Debug for TvdbClient {
@@ -39,7 +43,7 @@ impl TvdbClient {
             http,
             base_url: base_url.trim_end_matches('/').to_owned(),
             api_key: api_key.to_owned(),
-            token: std::sync::Mutex::new(None),
+            token: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
     }
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { safeRedirect, signInMessage } from './auth.js';
+import { loginRedirectFor, safeRedirect, signInMessage } from './auth.js';
 
 describe('signInMessage', () => {
 	it('uses one message for a wrong password and an unknown account', () => {
@@ -44,5 +44,41 @@ describe('safeRedirect', () => {
 		expect(safeRedirect('/login?redirectTo=%2F')).toBe('/');
 		expect(safeRedirect('/setup')).toBe('/');
 		expect(safeRedirect('/login', '/home')).toBe('/home');
+	});
+});
+
+describe('loginRedirectFor', () => {
+	it('sends a mid-session 401 to login with the current page as redirectTo', () => {
+		expect(loginRedirectFor(401, 'https://example.test/library?sort=title')).toBe(
+			'/login?redirectTo=%2Flibrary%3Fsort%3Dtitle'
+		);
+		expect(loginRedirectFor(401, '/activity')).toBe('/login?redirectTo=%2Factivity');
+		expect(loginRedirectFor(401, '/')).toBe('/login?redirectTo=%2F');
+	});
+
+	it('ignores other statuses', () => {
+		expect(loginRedirectFor(200, '/library')).toBeNull();
+		expect(loginRedirectFor(403, '/library')).toBeNull();
+		expect(loginRedirectFor(500, '/library')).toBeNull();
+	});
+
+	it('does not redirect from the login or setup pages, so their probes cannot loop', () => {
+		expect(loginRedirectFor(401, '/login')).toBeNull();
+		expect(loginRedirectFor(401, '/login/')).toBeNull();
+		expect(loginRedirectFor(401, '/setup?redirectTo=%2Flibrary')).toBeNull();
+	});
+
+	it('prefixes login with the sub-path base and strips it from redirectTo', () => {
+		expect(loginRedirectFor(401, 'https://example.test/unseenarr/add?type=show', '/unseenarr')).toBe(
+			'/unseenarr/login?redirectTo=%2Fadd%3Ftype%3Dshow'
+		);
+		expect(loginRedirectFor(401, '/unseenarr/login', '/unseenarr')).toBeNull();
+		expect(loginRedirectFor(401, '/unseenarr', '/unseenarr')).toBe(
+			'/unseenarr/login?redirectTo=%2F'
+		);
+	});
+
+	it('returns null for a malformed URL instead of throwing', () => {
+		expect(loginRedirectFor(401, 'http://[')).toBeNull();
 	});
 });

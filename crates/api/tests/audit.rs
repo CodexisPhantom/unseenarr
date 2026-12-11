@@ -1,6 +1,7 @@
-use api::{AppState, router};
+use api::{AppState, audit, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
+use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
 use db::entities::{role_permissions, roles, user_roles};
@@ -21,8 +22,15 @@ struct App {
 
 impl App {
     async fn new() -> Self {
+        Self::with_trusted_proxies(None).await
+    }
+
+    async fn with_trusted_proxies(trusted_proxies: Option<&str>) -> Self {
         let (db, dir) = db::testing::temp_db().await;
-        let state = AppState::new(db, "test secret", None).await.unwrap();
+        let state = AppState::new(db, "test secret", None)
+            .await
+            .unwrap()
+            .with_trusted_proxies(audit::parse_trusted_proxies(trusted_proxies).unwrap());
         let mut app = Self {
             router: router(state.clone()),
             state,
@@ -45,11 +53,31 @@ impl App {
         cookie: Option<&str>,
         body: Option<Value>,
     ) -> (StatusCode, Option<String>, Value) {
+        self.send_peer(method, path, cookie, body, None, None).await
+    }
+
+    /// A request from `peer`, optionally behind a proxy that sent
+    /// `forwarded_for` as its `X-Forwarded-For` header.
+    async fn send_peer(
+        &self,
+        method: Method,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<Value>,
+        peer: Option<std::net::SocketAddr>,
+        forwarded_for: Option<&str>,
+    ) -> (StatusCode, Option<String>, Value) {
         let mut request = Request::builder()
             .method(method)
             .uri(path)
             .header(header::HOST, HOST)
             .header(header::ORIGIN, ORIGIN);
+        if let Some(peer) = peer {
+            request = request.extension(ConnectInfo(peer));
+        }
+        if let Some(forwarded_for) = forwarded_for {
+            request = request.header("x-forwarded-for", forwarded_for);
+        }
         if let Some(cookie) = cookie {
             request = request.header(header::COOKIE, cookie);
         }
@@ -354,4 +382,42 @@ async fn needs_system_audit() {
         .send(Method::GET, "/api/v1/audit-log", Some(&cookie), None)
         .await;
     assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn audit_ip_comes_from_x_forwarded_for_behind_a_trusted_proxy() {
+    let app = App::with_trusted_proxies(Some("10.0.0.0/8")).await;
+    let sign_in = json!({ "email": "owner@example.com", "password": PASSWORD });
+    // The peer is the trusted proxy; the client is the entry it forwarded.
+    // The spoofed entry left of it is not read.
+    let (status, _, _) = app
+        .send_peer(
+            Method::POST,
+            "/api/auth/sign-in/email",
+            None,
+            Some(sign_in.clone()),
+            Some("10.0.0.2:7979".parse().unwrap()),
+            Some("198.51.100.1, 203.0.113.7, 10.0.0.1"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    // An untrusted peer cannot spoof the header: its own address is recorded.
+    let (status, _, _) = app
+        .send_peer(
+            Method::POST,
+            "/api/auth/sign-in/email",
+            None,
+            Some(sign_in),
+            Some("192.0.2.9:7979".parse().unwrap()),
+            Some("203.0.113.7"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let log = app.log("?action=auth.sign_in").await;
+    let items = log["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    // Newest first.
+    assert_eq!(items[0]["ipAddress"], "192.0.2.9");
+    assert_eq!(items[1]["ipAddress"], "203.0.113.7");
 }

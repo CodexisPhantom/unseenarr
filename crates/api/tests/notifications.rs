@@ -7,7 +7,8 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
 use db::entities::{
-    notification_deliveries, quality_profiles, role_permissions, roles, root_folders, user_roles,
+    episodes, notification_deliveries, quality_profiles, role_permissions, roles, root_folders,
+    seasons, shows, user_roles,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -234,6 +235,106 @@ impl App {
         (movie.model.id, ids)
     }
 
+    /// A monitored show with season 1 holding three aired episodes.
+    async fn seed_show(&self, library: &std::path::Path) -> (i32, Vec<i32>) {
+        let folder = root_folders::ActiveModel {
+            path: Set(library.to_string_lossy().to_string()),
+            created_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap();
+        let show = shows::ActiveModel {
+            tvdb_id: Set(Some(78804)),
+            tmdb_id: Set(Some(1399)),
+            imdb_id: Set(Some("tt0944947".into())),
+            metadata_provider: Set("tvdb".into()),
+            title: Set("Example Show".into()),
+            original_title: Set(None),
+            sort_title: Set("example show".into()),
+            year: Set(2026),
+            overview: Set(None),
+            runtime: Set(Some(60)),
+            status: Set("continuing".into()),
+            series_type: Set("standard".into()),
+            network: Set(None),
+            poster_path: Set(None),
+            season_folder: Set(true),
+            root_folder_id: Set(folder.id),
+            folder_name: Set("Example Show".into()),
+            monitored: Set(true),
+            monitor_new_items: Set("all".into()),
+            refreshed_at: Set(None),
+            added_at: Set(db::now()),
+            updated_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap();
+        seasons::ActiveModel {
+            show_id: Set(show.id),
+            season_number: Set(1),
+            monitored: Set(true),
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap();
+        let mut episode_ids = Vec::new();
+        for number in 1..=3 {
+            let episode = episodes::ActiveModel {
+                show_id: Set(show.id),
+                season_number: Set(1),
+                episode_number: Set(number),
+                title: Set(format!("Episode {number}")),
+                air_date: Set(Some(format!("2026-01-{number:02}"))),
+                runtime: Set(Some(60)),
+                monitored: Set(true),
+                added_at: Set(db::now()),
+                updated_at: Set(db::now()),
+                ..Default::default()
+            }
+            .insert(&self.state.db)
+            .await
+            .unwrap();
+            episode_ids.push(episode.id);
+        }
+        (show.id, episode_ids)
+    }
+
+    async fn add_completed_show(
+        &self,
+        show_id: i32,
+        episode_id: i32,
+        hash: &str,
+        release_title: &str,
+        quality_id: i32,
+        content: &std::path::Path,
+    ) -> i32 {
+        let download = db::downloads::create_for_show(
+            &self.state.db,
+            db::downloads::NewShowDownload {
+                show_id,
+                episode_ids: vec![episode_id],
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: hash.into(),
+                release_title: release_title.into(),
+                quality_id,
+                custom_format_score: 0,
+                size: 5_000_000_000,
+                state: "completed".into(),
+            },
+        )
+        .await
+        .unwrap();
+        db::downloads::set_content_path(&self.state.db, download.id, &content.to_string_lossy())
+            .await
+            .unwrap();
+        download.id
+    }
+
     async fn add_completed(&self, movie_id: i32, profile_id: i32, hash: &str, content: &str) {
         let download = db::downloads::create(
             &self.state.db,
@@ -305,6 +406,37 @@ fn cached_release(movie_id: i32, movie_profile_id: i32) -> CachedRelease {
         protocol: "torrent".to_owned(),
         accepted: true,
     }
+}
+
+fn cached_tv_release(show_id: i32, episode_id: i32, quality_id: i32, title: &str) -> CachedRelease {
+    CachedRelease {
+        target: unseenarr_core::search::CachedTarget::Tv {
+            show_id,
+            episode_ids: vec![episode_id],
+            quality_profile_id: 0,
+        },
+        indexer_id: 1,
+        indexer_name: "Alpha".to_owned(),
+        guid: "guid:episode".to_owned(),
+        title: title.to_owned(),
+        download_url: None,
+        magnet_url: Some(format!("magnet:?xt=urn:btih:{HASH}&dn={title}")),
+        info_hash: Some(HASH.to_owned()),
+        size: Some(5_000_000_000),
+        quality_id,
+        custom_format_score: 0,
+        protocol: "torrent".to_owned(),
+        accepted: true,
+    }
+}
+
+async fn hook_bodies(hook: &MockServer) -> Vec<Value> {
+    hook.received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| request.body_json().unwrap())
+        .collect()
 }
 
 #[tokio::test]
@@ -913,4 +1045,186 @@ async fn arr_webhook_targets_skip_failed_events() {
         .unwrap();
     assert!(rows.is_empty(), "failed events never queue arr payloads");
     assert_eq!(api::notifications::deliver_pending(&app.state).await, 0);
+}
+
+#[tokio::test]
+async fn a_sonarr_webhook_target_gets_grab_and_download_payloads() {
+    let hook = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(3)
+        .mount(&hook)
+        .await;
+    let client = MockServer::start().await;
+    mount_qbittorrent(&client).await;
+
+    let app = App::new().await;
+    app.add_named_target("Sonarr", "sonarr_webhook", &format!("{}/hook", hook.uri()))
+        .await;
+    let library = tempfile::tempdir().unwrap();
+    let downloads = tempfile::tempdir().unwrap();
+    let (show_id, episode_ids) = app.seed_show(library.path()).await;
+    let episode_id = episode_ids[0];
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/download-clients",
+            Some(json!({
+                "name": "Local",
+                "url": client.uri(),
+                "password": "good",
+                "category": CATEGORY,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+
+    // Grab: the Sonarr-shaped Grab payload reaches the target.
+    app.state.search_cache.insert(
+        "rel-tv".into(),
+        cached_tv_release(
+            show_id,
+            episode_id,
+            5,
+            "Example.Show.S01E01.720p.WEBDL.x264-GRP",
+        ),
+    );
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": "rel-tv" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(api::notifications::deliver_pending(&app.state).await, 1);
+    let bodies = hook_bodies(&hook).await;
+    assert_eq!(bodies.len(), 1);
+    let grab = &bodies[0];
+    assert_eq!(grab["eventType"], "Grab");
+    assert_eq!(
+        sorted_keys(grab),
+        [
+            "applicationUrl",
+            "customFormatInfo",
+            "downloadClient",
+            "downloadClientType",
+            "downloadId",
+            "episodes",
+            "eventType",
+            "instanceName",
+            "release",
+            "series"
+        ]
+    );
+    assert_eq!(grab["series"]["title"], "Example Show");
+    assert_eq!(grab["episodes"][0]["id"], episode_id);
+    assert_eq!(grab["episodes"][0]["episodeNumber"], 1);
+    assert_eq!(
+        grab["release"]["releaseTitle"],
+        "Example.Show.S01E01.720p.WEBDL.x264-GRP"
+    );
+    assert_eq!(grab["downloadClientType"], "qBittorrent");
+
+    // Import: the Sonarr-shaped Download payload reaches the target.
+    let low = downloads
+        .path()
+        .join("Example.Show.S01E01.720p.WEBDL.x264-GRP.mkv");
+    fs::write(&low, b"episode low").unwrap();
+    app.add_completed_show(
+        show_id,
+        episode_id,
+        "hash-low",
+        "Example.Show.S01E01.720p.WEBDL.x264-GRP",
+        5,
+        &low,
+    )
+    .await;
+    let summary = api::importer::run_pending(&app.state).await;
+    assert_eq!((summary.imported, summary.failed), (1, 0));
+    assert_eq!(api::notifications::deliver_pending(&app.state).await, 1);
+    let bodies = hook_bodies(&hook).await;
+    assert_eq!(bodies.len(), 2);
+    let download = &bodies[1];
+    assert_eq!(download["eventType"], "Download");
+    assert_eq!(
+        sorted_keys(download),
+        [
+            "applicationUrl",
+            "customFormatInfo",
+            "deletedFiles",
+            "downloadClient",
+            "downloadClientType",
+            "downloadId",
+            "episodeFile",
+            "episodes",
+            "eventType",
+            "instanceName",
+            "isUpgrade",
+            "release",
+            "series"
+        ]
+    );
+    assert_eq!(download["isUpgrade"], false);
+    assert!(download["deletedFiles"].is_null());
+    assert_eq!(download["series"]["title"], "Example Show");
+    assert_eq!(download["episodes"].as_array().unwrap().len(), 1);
+    assert_eq!(download["episodes"][0]["id"], episode_id);
+    assert!(
+        download["episodeFile"]["relativePath"]
+            .as_str()
+            .unwrap()
+            .contains("WEBDL-720p"),
+        "{download}"
+    );
+    assert_eq!(
+        download["release"]["releaseTitle"],
+        "Example.Show.S01E01.720p.WEBDL.x264-GRP"
+    );
+    assert_eq!(download["release"]["releaseType"], 1);
+
+    // Replacement import: Download with isUpgrade and the replaced file.
+    let high = downloads
+        .path()
+        .join("Example.Show.S01E01.1080p.WEBDL.x264-GRP.mkv");
+    fs::write(&high, b"episode high").unwrap();
+    app.add_completed_show(
+        show_id,
+        episode_id,
+        "hash-high",
+        "Example.Show.S01E01.1080p.WEBDL.x264-GRP",
+        3,
+        &high,
+    )
+    .await;
+    let summary = api::importer::run_pending(&app.state).await;
+    assert_eq!((summary.imported, summary.failed), (1, 0));
+    assert_eq!(api::notifications::deliver_pending(&app.state).await, 1);
+    let bodies = hook_bodies(&hook).await;
+    assert_eq!(bodies.len(), 3);
+    let upgrade = &bodies[2];
+    assert_eq!(upgrade["eventType"], "Download");
+    assert_eq!(upgrade["isUpgrade"], true);
+    let deleted = upgrade["deletedFiles"].as_array().expect("deletedFiles");
+    assert_eq!(deleted.len(), 1, "{upgrade}");
+    assert!(
+        deleted[0]["relativePath"]
+            .as_str()
+            .unwrap()
+            .contains("WEBDL-720p"),
+        "{upgrade}"
+    );
+    assert!(
+        upgrade["episodeFile"]["relativePath"]
+            .as_str()
+            .unwrap()
+            .contains("WEBDL-1080p"),
+        "{upgrade}"
+    );
+    let left = notification_deliveries::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert!(left.is_empty(), "sent deliveries leave the queue");
 }

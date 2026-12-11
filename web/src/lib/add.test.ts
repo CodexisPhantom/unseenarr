@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { loadChoices, lookupYear, pickId, saveChoices, type MovieLookup } from './add.js';
+import { configsFailed, loadChoices, lookupYear, pickId, saveChoices, type MovieLookup } from './add.js';
 
 function memory(initial?: string) {
 	const data = new Map<string, string>();
@@ -47,6 +47,24 @@ describe('pickId', () => {
 	});
 	it('is null when nothing is offered', () => {
 		expect(pickId(1, [])).toBeNull();
+	});
+});
+
+describe('configsFailed', () => {
+	it('flags a failed root-folder or profile query for movies', () => {
+		expect(configsFailed('movie', true, false)).toBe(true);
+		expect(configsFailed('movie', false, true)).toBe(true);
+		expect(configsFailed('movie', true, true)).toBe(true);
+	});
+
+	it('ignores the profile query for shows', () => {
+		expect(configsFailed('show', false, true)).toBe(false);
+		expect(configsFailed('show', true, true)).toBe(true);
+	});
+
+	it('is false while nothing failed', () => {
+		expect(configsFailed('movie', false, false)).toBe(false);
+		expect(configsFailed('show', false, false)).toBe(false);
 	});
 });
 
