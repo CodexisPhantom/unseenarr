@@ -23,6 +23,9 @@ use db::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use unseenarr_core::custom_format::{
+    CustomFormat as CoreCustomFormat, Specification as CoreSpecification,
+};
 use unseenarr_core::metadata::{CollectionRef, MetadataProvider};
 use unseenarr_core::profile::{self, Item};
 use utoipa::ToSchema;
@@ -241,6 +244,25 @@ fn pick(known: &[Known], name: &str, alt: &str, signature: &Value) -> Pick {
             Some(_) => Pick::Skip,
         },
     }
+}
+
+/// Why a remote custom format cannot be stored, if it cannot. Core
+/// validation rejects specification types the matcher cannot handle, so a
+/// format from a newer Radarr is left out instead of scoring nothing.
+fn custom_format_problem(name: &str, signature: &Value) -> Option<String> {
+    let specifications: Vec<CoreSpecification> = match serde_json::from_value(signature.clone()) {
+        Ok(specifications) => specifications,
+        Err(error) => return Some(format!("its specifications cannot be read: {error}")),
+    };
+    let format = CoreCustomFormat {
+        include_custom_format_when_renaming: false,
+        name: name.to_owned(),
+        specifications,
+    };
+    format
+        .validate()
+        .err()
+        .map(|error| format!("{}: {}", error.field, error.message))
 }
 
 /// What makes two quality profiles equal. Zero scores are left out: a profile
@@ -503,6 +525,14 @@ impl Run<'_> {
                     ));
                 }
                 Pick::Create { name, renamed } => {
+                    if let Some(problem) = custom_format_problem(&name, &signature) {
+                        self.report.custom_formats.skipped += 1;
+                        self.report.notes.push(format!(
+                            "Custom format \"{}\" was left out: {problem}.",
+                            format.name
+                        ));
+                        continue;
+                    }
                     if renamed {
                         self.report.notes.push(format!(
                             "Custom format \"{}\" differs from the stored one; imported as \"{name}\".",

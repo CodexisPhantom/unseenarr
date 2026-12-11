@@ -416,6 +416,69 @@ async fn invalid_regex_returns_validation_error_with_position() {
 }
 
 #[tokio::test]
+async fn unknown_implementation_and_unsatisfiable_size_are_validation_errors() {
+    let app = App::new().await;
+    let unknown = json!({
+        "name": "Future",
+        "includeCustomFormatWhenRenaming": false,
+        "specifications": [
+            {
+                "name": "Future",
+                "implementation": "ReleaseTypeSpecification",
+                "negate": true,
+                "required": false,
+                "fields": [{ "name": "value", "value": 1 }]
+            }
+        ]
+    });
+
+    let (status, reply) = app.owner(Method::POST, PATH, Some(unknown.clone())).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["code"], "validation");
+    assert_eq!(
+        reply["errors"][0]["field"],
+        "specifications[0].implementation"
+    );
+    assert!(
+        reply["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("ReleaseTypeSpecification")
+    );
+
+    // Import rejects it too.
+    let (status, reply) = app
+        .owner(Method::POST, &format!("{PATH}/import"), Some(unknown))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(
+        reply["errors"][0]["field"],
+        "specifications[0].implementation"
+    );
+
+    // A size range with min == max can match nothing (lower bound exclusive).
+    let size = json!({
+        "name": "Impossible Size",
+        "includeCustomFormatWhenRenaming": false,
+        "specifications": [
+            {
+                "name": "10-10 GB",
+                "implementation": "SizeSpecification",
+                "negate": false,
+                "required": false,
+                "fields": [
+                    { "name": "min", "value": 10 },
+                    { "name": "max", "value": 10 }
+                ]
+            }
+        ]
+    });
+    let (status, reply) = app.owner(Method::POST, PATH, Some(size)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "specifications[0].fields.max");
+}
+
+#[tokio::test]
 async fn test_endpoint_returns_matching_formats_and_profile_scores() {
     let app = App::new().await;
     let fixture_path =
