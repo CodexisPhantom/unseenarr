@@ -113,6 +113,83 @@ a name, such as `SABnzbd`, in Name. Set Client to `SABnzbd`. Set Address to
 above. Leave both paths in the remote path mapping empty for this layout.
 Set Enabled on, Save, then Test.
 
+### Seerr (Radarr server)
+
+Seerr manages movies in Unseenarr through the Radarr-compatible API at
+`/radarr/api/v3` ([14-compatibility.md](14-compatibility.md), section D).
+The manual verification checklist for this flow is
+[seerr-manual-test.md](seerr-manual-test.md).
+
+1. Create a dedicated API key for Seerr. Sign in, open API keys from the
+   user menu, and create a key named e.g. `Seerr` with exactly these
+   permissions:
+
+   | Permission | For |
+   |---|---|
+   | `settings:read` | The connection test (`system/status`) and the root folder list |
+   | `profiles:read` | The quality profile list in the connection test |
+   | `library:read` | Library scan, the lookup before every add, availability sync, the tag list |
+   | `library:edit` | The tag Seerr creates per requester and renames, and re-monitoring a title already in the library |
+   | `library:add` | Adding an approved request (`POST /movie`) |
+   | `library:delete` | Removing a title from Seerr |
+   | `search:run` | `MoviesSearch` and search-on-add. Without it the add still succeeds and the search is skipped with a `warn` log line |
+   | `queue:read` | The download tracker (progress in Seerr) |
+
+   The key is shown once; store it in Seerr, not in notes that get shared.
+   It is a standing credential: a key holding `library:add` adds titles
+   directly, because Seerr has already approved them on its side (the
+   native request flow in ADR 0013 does not apply to compat adds). Keep it
+   dedicated to Seerr and revoke it when Seerr no longer needs it. A key
+   also never exceeds its owner's library scope. Owners who want every add
+   approved inside Unseenarr must not give a long-lived key `library:add`;
+   Seerr then cannot add at all.
+
+2. Add a root folder in Unseenarr before adding the server in Seerr: Seerr
+   offers the root folders and quality profiles Unseenarr reports, and an
+   add needs one of each. On a fresh data volume the folder must exist on
+   disk first (see [seerr-manual-test.md](seerr-manual-test.md) for the
+   `mkdir` step in the test stack).
+
+3. In Seerr, under Settings > Services > Radarr, add a server:
+
+   | Field | Value |
+   |---|---|
+   | Hostname | Where Seerr can reach Unseenarr: the `unseenarr` service name when both run in one compose network, otherwise the host name or LAN address of the Docker host |
+   | Port | `7979` inside the compose network (the published host port from another host) |
+   | URL base | `/radarr` |
+   | API key | The key from step 1 |
+   | Default server (movies) | On, unless this entry is the second "4K" entry for the same Unseenarr; mark only one entry per kind as default |
+
+   Leave SSL off for the plain compose-network address; turn it on only
+   when the address is an https endpoint (for example behind the reverse
+   proxy below). Click Test: Seerr reads the status, quality profiles,
+   root folders and tags, and lists the profiles and folders it found.
+   Then Save.
+
+4. Give both apps a TMDB key. Seerr needs its own (General settings) to
+   search and resolve titles; Unseenarr needs its own for the lookup
+   Seerr performs before every add, unless the title is already in the
+   library. In Unseenarr it is the TMDB setting, or the
+   `UNSEENARR_SETTING_TMDB_API_KEY` environment override
+   ([08-integrations.md](08-integrations.md)); there is no shared key.
+
+The `?apikey=` log note: Seerr sends the API key as an `apikey` query
+parameter on every Radarr request, which is why the compat API accepts
+`?apikey=` ([11-security.md](11-security.md)). Unseenarr's own logs never
+record it — the `warn` line for an unimplemented endpoint carries only the
+method and path. But anything between Seerr and Unseenarr that logs full
+URLs, above all a reverse proxy's access log, will capture the key.
+Keep this traffic on localhost or a trusted LAN, configure the proxy to
+log the path without the query string where it allows that, treat existing
+logs that contain `/radarr` URLs as secret-bearing, and revoke and
+re-create the key if such a log leaves the machine.
+
+Expected limits are the known differences in
+[14-compatibility.md](14-compatibility.md): Seerr sees the primary quality
+profile of a movie, commands answer with `id: 0` and no polling (progress
+comes through the queue), and searches and downloads still happen in
+Unseenarr as usual.
+
 ## Reverse proxy
 
 Finish first setup on `http://localhost:7979` before putting a proxy in
@@ -296,7 +373,8 @@ Map the published port to the bind port when `UNSEENARR_BIND` changes.
 4. Give Unseenarr its own qBittorrent category, or reuse Radarr's when Radarr is
    stopped.
 5. Compare libraries. Then stop Radarr, enable tasks in Unseenarr, and point
-   Seerr to Unseenarr with URL base `/radarr`.
+   Seerr to Unseenarr with URL base `/radarr` (see "Seerr (Radarr server)"
+   above).
 6. Roll back: stop Unseenarr, start Radarr. Files were never moved.
 
 ## Decisions (2026-11-15)

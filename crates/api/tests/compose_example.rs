@@ -1,7 +1,10 @@
 //! The shipped compose example and the deployment doc must not regress to
 //! publishing unauthenticated setup or download-client WebUIs on all
 //! interfaces, floating sidecar images, or a shutdown grace period shorter
-//! than the app's graceful handler needs (issue #380).
+//! than the app's graceful handler needs (issue #380). The Seerr manual
+//! verification stack (issue #84) gets the same guards, plus checks that
+//! the Seerr guide and checklist keep naming the `?apikey=` log note, the
+//! key permissions, the verified behaviours and the run-record artefact.
 
 fn repo_file(relative: &str) -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -134,5 +137,128 @@ fn deployment_doc_matches_example_and_documents_reverse_proxy() {
     assert!(
         !security.contains("is not supported in V1"),
         "docs/11 must not claim sub-path hosting is unsupported; the app serves under the base URL path"
+    );
+}
+
+fn seerr_compose() -> String {
+    repo_file("docker-compose.seerr.yml")
+}
+
+#[test]
+fn seerr_compose_pins_exact_images_and_binds_localhost_only() {
+    let text = seerr_compose();
+    assert!(
+        text.contains("ghcr.io/seerr-team/seerr:v3.5.2"),
+        "seerr must be pinned to the exact release the run record names"
+    );
+    for line in text.lines() {
+        let image = line.trim().strip_prefix("image:").map(str::trim);
+        let Some(image) = image else { continue };
+        let tag = image.rsplit(':').next().expect("image has a tag separator");
+        assert!(
+            image.contains(':') && !tag.contains('/') && tag != "latest" && !tag.is_empty(),
+            "every image in the manual test stack must carry an exact tag, got: {image}"
+        );
+    }
+
+    let unseenarr = service_block(&text, "unseenarr");
+    assert!(
+        unseenarr.contains("\"127.0.0.1:${UNSEENARR_PORT:-7979}:7979\""),
+        "unseenarr must bind the host port to localhost:\n{unseenarr}"
+    );
+    assert!(
+        !unseenarr.contains("\"7979:7979\""),
+        "unseenarr must not publish 7979 on all interfaces:\n{unseenarr}"
+    );
+    assert!(
+        unseenarr.contains("stop_grace_period: 30s"),
+        "unseenarr needs a grace period past Docker's default 10s SIGKILL:\n{unseenarr}"
+    );
+    assert!(
+        unseenarr.contains("UNSEENARR_SETTING_TMDB_API_KEY=${TMDB_API_KEY:-}"),
+        "the TMDB key must enter as an env input, empty meaning no override:\n{unseenarr}"
+    );
+
+    let seerr = service_block(&text, "seerr");
+    assert!(
+        seerr.contains("\"127.0.0.1:${SEERR_PORT:-5055}:5055\""),
+        "seerr must bind the host port to localhost:\n{seerr}"
+    );
+    assert!(
+        !seerr.contains("\"5055:5055\""),
+        "seerr must not publish 5055 on all interfaces:\n{seerr}"
+    );
+
+    let qbittorrent = service_block(&text, "qbittorrent");
+    assert!(
+        qbittorrent.contains("lscr.io/linuxserver/qbittorrent:5.3.1_v2.1.3-ls492"),
+        "qbittorrent must stay on the example stack's pinned image:\n{qbittorrent}"
+    );
+    assert!(
+        qbittorrent.contains("\"127.0.0.1:${QBITTORRENT_PORT:-8080}:8080\""),
+        "qbittorrent WebUI must publish on localhost only:\n{qbittorrent}"
+    );
+}
+
+#[test]
+fn seerr_guide_documents_key_permissions_and_apikey_log_note() {
+    let doc = repo_file("docs/13-deployment.md");
+    for expected in [
+        "### Seerr (Radarr server)",
+        "`settings:read`",
+        "`profiles:read`",
+        "`library:read`",
+        "`library:edit`",
+        "`library:add`",
+        "`library:delete`",
+        "`search:run`",
+        "`queue:read`",
+        "URL base",
+        "`/radarr`",
+    ] {
+        assert!(doc.contains(expected), "docs/13 is missing: {expected}");
+    }
+    assert!(
+        doc.contains("`?apikey=` log note") && doc.contains("access log"),
+        "docs/13 must keep the ?apikey= log note: Seerr's key reaches proxy logs"
+    );
+    assert!(
+        doc.contains("[seerr-manual-test.md](seerr-manual-test.md)"),
+        "docs/13 must point at the manual verification checklist"
+    );
+}
+
+#[test]
+fn seerr_checklist_covers_verified_behaviours_and_records_runs() {
+    let checklist = repo_file("docs/seerr-manual-test.md");
+    for expected in [
+        "Tag per requester",
+        "`PUT /movie`",
+        "Second-server profile attach",
+        "`deleteFiles=true`",
+        "`searchForMovie` without `search:run`",
+        "## 501 decisions",
+        "## Run record",
+        "ghcr.io/seerr-team/seerr:v3.5.2",
+    ] {
+        assert!(
+            checklist.contains(expected),
+            "docs/seerr-manual-test.md is missing: {expected}"
+        );
+    }
+
+    let testing = repo_file("docs/12-testing.md");
+    assert!(
+        testing.contains("[seerr-manual-test.md](seerr-manual-test.md)"),
+        "docs/12 must point at the manual checklist and run record"
+    );
+    let compat = repo_file("docs/14-compatibility.md");
+    assert!(
+        compat.contains("v3.5.2"),
+        "docs/14 must record the Seerr release the live run used"
+    );
+    assert!(
+        compat.contains("[seerr-manual-test.md](seerr-manual-test.md)"),
+        "docs/14 must point at the run record artefact"
     );
 }

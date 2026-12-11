@@ -1,0 +1,107 @@
+[
+  {
+    "id": 1,
+    "name": "HD-1080p",
+    "upgradeAllowed": true,
+    "cutoff": 20,
+    "items": [
+      {
+        "id": 3,
+        "name": "WEBDL-1080p",
+        "quality": {
+          "id": 3,
+          "name": "WEBDL-1080p",
+          "source": "web",
+          "resolution": 1080
+        },
+        "items": [],
+        "allowed": true,
+        "minSize": null,
+        "maxSize": null,
+        "preferredSize": null
+      },
+      {
+        "id": 13,
+        "name": "Bluray-480p",
+        "quality": {
+          "id": 13,
+          "name": "Bluray-480p",
+          "source": "bluray",
+          "resolution": 480
+        },
+        "items": [],
+        "allowed": false,
+        "minSize": null,
+        "maxSize": null,
+        "preferredSize": null
+      },
+      {
+        "id": 1000,
+        "name": "WEB 1080p",
+        "quality": null,
+        "items": [
+          {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "quality": {
+              "id": 3,
+              "name": "WEBDL-1080p",
+              "source": "web",
+              "resolution": 1080
+            },
+            "items": [],
+            "allowed": true,
+            "minSize": null,
+            "maxSize": null,
+            "preferredSize": null
+          },
+          {
+            "id": 15,
+            "name": "WEBRip-1080p",
+            "quality": {
+              "id": 15,
+              "name": "WEBRip-1080p",
+              "source": "webRip",
+              "resolution": 1080
+            },
+            "items": [],
+            "allowed": true,
+            "minSize": null,
+            "maxSize": null,
+            "preferredSize": null
+          }
+        ],
+        "allowed": true,
+        "minSize": null,
+        "maxSize": null,
+        "preferredSize": null
+      },
+      {
+        "id": 20,
+        "name": "Bluray-1080p Remux",
+        "quality": {
+          "id": 20,
+          "name": "Bluray-1080p Remux",
+          "source": "blurayRaw",
+          "resolution": 1080
+        },
+        "items": [],
+        "allowed": true,
+        "minSize": null,
+        "maxSize": null,
+        "preferredSize": null
+      }
+    ],
+    "minFormatScore": 0,
+    "cutoffFormatScore": 10,
+    "minUpgradeFormatScore": 1,
+    "formatItems": [
+      {
+        "id": 1,
+        "format": 2,
+        "name": "x265",
+        "score": 50
+      }
+    ]
+  }
+]
