@@ -369,6 +369,7 @@ fn app_router_passes_route_coverage() {
             users_manage(Method::POST, "/api/v1/users"),
             users_manage(Method::DELETE, "/api/v1/users/{id}"),
             users_manage(Method::PATCH, "/api/v1/users/{id}"),
+            users_manage(Method::POST, "/api/v1/users/{id}/two-factor-reset"),
             users_manage(Method::PUT, "/api/v1/users/{id}/permissions"),
             RouteEntry {
                 method: Method::GET,
@@ -787,6 +788,16 @@ fn app_router_passes_route_coverage() {
             profiles(
                 Method::POST,
                 "/api/v1/settings/notifications/{id}/test",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::GET,
+                "/api/v1/settings/auth",
+                Permission::SettingsRead
+            ),
+            profiles(
+                Method::PUT,
+                "/api/v1/settings/auth",
                 Permission::SettingsManage
             ),
             profiles(

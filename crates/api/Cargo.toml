@@ -38,6 +38,7 @@ utoipa-axum.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+totp-rs = { version = "5", features = ["otpauth"] }
 wiremock.workspace = true
 zip.workspace = true
 
