@@ -680,7 +680,9 @@ fn dashboard_and_history_resources_have_every_field() {
         date: "2026-11-25T08:00:00Z".to_owned(),
         download_id: Some("ABCDEF".to_owned()),
         event_type: EpisodeHistoryEventType::Grabbed,
-        data: Some(map::history_data(&json!({ "releaseTitle": "The.Expanse.S01E01-GRP" })).unwrap()),
+        data: Some(
+            map::history_data(&json!({ "releaseTitle": "The.Expanse.S01E01-GRP" })).unwrap(),
+        ),
         episode: Some(episode_view()),
         series: Some(show_view()),
     });

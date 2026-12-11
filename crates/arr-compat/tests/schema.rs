@@ -14,7 +14,7 @@ use std::path::PathBuf;
 
 use arr_compat::radarr::dto::*;
 use arr_compat::radarr::map::{self, *};
-use arr_compat::radarr::{COMPAT_ENDPOINTS, RADARR_VERSION};
+use arr_compat::radarr::{COMPAT_ENDPOINTS, FEED_ENDPOINTS, RADARR_VERSION};
 use serde::Serialize;
 use serde_json::{Value, json};
 use unseenarr_core::profile::Item;
@@ -623,7 +623,9 @@ fn dashboard_and_history_resources_have_every_field() {
             date: "2026-11-25T08:00:00Z".to_owned(),
             download_id: Some("ABCDEF".to_owned()),
             event_type: MovieHistoryEventType::Grabbed,
-            data: Some(map::history_data(&json!({ "releaseTitle": "The.Matrix.1999-GRP" })).unwrap()),
+            data: Some(
+                map::history_data(&json!({ "releaseTitle": "The.Matrix.1999-GRP" })).unwrap(),
+            ),
             movie: Some(view()),
         },
         "2026-11-25",
@@ -893,6 +895,13 @@ const FIXTURE_SHAPES: &[(&str, &str, bool)] = &[
         true,
     ),
     ("qualitydefinition.json", "QualityDefinitionResource", true),
+    ("health.json", "HealthResource", true),
+    ("diskspace.json", "DiskSpaceResource", true),
+    ("calendar.json", "MovieResource", true),
+    ("wanted-missing.json", "MovieResourcePagingResource", false),
+    ("history.json", "HistoryResourcePagingResource", false),
+    ("queue-status.json", "QueueStatusResource", false),
+    ("queue-details.json", "QueueResource", true),
 ];
 
 fn fixture_text(file: &str) -> String {
@@ -1000,6 +1009,70 @@ fn sample_for(schema: &str) -> Value {
         "QualityDefinitionResource" => {
             serde_json::to_value(QualityDefinitionResource::default()).unwrap()
         }
+        "HealthResource" => serde_json::to_value(health(&HealthView {
+            id: 1,
+            source: Some("RootFolder".to_owned()),
+            kind: HealthCheckResult::Warning,
+            message: Some("/movies is not accessible".to_owned()),
+            wiki_url: None,
+        }))
+        .unwrap(),
+        "DiskSpaceResource" => serde_json::to_value(disk_space(&DiskSpaceView {
+            id: 1,
+            path: "/movies".to_owned(),
+            label: "/movies".to_owned(),
+            free_space: 123_456_789,
+            total_space: 987_654_321,
+        }))
+        .unwrap(),
+        "MovieResourcePagingResource" => serde_json::to_value(page(
+            vec![full_movie()],
+            1,
+            10,
+            1,
+            "title",
+            SortDirection::Ascending,
+        ))
+        .unwrap(),
+        "HistoryResourcePagingResource" => serde_json::to_value(page(
+            vec![history_item(
+                &HistoryView {
+                    id: 11,
+                    movie_id: 7,
+                    source_title: Some("The.Matrix.1999.1080p.BluRay.x264-GRP".to_owned()),
+                    quality_id: 7,
+                    date: "2025-01-01T12:00:00Z".to_owned(),
+                    download_id: Some("ABCDEF123".to_owned()),
+                    event_type: MovieHistoryEventType::Grabbed,
+                    data: Some(
+                        map::history_data(&json!({
+                            "downloadId": "ABCDEF123",
+                            "releaseTitle": "The.Matrix.1999.1080p.BluRay.x264-GRP"
+                        }))
+                        .unwrap(),
+                    ),
+                    movie: Some(view()),
+                },
+                "2026-11-25",
+            )],
+            1,
+            10,
+            1,
+            "date",
+            SortDirection::Descending,
+        ))
+        .unwrap(),
+        "QueueStatusResource" => serde_json::to_value(queue_status(&QueueStatusView {
+            total_count: 1,
+            count: 1,
+            unknown_count: 0,
+            errors: false,
+            warnings: true,
+            unknown_errors: false,
+            unknown_warnings: false,
+        }))
+        .unwrap(),
+        "QueueResource" => serde_json::to_value(queue_item(&queue(), "2026-11-25")).unwrap(),
         other => panic!("no sample for schema {other}"),
     };
     value
@@ -1129,22 +1202,27 @@ fn compare_keys(recorded: &Value, ours: &Value, path: &str, problems: &mut Vec<S
 fn every_implemented_endpoint_has_a_fixture_and_the_pinned_status() {
     let document = pinned();
     let mut seen = BTreeSet::new();
-    for endpoint in COMPAT_ENDPOINTS {
+    for endpoint in COMPAT_ENDPOINTS.iter().chain(FEED_ENDPOINTS) {
         assert!(
             seen.insert((endpoint.method, endpoint.path)),
             "duplicate inventory entry {} {}",
             endpoint.method,
             endpoint.path
         );
-        let rest = endpoint
-            .path
-            .strip_prefix("/radarr/api/v3")
-            .unwrap_or_else(|| panic!("{} is not under /radarr/api/v3", endpoint.path));
-        // `PUT /movie` is Seerr's body-id form of upstream `PUT /movie/{id}`.
-        let upstream_path = if endpoint.method == "PUT" && rest == "/movie" {
-            "/api/v3/movie/{id}".to_owned()
+        // The feed lives outside `/api/v3` upstream too.
+        let upstream_path = if let Some(rest) = endpoint.path.strip_prefix("/radarr/feed") {
+            format!("/feed{rest}")
         } else {
-            format!("/api/v3{rest}")
+            let rest = endpoint
+                .path
+                .strip_prefix("/radarr/api/v3")
+                .unwrap_or_else(|| panic!("{} is not under /radarr/api/v3", endpoint.path));
+            // `PUT /movie` is Seerr's body-id form of upstream `PUT /movie/{id}`.
+            if endpoint.method == "PUT" && rest == "/movie" {
+                "/api/v3/movie/{id}".to_owned()
+            } else {
+                format!("/api/v3{rest}")
+            }
         };
         let operation =
             &document["paths"][&upstream_path][endpoint.method.to_ascii_lowercase().as_str()];
@@ -1161,8 +1239,12 @@ fn every_implemented_endpoint_has_a_fixture_and_the_pinned_status() {
             .map(String::as_str)
             .filter(|code| code.starts_with('2'))
             .collect();
+        // The pinned document lists only `204` for the Radarr feed, but
+        // upstream answers `200 text/calendar` (see FEED_ENDPOINTS).
+        let is_feed = endpoint.path.starts_with("/radarr/feed/");
         assert!(
-            statuses.contains(&endpoint.status.to_string().as_str()),
+            statuses.contains(&endpoint.status.to_string().as_str())
+                || (is_feed && endpoint.status == 200 && statuses.contains(&"204")),
             "{} {}: inventory status {} but the pinned document has {statuses:?}",
             endpoint.method,
             endpoint.path,

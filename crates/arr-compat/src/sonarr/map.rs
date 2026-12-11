@@ -1251,9 +1251,9 @@ pub fn history_event_type(event: &str) -> EpisodeHistoryEventType {
 /// The event type with this index in the pinned schema's enum order (the
 /// `eventType` query values of `GET /history` are enum integers).
 pub fn history_event_type_from_index(index: i32) -> Option<EpisodeHistoryEventType> {
-    usize::try_from(index).ok().and_then(|index| {
-        EpisodeHistoryEventType::ALL.get(index).copied()
-    })
+    usize::try_from(index)
+        .ok()
+        .and_then(|index| EpisodeHistoryEventType::ALL.get(index).copied())
 }
 
 /// A history payload as Sonarr's `data`: an object whose values are
@@ -2014,7 +2014,10 @@ mod tests {
 
     #[test]
     fn history_events_and_data_map_to_sonarr_names() {
-        assert_eq!(history_event_type("grabbed"), EpisodeHistoryEventType::Grabbed);
+        assert_eq!(
+            history_event_type("grabbed"),
+            EpisodeHistoryEventType::Grabbed
+        );
         assert_eq!(
             history_event_type("imported"),
             EpisodeHistoryEventType::DownloadFolderImported

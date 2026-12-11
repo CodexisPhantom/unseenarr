@@ -1149,11 +1149,9 @@ pub fn history_event_type(event: &str) -> MovieHistoryEventType {
 /// The event type with this index in the pinned schema's enum order (the
 /// `eventType` query values of `GET /history` are enum integers).
 pub fn history_event_type_from_index(index: i32) -> Option<MovieHistoryEventType> {
-    usize::try_from(index).ok().and_then(|index| {
-        MovieHistoryEventType::ALL
-            .get(index)
-            .copied()
-    })
+    usize::try_from(index)
+        .ok()
+        .and_then(|index| MovieHistoryEventType::ALL.get(index).copied())
 }
 
 /// A history payload as Radarr's `data`: an object whose values are
@@ -1835,7 +1833,10 @@ mod tests {
 
     #[test]
     fn history_events_and_data_map_to_radarr_names() {
-        assert_eq!(history_event_type("grabbed"), MovieHistoryEventType::Grabbed);
+        assert_eq!(
+            history_event_type("grabbed"),
+            MovieHistoryEventType::Grabbed
+        );
         assert_eq!(
             history_event_type("imported"),
             MovieHistoryEventType::DownloadFolderImported
@@ -1844,7 +1845,10 @@ mod tests {
             history_event_type("failed"),
             MovieHistoryEventType::DownloadFailed
         );
-        assert_eq!(history_event_type("blocklisted"), MovieHistoryEventType::Unknown);
+        assert_eq!(
+            history_event_type("blocklisted"),
+            MovieHistoryEventType::Unknown
+        );
         assert_eq!(
             history_event_type_from_index(1),
             Some(MovieHistoryEventType::Grabbed)

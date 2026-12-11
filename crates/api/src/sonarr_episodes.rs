@@ -86,7 +86,7 @@ async fn ensure_library_access(
 
 /// The folder Sonarr shows as the file's parent: the root folder joined with
 /// the show folder.
-fn show_path(root_path: &str, show: &StoredShow) -> String {
+pub(crate) fn show_path(root_path: &str, show: &StoredShow) -> String {
     if root_path.is_empty() || show.folder_name.is_empty() {
         String::new()
     } else {
@@ -94,7 +94,7 @@ fn show_path(root_path: &str, show: &StoredShow) -> String {
     }
 }
 
-fn episode_view(
+pub(crate) fn episode_view(
     episode: &episodes::Model,
     files: &HashMap<i32, episode_files::Model>,
     file_of_episode: &HashMap<i32, i32>,

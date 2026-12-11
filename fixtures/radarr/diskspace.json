@@ -1,0 +1,9 @@
+[
+  {
+    "id": 1,
+    "path": "/movies",
+    "label": "/movies",
+    "freeSpace": 123456789,
+    "totalSpace": 987654321
+  }
+]

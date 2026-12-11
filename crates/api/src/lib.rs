@@ -11,6 +11,7 @@ mod blocklist;
 mod collections;
 pub mod compat;
 mod custom_formats;
+mod dashboard;
 mod download_clients;
 pub mod downloads;
 pub mod error;
@@ -38,6 +39,7 @@ mod proxy;
 mod quality_definitions;
 mod queue;
 pub mod radarr;
+mod radarr_dashboard;
 mod radarr_movies;
 mod radarr_recyclarr;
 mod recycle_bin;
@@ -49,6 +51,7 @@ pub mod scheduler;
 pub mod setup;
 mod shows;
 pub mod sonarr;
+mod sonarr_dashboard;
 mod sonarr_episodes;
 mod sonarr_series;
 pub mod subtitles;
@@ -818,6 +821,16 @@ pub fn sonarr_routes() -> compat::CompatRouter {
     sonarr::routes()
 }
 
+/// The Radarr calendar feed route, outside `/api/v3` like upstream.
+pub fn radarr_feed_routes() -> compat::CompatRouter {
+    radarr_dashboard::feed_routes()
+}
+
+/// The Sonarr calendar feed route, outside `/api/v3` like upstream.
+pub fn sonarr_feed_routes() -> compat::CompatRouter {
+    sonarr_dashboard::feed_routes()
+}
+
 /// The OpenAPI document. `just gen` writes it to `openapi.json`.
 pub fn openapi() -> utoipa::openapi::OpenApi {
     routes().into_openapi()
@@ -841,15 +854,39 @@ pub fn router(state: AppState) -> Router {
     let radarr_fallback = radarr.clone();
     let sonarr = sonarr_routes().into_service(&state);
     let sonarr_fallback = sonarr.clone();
+    let radarr_feed = radarr_feed_routes().into_service(&state);
+    let radarr_feed_fallback = radarr_feed.clone();
+    let sonarr_feed = sonarr_feed_routes().into_service(&state);
+    let sonarr_feed_fallback = sonarr_feed.clone();
     let web_state = state.clone();
     let app = api
         .nest("/api/auth", auth)
         .nest_service(radarr::API_BASE, radarr)
         .nest_service(sonarr::API_BASE, sonarr)
+        .nest_service(radarr::FEED_BASE, radarr_feed)
+        .nest_service(sonarr::FEED_BASE, sonarr_feed)
         .fallback(move |req: axum::extract::Request| {
             let radarr = radarr_fallback.clone();
             let sonarr = sonarr_fallback.clone();
+            let radarr_feed = radarr_feed_fallback.clone();
+            let sonarr_feed = sonarr_feed_fallback.clone();
             async move {
+                let req = match compat::dispatch_prefix(req, radarr::FEED_BASE) {
+                    Ok(rewritten) => {
+                        return tower::ServiceExt::oneshot(radarr_feed, rewritten)
+                            .await
+                            .unwrap_or_else(|never| match never {});
+                    }
+                    Err(req) => req,
+                };
+                let req = match compat::dispatch_prefix(req, sonarr::FEED_BASE) {
+                    Ok(rewritten) => {
+                        return tower::ServiceExt::oneshot(sonarr_feed, rewritten)
+                            .await
+                            .unwrap_or_else(|never| match never {});
+                    }
+                    Err(req) => req,
+                };
                 let req = match compat::dispatch_prefix(req, radarr::API_BASE) {
                     Ok(rewritten) => {
                         return tower::ServiceExt::oneshot(radarr, rewritten)

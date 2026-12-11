@@ -131,7 +131,8 @@ impl Filter {
             query = query.filter(history::Column::Event.eq(event.as_str()));
         }
         if !self.events.is_empty() {
-            query = query.filter(history::Column::Event.is_in(self.events.iter().map(String::as_str)));
+            query =
+                query.filter(history::Column::Event.is_in(self.events.iter().map(String::as_str)));
         }
         query = match self.kind {
             Kind::All => query,
@@ -492,9 +493,7 @@ mod tests {
             kind: Kind::Shows,
             ..Default::default()
         };
-        let (rows, total) = list_page(&db, &shows, Some(&allowed), 1, 50)
-            .await
-            .unwrap();
+        let (rows, total) = list_page(&db, &shows, Some(&allowed), 1, 50).await.unwrap();
         assert_eq!(total, 1);
         assert_eq!(rows[0].entry.event, "failed");
         let movies = Filter {

@@ -201,6 +201,48 @@ pub const COMPAT_ENDPOINTS: &[CompatEndpoint] = &[
         fixture: "qualitydefinition.json",
         status: 200,
     },
+    CompatEndpoint {
+        method: "GET",
+        path: "/radarr/api/v3/health",
+        fixture: "health.json",
+        status: 200,
+    },
+    CompatEndpoint {
+        method: "GET",
+        path: "/radarr/api/v3/diskspace",
+        fixture: "diskspace.json",
+        status: 200,
+    },
+    CompatEndpoint {
+        method: "GET",
+        path: "/radarr/api/v3/calendar",
+        fixture: "calendar.json",
+        status: 200,
+    },
+    CompatEndpoint {
+        method: "GET",
+        path: "/radarr/api/v3/wanted/missing",
+        fixture: "wanted-missing.json",
+        status: 200,
+    },
+    CompatEndpoint {
+        method: "GET",
+        path: "/radarr/api/v3/history",
+        fixture: "history.json",
+        status: 200,
+    },
+    CompatEndpoint {
+        method: "GET",
+        path: "/radarr/api/v3/queue/status",
+        fixture: "queue-status.json",
+        status: 200,
+    },
+    CompatEndpoint {
+        method: "GET",
+        path: "/radarr/api/v3/queue/details",
+        fixture: "queue-details.json",
+        status: 200,
+    },
 ];
 
 /// The Radarr calendar feed (`/feed/v3/calendar/radarr.ics` upstream),

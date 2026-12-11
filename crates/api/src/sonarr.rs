@@ -4,10 +4,11 @@
 //! Shared endpoints (`system/status`, `qualityprofile`, `rootfolder`,
 //! `languageprofile`, and `tag`) are served here, the series endpoints
 //! (reads, lookup, add, update and delete) live in
-//! [`crate::sonarr_series`], and the episode endpoints live in
-//! [`crate::sonarr_episodes`]. `queue` and `command` await the compat
-//! command and queue work (#79) and fall through to the logged
-//! `501 Not Implemented` fallback.
+//! [`crate::sonarr_series`], the episode endpoints live in
+//! [`crate::sonarr_episodes`], and the dashboard reads (health, disk
+//! space, calendar, wanted, history and the queue reads) live in
+//! [`crate::sonarr_dashboard`]. `command` awaits its own work and falls
+//! through to the logged `501 Not Implemented` fallback.
 
 use std::path::Path;
 
@@ -33,6 +34,10 @@ use crate::compat::{CompatError, CompatJson, CompatRouter, RequireApiKey};
 
 /// Mount prefix for the Sonarr v3 compatibility router.
 pub const API_BASE: &str = "/sonarr/api/v3";
+
+/// Mount prefix for the Sonarr calendar feed, outside `/api/v3` like
+/// upstream (`/feed/v3/calendar/sonarr.ics`).
+pub const FEED_BASE: &str = "/sonarr/feed/v3";
 
 /// Every Sonarr v3 compatibility route is registered here with its required
 /// permission. Routes are served case-insensitively with API-key-only auth;
@@ -121,6 +126,7 @@ pub fn routes() -> CompatRouter {
             "/tag/{id}",
             update_tag,
         )
+        .merge(crate::sonarr_dashboard::routes())
 }
 
 fn failed(context: &'static str, error: impl std::fmt::Display) -> CompatError {
@@ -221,7 +227,7 @@ async fn list_quality_profiles(
     Ok(Json(out))
 }
 
-fn describe_root_folder(id: i32, path: String, known: &[String]) -> RootFolderResource {
+pub(crate) fn describe_root_folder(id: i32, path: String, known: &[String]) -> RootFolderResource {
     let dir = Path::new(&path);
     let on_disk = list_subdir_names(dir);
     let accessible = on_disk.is_ok();
