@@ -210,6 +210,40 @@ fn normalize_release_title_unifies_case_and_separators_only() {
 }
 
 #[test]
+fn title_matching_folds_diacritics() {
+    use super::normalize;
+    // Scene names strip accents; the TMDB title keeps them.
+    assert_eq!(normalize("Amélie Poulain"), normalize("Amelie Poulain"));
+    assert_eq!(normalize("Beyoncé Movie"), normalize("Beyonce Movie"));
+    assert_eq!(normalize("Æsop Weiß"), normalize("Aesop Weiss"));
+    assert_ne!(normalize("Amélie"), normalize("Amelia"));
+
+    let fixture = Fixture::new();
+    let mut ctx = fixture.ctx();
+    ctx.movie.title = "Amélie Poulain";
+    ctx.movie.year = Some(2001);
+    let release = release("Amelie.Poulain.2001.1080p.BluRay.x264-GROUP", 5000, None);
+    let candidate = Candidate {
+        release: (&release).into(),
+        indexer_priority: 25,
+        indexer_tags: &[],
+    };
+    assert_eq!(evaluate(&ctx, candidate).rejections, vec![]);
+}
+
+#[test]
+fn tv_title_matching_folds_diacritics_too() {
+    let show = TvShow {
+        title: "Amélie Show",
+        original_title: None,
+        year: Some(2026),
+        runtime_minutes: None,
+    };
+    let parsed = crate::tv_release::parse("Amelie.Show.S01E01.1080p.WEBDL.x264-GRP");
+    assert!(super::same_show(&show, &parsed));
+}
+
+#[test]
 fn a_blocklisted_release_is_rejected_under_a_retitled_variant() {
     let mut fixture = Fixture::new();
     fixture.blocklisted = vec![GOOD.to_string()];
