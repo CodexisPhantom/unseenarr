@@ -19,6 +19,9 @@ creates. Usenet tables come with their milestone.
   cannot be deleted while it is in use. `cascade` and `set null` are written
   out in the tables below.
 - Secret columns (marked "secret" below) hold ciphertext, never plain text.
+  The `crates/db` repositories enforce this at the write boundary and refuse
+  a value that is not in `v1:...` ciphertext form; an indexer with no key
+  yet (imported disabled) stores an empty value instead of ciphertext.
   See [11-security.md](11-security.md) and ADR 0011.
 - Structured values that are always read and written as a whole (quality
   profile items, custom format conditions, indexer categories) are JSON

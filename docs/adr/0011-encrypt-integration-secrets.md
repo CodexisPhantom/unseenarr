@@ -16,8 +16,13 @@ backup then reveals all of them.
   database (environment variable or a file in the data directory).
 - Cipher: XChaCha20-Poly1305 with a random nonce per value. Stored form:
   `v1:<nonce>:<ciphertext>`.
-- One helper in `crates/db` encrypts and decrypts. Entities expose a secret
-  type that does not implement `Debug` or `Serialize` with its content.
+- One helper in `crates/db` encrypts and decrypts. Entity columns hold only
+  the ciphertext string: their `Debug` output redacts secret fields, they do
+  not serialize with their content, and the `crates/db` repositories refuse
+  to write a secret value that is not in `v1:...` ciphertext form, so a
+  caller bug cannot store plain text by accident. This covers the settings
+  table and the indexer, download client, import source and notification
+  target tables.
 - Passwords and Unseenarr API keys are not affected: they are hashed, not
   encrypted.
 

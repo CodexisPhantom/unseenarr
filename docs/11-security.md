@@ -108,6 +108,11 @@ Encryption of integration secrets:
   allows a later key or cipher change.
 - One helper in `crates/db` encrypts on write and decrypts on read. No other
   code sees ciphertext.
+- The `crates/db` repositories refuse to write a secret that is not in
+  `v1:...` ciphertext form, and the secret-bearing entities redact those
+  fields in `Debug` output, so a plain-text secret cannot be stored or
+  logged by accident. An indexer imported without a key stores an empty
+  value until the user enters one.
 - A value that cannot be decrypted (wrong or lost `UNSEENARR_SECRET`) is
   reported as "secret must be re-entered"; the app still starts.
 - A backup needs both the database and the secret. A stolen database file
