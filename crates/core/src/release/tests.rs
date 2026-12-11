@@ -474,6 +474,47 @@ fn random_names_never_panic() {
 }
 
 #[test]
+fn release_group_matches_the_tv_parser_rules() {
+    // (name, group)
+    let cases: &[(&str, Option<&str>)] = &[
+        // Repost suffixes come off the real group, as in the TV parser.
+        (
+            "Some.Movie.2019.1080p.WEB-DL.x264-NTb-Obfuscated",
+            Some("NTb"),
+        ),
+        (
+            "Some.Movie.2019.1080p.WEB-DL.x264-NTb-Obfuscated-rp",
+            Some("NTb"),
+        ),
+        // A two-part hyphen ending is one group.
+        ("Some.Movie.2019.1080p.BluRay.x264-YTS-MX", Some("YTS-MX")),
+        // A trailing tag or a pure number is no group.
+        ("Some.Movie.2019.1080p.BluRay.x265", None),
+        ("Some.Movie.2019.1080p.BluRay.x264-666", None),
+        ("Some.Movie.2019.1080p.WEB-DL", None),
+        // A bracket group may hold spaces; a bracket tag is no group.
+        (
+            "Some Movie (2019) [1080p] [BluRay] [My Group]",
+            Some("My Group"),
+        ),
+        ("Some Movie (2019) [BluRay] [x264]", None),
+    ];
+    for (name, group) in cases {
+        assert_eq!(parse(name).release_group.as_deref(), *group, "{name}");
+    }
+
+    // A trailing tag still counts as a tag once it is not taken for the group.
+    let parsed = parse("Some.Movie.2019.1080p.BluRay.x264-PROPER");
+    assert_eq!(parsed.release_group, None);
+    assert!(parsed.proper && parsed.version == 2);
+
+    // A language word after the group does not hide it, and still counts.
+    let parsed = parse("Some.Movie.2019.1080p.WEBRip.x264-SKGTV English");
+    assert_eq!(parsed.release_group.as_deref(), Some("SKGTV"));
+    assert_eq!(parsed.languages, [Language::English]);
+}
+
+#[test]
 fn every_language_has_a_unique_code() {
     let all = [
         (Language::English, "en"),

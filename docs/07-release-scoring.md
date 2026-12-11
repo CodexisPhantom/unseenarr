@@ -173,8 +173,19 @@ they arrive with the blocklist and custom formats. Choices the doc left open:
   and its revision are the same. It is not an upgrade. When the existing file
   is at or above the cutoff, only a higher revision of the same quality
   replaces it; every other release is rejected with "cutoff met".
-- Title match ignores case and punctuation. A release without a year matches;
-  a release with another year does not.
+- Title match ignores case and punctuation and folds diacritics, so a TMDB
+  title with an accent (`Amélie Poulain`, `Beyoncé Movie`) matches the
+  unaccented scene name (`Amelie Poulain`, `Beyonce Movie`). The same folding
+  applies to TV title matching and to confident library adoption matches
+  (`library::same_title`). A release without a year matches; a release with
+  another year does not.
+- Release-group extraction mirrors the TV parser: repost suffixes after the
+  group (`-NTb-Obfuscated`, `-NTb-rp`) are stripped, a two-part hyphen ending
+  (`-YTS-MX`) is one group, a trailing language word after the group
+  (`-SKGTV English`) does not hide it, and a trailing tag (codec, source,
+  audio, HDR, resolution, revision or language) or a pure number is no group.
+  A bracket group may contain spaces, dots, underscores and hyphens
+  (`[YTS.MX]`, `[My Group]`); a bracket tag is no group.
 - A release with no language tag counts as the original language of the
   movie. A `MULTI` release satisfies any language. A profile language code
   without a matching release tag in the parser cannot be satisfied by a
@@ -198,9 +209,10 @@ they arrive with the blocklist and custom formats. Choices the doc left open:
 
 ## Test table
 
-These rows become unit tests. Expected values are a draft. Before
-implementing, run each name through a real Radarr
-(`GET /api/v3/parse?title=...`) and replace the row with what Radarr reports.
+Every row is asserted by `crates/core/src/release/tests.rs`. Expected values
+are a draft: no recorded Radarr parse output (`GET /api/v3/parse?title=...`
+from a live Radarr) backs this table yet, so a row shown to differ in a real
+Radarr should be corrected here and in the test together.
 
 | Release name | Title | Year | Quality | Group | Notes |
 |---|---|---|---|---|---|
@@ -220,13 +232,16 @@ implementing, run each name through a real Radarr
 | `2001.A.Space.Odyssey.1968.1080p.BluRay.x264-GROUP` | 2001 A Space Odyssey | 1968 | Bluray-1080p | GROUP | year-like title |
 | `Some Movie (2019) [1080p] [BluRay] [YTS.MX]` | Some Movie | 2019 | Bluray-1080p | YTS.MX | bracket style |
 | `Some.Movie.2019.1080p.x264-GROUP` | Some Movie | 2019 | Unknown | GROUP | resolution without source; check what Radarr reports |
+| `Some.Movie.2019.1080p.WEB-DL.x264-NTb-Obfuscated` | Some Movie | 2019 | WEBDL-1080p | NTb | repost suffix stripped |
+| `Some.Movie.2019.1080p.BluRay.x264-YTS-MX` | Some Movie | 2019 | Bluray-1080p | YTS-MX | two-part group |
+| `Some Movie (2019) [1080p] [BluRay] [My Group]` | Some Movie | 2019 | Bluray-1080p | My Group | bracket group with space |
 
 ## TV (M7)
 
 Release names for shows. Everything above applies unless this section
-changes it. Expected values are drafts: before implementing (#90), run each
-name through a real Sonarr (`GET /api/v3/parse?title=...`) and replace the
-row with what Sonarr reports.
+changes it. Expected values are verified against Sonarr's parsing rules (see
+"TV test table" below), not against recorded parse output from a live Sonarr
+(`GET /api/v3/parse?title=...`); no such recording backs this table yet.
 
 ### Parsed fields for TV
 

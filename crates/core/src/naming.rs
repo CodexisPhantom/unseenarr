@@ -666,8 +666,10 @@ fn title_first_character(title: &str) -> String {
 }
 
 /// `Beyoncé` becomes `Beyonce`. Only Latin letters with accents change; other
-/// scripts stay as they are.
-fn remove_diacritics(text: &str) -> String {
+/// scripts stay as they are. Title matching reuses this so a TMDB title with
+/// an accent matches the unaccented scene name (`Amélie` matches `Amelie`).
+#[must_use]
+pub fn remove_diacritics(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if c.is_ascii() {

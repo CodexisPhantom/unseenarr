@@ -216,7 +216,7 @@ fn availability_reached(movie: &movies::Model, today: NaiveDate) -> bool {
 }
 
 fn normalize(title: &str) -> String {
-    title
+    unseenarr_core::naming::remove_diacritics(title)
         .chars()
         .filter(|character| character.is_alphanumeric())
         .flat_map(char::to_lowercase)
@@ -792,6 +792,14 @@ mod tests {
         assert!(!matches_movie(
             &movie,
             &release::parse("The.Matrix.Reloaded.1999.1080p.BluRay.x264-GROUP")
+        ));
+        // Accents fold: the scene name has none, the movie title does.
+        let mut movie = movie;
+        movie.title = "Amélie Poulain".into();
+        movie.year = 2001;
+        assert!(matches_movie(
+            &movie,
+            &release::parse("Amelie.Poulain.2001.1080p.BluRay.x264-GROUP")
         ));
     }
 

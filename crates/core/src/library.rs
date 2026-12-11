@@ -103,14 +103,16 @@ pub fn is_movie_video(file_name: &str) -> bool {
 }
 
 fn alphanumeric(text: &str) -> String {
-    text.chars()
+    crate::naming::remove_diacritics(text)
+        .chars()
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)
         .collect()
 }
 
-/// Titles compare by their letters and digits, so `Mission: Impossible` and
-/// the folder `Mission Impossible` are the same.
+/// Titles compare by their letters and digits with accents folded, so
+/// `Mission: Impossible` and the folder `Mission Impossible` are the same,
+/// and `Amélie Poulain` matches the folder `Amelie Poulain`.
 pub fn same_title(a: &str, b: &str) -> bool {
     let a = alphanumeric(a);
     !a.is_empty() && a == alphanumeric(b)
@@ -250,6 +252,17 @@ mod tests {
             &results,
         );
         assert_eq!(found.map(|m| m.tmdb_id), Some(9));
+    }
+
+    #[test]
+    fn titles_match_with_accents_folded() {
+        assert!(same_title("Amélie Poulain", "Amelie Poulain"));
+        assert!(same_title("Beyoncé Movie", "Beyonce Movie"));
+        assert!(!same_title("Amélie", "Amelia"));
+
+        let results = [summary(4, "Amélie Poulain", "2001-04-25")];
+        let found = confident_match(&guess_folder("Amelie Poulain (2001)"), &results);
+        assert_eq!(found.map(|m| m.tmdb_id), Some(4));
     }
 
     #[test]
