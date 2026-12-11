@@ -70,7 +70,23 @@ pub struct Item {
     pub trash_id: String,
     pub name: String,
     pub description: Option<String>,
+    /// The guide page for this item, when the guide JSON carries a valid one.
+    pub trash_url: Option<String>,
     pub data: serde_json::Value,
+}
+
+/// A `trash_url` is kept only when it points at the TRaSH guides site over
+/// HTTPS. Anything else (another host, plain HTTP, whitespace) is dropped so
+/// a guide file cannot turn the browser's guide link into an arbitrary URL.
+pub fn valid_trash_url(value: Option<&str>) -> Option<String> {
+    let url = value?.trim();
+    if url.len() > 512
+        || url.bytes().any(|b| b <= b' ' || b == 0x7f)
+        || !url.starts_with("https://trash-guides.info/")
+    {
+        return None;
+    }
+    Some(url.to_owned())
 }
 
 /// Where the guide is downloaded from. `archive` is the base URL; `{archive}/{sha}`
@@ -240,6 +256,7 @@ fn build(kind: Kind, file: &str, bytes: &[u8]) -> Result<Item, String> {
         trash_id,
         name,
         description,
+        trash_url: valid_trash_url(text("trash_url").as_deref()),
         data,
     })
 }
@@ -352,6 +369,30 @@ mod tests {
         let size = items.iter().find(|i| i.kind == Kind::QualitySize).unwrap();
         assert_eq!(size.name, "movie");
         assert!(size.description.is_none());
+        let profile = items
+            .iter()
+            .find(|i| i.kind == Kind::QualityProfile)
+            .unwrap();
+        assert_eq!(
+            profile.trash_url.as_deref(),
+            Some("https://trash-guides.info/Radarr/radarr-setup-quality-profiles/#hd-bluray-web")
+        );
+        // Items whose guide JSON has no trash_url keep none.
+        let hdr = items.iter().find(|i| i.name == "HDR").unwrap();
+        assert!(hdr.trash_url.is_none());
+    }
+
+    #[test]
+    fn only_https_trash_guide_urls_are_kept() {
+        assert_eq!(
+            valid_trash_url(Some("https://trash-guides.info/Radarr/#x")).as_deref(),
+            Some("https://trash-guides.info/Radarr/#x")
+        );
+        assert!(valid_trash_url(Some("http://trash-guides.info/x")).is_none());
+        assert!(valid_trash_url(Some("https://example.com/x")).is_none());
+        assert!(valid_trash_url(Some("https://trash-guides.info.evil.com/x")).is_none());
+        assert!(valid_trash_url(Some("https://trash-guides.info/x y")).is_none());
+        assert!(valid_trash_url(None).is_none());
     }
 
     #[test]

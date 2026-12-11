@@ -37,6 +37,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0026BlocklistUniqueRelease),
             Box::new(M0027BlocklistNormalizedKey),
             Box::new(M0028RateLimitCounters),
+            Box::new(M0029TrashGuideUrl),
         ]
     }
 }
@@ -1481,6 +1482,35 @@ impl MigrationTrait for M0028RateLimitCounters {
         manager
             .get_connection()
             .execute_unprepared(M0028_UP)
+            .await?;
+        Ok(())
+    }
+}
+
+struct M0029TrashGuideUrl;
+
+impl MigrationName for M0029TrashGuideUrl {
+    fn name(&self) -> &str {
+        "m0029_trash_guide_url"
+    }
+}
+
+/// The guide page URL of a TRaSH guide item (#131). Existing rows are
+/// backfilled from the stored guide JSON, keeping only URLs on the guides
+/// site over HTTPS, matching the parser contract in `core::trash`.
+const M0029_UP: &str = r#"
+ALTER TABLE trash_guide_items ADD COLUMN trash_url text;
+UPDATE trash_guide_items
+SET trash_url = json_extract(data, '$.trash_url')
+WHERE json_extract(data, '$.trash_url') LIKE 'https://trash-guides.info/%';
+"#;
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0029TrashGuideUrl {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .get_connection()
+            .execute_unprepared(M0029_UP)
             .await?;
         Ok(())
     }

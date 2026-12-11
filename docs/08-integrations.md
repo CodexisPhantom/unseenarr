@@ -99,6 +99,30 @@ item can be kept in sync: the task re-applies it when the guide changed, and an
 item whose local copy no longer equals the snapshot taken at apply time is
 reported as `changed_locally` and never overwritten.
 
+The browser-facing shapes carry the fields the preview and difference views
+need (issue #131):
+
+- `GET /api/v1/trash-guides` returns `{ items, lastSyncAt }`. `lastSyncAt` is
+  the last completed sync (scheduled or manual), recorded on every successful
+  sync and never on a failed download. Each item also carries `trashUrl` when
+  its guide JSON has one: the parser keeps it only for HTTPS URLs on
+  `trash-guides.info`, and the API re-checks it before serving it.
+- A profile change in the apply plan lists every score it sets that differs
+  (`scoreChanges`: format trash id and name, old score or `null` for a new
+  profile/format, new score), so a dry run previews each created format and
+  each changed score before anything is written.
+- A `quality_profile` apply item may carry `targetProfileId`: the guide
+  profile is written onto that existing local profile, which keeps its name
+  and gains the guide's trash id linkage. Without it the profile is created
+  (or updated through its existing trash id link). A target on any other kind
+  is a validation error; an unknown target is `404`; a guide item already
+  linked to a different profile reports `target_taken`.
+- Items in `changed_locally` or `update_available` state carry `appliedLocal`
+  (the snapshot from the last apply), `currentLocal` (the local object now)
+  and, for `update_available`, `guideData` (the new guide content). All three
+  use the same snapshot shape per kind, so the browser can diff them field by
+  field. Other items carry `null` to keep the list payload small.
+
 ## Newznab (M9)
 
 | | |
