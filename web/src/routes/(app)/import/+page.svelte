@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { page } from '$app/state';
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
 	import {
@@ -16,6 +17,7 @@
 		type Summary
 	} from '#lib/adopt.js';
 	import AdoptMatchDialog from '#lib/components/adopt-match-dialog.svelte';
+	import ShowLibraryAdopt from '#lib/components/show-library-adopt.svelte';
 	import NoAccess from '#lib/components/no-access.svelte';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
@@ -58,6 +60,19 @@
 	let failures = $state<AdoptFailure[]>([]);
 	let fixing = $state<number | null>(null);
 	let fixOpen = $state(false);
+
+	type MediaKind = 'movie' | 'show';
+	let kind = $state<MediaKind>(page.url.searchParams.get('type') === 'show' ? 'show' : 'movie');
+
+	function setKind(next: MediaKind) {
+		if (next === kind) return;
+		kind = next;
+		rows = [];
+		scannedRoot = null;
+		summary = null;
+		failures = [];
+		fixing = null;
+	}
 
 	// Default to the first root folder and the first profile once they load.
 	$effect(() => {
@@ -146,7 +161,35 @@
 {#if !allowed}
 	<NoAccess anyOf={['import:run']} />
 {:else}
-	<h1 class="text-2xl font-semibold">Adopt a library</h1>
+	<div class="flex flex-wrap items-center justify-between gap-2">
+		<h1 class="text-2xl font-semibold">Adopt a library</h1>
+		<div class="flex gap-1" role="group" aria-label="Media type">
+			<Button
+				size="sm"
+				variant={kind === 'movie' ? 'default' : 'outline'}
+				aria-pressed={kind === 'movie'}
+				onclick={() => setKind('movie')}
+			>
+				Movies
+			</Button>
+			<Button
+				size="sm"
+				variant={kind === 'show' ? 'default' : 'outline'}
+				aria-pressed={kind === 'show'}
+				onclick={() => setKind('show')}
+			>
+				TV shows
+			</Button>
+		</div>
+	</div>
+	{#if kind === 'show'}
+		<p class="mt-1 max-w-2xl text-sm text-muted-foreground">
+			Scan a root folder for show folders that Unseenarr does not know yet, check the matches and
+			which episodes each file covers, then adopt them. Adopting never moves, renames or deletes a
+			file. Files that match no episode are listed and are not stored.
+		</p>
+		<ShowLibraryAdopt />
+	{:else}
 	<p class="mt-1 max-w-2xl text-sm text-muted-foreground">
 		Scan a root folder for movie folders that Unseenarr does not know yet, check the matches, then
 		adopt them. Adopting never moves, renames or deletes a file. The quality of each file is
@@ -333,5 +376,6 @@
 			term={rows[fixing].folder.title}
 			onselect={fix}
 		/>
+	{/if}
 	{/if}
 {/if}
