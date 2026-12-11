@@ -30,7 +30,7 @@ pub struct RootFolder {
     /// Bytes available to Unseenarr on the filesystem of the folder. Absent when
     /// the folder is not accessible.
     pub(crate) free_space: Option<u64>,
-    /// Sub-folders on disk that no movie uses, sorted.
+    /// Sub-folders on disk that no movie or show uses, sorted.
     pub(crate) unmapped_folders: Vec<String>,
     created_at: String,
 }
@@ -88,7 +88,7 @@ fn root_folder_error(error: RootFolderError) -> Problem {
         }
         RootFolderError::InUse => Problem::conflict(
             "root_folder_in_use",
-            "A movie lives in this root folder; remove the movies first",
+            "A movie or show lives in this root folder; remove them first",
         ),
         RootFolderError::Db(error) => failed(error),
     }
@@ -185,9 +185,14 @@ pub(crate) async fn load_all_for_caller(
         if !caller.allows_in_library(permission, model.library_id) {
             continue;
         }
-        let known = db::root_folders::movie_folder_names(&state.db, model.id)
+        let mut known = db::root_folders::movie_folder_names(&state.db, model.id)
             .await
             .map_err(|error| error.to_string())?;
+        known.extend(
+            db::root_folders::show_folder_names(&state.db, model.id)
+                .await
+                .map_err(|error| error.to_string())?,
+        );
         folders.push((model, known));
     }
     tokio::task::spawn_blocking(move || {
@@ -374,9 +379,14 @@ pub async fn update_root_folder(
     let updated = db::root_folders::set_library(&state.db, id, body.library_id)
         .await
         .map_err(root_folder_error)?;
-    let known = db::root_folders::movie_folder_names(&state.db, id)
+    let mut known = db::root_folders::movie_folder_names(&state.db, id)
         .await
         .map_err(failed)?;
+    known.extend(
+        db::root_folders::show_folder_names(&state.db, id)
+            .await
+            .map_err(failed)?,
+    );
     let event = Event::new("root_folder.updated")
         .target("root_folder", id)
         .data(
@@ -389,7 +399,7 @@ pub async fn update_root_folder(
     Ok(Json(described))
 }
 
-/// Deletes a root folder that no movie uses. The folder on disk stays.
+/// Deletes a root folder that no movie or show uses. The folder on disk stays.
 #[utoipa::path(
     delete,
     path = "/api/v1/root-folders/{id}",
@@ -399,7 +409,7 @@ pub async fn update_root_folder(
         (status = 204, description = "Deleted"),
         (status = 403, description = "Permission denied", body = Problem),
         (status = 404, description = "No such root folder", body = Problem),
-        (status = 409, description = "A movie lives in the root folder", body = Problem),
+        (status = 409, description = "A movie or show lives in the root folder", body = Problem),
     )
 )]
 pub async fn delete_root_folder(

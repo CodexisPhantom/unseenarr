@@ -858,10 +858,9 @@ async fn insert_show<C: ConnectionTrait>(
                     &now[..10],
                 )
             });
-            let inserted =
-                new_episode(show.id, season.season_number, episode, monitored, &now)
-                    .insert(db)
-                    .await?;
+            let inserted = new_episode(show.id, season.season_number, episode, monitored, &now)
+                .insert(db)
+                .await?;
             episode_ids.insert((season.season_number, episode.episode_number), inserted.id);
         }
     }

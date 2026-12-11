@@ -229,7 +229,7 @@ fn show_error(error: ShowError) -> Problem {
     }
 }
 
-fn check_monitor_option(value: &str) -> Result<(), Problem> {
+pub(crate) fn check_monitor_option(value: &str) -> Result<(), Problem> {
     if MONITOR_OPTIONS.contains(&value) {
         Ok(())
     } else {
@@ -240,7 +240,7 @@ fn check_monitor_option(value: &str) -> Result<(), Problem> {
     }
 }
 
-fn check_monitor_new_items(value: &str) -> Result<(), Problem> {
+pub(crate) fn check_monitor_new_items(value: &str) -> Result<(), Problem> {
     if MONITOR_NEW_ITEMS.contains(&value) {
         Ok(())
     } else {

@@ -155,8 +155,7 @@ pub fn confident_show_match<'a>(
     results: &'a [ShowSummary],
 ) -> Option<&'a ShowSummary> {
     let mut found = results.iter().filter(|show| {
-        (same_title(&show.title, &guess.title)
-            || same_title(&show.original_title, &guess.title))
+        (same_title(&show.title, &guess.title) || same_title(&show.original_title, &guess.title))
             && guess.year.is_none_or(|year| show.year() == Some(year))
     });
     let first = found.next()?;
@@ -472,7 +471,10 @@ mod tests {
         // Episode numbers without a season take the season folder's.
         let mut seasonless = crate::tv_release::parse("Test Show - S01E03.mkv");
         seasonless.seasons.clear();
-        assert_eq!(match_episode_file(&seasonless, &episodes, Some(1)), [(1, 3)]);
+        assert_eq!(
+            match_episode_file(&seasonless, &episodes, Some(1)),
+            [(1, 3)]
+        );
         assert!(match_episode_file(&seasonless, &episodes, None).is_empty());
         assert!(matched("random.mkv", Some(1)).is_empty());
         assert!(matched("Test Show - S09E01.mkv", None).is_empty());
