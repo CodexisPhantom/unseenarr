@@ -728,7 +728,7 @@ pub async fn update_movie(
     State(state): State<AppState>,
     ip: ClientIp,
     body: Result<CompatJson<MovieRequest>, CompatError>,
-) -> Result<Json<MovieResource>, CompatError> {
+) -> Result<(StatusCode, Json<MovieResource>), CompatError> {
     let CompatJson(request) = body?;
     let update = request.into_update().map_err(map_error)?;
     let stored = db::movies::find(&state.db, update.id)
@@ -817,7 +817,8 @@ pub async fn update_movie(
     }
     state.publish_movie_changed_in_library(update.id, library_id);
 
-    Ok(Json(movie_resource_of(&state, &stored).await?))
+    // Upstream `PUT /movie/{id}` answers 202; Seerr's body-id form keeps it.
+    Ok((StatusCode::ACCEPTED, Json(movie_resource_of(&state, &stored).await?)))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -910,7 +911,8 @@ pub async fn delete_movie(
     if discard_failed {
         return Err(CompatError::internal());
     }
-    Ok(StatusCode::NO_CONTENT)
+    // Upstream answers 200 with no body; the contract inventory pins this.
+    Ok(StatusCode::OK)
 }
 
 #[cfg(test)]

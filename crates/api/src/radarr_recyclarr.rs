@@ -246,7 +246,7 @@ async fn update_custom_format(
     ip: ClientIp,
     path: Result<Path<i32>, PathRejection>,
     body: Result<CompatJson<CustomFormatResource>, CompatError>,
-) -> Result<Json<CustomFormatResource>, CompatError> {
+) -> Result<(StatusCode, Json<CustomFormatResource>), CompatError> {
     let Path(id) = path.map_err(|_| CompatError::bad_request("invalid custom format id"))?;
     let CompatJson(body) = body?;
     let before = load(&state, id).await?;
@@ -276,7 +276,7 @@ async fn update_custom_format(
         .target("custom_format", id)
         .data(changed.into_data());
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
-    Ok(Json(resource(&updated)))
+    Ok((StatusCode::ACCEPTED, Json(resource(&updated))))
 }
 
 async fn delete_custom_format(
@@ -408,7 +408,7 @@ async fn update_quality_profile(
     ip: ClientIp,
     path: Result<Path<i32>, PathRejection>,
     body: Result<CompatJson<QualityProfileResource>, CompatError>,
-) -> Result<Json<QualityProfileResource>, CompatError> {
+) -> Result<(StatusCode, Json<QualityProfileResource>), CompatError> {
     let Path(id) = path.map_err(|_| CompatError::bad_request("invalid quality profile id"))?;
     let CompatJson(body) = body?;
     let existing = db::profiles::find(&state.db, id)
@@ -451,15 +451,12 @@ async fn update_quality_profile(
         .target("quality_profile", id)
         .data(changed.into_data());
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
-    Ok(Json(after))
+    Ok((StatusCode::ACCEPTED, Json(after)))
 }
 
-async fn list_quality_definitions(
-    State(state): State<AppState>,
-) -> Result<Json<Vec<QualityDefinitionResource>>, CompatError> {
-    let rows = db::quality_definitions::list(&state.db)
-        .await
-        .map_err(failed)?;
+fn quality_definition_resources(
+    rows: Vec<db::entities::quality_definitions::Model>,
+) -> Vec<QualityDefinitionResource> {
     let mut known: Vec<_> = rows
         .into_iter()
         .filter_map(|row| {
@@ -470,22 +467,29 @@ async fn list_quality_definitions(
         })
         .collect();
     known.sort_by_key(|(position, _)| *position);
-    Ok(Json(
-        (1..)
-            .zip(known)
-            .map(|(position, (_, row))| {
-                map::quality_definition(&QualityDefinitionView {
-                    id: position,
-                    quality_id: row.quality_id,
-                    title: row.title,
-                    weight: position,
-                    min_size: row.min_size,
-                    preferred_size: row.preferred_size,
-                    max_size: row.max_size,
-                })
+    (1..)
+        .zip(known)
+        .map(|(position, (_, row))| {
+            map::quality_definition(&QualityDefinitionView {
+                id: position,
+                quality_id: row.quality_id,
+                title: row.title,
+                weight: position,
+                min_size: row.min_size,
+                preferred_size: row.preferred_size,
+                max_size: row.max_size,
             })
-            .collect(),
-    ))
+        })
+        .collect()
+}
+
+async fn list_quality_definitions(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<QualityDefinitionResource>>, CompatError> {
+    let rows = db::quality_definitions::list(&state.db)
+        .await
+        .map_err(failed)?;
+    Ok(Json(quality_definition_resources(rows)))
 }
 
 async fn update_quality_definitions(
@@ -493,7 +497,7 @@ async fn update_quality_definitions(
     State(state): State<AppState>,
     ip: ClientIp,
     body: Result<CompatJson<Vec<QualityDefinitionResource>>, CompatError>,
-) -> Result<StatusCode, CompatError> {
+) -> Result<Json<Vec<QualityDefinitionResource>>, CompatError> {
     let CompatJson(items) = body?;
     // Validate the whole request first: one invalid entry must not leave the
     // earlier ones written.
@@ -555,7 +559,11 @@ async fn update_quality_definitions(
             .data(data);
         record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     }
-    Ok(StatusCode::OK)
+    // Upstream answers 200 with the updated definitions, not an empty body.
+    let rows = db::quality_definitions::list(&state.db)
+        .await
+        .map_err(failed)?;
+    Ok(Json(quality_definition_resources(rows)))
 }
 
 #[cfg(test)]
