@@ -11,7 +11,7 @@ Status: reviewed (2026-11-16).
 | Integration | The Axum app in-process, real SQLite, external services mocked with `wiremock`. | `crates/api/tests` |
 | Route permission coverage | Walks the router: every route declares one permission or is public, and matches `x-permission` in OpenAPI. | `crates/api/tests` |
 | Permission behaviour | For each route: 401 without credentials, 403 without the permission, success with it. Generated from the OpenAPI document. | `crates/api/tests` |
-| Compat contract | Our responses validate against the upstream Radarr OpenAPI schema; recorded request/response pairs from a real Radarr are the fixtures. | `crates/arr-compat/tests` |
+| Compat contract | Our responses validate against the upstream Radarr and Sonarr OpenAPI schemas; recorded request/response pairs from a real Radarr or Sonarr are the fixtures. | `crates/arr-compat/tests` |
 | Frontend unit | Stores and helpers with Vitest. | `web` |
 | End to end | A few Playwright tests against the real binary: setup, login, add movie, see queue. | `web/e2e` |
 
@@ -26,6 +26,21 @@ Status: reviewed (2026-11-16).
   `qualityprofile-schema.json` are shaped from the pinned schema (the same
   fallback `fixtures/prowlarr` uses) until `scripts/record_radarr.py`
   replaces them with a recording from a real Radarr of the pinned version.
+- `fixtures/sonarr`: recorded responses per implemented endpoint (#96), in
+  the same shape as `fixtures/radarr`: the pinned OpenAPI document carries
+  the Sonarr version in its file name (`openapi-5.0.0.3041.json`) and the
+  response fixtures are named after the resource (`series.json`,
+  `episode.json`, ...). No real Sonarr was available for the first set, so
+  each fixture is shaped from the pinned schema (the same fallback
+  `fixtures/prowlarr` uses) until `scripts/record_sonarr.py` replaces it
+  with a recording from a real Sonarr of the pinned version; values are
+  plausible without carrying any operator's secrets or paths. The
+  `languageprofile.json` fixture is shaped the same way, although the
+  handler itself returns the empty list docs/14 specifies. `command` has
+  no fixture: docs/14 marks it not implemented, and the API tests pin the
+  `501` instead (#79, #96). `GET /queue` had no fixture on the same terms
+  until #114 implemented it (with the other dashboard reads and the ICS
+  feed, inventoried like Radarr's).
 - `fixtures/prowlarr`: a v1 GET /api/v1/indexer answer, shaped from the API schema.
 - The release-name table in [07-release-scoring.md](07-release-scoring.md) is
   a data file read by the tests and by the doc check.
@@ -45,14 +60,35 @@ Status: reviewed (2026-11-16).
    fixture, or letting a handler status drift from the pinned document,
    fails the tests in `crates/arr-compat/tests/schema.rs` and
    `crates/api/tests/radarr.rs`, which the Rust CI job runs.
+
+   Sonarr is the same method (#96): `scripts/record_sonarr.py` calls a real
+   Sonarr (`SONARR_BASE_URL`, default `http://localhost:8989`, and required
+   `SONARR_API_KEY`) and stores the response bodies under `fixtures/sonarr`.
+   In addition to the secret-looking keys above, values under path-like keys
+   (`*Path`, `appData`) are replaced so no operator filesystem layout reaches
+   the repository, and a file containing the key anywhere is refused. The
+   Sonarr inventory (`COMPAT_ENDPOINTS` in `arr_compat::sonarr`) gates
+   `crates/api`'s registered routes the same way, and every docs/14 Sonarr
+   row is accounted for: either an inventory row with a fixture, or a row in
+   `UNIMPLEMENTED_ENDPOINTS` (`POST /command`; `GET /queue` left that list
+   when #114 implemented it) that the API tests pin as `501`. One deliberate
+   difference from Radarr: the pinned
+   Sonarr document answers `200` to every write, so our `201` creates and
+   `204` series delete are listed as status deviations in
+   `crates/arr-compat/tests/sonarr_schema.rs` rather than matching it.
 2. Schema check: each of our responses validates against the pinned Radarr
-   OpenAPI document. No field in the upstream schema is omitted.
+   or Sonarr OpenAPI document. No field in the upstream schema is omitted.
 3. Shape check: for the same request, our response has the same set of keys
-   and types as the recorded one.
-4. Client check: one test replays the exact request sequence that Seerr sends.
+   and types as the recorded (or schema-shaped) one.
+4. Client check: one test per app replays the exact request sequence that
+   Seerr sends (`seerr_request_sequence_...` for Radarr,
+   `seerr_sonarr_request_sequence_...` for Sonarr).
 
 This method is final (review of 2026-11-16). Steps 2 to 4 run in CI from M6;
-step 1 is run by hand when the pinned Radarr version changes.
+step 1 is run by hand when a pinned version changes. The pinned versions and
+the Seerr commits the endpoint tables were taken from are recorded in
+[14-compatibility.md](14-compatibility.md): Radarr `7.0.3.10918` with Seerr
+`fc53b3d`, Sonarr `5.0.0.3041` with Seerr `3f3fee5`.
 
 ## CI
 
@@ -75,8 +111,9 @@ Planned, not in the workflow yet:
   [09-filesystem.md](09-filesystem.md)).
 - On `main` only: the Playwright tests, and the image push on a release (M6).
 
-The compat contract tests (#80) run in the Rust job: they need no Radarr
-instance, only the pinned document and recorded fixtures in the repository.
+The compat contract tests (#80 for Radarr, #96 for Sonarr) run in the Rust
+job: they need no Radarr or Sonarr instance, only the pinned documents and
+recorded fixtures in the repository.
 
 ## Coverage
 

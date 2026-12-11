@@ -12,9 +12,11 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use arr_compat::sonarr::SONARR_VERSION;
 use arr_compat::sonarr::dto::*;
 use arr_compat::sonarr::map::{self, *};
+use arr_compat::sonarr::{
+    COMPAT_ENDPOINTS, FEED_ENDPOINTS, SONARR_VERSION, UNIMPLEMENTED_ENDPOINTS,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use unseenarr_core::profile::Item;
@@ -746,4 +748,550 @@ fn commands_and_system_have_every_field() {
     assert_eq!(status.url_base, "/sonarr");
     assert_valid("SystemResource", &status);
     assert_valid("SystemResource", &SystemResource::default());
+}
+
+// ------------------------------------------- recorded-fixture contract (#96)
+
+/// Fixture file -> (schema, top-level shape). Every non-empty `fixture` in
+/// `COMPAT_ENDPOINTS` appears here. No real Sonarr was available to record
+/// from, so each fixture is shaped from the pinned schema (the same
+/// fallback `fixtures/prowlarr` and the Radarr `queue.json` use) until
+/// `scripts/record_sonarr.py` replaces it with a recording from a real
+/// Sonarr of the pinned version (docs/12-testing.md). Values are plausible
+/// (`/tv`, The Expanse) but carry no operator's paths or secrets.
+const FIXTURE_SHAPES: &[(&str, &str, bool)] = &[
+    ("system_status.json", "SystemResource", false),
+    ("qualityprofile.json", "QualityProfileResource", true),
+    ("rootfolder.json", "RootFolderResource", true),
+    ("languageprofile.json", "LanguageProfileResource", true),
+    ("series.json", "SeriesResource", true),
+    ("episode.json", "EpisodeResource", true),
+    ("tag.json", "TagResource", true),
+    ("health.json", "HealthResource", true),
+    ("diskspace.json", "DiskSpaceResource", true),
+    ("calendar.json", "EpisodeResource", true),
+    (
+        "wanted-missing.json",
+        "EpisodeResourcePagingResource",
+        false,
+    ),
+    ("history.json", "HistoryResourcePagingResource", false),
+    ("queue.json", "QueueResourcePagingResource", false),
+    ("queue-status.json", "QueueStatusResource", false),
+    ("queue-details.json", "QueueResource", true),
+];
+
+fn fixture_text(file: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/sonarr")
+        .join(file);
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("fixture {file} at {path:?}: {error}"))
+}
+
+fn fixture_rows(file: &str, is_array: bool) -> Vec<Value> {
+    let value: Value = serde_json::from_str(&fixture_text(file)).unwrap();
+    if is_array {
+        value
+            .as_array()
+            .unwrap_or_else(|| panic!("{file} should be a JSON array"))
+            .clone()
+    } else {
+        vec![value]
+    }
+}
+
+/// An episode resource with nested objects populated (series, images and
+/// a file with custom formats), so the key-set comparison sees every key
+/// our DTOs can emit.
+fn full_episode() -> EpisodeResource {
+    let mut episode = episode_resource(&episode_view(), "/tv/The Expanse");
+    episode.last_search_time = Some(Timestamp::parse("2026-11-20"));
+    episode.series = Some(full_series());
+    episode.images = vec![MediaCover {
+        cover_type: MediaCoverTypes::Screenshot,
+        url: "https://image.tmdb.org/t/p/original/ep1.jpg".to_owned(),
+        remote_url: "https://image.tmdb.org/t/p/original/ep1.jpg".to_owned(),
+    }];
+    let file = episode.episode_file.as_mut().unwrap();
+    file.custom_formats = vec![CustomFormatResource {
+        id: 1,
+        name: "x265".to_owned(),
+        include_custom_format_when_renaming: Some(false),
+        specifications: vec![CustomFormatSpecificationSchema {
+            id: 1,
+            name: "x265".to_owned(),
+            implementation: "ReleaseTitleSpecification".to_owned(),
+            presets: vec![CustomFormatSpecificationSchema::default()],
+            ..CustomFormatSpecificationSchema::default()
+        }],
+    }];
+    file.indexer_flags = Some(0);
+    episode
+}
+
+/// A serialised resource of `schema` with nested objects populated, so the
+/// key-set comparison sees every key our DTOs can emit.
+fn sample_for(schema: &str) -> Value {
+    let value: Value = match schema {
+        "SystemResource" => serde_json::to_value(system(&SystemView {
+            start_time: "2026-11-25T09:00:00Z".to_owned(),
+            startup_path: "/app".to_owned(),
+            app_data: "/data".to_owned(),
+            os_name: "debian".to_owned(),
+            os_version: "13".to_owned(),
+            sqlite_version: "3.46.0".to_owned(),
+        }))
+        .unwrap(),
+        "QualityProfileResource" => {
+            let mut profile = quality_profile(&ProfileView {
+                id: 4,
+                name: "HD-1080p".to_owned(),
+                upgrade_allowed: true,
+                cutoff_quality_id: CoreQuality::Remux1080p.id(),
+                items: vec![
+                    Item::Quality {
+                        quality_id: CoreQuality::Bluray480p.id(),
+                        allowed: false,
+                    },
+                    Item::Group {
+                        id: 1000,
+                        name: "WEB 1080p".to_owned(),
+                        quality_ids: vec![
+                            CoreQuality::WebDl1080p.id(),
+                            CoreQuality::WebRip1080p.id(),
+                        ],
+                        allowed: true,
+                    },
+                    Item::Quality {
+                        quality_id: CoreQuality::Remux1080p.id(),
+                        allowed: true,
+                    },
+                ],
+                min_format_score: 0,
+                cutoff_format_score: 10,
+                min_upgrade_format_score: 1,
+            });
+            profile.format_items = vec![ProfileFormatItemResource {
+                id: 1,
+                format: 2,
+                name: "x265".to_owned(),
+                score: 50,
+            }];
+            serde_json::to_value(profile).unwrap()
+        }
+        "RootFolderResource" => serde_json::to_value(root_folder(&RootFolderView {
+            id: 1,
+            path: "/tv".to_owned(),
+            accessible: true,
+            free_space: Some(1_000_000),
+            total_space: Some(2_000_000),
+            unmapped: vec!["Stray".to_owned()],
+        }))
+        .unwrap(),
+        "LanguageProfileResource" => serde_json::to_value(language_profile(&LanguageProfileView {
+            id: 1,
+            name: "English".to_owned(),
+            upgrade_allowed: true,
+            cutoff: "en".to_owned(),
+            languages: vec![("en".to_owned(), true), ("ja".to_owned(), false)],
+        }))
+        .unwrap(),
+        "SeriesResource" => serde_json::to_value(full_series()).unwrap(),
+        "EpisodeResource" => serde_json::to_value(full_episode()).unwrap(),
+        "EpisodeResourcePagingResource" => serde_json::to_value(page(
+            vec![full_episode()],
+            1,
+            10,
+            1,
+            "airDateUtc",
+            SortDirection::Descending,
+        ))
+        .unwrap(),
+        "TagResource" => serde_json::to_value(map::tag(1, "seerr")).unwrap(),
+        "HealthResource" => serde_json::to_value(health(&HealthView {
+            id: 1,
+            source: Some("RootFolder".to_owned()),
+            kind: HealthCheckResult::Warning,
+            message: Some("/tv is not accessible".to_owned()),
+            wiki_url: None,
+        }))
+        .unwrap(),
+        "DiskSpaceResource" => serde_json::to_value(disk_space(&DiskSpaceView {
+            id: 1,
+            path: "/tv".to_owned(),
+            label: "/tv".to_owned(),
+            free_space: 123_456_789,
+            total_space: 987_654_321,
+        }))
+        .unwrap(),
+        "HistoryResourcePagingResource" => serde_json::to_value(page(
+            vec![history_item(&HistoryView {
+                id: 5,
+                episode_id: 101,
+                series_id: 7,
+                source_title: Some("The.Expanse.S01E01-GRP".to_owned()),
+                quality_id: CoreQuality::Remux1080p.id(),
+                date: "2026-11-25T08:00:00Z".to_owned(),
+                download_id: Some("ABCDEF".to_owned()),
+                event_type: EpisodeHistoryEventType::Grabbed,
+                data: Some(
+                    map::history_data(&json!({ "releaseTitle": "The.Expanse.S01E01-GRP" }))
+                        .unwrap(),
+                ),
+                episode: Some(episode_view()),
+                series: Some(show_view()),
+            })],
+            1,
+            10,
+            1,
+            "date",
+            SortDirection::Descending,
+        ))
+        .unwrap(),
+        "QueueResourcePagingResource" => serde_json::to_value(page(
+            vec![queue_item(&queue_view())],
+            1,
+            10,
+            1,
+            "timeleft",
+            SortDirection::Default,
+        ))
+        .unwrap(),
+        "QueueStatusResource" => serde_json::to_value(queue_status(&QueueStatusView {
+            total_count: 3,
+            count: 2,
+            unknown_count: 1,
+            errors: true,
+            warnings: false,
+            unknown_errors: false,
+            unknown_warnings: true,
+        }))
+        .unwrap(),
+        "QueueResource" => serde_json::to_value(queue_item(&queue_view())).unwrap(),
+        other => panic!("no sample for schema {other}"),
+    };
+    value
+}
+
+fn kind_of(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// One representative sample merging every value in `samples`.
+///
+/// Objects take the union of their keys, arrays pool every sample's
+/// items, and `null` never wins over a real value: a sample array can
+/// hold variants (a quality-profile quality item with a `quality`
+/// object next to a group with `quality: null` and nested `items`),
+/// and every recorded item must be checked against the fullest shape
+/// those variants collectively show, rather than against whichever
+/// variant happens to be first.
+fn merged_sample(samples: &[Value]) -> Value {
+    let samples: Vec<&Value> = samples.iter().filter(|value| !value.is_null()).collect();
+    let Some(first) = samples.first() else {
+        return Value::Null;
+    };
+    if samples.iter().all(|value| value.is_object()) {
+        let keys: BTreeSet<&String> = samples
+            .iter()
+            .filter_map(|value| value.as_object())
+            .flat_map(|map| map.keys())
+            .collect();
+        let mut merged = serde_json::Map::new();
+        for key in keys {
+            let values: Vec<Value> = samples
+                .iter()
+                .filter_map(|value| value.as_object().and_then(|map| map.get(key)))
+                .cloned()
+                .collect();
+            merged.insert(key.clone(), merged_sample(&values));
+        }
+        Value::Object(merged)
+    } else if samples.iter().all(|value| value.is_array()) {
+        let mut items = Vec::new();
+        for sample in samples {
+            if let Value::Array(inner) = sample {
+                items.extend(inner.iter().cloned());
+            }
+        }
+        Value::Array(items)
+    } else {
+        (*first).clone()
+    }
+}
+
+fn compare_keys(recorded: &Value, ours: &Value, path: &str, problems: &mut Vec<String>) {
+    match (recorded, ours) {
+        (Value::Object(recorded_map), Value::Object(our_map)) => {
+            for key in recorded_map.keys() {
+                if !our_map.contains_key(key) {
+                    problems.push(format!("{path}.{key}: recorded but missing in ours"));
+                }
+            }
+            for key in our_map.keys() {
+                if !recorded_map.contains_key(key) {
+                    problems.push(format!("{path}.{key}: in ours but not recorded"));
+                }
+            }
+            for (key, recorded_inner) in recorded_map {
+                if let Some(our_inner) = our_map.get(key) {
+                    compare_keys(
+                        recorded_inner,
+                        our_inner,
+                        &format!("{path}.{key}"),
+                        problems,
+                    );
+                }
+            }
+        }
+        (Value::Array(recorded_items), Value::Array(our_items)) => {
+            if our_items.is_empty() {
+                for index in 0..recorded_items.len() {
+                    problems.push(format!(
+                        "{path}[{index}]: recorded item but ours has no sample item"
+                    ));
+                }
+            } else {
+                // Every recorded item is compared recursively, not just
+                // the first. The sample is the merged shape of all our
+                // items (see `merged_sample`), so a later item cannot
+                // hide a missing key or a wrong type behind an earlier
+                // item, and a group item's nested items are checked
+                // even though a quality item's are empty.
+                let sample = merged_sample(our_items);
+                for (index, recorded_item) in recorded_items.iter().enumerate() {
+                    compare_keys(
+                        recorded_item,
+                        &sample,
+                        &format!("{path}[{index}]"),
+                        problems,
+                    );
+                }
+            }
+        }
+        _ => {
+            if !recorded.is_null() && !ours.is_null() && kind_of(recorded) != kind_of(ours) {
+                problems.push(format!(
+                    "{path}: recorded {} but ours {}",
+                    kind_of(recorded),
+                    kind_of(ours)
+                ));
+            }
+        }
+    }
+}
+
+/// The success statuses our handlers return that the pinned document does
+/// not list: it documents `200` for every write, while a create answers
+/// `201` (as Radarr's does) and a delete with no body answers `204`.
+const STATUS_DEVIATIONS: &[(&str, &str, u16)] = &[
+    ("POST", "/sonarr/api/v3/series", 201),
+    ("POST", "/sonarr/api/v3/tag", 201),
+    ("DELETE", "/sonarr/api/v3/series/{id}", 204),
+];
+
+/// The upstream path for an inventory path: `PUT /series` is Seerr's
+/// body-id form of upstream `PUT /series/{id}`, and the feed lives
+/// outside `/api/v3` upstream too.
+fn upstream_path(method: &str, path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("/sonarr/feed") {
+        return format!("/feed{rest}");
+    }
+    let rest = path
+        .strip_prefix("/sonarr/api/v3")
+        .unwrap_or_else(|| panic!("{path} is not under /sonarr/api/v3 or /sonarr/feed"));
+    if method == "PUT" && rest == "/series" {
+        "/api/v3/series/{id}".to_owned()
+    } else {
+        format!("/api/v3{rest}")
+    }
+}
+
+#[test]
+fn every_implemented_endpoint_has_a_fixture_and_the_pinned_status() {
+    let document = pinned();
+    let mut seen = BTreeSet::new();
+    for endpoint in COMPAT_ENDPOINTS.iter().chain(FEED_ENDPOINTS) {
+        assert!(
+            seen.insert((endpoint.method, endpoint.path)),
+            "duplicate inventory entry {} {}",
+            endpoint.method,
+            endpoint.path
+        );
+        let upstream = upstream_path(endpoint.method, endpoint.path);
+        let operation =
+            &document["paths"][&upstream][endpoint.method.to_ascii_lowercase().as_str()];
+        assert!(
+            !operation.is_null(),
+            "{} {}: no such path in the pinned document",
+            endpoint.method,
+            endpoint.path
+        );
+        let statuses: Vec<&str> = operation["responses"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .filter(|code| code.starts_with('2'))
+            .collect();
+        let deviation =
+            STATUS_DEVIATIONS.contains(&(endpoint.method, endpoint.path, endpoint.status));
+        assert!(
+            statuses.contains(&endpoint.status.to_string().as_str()) || deviation,
+            "{} {}: inventory status {} but the pinned document has {statuses:?} \
+             (not a listed deviation)",
+            endpoint.method,
+            endpoint.path,
+            endpoint.status
+        );
+        if !endpoint.fixture.is_empty() {
+            assert!(
+                FIXTURE_SHAPES
+                    .iter()
+                    .any(|(file, _, _)| *file == endpoint.fixture),
+                "{} {}: fixture {} has no shape entry",
+                endpoint.method,
+                endpoint.path,
+                endpoint.fixture
+            );
+            let _ = fixture_text(endpoint.fixture);
+        }
+    }
+    // Every fixture shape is named by an inventory row, so no fixture can
+    // drift unreferenced.
+    for (file, _, _) in FIXTURE_SHAPES {
+        assert!(
+            COMPAT_ENDPOINTS.iter().any(|e| e.fixture == *file),
+            "fixture {file} has no inventory row"
+        );
+    }
+    // Every `STATUS_DEVIATIONS` row still names a registered deviation.
+    for (method, path, status) in STATUS_DEVIATIONS {
+        assert!(
+            COMPAT_ENDPOINTS
+                .iter()
+                .any(|e| e.method == *method && e.path == *path && e.status == *status),
+            "stale status deviation {method} {path} {status}"
+        );
+    }
+}
+
+#[test]
+fn every_unimplemented_docs14_row_exists_upstream_and_is_not_registered() {
+    let document = pinned();
+    assert!(!UNIMPLEMENTED_ENDPOINTS.is_empty());
+    for endpoint in UNIMPLEMENTED_ENDPOINTS {
+        assert!(
+            !COMPAT_ENDPOINTS
+                .iter()
+                .any(|e| e.method == endpoint.method && e.path == endpoint.path),
+            "{} {} is both implemented and unimplemented",
+            endpoint.method,
+            endpoint.path
+        );
+        let upstream = upstream_path(endpoint.method, endpoint.path);
+        let operation =
+            &document["paths"][&upstream][endpoint.method.to_ascii_lowercase().as_str()];
+        assert!(
+            !operation.is_null(),
+            "{} {}: no such path in the pinned document",
+            endpoint.method,
+            endpoint.path
+        );
+    }
+}
+
+#[test]
+fn recorded_fixtures_validate_and_match_our_key_sets() {
+    let checker = Checker::new(false);
+    for (file, schema, is_array) in FIXTURE_SHAPES {
+        let rows = fixture_rows(file, *is_array);
+        assert!(!rows.is_empty(), "{file} should not be empty");
+        let ours = sample_for(schema);
+        for (index, row) in rows.iter().enumerate() {
+            let problems = checker.problems(schema, row);
+            assert!(
+                problems.is_empty(),
+                "{file}[{index}] ({schema}) vs pinned schema: {problems:#?}"
+            );
+            let mut key_problems = Vec::new();
+            compare_keys(row, &ours, schema, &mut key_problems);
+            assert!(
+                key_problems.is_empty(),
+                "{file}[{index}] ({schema}) vs our DTO keys: {key_problems:#?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn compare_keys_rejects_a_later_array_item_missing_a_key() {
+    let recorded = json!({
+        "languages": [{"id": 1, "name": "English"}, {"id": 2}]
+    });
+    let ours = json!({"languages": [{"id": 1, "name": "English"}]});
+    let mut problems = Vec::new();
+    compare_keys(&recorded, &ours, "LanguageProfileResource", &mut problems);
+    assert_eq!(
+        problems,
+        ["LanguageProfileResource.languages[1].name: in ours but not recorded"]
+    );
+}
+
+#[test]
+fn compare_keys_rejects_a_later_array_item_with_the_wrong_type() {
+    let recorded = json!({
+        "languages": [{"id": 1, "name": "English"}, {"id": 2, "name": 2}]
+    });
+    let ours = json!({"languages": [{"id": 1, "name": "English"}]});
+    let mut problems = Vec::new();
+    compare_keys(&recorded, &ours, "LanguageProfileResource", &mut problems);
+    assert_eq!(
+        problems,
+        ["LanguageProfileResource.languages[1].name: recorded number but ours string"]
+    );
+}
+
+#[test]
+fn compare_keys_rejects_a_missing_key_in_a_later_items_nested_array() {
+    // The second top-level item is a group: its nested items only appear
+    // in the second sample item, so checking later items against the
+    // first sample item alone would never reach them.
+    let recorded = json!({
+        "items": [
+            {"id": 3, "quality": {"id": 3}, "items": []},
+            {
+                "id": 1000,
+                "quality": null,
+                "items": [
+                    {"id": 3, "quality": {"id": 3}, "items": []},
+                    {"id": 15, "items": []}
+                ]
+            }
+        ]
+    });
+    let ours = json!({
+        "items": [
+            {"id": 0, "quality": {"id": 0}, "items": []},
+            {
+                "id": 1000,
+                "quality": null,
+                "items": [{"id": 3, "quality": {"id": 3}, "items": []}]
+            }
+        ]
+    });
+    let mut problems = Vec::new();
+    compare_keys(&recorded, &ours, "QualityProfileResource", &mut problems);
+    assert_eq!(
+        problems,
+        ["QualityProfileResource.items[1].items[1].quality: in ours but not recorded"]
+    );
 }

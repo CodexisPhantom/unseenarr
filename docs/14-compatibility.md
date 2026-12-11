@@ -320,7 +320,16 @@ Notes:
   `EpisodeResource.series`, `QueueResource.series`, `QueueResource.episode`,
   and `QualityProfileQualityItemResource.quality` allowed as `null` when
   absent). Quality ids translate bidirectionally across the four differing TV
-  qualities listed in [07-release-scoring.md](07-release-scoring.md).
+  qualities listed in [07-release-scoring.md](07-release-scoring.md). The
+  contract inventory is `COMPAT_ENDPOINTS` in `arr-compat::sonarr` (with the
+  ICS feed inventoried in `FEED_ENDPOINTS`, which has no JSON fixture):
+  every implemented route above has a row and, where it answers JSON, a
+  fixture under `fixtures/sonarr` (shaped from the pinned schema until
+  `scripts/record_sonarr.py` records a real Sonarr of the pinned version),
+  and the one `501` row (`POST /command`) is inventoried as
+  `UNIMPLEMENTED_ENDPOINTS` and pinned as `501` by the API tests (#96,
+  [12-testing.md](12-testing.md)). `GET /queue` was that second `501` row
+  until #114 implemented it as a dashboard read.
 - Dashboard reads (#114, endpoint lists from Homarr's Sonarr integration
   and Homepage's `sonarr` widget) mirror the Radarr ones: `GET /health`
   and `/diskspace` from the database and the root folders in scope;

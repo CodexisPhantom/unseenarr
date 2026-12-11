@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use api::compat::CompatRouteEntry;
-use api::{AppState, router, sonarr_routes};
+use api::{AppState, router, sonarr_feed_routes, sonarr_routes};
 use arr_compat::sonarr::SONARR_VERSION;
 use arr_compat::sonarr::dto::{
     EpisodeResource, LanguageProfileResource, QualityProfileResource, ReleaseType,
@@ -478,6 +478,61 @@ fn sonarr_routes_declare_expected_permissions() {
     );
 }
 
+/// Every registered Sonarr compat route has an inventory row (and so a
+/// fixture, checked in `arr-compat`'s schema tests) and vice versa (#96):
+/// a new route without a row, or a row for a route that no longer exists,
+/// fails here. The docs/14 rows that are not implemented are inventoried
+/// separately and must stay unregistered.
+#[test]
+fn every_registered_sonarr_route_has_a_fixture_in_the_inventory() {
+    let registered: Vec<String> = sonarr_routes()
+        .entries()
+        .iter()
+        .chain(sonarr_feed_routes().entries().iter())
+        .map(|entry| format!("{} {}", entry.method, entry.path))
+        .collect();
+    let inventoried: Vec<String> = arr_compat::sonarr::COMPAT_ENDPOINTS
+        .iter()
+        .chain(arr_compat::sonarr::FEED_ENDPOINTS)
+        .map(|endpoint| format!("{} {}", endpoint.method, endpoint.path))
+        .collect();
+    assert_eq!(registered.len(), inventoried.len(), "route count differs");
+    for route in &registered {
+        assert!(
+            inventoried.contains(route),
+            "{route} is registered but has no fixture in COMPAT_ENDPOINTS"
+        );
+    }
+    for route in &inventoried {
+        assert!(
+            registered.contains(route),
+            "{route} is in COMPAT_ENDPOINTS but no such route is registered"
+        );
+    }
+    for endpoint in arr_compat::sonarr::UNIMPLEMENTED_ENDPOINTS {
+        let route = format!("{} {}", endpoint.method, endpoint.path);
+        assert!(
+            !registered.contains(&route),
+            "{route} is registered but inventoried as unimplemented"
+        );
+    }
+    // Each inventoried fixture file exists under fixtures/sonarr.
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sonarr");
+    for endpoint in arr_compat::sonarr::COMPAT_ENDPOINTS {
+        if endpoint.fixture.is_empty() {
+            continue;
+        }
+        let path = dir.join(endpoint.fixture);
+        assert!(
+            path.is_file(),
+            "{} {}: fixture {} is missing",
+            endpoint.method,
+            endpoint.path,
+            path.display()
+        );
+    }
+}
+
 #[tokio::test]
 async fn sonarr_requires_setup_before_owner_exists() {
     let app = App::uninitialized(None, None).await;
@@ -571,6 +626,64 @@ async fn unimplemented_sonarr_routes_return_501_and_log_one_warn() {
         "API key leaked into warn log: {:?}",
         warns[0].fields
     );
+}
+
+/// Every docs/14 Sonarr row marked "Not implemented (501, #79)" returns
+/// the logged 501 fallback after authentication (#96): both of Seerr's
+/// `POST /command` names (the download tracker's `GET /queue` row left
+/// the 501 table when #114 implemented it). The one-warn-per-request
+/// logging is pinned by `unimplemented_sonarr_routes_return_501_and_log_one_warn`
+/// above.
+#[tokio::test]
+async fn unimplemented_docs14_sonarr_rows_return_501() {
+    let app = App::new().await;
+    // The fallback is gated on authentication alone, as Seerr's tracker
+    // would hit it with its queue key.
+    let key = app
+        .create_key(&app.owner, &["queue:read", "search:run"])
+        .await;
+
+    let mut cases: Vec<(Method, String, Value)> = Vec::new();
+    for endpoint in arr_compat::sonarr::UNIMPLEMENTED_ENDPOINTS {
+        match endpoint.method {
+            "GET" => cases.push((
+                Method::GET,
+                format!("{}?includeEpisode=true", endpoint.path),
+                json!(null),
+            )),
+            "POST" => {
+                // Both command names Seerr sends to this route.
+                for name in ["RefreshMonitoredDownloads", "MissingEpisodeSearch"] {
+                    cases.push((
+                        Method::POST,
+                        endpoint.path.to_owned(),
+                        json!({ "name": name, "seriesId": 1 }),
+                    ));
+                }
+            }
+            other => panic!("unexpected unimplemented method {other}"),
+        }
+    }
+    assert_eq!(cases.len(), 2, "both command names");
+
+    for (method, uri, body) in cases {
+        let request = if method == Method::GET {
+            req(method.clone(), &uri)
+                .header("X-Api-Key", &key)
+                .body(Body::empty())
+                .unwrap()
+        } else {
+            json_req(method.clone(), &uri, &key, body)
+        };
+        let reply = app.send(request).await;
+        assert_eq!(reply.status, StatusCode::NOT_IMPLEMENTED, "{method} {uri}");
+        assert_eq!(reply.content_type, "application/json", "{method} {uri}");
+        assert_eq!(reply.body["message"], "Not implemented", "{method} {uri}");
+        assert_eq!(reply.body["method"], method.as_str(), "{method} {uri}");
+        // The echoed path is the request path without the query.
+        let expected_path = uri.split('?').next().unwrap();
+        assert_eq!(reply.body["path"], expected_path, "{method} {uri}");
+    }
 }
 
 #[tokio::test]
@@ -1021,6 +1134,221 @@ async fn seerr_sonarr_connection_test_sequence_passes() {
     let tag_dtos: Vec<TagResource> = serde_json::from_value(tags.body).unwrap();
     assert_eq!(tag_dtos.len(), 1);
     assert_eq!(tag_dtos[0].label, "seerr");
+}
+
+/// The exact request sequence Seerr drives against one Sonarr server
+/// entry (docs/14, "Sonarr endpoints (M8)"), in one test (#96):
+/// connection test, tag per requester, library scan, lookup, add,
+/// availability sync, re-monitor with its episode reads and monitor
+/// write, removal. The remaining tracker call (`POST /command`) is the
+/// documented 501 row and is pinned by
+/// `unimplemented_docs14_sonarr_rows_return_501`; `GET /queue` is a
+/// dashboard read since #114.
+#[tokio::test]
+async fn seerr_sonarr_request_sequence_lookup_add_sync_update_delete() {
+    let server = MockServer::start().await;
+    mount_tmdb_show(&server).await;
+    let app = App::with_tmdb_url(server.uri()).await;
+    app.configure_tmdb_key().await;
+    let tv_dir = tempfile::tempdir().unwrap();
+    let root_path = tv_dir.path().to_string_lossy().into_owned();
+    db::root_folders::create(&app.state.db, root_path.clone())
+        .await
+        .unwrap();
+    let profile = db::profiles::list(&app.state.db)
+        .await
+        .unwrap()
+        .first()
+        .expect("seeded profile")
+        .id;
+    let key = app
+        .create_key(
+            &app.owner,
+            &[
+                "settings:read",
+                "profiles:read",
+                "library:read",
+                "library:add",
+                "library:edit",
+                "library:delete",
+            ],
+        )
+        .await;
+    let get = |uri: &str| {
+        req(Method::GET, uri)
+            .header("X-Api-Key", &key)
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    // 1. Seerr's connection test: status, quality profiles, root folders,
+    //    the language-profile stub it tolerates, and the requester tag.
+    let status = app.send(get("/sonarr/api/v3/system/status")).await;
+    assert_eq!(status.status, StatusCode::OK, "{}", status.body);
+    assert_eq!(status.body["appName"], "Sonarr");
+    assert_eq!(status.body["version"], SONARR_VERSION);
+    let profiles = app.send(get("/sonarr/api/v3/qualityProfile")).await;
+    assert_eq!(profiles.status, StatusCode::OK, "{}", profiles.body);
+    assert!(
+        profiles
+            .body
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == profile),
+        "{}",
+        profiles.body
+    );
+    let folders = app.send(get("/sonarr/api/v3/rootfolder")).await;
+    assert_eq!(folders.status, StatusCode::OK, "{}", folders.body);
+    assert!(
+        folders
+            .body
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == root_path),
+        "{}",
+        folders.body
+    );
+    let languages = app.send(get("/sonarr/api/v3/languageprofile")).await;
+    assert_eq!(languages.status, StatusCode::OK, "{}", languages.body);
+    assert_eq!(languages.body, json!([]));
+    let tag = app
+        .send(json_req(
+            Method::POST,
+            "/sonarr/api/v3/tag",
+            &key,
+            json!({ "label": "seerr" }),
+        ))
+        .await;
+    assert_eq!(tag.status, StatusCode::CREATED, "{}", tag.body);
+
+    // 2. Library scan before the request: the series is not there yet.
+    let scan = app.send(get("/sonarr/api/v3/series")).await;
+    assert_eq!(scan.status, StatusCode::OK, "{}", scan.body);
+    assert_eq!(scan.body, json!([]));
+
+    // 3. Lookup before every add: TVDB data without a library id.
+    let lookup = app
+        .send(get("/sonarr/api/v3/series/lookup?term=tvdb:2001"))
+        .await;
+    assert_eq!(lookup.status, StatusCode::OK, "{}", lookup.body);
+    let looked_up = &lookup.body.as_array().unwrap()[0];
+    assert_eq!(looked_up["id"], 0, "{looked_up}");
+    assert_eq!(looked_up["tvdbId"], 2001);
+    assert_eq!(looked_up["tmdbId"], 1001);
+
+    // 4. Seerr posts the lookup resource back as the add body, with its
+    //    server's profile and root folder filled in, the requested
+    //    seasons monitored, and the requester tag attached.
+    let mut add_body = looked_up.clone();
+    add_body["qualityProfileId"] = json!(profile);
+    add_body["rootFolderPath"] = json!(root_path);
+    add_body["monitored"] = json!(true);
+    add_body["monitorNewItems"] = json!("all");
+    add_body["tags"] = json!([tag.body["id"]]);
+    for season in add_body["seasons"].as_array_mut().unwrap() {
+        season["monitored"] = json!(season["seasonNumber"] == 1);
+    }
+    add_body["addOptions"] = json!({ "searchForMissingEpisodes": false });
+    let created = app
+        .send(json_req(
+            Method::POST,
+            "/sonarr/api/v3/series",
+            &key,
+            add_body,
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let show_id = created.body["id"].as_i64().unwrap();
+    assert!(show_id > 0);
+    assert_eq!(created.body["tvdbId"], 2001);
+
+    // 5. Availability sync reads the series by its compat id, and the
+    //    library scan by TVDB id finds the same series.
+    let fetched = app
+        .send(get(&format!("/sonarr/api/v3/series/{show_id}")))
+        .await;
+    assert_eq!(fetched.status, StatusCode::OK, "{}", fetched.body);
+    assert_eq!(fetched.body["id"], show_id);
+    assert_eq!(fetched.body["tmdbId"], 1001);
+    assert!(fetched.body["monitored"].as_bool().unwrap());
+    let scanned = app.send(get("/sonarr/api/v3/series?tvdbId=2001")).await;
+    assert_eq!(scanned.status, StatusCode::OK, "{}", scanned.body);
+    assert_eq!(scanned.body.as_array().unwrap().len(), 1);
+    assert_eq!(scanned.body[0]["id"], show_id);
+
+    // 6. Seerr re-monitors with `PUT /series` carrying the whole resource
+    //    (only `monitored` and the season list changed), then reads the
+    //    episodes and re-monitors one directly.
+    let mut put_body = fetched.body.clone();
+    put_body["monitored"] = json!(false);
+    put_body["seasons"] = json!([
+        { "seasonNumber": 1, "monitored": false },
+        { "seasonNumber": 2, "monitored": true },
+    ]);
+    let updated = app
+        .send(json_req(
+            Method::PUT,
+            "/sonarr/api/v3/series",
+            &key,
+            put_body,
+        ))
+        .await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.body);
+    assert_eq!(updated.body["monitored"], false);
+    let episodes = app
+        .send(get(&format!("/sonarr/api/v3/episode?seriesId={show_id}")))
+        .await;
+    assert_eq!(episodes.status, StatusCode::OK, "{}", episodes.body);
+    let episode_rows = episodes.body.as_array().unwrap();
+    assert!(!episode_rows.is_empty(), "{}", episodes.body);
+    assert!(episode_rows.iter().all(|e| e["seriesId"] == show_id));
+    let season_one: Vec<i64> = episode_rows
+        .iter()
+        .filter(|e| e["seasonNumber"] == 1)
+        .map(|e| e["id"].as_i64().unwrap())
+        .collect();
+    assert!(!season_one.is_empty(), "{}", episodes.body);
+    assert!(
+        episode_rows
+            .iter()
+            .filter(|e| e["seasonNumber"] == 1)
+            .all(|e| e["monitored"] == false),
+        "{}",
+        episodes.body
+    );
+    let monitored = app
+        .send(json_req(
+            Method::PUT,
+            "/sonarr/api/v3/episode/monitor",
+            &key,
+            json!({ "episodeIds": season_one, "monitored": true }),
+        ))
+        .await;
+    assert_eq!(monitored.status, StatusCode::OK, "{}", monitored.body);
+
+    // 7. Seerr removes the series; a later sync read is a 404.
+    let removed = app
+        .send(
+            req(
+                Method::DELETE,
+                &format!(
+                    "/sonarr/api/v3/series/{show_id}?deleteFiles=false&addImportExclusion=false"
+                ),
+            )
+            .header("X-Api-Key", &key)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.body);
+    let gone = app
+        .send(get(&format!("/sonarr/api/v3/series/{show_id}")))
+        .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND, "{}", gone.body);
+    assert_eq!(gone.body["message"], "NotFound");
 }
 
 async fn add_show(app: &App, root_folder_id: i32, tvdb_id: i32, title: &str) -> i32 {
