@@ -161,7 +161,9 @@ Action names are `area.verb`: `auth.sign_in`, `auth.sign_in_failed`,
 `request.fulfilled`, `request.failed`, `request.expired` (design, ADR 0013;
 the expiry task's actor is the system). A failed sign-in names
 the email that was tried and no user. The address is the peer of the
-connection; `UNSEENARR_TRUSTED_PROXIES` is not read yet. Nothing in the app
+connection, or, when that peer is in `UNSEENARR_TRUSTED_PROXIES`, the
+rightmost untrusted entry of its `X-Forwarded-For` header (the same
+resolution the sign-in rate limiter above uses). Nothing in the app
 updates or deletes a row; retention is still open (docs/04).
 
 Note: the compat API accepts `?apikey=` because Seerr sends it that way. Keys
