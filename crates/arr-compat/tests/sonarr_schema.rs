@@ -22,11 +22,13 @@ use unseenarr_core::quality::Quality as CoreQuality;
 
 /// `Schema.property` pairs that may be `null` although the schema says they
 /// cannot: an object that stands for "nothing here" (docs/14).
-const NULL_OBJECTS: [&str; 5] = [
+const NULL_OBJECTS: [&str; 7] = [
     "EpisodeResource.episodeFile",
     "EpisodeResource.series",
     "QueueResource.series",
     "QueueResource.episode",
+    "HistoryResource.episode",
+    "HistoryResource.series",
     "QualityProfileQualityItemResource.quality",
 ];
 
@@ -290,6 +292,8 @@ fn every_enum_has_the_names_of_the_schema() {
         DatabaseType,
         AuthenticationType,
         UpdateMechanism,
+        HealthCheckResult,
+        EpisodeHistoryEventType,
     );
 }
 
@@ -645,6 +649,68 @@ fn the_queue_has_every_field() {
         "QueueResourcePagingResource",
         &QueueResourcePagingResource::default(),
     );
+}
+
+#[test]
+fn dashboard_and_history_resources_have_every_field() {
+    let health = health(&HealthView {
+        id: 1,
+        source: Some("RootFolder".to_owned()),
+        kind: HealthCheckResult::Warning,
+        message: Some("/tv is not accessible".to_owned()),
+        wiki_url: None,
+    });
+    assert_valid("HealthResource", &health);
+    assert_valid("HealthResource", &HealthResource::default());
+    let disk = disk_space(&DiskSpaceView {
+        id: 1,
+        path: "/tv".to_owned(),
+        label: "/tv".to_owned(),
+        free_space: 1_000,
+        total_space: 2_000,
+    });
+    assert_valid("DiskSpaceResource", &disk);
+    assert_valid("DiskSpaceResource", &DiskSpaceResource::default());
+    let row = history_item(&HistoryView {
+        id: 5,
+        episode_id: 101,
+        series_id: 7,
+        source_title: Some("The.Expanse.S01E01-GRP".to_owned()),
+        quality_id: CoreQuality::Remux1080p.id(),
+        date: "2026-11-25T08:00:00Z".to_owned(),
+        download_id: Some("ABCDEF".to_owned()),
+        event_type: EpisodeHistoryEventType::Grabbed,
+        data: Some(map::history_data(&json!({ "releaseTitle": "The.Expanse.S01E01-GRP" })).unwrap()),
+        episode: Some(episode_view()),
+        series: Some(show_view()),
+    });
+    assert_valid("HistoryResource", &row);
+    assert_valid(
+        "HistoryResource",
+        &history_item(&HistoryView {
+            date: "2026-11-25T08:00:00Z".to_owned(),
+            ..HistoryView::default()
+        }),
+    );
+    assert_valid(
+        "HistoryResourcePagingResource",
+        &page(vec![row], 1, 10, 1, "date", SortDirection::Descending),
+    );
+    assert_valid(
+        "HistoryResourcePagingResource",
+        &HistoryResourcePagingResource::default(),
+    );
+    let status = queue_status(&QueueStatusView {
+        total_count: 3,
+        count: 2,
+        unknown_count: 1,
+        errors: true,
+        warnings: false,
+        unknown_errors: false,
+        unknown_warnings: true,
+    });
+    assert_valid("QueueStatusResource", &status);
+    assert_valid("QueueStatusResource", &QueueStatusResource::default());
 }
 
 #[test]

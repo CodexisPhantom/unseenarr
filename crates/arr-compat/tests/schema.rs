@@ -21,10 +21,11 @@ use unseenarr_core::profile::Item;
 
 /// `Schema.property` pairs that may be `null` although the schema says they
 /// cannot: an object that stands for "nothing here" (docs/14).
-const NULL_OBJECTS: [&str; 7] = [
+const NULL_OBJECTS: [&str; 8] = [
     "MovieResource.movieFile",
     "MovieResource.collection",
     "QueueResource.movie",
+    "HistoryResource.movie",
     "QualityProfileQualityItemResource.quality",
     "IndexerResource.message",
     "DownloadClientResource.message",
@@ -306,6 +307,8 @@ fn every_enum_has_the_names_of_the_schema() {
         UpdateMechanism,
         PrivacyLevel,
         ProviderMessageType,
+        HealthCheckResult,
+        MovieHistoryEventType,
     );
 }
 
@@ -589,6 +592,64 @@ fn the_queue_has_every_field() {
         "QueueResourcePagingResource",
         &QueueResourcePagingResource::default(),
     );
+}
+
+#[test]
+fn dashboard_and_history_resources_have_every_field() {
+    let health = health(&HealthView {
+        id: 1,
+        source: Some("RootFolder".to_owned()),
+        kind: HealthCheckResult::Warning,
+        message: Some("/movies is not accessible".to_owned()),
+        wiki_url: None,
+    });
+    assert_valid("HealthResource", &health);
+    assert_valid("HealthResource", &HealthResource::default());
+    let disk = disk_space(&DiskSpaceView {
+        id: 1,
+        path: "/movies".to_owned(),
+        label: "/movies".to_owned(),
+        free_space: 1_000,
+        total_space: 2_000,
+    });
+    assert_valid("DiskSpaceResource", &disk);
+    assert_valid("DiskSpaceResource", &DiskSpaceResource::default());
+    let row = history_item(
+        &HistoryView {
+            id: 5,
+            movie_id: 7,
+            source_title: Some("The.Matrix.1999-GRP".to_owned()),
+            quality_id: 7,
+            date: "2026-11-25T08:00:00Z".to_owned(),
+            download_id: Some("ABCDEF".to_owned()),
+            event_type: MovieHistoryEventType::Grabbed,
+            data: Some(map::history_data(&json!({ "releaseTitle": "The.Matrix.1999-GRP" })).unwrap()),
+            movie: Some(view()),
+        },
+        "2026-11-25",
+    );
+    assert_valid("HistoryResource", &row);
+    let bare = history_item(&HistoryView::default(), "2026-11-25");
+    assert_valid("HistoryResource", &bare);
+    assert_valid(
+        "HistoryResourcePagingResource",
+        &page(vec![row], 1, 10, 1, "date", SortDirection::Descending),
+    );
+    assert_valid(
+        "HistoryResourcePagingResource",
+        &HistoryResourcePagingResource::default(),
+    );
+    let status = queue_status(&QueueStatusView {
+        total_count: 3,
+        count: 2,
+        unknown_count: 1,
+        errors: true,
+        warnings: false,
+        unknown_errors: false,
+        unknown_warnings: true,
+    });
+    assert_valid("QueueStatusResource", &status);
+    assert_valid("QueueStatusResource", &QueueStatusResource::default());
 }
 
 #[test]

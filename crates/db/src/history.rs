@@ -93,12 +93,30 @@ pub async fn imported(
         .await
 }
 
-/// Narrows a history listing. Every set field must match; `None` does not
-/// narrow.
+/// Which library a history listing is about. Movie rows carry a
+/// `movie_id`; show rows never do (a deleted movie's rows lose theirs to
+/// the foreign key and then read as show rows here, which the compat
+/// handlers name in their defaults).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    #[default]
+    All,
+    Movies,
+    Shows,
+}
+
+/// Narrows a history listing. Every set field must match; `None` (and an
+/// empty list) does not narrow.
 #[derive(Debug, Default, Clone)]
 pub struct Filter {
     pub movie_id: Option<i32>,
+    /// Rows of these movies (the compat `movieIds` list).
+    pub movie_ids: Vec<i32>,
     pub event: Option<String>,
+    /// Rows of these events (the compat `eventType` list, already mapped
+    /// to the stored event names).
+    pub events: Vec<String>,
+    pub kind: Kind,
 }
 
 impl Filter {
@@ -106,9 +124,20 @@ impl Filter {
         if let Some(movie_id) = self.movie_id {
             query = query.filter(history::Column::MovieId.eq(movie_id));
         }
+        if !self.movie_ids.is_empty() {
+            query = query.filter(history::Column::MovieId.is_in(self.movie_ids.iter().copied()));
+        }
         if let Some(event) = &self.event {
             query = query.filter(history::Column::Event.eq(event.as_str()));
         }
+        if !self.events.is_empty() {
+            query = query.filter(history::Column::Event.is_in(self.events.iter().map(String::as_str)));
+        }
+        query = match self.kind {
+            Kind::All => query,
+            Kind::Movies => query.filter(history::Column::MovieId.is_not_null()),
+            Kind::Shows => query.filter(history::Column::MovieId.is_null()),
+        };
         query
     }
 }
@@ -152,7 +181,12 @@ pub async fn list_page(
     };
 
     let mut query = filter.apply(history::Entity::find());
-    if let Some(movie_ids) = &allowed_movie_ids {
+    // Show rows have no movie to scope by folder; a caller listing only
+    // shows filters by show itself (the Sonarr compat handler), so the
+    // folder restriction applies to movie and mixed listings only.
+    if filter.kind != Kind::Shows
+        && let Some(movie_ids) = &allowed_movie_ids
+    {
         if movie_ids.is_empty() {
             return Ok((Vec::new(), 0));
         }
@@ -398,6 +432,7 @@ mod tests {
         let both = Filter {
             movie_id: Some(second),
             event: Some("failed".into()),
+            ..Default::default()
         };
         assert_eq!(list_page(&db, &both, None, 1, 50).await.unwrap().1, 0);
 
@@ -450,5 +485,30 @@ mod tests {
                 .1,
             0
         );
+
+        // Kind and list filters (the compat history listings): show rows
+        // are not folder-scoped by movie, and the event list narrows.
+        let shows = Filter {
+            kind: Kind::Shows,
+            ..Default::default()
+        };
+        let (rows, total) = list_page(&db, &shows, Some(&allowed), 1, 50)
+            .await
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].entry.event, "failed");
+        let movies = Filter {
+            kind: Kind::Movies,
+            events: vec!["grabbed".into()],
+            ..Default::default()
+        };
+        assert_eq!(list_page(&db, &movies, None, 1, 50).await.unwrap().1, 2);
+        let by_ids = Filter {
+            movie_ids: vec![second],
+            ..Default::default()
+        };
+        let (rows, total) = list_page(&db, &by_ids, None, 1, 50).await.unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].entry.movie_id, Some(second));
     }
 }
