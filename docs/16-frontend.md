@@ -77,7 +77,10 @@ src/routes/
   `fetch` directly.
 - Errors are problem details ([05-api.md](05-api.md)); a helper turns `code`
   into a message or a form error.
-- A 401 response sends the user to `/login`.
+- A 401 response sends the user to `/login`. The API client middleware does
+  this for every request, including mid-session, with the current page as
+  `redirectTo`; the login and setup pages are exempt so the `/me` probe on
+  the login page cannot loop.
 
 - Server data is read and cached with TanStack Query
   (`@tanstack/svelte-query` 6, which uses runes: `createQuery(() => ({ ... }))`
@@ -94,7 +97,7 @@ targets (`1.7.6`), pointed at `/api/auth`. Used for sign-in and sign-out only.
 - Shared state lives in `*.svelte.ts` modules that export a class or object
   using `$state` and `$derived`.
 - `session.svelte.ts`: user, roles, permissions from `/me`.
-- `events.svelte.ts`: one `EventSource` on `/api/v1/events`, opened in the
+- `events.svelte.ts`: one `EventSource` on the base-prefixed `/api/v1/events`, opened in the
   `(app)` layout, closed on logout. Handlers invalidate or patch the
   matching queries. A reconnect invalidates everything.
 - Runes modules hold client state only (session, UI state). Server data
@@ -162,4 +165,4 @@ are in use since the health page.
   dirty state without own code. `Field` for layout outside validated forms.
 - Data fetching: TanStack Query. Caching, request deduplication and
   invalidation from SSE events would otherwise be written by hand.
-- Sub-path hosting: supported. The runtime base path is read from the injected `<meta name="unseenarr-base">`; the server rewrites index.html asset URLs and the SvelteKit base literal at serve time; the API client and auth client prefix their requests; OpenAPI paths stay unprefixed.
+- Sub-path hosting: supported. The runtime base path is read from the injected `<meta name="unseenarr-base">`; the server rewrites index.html asset URLs and the SvelteKit base literal at serve time; the API client, the auth client and the events client prefix their requests; OpenAPI paths stay unprefixed.
