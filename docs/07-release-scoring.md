@@ -87,6 +87,13 @@ guide map form (`{"value": 1080}`), and serialize in the list form.
   guide data uses look-ahead and look-behind. A pattern matches
   case-insensitively and unanchored; an empty pattern matches nothing, and a
   pattern that does not compile does not match and does not panic.
+- Validation rejects a condition whose type is not in that list (the 422
+  field names the specification index), because the matcher would silently
+  never match it, negated or not. The TV release-type condition joins the
+  list when TV formats land. Validation also rejects an empty regex pattern
+  and size or year ranges that admit no release: size needs the maximum
+  above the minimum (the lower bound is exclusive), and year needs the
+  maximum at least the minimum and above 0.
 - The total score of a release for a profile is the sum of the scores of the
   matching formats.
 - Formats with `includeWhenRenaming` appear in the `{Custom Formats}` naming
