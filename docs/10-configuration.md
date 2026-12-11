@@ -82,6 +82,7 @@ Settings. A missing row means the default below.
 | `tasks.metadata_refresh_interval_hours` | `24` | `settings:manage` |
 | `tasks.backup_interval_hours` | `24` | `settings:manage` |
 | `auth.session_days` | `30` | `settings:manage` |
+| `auth.require_two_factor` | `off` (`off`, `owners`, `all`) | `settings:manage` |
 | `subtitles.default_profile_id` | none | `subtitles:manage` |
 | `subtitles.minimum_score` | `60` | `settings:manage` |
 | `subtitles.exclude_machine_translated` | `true` | `settings:manage` |
@@ -118,6 +119,15 @@ value does not override.
   can show them as read-only.
 - Only settings, not tables: indexers, clients, profiles and the rest cannot
   be declared in the environment.
+
+`auth.require_two_factor` decides who must have a second factor (an
+authenticator app or a passkey) before the API answers: nobody (`off`, the
+default), every Owner (`owners`), or every user (`all`). It is read on every
+request, so a change applies at once, and the environment variable
+`UNSEENARR_SETTING_AUTH_REQUIRE_TWO_FACTOR` overrides the table like every
+other setting. The refusal, the routes that stay open while it applies, and
+the recovery paths are in [11-security.md](11-security.md), "Two-factor
+authentication and passkeys".
 
 ## Decisions (2026-11-15)
 

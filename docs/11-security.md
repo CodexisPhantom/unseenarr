@@ -70,6 +70,71 @@ length of 10. Both are set in the auth issue in M1 (#30), before the first
 user exists, because the hasher cannot be changed later without resetting
 every password.
 
+## Two-factor authentication and passkeys
+
+Handled by the auth library's two-factor and passkey plugins (ADR 0006),
+with the account security page in the settings area of the UI.
+
+- TOTP: a user enrols an authenticator app with their password, verifies a
+  code, and is then challenged after the password at every sign-in.
+- Recovery codes: enrolment generates 10 backup codes. The UI shows them
+  once, after the first verification; each code works once at the sign-in
+  challenge ("Use a recovery code instead"). They are the way back when the
+  authenticator is lost.
+- Passkeys: a user registers a passkey and can sign in with it instead of
+  the password on the sign-in page. The relying party is derived from
+  `UNSEENARR_BASE_URL`: the RP ID is its host and the allowed origin is its
+  scheme, host and port. A sub-path in the base URL never reaches either, so
+  passkeys registered at the root keep working under a prefix and the other
+  way round. Without a base URL the library takes the RP ID from the request
+  host.
+- Enforcement: `auth.require_two_factor` (`off` by default, `owners`, or
+  `all`; docs/10) makes the setting part of the gate for `/api/v1`. A covered
+  user with no second factor — neither an enrolled authenticator nor a
+  passkey — gets 403 `two_factor_required` on every route except
+  `GET /api/v1/me`, which reports `twoFactorRequired`. The UI sends such a
+  user to the account security page. The library's enrolment routes under
+  `/api/auth` are a separate mount and stay open, so enrolment and a recovery
+  code remain reachable. API-key callers are exempt: a key is a machine
+  credential with scoped permissions, and companion tools cannot enrol.
+  Turning enforcement on locks nobody out of sign-in; it only refuses the
+  API until the second factor exists.
+
+Measured in the integration tests (`crates/api/tests/auth.rs`, #325): TOTP
+enrolment challenges the next password sign-in, a recovery code finishes it
+once and is then refused, passkey registration options carry the base URL
+host as RP ID under a sub-path, enforcement blocks `/api/v1` until enrolment
+(or a passkey) satisfies it, and the Owner reset below clears the
+enrolment. A passkey sign-in ceremony itself needs a browser authenticator
+and is not covered there; the server side it talks to (option generation
+with the right RP ID and origin) is.
+
+### Locked out: the way back in
+
+In order:
+
+1. A recovery code at the sign-in challenge (above).
+2. Owner-assisted reset: an Owner calls
+   `POST /api/v1/users/{id}/two-factor-reset` (Users page, "Reset 2FA"; the
+   Owner role only, recorded as `user.two_factor_reset`). It deletes the
+   enrolment and its recovery codes and ends the user's sessions. Passkeys
+   stay. The user then signs in with the password alone and enrols again.
+   This needs an Owner who can sign in — for a locked-out Owner, another
+   Owner.
+3. The sole Owner with neither factor nor recovery code has no web path.
+   The operator path, with the server stopped and a backup of the database
+   at hand, is to clear the enrolment in SQLite and re-enrol after sign-in:
+
+   ```
+   sqlite3 unseenarr.db "DELETE FROM twoFactor WHERE userId =
+   (SELECT id FROM \"user\" WHERE email = 'owner@example.com');
+   UPDATE \"user\" SET twoFactorEnabled = 0
+   WHERE email = 'owner@example.com';"
+   ```
+
+   Sessions issued before stay issued; revoke them from the users API (a
+   password change ends them) if needed.
+
 ## CSRF
 
 - Auth endpoints: the library's origin check. Measured on the spike server
@@ -142,7 +207,8 @@ Append-only table `audit_log`. Read with `system:audit` at
 `GET /api/v1/audit-log` and on a page in the system section.
 
 Recorded: sign-in and failed sign-in, sign-out, setup, ownership transfer;
-create, change, disable and delete of users; role and direct-grant changes;
+create, change, disable and delete of users, and every two-factor reset of a
+user; role and direct-grant changes;
 API key creation and revocation; settings changes; create, change and delete
 of indexers, download clients, import sources, root folders, quality
 profiles and custom formats; movie deletion with files; backup and restore;
@@ -157,7 +223,7 @@ Secret values are never written, only the fact that a secret changed.
 
 Action names are `area.verb`: `auth.sign_in`, `auth.sign_in_failed`,
 `auth.sign_out`, `setup.completed`, `user.created`, `user.updated`,
-`user.deleted`, `user.permissions_changed`, `owner.transferred`, `role.created`, `role.updated`,
+`user.deleted`, `user.two_factor_reset`, `user.permissions_changed`, `owner.transferred`, `role.created`, `role.updated`,
 `role.deleted`, `quality_profile.created`, `quality_profile.updated`,
 `quality_profile.deleted`, `root_folder.created`, `root_folder.deleted`,
 `setting.updated`, `api_key.created`, `api_key.revoked`,

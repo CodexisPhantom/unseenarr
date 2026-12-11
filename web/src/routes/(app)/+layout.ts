@@ -1,6 +1,7 @@
 import { error, redirect } from '@sveltejs/kit';
 import { resolve } from '$app/paths';
 import { api } from '#lib/api/client.js';
+import { needsTwoFactorSetup } from '#lib/auth-security.js';
 import { session } from '#lib/session.svelte.js';
 import type { LayoutLoad } from './$types';
 
@@ -17,4 +18,10 @@ export const load: LayoutLoad = async ({ url }) => {
 	}
 	if (!me) error(response.status, 'The current user could not be loaded.');
 	session.me = me;
+	// Enforcement (#325): an unenrolled user goes to the security section on
+	// the settings page, the one place that works while the API refuses the
+	// rest. Enrolment itself runs on the library's auth routes.
+	if (needsTwoFactorSetup(me.user) && url.pathname !== resolve('settings')) {
+		redirect(307, resolve('settings'));
+	}
 };

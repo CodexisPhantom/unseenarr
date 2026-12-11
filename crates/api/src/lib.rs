@@ -4,6 +4,7 @@ pub mod access;
 mod api_keys;
 pub mod audit;
 pub mod auth;
+mod auth_settings;
 pub mod backups;
 pub mod base_path;
 mod blocklist;
@@ -475,6 +476,7 @@ pub fn routes() -> ApiRouter {
             Permission::UsersManage,
             routes!(users::update_user, users::delete_user),
         )
+        .require(Permission::UsersManage, routes!(users::reset_two_factor))
         .require(
             Permission::UsersManage,
             routes!(users::set_user_permissions),
@@ -714,6 +716,11 @@ pub fn routes() -> ApiRouter {
         .require(
             Permission::SettingsManage,
             routes!(notifications::test_target),
+        )
+        .require(Permission::SettingsRead, routes!(auth_settings::get_auth))
+        .require(
+            Permission::SettingsManage,
+            routes!(auth_settings::update_auth),
         )
         .require(Permission::SettingsRead, routes!(proxy::get_settings))
         .require(

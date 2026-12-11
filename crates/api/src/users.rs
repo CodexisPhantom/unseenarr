@@ -43,6 +43,8 @@ pub struct User {
     disabled: bool,
     /// The user holds the Owner role.
     is_owner: bool,
+    /// An authenticator app is enrolled. Passkeys are not counted here.
+    two_factor_enabled: bool,
     /// Ordered by name.
     roles: Vec<MeRole>,
     /// Direct grants only; the effective set also has the roles' permissions.
@@ -71,6 +73,7 @@ impl From<UserDetail> for User {
         let role_scopes = detail.role_scopes;
         Self {
             is_owner,
+            two_factor_enabled: detail.user.two_factor_enabled.unwrap_or(false),
             id: detail.user.id,
             name: detail.user.name,
             email: detail.user.email,
@@ -778,6 +781,50 @@ pub async fn set_user_permissions(
                 )
                 .into_data(),
         );
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    Ok(Json(updated.into()))
+}
+
+/// Resets a user's authenticator enrolment, so a locked-out user signs in
+/// with the password alone and enrols again (#325). Owner-assisted only:
+/// the caller must hold the Owner role, whatever permissions they also have.
+/// The user's sessions end at once; their passkeys stay.
+#[utoipa::path(
+    post,
+    path = "/api/v1/users/{id}/two-factor-reset",
+    tag = "users",
+    params(("id" = String, Path, description = "User id")),
+    responses(
+        (status = 200, description = "The user after the reset", body = User),
+        (status = 403, description = "Only an Owner can reset two-factor authentication", body = Problem),
+        (status = 404, description = "No such user", body = Problem),
+    )
+)]
+pub async fn reset_two_factor(
+    caller: Require<UsersManage>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Path(id): Path<String>,
+) -> Result<Json<User>, Problem> {
+    if !caller.is_owner() {
+        return Err(Problem::refused(
+            "owner_only",
+            "Only an Owner can reset two-factor authentication",
+        ));
+    }
+    let target = load(&state, &id).await?;
+    may_modify(&caller, &target)?;
+    let had_two_factor = target.user.two_factor_enabled.unwrap_or(false);
+    db::users::reset_two_factor(&state.db, &id)
+        .await
+        .map_err(failed)?;
+    db::users::delete_sessions(&state.db, &id)
+        .await
+        .map_err(failed)?;
+    let updated = load(&state, &id).await?;
+    let event = Event::new("user.two_factor_reset")
+        .target("user", &id)
+        .data(json!({ "twoFactorEnabled": had_two_factor }));
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     Ok(Json(updated.into()))
 }

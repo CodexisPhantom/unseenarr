@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { formatBackupCodes, needsTwoFactorChallenge, totpSecretFromUri } from './auth-security.js';
+import {
+	formatBackupCodes,
+	needsTwoFactorChallenge,
+	needsTwoFactorSetup,
+	totpSecretFromUri
+} from './auth-security.js';
 
 describe('totpSecretFromUri', () => {
 	it('reads the setup key from an authenticator URI', () => {
@@ -17,6 +22,15 @@ describe('totpSecretFromUri', () => {
 describe('formatBackupCodes', () => {
 	it('puts one recovery code on each line', () => {
 		expect(formatBackupCodes(['ABC-123', 'DEF-456'])).toBe('ABC-123\nDEF-456');
+	});
+});
+
+describe('needsTwoFactorSetup', () => {
+	it('follows the two-factor requirement from /me', () => {
+		expect(needsTwoFactorSetup({ twoFactorRequired: true })).toBe(true);
+		expect(needsTwoFactorSetup({ twoFactorRequired: false })).toBe(false);
+		expect(needsTwoFactorSetup(null)).toBe(false);
+		expect(needsTwoFactorSetup(undefined)).toBe(false);
 	});
 });
 

@@ -1,10 +1,13 @@
 <script lang="ts">
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
+	import { api } from '#lib/api/client.js';
 	import { authClient } from '#lib/auth-client.js';
 	import { formatBackupCodes, totpSecretFromUri } from '#lib/auth-security.js';
+	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
+	import * as Select from '#lib/components/ui/select/index.js';
 	import { session } from '#lib/session.svelte.js';
 
 	let password = $state('');
@@ -23,6 +26,47 @@
 			if (!data) throw new Error(error?.message ?? 'Passkeys could not be loaded.');
 			return data;
 		}
+	}));
+
+	// Who must have a second factor (#325). Only loaded with `settings:read`;
+	// an unenrolled user who may not read it simply sees no policy block, and
+	// the enrolment above still works while the API refuses the rest.
+	const canReadSettings = $derived(session.can('settings:read'));
+	const canManageSettings = $derived(session.can('settings:manage'));
+	const authSettings = createQuery(() => ({
+		queryKey: ['auth-settings'],
+		enabled: canReadSettings,
+		queryFn: async () => {
+			const { data, error } = await api.GET('/api/v1/settings/auth');
+			if (!data) throw new Error(error?.detail ?? 'The auth settings could not be loaded.');
+			return data;
+		}
+	}));
+
+	let requireTwoFactor = $state('off');
+	let settingsFailure = $state('');
+	$effect(() => {
+		if (authSettings.data) requireTwoFactor = authSettings.data.requireTwoFactor;
+	});
+	const authSettingsDirty = $derived(
+		!!authSettings.data && requireTwoFactor !== authSettings.data.requireTwoFactor
+	);
+	const authSettingsOverridden = $derived(
+		authSettings.data?.overridden.includes('requireTwoFactor') ?? false
+	);
+	const saveAuthSettings = createMutation(() => ({
+		mutationFn: async () => {
+			const { error } = await api.PUT('/api/v1/settings/auth', {
+				body: { requireTwoFactor }
+			});
+			if (error) throw new Error(error.detail ?? error.title);
+		},
+		onSuccess: async () => {
+			settingsFailure = '';
+			await queryClient.invalidateQueries({ queryKey: ['auth-settings'] });
+			await session.load();
+		},
+		onError: (error) => (settingsFailure = error.message)
 	}));
 
 	const enableTwoFactor = createMutation(() => ({
@@ -65,7 +109,7 @@
 			if (session.me) {
 				session.me = {
 					...session.me,
-					user: { ...session.me.user, twoFactorEnabled: true }
+					user: { ...session.me.user, twoFactorEnabled: true, twoFactorRequired: false }
 				};
 			}
 		} catch {
@@ -135,6 +179,13 @@
 			Protect your account with an authenticator app or a passkey.
 		</p>
 	</div>
+
+	{#if session.me?.user.twoFactorRequired}
+		<p role="alert" class="text-sm text-destructive">
+			Two-factor authentication is required for your account. Set up an authenticator app or a
+			passkey to continue.
+		</p>
+	{/if}
 
 	<div class="grid gap-3 rounded-lg border p-4">
 		<div>
@@ -286,6 +337,62 @@
 			</ul>
 		{/if}
 	</div>
+
+	{#if authSettings.data}
+		{@const current = authSettings.data}
+		<div class="grid gap-3 rounded-lg border p-4">
+			<div>
+				<h3 class="font-medium">Required two-factor authentication</h3>
+				<p class="mt-1 text-sm text-muted-foreground">
+					Users with neither an authenticator app nor a passkey cannot use the app until they set
+					one up. API keys are not affected.
+				</p>
+			</div>
+			{#if authSettingsOverridden}
+				<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
+			{/if}
+			<form
+				class="grid gap-3"
+				onsubmit={(event) => {
+					event.preventDefault();
+					saveAuthSettings.mutate();
+				}}
+			>
+				<div class="grid gap-2">
+					<Label for="require-two-factor">Applies to</Label>
+					<Select.Root
+						type="single"
+						bind:value={requireTwoFactor}
+						disabled={!canManageSettings || authSettingsOverridden}
+					>
+						<Select.Trigger id="require-two-factor" class="w-56">
+							<Select.Value />
+						</Select.Trigger>
+						<Select.Content>
+							<Select.Item value="off" label="Off" />
+							<Select.Item value="owners" label="Owners" />
+							<Select.Item value="all" label="Everyone" />
+						</Select.Content>
+					</Select.Root>
+					{#if current.overridden.includes('requireTwoFactor')}
+						<p class="text-xs text-muted-foreground">
+							Set by <code>UNSEENARR_SETTING_AUTH_REQUIRE_TWO_FACTOR</code>. Change it there.
+						</p>
+					{/if}
+				</div>
+				{#if settingsFailure}
+					<p role="alert" class="text-sm text-destructive">{settingsFailure}</p>
+				{/if}
+				{#if canManageSettings}
+					<div>
+						<Button type="submit" disabled={!authSettingsDirty || saveAuthSettings.isPending}>
+							Save
+						</Button>
+					</div>
+				{/if}
+			</form>
+		</div>
+	{/if}
 
 	{#if failure && !setup}
 		<p role="alert" class="text-sm text-destructive">{failure}</p>

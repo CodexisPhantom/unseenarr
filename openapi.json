@@ -4740,8 +4740,8 @@
             }
           }
         },
-        "x-owner-only": true,
-        "x-permission": "authenticated"
+        "x-permission": "authenticated",
+        "x-owner-only": true
       }
     },
     "/api/v1/permissions": {
@@ -5969,6 +5969,98 @@
           },
           "404": {
             "description": "No such root folder or library",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      }
+    },
+    "/api/v1/settings/auth": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "The auth settings.",
+        "operationId": "get_auth",
+        "responses": {
+          "200": {
+            "description": "The settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:read"
+      },
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Changes the auth settings. Turning enforcement on does not lock anyone\nout: the sign-in enrolment routes and `GET /api/v1/me` stay reachable, so\nan unenrolled user can still set up a second factor (docs/11-security.md).",
+        "operationId": "update_auth",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuthSettingsPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The settings after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The environment sets this setting",
             "content": {
               "application/json": {
                 "schema": {
@@ -8581,6 +8673,59 @@
         },
         "x-permission": "users:manage"
       }
+    },
+    "/api/v1/users/{id}/two-factor-reset": {
+      "post": {
+        "tags": [
+          "users"
+        ],
+        "summary": "Resets a user's authenticator enrolment, so a locked-out user signs in\nwith the password alone and enrols again (#325). Owner-assisted only:\nthe caller must hold the Owner role, whatever permissions they also have.\nThe user's sessions end at once; their passkeys stay.",
+        "operationId": "reset_two_factor",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "User id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The user after the reset",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/User"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an Owner can reset two-factor authentication",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "users:manage"
+      }
     }
   },
   "components": {
@@ -8947,6 +9092,40 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "AuthSettings": {
+        "type": "object",
+        "description": "The auth settings.",
+        "required": [
+          "requireTwoFactor",
+          "overridden"
+        ],
+        "properties": {
+          "overridden": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Fields set by an environment variable (`UNSEENARR_SETTING_...`). They\nare read-only: a change is refused with 409 `setting_overridden`."
+          },
+          "requireTwoFactor": {
+            "type": "string",
+            "description": "`off`, `owners` or `all`: who must have a second factor."
+          }
+        }
+      },
+      "AuthSettingsPatch": {
+        "type": "object",
+        "description": "A field that is absent keeps the stored value.",
+        "properties": {
+          "requireTwoFactor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`off`, `owners` or `all`."
           }
         }
       },
@@ -10638,7 +10817,8 @@
         "required": [
           "id",
           "name",
-          "twoFactorEnabled"
+          "twoFactorEnabled",
+          "twoFactorRequired"
         ],
         "properties": {
           "email": {
@@ -10655,6 +10835,10 @@
           },
           "twoFactorEnabled": {
             "type": "boolean"
+          },
+          "twoFactorRequired": {
+            "type": "boolean",
+            "description": "The `auth.require_two_factor` setting covers this user and they have\nno second factor yet, so the API refuses everything except this\nroute and the enrolment routes (#325)."
           }
         }
       },
@@ -14242,6 +14426,7 @@
           "name",
           "disabled",
           "isOwner",
+          "twoFactorEnabled",
           "roles",
           "permissions",
           "scopedPermissions",
@@ -14290,6 +14475,10 @@
               "$ref": "#/components/schemas/ScopedPermission"
             },
             "description": "Direct grants with their library scopes, in catalog order."
+          },
+          "twoFactorEnabled": {
+            "type": "boolean",
+            "description": "An authenticator app is enrolled. Passkeys are not counted here."
           }
         }
       },

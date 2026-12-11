@@ -1449,6 +1449,28 @@ export interface paths {
         patch: operations["update_root_folder"];
         trace?: never;
     };
+    "/api/v1/settings/auth": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The auth settings. */
+        get: operations["get_auth"];
+        /**
+         * Changes the auth settings. Turning enforcement on does not lock anyone
+         *     out: the sign-in enrolment routes and `GET /api/v1/me` stay reachable, so
+         *     an unenrolled user can still set up a second factor (docs/11-security.md).
+         */
+        put: operations["update_auth"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/settings/backup": {
         parameters: {
             query?: never;
@@ -2026,6 +2048,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/users/{id}/two-factor-reset": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Resets a user's authenticator enrolment, so a locked-out user signs in
+         *     with the password alone and enrols again (#325). Owner-assisted only:
+         *     the caller must hold the Owner role, whatever permissions they also have.
+         *     The user's sessions end at once; their passkeys stay.
+         */
+        post: operations["reset_two_factor"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -2139,6 +2183,21 @@ export interface components {
             pageSize: number;
             /** Format: int64 */
             total: number;
+        };
+        /** @description The auth settings. */
+        AuthSettings: {
+            /**
+             * @description Fields set by an environment variable (`UNSEENARR_SETTING_...`). They
+             *     are read-only: a change is refused with 409 `setting_overridden`.
+             */
+            overridden: string[];
+            /** @description `off`, `owners` or `all`: who must have a second factor. */
+            requireTwoFactor: string;
+        };
+        /** @description A field that is absent keeps the stored value. */
+        AuthSettingsPatch: {
+            /** @description `off`, `owners` or `all`. */
+            requireTwoFactor?: string | null;
         };
         /** @description One backup file. */
         BackupInfo: {
@@ -2740,6 +2799,12 @@ export interface components {
             id: string;
             name: string;
             twoFactorEnabled: boolean;
+            /**
+             * @description The `auth.require_two_factor` setting covers this user and they have
+             *     no second factor yet, so the API refuses everything except this
+             *     route and the enrolment routes (#325).
+             */
+            twoFactorRequired: boolean;
         };
         /** @description A movie of the collection that is not in the library. */
         MissingMovie: {
@@ -4021,6 +4086,8 @@ export interface components {
             roles: components["schemas"]["MeRole"][];
             /** @description Direct grants with their library scopes, in catalog order. */
             scopedPermissions: components["schemas"]["ScopedPermission"][];
+            /** @description An authenticator app is enrolled. Passkeys are not counted here. */
+            twoFactorEnabled: boolean;
         };
         UserPatch: {
             /** @description Disabling signs the user out everywhere. */
@@ -8760,6 +8827,86 @@ export interface operations {
             };
         };
     };
+    get_auth: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuthSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_auth: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AuthSettingsPatch"];
+            };
+        };
+        responses: {
+            /** @description The settings after the change */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuthSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The environment sets this setting */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     get_backup_settings: {
         parameters: {
             query?: never;
@@ -10860,6 +11007,47 @@ export interface operations {
             };
             /** @description Validation failed */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    reset_two_factor: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description User id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The user after the reset */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["User"];
+                };
+            };
+            /** @description Only an Owner can reset two-factor authentication */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such user */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

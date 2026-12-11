@@ -73,6 +73,11 @@ pub struct MeUser {
     email: Option<String>,
     #[serde(rename = "twoFactorEnabled")]
     pub two_factor_enabled: bool,
+    /// The `auth.require_two_factor` setting covers this user and they have
+    /// no second factor yet, so the API refuses everything except this
+    /// route and the enrolment routes (#325).
+    #[serde(rename = "twoFactorRequired")]
+    pub two_factor_required: bool,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -119,12 +124,14 @@ pub async fn me(caller: Caller, State(state): State<AppState>) -> Result<Json<Me
             library_ids: scope.library_ids().map(|ids| ids.iter().copied().collect()),
         })
         .collect();
+    let two_factor_required = crate::auth_settings::required(&state, &caller).await?;
     Ok(Json(Me {
         user: MeUser {
             id: found.id,
             name: found.name,
             email: found.email,
             two_factor_enabled: found.two_factor_enabled.unwrap_or(false),
+            two_factor_required,
         },
         roles: roles
             .into_iter()
