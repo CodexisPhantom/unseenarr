@@ -426,6 +426,53 @@ async fn a_preview_writes_nothing() {
 }
 
 #[tokio::test]
+async fn a_run_skips_a_custom_format_with_an_unknown_specification() {
+    let (app, _tmdb) = app().await;
+    let radarr = MockServer::start().await;
+    let mut formats: Vec<Value> = serde_json::from_str(CUSTOM_FORMATS).unwrap();
+    formats.push(json!({
+        "id": 99,
+        "name": "Future Format",
+        "includeCustomFormatWhenRenaming": false,
+        "specifications": [{
+            "name": "Release Type",
+            "implementation": "ReleaseTypeSpecification",
+            "implementationName": "Release Type",
+            "negate": false,
+            "required": false,
+            "fields": [{ "order": 0, "name": "value", "value": 1, "type": "select" }]
+        }]
+    }));
+    Fake::new()
+        .with("customformat", json!(formats))
+        .mount(&radarr, 1)
+        .await;
+    let id = add_source(&app, "Main", &radarr, None).await;
+
+    let report = import(&app, id, "run").await;
+    let names: Vec<String> = db::custom_formats::list(&app.state.db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.name)
+        .collect();
+    assert!(names.iter().any(|name| name == "x265 (HD)"), "{report}");
+    assert!(
+        !names.iter().any(|name| name == "Future Format"),
+        "{report}"
+    );
+    assert_eq!(report["customFormats"]["skipped"], 1, "{report}");
+    assert!(
+        report["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note.as_str().unwrap().contains("Future Format")),
+        "{report}"
+    );
+}
+
+#[tokio::test]
 async fn the_target_quality_profile_of_a_source_is_used() {
     let (app, _tmdb) = app().await;
     let (status, profile) = app
