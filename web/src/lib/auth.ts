@@ -19,6 +19,30 @@ export function signInMessage(error: { code?: string; status: number }): string 
 }
 
 /**
+ * Where a 401 sends the user (docs/16-frontend.md, "API client").
+ * `currentUrl` may be absolute (`window.location.href`) or a path; `base` is
+ * the sub-path prefix stripped before the path becomes `redirectTo`.
+ * Returns null for other statuses, and on the login and setup pages, so the
+ * `/me` probe on the login page cannot loop.
+ */
+export function loginRedirectFor(status: number, currentUrl: string, base = ''): string | null {
+	if (status !== 401) return null;
+	let url: URL;
+	try {
+		url = new URL(currentUrl, 'http://unseenarr.invalid');
+	} catch {
+		return null;
+	}
+	const path =
+		base && (url.pathname === base || url.pathname.startsWith(`${base}/`))
+			? url.pathname.slice(base.length) || '/'
+			: url.pathname;
+	const route = path.length > 1 ? path.replace(/\/+$/, '') : path;
+	if (route === '/login' || route === '/setup') return null;
+	return `${base}/login?redirectTo=${encodeURIComponent(path + url.search)}`;
+}
+
+/**
  * `redirectTo` comes from the URL, so only a path of this app is allowed.
  * Anything else, and the sign-in and setup pages themselves, leads to `fallback`.
  */
