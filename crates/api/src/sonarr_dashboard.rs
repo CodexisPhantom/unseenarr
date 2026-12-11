@@ -421,7 +421,6 @@ async fn history(
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<HistoryResourcePagingResource>, CompatError> {
     let paging = paging(&params)?;
-    let ascending = paging.direction == Direction::Ascending;
     let mut events = Vec::new();
     for index in int_list(&params, "eventType")? {
         let kind = map::history_event_type_from_index(index).ok_or_else(|| {
@@ -449,47 +448,28 @@ async fn history(
     let include_series = flag(&params, "includeSeries");
     let include_episode = flag(&params, "includeEpisode");
     let allowed = allowed_folders_for_read(&state, &caller, Permission::QueueRead).await?;
-    let allowed_shows: Option<BTreeSet<i32>> = match &allowed {
-        None => None,
-        Some(folders) => Some(
-            db::shows::list(&state.db)
-                .await
-                .map_err(failed)?
-                .into_iter()
-                .filter(|show| folders.contains(&show.root_folder_id))
-                .map(|show| show.id)
-                .collect(),
-        ),
-    };
+    // Filtering (events, series and episode ids, the client's download
+    // id), the library scope, the order and the page itself all happen
+    // in the database, scoped by the resolved series; only this page is
+    // enriched below.
     let filter = db::history::Filter {
         events,
         kind: db::history::Kind::Shows,
+        ascending: paging.direction == Direction::Ascending,
+        client_download_id: download_id,
+        episode_id: episode_filter,
+        series_ids,
         ..Default::default()
     };
-    let fetch_all = ascending
-        || download_id.is_some()
-        || episode_filter.is_some()
-        || !series_ids.is_empty()
-        || allowed_shows.is_some();
-    let (rows, db_total) = if fetch_all {
-        let (_, total) = db::history::list_page(&state.db, &filter, None, 1, 1)
-            .await
-            .map_err(failed)?;
-        let (all, _) = db::history::list_page(&state.db, &filter, None, 1, total.max(1))
-            .await
-            .map_err(failed)?;
-        (all, total)
-    } else {
-        db::history::list_page(
-            &state.db,
-            &filter,
-            None,
-            u64::try_from(paging.page).unwrap_or(1),
-            u64::try_from(paging.page_size).unwrap_or(10),
-        )
-        .await
-        .map_err(failed)?
-    };
+    let (rows, db_total) = db::history::list_page(
+        &state.db,
+        &filter,
+        allowed.as_ref(),
+        u64::try_from(paging.page).unwrap_or(1),
+        u64::try_from(paging.page_size).unwrap_or(10),
+    )
+    .await
+    .map_err(failed)?;
 
     // Resolve ids from payloads and their downloads in batches.
     let mut payloads: Vec<serde_json::Value> = Vec::with_capacity(rows.len());
@@ -504,24 +484,31 @@ async fn history(
         payload_episode_ids.extend(payload_ints(&payload, "episodeIds"));
         payloads.push(payload);
     }
+    // Both per-download lookups are batched: one `IN` query for the
+    // download rows and one grouped lookup for their episodes, however
+    // many distinct downloads this page names.
     let mut client_ids: HashMap<i32, String> = HashMap::new();
     let mut download_shows: HashMap<i32, i32> = HashMap::new();
     let mut download_episodes: HashMap<i32, i32> = HashMap::new();
-    for id in &internal_ids {
-        if let Some(row) = db::downloads::find(&state.db, *id).await.map_err(failed)? {
-            if !row.client_download_id.is_empty() {
-                client_ids.insert(*id, row.client_download_id);
-            }
-            if let Some(show_id) = row.show_id {
-                download_shows.insert(*id, show_id);
-            }
+    let internal_ids: Vec<i32> = internal_ids.into_iter().collect();
+    for row in db::downloads::find_by_ids(&state.db, &internal_ids)
+        .await
+        .map_err(failed)?
+    {
+        if !row.client_download_id.is_empty() {
+            client_ids.insert(row.id, row.client_download_id);
         }
-        let episodes = db::shows::episodes_of_download(&state.db, *id)
-            .await
-            .map_err(failed)?;
-        if let Some(first) = episodes.first() {
-            download_episodes.insert(*id, first.id);
-            payload_episode_ids.insert(first.id);
+        if let Some(show_id) = row.show_id {
+            download_shows.insert(row.id, show_id);
+        }
+    }
+    for (id, episode_ids) in db::shows::episode_ids_of_downloads(&state.db, &internal_ids)
+        .await
+        .map_err(failed)?
+    {
+        if let Some(first) = episode_ids.first() {
+            download_episodes.insert(id, *first);
+            payload_episode_ids.insert(*first);
         }
     }
     let episode_models: HashMap<i32, StoredEpisode> = db::shows::episodes_by_ids(
@@ -570,31 +557,8 @@ async fn history(
             series: None,
         });
     }
-    if let Some(shows) = &allowed_shows {
-        views.retain(|view| shows.contains(&view.series_id));
-    }
-    if !series_ids.is_empty() {
-        views.retain(|view| series_ids.contains(&view.series_id));
-    }
-    if let Some(episode_id) = episode_filter {
-        views.retain(|view| view.episode_id == episode_id);
-    }
-    if let Some(wanted) = &download_id {
-        views.retain(|view| view.download_id.as_deref() == Some(wanted.as_str()));
-    }
-    if ascending {
-        views.reverse();
-    }
-    let total = if fetch_all {
-        i32::try_from(views.len()).unwrap_or(i32::MAX)
-    } else {
-        i32::try_from(db_total).unwrap_or(i32::MAX)
-    };
-    let mut page_views = if fetch_all {
-        page_slice(&views, paging.page, paging.page_size).to_vec()
-    } else {
-        views
-    };
+    let total = i32::try_from(db_total).unwrap_or(i32::MAX);
+    let mut page_views = views;
     if include_episode || include_series {
         let shows = scoped_shows(&state, &caller).await?;
         if include_episode {

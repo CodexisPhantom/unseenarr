@@ -319,19 +319,21 @@ fn payload_int(payload: &serde_json::Value, key: &str) -> Option<i32> {
         .and_then(|value| i32::try_from(value).ok())
 }
 
+/// The client download ids of the given internal downloads, in one
+/// batched query however many distinct ids the page names.
 async fn client_download_ids(
     state: &AppState,
     internal_ids: &BTreeSet<i32>,
 ) -> Result<HashMap<i32, String>, CompatError> {
-    let mut found = HashMap::new();
-    for id in internal_ids {
-        if let Some(row) = db::downloads::find(&state.db, *id).await.map_err(failed)?
-            && !row.client_download_id.is_empty()
-        {
-            found.insert(*id, row.client_download_id);
-        }
-    }
-    Ok(found)
+    let ids: Vec<i32> = internal_ids.iter().copied().collect();
+    let rows = db::downloads::find_by_ids(&state.db, &ids)
+        .await
+        .map_err(failed)?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| !row.client_download_id.is_empty())
+        .map(|row| (row.id, row.client_download_id))
+        .collect())
 }
 
 /// `GET /radarr/api/v3/history` (`queue:read`): one page of movie
@@ -344,7 +346,6 @@ async fn history(
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<HistoryResourcePagingResource>, CompatError> {
     let paging = paging(&params)?;
-    let ascending = paging.direction == Direction::Ascending;
     let mut events = Vec::new();
     for index in int_list(&params, "eventType")? {
         let kind = map::history_event_type_from_index(index).ok_or_else(|| {
@@ -364,37 +365,26 @@ async fn history(
         .map(str::to_owned);
     let include_movie = flag(&params, "includeMovie");
     let allowed = allowed_folders_for_read(&state, &caller, Permission::QueueRead).await?;
+    // Filtering (events, movie ids, the client's download id), the
+    // library scope, the order and the page itself all happen in the
+    // database; only this page is enriched below.
     let filter = db::history::Filter {
         movie_ids,
         events,
         kind: db::history::Kind::Movies,
+        ascending: paging.direction == Direction::Ascending,
+        client_download_id: download_id,
         ..Default::default()
     };
-    let fetch_all = ascending || download_id.is_some();
-    let (rows, total) = if fetch_all {
-        let (_, total) = db::history::list_page(&state.db, &filter, allowed.as_ref(), 1, 1)
-            .await
-            .map_err(failed)?;
-        let (all, _) =
-            db::history::list_page(&state.db, &filter, allowed.as_ref(), 1, total.max(1))
-                .await
-                .map_err(failed)?;
-        (all, total)
-    } else {
-        db::history::list_page(
-            &state.db,
-            &filter,
-            allowed.as_ref(),
-            u64::try_from(paging.page).unwrap_or(1),
-            u64::try_from(paging.page_size).unwrap_or(10),
-        )
-        .await
-        .map_err(failed)?
-    };
-
-    // Enrich every row of the (possibly whole) listing first; the
-    // downloadId filter and the ascending order apply to the enriched
-    // rows, then the page is sliced.
+    let (rows, db_total) = db::history::list_page(
+        &state.db,
+        &filter,
+        allowed.as_ref(),
+        u64::try_from(paging.page).unwrap_or(1),
+        u64::try_from(paging.page_size).unwrap_or(10),
+    )
+    .await
+    .map_err(failed)?;
     let mut payloads: Vec<serde_json::Value> = Vec::with_capacity(rows.len());
     let mut internal_ids = BTreeSet::new();
     for row in &rows {
@@ -411,9 +401,9 @@ async fn history(
             payload_int(payload, "downloadId").and_then(|id| client_ids.get(&id).cloned())
         })
     };
-    let mut views: Vec<HistoryView> = Vec::with_capacity(rows.len());
+    let mut page_views: Vec<HistoryView> = Vec::with_capacity(rows.len());
     for (row, payload) in rows.iter().zip(payloads.iter()) {
-        views.push(HistoryView {
+        page_views.push(HistoryView {
             id: row.entry.id,
             movie_id: row.entry.movie_id.unwrap_or(0),
             source_title: payload_text(payload, "releaseTitle"),
@@ -425,22 +415,7 @@ async fn history(
             movie: None,
         });
     }
-    if let Some(wanted) = &download_id {
-        views.retain(|view| view.download_id.as_deref() == Some(wanted.as_str()));
-    }
-    if ascending {
-        views.reverse();
-    }
-    let total = if fetch_all {
-        i32::try_from(views.len()).unwrap_or(i32::MAX)
-    } else {
-        i32::try_from(total).unwrap_or(i32::MAX)
-    };
-    let page_views = if fetch_all {
-        page_slice(&views, paging.page, paging.page_size).to_vec()
-    } else {
-        views
-    };
+    let total = i32::try_from(db_total).unwrap_or(i32::MAX);
     if include_movie {
         let movie_ids: Vec<i32> = page_views
             .iter()
@@ -449,12 +424,9 @@ async fn history(
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let mut stored = Vec::new();
-        for id in &movie_ids {
-            if let Some(movie) = db::movies::find(&state.db, *id).await.map_err(failed)? {
-                stored.push(movie);
-            }
-        }
+        let stored = db::movies::find_by_ids(&state.db, &movie_ids)
+            .await
+            .map_err(failed)?;
         let movies: HashMap<i32, arr_compat::radarr::map::MovieView> =
             load_movie_views(&state, &stored)
                 .await?
