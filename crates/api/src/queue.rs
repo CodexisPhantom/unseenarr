@@ -384,6 +384,23 @@ pub async fn remove_queue_item(
             .map_err(failed)?
             .ok_or_else(Problem::not_found)?;
 
+    // A blocklisting from the queue belongs in the history trail too (only a
+    // movie release is blocklisted here; TV blocklisting waits on #91).
+    if query.blocklist
+        && let Some(movie_id) = previous.movie_id
+    {
+        let history = json!({
+            "downloadId": id,
+            "releaseTitle": previous.release_title,
+            "reason": "Removed from queue",
+        });
+        if let Err(error) =
+            db::history::record_blocklisted(&state.db, movie_id, history.to_string()).await
+        {
+            tracing::warn!(download_id = id, %error, "could not record the blocklisted release in history");
+        }
+    }
+
     let event = Event::new("queue.removed")
         .target("download", id)
         .data(json!({

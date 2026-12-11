@@ -16,6 +16,7 @@ pub mod error;
 pub mod events;
 mod grab;
 mod health;
+mod history;
 mod import_settings;
 pub mod import_sources;
 pub mod importer;
@@ -752,6 +753,7 @@ pub fn routes() -> ApiRouter {
             ),
         )
         .require(Permission::QueueRead, routes!(queue::list_queue))
+        .require(Permission::QueueRead, routes!(history::list_history))
         .require(
             Permission::QueueManage,
             routes!(queue::remove_queue_item, queue::retry_queue_item),

@@ -176,6 +176,47 @@ impl Poller {
                                 "message": decision.error.clone().unwrap_or_default(),
                             }),
                         };
+                        // The history trail keeps the failure (and, for a
+                        // movie, the blocklisting it caused) after the queue
+                        // row is gone. A missing row must not fail the poll.
+                        let recorded = match row.movie_id {
+                            Some(movie_id) => {
+                                db::history::record_failed(
+                                    &state.db,
+                                    movie_id,
+                                    failed_payload.to_string(),
+                                )
+                                .await
+                            }
+                            None => {
+                                db::history::record_failed_show(
+                                    &state.db,
+                                    failed_payload.to_string(),
+                                )
+                                .await
+                            }
+                        };
+                        if let Err(error) = recorded {
+                            tracing::warn!(
+                                download_id = row.download.id,
+                                %error,
+                                "could not record the failed download in history"
+                            );
+                        }
+                        if let Some(movie_id) = row.movie_id
+                            && let Err(error) = db::history::record_blocklisted(
+                                &state.db,
+                                movie_id,
+                                failed_payload.to_string(),
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                download_id = row.download.id,
+                                %error,
+                                "could not record the blocklisted release in history"
+                            );
+                        }
                         crate::notifications::notify(state, "failed", failed_payload).await;
                         // The failed release is blocklisted, so look for another.
                         if let Some(movie_id) = row.movie_id {
