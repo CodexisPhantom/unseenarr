@@ -20,7 +20,7 @@ base64 = "0.23"
 better-auth = { version = "=1.0.0-alpha.5", features = ["seaorm2"] }
 chacha20poly1305 = "0.11"
 chrono = { version = "0.4", default-features = false, features = ["alloc"] }
-fancy-regex = "0.20.2"
+fancy-regex = "0.21.0"
 fs4 = "1"
 futures-util = "0.3"
 hkdf = "0.13"
