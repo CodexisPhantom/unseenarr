@@ -152,6 +152,70 @@ impl App {
         .id
     }
 
+    /// The setup quality profile stops at Bluray-1080p (quality 7) and
+    /// allows upgrades.
+    async fn set_bluray_cutoff(&self) {
+        let profile = quality_profiles::Entity::find()
+            .one(&self.state.db)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut profile: quality_profiles::ActiveModel = profile.into();
+        profile.upgrade_allowed = Set(true);
+        profile.cutoff_quality_id = Set(7);
+        profile.items = Set(json!([
+            { "type": "quality", "qualityId": 3, "allowed": true },
+            { "type": "quality", "qualityId": 7, "allowed": true }
+        ]));
+        profile.update(&self.state.db).await.unwrap();
+    }
+
+    /// Gives the primary profile a managed file of `quality_id`.
+    async fn manage_file(&self, quality_id: i32) {
+        let model = db::movies::find_by_tmdb_id(&self.state.db, 603)
+            .await
+            .unwrap()
+            .unwrap();
+        let movie = db::movies::find(&self.state.db, model.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let ids = db::movies::adopt_files(
+            &self.state.db,
+            movie.model.id,
+            &[db::movies::NewFile {
+                relative_path: "The Matrix (1999)/The.Matrix.1999.1080p.mkv".into(),
+                size: 5_000_000_000,
+                quality_id,
+                languages: Vec::new(),
+            }],
+        )
+        .await
+        .unwrap();
+        db::movies::set_managed_file(&self.state.db, movie.profiles[0].id, Some(ids[0]))
+            .await
+            .unwrap();
+    }
+
+    async fn add_indexer(&self, server_uri: &str) {
+        db::indexers::create(
+            &self.state.db,
+            db::indexers::Values {
+                name: "Alpha".into(),
+                kind: "torznab".into(),
+                url: server_uri.into(),
+                api_key: db::secret::encrypt(&self.state.secrets, &db::secret::Secret::new("key")),
+                categories: json!([]),
+                priority: 25,
+                use_proxy: false,
+                enabled: true,
+                tags: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+
     async fn state_of(&self, id: i32) -> (String, Option<String>, Option<String>) {
         let row = db::downloads::find(&self.state.db, id)
             .await
@@ -405,6 +469,123 @@ async fn errored_torrent_fails() {
     assert_eq!(blocked.len(), 1);
     assert_eq!(blocked[0].release_title, "The.Matrix.1999.1080p.BluRay");
     assert!(blocked[0].reason.contains("qBittorrent"));
+}
+
+const JACKETT_CAPS: &str = include_str!("../../../fixtures/torznab/jackett_caps.xml");
+
+/// A failed upgrade download for a below-cutoff profile triggers a new
+/// search, and its best other release is grabbed (docs/06, `Failed ->
+/// Missing`).
+#[tokio::test]
+async fn a_failed_upgrade_for_a_below_cutoff_profile_is_searched_again() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    mount_qb_torrents(&server, qb_torrent(0.2, "error")).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/categories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            CATEGORY: { "name": CATEGORY, "savePath": "/downloads" },
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/xml")
+                .set_body_string(JACKETT_CAPS),
+        )
+        .mount(&server)
+        .await;
+    // A different hash from the failed download: both rows share the client,
+    // and (client, hash) is unique.
+    let replacement_hash = "1111222233334444555566667777888899990000";
+    let feed = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>The.Matrix.1999.1080p.BluRay.x264-ALPHA</title>
+      <guid>alpha-bluray</guid>
+      <size>10485760000</size>
+      <enclosure url="http://alpha.test/dl/bluray" length="10485760000" type="application/x-bittorrent" />
+      <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:{replacement_hash}" />
+      <torznab:attr name="infohash" value="{replacement_hash}" />
+      <torznab:attr name="seeders" value="50" />
+      <torznab:attr name="category" value="2000" />
+    </item>
+  </channel>
+</rss>
+"#
+    );
+    Mock::given(method("GET"))
+        .and(query_param("t", "movie"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/xml")
+                .set_body_string(feed),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (movie_id, _) = app.seed_movie().await;
+    // The fixture movie carries no release dates; `released` availability
+    // needs one, or the re-search is skipped as not yet available.
+    let mut movie_row: db::entities::movies::ActiveModel =
+        db::entities::movies::Entity::find_by_id(movie_id)
+            .one(&app.state.db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+    movie_row.digital_release = Set(Some("2020-01-01".into()));
+    movie_row.update(&app.state.db).await.unwrap();
+    app.set_bluray_cutoff().await;
+    app.manage_file(3).await;
+    let client_id = app.qb_client(&server.uri(), true).await;
+    app.add_indexer(&server.uri()).await;
+    let failed_id = app
+        .download(movie_id, Some(client_id), TORRENT_HASH, "queued")
+        .await;
+
+    let mut poller = Poller::new();
+    poller.poll(&app.state, 1000, 2).await.unwrap();
+
+    assert_eq!(app.state_of(failed_id).await.0, "failed");
+    let rows = db::entities::downloads::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2, "the replacement grab is recorded");
+    let replacement = rows.iter().find(|row| row.id != failed_id).unwrap();
+    assert_eq!(replacement.state, "queued");
+    assert_eq!(
+        replacement.release_title,
+        "The.Matrix.1999.1080p.BluRay.x264-ALPHA"
+    );
+    let movie = db::movies::find(&app.state.db, movie_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        replacement.movie_profile_id,
+        Some(movie.profiles[0].id),
+        "the replacement serves the below-cutoff profile"
+    );
+    server.verify().await;
 }
 
 #[tokio::test]

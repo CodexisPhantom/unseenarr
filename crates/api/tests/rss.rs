@@ -11,6 +11,7 @@ use api::AppState;
 
 const CATEGORY: &str = "unseenarr";
 const HASH: &str = "aaaabbbbccccddddeeeeffff0000111122223333";
+const HASH2: &str = "1111222233334444555566667777888899990000";
 
 struct Fixture {
     state: AppState,
@@ -73,6 +74,70 @@ impl Fixture {
         )
         .await
         .unwrap();
+        movie.model.id
+    }
+
+    /// A monitored, released movie with two profiles (two quality profiles).
+    async fn seed_movie_two_profiles(&self, title: &str, year: i32) -> i32 {
+        let folder = root_folders::ActiveModel {
+            path: Set(format!("/movies/{title}")),
+            created_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap();
+        let profile = quality_profiles::Entity::find()
+            .one(&self.state.db)
+            .await
+            .unwrap()
+            .unwrap();
+        // The profiles allow disjoint qualities — the primary only
+        // Bluray-1080p (7), the second only WEBDL-1080p (3) — so each one
+        // grabs a different release of the same feed.
+        let profile_id = profile.id;
+        let mut primary: quality_profiles::ActiveModel = profile.clone().into();
+        primary.items = Set(json!([
+            { "type": "quality", "qualityId": 7, "allowed": true }
+        ]));
+        primary.update(&self.state.db).await.unwrap();
+        let mut second: quality_profiles::ActiveModel = profile.into();
+        second.id = Default::default();
+        second.name = Set("Second profile".into());
+        second.items = Set(json!([
+            { "type": "quality", "qualityId": 3, "allowed": true }
+        ]));
+        let second = second.insert(&self.state.db).await.unwrap();
+        let movie = db::movies::create(
+            &self.state.db,
+            db::movies::NewMovie {
+                metadata: db::movies::Metadata {
+                    tmdb_id: year * 100 + title.len() as i32,
+                    imdb_id: None,
+                    title: title.to_owned(),
+                    original_title: None,
+                    sort_title: title.to_ascii_lowercase(),
+                    year,
+                    overview: None,
+                    runtime: Some(120),
+                    status: "released".into(),
+                    in_cinemas: None,
+                    digital_release: Some("1999-03-31".into()),
+                    physical_release: None,
+                    poster_path: None,
+                },
+                collection_id: None,
+                root_folder_id: folder.id,
+                folder_name: format!("{title} ({year})"),
+                monitored: true,
+                minimum_availability: "released".into(),
+            },
+            &[profile_id, second.id],
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(movie.profiles.len(), 2);
         movie.model.id
     }
 
@@ -246,6 +311,75 @@ async fn a_wanted_movie_is_grabbed_once_and_the_same_feed_grabs_nothing_next_tim
         fixture.download_count().await,
         1,
         "the same feed must not grab twice"
+    );
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn a_wanted_movie_is_grabbed_once_per_wanted_profile() {
+    let torznab = MockServer::start().await;
+    // Two releases with distinct hashes: one per profile quality.
+    let feed_body = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+<channel>
+<title>Test</title>
+<item>
+  <title>The.Matrix.1999.1080p.BluRay.x264-GROUP</title>
+  <guid>guid-bluray</guid>
+  <pubDate>Mon, 30 Nov 2026 10:00:00 +0000</pubDate>
+  <torznab:attr name="seeders" value="10"/>
+  <torznab:attr name="peers" value="20"/>
+  <torznab:attr name="infohash" value="{HASH}"/>
+  <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:{HASH}"/>
+</item>
+<item>
+  <title>The.Matrix.1999.1080p.WEB-DL.x264-GROUP</title>
+  <guid>guid-webdl</guid>
+  <pubDate>Mon, 30 Nov 2026 09:00:00 +0000</pubDate>
+  <torznab:attr name="seeders" value="10"/>
+  <torznab:attr name="peers" value="20"/>
+  <torznab:attr name="infohash" value="{HASH2}"/>
+  <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:{HASH2}"/>
+</item>
+</channel></rss>"#
+    );
+    mount_torznab(&torznab, feed_body).await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 2).await;
+
+    let fixture = Fixture::new().await;
+    fixture.seed_movie_two_profiles("The Matrix", 1999).await;
+    fixture.add_indexer(&torznab).await;
+    fixture.add_client(&qbittorrent).await;
+
+    api::rss::run(&fixture.state).await.unwrap();
+    assert_eq!(fixture.download_count().await, 2, "one grab per profile");
+    let rows = downloads::Entity::find()
+        .all(&fixture.state.db)
+        .await
+        .unwrap();
+    let mut profile_ids: Vec<Option<i32>> = rows.iter().map(|row| row.movie_profile_id).collect();
+    profile_ids.sort_unstable();
+    profile_ids.dedup();
+    assert_eq!(profile_ids.len(), 2, "the grabs serve different profiles");
+    assert!(profile_ids.iter().all(Option::is_some));
+    let mut titles: Vec<&str> = rows.iter().map(|row| row.release_title.as_str()).collect();
+    titles.sort_unstable();
+    assert_eq!(
+        titles,
+        [
+            "The.Matrix.1999.1080p.BluRay.x264-GROUP",
+            "The.Matrix.1999.1080p.WEB-DL.x264-GROUP"
+        ],
+        "each profile grabs the release its quality allows"
+    );
+
+    api::rss::run(&fixture.state).await.unwrap();
+    assert_eq!(
+        fixture.download_count().await,
+        2,
+        "no second grab per profile"
     );
     qbittorrent.verify().await;
 }

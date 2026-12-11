@@ -158,9 +158,13 @@ and one of these is true:
 
 ## Implementation notes
 
-The rules live in `crates/core/src/scoring.rs`. Rules 3 and 6 (blocklist and
-format score) and the custom format step of the comparison are not there yet:
-they arrive with the blocklist and custom formats. Choices the doc left open:
+The rules live in `crates/core/src/scoring.rs`, including the blocklist
+(rule 3), the format score rule (rule 6) and the custom format score step
+of the comparison (step 2). All three upgrade paths above are implemented
+there: a higher quality rank while the existing file is below the quality
+cutoff, a format score gain of at least `minUpgradeFormatScore` while the
+existing score is below `cutoffFormatScore`, and a higher revision at the
+same quality and score. Choices the doc left open:
 
 - `rank` lists every rule a release breaks, in the order above, and sorts
   accepted releases before rejected ones. A rejected release is ordered like
