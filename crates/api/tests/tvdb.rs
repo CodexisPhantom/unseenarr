@@ -246,6 +246,28 @@ async fn tvdb_429_then_200_succeeds_after_retry() {
 }
 
 #[tokio::test]
+async fn tvdb_clones_share_the_login_token() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/login"))
+        .respond_with(json_body(TVDB_LOGIN, 200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(json_body(TVDB_SEARCH, 200))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let client = tvdb(&server);
+    let clone = client.clone();
+    assert_eq!(client.search_shows("Harbour").await.unwrap().len(), 1);
+    assert_eq!(clone.search_shows("Harbour").await.unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn tvdb_persistent_429_ends_in_rate_limited() {
     let server = MockServer::start().await;
     mount_login(&server).await;
@@ -542,6 +564,71 @@ async fn shows_lookup_failure_is_provider_neutral() {
     );
     assert!(!reply.to_string().contains(KEY));
     assert!(!reply.to_string().contains(TVDB_KEY));
+}
+
+#[tokio::test]
+async fn repeated_lookups_reuse_the_cached_tvdb_login() {
+    let tmdb = MockServer::start().await;
+    let tvdb_server = MockServer::start().await;
+    let app = App::new(&tmdb, &tvdb_server).await;
+    set_tvdb_key(&app).await;
+    Mock::given(method("POST"))
+        .and(path("/login"))
+        .respond_with(json_body(TVDB_LOGIN, 200))
+        .expect(1)
+        .mount(&tvdb_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(json_body(TVDB_SEARCH, 200))
+        .expect(2)
+        .mount(&tvdb_server)
+        .await;
+
+    for _ in 0..2 {
+        let (status, reply) = lookup_shows(&app, "Harbour").await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply[0]["title"], "Harbour Lights");
+    }
+}
+
+#[tokio::test]
+async fn changing_the_tvdb_key_logs_in_again() {
+    let tmdb = MockServer::start().await;
+    let tvdb_server = MockServer::start().await;
+    let app = App::new(&tmdb, &tvdb_server).await;
+    set_tvdb_key(&app).await;
+    mount_login(&tvdb_server).await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(json_body(TVDB_SEARCH, 200))
+        .mount(&tvdb_server)
+        .await;
+
+    let (status, reply) = lookup_shows(&app, "Harbour").await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/tvdb",
+            Some(json!({ "apiKey": "tvdb-second-key" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let (status, reply) = lookup_shows(&app, "Harbour").await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let requests = tvdb_server.received_requests().await.unwrap();
+    let logins: Vec<String> = requests
+        .iter()
+        .filter(|request| request.url.path() == "/login")
+        .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+        .collect();
+    assert_eq!(logins.len(), 2, "{logins:?}");
+    assert!(logins[0].contains(TVDB_KEY), "{logins:?}");
+    assert!(logins[1].contains("tvdb-second-key"), "{logins:?}");
 }
 
 #[tokio::test]

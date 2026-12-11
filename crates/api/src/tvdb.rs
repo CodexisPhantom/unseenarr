@@ -67,6 +67,16 @@ async fn stored_key(state: &AppState) -> Result<Option<SecretSetting>, Problem> 
         .map_err(failed)
 }
 
+/// The TVDB client built last, with the key and base URL it was built for.
+/// The key is held only to tell a changed key apart; the client holds the
+/// same value. Kept in `AppState` so the login token survives between
+/// requests instead of a fresh `/login` round-trip per call.
+pub(crate) struct CachedTvdbClient {
+    key: db::secret::Secret,
+    base_url: String,
+    client: unseenarr_core::tvdb::TvdbClient,
+}
+
 pub async fn tvdb_client(state: &AppState) -> Result<unseenarr_core::tvdb::TvdbClient, Problem> {
     let key = match stored_key(state).await? {
         Some(SecretSetting::Set(key)) => key,
@@ -79,11 +89,22 @@ pub async fn tvdb_client(state: &AppState) -> Result<unseenarr_core::tvdb::TvdbC
             return Err(not_configured("Set the TVDB API key in Settings."));
         }
     };
-    Ok(unseenarr_core::tvdb::TvdbClient::new(
-        state.http.clone(),
-        &state.tvdb_base_url,
-        key.expose(),
-    ))
+    let base_url = state.tvdb_base_url.trim_end_matches('/');
+    // No await under the lock: building a client is plain field copies.
+    let mut cache = state.tvdb_cache.lock().unwrap();
+    if let Some(cached) = cache.as_ref()
+        && cached.key == key
+        && cached.base_url == base_url
+    {
+        return Ok(cached.client.clone());
+    }
+    let client = unseenarr_core::tvdb::TvdbClient::new(state.http.clone(), base_url, key.expose());
+    *cache = Some(CachedTvdbClient {
+        key,
+        base_url: base_url.to_owned(),
+        client: client.clone(),
+    });
+    Ok(client)
 }
 
 #[derive(Serialize, ToSchema)]
