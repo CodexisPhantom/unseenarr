@@ -829,10 +829,22 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             setup::gate,
         ))
-        .with_state(state);
+        .with_state(state.clone());
     if base_path.is_empty() {
         app
-    } else {
+    } else if "/api/v1/health".starts_with(base_path.as_str()) {
+        // A degenerate prefix such as "/api" would overlap the root health
+        // route; keep the plain nest there instead of merging a conflict.
         Router::new().nest(&base_path, app)
+    } else {
+        // Health also answers at the root, outside the prefix: the Docker
+        // HEALTHCHECK probes the container port directly and must stay green
+        // under a sub-path base URL (#377, docs/13-deployment.md). Every other
+        // route stays under base_path only. The root route bypasses the setup
+        // gate, which health already bypasses via OPEN_DURING_SETUP.
+        let root_health = Router::new()
+            .route("/api/v1/health", axum::routing::get(health::health))
+            .with_state(state);
+        Router::new().nest(&base_path, app).merge(root_health)
     }
 }
