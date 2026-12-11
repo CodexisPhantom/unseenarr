@@ -199,7 +199,7 @@
 		{/if}
 
 		{#if search.isFetching}
-			<p class="text-sm text-muted-foreground">Searching…</p>
+			<p role="status" class="text-sm text-muted-foreground">Searching…</p>
 		{:else if search.data}
 			<Table.Root>
 				<Table.Header>
