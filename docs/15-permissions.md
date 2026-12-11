@@ -154,6 +154,7 @@ The generated OpenAPI document is authoritative. This table is the plan.
 | `/roles` (all methods) | `roles:manage` |
 | `GET /assignable-roles`, `GET /assignable-libraries` | `users:manage` |
 | `/users` (all methods), `PUT /users/{id}/permissions` | `users:manage` |
+| `POST /users/{id}/two-factor-reset` | `users:manage`; the handler requires the Owner role (docs/11-security.md) |
 | `POST /owner/transfer` | authenticated; the handler requires the Owner role and the password |
 | `GET /audit-log` | `system:audit` |
 | `/api-keys` (other users' keys) | `apikeys:manage` |
