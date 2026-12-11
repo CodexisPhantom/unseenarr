@@ -5,7 +5,8 @@
 //! never written, only the fact that it changed.
 
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
 use axum::Json;
 use axum::body::{Body, to_bytes};
@@ -15,6 +16,7 @@ use axum::middleware::Next;
 use axum::response::Response;
 use chrono::{DateTime, SecondsFormat, Utc};
 use db::audit::{Filter, NewEntry};
+use ipnet::{IpNet, Ipv4Net};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use utoipa::{IntoParams, ToSchema};
@@ -28,20 +30,118 @@ const MAX_PAGE_SIZE: u64 = 500;
 /// Sign-in bodies are small; a larger one is not read.
 const BODY_LIMIT: usize = 64 * 1024;
 
-/// The address of the peer that sent the request. `None` in tests that call
-/// the router without a socket.
+/// Parses `UNSEENARR_TRUSTED_PROXIES`: comma-separated CIDRs whose own
+/// `X-Forwarded-For` chains are trusted. A bare IP address is a single host.
+/// `None` and empty entries trust nothing.
+pub fn parse_trusted_proxies(value: Option<&str>) -> Result<Arc<[IpNet]>, String> {
+    let mut proxies = Vec::new();
+    let Some(value) = value else {
+        return Ok(Arc::from(proxies));
+    };
+    for entry in value.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let net = match entry.parse::<IpNet>() {
+            Ok(net) => net,
+            Err(error) => entry
+                .parse::<IpAddr>()
+                .map(IpNet::from)
+                .map_err(|_| format!("invalid trusted proxy {entry:?}: {error}"))?,
+        };
+        proxies.push(normalize_net(net));
+    }
+    Ok(Arc::from(proxies))
+}
+
+/// An IPv4-mapped IPv6 address (`::ffff:10.0.0.1`, as a dual-stack socket
+/// reports it) is the IPv4 address.
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    if let IpAddr::V6(ip) = ip
+        && let Some(ip) = ip.to_ipv4_mapped()
+    {
+        IpAddr::V4(ip)
+    } else {
+        ip
+    }
+}
+
+/// The IPv4 form of an IPv4-mapped network, so it matches normalized peers.
+fn normalize_net(net: IpNet) -> IpNet {
+    match net {
+        IpNet::V6(net) => {
+            if net.prefix_len() >= 96
+                && let Some(ip) = net.addr().to_ipv4_mapped()
+                && let Ok(net) = Ipv4Net::new(ip, net.prefix_len() - 96)
+            {
+                return IpNet::V4(net);
+            }
+            IpNet::V6(net)
+        }
+        net => net,
+    }
+}
+
+fn is_trusted(ip: IpAddr, trusted: &[IpNet]) -> bool {
+    trusted.iter().any(|net| net.contains(&ip))
+}
+
+/// The client address: the peer, unless the peer is a trusted proxy, in
+/// which case the rightmost untrusted `X-Forwarded-For` entry. Entries left
+/// of that one are not read: anyone before the first untrusted hop could
+/// have written them. An entry that does not parse stops the walk at the
+/// last trusted hop. When every entry is trusted, the leftmost one is the
+/// client.
+pub(crate) fn resolve_client_ip(
+    peer: Option<IpAddr>,
+    forwarded_for: &[&str],
+    trusted: &[IpNet],
+) -> Option<IpAddr> {
+    let mut current = normalize_ip(peer?);
+    for entry in forwarded_for.iter().rev() {
+        if !is_trusted(current, trusted) {
+            break;
+        }
+        match entry.trim().parse::<IpAddr>() {
+            Ok(ip) => current = normalize_ip(ip),
+            Err(_) => break,
+        }
+    }
+    Some(current)
+}
+
+/// The address of the client that sent the request: the peer, or the
+/// rightmost untrusted `X-Forwarded-For` entry behind a trusted proxy
+/// (`UNSEENARR_TRUSTED_PROXIES`). `None` in tests that call the router
+/// without a socket.
 #[derive(Debug, Clone, Default)]
 pub struct ClientIp(Option<String>);
 
-impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
+impl FromRequestParts<AppState> for ClientIp {
     type Rejection = Infallible;
 
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(address)| address.ip());
+        let forwarded: Vec<String> = parts
+            .headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .map(|value| value.to_owned())
+            .collect();
+        let entries: Vec<&str> = forwarded
+            .iter()
+            .flat_map(|value| value.split(','))
+            .collect();
         Ok(Self(
-            parts
-                .extensions
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|ConnectInfo(address)| address.ip().to_string()),
+            resolve_client_ip(peer, &entries, &state.trusted_proxies).map(|ip| ip.to_string()),
         ))
     }
 }
@@ -356,4 +456,133 @@ pub async fn list(
         page_size,
         total,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn addr(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    fn trusted(text: &str) -> Arc<[IpNet]> {
+        parse_trusted_proxies(Some(text)).unwrap()
+    }
+
+    #[test]
+    fn trusted_proxies_are_empty_when_unset_or_blank() {
+        assert!(parse_trusted_proxies(None).unwrap().is_empty());
+        assert!(parse_trusted_proxies(Some("")).unwrap().is_empty());
+        assert!(parse_trusted_proxies(Some(" , ")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn trusted_proxies_parse_cidrs_and_bare_addresses() {
+        let proxies = trusted("10.0.0.0/8, 192.0.2.1 ,2001:db8::/32");
+        assert_eq!(proxies.len(), 3);
+        assert!(is_trusted(addr("10.1.2.3"), &proxies));
+        assert!(is_trusted(addr("192.0.2.1"), &proxies));
+        assert!(!is_trusted(addr("192.0.2.2"), &proxies));
+        assert!(is_trusted(addr("2001:db8::1"), &proxies));
+    }
+
+    #[test]
+    fn an_invalid_trusted_proxy_is_named_in_the_error() {
+        let error = parse_trusted_proxies(Some("10.0.0.0/8, nowhere")).unwrap_err();
+        assert!(error.contains("\"nowhere\""), "{error}");
+    }
+
+    #[test]
+    fn without_trusted_proxies_the_peer_is_the_client() {
+        let none: Arc<[IpNet]> = Arc::from([]);
+        assert_eq!(resolve_client_ip(None, &["203.0.113.7"], &none), None);
+        assert_eq!(
+            resolve_client_ip(Some(addr("192.0.2.9")), &["203.0.113.7"], &none),
+            Some(addr("192.0.2.9"))
+        );
+        // An untrusted peer cannot spoof the header either.
+        assert_eq!(
+            resolve_client_ip(
+                Some(addr("192.0.2.9")),
+                &["203.0.113.7"],
+                &trusted("10.0.0.0/8"),
+            ),
+            Some(addr("192.0.2.9"))
+        );
+    }
+
+    #[test]
+    fn behind_a_trusted_proxy_the_rightmost_untrusted_entry_is_the_client() {
+        let proxies = trusted("10.0.0.0/8");
+        // Entries left of the first untrusted hop may be spoofed.
+        assert_eq!(
+            resolve_client_ip(
+                Some(addr("10.0.0.2")),
+                &["198.51.100.1", "203.0.113.7", "10.0.0.1"],
+                &proxies,
+            ),
+            Some(addr("203.0.113.7"))
+        );
+        // No forwarded chain: the proxy itself is what we have.
+        assert_eq!(
+            resolve_client_ip(Some(addr("10.0.0.2")), &[], &proxies),
+            Some(addr("10.0.0.2"))
+        );
+        // A chain of trusted hops only: the leftmost is the client.
+        assert_eq!(
+            resolve_client_ip(Some(addr("10.0.0.2")), &["10.0.0.5"], &proxies),
+            Some(addr("10.0.0.5"))
+        );
+        assert_eq!(
+            resolve_client_ip(
+                Some(addr("2001:db8::2")),
+                &["2001:db8:1::1"],
+                &trusted("2001:db8::/32"),
+            ),
+            Some(addr("2001:db8:1::1"))
+        );
+    }
+
+    #[test]
+    fn an_unparseable_forwarded_entry_stops_the_walk() {
+        let proxies = trusted("10.0.0.0/8");
+        assert_eq!(
+            resolve_client_ip(
+                Some(addr("10.0.0.2")),
+                &["203.0.113.7", "garbage"],
+                &proxies,
+            ),
+            Some(addr("10.0.0.2"))
+        );
+        // Garbage left of an already found untrusted client is not read.
+        assert_eq!(
+            resolve_client_ip(
+                Some(addr("10.0.0.2")),
+                &["garbage", "203.0.113.7"],
+                &proxies,
+            ),
+            Some(addr("203.0.113.7"))
+        );
+    }
+
+    #[test]
+    fn ipv4_mapped_peers_match_ipv4_trusted_networks() {
+        assert_eq!(
+            resolve_client_ip(
+                Some(addr("::ffff:10.0.0.2")),
+                &["203.0.113.7"],
+                &trusted("10.0.0.0/8"),
+            ),
+            Some(addr("203.0.113.7"))
+        );
+        assert_eq!(
+            resolve_client_ip(
+                Some(addr("::ffff:10.0.0.2")),
+                &["::ffff:203.0.113.7"],
+                &trusted("::ffff:10.0.0.0/120"),
+            ),
+            Some(addr("203.0.113.7"))
+        );
+    }
 }

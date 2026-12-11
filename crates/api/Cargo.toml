@@ -20,6 +20,7 @@ chrono.workspace = true
 fs4.workspace = true
 futures-util.workspace = true
 hkdf.workspace = true
+ipnet.workspace = true
 rand.workspace = true
 rust-embed.workspace = true
 serde.workspace = true

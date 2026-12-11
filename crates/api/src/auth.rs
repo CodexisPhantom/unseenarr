@@ -186,10 +186,14 @@ async fn assign_first_owner(tx: &impl ConnectionTrait, user_id: &str) -> AuthRes
 
 /// Builds the auth instance on the migrated database. `secret` is the root
 /// secret from [`load_secret`]; `base_url` is `UNSEENARR_BASE_URL`.
+/// `trusted_proxies` is `UNSEENARR_TRUSTED_PROXIES`: the library then keys
+/// the rate limiter (and session IP) on the rightmost untrusted
+/// `X-Forwarded-For` entry behind those proxies, like the audit log.
 pub async fn build(
     db: DatabaseConnection,
     secret: &str,
     base_url: Option<&str>,
+    trusted_proxies: &[ipnet::IpNet],
 ) -> AuthResult<(Auth, Policy)> {
     let mut config = AuthConfig::new(signing_key(secret))
         .session_expires_in(chrono::Duration::days(SESSION_DAYS))
@@ -197,6 +201,8 @@ pub async fn build(
     // Set explicitly: the library otherwise decides from `NODE_ENV`.
     config.advanced.use_secure_cookies =
         Some(base_url.is_some_and(|url| url.starts_with("https://")));
+    config.advanced.ip_address.trusted_proxies =
+        trusted_proxies.iter().map(ToString::to_string).collect();
     if let Some(url) = base_url {
         config = config.base_url(base_path::origin(url).unwrap_or_else(|| url.to_owned()));
     }

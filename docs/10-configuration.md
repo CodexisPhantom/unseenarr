@@ -14,7 +14,7 @@ in the UI. There is no config file.
 | `UNSEENARR_BIND` | `0.0.0.0:7979` | Listen address |
 | `UNSEENARR_BASE_URL` | none | Public URL, for example `https://unseenarr.example.com`. It may include a sub-path, for example `https://unseenarr.example.com/unseenarr`; the app then serves every route, the API, auth and the UI under that prefix. Needed for secure cookies behind a proxy. |
 | `UNSEENARR_SECRET` | generated and stored in the data dir on first run | Root secret. The auth signing key and the key that encrypts integration secrets are derived from it. Without it the stored integration secrets cannot be read. |
-| `UNSEENARR_TRUSTED_PROXIES` | none | CIDRs whose `X-Forwarded-*` headers are trusted |
+| `UNSEENARR_TRUSTED_PROXIES` | none | Comma-separated CIDRs (a bare IP is one host) of reverse proxies whose `X-Forwarded-For` header is trusted. When the peer is in this list, the client address is the rightmost untrusted entry of that header; it is what the audit log records and what the sign-in rate limiter keys on. When the peer is not in the list, the header is ignored. An entry that is neither an IP nor a CIDR stops the server at startup |
 | `UNSEENARR_LOG_LEVEL` | `info` | `error`, `warn`, `info`, `debug`, `trace` |
 | `UNSEENARR_LOG_FORMAT` | `text` | `text` or `json` |
 | `PUID`, `PGID` | `1000` | User and group of the process in Docker |
@@ -31,11 +31,11 @@ match it. Health answers at `/api/v1/health` at the root and, with a sub-path
 under the prefix.
 
 State after the auth mount (#30): the binary reads `UNSEENARR_DATA_DIR`,
-`UNSEENARR_BIND`, `UNSEENARR_SECRET` and `UNSEENARR_BASE_URL`; the image handles
+`UNSEENARR_BIND`, `UNSEENARR_SECRET`, `UNSEENARR_BASE_URL` and
+`UNSEENARR_TRUSTED_PROXIES`; the image handles
 `PUID`, `PGID`, `UMASK` and `TZ`. The generated secret is the file `secret`
 in the data directory. Each other variable is read from the issue that needs
-it: `UNSEENARR_TRUSTED_PROXIES` with the first use of the
-client address (M1), `UNSEENARR_LOG_LEVEL` and `UNSEENARR_LOG_FORMAT` with the log
+it: `UNSEENARR_LOG_LEVEL` and `UNSEENARR_LOG_FORMAT` with the log
 files (M5). Until then the log level is `info` and the format is text.
 
 ## Database settings (table `settings`)
