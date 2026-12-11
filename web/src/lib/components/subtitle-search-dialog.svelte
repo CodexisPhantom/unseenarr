@@ -239,7 +239,7 @@
 								</div>
 								{#if alreadyPresent && !downloaded}
 									<p class="mt-1 text-xs text-muted-foreground">
-										This file already has a {candidate.language} {kindLabel(candidate.kind).toLowerCase()} subtitle.
+										This file already has this language and kind.
 									</p>
 								{/if}
 								{#if failures[key]}
