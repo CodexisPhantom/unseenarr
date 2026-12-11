@@ -1,0 +1,199 @@
+<script lang="ts">
+	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
+	import { api } from '#lib/api/client.js';
+	import { Badge } from '#lib/components/ui/badge/index.js';
+	import { Button } from '#lib/components/ui/button/index.js';
+	import { Input } from '#lib/components/ui/input/index.js';
+	import { Label } from '#lib/components/ui/label/index.js';
+	import * as Select from '#lib/components/ui/select/index.js';
+	import { Switch } from '#lib/components/ui/switch/index.js';
+	import {
+		COLON_OPTIONS,
+		changes,
+		draftOf,
+		previewBody,
+		type NamingDraft,
+		type NamingPreview
+	} from '#lib/naming.js';
+	import { session } from '#lib/session.svelte.js';
+
+	const manage = $derived(session.can('settings:manage'));
+
+	const settings = createQuery(() => ({
+		queryKey: ['naming-settings'],
+		queryFn: async () => {
+			const { data, error } = await api.GET('/api/v1/settings/naming');
+			if (!data) throw new Error(error?.detail ?? 'The naming settings could not be loaded.');
+			return data;
+		}
+	}));
+
+	let draft = $state<NamingDraft>({
+		movieFolder: '',
+		movieFile: '',
+		renameMovies: false,
+		replaceIllegalCharacters: true,
+		colonReplacement: 'smart'
+	});
+	let failure = $state('');
+	let preview = $state<NamingPreview | null>(null);
+	let previewFailure = $state('');
+	let previewSequence = 0;
+
+	// Fill the form once the settings arrive, and again after each save.
+	$effect(() => {
+		if (settings.data) draft = draftOf(settings.data);
+	});
+
+	// Show the example names for the draft, a moment after the last change.
+	$effect(() => {
+		if (!settings.data) return;
+		const body = previewBody(draft);
+		const sequence = ++previewSequence;
+		const timer = setTimeout(async () => {
+			const { data, error } = await api.POST('/api/v1/settings/naming/preview', { body });
+			if (sequence !== previewSequence) return;
+			if (data) {
+				preview = data;
+				previewFailure = '';
+			} else {
+				preview = null;
+				previewFailure = error?.detail ?? error?.title ?? 'The preview failed.';
+			}
+		}, 300);
+		return () => clearTimeout(timer);
+	});
+
+	const body = $derived(settings.data ? changes(draft, settings.data) : {});
+	const dirty = $derived(Object.keys(body).length > 0);
+	const colonLabel = $derived(
+		COLON_OPTIONS.find((option) => option.value === draft.colonReplacement)?.label ??
+			draft.colonReplacement
+	);
+
+	const queryClient = useQueryClient();
+	const save = createMutation(() => ({
+		mutationFn: async (patch: Partial<NamingDraft>) => {
+			const { error } = await api.PUT('/api/v1/settings/naming', { body: patch });
+			if (error) throw new Error(error.detail ?? error.title);
+		},
+		onSuccess: () => (failure = ''),
+		onError: (error) => (failure = error.message),
+		onSettled: () => queryClient.invalidateQueries({ queryKey: ['naming-settings'] })
+	}));
+</script>
+
+<section aria-labelledby="naming-title">
+	<h2 id="naming-title" class="text-lg font-semibold">Naming movies</h2>
+	<p class="mt-1 text-sm text-muted-foreground">
+		The folder and file name of an imported movie. Tokens such as <code>{'{Movie Title}'}</code>,
+		<code>{'{Release Year}'}</code> and <code>{'{Quality Full}'}</code> fill in the names. The
+		preview shows Radarr's example movie.
+	</p>
+
+	{#if settings.isPending}
+		<p class="mt-4 text-muted-foreground">Loading…</p>
+	{:else if settings.isError}
+		<p class="mt-4 text-destructive">{settings.error.message}</p>
+	{:else}
+		{@const current = settings.data}
+		<form
+			class="mt-4 grid max-w-xl gap-4"
+			onsubmit={(event) => {
+				event.preventDefault();
+				save.mutate(body);
+			}}
+		>
+			<div class="grid gap-2">
+				<Label for="naming-movie-folder">Movie folder</Label>
+				<Input
+					id="naming-movie-folder"
+					type="text"
+					autocomplete="off"
+					class="font-mono"
+					disabled={!manage || current.overridden.includes('movieFolder')}
+					bind:value={draft.movieFolder}
+				/>
+				{#if preview}
+					<p class="text-xs text-muted-foreground">
+						Example folder: <code>{preview.movieFolderExample}</code>
+					</p>
+				{/if}
+				{#if current.overridden.includes('movieFolder')}
+					<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
+				{/if}
+			</div>
+			<div class="grid gap-2">
+				<Label for="naming-movie-file">Movie file</Label>
+				<Input
+					id="naming-movie-file"
+					type="text"
+					autocomplete="off"
+					class="font-mono"
+					disabled={!manage || current.overridden.includes('movieFile')}
+					bind:value={draft.movieFile}
+				/>
+				{#if preview}
+					<p class="text-xs text-muted-foreground">
+						Example file: <code>{preview.movieFileExample}</code>
+					</p>
+				{/if}
+				{#if current.overridden.includes('movieFile')}
+					<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
+				{/if}
+			</div>
+			<div class="flex items-center gap-2">
+				<Switch
+					id="naming-rename-movies"
+					disabled={!manage || current.overridden.includes('renameMovies')}
+					bind:checked={draft.renameMovies}
+				/>
+				<Label for="naming-rename-movies">Rename a movie to the file template on import</Label>
+				{#if current.overridden.includes('renameMovies')}
+					<Badge variant="secondary">Set by an environment variable</Badge>
+				{/if}
+			</div>
+			<div class="flex items-center gap-2">
+				<Switch
+					id="naming-replace-illegal"
+					disabled={!manage || current.overridden.includes('replaceIllegalCharacters')}
+					bind:checked={draft.replaceIllegalCharacters}
+				/>
+				<Label for="naming-replace-illegal">Replace illegal characters</Label>
+				{#if current.overridden.includes('replaceIllegalCharacters')}
+					<Badge variant="secondary">Set by an environment variable</Badge>
+				{/if}
+			</div>
+			<div class="grid gap-2">
+				<Label for="naming-colon-replacement">Colon replacement</Label>
+				<Select.Root
+					type="single"
+					value={draft.colonReplacement}
+					disabled={!manage || current.overridden.includes('colonReplacement')}
+					onValueChange={(value) => (draft.colonReplacement = value)}
+				>
+					<Select.Trigger id="naming-colon-replacement" class="w-56">
+						{colonLabel}
+					</Select.Trigger>
+					<Select.Content>
+						{#each COLON_OPTIONS as option (option.value)}
+							<Select.Item value={option.value} label={option.label} />
+						{/each}
+					</Select.Content>
+				</Select.Root>
+				{#if current.overridden.includes('colonReplacement')}
+					<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
+				{/if}
+			</div>
+			{#if previewFailure}
+				<p role="alert" class="text-sm text-destructive">Preview: {previewFailure}</p>
+			{/if}
+			{#if failure}
+				<p role="alert" class="text-sm text-destructive">{failure}</p>
+			{/if}
+			{#if manage}
+				<Button type="submit" class="w-fit" disabled={!dirty || save.isPending}>Save</Button>
+			{/if}
+		</form>
+	{/if}
+</section>

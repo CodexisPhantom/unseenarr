@@ -42,6 +42,8 @@ Settings. A missing row means the default below.
 |---|---|---|
 | `tmdb.api_key` | none (secret) | `settings:manage` |
 | `tmdb.language` | `en-US` | `settings:manage` |
+| `tvdb.api_key` | none (secret) | `settings:manage` |
+| `metadata.provider_order` | `tmdb,tvdb` | `settings:manage` |
 | `naming.movie_folder` | `{Movie Title} ({Release Year})` | `settings:manage` |
 | `naming.movie_file` | `{Movie Title} ({Release Year}) {Quality Full}` | `settings:manage` |
 | `naming.rename_movies` | `false` | `settings:manage` |
