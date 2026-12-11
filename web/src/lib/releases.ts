@@ -2,6 +2,7 @@ import type { components } from './api/schema.js';
 
 export type Release = components['schemas']['Release'];
 export type MovieReleases = components['schemas']['MovieReleases'];
+export type Problem = components['schemas']['Problem'];
 
 export type SortKey = 'title' | 'indexer' | 'quality' | 'size' | 'seeders' | 'age' | 'score';
 export type SortDirection = 'asc' | 'desc';
@@ -78,4 +79,52 @@ export function formatAge(hours: number | null | undefined): string {
 /** `+500`, `-100` or `0`. */
 export function formatScore(score: number): string {
 	return score > 0 ? `+${score}` : String(score);
+}
+
+/**
+ * Whether the Grab button stays disabled: a grabbed release has spent its
+ * cache id, any pending grab blocks a second one, and the server refuses a
+ * release the profile rejected (422), so the button never invites that error.
+ */
+export function isGrabDisabled(release: Release, grabbed: boolean, grabPending: boolean): boolean {
+	return grabbed || grabPending || !release.accepted;
+}
+
+/** The Grab button text for its current state. */
+export function grabLabel(grabbed: boolean, pending: boolean): string {
+	if (grabbed) return 'Grabbed';
+	if (pending) return 'Grabbing…';
+	return 'Grab';
+}
+
+/**
+ * The inline message for a failed grab. A field error reads cleaner than the
+ * 422 detail (`id the quality profile rejected this release`), then detail,
+ * then title. Without a problem the status still says what to do next.
+ */
+export function grabProblemMessage(problem: Problem | undefined, status: number): string {
+	const field = problem?.errors?.find((entry) => entry.message.trim() !== '');
+	if (field) {
+		const message = field.message.trim();
+		const sentence = message.charAt(0).toUpperCase() + message.slice(1);
+		return /[.!?]$/.test(sentence) ? sentence : `${sentence}.`;
+	}
+	const detail = problem?.detail?.trim();
+	if (detail) return detail;
+	const title = problem?.title?.trim();
+	if (title) return title;
+	switch (status) {
+		case 403:
+			return 'You do not have permission to grab releases.';
+		case 404:
+			return 'This release is no longer available. Search again.';
+		case 409:
+			return 'A download is already active for this profile, or no download client serves this movie.';
+		case 422:
+			return 'The quality profile rejected this release.';
+		case 502:
+			return 'The download client did not accept this release.';
+		default:
+			return 'The release could not be grabbed.';
+	}
 }

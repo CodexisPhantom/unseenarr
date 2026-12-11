@@ -3,9 +3,13 @@ import {
 	filterByQuality,
 	formatAge,
 	formatScore,
+	grabLabel,
+	grabProblemMessage,
+	isGrabDisabled,
 	qualityChoices,
 	rejectionText,
 	sortReleases,
+	type Problem,
 	type Release
 } from './releases.js';
 
@@ -124,5 +128,80 @@ describe('formatting', () => {
 		expect(formatScore(500)).toBe('+500');
 		expect(formatScore(-100)).toBe('-100');
 		expect(formatScore(0)).toBe('0');
+	});
+});
+
+describe('grab button state', () => {
+	it('enables an accepted release that was not grabbed', () => {
+		expect(isGrabDisabled(release('a'), false, false)).toBe(false);
+	});
+
+	it('disables a rejected release, the server refuses those with 422', () => {
+		expect(isGrabDisabled(release('a', { accepted: false }), false, false)).toBe(true);
+	});
+
+	it('disables a grabbed release and every release while a grab is pending', () => {
+		expect(isGrabDisabled(release('a'), true, false)).toBe(true);
+		expect(isGrabDisabled(release('a'), false, true)).toBe(true);
+	});
+
+	it('labels the button for each state', () => {
+		expect(grabLabel(false, false)).toBe('Grab');
+		expect(grabLabel(false, true)).toBe('Grabbing…');
+		expect(grabLabel(true, false)).toBe('Grabbed');
+	});
+});
+
+describe('grabProblemMessage', () => {
+	function problem(overrides: Partial<Problem> = {}): Problem {
+		return {
+			type: 'https://unseenarr.invalid/problems/test',
+			title: 'Problem',
+			status: 500,
+			code: 'test',
+			...overrides
+		};
+	}
+
+	it('shows the field message of a 422 instead of its raw detail', () => {
+		const value = problem({
+			status: 422,
+			detail: 'id the quality profile rejected this release',
+			errors: [{ field: 'id', message: 'the quality profile rejected this release' }]
+		});
+		expect(grabProblemMessage(value, 422)).toBe('The quality profile rejected this release.');
+	});
+
+	it('shows the detail when there is no field error', () => {
+		const value = problem({ status: 403, detail: 'missing permission `release:grab`', errors: [] });
+		expect(grabProblemMessage(value, 403)).toBe('missing permission `release:grab`');
+	});
+
+	it('shows the title of a 409 conflict and a 502 client failure', () => {
+		expect(
+			grabProblemMessage(
+				problem({ status: 409, title: 'The movie profile already has an active download' }),
+				409
+			)
+		).toBe('The movie profile already has an active download');
+		expect(
+			grabProblemMessage(
+				problem({ status: 502, title: 'The download client did not accept the release' }),
+				502
+			)
+		).toBe('The download client did not accept the release');
+	});
+
+	it('falls back by status without a problem', () => {
+		expect(grabProblemMessage(undefined, 403)).toBe('You do not have permission to grab releases.');
+		expect(grabProblemMessage(undefined, 404)).toBe(
+			'This release is no longer available. Search again.'
+		);
+		expect(grabProblemMessage(undefined, 409)).toContain('already active');
+		expect(grabProblemMessage(undefined, 422)).toBe('The quality profile rejected this release.');
+		expect(grabProblemMessage(undefined, 502)).toBe(
+			'The download client did not accept this release.'
+		);
+		expect(grabProblemMessage(undefined, 500)).toBe('The release could not be grabbed.');
 	});
 });
