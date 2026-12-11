@@ -1,7 +1,7 @@
 <script lang="ts">
 	import ArrowDownIcon from '@lucide/svelte/icons/arrow-down';
 	import ArrowUpIcon from '@lucide/svelte/icons/arrow-up';
-	import { createQuery } from '@tanstack/svelte-query';
+	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
@@ -15,13 +15,18 @@
 		filterByQuality,
 		formatAge,
 		formatScore,
+		grabLabel,
+		grabProblemMessage,
+		isGrabDisabled,
 		qualityChoices,
 		rejectionText,
 		sortReleases,
+		type Release,
 		type SortDirection,
 		type SortKey
 	} from '#lib/releases.js';
 	import { formatBytes } from '#lib/root-folders.js';
+	import { session } from '#lib/session.svelte.js';
 
 	type Choice = { id: number; name: string };
 
@@ -50,6 +55,11 @@
 	let qualityId = $state<number | null>(null);
 	let sortKey = $state<SortKey | null>(null);
 	let direction = $state<SortDirection>('asc');
+	let grabbedIds = $state<string[]>([]);
+	let grabFailures = $state<Record<string, string>>({});
+	let grabbedTitle = $state('');
+
+	const canGrab = $derived(session.can('release:grab'));
 
 	// Start from the primary profile and the server's ranking each time the dialog opens.
 	$effect(() => {
@@ -58,6 +68,9 @@
 		qualityId = null;
 		sortKey = null;
 		direction = 'asc';
+		grabbedIds = [];
+		grabFailures = {};
+		grabbedTitle = '';
 	});
 
 	const search = createQuery(() => ({
@@ -72,6 +85,26 @@
 			});
 			if (!data) throw new Error(error?.detail ?? error?.title ?? 'The search failed.');
 			return data;
+		}
+	}));
+
+	const queryClient = useQueryClient();
+	const grab = createMutation(() => ({
+		mutationFn: async (release: Release) => {
+			const { data, error, response } = await api.POST('/api/v1/releases/grab', {
+				body: { id: release.id }
+			});
+			if (!data) throw new Error(grabProblemMessage(error, response.status));
+			return data;
+		},
+		onSuccess: async (_data, release) => {
+			if (!grabbedIds.includes(release.id)) grabbedIds = [...grabbedIds, release.id];
+			grabFailures[release.id] = '';
+			grabbedTitle = release.title;
+			await queryClient.invalidateQueries({ queryKey: ['queue'] });
+		},
+		onError: (error, release) => {
+			grabFailures[release.id] = error.message;
 		}
 	}));
 
@@ -104,7 +137,8 @@
 		<Dialog.Header>
 			<Dialog.Title>Search releases for {movie.title}</Dialog.Title>
 			<Dialog.Description>
-				Every indexer answers. A rejected release shows why. Nothing is grabbed from here yet.
+				Every indexer answers. A rejected release shows why.{#if canGrab}
+					Grabbing sends a release to a download client.{/if}
 			</Dialog.Description>
 		</Dialog.Header>
 
@@ -165,6 +199,12 @@
 			</ul>
 		{/if}
 
+		{#if grabbedTitle}
+			<p role="status" class="text-sm text-muted-foreground">
+				Grabbed {grabbedTitle}. Track it in Activity.
+			</p>
+		{/if}
+
 		{#if search.isFetching}
 			<p class="text-sm text-muted-foreground">Searching…</p>
 		{:else if search.data}
@@ -187,7 +227,9 @@
 									</Button>
 								</Table.Head>
 							{/each}
-							<Table.Head><span class="sr-only">Grab</span></Table.Head>
+							{#if canGrab}
+								<Table.Head><span class="sr-only">Grab</span></Table.Head>
+							{/if}
 						</Table.Row>
 					</Table.Header>
 					<Table.Body>
@@ -212,6 +254,11 @@
 											<Badge variant="secondary">{format.name} {formatScore(format.score)}</Badge>
 										{/each}
 									</div>
+									{#if grabFailures[release.id]}
+										<p role="alert" class="mt-1 text-xs text-destructive">
+											{grabFailures[release.id]}
+										</p>
+									{/if}
 								</Table.Cell>
 								<Table.Cell>{release.indexerName}</Table.Cell>
 								<Table.Cell>{release.qualityName}</Table.Cell>
@@ -219,13 +266,32 @@
 								<Table.Cell class="text-end">{release.seeders ?? '—'}</Table.Cell>
 								<Table.Cell class="text-end">{formatAge(release.ageHours)}</Table.Cell>
 								<Table.Cell class="text-end">{formatScore(release.score.customFormatScore)}</Table.Cell>
-								<Table.Cell class="text-end">
-									<Button size="xs" disabled title="Grabbing arrives with downloads">Grab</Button>
-								</Table.Cell>
+								{#if canGrab}
+									<Table.Cell class="text-end">
+										{@const grabbed = grabbedIds.includes(release.id)}
+										<Button
+											size="xs"
+											disabled={isGrabDisabled(release, grabbed, grab.isPending)}
+											aria-label={`Grab ${release.title}`}
+											onclick={() => {
+												grabFailures[release.id] = '';
+												grab.mutate(release);
+											}}
+										>
+											{grabLabel(grabbed, grab.isPending && grab.variables?.id === release.id)}
+										</Button>
+										{#if !release.accepted}
+											<p class="mt-1 text-xs text-muted-foreground">Rejected</p>
+										{/if}
+									</Table.Cell>
+								{/if}
 							</Table.Row>
 						{:else}
 							<Table.Row>
-								<Table.Cell colspan={columns.length + 1} class="text-center text-muted-foreground">
+								<Table.Cell
+									colspan={columns.length + (canGrab ? 1 : 0)}
+									class="text-center text-muted-foreground"
+								>
 									{qualityId === null ? 'No release found.' : 'No release of this quality.'}
 								</Table.Cell>
 							</Table.Row>
