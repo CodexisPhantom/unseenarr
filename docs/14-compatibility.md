@@ -269,7 +269,13 @@ Notes:
   `EpisodeResource.series`, `QueueResource.series`, `QueueResource.episode`,
   and `QualityProfileQualityItemResource.quality` allowed as `null` when
   absent). Quality ids translate bidirectionally across the four differing TV
-  qualities listed in [07-release-scoring.md](07-release-scoring.md).
+  qualities listed in [07-release-scoring.md](07-release-scoring.md). The
+  contract inventory is `COMPAT_ENDPOINTS` in `arr-compat::sonarr`: every
+  implemented route above has a row and a fixture under `fixtures/sonarr`
+  (shaped from the pinned schema until `scripts/record_sonarr.py` records a
+  real Sonarr of the pinned version), and the two `501` rows (`GET /queue`,
+  `POST /command`) are inventoried as `UNIMPLEMENTED_ENDPOINTS` and pinned as
+  `501` by the API tests (#96, [12-testing.md](12-testing.md)).
 
 ### Webhook payloads
 
