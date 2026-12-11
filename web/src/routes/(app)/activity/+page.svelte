@@ -1,7 +1,13 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
-	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
+	import {
+		createMutation,
+		createQuery,
+		keepPreviousData,
+		useQueryClient
+	} from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import { pageCount } from '#lib/audit.js';
 	import {
 		blocklistDate,
 		blocklistReason,
@@ -9,6 +15,14 @@
 		sortBlocklist,
 		type BlocklistItem
 	} from '#lib/blocklist.js';
+	import {
+		eventBadgeVariant,
+		eventLabel,
+		historyDate,
+		historyDetail,
+		historyRelease,
+		historyTitle
+	} from '#lib/history.js';
 	import NoAccess from '#lib/components/no-access.svelte';
 	import QueueRemoveDialog from '#lib/components/queue-remove-dialog.svelte';
 	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
@@ -80,6 +94,38 @@
 			await queryClient.invalidateQueries({ queryKey: ['blocklist'] });
 		}
 	}));
+
+	const HISTORY_PAGE_SIZE = 50;
+
+	let historyPage = $state(1);
+	let historyEvent = $state('');
+
+	const history = createQuery(() => ({
+		queryKey: ['history', historyPage, historyEvent],
+		enabled: read,
+		placeholderData: keepPreviousData,
+		queryFn: async () => {
+			const { data, error } = await api.GET('/api/v1/history', {
+				params: {
+					query: {
+						page: historyPage,
+						pageSize: HISTORY_PAGE_SIZE,
+						event: historyEvent || undefined
+					}
+				}
+			});
+			if (!data) throw new Error(error?.detail ?? 'The history could not be loaded.');
+			return data;
+		}
+	}));
+
+	const historyPages = $derived(pageCount(history.data?.total ?? 0, HISTORY_PAGE_SIZE));
+
+	/** A new event filter starts on the first page. */
+	function historyFiltered(event: string) {
+		historyEvent = event;
+		historyPage = 1;
+	}
 
 	let removing = $state<QueueItem | null>(null);
 	let removeOpen = $state(false);
@@ -220,6 +266,122 @@
 			</Table.Body>
 		</Table.Root>
 	{/if}
+
+	<section class="mt-10" aria-labelledby="history-heading">
+		<h2 id="history-heading" class="text-xl font-semibold">
+			History
+			{#if history.data}
+				<span class="text-sm font-normal text-muted-foreground">
+					{history.data.total === 1 ? '1 event' : `${history.data.total} events`}
+				</span>
+			{/if}
+		</h2>
+		<p class="mt-1 text-sm text-muted-foreground">
+			Grabbed, imported, failed and blocklisted releases, newest first.
+		</p>
+
+		<div class="mt-4 flex flex-wrap items-end gap-3">
+			<label class="text-sm" for="history-event">
+				<span class="block text-muted-foreground">Event</span>
+			</label>
+			<select
+				id="history-event"
+				class="h-9 rounded-md border border-input bg-background px-3 text-sm"
+				value={historyEvent}
+				onchange={(event) => historyFiltered(event.currentTarget.value)}
+			>
+				<option value="">All events</option>
+				<option value="grabbed">Grabbed</option>
+				<option value="imported">Imported</option>
+				<option value="failed">Failed</option>
+				<option value="blocklisted">Blocklisted</option>
+			</select>
+		</div>
+
+		{#if history.isPending}
+			<p class="mt-4 text-muted-foreground">Loading…</p>
+		{:else if history.isError}
+			<p role="alert" class="mt-4 text-destructive">{history.error.message}</p>
+		{:else if history.data.items.length === 0}
+			<p class="mt-4 text-muted-foreground">No history entries.</p>
+		{:else}
+			<Table.Root class="mt-4">
+				<Table.Header>
+					<Table.Row>
+						<Table.Head class="w-36">When</Table.Head>
+						<Table.Head>Title</Table.Head>
+						<Table.Head>Event</Table.Head>
+						<Table.Head>Release</Table.Head>
+						<Table.Head>Details</Table.Head>
+					</Table.Row>
+				</Table.Header>
+				<Table.Body>
+					{#each history.data.items as item (item.id)}
+						<Table.Row>
+							<Table.Cell class="whitespace-nowrap tabular-nums">
+								{historyDate(item.createdAt)}
+							</Table.Cell>
+							<Table.Cell class="font-medium">
+								{#if item.movieId !== null}
+									<a
+										class="underline-offset-4 hover:underline"
+										href={resolve('/(app)/library/[id]', { id: String(item.movieId) })}
+									>
+										{historyTitle(item)}
+									</a>
+									{#if item.movieYear !== null}
+										<span class="text-xs text-muted-foreground">({item.movieYear})</span>
+									{/if}
+								{:else}
+									{historyTitle(item)}
+								{/if}
+							</Table.Cell>
+							<Table.Cell>
+								<Badge variant={eventBadgeVariant(item.event)}>{eventLabel(item.event)}</Badge>
+							</Table.Cell>
+							<Table.Cell class="max-w-xs">
+								{#if historyRelease(item)}
+									<div class="truncate" title={historyRelease(item) ?? undefined}>
+										{historyRelease(item)}
+									</div>
+								{:else}
+									—
+								{/if}
+							</Table.Cell>
+							<Table.Cell class="max-w-xs">
+								{#if historyDetail(item)}
+									<div class="truncate" title={historyDetail(item) ?? undefined}>
+										{historyDetail(item)}
+									</div>
+								{:else}
+									—
+								{/if}
+							</Table.Cell>
+						</Table.Row>
+					{/each}
+				</Table.Body>
+			</Table.Root>
+			<div class="mt-4 flex items-center gap-3 text-sm">
+				<Button
+					variant="outline"
+					size="sm"
+					disabled={historyPage <= 1}
+					onclick={() => (historyPage -= 1)}
+				>
+					Previous
+				</Button>
+				<span>Page {historyPage} of {historyPages}</span>
+				<Button
+					variant="outline"
+					size="sm"
+					disabled={historyPage >= historyPages}
+					onclick={() => (historyPage += 1)}
+				>
+					Next
+				</Button>
+			</div>
+		{/if}
+	</section>
 
 	{#if manage}
 		<section class="mt-10" aria-labelledby="blocklist-heading">
