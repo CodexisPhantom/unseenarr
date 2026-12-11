@@ -20,6 +20,7 @@ pub mod download_clients;
 pub mod downloads;
 pub mod entities;
 pub mod history;
+pub mod import_exclusions;
 pub mod import_sources;
 pub mod indexers;
 pub mod libraries;
@@ -219,6 +220,7 @@ mod tests {
             "episode_files",
             "episodes",
             "api_keys",
+            "import_exclusions",
             "import_map",
             "import_sources",
             "indexer_tags",

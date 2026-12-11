@@ -37,6 +37,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0026BlocklistUniqueRelease),
             Box::new(M0027BlocklistNormalizedKey),
             Box::new(M0028RateLimitCounters),
+            Box::new(M0029ImportExclusions),
         ]
     }
 }
@@ -1481,6 +1482,48 @@ impl MigrationTrait for M0028RateLimitCounters {
         manager
             .get_connection()
             .execute_unprepared(M0028_UP)
+            .await?;
+        Ok(())
+    }
+}
+
+struct M0029ImportExclusions;
+
+impl MigrationName for M0029ImportExclusions {
+    fn name(&self) -> &str {
+        "m0029_import_exclusions"
+    }
+}
+
+/// The import exclusion list (docs/04-database.md, issue #355). One row per
+/// excluded movie or show, matched by provider ids. A movie has only a TMDB
+/// id; a show has a TMDB id, a TVDB id, or both, and exclusion matches on
+/// either. The partial unique indexes keep one row per id per kind.
+const M0029_UP: &str = r#"
+CREATE TABLE import_exclusions (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    kind text NOT NULL CHECK (kind IN ('movie', 'show')),
+    tmdb_id integer,
+    tvdb_id integer,
+    title text NOT NULL,
+    created_at text NOT NULL,
+    CHECK (tmdb_id IS NOT NULL OR tvdb_id IS NOT NULL),
+    CHECK (kind = 'show' OR tvdb_id IS NULL)
+);
+CREATE UNIQUE INDEX import_exclusions_movie_tmdb
+    ON import_exclusions (tmdb_id) WHERE kind = 'movie';
+CREATE UNIQUE INDEX import_exclusions_show_tmdb
+    ON import_exclusions (tmdb_id) WHERE kind = 'show' AND tmdb_id IS NOT NULL;
+CREATE UNIQUE INDEX import_exclusions_show_tvdb
+    ON import_exclusions (tvdb_id) WHERE kind = 'show' AND tvdb_id IS NOT NULL;
+"#;
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0029ImportExclusions {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .get_connection()
+            .execute_unprepared(M0029_UP)
             .await?;
         Ok(())
     }

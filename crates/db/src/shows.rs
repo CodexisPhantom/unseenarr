@@ -475,6 +475,8 @@ pub enum ShowError {
     TmdbTaken,
     /// A show with the same TVDB id is in the library already.
     TvdbTaken,
+    /// The show is on the import exclusion list, by TMDB or TVDB id.
+    Excluded,
     Provider(MetadataError),
     Db(DbErr),
 }
@@ -700,6 +702,17 @@ pub async fn create_with_season_flags(
         && find_by_tvdb_id(db, tvdb).await?.is_some()
     {
         return Err(ShowError::TvdbTaken);
+    }
+    // Enforced here, in the one place every add path goes through (see
+    // `movies::create_with_files`). A metadata TMDB id of 0 means absent.
+    if crate::import_exclusions::is_show_excluded(
+        db,
+        (new.metadata.tmdb_id != 0).then_some(new.metadata.tmdb_id),
+        new.metadata.tvdb_id,
+    )
+    .await?
+    {
+        return Err(ShowError::Excluded);
     }
     let now = crate::now();
     let mut meta = new.metadata;
