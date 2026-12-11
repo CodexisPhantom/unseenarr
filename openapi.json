@@ -8144,10 +8144,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/GuideItem"
-                  }
+                  "$ref": "#/components/schemas/GuideList"
                 }
               }
             }
@@ -8764,7 +8761,8 @@
           "kind",
           "trashId",
           "name",
-          "action"
+          "action",
+          "scoreChanges"
         ],
         "properties": {
           "action": {
@@ -8783,6 +8781,13 @@
               "null"
             ]
           },
+          "scoreChanges": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ScoreChange"
+            },
+            "description": "Every score this change sets that differs from the current one."
+          },
           "trashId": {
             "type": "string"
           }
@@ -8800,6 +8805,14 @@
           },
           "kind": {
             "type": "string"
+          },
+          "targetProfileId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "For a `quality_profile` item: write the guide profile onto this\nexisting local profile instead of creating the guide's profile.\nIgnored items still create or update by guide trash id linkage."
           },
           "trashId": {
             "type": "string"
@@ -9820,9 +9833,20 @@
           "state",
           "keepInSync",
           "guideCommit",
-          "updatedAt"
+          "updatedAt",
+          "guideData",
+          "appliedLocal",
+          "currentLocal"
         ],
         "properties": {
+          "appliedLocal": {
+            "type": "object",
+            "description": "The snapshot taken when the item was last applied, when present."
+          },
+          "currentLocal": {
+            "type": "object",
+            "description": "The current local object, present only for `changed_locally` and\n`update_available` items so the browser can diff it."
+          },
           "description": {
             "type": [
               "string",
@@ -9831,6 +9855,10 @@
           },
           "guideCommit": {
             "type": "string"
+          },
+          "guideData": {
+            "type": "object",
+            "description": "The guide content in the same shape as `currentLocal`, present only\nfor `update_available` items so the browser can diff the change."
           },
           "id": {
             "type": "integer",
@@ -9852,8 +9880,37 @@
           "trashId": {
             "type": "string"
           },
+          "trashUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The item's page in the TRaSH guides, when the guide JSON carries one."
+          },
           "updatedAt": {
             "type": "string"
+          }
+        }
+      },
+      "GuideList": {
+        "type": "object",
+        "description": "The guide items plus when they were last synced successfully.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GuideItem"
+            }
+          },
+          "lastSyncAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The last completed sync (scheduled or manual), or `null` before the\nfirst one finishes."
           }
         }
       },
@@ -13130,6 +13187,35 @@
           },
           "permission": {
             "$ref": "#/components/schemas/Permission"
+          }
+        }
+      },
+      "ScoreChange": {
+        "type": "object",
+        "description": "One custom format score a profile change sets.",
+        "required": [
+          "trashId",
+          "name",
+          "newScore"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "newScore": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "oldScore": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The score in the target profile before the change; `null` when the\nprofile or the format did not exist yet."
+          },
+          "trashId": {
+            "type": "string"
           }
         }
       },

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import ExternalLinkIcon from '@lucide/svelte/icons/external-link';
 	import RotateCwIcon from '@lucide/svelte/icons/rotate-cw';
 	import SearchIcon from '@lucide/svelte/icons/search';
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
@@ -9,6 +10,8 @@
 	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
 	import * as Dialog from '#lib/components/ui/dialog/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
+	import { Label } from '#lib/components/ui/label/index.js';
+	import * as Select from '#lib/components/ui/select/index.js';
 	import { Switch } from '#lib/components/ui/switch/index.js';
 	import * as Table from '#lib/components/ui/table/index.js';
 	import { session } from '#lib/session.svelte.js';
@@ -17,13 +20,17 @@
 		changeActionLabel,
 		changeActionVariant,
 		changeSummary,
+		diffLines,
 		effectiveChanges,
 		groupGuideItems,
 		guideKinds,
 		guideKey,
+		hasDiff,
 		hiddenSelectionCount,
 		kindLabel,
+		lastSyncLabel,
 		matchesGuideQuery,
+		scoreChangeLabel,
 		stateBadgeVariant,
 		stateLabel,
 		syncSummary,
@@ -47,17 +54,32 @@
 		}
 	}));
 
+	const profiles = createQuery(() => ({
+		queryKey: ['quality-profiles'],
+		enabled: manage,
+		queryFn: async () => {
+			const { data, error } = await api.GET('/api/v1/quality-profiles');
+			if (!data) throw new Error(error?.detail ?? 'The quality profiles could not be loaded.');
+			return data;
+		}
+	}));
+
 	const queryClient = useQueryClient();
 
 	let search = $state('');
 	let kind = $state('all');
 	let selected = $state<string[]>([]);
 	let keepInSync = $state<Record<string, boolean>>({});
+	// The existing profile a guide profile overwrites, or null to create one.
+	let targetProfileId = $state<number | null>(null);
 	let notice = $state('');
 	let previewOpen = $state(false);
 	let planned = $state<AppliedChange[] | null>(null);
+	let diffItem = $state<GuideItem | null>(null);
+	let diffOpen = $state(false);
 
-	const items = $derived(guides.data ?? []);
+	const items = $derived(guides.data?.items ?? []);
+	const lastSyncAt = $derived(guides.data?.lastSyncAt ?? null);
 	const kinds = $derived(guideKinds(items));
 	const filtered = $derived(items.filter((entry) => matchesGuideQuery(entry, search, kind)));
 	const groups = $derived(groupGuideItems(filtered));
@@ -68,6 +90,25 @@
 	);
 	const plannedChanges = $derived(planned ? effectiveChanges(planned) : []);
 	const plannedCount = $derived(plannedChanges.length);
+	const selectedHasProfile = $derived(
+		selectedItems.some((entry) => entry.kind === 'quality_profile')
+	);
+	const diffRows = $derived(
+		diffItem
+			? diffLines(
+					diffItem.appliedLocal,
+					diffItem.state === 'update_available' ? diffItem.guideData : diffItem.currentLocal
+				)
+			: []
+	);
+	const diffAfterLabel = $derived(
+		diffItem?.state === 'update_available' ? 'Guide update' : 'Current local'
+	);
+
+	function openDiff(entry: GuideItem) {
+		diffItem = entry;
+		diffOpen = true;
+	}
 
 	const keepsInSync = (entry: GuideItem) => keepInSync[guideKey(entry)] ?? entry.keepInSync;
 
@@ -83,7 +124,7 @@
 	const plan = createMutation(() => ({
 		mutationFn: async (chosen: GuideItem[]) => {
 			const { data, error } = await api.POST('/api/v1/trash-guides/apply', {
-				body: { dryRun: true, items: applyItems(chosen, keepInSync) }
+				body: { dryRun: true, items: applyItems(chosen, keepInSync, targetProfileId) }
 			});
 			if (!data) throw new Error(error?.detail ?? 'The preview could not be built.');
 			return data;
@@ -97,7 +138,7 @@
 	const applyNow = createMutation(() => ({
 		mutationFn: async () => {
 			const { data, error } = await api.POST('/api/v1/trash-guides/apply', {
-				body: { dryRun: false, items: applyItems(selectedItems, keepInSync) }
+				body: { dryRun: false, items: applyItems(selectedItems, keepInSync, targetProfileId) }
 			});
 			if (!data) throw new Error(error?.detail ?? 'The guides could not be applied.');
 			return data;
@@ -108,11 +149,13 @@
 			planned = null;
 			selected = [];
 			keepInSync = {};
+			targetProfileId = null;
 			notice =
 				applied === 0
 					? 'Nothing needed a change.'
 					: `Applied ${applied} ${applied === 1 ? 'change' : 'changes'}.`;
 			queryClient.invalidateQueries({ queryKey: ['trash-guides'] });
+			queryClient.invalidateQueries({ queryKey: ['quality-profiles'] });
 		}
 	}));
 
@@ -143,6 +186,7 @@
 				Quality profiles and custom formats maintained by the TRaSH guides. Select items to see
 				every change before anything is applied.
 			</p>
+			<p class="mt-1 text-sm text-muted-foreground">{lastSyncLabel(lastSyncAt)}</p>
 		</div>
 		{#if canSync}
 			<Button
@@ -245,6 +289,37 @@
 			{/if}
 		</div>
 
+		{#if manage && selectedHasProfile}
+			<div class="mt-4 flex max-w-xl flex-wrap items-end gap-3">
+				<div class="grid flex-1 gap-1.5">
+					<Label for="trash-guide-target">Target quality profile</Label>
+					<Select.Root
+						type="single"
+						value={targetProfileId === null ? 'new' : String(targetProfileId)}
+						onValueChange={(value) =>
+							(targetProfileId = value === 'new' ? null : Number(value))}
+					>
+						<Select.Trigger id="trash-guide-target" class="w-full">
+							{profiles.data?.find((profile) => profile.id === targetProfileId)?.name ??
+								'Create new profile'}
+						</Select.Trigger>
+						<Select.Content>
+							<Select.Item value="new" label="Create new profile" />
+							{#each profiles.data ?? [] as profile (profile.id)}
+								<Select.Item value={String(profile.id)} label={profile.name} />
+							{/each}
+						</Select.Content>
+					</Select.Root>
+					{#if profiles.isError}
+						<p class="text-xs text-destructive">{profiles.error.message}</p>
+					{/if}
+				</div>
+				<p class="pb-1 text-sm text-muted-foreground">
+					A chosen profile keeps its name and takes the guide settings and scores.
+				</p>
+			</div>
+		{/if}
+
 		{#if filtered.length === 0}
 			<div class="mt-6 rounded-lg border border-dashed p-6">
 				<p class="font-medium">No guides match</p>
@@ -297,6 +372,20 @@
 									{/if}
 									<Table.Cell>
 										<span class="font-medium">{entry.name}</span>
+										{#if entry.trashUrl}
+											<!-- External guide page; the API only serves validated https://trash-guides.info URLs. -->
+											<!-- eslint-disable svelte/no-navigation-without-resolve -->
+											<a
+												class="ms-2 inline-flex items-center gap-1 text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+												href={entry.trashUrl}
+												target="_blank"
+												rel="noreferrer"
+											>
+												Guide
+												<ExternalLinkIcon class="size-3.5" />
+											</a>
+											<!-- eslint-enable svelte/no-navigation-without-resolve -->
+										{/if}
 										{#if entry.description}
 											<p class="mt-0.5 max-w-prose text-sm text-muted-foreground">
 												{entry.description}
@@ -304,9 +393,22 @@
 										{/if}
 									</Table.Cell>
 									<Table.Cell>
-										<Badge variant={stateBadgeVariant(entry.state)}>
-											{stateLabel(entry.state)}
-										</Badge>
+										<div class="flex flex-col items-start gap-1">
+											<Badge variant={stateBadgeVariant(entry.state)}>
+												{stateLabel(entry.state)}
+											</Badge>
+											{#if hasDiff(entry)}
+												<Button
+													type="button"
+													variant="ghost"
+													size="sm"
+													class="-ms-2 px-2"
+													onclick={() => openDiff(entry)}
+												>
+													View differences
+												</Button>
+											{/if}
+										</div>
 									</Table.Cell>
 									{#if manage}
 										<Table.Cell>
@@ -354,6 +456,13 @@
 								<p class="text-sm text-muted-foreground">
 									{kindLabel(entry.kind)}{entry.reason ? ` · ${entry.reason}` : ''}
 								</p>
+								{#if entry.scoreChanges.length > 0}
+									<ul class="mt-1 space-y-0.5 text-sm tabular-nums">
+										{#each entry.scoreChanges as score (score.trashId)}
+											<li>{scoreChangeLabel(score)}</li>
+										{/each}
+									</ul>
+								{/if}
 							</div>
 						</li>
 					{/each}
@@ -378,6 +487,41 @@
 					? 'Applying…'
 					: `Apply ${plannedCount} ${plannedCount === 1 ? 'change' : 'changes'}`}
 			</Button>
+		</Dialog.Footer>
+	</Dialog.Content>
+</Dialog.Root>
+
+<Dialog.Root bind:open={diffOpen}>
+	<Dialog.Content class="max-h-[90svh] overflow-y-auto sm:max-w-xl">
+		<Dialog.Header>
+			<Dialog.Title>Differences</Dialog.Title>
+			<Dialog.Description>
+				{diffItem ? `${diffItem.name} · ${stateLabel(diffItem.state)}` : ''}
+			</Dialog.Description>
+		</Dialog.Header>
+
+		{#if diffItem}
+			{#if diffRows.length === 0}
+				<p class="text-sm text-muted-foreground">
+					No differences between the applied copy and {diffAfterLabel.toLowerCase()}.
+				</p>
+			{:else}
+				<div class="grid grid-cols-[1fr_1fr] gap-x-4 gap-y-1 text-sm">
+					<p class="font-medium">Applied when last synced</p>
+					<p class="font-medium">{diffAfterLabel}</p>
+					{#each diffRows as row (row.path)}
+						<div class="min-w-0">
+							<p class="font-mono text-xs break-all text-muted-foreground">{row.path}</p>
+							<p class="font-mono text-xs break-all">{row.before}</p>
+						</div>
+						<p class="min-w-0 font-mono text-xs break-all">{row.after}</p>
+					{/each}
+				</div>
+			{/if}
+		{/if}
+
+		<Dialog.Footer>
+			<Button type="button" variant="outline" onclick={() => (diffOpen = false)}>Close</Button>
 		</Dialog.Footer>
 	</Dialog.Content>
 </Dialog.Root>
