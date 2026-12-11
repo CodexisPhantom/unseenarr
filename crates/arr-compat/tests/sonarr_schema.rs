@@ -829,6 +829,49 @@ fn kind_of(value: &Value) -> &'static str {
     }
 }
 
+/// One representative sample merging every value in `samples`.
+///
+/// Objects take the union of their keys, arrays pool every sample's
+/// items, and `null` never wins over a real value: a sample array can
+/// hold variants (a quality-profile quality item with a `quality`
+/// object next to a group with `quality: null` and nested `items`),
+/// and every recorded item must be checked against the fullest shape
+/// those variants collectively show, rather than against whichever
+/// variant happens to be first.
+fn merged_sample(samples: &[Value]) -> Value {
+    let samples: Vec<&Value> = samples.iter().filter(|value| !value.is_null()).collect();
+    let Some(first) = samples.first() else {
+        return Value::Null;
+    };
+    if samples.iter().all(|value| value.is_object()) {
+        let keys: BTreeSet<&String> = samples
+            .iter()
+            .filter_map(|value| value.as_object())
+            .flat_map(|map| map.keys())
+            .collect();
+        let mut merged = serde_json::Map::new();
+        for key in keys {
+            let values: Vec<Value> = samples
+                .iter()
+                .filter_map(|value| value.as_object().and_then(|map| map.get(key)))
+                .cloned()
+                .collect();
+            merged.insert(key.clone(), merged_sample(&values));
+        }
+        Value::Object(merged)
+    } else if samples.iter().all(|value| value.is_array()) {
+        let mut items = Vec::new();
+        for sample in samples {
+            if let Value::Array(inner) = sample {
+                items.extend(inner.iter().cloned());
+            }
+        }
+        Value::Array(items)
+    } else {
+        (*first).clone()
+    }
+}
+
 fn compare_keys(recorded: &Value, ours: &Value, path: &str, problems: &mut Vec<String>) {
     match (recorded, ours) {
         (Value::Object(recorded_map), Value::Object(our_map)) => {
@@ -854,25 +897,27 @@ fn compare_keys(recorded: &Value, ours: &Value, path: &str, problems: &mut Vec<S
             }
         }
         (Value::Array(recorded_items), Value::Array(our_items)) => {
-            let element_path = format!("{path}[]");
-            if let (Some(recorded_first), Some(our_first)) =
-                (recorded_items.first(), our_items.first())
-            {
-                compare_keys(recorded_first, our_first, &element_path, problems);
-            }
-            // Later recorded elements must not carry keys our first element
-            // lacks; their own nested shapes are covered by the schema check.
-            if let Some(our_first) = our_items.first().and_then(Value::as_object) {
-                for (index, item) in recorded_items.iter().enumerate().skip(1) {
-                    if let Value::Object(map) = item {
-                        for key in map.keys() {
-                            if !our_first.contains_key(key) {
-                                problems.push(format!(
-                                    "{element_path}[{index}].{key}: recorded but missing in ours"
-                                ));
-                            }
-                        }
-                    }
+            if our_items.is_empty() {
+                for index in 0..recorded_items.len() {
+                    problems.push(format!(
+                        "{path}[{index}]: recorded item but ours has no sample item"
+                    ));
+                }
+            } else {
+                // Every recorded item is compared recursively, not just
+                // the first. The sample is the merged shape of all our
+                // items (see `merged_sample`), so a later item cannot
+                // hide a missing key or a wrong type behind an earlier
+                // item, and a group item's nested items are checked
+                // even though a quality item's are empty.
+                let sample = merged_sample(our_items);
+                for (index, recorded_item) in recorded_items.iter().enumerate() {
+                    compare_keys(
+                        recorded_item,
+                        &sample,
+                        &format!("{path}[{index}]"),
+                        problems,
+                    );
                 }
             }
         }
@@ -1025,4 +1070,68 @@ fn recorded_fixtures_validate_and_match_our_key_sets() {
             );
         }
     }
+}
+
+#[test]
+fn compare_keys_rejects_a_later_array_item_missing_a_key() {
+    let recorded = json!({
+        "languages": [{"id": 1, "name": "English"}, {"id": 2}]
+    });
+    let ours = json!({"languages": [{"id": 1, "name": "English"}]});
+    let mut problems = Vec::new();
+    compare_keys(&recorded, &ours, "LanguageProfileResource", &mut problems);
+    assert_eq!(
+        problems,
+        ["LanguageProfileResource.languages[1].name: in ours but not recorded"]
+    );
+}
+
+#[test]
+fn compare_keys_rejects_a_later_array_item_with_the_wrong_type() {
+    let recorded = json!({
+        "languages": [{"id": 1, "name": "English"}, {"id": 2, "name": 2}]
+    });
+    let ours = json!({"languages": [{"id": 1, "name": "English"}]});
+    let mut problems = Vec::new();
+    compare_keys(&recorded, &ours, "LanguageProfileResource", &mut problems);
+    assert_eq!(
+        problems,
+        ["LanguageProfileResource.languages[1].name: recorded number but ours string"]
+    );
+}
+
+#[test]
+fn compare_keys_rejects_a_missing_key_in_a_later_items_nested_array() {
+    // The second top-level item is a group: its nested items only appear
+    // in the second sample item, so checking later items against the
+    // first sample item alone would never reach them.
+    let recorded = json!({
+        "items": [
+            {"id": 3, "quality": {"id": 3}, "items": []},
+            {
+                "id": 1000,
+                "quality": null,
+                "items": [
+                    {"id": 3, "quality": {"id": 3}, "items": []},
+                    {"id": 15, "items": []}
+                ]
+            }
+        ]
+    });
+    let ours = json!({
+        "items": [
+            {"id": 0, "quality": {"id": 0}, "items": []},
+            {
+                "id": 1000,
+                "quality": null,
+                "items": [{"id": 3, "quality": {"id": 3}, "items": []}]
+            }
+        ]
+    });
+    let mut problems = Vec::new();
+    compare_keys(&recorded, &ours, "QualityProfileResource", &mut problems);
+    assert_eq!(
+        problems,
+        ["QualityProfileResource.items[1].items[1].quality: in ours but not recorded"]
+    );
 }
