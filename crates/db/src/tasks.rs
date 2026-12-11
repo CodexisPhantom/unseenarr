@@ -95,3 +95,75 @@ pub async fn set_interval(
         .await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::temp_db;
+
+    #[tokio::test]
+    async fn upsert_inserts_then_updates_interval_and_lists_by_name() {
+        let (db, _dir) = temp_db().await;
+        upsert(&db, "b.task", 60).await.unwrap();
+        upsert(&db, "a.task", 120).await.unwrap();
+
+        let rows = list(&db).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "a.task");
+        assert_eq!(rows[0].interval_seconds, 120);
+        assert_eq!(rows[1].name, "b.task");
+        assert!(find(&db, "missing").await.unwrap().is_none());
+
+        upsert(&db, "a.task", 30).await.unwrap();
+        let row = find(&db, "a.task").await.unwrap().unwrap();
+        assert_eq!(row.interval_seconds, 30);
+        // A zero interval is clamped, never stored.
+        upsert(&db, "a.task", 0).await.unwrap();
+        assert_eq!(
+            find(&db, "a.task").await.unwrap().unwrap().interval_seconds,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_running_and_finished_update_the_row_and_missing_is_a_noop() {
+        let (db, _dir) = temp_db().await;
+        mark_running(&db, "missing", "2026-01-01T00:00:00.000Z")
+            .await
+            .unwrap();
+        mark_finished(&db, "missing", "failed", Some("boom"))
+            .await
+            .unwrap();
+        set_interval(&db, "missing", 10).await.unwrap();
+        assert!(find(&db, "missing").await.unwrap().is_none());
+
+        upsert(&db, "job", 60).await.unwrap();
+        mark_finished(&db, "job", "failed", Some("boom"))
+            .await
+            .unwrap();
+        mark_running(&db, "job", "2026-01-02T00:00:00.000Z")
+            .await
+            .unwrap();
+        let row = find(&db, "job").await.unwrap().unwrap();
+        assert_eq!(row.last_run_at.as_deref(), Some("2026-01-02T00:00:00.000Z"));
+        assert_eq!(row.last_status.as_deref(), Some("running"));
+        assert_eq!(row.last_error, None);
+
+        mark_finished(&db, "job", "ok", None).await.unwrap();
+        let row = find(&db, "job").await.unwrap().unwrap();
+        assert_eq!(row.last_status.as_deref(), Some("ok"));
+        assert_eq!(row.last_error, None);
+
+        // Re-upserting the interval keeps the last run fields.
+        upsert(&db, "job", 45).await.unwrap();
+        let row = find(&db, "job").await.unwrap().unwrap();
+        assert_eq!(row.interval_seconds, 45);
+        assert_eq!(row.last_status.as_deref(), Some("ok"));
+
+        set_interval(&db, "job", 90).await.unwrap();
+        assert_eq!(
+            find(&db, "job").await.unwrap().unwrap().interval_seconds,
+            90
+        );
+    }
+}
