@@ -331,9 +331,15 @@ whatever episodes the release covers.
 | `import_sources` | `id` int PK, `kind` text (`radarr` or `prowlarr`), `name`, `url`, `api_key` (secret), `target_quality_profile_id` int null FK set null, `remote_path` null, `local_path` null, `last_import_at` null, `created_at`, `updated_at` | unique(`url`), both path columns set or both null |
 | `trash_guide_items` | `id` int PK, `kind` text (`custom_format`, `cf_group`, `quality_profile`, `quality_size`), `trash_id` text, `name`, `description` text null, `data` json, `guide_commit` text, `keep_in_sync` bool default false, `applied_at` text null, `applied_data_hash` text null, `applied_local` json null, `updated_at` | unique(`kind`, `trash_id`) |
 | `import_map` | `source_id` int FK cascade, `resource` text, `source_resource_id` int, `local_id` int | PK(`source_id`, `resource`, `source_resource_id`) |
+| `import_exclusions` | `id` int PK, `kind` text (`movie` or `show`), `tmdb_id` int null, `tvdb_id` int null, `title`, `created_at` | one row per provider id per kind (partial unique indexes); at least one id set; `tvdb_id` only for shows |
 
-`import_map` makes instance import safe to re-run. `trash_guide_items` is a
-local copy of the published TRaSH guide data; it can be rebuilt at any time.
+`import_map` makes instance import safe to re-run. `import_exclusions` is
+the exclusion list: deleting a movie or show with `addImportExclusion=true`
+records its provider ids here, and every add path (native, compat, instance
+import, library adoption, a monitored collection) refuses or skips a title
+that matches, by TMDB id for movies and by TMDB or TVDB id for shows.
+`trash_guide_items` is a local copy of the published TRaSH guide data; it
+can be rebuilt at any time.
 
 ## ER diagram
 

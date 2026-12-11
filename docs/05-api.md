@@ -32,6 +32,7 @@ This document explains the conventions. The compat APIs are in
 | Tasks | `/tasks`, `/tasks/{name}/run` | M5 |
 | Blocklist, history | `/blocklist`, `/history` | M5 |
 | Import sources | `/import-sources`, `/import-sources/test`, `/import-sources/order`, `/import-sources/{id}/preview`, `/import-sources/{id}/run` | M6 |
+| Import exclusions | `/import-exclusions` | #355 |
 | Settings | `/settings` | M2 onward |
 | Requests | `/requests`, `/requests/lookup`, `/me/requests` | M11 design (ADR 0013), implementation #396 |
 

@@ -466,6 +466,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/import-exclusions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Every exclusion, by kind then title. */
+        get: operations["list_exclusions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/import-exclusions/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Removes one exclusion, so the title can be added again. */
+        delete: operations["delete_exclusion"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/import-sources": {
         parameters: {
             query?: never;
@@ -908,6 +942,8 @@ export interface paths {
         /**
          * Removes a movie from the library. With `deleteFiles=true` the movie's
          *     folder is deleted from disk too; by default the folder stays untouched.
+         *     With `addImportExclusion=true` the movie joins the import exclusion
+         *     list, so no add path re-adds it until the entry is removed.
          */
         delete: operations["delete_movie"];
         options?: never;
@@ -1764,6 +1800,8 @@ export interface paths {
         /**
          * Removes a show from the library. With `deleteFiles=true` the show's
          *     folder is deleted from disk too; by default the folder stays untouched.
+         *     With `addImportExclusion=true` the show joins the import exclusion
+         *     list, so no add path re-adds it until the entry is removed.
          */
         delete: operations["delete_show"];
         options?: never;
@@ -2448,6 +2486,19 @@ export interface components {
         };
         /** @description One Radarr custom format object or an array of them. */
         ImportCustomFormatsRequest: components["schemas"]["RadarrCustomFormat"][] | components["schemas"]["RadarrCustomFormat"];
+        ImportExclusion: {
+            createdAt: string;
+            /** Format: int32 */
+            id: number;
+            /** @description `movie` or `show`. */
+            kind: string;
+            /** @description The title the movie or show had when it was excluded. */
+            title: string;
+            /** Format: int32 */
+            tmdbId?: number | null;
+            /** Format: int32 */
+            tvdbId?: number | null;
+        };
         /** @description The import settings. */
         ImportSettings: {
             /**
@@ -5414,6 +5465,74 @@ export interface operations {
             };
         };
     };
+    list_exclusions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The exclusion list */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportExclusion"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_exclusion: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Exclusion id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such exclusion */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     list_sources: {
         parameters: {
             query?: never;
@@ -6813,7 +6932,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The movie is already added (`movie_exists`), its folder name is taken (`folder_taken`) or the TMDB key is not set (`tmdb_not_configured`) */
+            /** @description The movie is already added (`movie_exists`), on the import exclusion list (`movie_excluded`), its folder name is taken (`folder_taken`) or the TMDB key is not set (`tmdb_not_configured`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -6947,6 +7066,11 @@ export interface operations {
             query?: {
                 /** @description Also delete the movie's folder on disk. Default `false`. */
                 deleteFiles?: boolean;
+                /**
+                 * @description Put the movie on the import exclusion list, so no add path re-adds
+                 *     it. Default `false`.
+                 */
+                addImportExclusion?: boolean;
             };
             header?: never;
             path: {
@@ -9764,7 +9888,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The show is already added (`show_exists`) or no metadata provider key is set (`provider_not_configured`) */
+            /** @description The show is already added (`show_exists`), on the import exclusion list (`show_excluded`) or no metadata provider key is set (`provider_not_configured`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -9898,6 +10022,11 @@ export interface operations {
             query?: {
                 /** @description Also delete the show's folder on disk. Default `false`. */
                 deleteFiles?: boolean;
+                /**
+                 * @description Put the show on the import exclusion list, so no add path re-adds
+                 *     it. Default `false`.
+                 */
+                addImportExclusion?: boolean;
             };
             header?: never;
             path: {

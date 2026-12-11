@@ -77,6 +77,10 @@ A movie present in two instances is merged by `tmdbId`, and nothing is lost:
   second one stays where it is and is recorded with its real path. The
   report lists these movies.
 
+A movie on the import exclusion list is skipped instead of imported, in a
+preview and a run alike, and the report names it. Merging a movie that is
+already in the library is not an add and is unaffected.
+
 Custom formats with the same name and different conditions in two instances:
 the first source wins, the second is imported as `<name> (<source name>)`
 and reported.
@@ -248,8 +252,9 @@ Notes:
   `400` validation array (`SeriesExistsValidator`).
 - `POST /series` with `addOptions.searchForMissingEpisodes = true`: the add
   succeeds and the search is skipped with a `warn` log line, both when the
-  key lacks `search:run` and while the Sonarr compat command is unimplemented. `DELETE /series/{id}` accepts and ignores `addImportExclusion`;
-  with `deleteFiles=true` the library record is removed first and the show
+  key lacks `search:run` and while the Sonarr compat command is unimplemented. `DELETE /series/{id}` with
+  `addImportExclusion=true` puts the show on the import exclusion list (see
+  Known differences); with `deleteFiles=true` the library record is removed first and the show
   folder discarded after it (compat handler only; the native shows delete
   discards first and is unchanged), so a failed discard leaves an orphan
   folder on disk — logged as an `error` with its path — and the removal
@@ -462,6 +467,16 @@ are written with their M6 issues.
   `library:add` adds directly, as Seerr needs. Native requests live only on
   `/api/v1/requests`; a title added through the compat API fulfils a pending
   native request for it instead of duplicating the title.
+- Import exclusions (#355): deleting a movie or show with
+  `addImportExclusion=true` (compat or native delete) records the title by
+  TMDB id (movies; shows by TMDB or TVDB id). Every add path consults the
+  list: native adds return `409` (`movie_excluded`/`show_excluded`), compat
+  adds return a `400` validation array (`ImportExclusionValidator` on
+  `tmdbId`/`tvdbId`), an instance import or library adoption reports the
+  title as skipped, and a monitored collection leaves it out. The list is
+  managed natively (`GET`/`DELETE /api/v1/import-exclusions`); the compat
+  `/importexclusion` management endpoints are not implemented, and a
+  source instance's own exclusions are not imported.
 
 ## Decisions (2026-11-15)
 
@@ -490,8 +505,9 @@ Source: `seerr-team/seerr` at `fc53b3d`, `server/api/servarr/base.ts` and
   `monitored`, `minimumAvailability`, `tags` (replaced) and
   `qualityProfileId` (attached as a non-primary second profile).
 - Removal is `DELETE /movie/{id}?deleteFiles=true&addImportExclusion=false`;
-  a `404` is swallowed. The compat `DELETE` accepts and ignores
-  `addImportExclusion` (V1 has no import exclusions).
+  a `404` is swallowed. Seerr always sends `addImportExclusion=false`, so a
+  Seerr removal alone never excludes; with the parameter `true` the compat
+  delete records the exclusion (see Known differences).
 - Seerr does no validation-error parsing: a duplicate `POST` fails
   generically on its side.
 - A "4K server" entry pointing at Unseenarr runs the same flow against that
