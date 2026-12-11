@@ -1,10 +1,11 @@
 //! Adopting an existing library in place (docs/09-filesystem.md). Scan lists
 //! the sub-folders of a root folder that no movie uses and proposes a TMDB
 //! match for each; adopt stores the movies the user confirmed with their
-//! existing folder names and files. Nothing on disk is moved, renamed or
-//! deleted.
+//! existing folder names and files. The disk rescan reconciles the folders
+//! of movies already in the library with the files on disk now. Nothing on
+//! disk is moved, renamed or deleted.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path as FsPath, PathBuf};
 use std::sync::Arc;
 
@@ -28,6 +29,13 @@ use crate::access::{Caller, ImportRun, Require};
 use crate::audit::{Actor, ClientIp, Event, record};
 use crate::error::Problem;
 use crate::tmdb::{client, provider_error};
+
+/// Scheduled task that reconciles the movie folders with the database.
+pub const DISK_SCAN_TASK: &str = "library.disk_scan";
+/// Setting for the disk scan interval (`docs/10-configuration.md`).
+pub const DISK_SCAN_INTERVAL_KEY: &str = "tasks.disk_scan_interval_hours";
+/// Default disk scan interval, in hours.
+pub const DEFAULT_DISK_SCAN_HOURS: u64 = 24;
 
 /// TMDB calls in flight at once.
 const PARALLEL: usize = 8;
@@ -591,4 +599,242 @@ pub async fn adopt(
         adopted,
         failed: failed_items,
     }))
+}
+
+/// What one disk rescan did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RescanSummary {
+    /// Movie folders that could be read and were reconciled.
+    pub movies_scanned: u32,
+    /// Movies left untouched because their folder could not be read.
+    pub movies_skipped: u32,
+    /// Stored files whose file is gone from disk.
+    pub files_removed: u32,
+    /// Stored files whose size on disk changed.
+    pub files_updated: u32,
+    /// Video files found on disk that the movie did not have stored.
+    pub files_added: u32,
+    /// New files assigned to a movie profile that had no file.
+    pub files_matched: u32,
+}
+
+impl std::ops::AddAssign for RescanSummary {
+    fn add_assign(&mut self, other: Self) {
+        self.movies_scanned += other.movies_scanned;
+        self.movies_skipped += other.movies_skipped;
+        self.files_removed += other.files_removed;
+        self.files_updated += other.files_updated;
+        self.files_added += other.files_added;
+        self.files_matched += other.files_matched;
+    }
+}
+
+impl RescanSummary {
+    pub(crate) fn changed(&self) -> bool {
+        self.files_removed > 0 || self.files_updated > 0 || self.files_added > 0
+    }
+}
+
+/// Reconciles one movie folder with the stored files: a stored file that is
+/// gone from disk is removed (so its profile is wanted again), a file at a
+/// stored path gets its new size saved, and a new video file is stored. The
+/// largest new files fill the profiles that have no file, primary first, as
+/// adoption does; the rest stay unmanaged. Subtitle sidecars of the stored
+/// files are then synced, so a sidecar added or deleted by hand shows up.
+///
+/// A folder that cannot be read — missing, or its disk offline — changes
+/// nothing and counts as skipped: a temporarily unseen disk must not wipe
+/// the library's records. An empty but readable folder removes every
+/// stored file of the movie.
+async fn reconcile_movie(
+    state: &AppState,
+    movie: &db::entities::movies::Model,
+) -> Result<(RescanSummary, Option<i32>), String> {
+    let mut summary = RescanSummary::default();
+    let Some(root) = db::root_folders::find(&state.db, movie.root_folder_id)
+        .await
+        .map_err(|error| error.to_string())?
+    else {
+        tracing::warn!(
+            movie_id = movie.id,
+            "disk rescan: movie without root folder"
+        );
+        summary.movies_skipped = 1;
+        return Ok((summary, None));
+    };
+    let Some(dir) = crate::movies::movie_dir(&root.path, &movie.folder_name) else {
+        tracing::warn!(movie_id = movie.id, "disk rescan: unsafe folder name");
+        summary.movies_skipped = 1;
+        return Ok((summary, Some(root.library_id)));
+    };
+    let disk = tokio::task::spawn_blocking(move || video_files(&dir))
+        .await
+        .map_err(|error| error.to_string())?;
+    let disk = match disk {
+        Ok(files) => files,
+        Err(error) => {
+            tracing::warn!(movie_id = movie.id, %error, "disk rescan: folder not readable");
+            summary.movies_skipped = 1;
+            return Ok((summary, Some(root.library_id)));
+        }
+    };
+    summary.movies_scanned = 1;
+
+    let stored = db::movies::files_of(&state.db, movie.id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let on_disk: HashMap<&str, i64> = disk
+        .iter()
+        .map(|file| {
+            (
+                file.relative_path.as_str(),
+                i64::try_from(file.size).unwrap_or(i64::MAX),
+            )
+        })
+        .collect();
+    for file in &stored {
+        match on_disk.get(file.relative_path.as_str()) {
+            None => {
+                db::movies::delete_file(&state.db, file.id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                summary.files_removed += 1;
+            }
+            Some(size) if *size != file.size => {
+                db::movies::set_file_size(&state.db, file.id, *size)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                summary.files_updated += 1;
+            }
+            Some(_) => {}
+        }
+    }
+
+    let known: HashSet<&str> = stored
+        .iter()
+        .map(|file| file.relative_path.as_str())
+        .collect();
+    let fresh: Vec<&DiskFile> = disk
+        .iter()
+        .filter(|file| !known.contains(file.relative_path.as_str()))
+        .collect();
+    if !fresh.is_empty() {
+        let add: Vec<NewFile> = fresh
+            .iter()
+            .map(|file| NewFile {
+                relative_path: file.relative_path.clone(),
+                size: i64::try_from(file.size).unwrap_or(i64::MAX),
+                quality_id: file_quality(&file.relative_path, &movie.folder_name).id(),
+                languages: file_languages(&file.relative_path, &movie.folder_name),
+            })
+            .collect();
+        let inserted = db::movies::adopt_files(&state.db, movie.id, &add)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        summary.files_added += inserted.len() as u32;
+        let ids: HashMap<String, i32> = db::movies::files_of(&state.db, movie.id)
+            .await
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|file| (file.relative_path, file.id))
+            .collect();
+        let loaded = db::movies::find(&state.db, movie.id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "disk rescan: movie vanished".to_owned())?;
+        // `find` lists profiles primary first. Largest new file first, as
+        // `disk` is already sorted that way.
+        let empty: Vec<i32> = loaded
+            .profiles
+            .iter()
+            .filter(|profile| profile.file_id.is_none())
+            .map(|profile| profile.id)
+            .collect();
+        for (profile_id, file) in empty.iter().zip(&fresh) {
+            let Some(file_id) = ids.get(&file.relative_path) else {
+                continue;
+            };
+            db::movies::set_managed_file(&state.db, *profile_id, Some(*file_id))
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            summary.files_matched += 1;
+        }
+    }
+
+    // Sidecars follow the videos: new ones are recorded, deleted ones are
+    // forgotten. A failure here does not undo the video reconciliation.
+    if let Err(problem) = crate::subtitles::scan_movie(state, movie).await {
+        tracing::warn!(movie_id = movie.id, detail = %problem.title, "disk rescan: subtitle scan failed");
+    }
+    Ok((summary, Some(root.library_id)))
+}
+
+/// Reconciles the movie folders of one root folder, or of every root folder
+/// when `root_folder_id` is `None`. A movie whose folder cannot be read is
+/// skipped; a database error ends the run.
+pub(crate) async fn run(
+    state: &AppState,
+    root_folder_id: Option<i32>,
+) -> Result<RescanSummary, String> {
+    let movies = db::movies::list(&state.db)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut summary = RescanSummary::default();
+    for movie in &movies {
+        if root_folder_id.is_some_and(|id| id != movie.model.root_folder_id) {
+            continue;
+        }
+        let (part, library_id) = reconcile_movie(state, &movie.model).await?;
+        if part.changed()
+            && let Some(library_id) = library_id
+        {
+            state.publish_movie_changed_in_library(movie.model.id, library_id);
+        }
+        summary += part;
+    }
+    Ok(summary)
+}
+
+/// Reconciles the stored files of the movies of one root folder with what
+/// is on disk now: files deleted by hand stop counting as present, a file
+/// replaced at the same path gets its new size, new video files are stored
+/// (the largest ones become the file of a profile that has none, the rest
+/// are unmanaged) and subtitle sidecars are synced. Nothing on disk is
+/// moved, renamed or deleted. A movie folder that cannot be read is
+/// skipped and left as stored.
+#[utoipa::path(
+    post,
+    path = "/api/v1/library/rescan",
+    tag = "library",
+    request_body = ScanRequest,
+    responses(
+        (status = 200, description = "What the rescan changed", body = RescanSummary),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 422, description = "No such root folder", body = Problem),
+    )
+)]
+pub async fn rescan(
+    caller: Require<ImportRun>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Json(body): Json<ScanRequest>,
+) -> Result<Json<RescanSummary>, Problem> {
+    root_path(&state, &caller, body.root_folder_id).await?;
+    let summary = run(&state, Some(body.root_folder_id))
+        .await
+        .map_err(failed)?;
+    if summary.changed() {
+        let event = Event::new("library.rescanned").data(json!({
+            "rootFolderId": body.root_folder_id,
+            "moviesScanned": summary.movies_scanned,
+            "moviesSkipped": summary.movies_skipped,
+            "filesRemoved": summary.files_removed,
+            "filesUpdated": summary.files_updated,
+            "filesAdded": summary.files_added,
+            "filesMatched": summary.files_matched,
+        }));
+        record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    }
+    Ok(Json(summary))
 }

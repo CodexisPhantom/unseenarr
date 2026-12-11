@@ -737,6 +737,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/library/rescan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reconciles the stored files of the movies of one root folder with what
+         *     is on disk now: files deleted by hand stop counting as present, a file
+         *     replaced at the same path gets its new size, new video files are stored
+         *     (the largest ones become the file of a profile that has none, the rest
+         *     are unmanaged) and subtitle sidecars are synced. Nothing on disk is
+         *     moved, renamed or deleted. A movie folder that cannot be read is
+         *     skipped and left as stored.
+         */
+        post: operations["rescan"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/library/scan": {
         parameters: {
             query?: never;
@@ -3586,6 +3611,39 @@ export interface components {
             qualityProfiles: components["schemas"]["Counts"];
             rootFolders: components["schemas"]["Counts"];
             tags: components["schemas"]["Counts"];
+        };
+        /** @description What one disk rescan did. */
+        RescanSummary: {
+            /**
+             * Format: int32
+             * @description Video files found on disk that the movie did not have stored.
+             */
+            filesAdded: number;
+            /**
+             * Format: int32
+             * @description New files assigned to a movie profile that had no file.
+             */
+            filesMatched: number;
+            /**
+             * Format: int32
+             * @description Stored files whose file is gone from disk.
+             */
+            filesRemoved: number;
+            /**
+             * Format: int32
+             * @description Stored files whose size on disk changed.
+             */
+            filesUpdated: number;
+            /**
+             * Format: int32
+             * @description Movie folders that could be read and were reconciled.
+             */
+            moviesScanned: number;
+            /**
+             * Format: int32
+             * @description Movies left untouched because their folder could not be read.
+             */
+            moviesSkipped: number;
         };
         /** @description What a manual import retry did. */
         RetryResult: {
@@ -6550,6 +6608,48 @@ export interface operations {
                 };
             };
             /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    rescan: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScanRequest"];
+            };
+        };
+        responses: {
+            /** @description What the rescan changed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RescanSummary"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such root folder */
             422: {
                 headers: {
                     [name: string]: unknown;

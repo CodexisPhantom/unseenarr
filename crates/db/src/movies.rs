@@ -734,6 +734,20 @@ pub async fn delete_file(db: &DatabaseConnection, file_id: i32) -> Result<(), Db
     Ok(())
 }
 
+/// Stores the size a file on disk has now (a disk scan found the file at the
+/// same path, larger or smaller than the stored size).
+pub async fn set_file_size(db: &DatabaseConnection, file_id: i32, size: i64) -> Result<(), DbErr> {
+    movie_files::Entity::update_many()
+        .col_expr(
+            movie_files::Column::Size,
+            sea_orm::sea_query::Expr::value(size),
+        )
+        .filter(movie_files::Column::Id.eq(file_id))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
 #[derive(Debug)]
 pub enum RefreshError {
     NotFound,
@@ -996,6 +1010,20 @@ mod tests {
             adopt_files(&db, 999, &files).await,
             Err(MovieError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn set_file_size_stores_the_size_found_on_disk() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let id = movie(&db, 603, root).await.unwrap();
+        let file_id = adopt_files(&db, id, &[new_file("a.mkv")]).await.unwrap()[0];
+
+        set_file_size(&db, file_id, 42).await.unwrap();
+        assert_eq!(files_of(&db, id).await.unwrap()[0].size, 42);
+        // An unknown id changes nothing and is not an error.
+        set_file_size(&db, 999, 1).await.unwrap();
+        assert_eq!(files_of(&db, id).await.unwrap().len(), 1);
     }
 
     #[tokio::test]
