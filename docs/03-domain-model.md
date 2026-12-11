@@ -198,7 +198,9 @@ Rules:
   Unseenarr stores, and the ones a release name is matched against.
 - The numbering provider is chosen when the show is added: the first provider
   in the provider order (a setting, see #134) that knows the show. The default
-  order is TVDB, then TMDB. TVDB is skipped while no TVDB key is configured.
+  order is TMDB, then TVDB (`metadata.provider_order`); set `tvdb,tmdb` to
+  number a new show by TVDB when TVDB knows it. A provider with no key
+  configured is skipped.
 - Lookups fall back to the next provider when one fails. A refresh does not:
   it asks the numbering provider only. Another provider could number the same
   show differently, and renumbering episodes would detach their files.
@@ -278,6 +280,9 @@ come with the subtitle migration, see
 - The monitoring options of the add form are `all`, `future`, `missing` and
   `none`.
 - An unaired episode is never wanted. There is no minimum availability for TV.
+- TVDB access (#134, shipped): the settings ask only for the project's API
+  key (`tvdb.api_key`); no subscriber PIN is entered or sent (see
+  [08-integrations.md](08-integrations.md)).
 
 ### TV open questions
 
@@ -285,9 +290,6 @@ come with the subtitle migration, see
   the provider). Not before the parser exists (#90).
 - Multi-season packs. Sonarr grabs them only by hand; so does the draft in
   [07-release-scoring.md](07-release-scoring.md).
-- TVDB access: its v4 API needs a key from the project and may need a
-  subscriber PIN. Verify the terms before #134 and say in the settings what
-  the Owner has to enter.
 - Absolute numbers for TMDB shows: derive them from the aired order, or leave
   anime on TMDB without them.
 

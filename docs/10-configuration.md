@@ -105,7 +105,9 @@ their column is set; they are managed with the library, under
 `UNSEENARR_SETTING_<KEY>` sets a key of the `settings` table from the
 environment. `<KEY>` is the key in upper case with `.` written as `_`:
 `tmdb.api_key` is `UNSEENARR_SETTING_TMDB_API_KEY`, `tmdb.language` is
-`UNSEENARR_SETTING_TMDB_LANGUAGE`. Variables are read once at startup; an empty
+`UNSEENARR_SETTING_TMDB_LANGUAGE`, `tvdb.api_key` is
+`UNSEENARR_SETTING_TVDB_API_KEY` and `metadata.provider_order` is
+`UNSEENARR_SETTING_METADATA_PROVIDER_ORDER`. Variables are read once at startup; an empty
 value does not override.
 
 - The environment value wins over the table. The table is never written for

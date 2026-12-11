@@ -94,6 +94,9 @@ pub struct AppState {
     pub tmdb_base_url: String,
     /// Tests point this at a mock server.
     pub tvdb_base_url: String,
+    /// The TVDB client from the last call, kept so its login token is reused
+    /// between requests (`crate::tvdb::tvdb_client`).
+    pub(crate) tvdb_cache: Arc<std::sync::Mutex<Option<tvdb::CachedTvdbClient>>>,
     /// Tests point this at a mock server.
     pub opensubtitles_base_url: String,
     /// The minimum delay between two OpenSubtitles calls; tests use zero.
@@ -357,6 +360,7 @@ impl AppState {
                 .map_err(|error| AuthError::internal(format!("build http client: {error}")))?,
             tmdb_base_url: unseenarr_core::tmdb::DEFAULT_BASE_URL.to_owned(),
             tvdb_base_url: unseenarr_core::tvdb::DEFAULT_BASE_URL.to_owned(),
+            tvdb_cache: Arc::default(),
             opensubtitles_base_url: unseenarr_core::opensubtitles::DEFAULT_BASE_URL.to_owned(),
             subtitles_min_delay: unseenarr_core::opensubtitles::DEFAULT_MIN_DELAY,
             settings_overrides: db::settings::Overrides::from_env(),
