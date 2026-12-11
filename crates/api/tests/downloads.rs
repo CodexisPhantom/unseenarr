@@ -318,6 +318,35 @@ async fn missing_fails_on_the_second_poll() {
         .unwrap();
     assert_eq!(blocked.len(), 1);
     assert_eq!(blocked[0].release_title, "The.Matrix.1999.1080p.BluRay");
+
+    // The failure and the blocklisting are both in the history trail.
+    let (failed_rows, failed_total) = db::history::list_page(
+        &app.state.db,
+        &db::history::Filter {
+            movie_id: Some(movie_id),
+            event: Some("failed".into()),
+        },
+        None,
+        1,
+        50,
+    )
+    .await
+    .unwrap();
+    assert_eq!(failed_total, 1);
+    assert_eq!(failed_rows[0].entry.movie_id, Some(movie_id));
+    let (_, blocklisted_total) = db::history::list_page(
+        &app.state.db,
+        &db::history::Filter {
+            movie_id: Some(movie_id),
+            event: Some("blocklisted".into()),
+        },
+        None,
+        1,
+        50,
+    )
+    .await
+    .unwrap();
+    assert_eq!(blocklisted_total, 1);
 }
 
 #[tokio::test]

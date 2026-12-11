@@ -697,6 +697,28 @@ async fn fail(
     {
         Ok(Some((before, after))) => {
             publish_state(state, download_id, &before.state, &after.state, library);
+            let history = serde_json::json!({
+                "movieId": after.movie_id,
+                "movieTitle": after.movie_id.map(|_| movie_title),
+                "showId": after.show_id,
+                "showTitle": after.show_id.map(|_| movie_title),
+                "downloadId": download_id,
+                "releaseTitle": after.release_title,
+                "message": message,
+            });
+            let recorded = match after.movie_id {
+                Some(movie_id) => {
+                    db::history::record_failed(&state.db, movie_id, history.to_string()).await
+                }
+                None => db::history::record_failed_show(&state.db, history.to_string()).await,
+            };
+            if let Err(error) = recorded {
+                tracing::warn!(
+                    download = download_id,
+                    %error,
+                    "could not record the import failure in history"
+                );
+            }
             crate::notifications::notify(
                 state,
                 "failed",

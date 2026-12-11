@@ -466,6 +466,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The activity history, newest first. */
+        get: operations["list_history"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/import-sources": {
         parameters: {
             query?: never;
@@ -2561,6 +2578,35 @@ export interface components {
             database: components["schemas"]["DatabaseStatus"];
             /** @description Version of the running binary. */
             version: string;
+        };
+        HistoryItem: {
+            createdAt: string;
+            /** @description The event payload as written (release title, import path, message). */
+            data: Record<string, never>;
+            /** @description `grabbed`, `imported`, `failed` or `blocklisted`. */
+            event: string;
+            /** Format: int32 */
+            id: number;
+            /** Format: int32 */
+            movieId?: number | null;
+            movieTitle?: string | null;
+            /** Format: int32 */
+            movieYear?: number | null;
+            /**
+             * Format: int32
+             * @description Set for a show event when the payload recorded it.
+             */
+            showId?: number | null;
+            showTitle?: string | null;
+        };
+        HistoryPage: {
+            items: components["schemas"]["HistoryItem"][];
+            /** Format: int64 */
+            page: number;
+            /** Format: int64 */
+            pageSize: number;
+            /** Format: int64 */
+            total: number;
         };
         /** @description One Radarr custom format object or an array of them. */
         ImportCustomFormatsRequest: components["schemas"]["RadarrCustomFormat"][] | components["schemas"]["RadarrCustomFormat"];
@@ -5580,6 +5626,53 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Health"];
+                };
+            };
+        };
+    };
+    list_history: {
+        parameters: {
+            query?: {
+                /** @description Only rows of this movie. */
+                movieId?: number;
+                /** @description For example `grabbed`, `imported`, `failed`, `blocklisted`. */
+                event?: string;
+                /** @description Starts at 1. */
+                page?: number;
+                /** @description 1 to 500. Default 50. */
+                pageSize?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One page of history rows */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HistoryPage"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
         };

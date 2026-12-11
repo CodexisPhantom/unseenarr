@@ -86,6 +86,20 @@ hide existence with 404 once per-library scoping exists.
 Maximum `pageSize` is 500. The movie list may return everything when
 `pageSize=0`. Open question: confirm, or always page.
 
+## History
+
+`GET /api/v1/history` (`queue:read`) returns one page of history rows,
+newest first: `{ items, page, pageSize, total }` with the same paging as
+the audit log (`page` from 1, `pageSize` 1 to 500, default 50).
+`?movieId=` narrows to one movie and `?event=` to one event (`grabbed`,
+`imported`, `failed`, `blocklisted`). Each item carries the row id, the
+movie (or show, when the payload recorded one) it belongs to with its
+title and year, the event, the JSON payload as written, and `createdAt`.
+The activity page shows this list under the queue. Rows are scoped per
+library like the queue: a caller limited to some libraries only sees
+rows of movies in those libraries. There is no show filter yet, because
+TV events carry no movie id.
+
 ## Permissions per route
 
 Each route declares one access rule through `ApiRouter` (`require`,
