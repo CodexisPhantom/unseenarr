@@ -474,6 +474,11 @@ are written with their M6 issues.
   `library:add` adds directly, as Seerr needs. Native requests live only on
   `/api/v1/requests`; a title added through the compat API fulfils a pending
   native request for it instead of duplicating the title.
+- Seerr sends its API key as `?apikey=` on every compat request. Unseenarr's
+  own logs never record it (the 501 `warn` line carries method and path
+  only), but a reverse proxy that logs full URLs does; keep Seerr-to-Unseenarr
+  traffic on a trusted network and strip the query string in proxy logs
+  where possible ([13-deployment.md](13-deployment.md), "Seerr (Radarr server)").
 - Import exclusions (#355): deleting a movie or show with
   `addImportExclusion=true` (compat or native delete) records the title by
   TMDB id (movies; shows by TMDB or TVDB id). Every add path consults the
@@ -526,3 +531,16 @@ Source: `seerr-team/seerr` at `fc53b3d`, `server/api/servarr/base.ts` and
 Unseenarr's chosen semantics (not Seerr-verified, Radarr-contract precedent;
 see the `MovieExistsValidator` fixture in `crates/api/tests/radarr.rs`):
 a duplicate `POST /movie` returns `400` with a Radarr validation array.
+
+Live verification (#84): the servarr client files at Seerr v3.5.2 (the
+latest release when checked, 2026-11-12) are identical to the `fc53b3d`
+source above, so the endpoint table in section D still matches the client
+call for call. A live run of v3.5.2 (`ghcr.io/seerr-team/seerr:v3.5.2`)
+against Unseenarr built from `8ddc2cf` passed Seerr's connection test and
+library scan with no 501 logged; the availability-sync job could not run
+in that bootstrap environment (its lookup endpoints answered correctly
+when called directly), and the request, search and progress steps need
+the operator's own TMDB and indexer credentials, so they are recorded as
+not run there (their exact request sequences stay covered by the replay
+tests named in the record). Run record and re-run instructions:
+[seerr-manual-test.md](seerr-manual-test.md).

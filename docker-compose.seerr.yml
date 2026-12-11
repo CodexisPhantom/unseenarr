@@ -1,0 +1,87 @@
+# Manual Seerr verification stack (issue #84): Seerr + Unseenarr built from
+# this checkout, plus a qBittorrent client, for running the checklist in
+# docs/seerr-manual-test.md by hand. It is a test stack, not a daytime
+# deployment: for the VPN-fronted stack, use docker-compose.example.yml and
+# docs/13-deployment.md instead.
+#
+# Run from the repository root:
+#   docker compose -f docker-compose.seerr.yml up --build
+#
+# Host ports default to the usual ones and can be overridden, e.g.
+#   UNSEENARR_PORT=17979 SEERR_PORT=15055 QBITTORRENT_PORT=18080 \
+#     docker compose -f docker-compose.seerr.yml up --build
+# Every published port binds 127.0.0.1 on purpose (see docs/13-deployment.md,
+# "docker-compose example"): finish both apps' first setup on localhost
+# before widening any bind.
+#
+# Everything is disposable: `docker compose -f docker-compose.seerr.yml down -v`
+# removes the containers and every volume below.
+name: unseenarr-seerr-test
+
+services:
+  unseenarr:
+    # Built from this checkout so the manual test runs the code under test,
+    # not whatever the published image holds. To test the published image
+    # instead, replace `build: .` with `image: ghcr.io/codexisphantom/unseenarr:latest`.
+    build: .
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-Europe/Paris}
+      # Your own TMDB key, read as the folder's env override
+      # (docs/08-integrations.md). An empty value overrides nothing, so the
+      # connection-test and library-scan steps work without a key; the
+      # lookup-before-add and request steps need one here and in Seerr.
+      - UNSEENARR_SETTING_TMDB_API_KEY=${TMDB_API_KEY:-}
+    volumes:
+      - unseenarr-config:/config
+      # Downloads and library under one mount, so hardlinks work. Create
+      # /data/movies (and /data/torrents) once, as root, before adding the
+      # root folder in the UI; see docs/seerr-manual-test.md.
+      - unseenarr-data:/data
+    ports:
+      - "127.0.0.1:${UNSEENARR_PORT:-7979}:7979"
+    # Same grace period as the example stack: past Docker's default 10s
+    # SIGKILL, so in-progress imports and backups can finish.
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  seerr:
+    # Pinned to the latest release at the time of the #84 run
+    # (docs/seerr-manual-test.md, "Run record"). Bump deliberately and
+    # re-run the checklist when this changes.
+    image: ghcr.io/seerr-team/seerr:v3.5.2
+    environment:
+      - TZ=${TZ:-Europe/Paris}
+    volumes:
+      - seerr-config:/app/config
+    ports:
+      - "127.0.0.1:${SEERR_PORT:-5055}:5055"
+    restart: unless-stopped
+    depends_on:
+      - unseenarr
+
+  # Standalone download client for the request/search/progress steps. No
+  # Gluetun here: this stack is for a trusted host/LAN manual test. For real
+  # torrenting, use the Gluetun-fronted client in docker-compose.example.yml.
+  # Unseenarr reaches it at http://qbittorrent:8080 on this network.
+  qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent:5.3.1_v2.1.3-ls492
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - WEBUI_PORT=8080
+    volumes:
+      - qbittorrent-config:/config
+      # Same volume Unseenarr sees at /data, so its completed folder matches
+      # Unseenarr's without a remote path mapping.
+      - unseenarr-data:/data
+    ports:
+      - "127.0.0.1:${QBITTORRENT_PORT:-8080}:8080"
+    restart: unless-stopped
+
+volumes:
+  unseenarr-config:
+  unseenarr-data:
+  seerr-config:
+  qbittorrent-config:

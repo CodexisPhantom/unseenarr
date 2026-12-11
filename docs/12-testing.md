@@ -140,10 +140,13 @@ numbers allow it; they never go down.
 
 - Real indexers, real TMDB.
 - A real qBittorrent, except one optional local test.
-- Seerr end to end: a manual checklist in M6. Not automated with containers in CI.
+- Seerr end to end: a manual checklist in M6 ([seerr-manual-test.md](seerr-manual-test.md),
+  with the run record). Not automated with containers in CI.
 
 ## Decisions (2026-11-15)
 
 - Coverage: measured and enforced with the minimums above.
 - The Seerr test stays manual. The replayed Seerr request sequence in the
-  contract tests covers regressions in CI.
+  contract tests covers regressions in CI. The manual run record (Seerr
+  version, logged 501s and their decisions) lives in
+  [seerr-manual-test.md](seerr-manual-test.md).
