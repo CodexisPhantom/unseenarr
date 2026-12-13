@@ -3447,7 +3447,7 @@ export interface components {
          * @description One entry of the permission catalog, `resource:action`.
          * @enum {string}
          */
-        Permission: "library:read" | "library:add" | "library:edit" | "library:delete" | "search:run" | "release:grab" | "queue:read" | "queue:manage" | "import:run" | "subtitles:manage" | "indexers:read" | "indexers:manage" | "clients:read" | "clients:manage" | "profiles:read" | "profiles:manage" | "settings:read" | "settings:manage" | "users:manage" | "roles:manage" | "apikeys:manage" | "system:logs" | "system:backup" | "system:tasks" | "system:audit";
+        Permission: "library:read" | "library:add" | "library:edit" | "library:delete" | "search:run" | "release:grab" | "queue:read" | "queue:manage" | "import:run" | "subtitles:manage" | "indexers:read" | "indexers:manage" | "clients:read" | "clients:manage" | "profiles:read" | "profiles:manage" | "settings:read" | "settings:manage" | "users:manage" | "roles:manage" | "apikeys:manage" | "system:logs" | "system:backup" | "system:tasks" | "system:audit" | "requests:create" | "requests:approve";
         Problem: {
             /** @description Stable machine-readable string. Clients switch on this. */
             code: string;

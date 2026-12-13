@@ -39,6 +39,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0028RateLimitCounters),
             Box::new(M0029TrashGuideUrl),
             Box::new(M0030ImportExclusions),
+            Box::new(M0031Requests),
         ]
     }
 }
@@ -1547,6 +1548,82 @@ CREATE UNIQUE INDEX import_exclusions_show_tmdb
 CREATE UNIQUE INDEX import_exclusions_show_tvdb
     ON import_exclusions (tvdb_id) WHERE kind = 'show' AND tvdb_id IS NOT NULL;
 "#;
+
+struct M0031Requests;
+
+impl MigrationName for M0031Requests {
+    fn name(&self) -> &str {
+        "m0031_requests"
+    }
+}
+
+/// Native requests and their per-library limits (docs/04-database.md,
+/// "Request tables", ADR 0013, issue #395). A movie request sets a TMDB id
+/// only. A show request sets a TVDB id, a TMDB id, or both, as the lookup
+/// knew them. The partial unique indexes keep one open request per title
+/// and library across all requesters; open is `pending`, `approved` or
+/// `failed`. Deleting a user sets `requester_id` and `decided_by` null and
+/// keeps the copied names, like `audit_log.actor_name`.
+const M0031_UP: &str = r#"
+CREATE TABLE media_requests (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    target_kind text NOT NULL CHECK (target_kind IN ('movie', 'show')),
+    tmdb_id integer,
+    tvdb_id integer,
+    title text NOT NULL,
+    year integer,
+    library_id integer NOT NULL REFERENCES libraries (id) ON DELETE RESTRICT,
+    root_folder_id integer REFERENCES root_folders (id) ON DELETE SET NULL,
+    quality_profile_id integer REFERENCES quality_profiles (id) ON DELETE SET NULL,
+    quality_profile_name text,
+    message text,
+    requester_id text REFERENCES "user" (id) ON DELETE SET NULL,
+    requester_name text NOT NULL,
+    state text NOT NULL CHECK (state IN ('pending', 'approved', 'denied', 'cancelled', 'expired', 'fulfilled', 'failed')),
+    deny_reason text,
+    failure_reason text,
+    movie_id integer REFERENCES movies (id) ON DELETE SET NULL,
+    show_id integer REFERENCES shows (id) ON DELETE SET NULL,
+    decided_by text REFERENCES "user" (id) ON DELETE SET NULL,
+    decided_by_name text,
+    decided_at text,
+    expires_at text,
+    created_at text NOT NULL,
+    updated_at text NOT NULL,
+    CHECK (target_kind = 'show' OR (tmdb_id IS NOT NULL AND tvdb_id IS NULL)),
+    CHECK (target_kind = 'movie' OR tmdb_id IS NOT NULL OR tvdb_id IS NOT NULL),
+    CHECK (movie_id IS NULL OR show_id IS NULL)
+);
+CREATE INDEX media_requests_state_idx ON media_requests (state);
+CREATE INDEX media_requests_requester_state_idx ON media_requests (requester_id, state);
+CREATE INDEX media_requests_library_state_idx ON media_requests (library_id, state);
+CREATE UNIQUE INDEX media_requests_open_movie_idx
+    ON media_requests (tmdb_id, library_id)
+    WHERE target_kind = 'movie' AND state IN ('pending', 'approved', 'failed');
+CREATE UNIQUE INDEX media_requests_open_show_tvdb_idx
+    ON media_requests (tvdb_id, library_id)
+    WHERE target_kind = 'show' AND tvdb_id IS NOT NULL AND state IN ('pending', 'approved', 'failed');
+CREATE UNIQUE INDEX media_requests_open_show_tmdb_idx
+    ON media_requests (tmdb_id, library_id)
+    WHERE target_kind = 'show' AND tmdb_id IS NOT NULL AND state IN ('pending', 'approved', 'failed');
+
+CREATE TABLE request_limits (
+    library_id integer PRIMARY KEY REFERENCES libraries (id) ON DELETE CASCADE,
+    max_open_per_user integer CHECK (max_open_per_user IS NULL OR max_open_per_user >= 0),
+    expiry_days integer CHECK (expiry_days IS NULL OR expiry_days >= 0)
+);
+"#;
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0031Requests {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .get_connection()
+            .execute_unprepared(M0031_UP)
+            .await?;
+        Ok(())
+    }
+}
 
 #[async_trait::async_trait]
 impl MigrationTrait for M0030ImportExclusions {

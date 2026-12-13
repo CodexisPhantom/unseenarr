@@ -267,13 +267,14 @@ async fn the_built_in_tasks_are_registered() {
             "recycle_bin.cleanup",
             "movies.missing_search",
             "library.disk_scan",
+            "requests.expire",
             "logs.prune",
             "audit_log.prune",
             "history.prune"
         ]
     );
     let rows = db::tasks::list(&state.db).await.unwrap();
-    assert_eq!(rows.len(), 13);
+    assert_eq!(rows.len(), 14);
     let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
     assert_eq!(
         names,
@@ -288,6 +289,7 @@ async fn the_built_in_tasks_are_registered() {
             "movies.missing_search",
             "notifications.deliver",
             "recycle_bin.cleanup",
+            "requests.expire",
             "rss.sync",
             "subtitles.search",
             "trash.sync",
@@ -307,6 +309,7 @@ async fn the_built_in_tasks_are_registered() {
     assert!(interval_of("metadata.refresh") >= 3600);
     assert!(interval_of("movies.missing_search") >= 3600);
     assert_eq!(interval_of("recycle_bin.cleanup"), 86400);
+    assert_eq!(interval_of("requests.expire"), 86400);
     assert_eq!(interval_of("rss.sync"), 1800);
     assert!(interval_of("trash.sync") >= 3600);
 }

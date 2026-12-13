@@ -5102,8 +5102,8 @@
             }
           }
         },
-        "x-owner-only": true,
-        "x-permission": "authenticated"
+        "x-permission": "authenticated",
+        "x-owner-only": true
       }
     },
     "/api/v1/permissions": {
@@ -12812,7 +12812,9 @@
           "system:logs",
           "system:backup",
           "system:tasks",
-          "system:audit"
+          "system:audit",
+          "requests:create",
+          "requests:approve"
         ]
       },
       "Problem": {
