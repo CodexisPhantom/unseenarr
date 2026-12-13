@@ -44,7 +44,10 @@ RUN cargo build --release --locked -p api \
 
 # 3. Runtime.
 FROM ubuntu:26.04
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# The base image lags behind Ubuntu security updates. Upgrade at build time so
+# the Trivy gate in CI sees the patched packages.
+RUN apt-get update && apt-get upgrade -y --no-install-recommends \
+    && apt-get install -y --no-install-recommends \
         ca-certificates curl libssl3t64 libicu78 tzdata \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /unseenarr /usr/local/bin/unseenarr
