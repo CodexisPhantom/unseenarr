@@ -170,9 +170,13 @@ In order:
 
 Encryption of integration secrets:
 
-- `UNSEENARR_SECRET` must be at least 32 characters long. The server refuses
-  to start with a shorter value, from the environment or from the secret
-  file. The generated secret file holds 64 hex characters.
+- `UNSEENARR_SECRET` must be at least 32 characters long and contain at
+  least 10 different characters. The server refuses to start with a shorter
+  value, or a value with fewer different characters, from the environment
+  or from the secret file. Length alone is not enough, since a repeated
+  value such as 32 copies of one character holds almost no entropy. The
+  generated secret file holds 64 hex characters. A random value from the
+  operating system, such as `openssl rand -hex 32`, meets both rules.
 - An encryption key is derived from `UNSEENARR_SECRET` with HKDF, separate from
   the auth signing key.
 - Each value is encrypted with an AEAD cipher (XChaCha20-Poly1305) and a
