@@ -340,6 +340,10 @@ whatever episodes the release covers.
 | `import_map` | `source_id` int FK cascade, `resource` text, `source_resource_id` int, `local_id` int | PK(`source_id`, `resource`, `source_resource_id`) |
 | `import_exclusions` | `id` int PK, `kind` text (`movie` or `show`), `tmdb_id` int null, `tvdb_id` int null, `title`, `created_at` | one row per provider id per kind (partial unique indexes); at least one id set; `tvdb_id` only for shows |
 
+`scheduled_tasks.interval_seconds` records the interval the scheduler resolved for a task. It is a report, not a second source. The scheduler resolves the interval from the task definition and the `settings` table after each run, sleeps for that interval, and writes the same value to the column for the tasks API. It never reads the column to decide when to run. The download poller is the one exception to the resolved interval. Its handler returns the next sleep, 5 seconds while downloads are active and 60 seconds when idle.
+
+At startup, a row whose `last_status` is `running` belongs to a run the previous process did not finish. The scheduler marks those rows `failed` with the error `Interrupted by a restart.` before it registers tasks. This covers rows for tasks that are no longer registered.
+
 `import_map` makes instance import safe to re-run. `import_exclusions` is
 the exclusion list: deleting a movie or show with `addImportExclusion=true`
 records its provider ids here, and every add path (native, compat, instance
