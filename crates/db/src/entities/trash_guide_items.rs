@@ -6,6 +6,8 @@ pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i32,
     pub kind: String,
+    /// `movie` or `show`: which guide the item came from.
+    pub media_kind: String,
     pub trash_id: String,
     pub name: String,
     pub description: Option<String>,

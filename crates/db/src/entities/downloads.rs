@@ -8,6 +8,7 @@ pub struct Model {
     pub movie_id: Option<i32>,
     pub show_id: Option<i32>,
     pub movie_profile_id: Option<i32>,
+    pub show_profile_id: Option<i32>,
     pub indexer_id: Option<i32>,
     pub download_client_id: Option<i32>,
     pub client_download_id: String,

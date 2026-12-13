@@ -6,6 +6,8 @@ pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i32,
     pub name: String,
+    /// `movie` or `show`. A name is unique within one kind.
+    pub media_kind: String,
     pub include_when_renaming: bool,
     pub specifications: Json,
     pub trash_id: Option<String>,

@@ -95,6 +95,7 @@ pub async fn create(db: &DatabaseConnection, new: NewDownload) -> Result<downloa
         movie_id: Set(Some(new.movie_id)),
         show_id: Set(None),
         movie_profile_id: Set(new.movie_profile_id),
+        show_profile_id: Set(None),
         indexer_id: Set(new.indexer_id),
         download_client_id: Set(new.download_client_id),
         client_download_id: Set(new.client_download_id),
@@ -114,10 +115,27 @@ pub async fn create(db: &DatabaseConnection, new: NewDownload) -> Result<downloa
     .await
 }
 
+/// Whether a show profile already has a download outside the final
+/// states, which a new grab for that profile would duplicate.
+pub async fn has_active_for_show_profile(
+    db: &DatabaseConnection,
+    show_profile_id: i32,
+) -> Result<bool, DbErr> {
+    Ok(downloads::Entity::find()
+        .filter(downloads::Column::ShowProfileId.eq(show_profile_id))
+        .filter(downloads::Column::State.is_not_in(FINAL_STATES.iter().copied()))
+        .one(db)
+        .await?
+        .is_some())
+}
+
 /// Values to insert a new show download row with its episode links.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewShowDownload {
     pub show_id: i32,
+    /// The show profile the download targets, or `None` when the grab named
+    /// no profile of the show.
+    pub show_profile_id: Option<i32>,
     pub episode_ids: Vec<i32>,
     pub indexer_id: Option<i32>,
     pub download_client_id: Option<i32>,
@@ -140,6 +158,7 @@ pub async fn create_for_show(
         movie_id: Set(None),
         show_id: Set(Some(new.show_id)),
         movie_profile_id: Set(None),
+        show_profile_id: Set(new.show_profile_id),
         indexer_id: Set(new.indexer_id),
         download_client_id: Set(new.download_client_id),
         client_download_id: Set(new.client_download_id),
@@ -959,6 +978,7 @@ mod tests {
             &db,
             NewShowDownload {
                 show_id: show.id,
+                show_profile_id: None,
                 episode_ids: episode_ids.clone(),
                 indexer_id: None,
                 download_client_id: None,

@@ -641,6 +641,7 @@ mod tests {
             &db,
             crate::profiles::Values {
                 name: "CF profile".into(),
+                media_kind: "movie".into(),
                 upgrade_allowed: false,
                 cutoff_quality_id: 7,
                 items: serde_json::json!([

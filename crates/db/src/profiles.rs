@@ -7,11 +7,16 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
     PaginatorTrait, QueryFilter, QueryOrder, Set, SqlErr, Statement, TransactionTrait,
 };
-use unseenarr_core::profile::{LANGUAGE_ANY, default_profiles};
+use unseenarr_core::profile::{LANGUAGE_ANY, default_profiles, default_tv_profile};
 
 use crate::entities::{
-    custom_formats, movie_profiles, quality_profile_custom_formats, quality_profiles,
+    custom_formats, movie_profiles, quality_profile_custom_formats, quality_profiles, show_profiles,
 };
+
+/// The media kind of a movie profile.
+pub const MOVIE: &str = "movie";
+/// The media kind of a show profile.
+pub const SHOW: &str = "show";
 
 /// Settings key that records that the default profiles were created, so that
 /// deleting them all does not bring them back at the next start.
@@ -43,6 +48,9 @@ pub struct ScoredCustomFormat {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Values {
     pub name: String,
+    /// `movie` or `show`. A name is unique within one kind, and a profile
+    /// scores only custom formats of its own kind.
+    pub media_kind: String,
     pub upgrade_allowed: bool,
     pub cutoff_quality_id: i32,
     pub items: serde_json::Value,
@@ -61,6 +69,8 @@ pub enum ProfileError {
     InUse,
     /// A `format_scores` entry references a custom format id that does not exist.
     UnknownCustomFormat,
+    /// A `format_scores` entry references a custom format of the other kind.
+    FormatKindMismatch,
     Db(DbErr),
 }
 
@@ -77,16 +87,20 @@ impl From<DbErr> for ProfileError {
 async fn replace_format_scores(
     txn: &impl ConnectionTrait,
     profile_id: i32,
+    media_kind: &str,
     scores: &[FormatScore],
 ) -> Result<(), ProfileError> {
     if !scores.is_empty() {
         let ids: BTreeSet<i32> = scores.iter().map(|entry| entry.custom_format_id).collect();
         let found = custom_formats::Entity::find()
             .filter(custom_formats::Column::Id.is_in(ids.iter().copied()))
-            .count(txn)
+            .all(txn)
             .await?;
-        if found as usize != ids.len() {
+        if found.len() != ids.len() {
             return Err(ProfileError::UnknownCustomFormat);
+        }
+        if found.iter().any(|format| format.media_kind != media_kind) {
+            return Err(ProfileError::FormatKindMismatch);
         }
     }
     quality_profile_custom_formats::Entity::delete_many()
@@ -108,12 +122,22 @@ async fn replace_format_scores(
     Ok(())
 }
 
-/// Every profile, by name.
-pub async fn list(db: &impl ConnectionTrait) -> Result<Vec<quality_profiles::Model>, DbErr> {
+/// Every profile of `media_kind`, by name.
+pub async fn list_for_kind(
+    db: &impl ConnectionTrait,
+    media_kind: &str,
+) -> Result<Vec<quality_profiles::Model>, DbErr> {
     quality_profiles::Entity::find()
+        .filter(quality_profiles::Column::MediaKind.eq(media_kind))
         .order_by_asc(quality_profiles::Column::Name)
         .all(db)
         .await
+}
+
+/// Every movie profile, by name. Show profiles are [`list_for_kind`] with
+/// `"show"`; the Radarr paths read movie profiles, as they always have.
+pub async fn list(db: &impl ConnectionTrait) -> Result<Vec<quality_profiles::Model>, DbErr> {
+    list_for_kind(db, MOVIE).await
 }
 
 pub async fn find(
@@ -127,7 +151,16 @@ pub async fn find_by_trash_id(
     db: &impl ConnectionTrait,
     trash_id: &str,
 ) -> Result<Option<quality_profiles::Model>, DbErr> {
+    find_by_trash_id_for_kind(db, MOVIE, trash_id).await
+}
+
+pub async fn find_by_trash_id_for_kind(
+    db: &impl ConnectionTrait,
+    media_kind: &str,
+    trash_id: &str,
+) -> Result<Option<quality_profiles::Model>, DbErr> {
     quality_profiles::Entity::find()
+        .filter(quality_profiles::Column::MediaKind.eq(media_kind))
         .filter(quality_profiles::Column::TrashId.eq(trash_id))
         .one(db)
         .await
@@ -164,11 +197,27 @@ pub async fn format_scores_for_profiles(
     if profile_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let formats = custom_formats::Entity::find()
+    // A profile scores only custom formats of its own kind, so each profile
+    // lists the formats of its kind (movie for an unknown profile id).
+    let kinds: HashMap<i32, String> = quality_profiles::Entity::find()
+        .filter(quality_profiles::Column::Id.is_in(profile_ids.iter().copied()))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|profile| (profile.id, profile.media_kind))
+        .collect();
+    let mut formats_by_kind: HashMap<String, Vec<custom_formats::Model>> = HashMap::new();
+    for format in custom_formats::Entity::find()
         .order_by_asc(custom_formats::Column::Name)
         .all(db)
-        .await?;
-    if formats.is_empty() {
+        .await?
+    {
+        formats_by_kind
+            .entry(format.media_kind.clone())
+            .or_default()
+            .push(format);
+    }
+    if formats_by_kind.is_empty() {
         return Ok(profile_ids.iter().map(|&id| (id, Vec::new())).collect());
     }
     let rows = quality_profile_custom_formats::Entity::find()
@@ -188,7 +237,10 @@ pub async fn format_scores_for_profiles(
     let mut result = HashMap::with_capacity(profile_ids.len());
     for &profile_id in profile_ids {
         let scores = by_profile.get(&profile_id);
-        let items = formats
+        let kind = kinds.get(&profile_id).map_or(MOVIE, String::as_str);
+        let items = formats_by_kind
+            .get(kind)
+            .map_or(&[][..], Vec::as_slice)
             .iter()
             .map(|cf| ProfileFormatScore {
                 custom_format_id: cf.id,
@@ -243,6 +295,7 @@ pub async fn create(
     let now = crate::now();
     let created = quality_profiles::ActiveModel {
         name: Set(values.name),
+        media_kind: Set(values.media_kind.clone()),
         upgrade_allowed: Set(values.upgrade_allowed),
         cutoff_quality_id: Set(values.cutoff_quality_id),
         items: Set(values.items),
@@ -256,7 +309,7 @@ pub async fn create(
     }
     .insert(&txn)
     .await?;
-    replace_format_scores(&txn, created.id, &values.format_scores).await?;
+    replace_format_scores(&txn, created.id, &values.media_kind, &values.format_scores).await?;
     txn.commit().await?;
     Ok(created)
 }
@@ -273,6 +326,7 @@ pub async fn update(
         .await?
         .ok_or(ProfileError::NotFound)?
         .into();
+    profile.media_kind = Set(values.media_kind.clone());
     profile.name = Set(values.name);
     profile.upgrade_allowed = Set(values.upgrade_allowed);
     profile.cutoff_quality_id = Set(values.cutoff_quality_id);
@@ -283,7 +337,7 @@ pub async fn update(
     profile.min_upgrade_format_score = Set(values.min_upgrade_format_score);
     profile.updated_at = Set(crate::now());
     let updated = profile.update(&txn).await?;
-    replace_format_scores(&txn, id, &values.format_scores).await?;
+    replace_format_scores(&txn, id, &values.media_kind, &values.format_scores).await?;
     txn.commit().await?;
     Ok(updated)
 }
@@ -296,6 +350,7 @@ pub async fn create_in(
     let now = crate::now();
     let created = quality_profiles::ActiveModel {
         name: Set(values.name),
+        media_kind: Set(values.media_kind.clone()),
         upgrade_allowed: Set(values.upgrade_allowed),
         cutoff_quality_id: Set(values.cutoff_quality_id),
         items: Set(values.items),
@@ -309,7 +364,7 @@ pub async fn create_in(
     }
     .insert(db)
     .await?;
-    replace_format_scores(db, created.id, &values.format_scores).await?;
+    replace_format_scores(db, created.id, &values.media_kind, &values.format_scores).await?;
     Ok(created)
 }
 
@@ -324,6 +379,7 @@ pub async fn update_in(
         .await?
         .ok_or(ProfileError::NotFound)?
         .into();
+    profile.media_kind = Set(values.media_kind.clone());
     profile.name = Set(values.name);
     profile.upgrade_allowed = Set(values.upgrade_allowed);
     profile.cutoff_quality_id = Set(values.cutoff_quality_id);
@@ -334,17 +390,21 @@ pub async fn update_in(
     profile.min_upgrade_format_score = Set(values.min_upgrade_format_score);
     profile.updated_at = Set(crate::now());
     let updated = profile.update(db).await?;
-    replace_format_scores(db, id, &values.format_scores).await?;
+    replace_format_scores(db, id, &values.media_kind, &values.format_scores).await?;
     Ok(updated)
 }
 
-/// Deletes a profile that no movie uses.
+/// Deletes a profile that no movie or show uses.
 pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<(), ProfileError> {
     let used = movie_profiles::Entity::find()
         .filter(movie_profiles::Column::QualityProfileId.eq(id))
         .count(db)
         .await?;
-    if used > 0 {
+    let shows_used = show_profiles::Entity::find()
+        .filter(show_profiles::Column::QualityProfileId.eq(id))
+        .count(db)
+        .await?;
+    if used > 0 || shows_used > 0 {
         return Err(ProfileError::InUse);
     }
     if quality_profiles::Entity::delete_by_id(id)
@@ -366,7 +426,19 @@ pub async fn movie_count(db: &DatabaseConnection, id: i32) -> Result<u64, DbErr>
         .await
 }
 
-/// Creates Radarr's default profiles once, on a database that has none.
+/// How many shows use the profile.
+pub async fn show_count(db: &DatabaseConnection, id: i32) -> Result<u64, DbErr> {
+    show_profiles::Entity::find()
+        .filter(show_profiles::Column::QualityProfileId.eq(id))
+        .count(db)
+        .await
+}
+
+/// Creates the default profiles once, on a database that has none of a
+/// kind: Radarr's profiles for movies, Sonarr's default TV profile (`Any`,
+/// every TV quality allowed) for shows. The show profile usually arrives
+/// with migration `m0031`, which also attaches it to the shows that already
+/// exist; this covers a database seeded before that migration ran.
 pub(crate) async fn seed_defaults(db: &DatabaseConnection) -> Result<(), DbErr> {
     let backend = db.get_database_backend();
     let done = db
@@ -379,12 +451,18 @@ pub(crate) async fn seed_defaults(db: &DatabaseConnection) -> Result<(), DbErr> 
     if done.is_some() {
         return Ok(());
     }
-    if quality_profiles::Entity::find().count(db).await? == 0 {
+    if quality_profiles::Entity::find()
+        .filter(quality_profiles::Column::MediaKind.eq(MOVIE))
+        .count(db)
+        .await?
+        == 0
+    {
         for default in default_profiles() {
             create(
                 db,
                 Values {
                     name: default.name.to_owned(),
+                    media_kind: MOVIE.to_owned(),
                     upgrade_allowed: true,
                     cutoff_quality_id: default.cutoff_quality_id,
                     items: serde_json::to_value(default.items)
@@ -403,6 +481,35 @@ pub(crate) async fn seed_defaults(db: &DatabaseConnection) -> Result<(), DbErr> 
             })?;
         }
     }
+    if quality_profiles::Entity::find()
+        .filter(quality_profiles::Column::MediaKind.eq(SHOW))
+        .count(db)
+        .await?
+        == 0
+    {
+        let default = default_tv_profile();
+        create(
+            db,
+            Values {
+                name: default.name,
+                media_kind: SHOW.to_owned(),
+                upgrade_allowed: true,
+                cutoff_quality_id: default.cutoff_quality_id,
+                items: serde_json::to_value(default.items)
+                    .map_err(|error| DbErr::Custom(error.to_string()))?,
+                language: LANGUAGE_ANY.to_owned(),
+                min_format_score: 0,
+                cutoff_format_score: 0,
+                min_upgrade_format_score: 1,
+                format_scores: Vec::new(),
+            },
+        )
+        .await
+        .map_err(|error| match error {
+            ProfileError::Db(error) => error,
+            other => DbErr::Custom(format!("seed default profiles: {other:?}")),
+        })?;
+    }
     db.execute_raw(Statement::from_sql_and_values(
         backend,
         "INSERT INTO settings (key, value, updated_at) VALUES (?, 'true', ?)",
@@ -420,6 +527,7 @@ mod tests {
     fn values(name: &str) -> Values {
         Values {
             name: name.into(),
+            media_kind: MOVIE.into(),
             upgrade_allowed: false,
             cutoff_quality_id: 7,
             items: serde_json::json!([{ "type": "quality", "qualityId": 7, "allowed": true }]),
@@ -452,8 +560,21 @@ mod tests {
             ]
         );
 
+        // The show kind starts with Sonarr's default TV profile.
+        let show_profiles = list_for_kind(&db, SHOW).await.unwrap();
+        assert_eq!(
+            show_profiles
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Any"]
+        );
+
         // Deleting them all and restarting does not bring them back.
         for profile in list(&db).await.unwrap() {
+            delete(&db, profile.id).await.unwrap();
+        }
+        for profile in list_for_kind(&db, SHOW).await.unwrap() {
             delete(&db, profile.id).await.unwrap();
         }
         db.close().await.unwrap();
@@ -485,6 +606,23 @@ mod tests {
             delete(&db, created.id).await,
             Err(ProfileError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_movie_and_a_show_profile_may_share_a_name() {
+        let (db, _dir) = temp_db().await;
+        let movie = create(&db, values("Shared")).await.unwrap();
+        let mut show_values = values("Shared");
+        show_values.media_kind = SHOW.into();
+        let show = create(&db, show_values.clone()).await.unwrap();
+        assert_ne!(movie.id, show.id);
+        // The unique rule is per kind: a second show profile with the name
+        // is still refused.
+        assert!(matches!(
+            create(&db, show_values).await,
+            Err(ProfileError::NameTaken)
+        ));
+        assert_eq!(show_count(&db, show.id).await.unwrap(), 0);
     }
 
     #[tokio::test]

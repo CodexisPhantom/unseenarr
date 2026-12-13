@@ -9,10 +9,17 @@ use sea_orm::{
 
 use crate::entities::trash_guide_items;
 
+/// The media kind of the rows [`find`] reads: the guide data Unseenarr
+/// syncs today is the movie guide.
+pub const MOVIE: &str = "movie";
+
 /// One guide item as read from the guide.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Values {
     pub kind: unseenarr_core::trash::Kind,
+    /// `movie` or `show`: the guide the item belongs to. The same trash id
+    /// may exist once per kind.
+    pub media_kind: String,
     pub trash_id: String,
     pub name: String,
     pub description: Option<String>,
@@ -47,7 +54,17 @@ pub async fn find(
     kind: &str,
     trash_id: &str,
 ) -> Result<Option<trash_guide_items::Model>, DbErr> {
+    find_for_kind(db, MOVIE, kind, trash_id).await
+}
+
+pub async fn find_for_kind(
+    db: &DatabaseConnection,
+    media_kind: &str,
+    kind: &str,
+    trash_id: &str,
+) -> Result<Option<trash_guide_items::Model>, DbErr> {
     trash_guide_items::Entity::find()
+        .filter(trash_guide_items::Column::MediaKind.eq(media_kind))
         .filter(trash_guide_items::Column::Kind.eq(kind))
         .filter(trash_guide_items::Column::TrashId.eq(trash_id))
         .one(db)
@@ -60,11 +77,18 @@ pub async fn sync(db: &DatabaseConnection, items: Vec<Values>) -> Result<Counts,
     let txn = db.begin().await?;
     let mut counts = Counts::default();
     let now = crate::now();
-    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut seen: HashSet<(String, String, String)> = HashSet::new();
+    let mut kinds_present: HashSet<String> = HashSet::new();
     for item in items {
         let kind = item.kind.as_str();
-        seen.insert((kind.to_owned(), item.trash_id.clone()));
+        kinds_present.insert(item.media_kind.clone());
+        seen.insert((
+            item.media_kind.clone(),
+            kind.to_owned(),
+            item.trash_id.clone(),
+        ));
         let existing = trash_guide_items::Entity::find()
+            .filter(trash_guide_items::Column::MediaKind.eq(item.media_kind.as_str()))
             .filter(trash_guide_items::Column::Kind.eq(kind))
             .filter(trash_guide_items::Column::TrashId.eq(item.trash_id.as_str()))
             .one(&txn)
@@ -73,6 +97,7 @@ pub async fn sync(db: &DatabaseConnection, items: Vec<Values>) -> Result<Counts,
             None => {
                 trash_guide_items::ActiveModel {
                     kind: Set(kind.to_owned()),
+                    media_kind: Set(item.media_kind),
                     trash_id: Set(item.trash_id),
                     name: Set(item.name),
                     description: Set(item.description),
@@ -114,8 +139,17 @@ pub async fn sync(db: &DatabaseConnection, items: Vec<Values>) -> Result<Counts,
         .filter(trash_guide_items::Column::AppliedAt.is_null())
         .all(&txn)
         .await?;
+    // A sync of one kind never removes rows of the other kind. An empty
+    // sync removes every unapplied row, as before.
     for row in stale {
-        if !seen.contains(&(row.kind.clone(), row.trash_id.clone())) {
+        let key = (
+            row.media_kind.clone(),
+            row.kind.clone(),
+            row.trash_id.clone(),
+        );
+        if !seen.contains(&key)
+            && (kinds_present.is_empty() || kinds_present.contains(&row.media_kind))
+        {
             trash_guide_items::Entity::delete_by_id(row.id)
                 .exec(&txn)
                 .await?;
@@ -171,6 +205,7 @@ mod tests {
     fn value(trash_id: &str, data: serde_json::Value) -> Values {
         Values {
             kind: Kind::CustomFormat,
+            media_kind: MOVIE.to_owned(),
             trash_id: trash_id.to_owned(),
             name: trash_id.to_owned(),
             description: None,
