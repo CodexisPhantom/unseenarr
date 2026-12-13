@@ -600,6 +600,11 @@ pub fn routes() -> ApiRouter {
             routes!(shows::set_episode_monitored),
         )
         .require(Permission::LibraryDelete, routes!(shows::delete_show))
+        .require(Permission::LibraryAdd, routes!(shows::add_show_profile))
+        .require(
+            Permission::LibraryDelete,
+            routes!(shows::remove_show_profile),
+        )
         .require(Permission::SearchRun, routes!(releases::search_movie))
         .require(
             Permission::SearchRun,
@@ -682,6 +687,10 @@ pub fn routes() -> ApiRouter {
         .require(
             Permission::ProfilesManage,
             routes!(quality_definitions::update_definition),
+        )
+        .require(
+            Permission::ProfilesManage,
+            routes!(quality_definitions::update_definition_for_kind),
         )
         .require(Permission::ProfilesRead, routes!(trash_guides::list))
         .require(Permission::ProfilesManage, routes!(trash_guides::apply))

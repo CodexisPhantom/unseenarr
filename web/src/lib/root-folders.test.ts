@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { formatBytes } from './root-folders.js';
+import { formatBytes, mediaKindLabel } from './root-folders.js';
 
 describe('formatBytes', () => {
   it('uses binary steps and a short fraction', () => {
@@ -19,5 +19,13 @@ describe('formatBytes', () => {
     expect(formatBytes(undefined)).toBe('—');
     expect(formatBytes(-1)).toBe('—');
     expect(formatBytes(Number.NaN)).toBe('—');
+  });
+});
+
+describe('mediaKindLabel', () => {
+  it('names the kind a root folder holds', () => {
+    expect(mediaKindLabel('movie')).toBe('Movies');
+    expect(mediaKindLabel('show')).toBe('TV shows');
+    expect(mediaKindLabel('other')).toBe('other');
   });
 });

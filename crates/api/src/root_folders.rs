@@ -24,6 +24,8 @@ use crate::error::Problem;
 pub struct RootFolder {
     pub(crate) id: i32,
     pub(crate) path: String,
+    /// `movie` or `show`: the kind of items the folder holds.
+    pub(crate) media_kind: String,
     pub(crate) library_id: i32,
     /// False when the folder is missing or cannot be read right now.
     pub(crate) accessible: bool,
@@ -43,6 +45,13 @@ pub struct NewRootFolder {
     path: String,
     /// Library to place this root folder in. Defaults to the default library.
     library_id: Option<i32>,
+    /// `movie` or `show`. Defaults to `movie`.
+    #[serde(default = "default_media_kind")]
+    media_kind: String,
+}
+
+fn default_media_kind() -> String {
+    db::profiles::MOVIE.to_owned()
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -109,6 +118,7 @@ fn describe(model: root_folders::Model, known: &[String]) -> RootFolder {
     let accessible = on_disk.is_ok();
     RootFolder {
         id: model.id,
+        media_kind: model.media_kind,
         library_id: model.library_id,
         accessible,
         free_space: if accessible {
@@ -246,6 +256,15 @@ pub async fn create_root_folder(
     ip: ClientIp,
     Json(body): Json<NewRootFolder>,
 ) -> Result<(StatusCode, Json<RootFolder>), Problem> {
+    if !matches!(
+        body.media_kind.as_str(),
+        db::profiles::MOVIE | db::profiles::SHOW
+    ) {
+        return Err(Problem::validation(
+            "mediaKind",
+            "must be `movie` or `show`",
+        ));
+    }
     let library_id = match body.library_id {
         Some(id) => {
             if !caller.allows_in_library(Permission::SettingsManage, id) {
@@ -325,12 +344,17 @@ pub async fn create_root_folder(
     let shown = path
         .to_str()
         .ok_or_else(|| Problem::validation("path", "must be valid text"))?;
-    let created = db::root_folders::create_in_library(&state.db, shown.to_owned(), library_id)
-        .await
-        .map_err(root_folder_error)?;
+    let created = db::root_folders::create_with_kind(
+        &state.db,
+        shown.to_owned(),
+        library_id,
+        &body.media_kind,
+    )
+    .await
+    .map_err(root_folder_error)?;
     let event = Event::new("root_folder.created")
         .target("root_folder", created.id)
-        .data(json!({ "path": created.path, "libraryId": created.library_id }));
+        .data(json!({ "path": created.path, "libraryId": created.library_id, "mediaKind": created.media_kind }));
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     let described = blocking(move || describe(created, &[])).await?;
     Ok((StatusCode::CREATED, Json(described)))

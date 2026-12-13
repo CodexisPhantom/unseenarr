@@ -149,6 +149,18 @@
 					</p>
 				</div>
 				<div class="grid gap-2">
+					<Label for="indexer-tv-categories">TV categories</Label>
+					<Input
+						id="indexer-tv-categories"
+						placeholder="5000"
+						class="font-mono"
+						bind:value={draft.tvCategories}
+					/>
+					<p class="text-xs text-muted-foreground">
+						{indexerKindLabel(draft.kind)} ids for shows. Empty uses the categories above.
+					</p>
+				</div>
+				<div class="grid gap-2">
 					<Label for="indexer-priority">Priority</Label>
 					<Input
 						id="indexer-priority"

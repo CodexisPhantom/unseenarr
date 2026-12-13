@@ -205,7 +205,7 @@ async fn list_quality_profiles(
     _: RequireApiKey<ProfilesRead>,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<QualityProfileResource>>, CompatError> {
-    let models = db::profiles::list(&state.db)
+    let models = db::profiles::list_for_kind(&state.db, db::profiles::SHOW)
         .await
         .map_err(|err| failed("quality_profiles", err))?;
     let mut out = Vec::with_capacity(models.len());

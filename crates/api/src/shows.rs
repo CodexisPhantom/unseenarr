@@ -4,7 +4,7 @@
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use db::entities::{episodes, seasons, shows};
+use db::entities::{episodes, seasons, show_aliases, show_profiles, show_tags, shows};
 use db::shows::{NewShow as StoredNew, Patch, ShowError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -67,6 +67,26 @@ pub struct Season {
 
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
+pub struct ShowProfile {
+    /// The id of this attachment, as `DELETE /shows/{id}/profiles/{pid}`
+    /// and `primaryProfileId` use it. Not the quality profile id.
+    id: i32,
+    quality_profile_id: i32,
+    is_primary: bool,
+}
+
+impl From<show_profiles::Model> for ShowProfile {
+    fn from(link: show_profiles::Model) -> Self {
+        Self {
+            id: link.id,
+            quality_profile_id: link.quality_profile_id,
+            is_primary: link.is_primary,
+        }
+    }
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct Show {
     id: i32,
     tmdb_id: Option<i32>,
@@ -86,6 +106,10 @@ pub struct Show {
     folder_name: String,
     monitored: bool,
     monitor_new_items: String,
+    tags: Vec<i32>,
+    /// The primary profile first.
+    profiles: Vec<ShowProfile>,
+    aliases: Vec<String>,
     seasons: Vec<Season>,
     added_at: String,
     updated_at: String,
@@ -95,10 +119,34 @@ fn assemble(
     models: Vec<shows::Model>,
     seasons: Vec<seasons::Model>,
     episodes: Vec<episodes::Model>,
+    profiles: Vec<show_profiles::Model>,
+    tag_links: Vec<show_tags::Model>,
+    aliases: Vec<show_aliases::Model>,
 ) -> Vec<Show> {
     let mut by_show: HashMap<i32, Vec<seasons::Model>> = HashMap::new();
     for season in seasons {
         by_show.entry(season.show_id).or_default().push(season);
+    }
+    let mut profiles_by_show: HashMap<i32, Vec<ShowProfile>> = HashMap::new();
+    for link in profiles {
+        profiles_by_show
+            .entry(link.show_id)
+            .or_default()
+            .push(link.into());
+    }
+    let mut tags_by_show: HashMap<i32, Vec<i32>> = HashMap::new();
+    for link in tag_links {
+        tags_by_show
+            .entry(link.show_id)
+            .or_default()
+            .push(link.tag_id);
+    }
+    let mut aliases_by_show: HashMap<i32, Vec<String>> = HashMap::new();
+    for alias in aliases {
+        aliases_by_show
+            .entry(alias.show_id)
+            .or_default()
+            .push(alias.title);
     }
     let mut episodes_by_season: HashMap<(i32, i32), Vec<episodes::Model>> = HashMap::new();
     for episode in episodes {
@@ -144,6 +192,9 @@ fn assemble(
                 folder_name: model.folder_name,
                 monitored: model.monitored,
                 monitor_new_items: model.monitor_new_items,
+                tags: tags_by_show.remove(&model.id).unwrap_or_default(),
+                profiles: profiles_by_show.remove(&model.id).unwrap_or_default(),
+                aliases: aliases_by_show.remove(&model.id).unwrap_or_default(),
                 seasons,
                 added_at: model.added_at,
                 updated_at: model.updated_at,
@@ -176,6 +227,12 @@ pub struct NewShow {
     monitor_new_items: String,
     #[serde(default = "default_all")]
     monitor_option: String,
+    /// One or more show quality profiles. The first is the primary
+    /// profile. Empty attaches the default show profile (`Any`).
+    #[serde(default)]
+    quality_profile_ids: Vec<i32>,
+    #[serde(default)]
+    tags: Vec<i32>,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -183,6 +240,16 @@ pub struct NewShow {
 pub struct ShowPatch {
     monitored: Option<bool>,
     monitor_new_items: Option<String>,
+    /// Replaces the whole tag set.
+    tags: Option<Vec<i32>>,
+    /// Makes this profile attachment (`profiles[].id`) the primary one.
+    primary_profile_id: Option<i32>,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NewShowProfile {
+    quality_profile_id: i32,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -221,6 +288,20 @@ fn show_error(error: ShowError) -> Problem {
         }
         ShowError::Excluded => {
             Problem::conflict("show_excluded", "The show is on the import exclusion list")
+        }
+        ShowError::UnknownReference => Problem::validation(
+            "primaryProfileId",
+            "must be a profile of this show, and profile and tag ids must exist",
+        ),
+        ShowError::ProfileTaken => {
+            Problem::conflict("profile_taken", "The show has this quality profile already")
+        }
+        ShowError::PrimaryProfile => Problem::conflict(
+            "primary_profile",
+            "Make another profile primary before removing the primary profile",
+        ),
+        ShowError::LastProfile => {
+            Problem::conflict("last_profile", "A show keeps at least one profile")
         }
         ShowError::NoYear => Problem::validation("tmdbId", "has no first air date yet, so no year"),
         ShowError::NoTmdbId => failed("show without TMDB id"),
@@ -266,9 +347,25 @@ async fn full(state: &AppState, stored: shows::Model) -> Result<Show, Problem> {
     let episodes = db::shows::episodes_of(&state.db, id)
         .await
         .map_err(failed)?;
-    Ok(assemble(vec![stored], seasons, episodes)
-        .pop()
-        .expect("one show in, one show out"))
+    let profiles = db::shows::profiles_of(&state.db, id)
+        .await
+        .map_err(failed)?;
+    let tag_links = db::shows::tag_links_of_shows(&state.db, &[id])
+        .await
+        .map_err(failed)?;
+    let aliases = db::shows::aliases_of_shows(&state.db, &[id])
+        .await
+        .map_err(failed)?;
+    Ok(assemble(
+        vec![stored],
+        seasons,
+        episodes,
+        profiles,
+        tag_links,
+        aliases,
+    )
+    .pop()
+    .expect("one show in, one show out"))
 }
 
 /// Every show, by sort title.
@@ -301,7 +398,18 @@ pub async fn list_shows(
     let episodes = db::shows::episodes_of_shows(&state.db, &ids)
         .await
         .map_err(failed)?;
-    Ok(Json(assemble(models, seasons, episodes)))
+    let profiles = db::shows::profiles_of_shows(&state.db, &ids)
+        .await
+        .map_err(failed)?;
+    let tag_links = db::shows::tag_links_of_shows(&state.db, &ids)
+        .await
+        .map_err(failed)?;
+    let aliases = db::shows::aliases_of_shows(&state.db, &ids)
+        .await
+        .map_err(failed)?;
+    Ok(Json(assemble(
+        models, seasons, episodes, profiles, tag_links, aliases,
+    )))
 }
 
 /// One show with its seasons and episodes.
@@ -370,6 +478,16 @@ pub async fn create_show(
     if !caller.allows_in_library(Permission::LibraryAdd, root.library_id) {
         return Err(Problem::not_found());
     }
+    for profile_id in &body.quality_profile_ids {
+        crate::movies::check_profile_for_kind(
+            &state,
+            *profile_id,
+            "qualityProfileIds",
+            db::profiles::SHOW,
+        )
+        .await?;
+    }
+    crate::movies::check_tags(&state, &body.tags).await?;
     if let Some(tmdb_id) = body.tmdb_id
         && db::shows::find_by_tmdb_id(&state.db, tmdb_id)
             .await
@@ -439,6 +557,8 @@ pub async fn create_show(
             monitored: body.monitored,
             monitor_new_items: body.monitor_new_items,
             monitor_option: body.monitor_option,
+            quality_profile_ids: body.quality_profile_ids,
+            tag_ids: body.tags,
         },
     )
     .await
@@ -475,6 +595,9 @@ pub async fn update_show(
     if let Some(value) = &body.monitor_new_items {
         check_monitor_new_items(value)?;
     }
+    if let Some(tags) = &body.tags {
+        crate::movies::check_tags(&state, tags).await?;
+    }
     let before_stored = load(&state, id).await?;
     let library_id = ensure_root_folder_access(
         &state,
@@ -485,23 +608,37 @@ pub async fn update_show(
     .await?;
     let before_monitored = before_stored.monitored;
     let before_monitor_new_items = before_stored.monitor_new_items.clone();
+    let before_tags = db::shows::tag_ids_of(&state.db, id).await.map_err(failed)?;
+    let before_primary = db::shows::primary_profile(&state.db, id)
+        .await
+        .map_err(failed)?
+        .map(|link| link.id);
     let updated = db::shows::update(
         &state.db,
         id,
         Patch {
             monitored: body.monitored,
             monitor_new_items: body.monitor_new_items,
+            tags: body.tags,
+            primary_profile_id: body.primary_profile_id,
         },
     )
     .await
     .map_err(show_error)?;
+    let after_tags = db::shows::tag_ids_of(&state.db, id).await.map_err(failed)?;
+    let after_primary = db::shows::primary_profile(&state.db, id)
+        .await
+        .map_err(failed)?
+        .map(|link| link.id);
     let changes = Changes::new()
         .field("monitored", before_monitored, updated.monitored)
         .field(
             "monitorNewItems",
             &before_monitor_new_items,
             &updated.monitor_new_items,
-        );
+        )
+        .field("tags", &before_tags, &after_tags)
+        .field("primaryProfileId", before_primary, after_primary);
     let event = Event::new("show.updated")
         .target("show", id)
         .data(changes.into_data());
@@ -661,4 +798,95 @@ pub async fn set_episode_monitored(
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     state.publish_show_changed_in_library(id, library_id);
     full(&state, stored).await.map(Json)
+}
+
+/// Attaches one more show quality profile to a show. It is not primary.
+#[utoipa::path(
+    post,
+    path = "/api/v1/shows/{id}/profiles",
+    tag = "shows",
+    params(("id" = i32, Path, description = "Show id")),
+    request_body = NewShowProfile,
+    responses(
+        (status = 201, description = "The show with the new profile", body = Show),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such show", body = Problem),
+        (status = 409, description = "The show has this profile already", body = Problem),
+        (status = 422, description = "No such show quality profile", body = Problem),
+    )
+)]
+pub async fn add_show_profile(
+    caller: Require<LibraryAdd>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Path(id): Path<i32>,
+    Json(body): Json<NewShowProfile>,
+) -> Result<(StatusCode, Json<Show>), Problem> {
+    let stored = load(&state, id).await?;
+    let library_id = ensure_root_folder_access(
+        &state,
+        &caller,
+        Permission::LibraryAdd,
+        stored.root_folder_id,
+    )
+    .await?;
+    crate::movies::check_profile_for_kind(
+        &state,
+        body.quality_profile_id,
+        "qualityProfileId",
+        db::profiles::SHOW,
+    )
+    .await?;
+    let updated = db::shows::add_profile(&state.db, id, body.quality_profile_id)
+        .await
+        .map_err(show_error)?;
+    let event = Event::new("show.profile_added")
+        .target("show", id)
+        .data(json!({ "qualityProfileId": body.quality_profile_id }));
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    state.publish_show_changed_in_library(id, library_id);
+    Ok((StatusCode::CREATED, Json(full(&state, updated).await?)))
+}
+
+/// Detaches a show quality profile. Its episode files stay as unmanaged
+/// files. The primary profile cannot be removed while another exists,
+/// and the last profile never can.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/shows/{id}/profiles/{pid}",
+    tag = "shows",
+    params(
+        ("id" = i32, Path, description = "Show id"),
+        ("pid" = i32, Path, description = "Profile attachment id (`profiles[].id`)"),
+    ),
+    responses(
+        (status = 204, description = "Removed"),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such show or profile", body = Problem),
+        (status = 409, description = "The profile is primary (`primary_profile`) or the last one (`last_profile`)", body = Problem),
+    )
+)]
+pub async fn remove_show_profile(
+    caller: Require<LibraryDelete>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Path((id, pid)): Path<(i32, i32)>,
+) -> Result<StatusCode, Problem> {
+    let stored = load(&state, id).await?;
+    let library_id = ensure_root_folder_access(
+        &state,
+        &caller,
+        Permission::LibraryDelete,
+        stored.root_folder_id,
+    )
+    .await?;
+    db::shows::remove_profile(&state.db, id, pid)
+        .await
+        .map_err(show_error)?;
+    let event = Event::new("show.profile_removed")
+        .target("show", id)
+        .data(json!({ "showProfileId": pid }));
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    state.publish_show_changed_in_library(id, library_id);
+    Ok(StatusCode::NO_CONTENT)
 }

@@ -38,6 +38,9 @@ pub struct Indexer {
     api_key_must_be_reentered: bool,
     /// Torznab or Newznab category ids to search, for example `2000` for movies.
     categories: Vec<i32>,
+    /// Torznab category ids to search for shows, for example `[5000]`.
+    /// Empty: TV search uses `categories`.
+    tv_categories: Vec<i32>,
     /// 1 to 50. The lower number wins when two releases tie.
     priority: i32,
     /// Send the traffic through the configured proxy.
@@ -73,6 +76,8 @@ pub struct NewIndexer {
     api_key: String,
     #[serde(default)]
     categories: Vec<i32>,
+    #[serde(default)]
+    tv_categories: Vec<i32>,
     #[serde(default = "default_priority")]
     priority: i32,
     #[serde(default = "default_true")]
@@ -91,6 +96,7 @@ pub struct IndexerPatch {
     /// Absent keeps the stored key.
     api_key: Option<String>,
     categories: Option<Vec<i32>>,
+    tv_categories: Option<Vec<i32>>,
     priority: Option<i32>,
     use_proxy: Option<bool>,
     enabled: Option<bool>,
@@ -123,6 +129,7 @@ fn response(state: &AppState, stored: Stored) -> Result<Indexer, Problem> {
         has_api_key: readable,
         api_key_must_be_reentered: !readable,
         categories: serde_json::from_value(model.categories).map_err(failed)?,
+        tv_categories: serde_json::from_value(model.tv_categories).map_err(failed)?,
         priority: model.priority,
         use_proxy: model.use_proxy,
         enabled: model.enabled,
@@ -160,12 +167,16 @@ fn checked(new: NewIndexer, api_key: String) -> Result<Values, Problem> {
     if new.categories.iter().any(|id| *id < 0) {
         return Err(Problem::validation("categories", "must not be negative"));
     }
+    if new.tv_categories.iter().any(|id| *id < 0) {
+        return Err(Problem::validation("tvCategories", "must not be negative"));
+    }
     Ok(Values {
         name,
         kind: new.kind,
         url,
         api_key,
         categories: json!(new.categories),
+        tv_categories: json!(new.tv_categories),
         priority: new.priority,
         use_proxy: new.use_proxy,
         enabled: new.enabled,
@@ -288,6 +299,9 @@ pub async fn update_indexer(
         url: body.url.unwrap_or_else(|| before.url.clone()),
         api_key: String::new(),
         categories: body.categories.unwrap_or_else(|| before.categories.clone()),
+        tv_categories: body
+            .tv_categories
+            .unwrap_or_else(|| before.tv_categories.clone()),
         priority: body.priority.unwrap_or(before.priority),
         use_proxy: body.use_proxy.unwrap_or(before.use_proxy),
         enabled: body.enabled.unwrap_or(before.enabled),
@@ -301,6 +315,7 @@ pub async fn update_indexer(
         .field("name", &before.name, &after.name)
         .field("url", &before.url, &after.url)
         .field("categories", &before.categories, &after.categories)
+        .field("tvCategories", &before.tv_categories, &after.tv_categories)
         .field("priority", before.priority, after.priority)
         .field("useProxy", before.use_proxy, after.use_proxy)
         .field("enabled", before.enabled, after.enabled)

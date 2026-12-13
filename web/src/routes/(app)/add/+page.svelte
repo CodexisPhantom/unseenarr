@@ -101,7 +101,7 @@
 	}));
 	const profiles = createQuery(() => ({
 		queryKey: ['quality-profiles'],
-		enabled: add && canReadProfiles && kind === 'movie',
+		enabled: add && canReadProfiles,
 		queryFn: async () => {
 			const { data, error } = await api.GET('/api/v1/quality-profiles');
 			if (!data) throw new Error(error?.detail ?? 'The profiles could not be loaded.');
@@ -110,7 +110,7 @@
 	}));
 	const tags = createQuery(() => ({
 		queryKey: ['tags'],
-		enabled: add && session.can('library:read') && kind === 'movie',
+		enabled: add && session.can('library:read'),
 		queryFn: async () => {
 			const { data, error } = await api.GET('/api/v1/tags');
 			if (!data) throw new Error(error?.detail ?? 'The tags could not be loaded.');
@@ -395,7 +395,7 @@
 			bind:open={dialogOpen}
 			result={picked}
 			rootFolders={rootFolders.data}
-			profiles={profiles.data}
+			profiles={profiles.data.filter((profile) => profile.mediaKind === 'movie')}
 			tags={tags.data ?? []}
 			onadded={(movie) => (added = movie)}
 		/>
@@ -405,6 +405,8 @@
 			bind:open={showDialogOpen}
 			result={pickedShow}
 			rootFolders={rootFolders.data}
+			profiles={(profiles.data ?? []).filter((profile) => profile.mediaKind === 'show')}
+			tags={tags.data ?? []}
 			onadded={(show) => (addedShow = show)}
 		/>
 	{/if}

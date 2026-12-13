@@ -25,6 +25,10 @@ pub enum CachedTarget {
         show_id: i32,
         episode_ids: Vec<i32>,
         quality_profile_id: i32,
+        /// The show profile attachment the search scored against, when the
+        /// show has one for `quality_profile_id`. None for the built-in
+        /// default TV profile.
+        show_profile_id: Option<i32>,
     },
 }
 

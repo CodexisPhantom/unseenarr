@@ -177,6 +177,7 @@ fn prepare(
 ) -> Result<Values, CompatError> {
     let specifications = specifications_of(&body)?;
     validate_and_prepare(
+        db::custom_formats::MOVIE.to_owned(),
         body.name,
         body.include_custom_format_when_renaming
             .unwrap_or(include_when_renaming_default),
@@ -307,6 +308,9 @@ fn profile_error(error: ProfileError) -> CompatError {
         ProfileError::InUse => CompatError::bad_request("A movie uses this quality profile"),
         ProfileError::UnknownCustomFormat => {
             CompatError::validation("formatItems", "must reference existing custom formats")
+        }
+        ProfileError::FormatKindMismatch => {
+            CompatError::validation("formatItems", "must reference movie custom formats")
         }
         ProfileError::Db(error) => failed(error),
     }

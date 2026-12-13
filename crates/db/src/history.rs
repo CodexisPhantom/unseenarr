@@ -688,6 +688,7 @@ mod tests {
             &db,
             NewShowDownload {
                 show_id: show_a,
+                show_profile_id: None,
                 episode_ids: vec![ep_a2, ep_a1],
                 indexer_id: None,
                 download_client_id: None,
@@ -705,6 +706,7 @@ mod tests {
             &db,
             NewShowDownload {
                 show_id: show_b,
+                show_profile_id: None,
                 episode_ids: vec![ep_b1],
                 indexer_id: None,
                 download_client_id: None,

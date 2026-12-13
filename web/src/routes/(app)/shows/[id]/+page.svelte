@@ -7,6 +7,8 @@
 	import { api } from '#lib/api/client.js';
 	import NoAccess from '#lib/components/no-access.svelte';
 	import ShowMonitoredSwitch from '#lib/components/show-monitored-switch.svelte';
+	import { Badge } from '#lib/components/ui/badge/index.js';
+	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Select from '#lib/components/ui/select/index.js';
 	import { Switch } from '#lib/components/ui/switch/index.js';
 	import * as Table from '#lib/components/ui/table/index.js';
@@ -19,6 +21,7 @@
 		monitorNewItemsNames,
 		monitoredEpisodes,
 		seasonLabel,
+		unattachedShowProfiles,
 		withEpisodeMonitored,
 		withSeasonMonitored,
 		type Show
@@ -28,6 +31,8 @@
 	const validId = $derived(isValidShowId(id));
 	const read = $derived(session.can('library:read'));
 	const edit = $derived(session.can('library:edit'));
+	const add = $derived(session.can('library:add'));
+	const remove = $derived(session.can('library:delete'));
 
 	const show = createQuery(() => ({
 		queryKey: ['show', id],
@@ -48,7 +53,30 @@
 		}
 	}));
 
+	const allProfiles = createQuery(() => ({
+		queryKey: ['quality-profiles'],
+		enabled: read && session.can('profiles:read'),
+		retry: false,
+		queryFn: async () => {
+			const { data, error } = await api.GET('/api/v1/quality-profiles');
+			if (!data) throw new Error(error?.detail ?? 'The profiles could not be loaded.');
+			return data;
+		}
+	}));
+
+	const allTags = createQuery(() => ({
+		queryKey: ['tags'],
+		enabled: read,
+		retry: false,
+		queryFn: async () => {
+			const { data, error } = await api.GET('/api/v1/tags');
+			if (!data) throw new Error(error?.detail ?? 'The tags could not be loaded.');
+			return data;
+		}
+	}));
+
 	let failure = $state('');
+	let newProfileId = $state<number | null>(null);
 	const openSeasons = new SvelteSet<number>();
 	let openedFor = $state<number | null>(null);
 
@@ -128,6 +156,46 @@
 			failure = error.message;
 		},
 		onSettled: invalidateShow
+	}));
+
+	const addProfile = createMutation(() => ({
+		mutationFn: async (qualityProfileId: number) => {
+			const { data, error } = await api.POST('/api/v1/shows/{id}/profiles', {
+				params: { path: { id } },
+				body: { qualityProfileId }
+			});
+			if (!data) throw new Error(error?.detail ?? error?.title ?? 'The profile could not be added.');
+			return data;
+		},
+		onSuccess: (data) => {
+			patchShow(data);
+			newProfileId = null;
+		},
+		onError: (error) => (failure = error.message)
+	}));
+
+	const removeProfile = createMutation(() => ({
+		mutationFn: async (pid: number) => {
+			const { error } = await api.DELETE('/api/v1/shows/{id}/profiles/{pid}', {
+				params: { path: { id, pid } }
+			});
+			if (error) throw new Error(error.detail ?? error.title);
+		},
+		onSuccess: () => invalidateShow(),
+		onError: (error) => (failure = error.message)
+	}));
+
+	const makePrimary = createMutation(() => ({
+		mutationFn: async (primaryProfileId: number) => {
+			const { data, error } = await api.PATCH('/api/v1/shows/{id}', {
+				params: { path: { id } },
+				body: { primaryProfileId }
+			});
+			if (!data) throw new Error(error?.detail ?? error?.title ?? 'The show could not be updated.');
+			return data;
+		},
+		onSuccess: (data) => patchShow(data),
+		onError: (error) => (failure = error.message)
 	}));
 
 	const newItems = createMutation(() => ({
@@ -227,12 +295,102 @@
 					</dd>
 					<dt class="text-muted-foreground">Folder</dt>
 					<dd class="break-all"><code>{s.folderName}</code></dd>
+					<dt class="text-muted-foreground">Tags</dt>
+					<dd class="flex flex-wrap gap-1">
+						{#each s.tags as tagId (tagId)}
+							<Badge variant="secondary">
+								{allTags.data?.find((tag) => tag.id === tagId)?.label ?? `Tag ${tagId}`}
+							</Badge>
+						{:else}—{/each}
+					</dd>
 				</dl>
 				{#if s.overview}
 					<p class="mt-4 max-w-prose text-sm">{s.overview}</p>
 				{/if}
 			</div>
 		</div>
+
+		<h2 class="mt-8 text-lg font-semibold">Quality profiles</h2>
+		<p class="text-sm text-muted-foreground">
+			Each profile is searched and upgraded on its own. The primary profile is the one the
+			Sonarr-compatible API shows.
+		</p>
+		{#if s.profiles.length === 0}
+			<p class="mt-2 text-muted-foreground">No quality profiles.</p>
+		{:else}
+			<Table.Root class="mt-2">
+				<Table.Header>
+					<Table.Row>
+						<Table.Head>Profile</Table.Head>
+						{#if edit || remove}<Table.Head class="text-end">Actions</Table.Head>{/if}
+					</Table.Row>
+				</Table.Header>
+				<Table.Body>
+					{#each s.profiles as profile (profile.id)}
+						<Table.Row>
+							<Table.Cell class="font-medium">
+								{allProfiles.data?.find((p) => p.id === profile.qualityProfileId)?.name ??
+									`Profile ${profile.qualityProfileId}`}
+								{#if profile.isPrimary}<Badge variant="secondary" class="ms-2">Primary</Badge>{/if}
+							</Table.Cell>
+							{#if edit || remove}
+								<Table.Cell class="space-x-2 text-end">
+									{#if edit && !profile.isPrimary}
+										<Button
+											variant="outline"
+											size="sm"
+											disabled={makePrimary.isPending}
+											onclick={() => makePrimary.mutate(profile.id)}
+										>
+											Make primary
+										</Button>
+									{/if}
+									{#if remove}
+										<Button
+											variant="outline"
+											size="sm"
+											disabled={removeProfile.isPending || s.profiles.length === 1}
+											onclick={() => removeProfile.mutate(profile.id)}
+										>
+											Remove
+										</Button>
+									{/if}
+								</Table.Cell>
+							{/if}
+						</Table.Row>
+					{/each}
+				</Table.Body>
+			</Table.Root>
+		{/if}
+		{#if add && allProfiles.data && unattachedShowProfiles(allProfiles.data, s).length > 0}
+			{@const offered = unattachedShowProfiles(allProfiles.data, s)}
+			<div class="mt-3 flex flex-wrap items-end gap-2">
+				<div class="grid gap-2">
+					<Select.Root
+						type="single"
+						value={newProfileId === null ? '' : String(newProfileId)}
+						onValueChange={(value) => (newProfileId = Number(value))}
+					>
+						<Select.Trigger class="w-52" aria-label="Quality profile to add">
+							{offered.find((p) => p.id === newProfileId)?.name ?? 'Choose a profile'}
+						</Select.Trigger>
+						<Select.Content>
+							{#each offered as profile (profile.id)}
+								<Select.Item value={String(profile.id)} label={profile.name} />
+							{/each}
+						</Select.Content>
+					</Select.Root>
+				</div>
+				<Button
+					variant="outline"
+					size="sm"
+					disabled={newProfileId === null || addProfile.isPending}
+					onclick={() => newProfileId !== null && addProfile.mutate(newProfileId)}
+				>
+					Add profile
+				</Button>
+			</div>
+		{/if}
 
 		<h2 class="mt-8 text-lg font-semibold">Seasons</h2>
 		{#if s.seasons.length === 0}

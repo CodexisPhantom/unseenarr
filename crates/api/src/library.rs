@@ -1063,7 +1063,11 @@ fn show_failure(folder_name: &str, error: &db::shows::ShowError) -> AdoptFailure
         ShowError::NotFound | ShowError::NoTmdbId => {
             ("provider_not_found", "The show is not on TMDB or TVDB")
         }
-        ShowError::Db(_) => ("provider_unavailable", "A metadata provider failed"),
+        ShowError::Db(_)
+        | ShowError::UnknownReference
+        | ShowError::ProfileTaken
+        | ShowError::PrimaryProfile
+        | ShowError::LastProfile => ("provider_unavailable", "A metadata provider failed"),
     };
     failure(folder_name, code, message)
 }
@@ -1246,6 +1250,8 @@ pub async fn adopt_shows(
                 monitored: body.monitored,
                 monitor_new_items: body.monitor_new_items.clone(),
                 monitor_option: body.monitor_option.clone(),
+                quality_profile_ids: Vec::new(),
+                tag_ids: Vec::new(),
             },
             season_folder,
             &stored,

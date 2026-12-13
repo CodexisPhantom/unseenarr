@@ -364,6 +364,66 @@ async fn dry_run_returns_the_same_changes_as_the_real_apply() {
 }
 
 #[tokio::test]
+async fn the_same_trash_id_applies_once_per_media_kind() {
+    let (app, _server) = synced_app().await;
+    // The synced guide is the movie guide. Add the same format as a show
+    // guide item with the same trash id.
+    let rows = db::trash_guides::list(&app.state.db).await.unwrap();
+    let movie = rows
+        .iter()
+        .find(|row| row.trash_id == HDR && row.media_kind == "movie")
+        .unwrap();
+    db::trash_guides::sync(
+        &app.state.db,
+        vec![db::trash_guides::Values {
+            kind: unseenarr_core::trash::Kind::CustomFormat,
+            media_kind: "show".to_owned(),
+            trash_id: HDR.to_owned(),
+            name: movie.name.clone(),
+            description: movie.description.clone(),
+            trash_url: movie.trash_url.clone(),
+            data: movie.data.clone(),
+            guide_commit: movie.guide_commit.clone(),
+        }],
+    )
+    .await
+    .unwrap();
+
+    let (status, reply) = apply(
+        &app,
+        json!({
+            "items": [
+                { "kind": "custom_format", "trashId": HDR, "mediaKind": "movie" },
+                { "kind": "custom_format", "trashId": HDR, "mediaKind": "show" },
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let changes = reply["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 2, "{reply}");
+    assert!(
+        changes.iter().all(|change| change["action"] == "create"),
+        "{reply}"
+    );
+
+    let movie_format = db::custom_formats::find_by_trash_id_for_kind(&app.state.db, "movie", HDR)
+        .await
+        .unwrap()
+        .unwrap();
+    let show_format = db::custom_formats::find_by_trash_id_for_kind(&app.state.db, "show", HDR)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(movie_format.id, show_format.id);
+    assert_eq!(movie_format.media_kind, "movie");
+    assert_eq!(show_format.media_kind, "show");
+
+    let formats = get(&app, "/api/v1/custom-formats").await;
+    assert_eq!(formats.as_array().unwrap().len(), 2, "{formats}");
+}
+
+#[tokio::test]
 async fn a_locally_edited_synced_format_is_reported_and_not_overwritten() {
     let (app, _server) = synced_app().await;
     let body = json!({
@@ -647,6 +707,7 @@ async fn applying_to_a_target_profile_keeps_its_name_and_links_the_guide() {
     let target_id = db::profiles::create(
         &app.state.db,
         db::profiles::Values {
+            media_kind: "movie".to_owned(),
             name: "Mine".to_owned(),
             upgrade_allowed: false,
             cutoff_quality_id: 7,

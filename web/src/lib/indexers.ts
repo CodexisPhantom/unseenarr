@@ -31,6 +31,8 @@ export interface Draft {
   apiKey: string;
   /** Torznab or Newznab category ids, separated by commas or spaces. */
   categories: string;
+  /** Torznab category ids for shows. Empty: TV search uses `categories`. */
+  tvCategories: string;
   priority: string;
   enabled: boolean;
 }
@@ -43,6 +45,7 @@ export function draftOf(indexer: Indexer | null): Draft {
     url: indexer?.url ?? '',
     apiKey: '',
     categories: indexer?.categories.join(', ') ?? '2000',
+    tvCategories: indexer?.tvCategories.join(', ') ?? '',
     priority: String(indexer?.priority ?? 25),
     enabled: indexer?.enabled ?? true
   };
@@ -63,6 +66,9 @@ export function draftProblem(draft: Draft, editing: boolean): string {
   if (parseCategories(draft.categories) === undefined) {
     return 'Categories are whole numbers separated by commas, for example 2000, 2040.';
   }
+  if (parseCategories(draft.tvCategories) === undefined) {
+    return 'TV categories are whole numbers separated by commas, for example 5000.';
+  }
   const priority = Number(draft.priority);
   if (!Number.isInteger(priority) || priority < 1 || priority > 50) {
     return 'Priority is a whole number from 1 to 50.';
@@ -82,6 +88,7 @@ export function requestBody(draft: Draft) {
     url: draft.url.trim(),
     apiKey: apiKey ? apiKey : undefined,
     categories: parseCategories(draft.categories) ?? [],
+    tvCategories: parseCategories(draft.tvCategories) ?? [],
     priority: Number(draft.priority),
     enabled: draft.enabled
   };

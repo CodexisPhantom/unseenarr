@@ -4,9 +4,10 @@
 //! (docs/14-compatibility.md, section D "Sonarr endpoints (M8)").
 //!
 //! Writes mirror the native `shows` handlers and the Radarr compat movie
-//! writes. A show has no quality profile or tags in Unseenarr, so
-//! `qualityProfileId` and `tags` on a request are accepted and ignored;
-//! `seriesType` and `seasonFolder` likewise keep the stored defaults. The
+//! writes. The resource shows the show's primary quality profile, tags
+//! and aliases. On a request, `qualityProfileId` is honoured when it
+//! names a show quality profile and `tags` replace the stored tag set;
+//! `seriesType` and `seasonFolder` keep the stored defaults. The
 //! episode search behind `addOptions.searchForMissingEpisodes` awaits the
 //! compat command work (#79): the add still succeeds and the search is
 //! skipped with a `warn` log line.
@@ -123,6 +124,7 @@ fn season_view(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_series_view(
     show: &StoredShow,
     root_folder_path: String,
@@ -130,6 +132,9 @@ fn build_series_view(
     episodes: Vec<episodes::Model>,
     files: Vec<episode_files::Model>,
     links: Vec<episode_file_episodes::Model>,
+    aliases: Vec<String>,
+    tags: Vec<i32>,
+    quality_profile_id: i32,
     now: &str,
 ) -> SeriesView {
     let files: HashMap<i32, &episode_files::Model> =
@@ -186,9 +191,9 @@ fn build_series_view(
         previous_airing: all.previous,
         original_language: None,
         added_at: show.added_at.clone(),
-        aliases: Vec::new(),
-        tags: Vec::new(),
-        quality_profile_id: 0,
+        aliases,
+        tags,
+        quality_profile_id,
         seasons: season_views,
     }
 }
@@ -215,13 +220,19 @@ pub(crate) async fn load_series_views(
         .collect();
     let now = db::now();
     let show_ids: Vec<i32> = shows.iter().map(|show| show.id).collect();
-    let (seasons, episodes, files, links) = tokio::try_join!(
+    let (seasons, episodes, files, links, profile_links, tag_links, alias_rows) = tokio::try_join!(
         db::shows::seasons_of_shows(&state.db, &show_ids),
         db::shows::episodes_of_shows(&state.db, &show_ids),
         db::shows::files_of_shows(&state.db, &show_ids),
         db::shows::file_links_of(&state.db, &show_ids),
+        db::shows::profiles_of_shows(&state.db, &show_ids),
+        db::shows::tag_links_of_shows(&state.db, &show_ids),
+        db::shows::aliases_of_shows(&state.db, &show_ids),
     )
     .map_err(db_failed)?;
+    let mut aliases_by_show = group_by_show(alias_rows, |row| row.show_id);
+    let mut tags_by_show = group_by_show(tag_links, |row| row.show_id);
+    let mut profiles_by_show = group_by_show(profile_links, |row| row.show_id);
     let show_of_file: HashMap<i32, i32> =
         files.iter().map(|file| (file.id, file.show_id)).collect();
     let mut seasons_by_show = group_by_show(seasons, |season| season.show_id);
@@ -235,6 +246,24 @@ pub(crate) async fn load_series_views(
     }
     let mut views = Vec::with_capacity(shows.len());
     for show in shows {
+        let aliases = aliases_by_show
+            .remove(&show.id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|row| row.title)
+            .collect();
+        let tags = tags_by_show
+            .remove(&show.id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|row| row.tag_id)
+            .collect();
+        let quality_profile_id = profiles_by_show
+            .remove(&show.id)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|link| link.is_primary)
+            .map_or(0, |link| link.quality_profile_id);
         views.push(build_series_view(
             show,
             paths.get(&show.root_folder_id).cloned().unwrap_or_default(),
@@ -242,6 +271,9 @@ pub(crate) async fn load_series_views(
             episodes_by_show.remove(&show.id).unwrap_or_default(),
             files_by_show.remove(&show.id).unwrap_or_default(),
             links_by_show.remove(&show.id).unwrap_or_default(),
+            aliases,
+            tags,
+            quality_profile_id,
             &now,
         ));
     }
@@ -737,6 +769,19 @@ pub async fn create_series(
     } else {
         Vec::new()
     };
+    // A request profile id counts only when it names one of this server's
+    // show quality profiles (the compat list serves those ids). Anything
+    // else keeps the accepted-and-ignored behaviour tools rely on.
+    let quality_profile_ids = if add.quality_profile_id > 0
+        && db::profiles::find(&state.db, add.quality_profile_id)
+            .await
+            .map_err(db_failed)?
+            .is_some_and(|profile| profile.media_kind == db::profiles::SHOW)
+    {
+        vec![add.quality_profile_id]
+    } else {
+        Vec::new()
+    };
     let created = db::shows::create_with_season_flags(
         &state.db,
         db::shows::NewShow {
@@ -747,6 +792,8 @@ pub async fn create_series(
             monitored: add.monitored,
             monitor_new_items: add.monitor_new_items.wire().to_owned(),
             monitor_option,
+            quality_profile_ids,
+            tag_ids: add.tags.clone(),
         },
         &season_flags,
     )
@@ -755,6 +802,9 @@ pub async fn create_series(
         db::shows::ShowError::TvdbTaken => duplicate_tvdb(fetched_tvdb_id),
         db::shows::ShowError::TmdbTaken => duplicate_tmdb(fetched_tmdb_id),
         db::shows::ShowError::Excluded => excluded_tvdb(fetched_tvdb_id),
+        db::shows::ShowError::UnknownReference => {
+            CompatError::validation("tags", "must be ids of existing tags")
+        }
         db::shows::ShowError::Db(error) => db_failed(error),
         other => {
             tracing::error!(?other, "sonarr compat series add: unexpected create error");
@@ -852,6 +902,10 @@ pub async fn update_series(
             monitor_new_items: update
                 .monitor_new_items
                 .map(|value| value.wire().to_owned()),
+            // Tags on an update keep the accepted-and-ignored behaviour the
+            // compat contract has always had; the add path honours them.
+            tags: None,
+            primary_profile_id: None,
         },
         &season_flags,
     )
@@ -861,6 +915,9 @@ pub async fn update_series(
             CompatError::validation("seasons", "must be season numbers of the series")
         }
         db::shows::ShowError::NotFound => CompatError::not_found(),
+        db::shows::ShowError::UnknownReference => {
+            CompatError::validation("tags", "must be ids of existing tags")
+        }
         db::shows::ShowError::Db(error) => db_failed(error),
         other => {
             tracing::error!(

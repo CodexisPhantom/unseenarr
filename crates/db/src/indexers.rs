@@ -28,6 +28,8 @@ pub struct Values {
     /// key is set yet, as for an indexer imported without one.
     pub api_key: String,
     pub categories: serde_json::Value,
+    /// Torznab categories for shows. Empty means not searched for shows.
+    pub tv_categories: serde_json::Value,
     pub priority: i32,
     pub use_proxy: bool,
     pub enabled: bool,
@@ -43,6 +45,7 @@ impl fmt::Debug for Values {
             .field("url", &self.url)
             .field("api_key", &crate::secret::REDACTED)
             .field("categories", &self.categories)
+            .field("tv_categories", &self.tv_categories)
             .field("priority", &self.priority)
             .field("use_proxy", &self.use_proxy)
             .field("enabled", &self.enabled)
@@ -151,6 +154,7 @@ pub async fn create(db: &DatabaseConnection, values: Values) -> Result<Indexer, 
         url: Set(values.url),
         api_key: Set(values.api_key),
         categories: Set(values.categories),
+        tv_categories: Set(values.tv_categories),
         priority: Set(values.priority),
         use_proxy: Set(values.use_proxy),
         enabled: Set(values.enabled),
@@ -182,6 +186,7 @@ pub async fn update(
     indexer.url = Set(values.url);
     indexer.api_key = Set(values.api_key);
     indexer.categories = Set(values.categories);
+    indexer.tv_categories = Set(values.tv_categories);
     indexer.priority = Set(values.priority);
     indexer.use_proxy = Set(values.use_proxy);
     indexer.enabled = Set(values.enabled);
@@ -235,6 +240,7 @@ mod tests {
             url: "http://indexer.test/api".into(),
             api_key: "v1:needle-1234:y".into(),
             categories: json!([2000]),
+            tv_categories: json!([5000]),
             priority: 25,
             use_proxy: true,
             enabled: true,

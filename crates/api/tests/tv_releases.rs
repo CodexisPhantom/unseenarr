@@ -177,6 +177,7 @@ async fn add_indexer(state: &AppState, server: &MockServer) {
     db::indexers::create(
         &state.db,
         db::indexers::Values {
+            tv_categories: serde_json::json!([]),
             name: "Alpha".into(),
             kind: "torznab".into(),
             url: format!("{}/api", server.uri()),
@@ -513,6 +514,7 @@ async fn a_season_pack_fixture_imports_every_episode_with_the_sonarr_names() {
     let download = db::downloads::create_for_show(
         &state.db,
         db::downloads::NewShowDownload {
+            show_profile_id: None,
             show_id,
             episode_ids: episode_ids.clone(),
             indexer_id: None,

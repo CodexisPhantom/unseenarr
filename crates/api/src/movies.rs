@@ -276,14 +276,21 @@ pub(crate) async fn check_tags(state: &AppState, ids: &[i32]) -> Result<(), Prob
 }
 
 pub(crate) async fn check_profile(state: &AppState, id: i32, field: &str) -> Result<(), Problem> {
-    if db::profiles::find(&state.db, id)
-        .await
-        .map_err(failed)?
-        .is_none()
-    {
+    check_profile_for_kind(state, id, field, db::profiles::MOVIE).await
+}
+
+/// Checks that `id` is an existing quality profile of `media_kind`.
+pub(crate) async fn check_profile_for_kind(
+    state: &AppState,
+    id: i32,
+    field: &str,
+    media_kind: &str,
+) -> Result<(), Problem> {
+    let found = db::profiles::find(&state.db, id).await.map_err(failed)?;
+    if !found.is_some_and(|profile| profile.media_kind == media_kind) {
         return Err(Problem::validation(
             field,
-            "must be ids of existing quality profiles",
+            "must be ids of existing quality profiles for this kind of media",
         ));
     }
     Ok(())

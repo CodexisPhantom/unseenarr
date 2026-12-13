@@ -85,6 +85,7 @@
 			<Table.Header>
 				<Table.Row>
 					<Table.Head>Name</Table.Head>
+					<Table.Head>Kind</Table.Head>
 					<Table.Head>Allowed</Table.Head>
 					<Table.Head>Cutoff</Table.Head>
 					<Table.Head>Upgrades</Table.Head>
@@ -96,6 +97,7 @@
 				{#each profiles.data as profile (profile.id)}
 					<Table.Row>
 						<Table.Cell class="font-medium">{profile.name}</Table.Cell>
+						<Table.Cell>{profile.mediaKind === 'show' ? 'TV shows' : 'Movies'}</Table.Cell>
 						<Table.Cell class="max-w-md truncate" title={allowedSummary(profile.items)}>
 							{allowedSummary(profile.items)}
 						</Table.Cell>

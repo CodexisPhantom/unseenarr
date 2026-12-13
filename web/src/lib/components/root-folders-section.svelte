@@ -10,7 +10,7 @@
 	import { Label } from '#lib/components/ui/label/index.js';
 	import * as Select from '#lib/components/ui/select/index.js';
 	import * as Table from '#lib/components/ui/table/index.js';
-	import { formatBytes } from '#lib/root-folders.js';
+	import { formatBytes, mediaKindLabel } from '#lib/root-folders.js';
 	import { session } from '#lib/session.svelte.js';
 
 	type RootFolder = components['schemas']['RootFolder'];
@@ -35,6 +35,7 @@
 	}));
 
 	let path = $state('');
+	let mediaKind = $state('movie');
 	let selectedLibraryId = $state<number | null>(null);
 	let browsing = $state(false);
 	let removing = $state<RootFolder | null>(null);
@@ -54,7 +55,11 @@
 	const add = createMutation(() => ({
 		mutationFn: async () => {
 			const { error } = await api.POST('/api/v1/root-folders', {
-				body: { path, ...(effectiveLibraryId !== null ? { libraryId: effectiveLibraryId } : {}) }
+				body: {
+					path,
+					mediaKind,
+					...(effectiveLibraryId !== null ? { libraryId: effectiveLibraryId } : {})
+				}
 			});
 			if (error) throw new Error(error.detail ?? error.title);
 		},
@@ -93,8 +98,9 @@
 <section aria-labelledby="root-folders-title">
 	<h2 id="root-folders-title" class="text-lg font-semibold">Root folders</h2>
 	<p class="mt-1 text-sm text-muted-foreground">
-		Movies live in root folders. Use the same paths as in Radarr to adopt an existing library.
-		Removing a root folder never touches the files on disk.
+		Movies and TV shows live in root folders, one kind per folder. Use the same paths as in
+		Radarr or Sonarr to adopt an existing library. Removing a root folder never touches the
+		files on disk.
 	</p>
 
 	{#if failure}
@@ -112,6 +118,7 @@
 			<Table.Header>
 				<Table.Row>
 					<Table.Head>Path</Table.Head>
+					<Table.Head>Kind</Table.Head>
 					<Table.Head>Library</Table.Head>
 					<Table.Head>Free space</Table.Head>
 					<Table.Head>Unmapped folders</Table.Head>
@@ -127,6 +134,7 @@
 								<Badge variant="destructive" class="ms-2">Not accessible</Badge>
 							{/if}
 						</Table.Cell>
+						<Table.Cell>{mediaKindLabel(folder.mediaKind)}</Table.Cell>
 						<Table.Cell>
 							{#if manage && (libraries.data?.length ?? 0) > 1}
 								<Select.Root
@@ -186,6 +194,15 @@
 					class="min-w-56 flex-1 font-mono"
 					bind:value={path}
 				/>
+				<Select.Root type="single" bind:value={mediaKind}>
+					<Select.Trigger class="w-36" aria-label="Kind for new root folder">
+						{mediaKindLabel(mediaKind)}
+					</Select.Trigger>
+					<Select.Content>
+						<Select.Item value="movie" label="Movies" />
+						<Select.Item value="show" label="TV shows" />
+					</Select.Content>
+				</Select.Root>
 				{#if (libraries.data?.length ?? 0) > 1}
 					<Select.Root
 						type="single"
