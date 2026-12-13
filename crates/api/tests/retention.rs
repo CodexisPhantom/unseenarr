@@ -191,8 +191,8 @@ async fn defaults_keep_every_row_and_saving_a_window_prunes_at_once() {
     assert_eq!(body["overridden"], json!([]));
 
     // The default window is zero: the prune functions delete nothing.
-    api::retention::prune_audit(&app.state).await.unwrap();
-    api::retention::prune_history(&app.state).await.unwrap();
+    assert_eq!(api::retention::prune_audit(&app.state).await.unwrap(), 0);
+    assert_eq!(api::retention::prune_history(&app.state).await.unwrap(), 0);
     assert_eq!(audit_total(&app).await, audit_before);
     assert_eq!(history_total(&app).await, history_before);
 
@@ -243,7 +243,7 @@ async fn defaults_keep_every_row_and_saving_a_window_prunes_at_once() {
     db::settings::set_i64(&app.state.db, "history.retention_days", 30)
         .await
         .unwrap();
-    api::retention::prune_history(&app.state).await.unwrap();
+    assert_eq!(api::retention::prune_history(&app.state).await.unwrap(), 1);
     assert_eq!(history_total(&app).await, history_before - 1);
 
     // Back to zero: an old row inserted now is kept again.

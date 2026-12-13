@@ -102,12 +102,12 @@ fn cutoff(retention_days: i64, now: DateTime<Utc>) -> Option<String> {
     )
 }
 
-/// Deletes audit log rows older than `audit_log.retention_days`. A zero
-/// setting deletes nothing.
-pub async fn prune_audit(state: &AppState) -> Result<Option<u64>, String> {
+/// Deletes audit log rows older than `audit_log.retention_days` and
+/// returns how many rows were removed. A zero setting deletes nothing.
+pub async fn prune_audit(state: &AppState) -> Result<u64, String> {
     let retention_days = audit_retention_days(state).await;
     let Some(cutoff) = cutoff(retention_days, Utc::now()) else {
-        return Ok(None);
+        return Ok(0);
     };
     let removed = db::audit::prune_older_than(&state.db, &cutoff)
         .await
@@ -115,15 +115,15 @@ pub async fn prune_audit(state: &AppState) -> Result<Option<u64>, String> {
     if removed > 0 {
         tracing::info!(removed, retention_days, "pruned audit log rows");
     }
-    Ok(None)
+    Ok(removed)
 }
 
-/// Deletes history rows older than `history.retention_days`. A zero
-/// setting deletes nothing.
-pub async fn prune_history(state: &AppState) -> Result<Option<u64>, String> {
+/// Deletes history rows older than `history.retention_days` and returns
+/// how many rows were removed. A zero setting deletes nothing.
+pub async fn prune_history(state: &AppState) -> Result<u64, String> {
     let retention_days = history_retention_days(state).await;
     let Some(cutoff) = cutoff(retention_days, Utc::now()) else {
-        return Ok(None);
+        return Ok(0);
     };
     let removed = db::history::prune_older_than(&state.db, &cutoff)
         .await
@@ -131,7 +131,7 @@ pub async fn prune_history(state: &AppState) -> Result<Option<u64>, String> {
     if removed > 0 {
         tracing::info!(removed, retention_days, "pruned history rows");
     }
-    Ok(None)
+    Ok(removed)
 }
 
 async fn current(state: &AppState) -> RetentionSettings {

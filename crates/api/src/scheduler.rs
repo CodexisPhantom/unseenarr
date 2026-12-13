@@ -308,13 +308,19 @@ impl Scheduler {
         let audit_prune_state = state.clone();
         let audit_prune: TaskHandler = Arc::new(move || {
             let state = audit_prune_state.clone();
-            Box::pin(async move { crate::retention::prune_audit(&state).await })
+            Box::pin(async move {
+                crate::retention::prune_audit(&state).await?;
+                Ok(None)
+            })
         });
 
         let history_prune_state = state.clone();
         let history_prune: TaskHandler = Arc::new(move || {
             let state = history_prune_state.clone();
-            Box::pin(async move { crate::retention::prune_history(&state).await })
+            Box::pin(async move {
+                crate::retention::prune_history(&state).await?;
+                Ok(None)
+            })
         });
 
         let missing_state = state.clone();
