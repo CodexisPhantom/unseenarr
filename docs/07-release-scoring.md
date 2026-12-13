@@ -245,8 +245,8 @@ same quality and score. Choices the doc left open:
     setting and the retention the indexer advertises in its Newznab caps
     (`Candidate::indexer_retention_days`, threaded from the caps of the
     indexer that returned the release). When a limit applies and `now` is
-    supplied, a Usenet release whose age in whole days (from `usenetdate`,
-    falling back to `pubDate`) exceeds it is rejected with
+    supplied, a Usenet release whose age in whole hours (from `usenetdate`,
+    falling back to `pubDate`) exceeds the limit times 24 is rejected with
     `retention_exceeded`; torrents and releases without a timestamp skip
     the retention check. The same two rules apply to TV releases as rules
     14 and 15 below.

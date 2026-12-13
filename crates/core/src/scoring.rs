@@ -652,7 +652,6 @@ pub fn evaluate<'a>(ctx: &Context<'a>, candidate: Candidate<'a>) -> Decision<'a>
     let rank = item.map(|(index, _)| index);
     let limits = ctx.size_limits.get(&quality);
     let age_hours = ctx.now.and_then(|now| release.age_hours(now));
-    let age_days = age_hours.map(|hours| hours / 24);
     let language_ids = release_language_ids(&parsed.languages, ctx.movie.original_language);
     let size_bytes = release
         .size()
@@ -740,11 +739,11 @@ pub fn evaluate<'a>(ctx: &Context<'a>, candidate: Candidate<'a>) -> Decision<'a>
         rejections.push(Rejection::ProtocolNotAllowed);
     }
     if protocol == Protocol::Usenet
-        && let (Some(limit), Some(days)) = (
-            effective_retention(ctx.retention_days, candidate.indexer_retention_days),
-            age_days,
+        && retention_exceeded(
+            age_hours,
+            ctx.retention_days,
+            candidate.indexer_retention_days,
         )
-        && days > u64::from(limit)
     {
         rejections.push(Rejection::RetentionExceeded);
     }
@@ -795,6 +794,21 @@ fn effective_retention(configured: Option<u32>, advertised: Option<u32>) -> Opti
         .flatten()
         .filter(|days| *days > 0)
         .min()
+}
+
+/// Whether a Usenet release is older than the retention limit that applies
+/// to it. The comparison is in whole hours against `limit * 24`, so a
+/// release one hour past a one day limit is already over it. An age exactly
+/// at the limit is not older than it. A missing age or no limit passes.
+fn retention_exceeded(
+    age_hours: Option<u64>,
+    configured: Option<u32>,
+    advertised: Option<u32>,
+) -> bool {
+    match (age_hours, effective_retention(configured, advertised)) {
+        (Some(hours), Some(limit)) => hours > u64::from(limit) * 24,
+        _ => false,
+    }
 }
 
 /// Seeders on a log scale, so 40 and 45 seeders count as equal.
@@ -1192,7 +1206,6 @@ pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecis
     let release = candidate.release;
     let protocol = release.protocol();
     let age_hours = ctx.now.and_then(|now| release.age_hours(now));
-    let age_days = age_hours.map(|hours| hours / 24);
     let parsed = crate::tv_release::parse(release.title());
     let quality = parsed.quality;
     let item = find_item(ctx.profile, quality);
@@ -1339,11 +1352,11 @@ pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecis
     }
     // 15. Usenet retention.
     if protocol == Protocol::Usenet
-        && let (Some(limit), Some(days)) = (
-            effective_retention(ctx.retention_days, candidate.indexer_retention_days),
-            age_days,
+        && retention_exceeded(
+            age_hours,
+            ctx.retention_days,
+            candidate.indexer_retention_days,
         )
-        && days > u64::from(limit)
     {
         rejections.push(Rejection::RetentionExceeded);
     }

@@ -834,8 +834,12 @@ fn usenet_retention_and_protocol_rejection_table() {
         r
     };
     let nzb_at_limit = nzb(GOOD, 5000, Some(1000 * 24));
-    let nzb_within_last_day = nzb(GOOD, 5000, Some(1000 * 24 + 23));
+    let nzb_limit_plus_23h = nzb(GOOD, 5000, Some(1000 * 24 + 23));
     let nzb_over_limit = nzb(GOOD, 5000, Some(1001 * 24));
+    let nzb_under_one_day = nzb(GOOD, 5000, Some(23));
+    let nzb_at_one_day = nzb(GOOD, 5000, Some(24));
+    let nzb_one_hour_over_one_day = nzb(GOOD, 5000, Some(25));
+    let nzb_almost_two_days = nzb(GOOD, 5000, Some(47));
     let nzb_unknown_age = nzb(GOOD, 5000, None);
     let nzb_future = nzb(GOOD, 5000, Some(-12));
     // usenet_date (1200 days) takes precedence over pubDate (5 days).
@@ -863,12 +867,44 @@ fn usenet_retention_and_protocol_rejection_table() {
             vec![],
         ),
         (
-            "nzb 1000d23h is still 1000 whole days",
-            (&nzb_within_last_day).into(),
+            "nzb 1000d23h is over a 1000 day limit by hours",
+            (&nzb_limit_plus_23h).into(),
             P::None,
             Some(1000),
             Some(fixed_now()),
+            vec![R::RetentionExceeded],
+        ),
+        (
+            "nzb just under a one day limit is accepted",
+            (&nzb_under_one_day).into(),
+            P::None,
+            Some(1),
+            Some(fixed_now()),
             vec![],
+        ),
+        (
+            "nzb exactly at a one day limit is accepted",
+            (&nzb_at_one_day).into(),
+            P::None,
+            Some(1),
+            Some(fixed_now()),
+            vec![],
+        ),
+        (
+            "nzb one hour over a one day limit is rejected",
+            (&nzb_one_hour_over_one_day).into(),
+            P::None,
+            Some(1),
+            Some(fixed_now()),
+            vec![R::RetentionExceeded],
+        ),
+        (
+            "nzb almost 48 hours old is over a one day limit",
+            (&nzb_almost_two_days).into(),
+            P::None,
+            Some(1),
+            Some(fixed_now()),
+            vec![R::RetentionExceeded],
         ),
         (
             "nzb over retention is rejected",
@@ -1927,6 +1963,29 @@ fn tv_protocol_preference_and_retention_reject_and_order() {
             nzb(episode_title, 3000, Some(500 * 24))
         ),
         Vec::<R>::new()
+    );
+    // Boundary at a one day limit, in hours: just under and exactly at the
+    // limit pass, one hour over and almost 48 hours old do not.
+    assert_eq!(
+        check(P::None, Some(1), None, nzb(episode_title, 3000, Some(23))),
+        Vec::<R>::new()
+    );
+    assert_eq!(
+        check(P::None, Some(1), None, nzb(episode_title, 3000, Some(24))),
+        Vec::<R>::new()
+    );
+    assert_eq!(
+        check(P::None, Some(1), None, nzb(episode_title, 3000, Some(25))),
+        vec![R::RetentionExceeded]
+    );
+    assert_eq!(
+        check(P::None, Some(1), None, nzb(episode_title, 3000, Some(47))),
+        vec![R::RetentionExceeded]
+    );
+    // The same boundary applies to a limit the indexer advertises alone.
+    assert_eq!(
+        check(P::None, None, Some(1), nzb(episode_title, 3000, Some(25))),
+        vec![R::RetentionExceeded]
     );
 }
 
