@@ -415,18 +415,20 @@ fn guide_score_keys(row: &trash_guide_items::Model) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Custom format guide items by (media_kind, trash_id): the same trash id
+/// may exist once per kind, so a trash id alone is not a key.
+type CfRows<'a> = HashMap<(String, String), &'a trash_guide_items::Model>;
+
 fn format_map(
     guide: &GuideProfile,
-    cf_rows: &HashMap<String, &trash_guide_items::Model>,
+    cf_rows: &CfRows<'_>,
     media_kind: &str,
 ) -> HashMap<String, GuideCustomFormat> {
     guide
         .format_items
         .values()
         .filter_map(|trash_id| {
-            let item = cf_rows
-                .values()
-                .find(|item| item.trash_id == *trash_id && item.media_kind == media_kind)?;
+            let item = cf_rows.get(&(media_kind.to_owned(), trash_id.clone()))?;
             let format = serde_json::from_value(item.data.clone()).ok()?;
             Some((trash_id.clone(), format))
         })
@@ -441,10 +443,10 @@ async fn guide_hash(state: &AppState, row: &trash_guide_items::Model) -> Result<
         && let Ok(guide) = serde_json::from_value::<GuideProfile>(row.data.clone())
     {
         let rows = db::trash_guides::list(&state.db).await.map_err(failed)?;
-        let cf_rows: HashMap<String, &trash_guide_items::Model> = rows
+        let cf_rows: CfRows<'_> = rows
             .iter()
             .filter(|item| item.kind == trash::CUSTOM_FORMAT)
-            .map(|item| (item.trash_id.clone(), item))
+            .map(|item| ((item.media_kind.clone(), item.trash_id.clone()), item))
             .collect();
         if let Ok(snapshot) = guide_profile(&guide, &format_map(&guide, &cf_rows, &row.media_kind))
         {
@@ -458,10 +460,7 @@ async fn guide_hash(state: &AppState, row: &trash_guide_items::Model) -> Result<
 /// produces, so the browser can diff one against the other. A profile keeps
 /// the name it was applied under, when it has one, so a targeted profile does
 /// not show a spurious rename.
-fn guide_snapshot(
-    row: &trash_guide_items::Model,
-    cf_rows: &HashMap<String, &trash_guide_items::Model>,
-) -> Option<Value> {
+fn guide_snapshot(row: &trash_guide_items::Model, cf_rows: &CfRows<'_>) -> Option<Value> {
     match Kind::parse(&row.kind)? {
         Kind::CustomFormat => {
             let guide = serde_json::from_value::<GuideCustomFormat>(row.data.clone()).ok()?;
@@ -697,7 +696,7 @@ async fn plan_profile(
     row: &trash_guide_items::Model,
     keep: bool,
     target_profile_id: Option<i32>,
-    cf_rows: &HashMap<String, &trash_guide_items::Model>,
+    cf_rows: &CfRows<'_>,
     planned: &mut Vec<Planned>,
 ) -> Result<(), Problem> {
     let invalid = |planned: &mut Vec<Planned>| planned.push(skip(row, keep, "invalid_guide_item"));
@@ -780,11 +779,13 @@ async fn plan_profile(
             present.insert(trash_id.clone());
             continue;
         }
-        let already = planned
-            .iter()
-            .find(|p| p.change.kind == trash::CUSTOM_FORMAT && &p.change.trash_id == trash_id);
+        let already = planned.iter().find(|p| {
+            p.change.kind == trash::CUSTOM_FORMAT
+                && &p.change.trash_id == trash_id
+                && p.media_kind == row.media_kind
+        });
         if already.is_none() {
-            let Some(item) = cf_rows.get(trash_id) else {
+            let Some(item) = cf_rows.get(&(row.media_kind.clone(), trash_id.clone())) else {
                 continue;
             };
             planned.push(plan_custom_format(state, item, keep).await?);
@@ -792,6 +793,7 @@ async fn plan_profile(
         let creates = planned.iter().any(|p| {
             p.change.kind == trash::CUSTOM_FORMAT
                 && &p.change.trash_id == trash_id
+                && p.media_kind == row.media_kind
                 && matches!(p.operation, Operation::CustomFormat { .. })
         });
         if creates {
@@ -978,10 +980,10 @@ fn rank(kind: Kind) -> u8 {
 
 async fn plan_items(state: &AppState, items: &[ApplyItem]) -> Result<Vec<Planned>, Problem> {
     let rows = db::trash_guides::list(&state.db).await.map_err(failed)?;
-    let cf_rows: HashMap<String, &trash_guide_items::Model> = rows
+    let cf_rows: CfRows<'_> = rows
         .iter()
         .filter(|row| row.kind == trash::CUSTOM_FORMAT)
-        .map(|row| (row.trash_id.clone(), row))
+        .map(|row| ((row.media_kind.clone(), row.trash_id.clone()), row))
         .collect();
     let mut requested = Vec::new();
     for item in items {
@@ -1020,7 +1022,9 @@ async fn plan_items(state: &AppState, items: &[ApplyItem]) -> Result<Vec<Planned
         match kind {
             Kind::CustomFormat => {
                 let seen = planned.iter().any(|p| {
-                    p.change.kind == trash::CUSTOM_FORMAT && p.change.trash_id == row.trash_id
+                    p.change.kind == trash::CUSTOM_FORMAT
+                        && p.change.trash_id == row.trash_id
+                        && p.media_kind == row.media_kind
                 });
                 if !seen {
                     planned.push(plan_custom_format(state, row, keep).await?);
@@ -1309,10 +1313,10 @@ pub async fn list(
     State(state): State<AppState>,
 ) -> Result<Json<GuideList>, Problem> {
     let rows = db::trash_guides::list(&state.db).await.map_err(failed)?;
-    let cf_rows: HashMap<String, &trash_guide_items::Model> = rows
+    let cf_rows: CfRows<'_> = rows
         .iter()
         .filter(|row| row.kind == trash::CUSTOM_FORMAT)
-        .map(|row| (row.trash_id.clone(), row))
+        .map(|row| ((row.media_kind.clone(), row.trash_id.clone()), row))
         .collect();
     let mut out = Vec::with_capacity(rows.len());
     for row in &rows {
