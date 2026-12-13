@@ -314,11 +314,20 @@ no systemd unit yet.
 Structured logs on stdout (`UNSEENARR_LOG_FORMAT`). Secrets are never logged.
 Unimplemented compat endpoints log at `warn` with method and path.
 Logs are also written to daily files in `/config/logs`, kept for
-`logs.retention_days` (default 14). `system:logs` gives access to them in the
-UI: `GET /api/v1/logs` returns the most recent lines with a level filter and
-a text filter, and the page can download a file for a bug report. Files are
-used instead of a memory buffer so that the lines before a crash or restart
-are still there.
+`logs.retention_days` (default 14). Expired files are pruned at startup
+and once a day after that in the `logs.prune` task, so a long-running
+instance does not need a restart to prune. `system:logs` gives access to
+them in the UI: `GET /api/v1/logs` returns the most recent lines with a
+level filter and a text filter, and the page can download a file for a
+bug report. Files are used instead of a memory buffer so that the lines
+before a crash or restart are still there.
+
+`logs.retention_days` is editable at `GET` and `PUT
+/api/v1/settings/logs` (`settings:read` and `settings:manage`). Saving
+it prunes with the new window at once. Audit log and history retention
+work the same way at `/api/v1/settings/retention`: both default to `0`,
+which keeps every row, and a value above zero prunes rows older than
+that many days daily and on change.
 
 ## Health
 
