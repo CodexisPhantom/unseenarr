@@ -133,6 +133,7 @@ describe('draftProblem', () => {
 		minFormatScore: 0,
 		cutoffFormatScore: 0,
 		minUpgradeFormatScore: 1,
+		protocolPreference: null,
 		formatScores: [] as ProfileFormatScore[]
 	};
 
@@ -166,6 +167,8 @@ describe('draftOf', () => {
 		expect(draft.minFormatScore).toBe(0);
 		expect(draft.cutoffFormatScore).toBe(0);
 		expect(draft.minUpgradeFormatScore).toBe(1);
+		// A new profile inherits the global protocol preference.
+		expect(draft.protocolPreference).toBeNull();
 		expect(draft.formatScores).toEqual([{ customFormatId: 2, name: 'HDR', score: 0 }]);
 		expect(draftProblem({ ...draft, name: 'x' })).toBe('');
 	});
@@ -179,6 +182,7 @@ describe('draftOf', () => {
 			minFormatScore: 50,
 			cutoffFormatScore: 500,
 			minUpgradeFormatScore: 25,
+			protocolPreference: 'only_torrent',
 			formatScores: [{ customFormatId: 1, name: 'HDR', score: 300 }]
 		} as QualityProfile;
 		const draft = draftOf(profile);
@@ -188,7 +192,8 @@ describe('draftOf', () => {
 			cutoff: 1002,
 			minFormatScore: 50,
 			cutoffFormatScore: 500,
-			minUpgradeFormatScore: 25
+			minUpgradeFormatScore: 25,
+			protocolPreference: 'only_torrent'
 		});
 		draft.items[0].allowed = false;
 		draft.formatScores[0].score = 0;

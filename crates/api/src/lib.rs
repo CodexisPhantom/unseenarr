@@ -50,6 +50,7 @@ mod roles;
 mod root_folders;
 pub mod rss;
 pub mod scheduler;
+mod scoring_settings;
 pub mod setup;
 mod shows;
 pub mod sonarr;
@@ -734,6 +735,14 @@ pub fn routes() -> ApiRouter {
         .require(
             Permission::SettingsManage,
             routes!(retention::update_settings),
+        )
+        .require(
+            Permission::SettingsRead,
+            routes!(scoring_settings::get_settings),
+        )
+        .require(
+            Permission::SettingsManage,
+            routes!(scoring_settings::update_settings),
         )
         .require(
             Permission::SettingsRead,

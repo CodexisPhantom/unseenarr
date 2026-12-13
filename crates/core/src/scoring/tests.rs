@@ -166,6 +166,7 @@ impl Fixture {
             release: release.into(),
             indexer_priority: 25,
             indexer_tags: tags,
+            indexer_retention_days: None,
         };
         evaluate(&self.ctx(), candidate).rejections
     }
@@ -230,6 +231,7 @@ fn title_matching_folds_diacritics() {
         release: (&release).into(),
         indexer_priority: 25,
         indexer_tags: &[],
+        indexer_retention_days: None,
     };
     assert_eq!(evaluate(&ctx, candidate).rejections, vec![]);
 }
@@ -437,6 +439,7 @@ fn a_movie_without_a_runtime_skips_the_size_check() {
         release: (&release).into(),
         indexer_priority: 25,
         indexer_tags: &[],
+        indexer_retention_days: None,
     };
     assert_eq!(evaluate(&ctx, candidate).rejections, vec![]);
 }
@@ -554,6 +557,7 @@ fn order(fixture: &Fixture, candidates: &[(Release, i32)]) -> Vec<String> {
         release: release.into(),
         indexer_priority: *priority,
         indexer_tags: &[],
+        indexer_retention_days: None,
     });
     rank(&fixture.ctx(), list)
         .into_iter()
@@ -722,6 +726,7 @@ fn decision_exposes_ranking_factors_and_rank_entries_keeps_metadata() {
                     release: (&web).into(),
                     indexer_priority: 10,
                     indexer_tags: &[],
+                    indexer_retention_days: None,
                 },
             ),
             (
@@ -730,6 +735,7 @@ fn decision_exposes_ranking_factors_and_rank_entries_keeps_metadata() {
                     release: (&bluray).into(),
                     indexer_priority: 25,
                     indexer_tags: &[],
+                    indexer_retention_days: None,
                 },
             ),
         ],
@@ -764,6 +770,7 @@ fn order_mixed(fixture: &Fixture, candidates: &[(AnyRelease, i32)]) -> Vec<Strin
         release: release.as_ref(),
         indexer_priority: *priority,
         indexer_tags: &[],
+        indexer_retention_days: None,
     });
     rank(&fixture.ctx(), list)
         .into_iter()
@@ -827,8 +834,12 @@ fn usenet_retention_and_protocol_rejection_table() {
         r
     };
     let nzb_at_limit = nzb(GOOD, 5000, Some(1000 * 24));
-    let nzb_within_last_day = nzb(GOOD, 5000, Some(1000 * 24 + 23));
+    let nzb_limit_plus_23h = nzb(GOOD, 5000, Some(1000 * 24 + 23));
     let nzb_over_limit = nzb(GOOD, 5000, Some(1001 * 24));
+    let nzb_under_one_day = nzb(GOOD, 5000, Some(23));
+    let nzb_at_one_day = nzb(GOOD, 5000, Some(24));
+    let nzb_one_hour_over_one_day = nzb(GOOD, 5000, Some(25));
+    let nzb_almost_two_days = nzb(GOOD, 5000, Some(47));
     let nzb_unknown_age = nzb(GOOD, 5000, None);
     let nzb_future = nzb(GOOD, 5000, Some(-12));
     // usenet_date (1200 days) takes precedence over pubDate (5 days).
@@ -856,12 +867,44 @@ fn usenet_retention_and_protocol_rejection_table() {
             vec![],
         ),
         (
-            "nzb 1000d23h is still 1000 whole days",
-            (&nzb_within_last_day).into(),
+            "nzb 1000d23h is over a 1000 day limit by hours",
+            (&nzb_limit_plus_23h).into(),
             P::None,
             Some(1000),
             Some(fixed_now()),
+            vec![R::RetentionExceeded],
+        ),
+        (
+            "nzb just under a one day limit is accepted",
+            (&nzb_under_one_day).into(),
+            P::None,
+            Some(1),
+            Some(fixed_now()),
             vec![],
+        ),
+        (
+            "nzb exactly at a one day limit is accepted",
+            (&nzb_at_one_day).into(),
+            P::None,
+            Some(1),
+            Some(fixed_now()),
+            vec![],
+        ),
+        (
+            "nzb one hour over a one day limit is rejected",
+            (&nzb_one_hour_over_one_day).into(),
+            P::None,
+            Some(1),
+            Some(fixed_now()),
+            vec![R::RetentionExceeded],
+        ),
+        (
+            "nzb almost 48 hours old is over a one day limit",
+            (&nzb_almost_two_days).into(),
+            P::None,
+            Some(1),
+            Some(fixed_now()),
+            vec![R::RetentionExceeded],
         ),
         (
             "nzb over retention is rejected",
@@ -1140,6 +1183,7 @@ fn usenet_age_replaces_seeders_and_falls_through_to_size_within_same_bucket() {
             release: (&rel).into(),
             indexer_priority: 25,
             indexer_tags: &[],
+            indexer_retention_days: None,
         },
     );
     assert_eq!(decision.protocol(), Protocol::Usenet);
@@ -1181,6 +1225,166 @@ fn mixed_protocol_order_is_transitive_and_independent_of_input_order() {
         candidates.reverse();
         assert_eq!(order_mixed(&fixture, &candidates), expected, "{pref:?}");
     }
+}
+
+#[test]
+fn mixed_protocols_compare_health_on_one_scale_under_no_preference() {
+    // Same quality, revision and indexer priority for every case, so only
+    // protocol health and then size decide. The preferred size is 5000 MB.
+    // The minimum seeders check is off so a torrent with no seeders is
+    // accepted and health alone decides against it.
+    let mut fixture = Fixture::new();
+    fixture.minimum_seeders = 0;
+    let title = |tag: &str| format!("The.Matrix.1999.1080p.BluRay.x264-{tag}");
+
+    // A torrent with 5000 seeders (bucket 4, badness 2) beats a 400 day old
+    // NZB (bucket 4, badness 4), even though the NZB is further from the
+    // preferred size only after health: health comes first.
+    let ordered = order_mixed(
+        &fixture,
+        &[
+            (
+                AnyRelease::Usenet(nzb(&title("OLD"), 9000, Some(24 * 400))),
+                25,
+            ),
+            (
+                AnyRelease::Torrent(release(&title("TOR"), 4000, Some(5000))),
+                25,
+            ),
+        ],
+    );
+    assert_eq!(ordered, [title("TOR"), title("OLD")]);
+
+    // A brand new NZB (bucket 0, badness 0) beats a torrent with no seeders
+    // (bucket 0, badness 6).
+    let ordered = order_mixed(
+        &fixture,
+        &[
+            (
+                AnyRelease::Torrent(release(&title("TOR"), 9000, Some(0))),
+                25,
+            ),
+            (AnyRelease::Usenet(nzb(&title("NEW"), 4000, Some(1))), 25),
+        ],
+    );
+    assert_eq!(ordered, [title("NEW"), title("TOR")]);
+
+    // An NZB of unknown age (badness 7) loses to a torrent with no seeders
+    // (badness 6).
+    let ordered = order_mixed(
+        &fixture,
+        &[
+            (AnyRelease::Usenet(nzb(&title("UNK"), 9000, None)), 25),
+            (
+                AnyRelease::Torrent(release(&title("TOR"), 4000, Some(0))),
+                25,
+            ),
+        ],
+    );
+    assert_eq!(ordered, [title("TOR"), title("UNK")]);
+
+    // Equal badness (99 seeders and a 400 day old NZB are both badness 4)
+    // falls through to size: the NZB at the preferred size wins over the
+    // torrent far from it, and the other way round when the sizes swap.
+    let ordered = order_mixed(
+        &fixture,
+        &[
+            (
+                AnyRelease::Torrent(release(&title("TOR"), 9000, Some(99))),
+                25,
+            ),
+            (
+                AnyRelease::Usenet(nzb(&title("NZBP"), 5000, Some(24 * 400))),
+                25,
+            ),
+        ],
+    );
+    assert_eq!(ordered, [title("NZBP"), title("TOR")]);
+    let ordered = order_mixed(
+        &fixture,
+        &[
+            (
+                AnyRelease::Usenet(nzb(&title("NZBP"), 9000, Some(24 * 400))),
+                25,
+            ),
+            (
+                AnyRelease::Torrent(release(&title("TOR"), 5000, Some(99))),
+                25,
+            ),
+        ],
+    );
+    assert_eq!(ordered, [title("TOR"), title("NZBP")]);
+}
+
+#[test]
+fn indexer_advertised_retention_combines_with_the_configured_limit() {
+    let title = "The.Matrix.1999.1080p.BluRay.x264-SPARKS";
+    type RetentionCase = (&'static str, NzbRelease, Option<u32>, Option<u32>, Vec<R>);
+    let cases: Vec<RetentionCase> = vec![
+        (
+            "advertised limit alone rejects",
+            nzb(title, 5000, Some(1001 * 24)),
+            None,
+            Some(1000),
+            vec![R::RetentionExceeded],
+        ),
+        (
+            "the smaller advertised limit wins over the configured one",
+            nzb(title, 5000, Some(1500 * 24)),
+            Some(2000),
+            Some(1000),
+            vec![R::RetentionExceeded],
+        ),
+        (
+            "the smaller configured limit wins over the advertised one",
+            nzb(title, 5000, Some(1500 * 24)),
+            Some(1000),
+            Some(2000),
+            vec![R::RetentionExceeded],
+        ),
+        (
+            "within both limits is accepted",
+            nzb(title, 5000, Some(500 * 24)),
+            Some(1000),
+            Some(2000),
+            vec![],
+        ),
+        (
+            "an advertised limit of 0 sets no limit",
+            nzb(title, 5000, Some(5000 * 24)),
+            None,
+            Some(0),
+            vec![],
+        ),
+    ];
+    for (name, rel, configured, advertised, expected) in cases {
+        let mut fixture = Fixture::new();
+        fixture.retention_days = configured;
+        let decision = evaluate(
+            &fixture.ctx(),
+            Candidate {
+                release: (&rel).into(),
+                indexer_priority: 25,
+                indexer_tags: &[],
+                indexer_retention_days: advertised,
+            },
+        );
+        assert_eq!(decision.rejections, expected, "{name}");
+    }
+
+    // Torrents ignore the advertised limit too.
+    let rel = release(title, 5000, Some(50));
+    let fixture = Fixture::new();
+    let decision = evaluate(
+        &fixture.ctx(),
+        Candidate {
+            release: (&rel).into(),
+            indexer_priority: 25,
+            indexer_tags: &[],
+            indexer_retention_days: Some(1),
+        },
+    );
+    assert_eq!(decision.rejections, Vec::<R>::new());
 }
 
 fn title_format(name: &str, pattern: &str, score: i32) -> ScoredFormat {
@@ -1237,6 +1441,7 @@ fn higher_custom_format_score_wins_for_same_quality_but_not_over_higher_quality(
             release: (&scored).into(),
             indexer_priority: 25,
             indexer_tags: &[],
+            indexer_retention_days: None,
         },
     );
     assert_eq!(decision.custom_format_score(), 750);
@@ -1454,6 +1659,9 @@ struct TvFixture {
     manual_override: bool,
     seeders: Option<u32>,
     minimum_seeders: u32,
+    protocol_preference: ProtocolPreference,
+    retention_days: Option<u32>,
+    now: Option<DateTime<Utc>>,
 }
 
 impl TvFixture {
@@ -1465,6 +1673,9 @@ impl TvFixture {
             manual_override: false,
             seeders: Some(10),
             minimum_seeders: 1,
+            protocol_preference: ProtocolPreference::None,
+            retention_days: None,
+            now: Some(fixed_now()),
         }
     }
 
@@ -1505,6 +1716,9 @@ impl TvFixture {
             manual_override: self.manual_override,
             minimum_seeders: self.minimum_seeders,
             today: "2026-06-01",
+            protocol_preference: self.protocol_preference,
+            retention_days: self.retention_days,
+            now: self.now,
         };
         evaluate_tv(
             &ctx,
@@ -1512,6 +1726,7 @@ impl TvFixture {
                 release: ReleaseRef::Torrent(Box::leak(Box::new(rel))),
                 indexer_priority: 1,
                 indexer_tags: &[],
+                indexer_retention_days: None,
             },
         )
     }
@@ -1652,6 +1867,184 @@ fn an_anime_absolute_release_matches_by_number() {
 }
 
 #[test]
+fn tv_protocol_preference_and_retention_reject_and_order() {
+    use ProtocolPreference as P;
+    // A torrent of S01E02 under OnlyUsenet is rejected for its protocol.
+    let mut fixture = TvFixture::new();
+    fixture.protocol_preference = P::OnlyUsenet;
+    let decision = fixture.decide("Example.Show.S01E02.1080p.WEBDL.x264-GRP", 3000);
+    assert_eq!(decision.rejections, vec![R::ProtocolNotAllowed]);
+    assert_eq!(decision.protocol(), Protocol::Torrent);
+
+    // The same torrent under OnlyTorrent is accepted.
+    let mut fixture = TvFixture::new();
+    fixture.protocol_preference = P::OnlyTorrent;
+    let decision = fixture.decide("Example.Show.S01E02.1080p.WEBDL.x264-GRP", 3000);
+    assert_eq!(decision.rejections, Vec::<R>::new());
+
+    // A Usenet release of the same episode: rejected under OnlyTorrent,
+    // rejected for retention when older than the configured limit or the
+    // limit the indexer advertises, accepted within both.
+    let profile: &'static Profile = Box::leak(Box::new(profile("any")));
+    let limits: &'static HashMap<Quality, SizeLimits> = Box::leak(Box::new(limits()));
+    let episodes: &'static [TvEpisode<'static>] = Box::leak(Box::new(tv_episodes()));
+    let existing: &'static HashMap<i32, TvExisting> = Box::leak(HashMap::new().into());
+    let check = |preference: P,
+                 retention: Option<u32>,
+                 advertised: Option<u32>,
+                 rel: NzbRelease|
+     -> Vec<R> {
+        let ctx = TvContext {
+            show: TvShow {
+                title: "Example Show",
+                original_title: None,
+                year: Some(2026),
+                runtime_minutes: Some(60),
+            },
+            episodes,
+            target: TvTarget::Episode(2),
+            profile,
+            upgrade_allowed: true,
+            size_limits: limits,
+            existing,
+            active_episode_ids: &[],
+            blocklisted: &[],
+            manual_override: false,
+            minimum_seeders: 1,
+            today: "2026-06-01",
+            protocol_preference: preference,
+            retention_days: retention,
+            now: Some(fixed_now()),
+        };
+        evaluate_tv(
+            &ctx,
+            Candidate {
+                release: ReleaseRef::Usenet(Box::leak(Box::new(rel))),
+                indexer_priority: 1,
+                indexer_tags: &[],
+                indexer_retention_days: advertised,
+            },
+        )
+        .rejections
+    };
+    let episode_title = "Example.Show.S01E02.1080p.WEBDL.x264-GRP";
+    assert_eq!(
+        check(
+            P::OnlyTorrent,
+            None,
+            None,
+            nzb(episode_title, 3000, Some(24))
+        ),
+        vec![R::ProtocolNotAllowed]
+    );
+    assert_eq!(
+        check(
+            P::None,
+            Some(1000),
+            None,
+            nzb(episode_title, 3000, Some(2000 * 24))
+        ),
+        vec![R::RetentionExceeded]
+    );
+    assert_eq!(
+        check(
+            P::None,
+            None,
+            Some(1000),
+            nzb(episode_title, 3000, Some(2000 * 24))
+        ),
+        vec![R::RetentionExceeded]
+    );
+    assert_eq!(
+        check(
+            P::None,
+            Some(1000),
+            Some(2000),
+            nzb(episode_title, 3000, Some(500 * 24))
+        ),
+        Vec::<R>::new()
+    );
+    // Boundary at a one day limit, in hours: just under and exactly at the
+    // limit pass, one hour over and almost 48 hours old do not.
+    assert_eq!(
+        check(P::None, Some(1), None, nzb(episode_title, 3000, Some(23))),
+        Vec::<R>::new()
+    );
+    assert_eq!(
+        check(P::None, Some(1), None, nzb(episode_title, 3000, Some(24))),
+        Vec::<R>::new()
+    );
+    assert_eq!(
+        check(P::None, Some(1), None, nzb(episode_title, 3000, Some(25))),
+        vec![R::RetentionExceeded]
+    );
+    assert_eq!(
+        check(P::None, Some(1), None, nzb(episode_title, 3000, Some(47))),
+        vec![R::RetentionExceeded]
+    );
+    // The same boundary applies to a limit the indexer advertises alone.
+    assert_eq!(
+        check(P::None, None, Some(1), nzb(episode_title, 3000, Some(25))),
+        vec![R::RetentionExceeded]
+    );
+}
+
+#[test]
+fn tv_protocol_preference_orders_before_indexer_priority() {
+    use ProtocolPreference as P;
+    let profile = profile("any");
+    let limits = limits();
+    let episodes = tv_episodes();
+    let existing = HashMap::new();
+    let torrent = release("Example.Show.S01E02.1080p.WEBDL.x264-TOR", 3000, Some(5000));
+    let usenet = nzb("Example.Show.S01E02.1080p.WEBDL.x264-NZB", 3000, Some(1));
+    let candidates = [
+        Candidate {
+            release: ReleaseRef::Torrent(&torrent),
+            indexer_priority: 1,
+            indexer_tags: &[],
+            indexer_retention_days: None,
+        },
+        Candidate {
+            release: ReleaseRef::Usenet(&usenet),
+            indexer_priority: 50,
+            indexer_tags: &[],
+            indexer_retention_days: None,
+        },
+    ];
+    for (preference, expected_protocol) in [
+        (P::PreferUsenet, Protocol::Usenet),
+        (P::PreferTorrent, Protocol::Torrent),
+    ] {
+        let ctx = TvContext {
+            show: TvShow {
+                title: "Example Show",
+                original_title: None,
+                year: Some(2026),
+                runtime_minutes: Some(60),
+            },
+            episodes: &episodes,
+            target: TvTarget::Episode(2),
+            profile: &profile,
+            upgrade_allowed: true,
+            size_limits: &limits,
+            existing: &existing,
+            active_episode_ids: &[],
+            blocklisted: &[],
+            manual_override: false,
+            minimum_seeders: 1,
+            today: "2026-06-01",
+            protocol_preference: preference,
+            retention_days: None,
+            now: Some(fixed_now()),
+        };
+        let ranked = rank_tv(&ctx, candidates);
+        assert_eq!(ranked[0].protocol(), expected_protocol, "{preference:?}");
+        assert!(ranked[0].preferred_protocol(), "{preference:?}");
+    }
+}
+
+#[test]
 fn a_season_search_prefers_the_pack_and_an_episode_search_the_single() {
     let fixture = TvFixture::new();
     let profile = profile("any");
@@ -1665,6 +2058,7 @@ fn a_season_search_prefers_the_pack_and_an_episode_search_the_single() {
                 release: ReleaseRef::Torrent(rel),
                 indexer_priority: 1,
                 indexer_tags: &[],
+                indexer_retention_days: None,
             })
             .collect::<Vec<_>>()
     };
@@ -1687,6 +2081,9 @@ fn a_season_search_prefers_the_pack_and_an_episode_search_the_single() {
         manual_override: false,
         minimum_seeders: 1,
         today: "2026-06-01",
+        protocol_preference: ProtocolPreference::None,
+        retention_days: None,
+        now: Some(fixed_now()),
     };
     let ranked = rank_tv(&season_ctx, candidates(both));
     assert_eq!(

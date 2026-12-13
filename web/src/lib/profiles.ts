@@ -141,8 +141,19 @@ export interface Draft {
 	minFormatScore: number;
 	cutoffFormatScore: number;
 	minUpgradeFormatScore: number;
+	/** Protocol preference, or `null` to inherit the global setting. */
+	protocolPreference: string | null;
 	formatScores: ProfileFormatScore[];
 }
+
+/** The protocol preferences a profile or the global setting can take. */
+export const protocolPreferences: readonly (readonly [string, string])[] = [
+	['none', 'No preference'],
+	['prefer_usenet', 'Prefer Usenet'],
+	['prefer_torrent', 'Prefer torrents'],
+	['only_usenet', 'Usenet only'],
+	['only_torrent', 'Torrents only']
+];
 
 const tvQualityIdSet = new Set(tvQualityIds);
 
@@ -186,6 +197,7 @@ export function draftOf(
 			minFormatScore: 0,
 			cutoffFormatScore: 0,
 			minUpgradeFormatScore: 1,
+			protocolPreference: null,
 			formatScores: availableFormats.map((entry) => ({
 				customFormatId: entry.customFormatId,
 				name: entry.name,
@@ -202,6 +214,7 @@ export function draftOf(
 		minFormatScore: profile.minFormatScore ?? 0,
 		cutoffFormatScore: profile.cutoffFormatScore ?? 0,
 		minUpgradeFormatScore: profile.minUpgradeFormatScore ?? 1,
+		protocolPreference: profile.protocolPreference ?? null,
 		formatScores: (profile.formatScores ?? []).map((entry) => ({ ...entry }))
 	};
 }

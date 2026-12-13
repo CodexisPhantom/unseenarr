@@ -482,3 +482,128 @@ async fn a_show_profile_may_share_a_movie_profile_name_but_not_movie_only_qualit
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
     assert_eq!(reply["errors"][0]["field"], "mediaKind");
 }
+
+#[tokio::test]
+async fn protocol_preference_round_trips_and_clears_to_inherit() {
+    let app = App::new().await;
+
+    // A seeded profile inherits the global setting.
+    let (status, reply) = app.owner(Method::GET, PATH, None).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let seeded = reply
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "HD-1080p")
+        .unwrap();
+    assert!(seeded["protocolPreference"].is_null(), "{seeded}");
+
+    // Create with a preference, then patch it away and back.
+    let mut profile = body("Mine");
+    profile["protocolPreference"] = json!("only_usenet");
+    let (status, created) = app.owner(Method::POST, PATH, Some(profile)).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["protocolPreference"], "only_usenet");
+    let id = created["id"].as_i64().unwrap();
+    let path = format!("{PATH}/{id}");
+
+    // A patch without the field keeps it.
+    let (status, reply) = app
+        .owner(Method::PATCH, &path, Some(json!({ "language": "any" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["protocolPreference"], "only_usenet");
+
+    // Null clears it back to inheriting.
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &path,
+            Some(json!({ "protocolPreference": null })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(reply["protocolPreference"].is_null(), "{reply}");
+
+    // A string sets it again.
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &path,
+            Some(json!({ "protocolPreference": "prefer_torrent" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["protocolPreference"], "prefer_torrent");
+}
+
+#[tokio::test]
+async fn an_unknown_protocol_preference_is_rejected_on_create_and_patch() {
+    let app = App::new().await;
+    let mut profile = body("Bad");
+    profile["protocolPreference"] = json!("usenet_first");
+    let (status, reply) = app.owner(Method::POST, PATH, Some(profile)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "protocolPreference");
+
+    let id = create(&app, "Mine").await;
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("{PATH}/{id}"),
+            Some(json!({ "protocolPreference": "usenet_first" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "protocolPreference");
+}
+
+#[tokio::test]
+async fn scoring_settings_default_validate_and_round_trip() {
+    let app = App::new().await;
+    let (status, reply) = app
+        .owner(Method::GET, "/api/v1/settings/scoring", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["protocolPreference"], "none");
+    assert_eq!(reply["retentionDays"], 0);
+    assert_eq!(reply["overridden"], json!([]));
+
+    for (body, field) in [
+        (
+            json!({ "protocolPreference": "usenet_first" }),
+            "protocolPreference",
+        ),
+        (json!({ "retentionDays": 3651 }), "retentionDays"),
+        (json!({ "retentionDays": -1 }), "retentionDays"),
+    ] {
+        let (status, reply) = app
+            .owner(Method::PUT, "/api/v1/settings/scoring", Some(body))
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+        assert_eq!(reply["errors"][0]["field"], field);
+    }
+
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/scoring",
+            Some(json!({ "protocolPreference": "prefer_usenet", "retentionDays": 90 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["protocolPreference"], "prefer_usenet");
+    assert_eq!(reply["retentionDays"], 90);
+
+    // A partial change keeps the other field.
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/scoring",
+            Some(json!({ "retentionDays": 0 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["protocolPreference"], "prefer_usenet");
+    assert_eq!(reply["retentionDays"], 0);
+}

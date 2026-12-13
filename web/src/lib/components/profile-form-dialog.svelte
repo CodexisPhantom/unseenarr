@@ -17,6 +17,7 @@
 		formatScorePayload,
 		itemId,
 		itemName,
+		protocolPreferences,
 		resolveCutoff,
 		setFormatScore,
 		type Draft,
@@ -90,6 +91,7 @@
 				minFormatScore,
 				cutoffFormatScore,
 				minUpgradeFormatScore,
+				protocolPreference,
 				formatScores
 			} = draft;
 			if (cutoff === null) throw new Error(problem);
@@ -102,6 +104,7 @@
 				minFormatScore,
 				cutoffFormatScore,
 				minUpgradeFormatScore,
+				protocolPreference,
 				formatScores: formatScorePayload(formatScores)
 			};
 			const { error } = profile
@@ -163,6 +166,30 @@
 			<div class="flex items-center justify-between gap-4">
 				<Label for="profile-upgrade">Upgrade files until the cutoff</Label>
 				<Switch id="profile-upgrade" bind:checked={draft.upgradeAllowed} />
+			</div>
+			<div class="grid gap-2">
+				<Label for="profile-protocol">Downloads</Label>
+				<Select.Root
+					type="single"
+					value={draft.protocolPreference ?? 'inherit'}
+					onValueChange={(value) =>
+						(draft.protocolPreference = value === 'inherit' ? null : value)}
+				>
+					<Select.Trigger id="profile-protocol" class="w-full">
+						{protocolPreferences.find(([value]) => value === draft.protocolPreference)?.[1] ??
+							'Use the global setting'}
+					</Select.Trigger>
+					<Select.Content>
+						<Select.Item value="inherit" label="Use the global setting" />
+						{#each protocolPreferences as [value, label] (value)}
+							<Select.Item {value} {label} />
+						{/each}
+					</Select.Content>
+				</Select.Root>
+				<p class="text-xs text-muted-foreground">
+					Which download protocol this profile accepts and prefers. The global setting in Settings
+					applies when this profile uses it.
+				</p>
 			</div>
 			<div class="grid gap-2">
 				<Label for="profile-cutoff">Cutoff</Label>

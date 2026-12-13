@@ -2,7 +2,7 @@
 //! `docs/07-release-scoring.md` ("Rejection rules", "Scoring", "Upgrade
 //! rules").
 
-use std::cmp::{Ordering, Reverse};
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -248,6 +248,13 @@ pub struct Candidate<'a> {
     /// 1 to 50. A lower number wins.
     pub indexer_priority: i32,
     pub indexer_tags: &'a [i32],
+    /// Retention in days the indexer advertises in its Newznab caps
+    /// (`None` when it advertises none, or for Torznab indexers). A Usenet
+    /// release older than this cannot be fetched from that indexer, so
+    /// scoring rejects it when the context limit and this limit both pass
+    /// it: the smaller positive limit wins. Only ever set for Usenet
+    /// releases.
+    pub indexer_retention_days: Option<u32>,
 }
 
 /// Why a release is rejected. The variants are in the order of the rules in
@@ -645,7 +652,6 @@ pub fn evaluate<'a>(ctx: &Context<'a>, candidate: Candidate<'a>) -> Decision<'a>
     let rank = item.map(|(index, _)| index);
     let limits = ctx.size_limits.get(&quality);
     let age_hours = ctx.now.and_then(|now| release.age_hours(now));
-    let age_days = age_hours.map(|hours| hours / 24);
     let language_ids = release_language_ids(&parsed.languages, ctx.movie.original_language);
     let size_bytes = release
         .size()
@@ -733,8 +739,11 @@ pub fn evaluate<'a>(ctx: &Context<'a>, candidate: Candidate<'a>) -> Decision<'a>
         rejections.push(Rejection::ProtocolNotAllowed);
     }
     if protocol == Protocol::Usenet
-        && let (Some(limit), Some(days)) = (ctx.retention_days.filter(|&d| d > 0), age_days)
-        && days > u64::from(limit)
+        && retention_exceeded(
+            age_hours,
+            ctx.retention_days,
+            candidate.indexer_retention_days,
+        )
     {
         rejections.push(Rejection::RetentionExceeded);
     }
@@ -776,6 +785,32 @@ fn too_few_seeders(release: ReleaseRef<'_>, minimum: u32) -> bool {
         && release.seeders().is_some_and(|seeders| seeders < minimum)
 }
 
+/// The retention limit that applies to one release: the smaller positive
+/// limit of the configured limit and the limit the indexer advertises.
+/// `None` and `Some(0)` on either side mean that side sets no limit.
+fn effective_retention(configured: Option<u32>, advertised: Option<u32>) -> Option<u32> {
+    [configured, advertised]
+        .into_iter()
+        .flatten()
+        .filter(|days| *days > 0)
+        .min()
+}
+
+/// Whether a Usenet release is older than the retention limit that applies
+/// to it. The comparison is in whole hours against `limit * 24`, so a
+/// release one hour past a one day limit is already over it. An age exactly
+/// at the limit is not older than it. A missing age or no limit passes.
+fn retention_exceeded(
+    age_hours: Option<u64>,
+    configured: Option<u32>,
+    advertised: Option<u32>,
+) -> bool {
+    match (age_hours, effective_retention(configured, advertised)) {
+        (Some(hours), Some(limit)) => hours > u64::from(limit) * 24,
+        _ => false,
+    }
+}
+
 /// Seeders on a log scale, so 40 and 45 seeders count as equal.
 fn seeder_bucket(seeders: Option<u32>) -> u32 {
     (f64::from(seeders.unwrap_or(0)) + 1.0).log10().round() as u32
@@ -787,30 +822,43 @@ fn age_bucket(age_hours: Option<u64>) -> Option<u32> {
     age_hours.map(|hours| (hours as f64 + 1.0).log10().round() as u32)
 }
 
-/// Protocol-specific health key: Usenet compares by age bucket (smaller/newer
-/// wins, known beats unknown), torrents compare by seeder bucket (higher wins).
-/// Using a tagged key keeps `compare` a strict total order even when
-/// `ProtocolPreference::None` mixes both protocols.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum ProtocolHealth {
-    Usenet(u32),
-    Torrent(Reverse<u32>),
+/// Saturation point of the shared health scale. Both health metrics are
+/// `round(log10(x + 1))` buckets: a seeder bucket of 6 already means over
+/// 300000 seeders and an age bucket of 6 means an age of over 36 years, so
+/// no real release sits past either end.
+const HEALTH_SATURATION: u32 = 6;
+/// Badness of a Usenet release with no known age: worse than any known age
+/// and than any torrent, even one with no seeders.
+const HEALTH_UNKNOWN_AGE: u32 = HEALTH_SATURATION + 1;
+
+/// Protocol health on one shared badness scale, smaller is healthier. A
+/// Usenet release counts by its age bucket (newer is healthier, unknown age
+/// is [`HEALTH_UNKNOWN_AGE`]). A torrent counts by how far its seeder bucket
+/// sits below the saturation point (more seeders is healthier). One numeric
+/// key keeps `compare` a strict total order when
+/// [`ProtocolPreference::None`] mixes both protocols, and neither protocol
+/// wins every mixed comparison: a torrent with many seeders beats an old
+/// NZB, and a new NZB beats a torrent with few seeders.
+fn health_badness(protocol: Protocol, seeder_score: u32, age_bucket: Option<u32>) -> u32 {
+    match protocol {
+        Protocol::Usenet => {
+            age_bucket.map_or(HEALTH_UNKNOWN_AGE, |bucket| bucket.min(HEALTH_SATURATION))
+        }
+        Protocol::Torrent => HEALTH_SATURATION - seeder_score.min(HEALTH_SATURATION),
+    }
 }
 
 impl Decision<'_> {
-    fn protocol_health(&self) -> ProtocolHealth {
-        match self.protocol() {
-            Protocol::Usenet => ProtocolHealth::Usenet(self.age_bucket.unwrap_or(u32::MAX)),
-            Protocol::Torrent => ProtocolHealth::Torrent(Reverse(self.seeder_score())),
-        }
+    fn health(&self) -> u32 {
+        health_badness(self.protocol(), self.seeder_score(), self.age_bucket)
     }
 }
 
 /// `Less` when `a` is the better release: accepted before rejected, then
 /// quality rank, custom format score, revision, protocol preference, indexer
-/// priority, protocol health (seeders for torrents, age for Usenet) and size
-/// (docs/07, "Scoring"). The title and the guid end every tie, so the order is
-/// total.
+/// priority, protocol health on the shared badness scale (see
+/// [`health_badness`]) and size (docs/07, "Scoring"). The title and the guid
+/// end every tie, so the order is total.
 fn compare(a: &Decision, b: &Decision) -> Ordering {
     let (ra, rb) = (a.candidate.release, b.candidate.release);
     let size = |x: &Decision, y: &Decision| match (x.preferred_distance, y.preferred_distance) {
@@ -832,7 +880,7 @@ fn compare(a: &Decision, b: &Decision) -> Ordering {
                 .indexer_priority
                 .cmp(&b.candidate.indexer_priority),
         )
-        .then(a.protocol_health().cmp(&b.protocol_health()))
+        .then(a.health().cmp(&b.health()))
         .then_with(|| size(a, b))
         .then_with(|| ra.title().cmp(rb.title()))
         .then_with(|| ra.guid().cmp(rb.guid()))
@@ -949,6 +997,15 @@ pub struct TvContext<'a> {
     pub minimum_seeders: u32,
     /// Reference date (`YYYY-MM-DD`) for the aired check.
     pub today: &'a str,
+    /// Effective protocol preference, as for movie scoring.
+    pub protocol_preference: ProtocolPreference,
+    /// Configured maximum age in days for Usenet releases (`None` or
+    /// `Some(0)` means unlimited). The smaller positive limit of this and
+    /// [`Candidate::indexer_retention_days`] applies.
+    pub retention_days: Option<u32>,
+    /// Reference timestamp used to compute release age for Usenet retention
+    /// and age scoring. `None` skips age-based rules.
+    pub now: Option<DateTime<Utc>>,
 }
 
 /// The verdict on one TV release.
@@ -963,6 +1020,10 @@ pub struct TvDecision<'a> {
     pub rejections: Vec<Rejection>,
     rank: Option<usize>,
     preferred_distance: Option<u64>,
+    /// Whether this release's protocol is preferred by the context.
+    preferred_protocol: bool,
+    /// Age bucket on a log10 scale for Usenet releases; smaller is newer.
+    age_bucket: Option<u32>,
 }
 
 impl TvDecision<'_> {
@@ -973,6 +1034,21 @@ impl TvDecision<'_> {
     #[must_use]
     pub const fn protocol(&self) -> Protocol {
         self.candidate.release.protocol()
+    }
+
+    /// Whether this release's protocol is the preferred one under the
+    /// scoring context.
+    #[must_use]
+    pub const fn preferred_protocol(&self) -> bool {
+        self.preferred_protocol
+    }
+
+    /// Age bucket on a log10 scale (`round(log10(age_hours + 1))`) for
+    /// Usenet releases; smaller is newer. `None` for torrents or unknown
+    /// timestamps.
+    #[must_use]
+    pub const fn age_score(&self) -> Option<u32> {
+        self.age_bucket
     }
 
     #[must_use]
@@ -1001,13 +1077,8 @@ impl TvDecision<'_> {
         self.preferred_distance
     }
 
-    fn protocol_health(&self) -> ProtocolHealth {
-        match self.protocol() {
-            // Usenet age needs a timestamp the TV context does not carry;
-            // equal health falls through to size.
-            Protocol::Usenet => ProtocolHealth::Usenet(0),
-            Protocol::Torrent => ProtocolHealth::Torrent(Reverse(self.seeder_score())),
-        }
+    fn health(&self) -> u32 {
+        health_badness(self.protocol(), self.seeder_score(), self.age_bucket)
     }
 }
 
@@ -1133,6 +1204,8 @@ fn upgrades_episode(
 /// rules for TV").
 pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecision<'a> {
     let release = candidate.release;
+    let protocol = release.protocol();
+    let age_hours = ctx.now.and_then(|now| release.age_hours(now));
     let parsed = crate::tv_release::parse(release.title());
     let quality = parsed.quality;
     let item = find_item(ctx.profile, quality);
@@ -1273,7 +1346,21 @@ pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecis
         }
     }
     // 13. Indexer tags: shows carry no tags yet, so the check does not apply.
-    // 14. Minimum seeders (torrents only; a hand grab does not override it).
+    // 14. Protocol preference.
+    if !ctx.protocol_preference.allows(protocol) {
+        rejections.push(Rejection::ProtocolNotAllowed);
+    }
+    // 15. Usenet retention.
+    if protocol == Protocol::Usenet
+        && retention_exceeded(
+            age_hours,
+            ctx.retention_days,
+            candidate.indexer_retention_days,
+        )
+    {
+        rejections.push(Rejection::RetentionExceeded);
+    }
+    // 16. Minimum seeders (torrents only; a hand grab does not override it).
     if too_few_seeders(release, ctx.minimum_seeders) {
         rejections.push(Rejection::TooFewSeeders);
     }
@@ -1282,6 +1369,11 @@ pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecis
         .and_then(|limits| limits.preferred_bytes(total_runtime.filter(|m| *m > 0)))
         .zip(release.size())
         .map(|(preferred, size)| (size as f64 - preferred).abs() as u64);
+    let age_bucket = if protocol == Protocol::Usenet {
+        age_bucket(age_hours)
+    } else {
+        None
+    };
     TvDecision {
         candidate,
         parsed,
@@ -1290,6 +1382,8 @@ pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecis
         rejections,
         rank,
         preferred_distance,
+        preferred_protocol: ctx.protocol_preference.prefers(protocol),
+        age_bucket,
     }
 }
 
@@ -1321,12 +1415,13 @@ fn compare_tv_decisions(a: &TvDecision<'_>, b: &TvDecision<'_>, target: TvTarget
         .then(b.rank.cmp(&a.rank))
         .then(b.parsed.version.cmp(&a.parsed.version))
         .then(coverage)
+        .then(b.preferred_protocol.cmp(&a.preferred_protocol))
         .then(
             a.candidate
                 .indexer_priority
                 .cmp(&b.candidate.indexer_priority),
         )
-        .then(a.protocol_health().cmp(&b.protocol_health()))
+        .then(a.health().cmp(&b.health()))
         .then_with(|| size(a, b))
         .then_with(|| a.candidate.release.title().cmp(b.candidate.release.title()))
         .then_with(|| a.candidate.release.guid().cmp(b.candidate.release.guid()))

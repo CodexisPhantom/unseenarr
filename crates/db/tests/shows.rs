@@ -482,6 +482,7 @@ async fn show_profiles_and_tags_follow_the_movie_rules() {
             min_format_score: 0,
             cutoff_format_score: 0,
             min_upgrade_format_score: 1,
+            protocol_preference: None,
             format_scores: Vec::new(),
         },
     )

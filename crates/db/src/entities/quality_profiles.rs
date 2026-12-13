@@ -15,6 +15,10 @@ pub struct Model {
     pub min_format_score: i32,
     pub cutoff_format_score: i32,
     pub min_upgrade_format_score: i32,
+    /// Protocol preference of this profile (`none`, `prefer_usenet`,
+    /// `prefer_torrent`, `only_usenet`, `only_torrent`), or `None` to
+    /// inherit the global `scoring.protocol_preference` setting.
+    pub protocol_preference: Option<String>,
     pub trash_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,

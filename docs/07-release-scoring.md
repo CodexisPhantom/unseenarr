@@ -65,6 +65,11 @@ the preferred size lies between them.
 - `minFormatScore`: releases with a lower total score are rejected.
 - `cutoffFormatScore`: upgrades for score stop when the file reaches it.
 - `minUpgradeFormatScore`: smallest score gain that counts as an upgrade.
+- `protocolPreference`: `none`, `prefer_usenet`, `prefer_torrent`,
+  `only_usenet` or `only_torrent`. A profile with no preference inherits
+  the global `scoring.protocol_preference` setting (docs/10). The stored
+  column is null in that case, and an explicit `none` on a profile beats
+  a global preference that is not `none`.
 
 ## Custom formats
 
@@ -134,9 +139,15 @@ is implemented.
    quality cutoff and the format score cutoff are met.
 8. The release is not better than the existing file.
 9. The indexer has tags and shares none with the movie.
-10. The torrent reports fewer seeders than `search.minimum_seeders`
-   (`too_few_seeders`, see [10-configuration.md](10-configuration.md)).
-   Usenet releases and torrents with no seeder count skip this rule.
+10. The protocol preference allows only the other protocol.
+11. The release is a Usenet release older than the retention limit. The
+    limit is the smaller positive value of the configured
+    `scoring.retention_days` setting and the retention the indexer
+    advertises in its Newznab caps. Zero or an absent value sets no limit
+    on that side. A release with no posting date skips this rule.
+12. The torrent reports fewer seeders than `search.minimum_seeders`
+    (`too_few_seeders`, see [10-configuration.md](10-configuration.md)).
+    Usenet releases and torrents with no seeder count skip this rule.
 
 A rejected release is still listed in manual search, with its reasons.
 
@@ -147,9 +158,17 @@ Compare in this order, first difference wins:
 1. Quality rank in the profile.
 2. Custom format score.
 3. Revision: repack/proper version, higher wins.
-4. Indexer priority.
-5. Seeders (torrents), on a log scale.
-6. Size, closest to the preferred size of the quality definition; larger
+4. Protocol preference: a release of the preferred protocol wins.
+5. Indexer priority.
+6. Protocol health, on one shared badness scale. A torrent counts by its
+   seeders on a log scale, more is healthier. A Usenet release counts by
+   its age on a log scale, newer is healthier, and an unknown age is the
+   unhealthiest value. Both metrics saturate at a bucket of 6 (over
+   300000 seeders, or an age over 36 years), so neither protocol wins
+   every mixed comparison under no preference: a torrent with many
+   seeders beats an old NZB, and a new NZB beats a torrent with few
+   seeders.
+7. Size, closest to the preferred size of the quality definition; larger
    wins when no preferred size is set.
 
 Verify this order against Radarr's decision comparer before implementing.
@@ -216,16 +235,29 @@ same quality and score. Choices the doc left open:
   Usenet release (`newznab::NzbRelease`) via `ReleaseRef`. `ProtocolPreference`
   (`None`, `PreferUsenet`, `PreferTorrent`, `OnlyUsenet`, `OnlyTorrent`) can be
   resolved per profile with a global fallback via `ProtocolPreference::resolve`.
+  The profile value is the `protocol_preference` column on
+  `quality_profiles` (null inherits), the global value is the
+  `scoring.protocol_preference` setting, and manual search, the missing
+  search and RSS sync all pass the resolved preference into scoring.
   - Rejection: `OnlyUsenet` / `OnlyTorrent` reject the other protocol with
-    `protocol_not_allowed`. When `retention_days` is set (non-zero) and `now`
-    is supplied, a Usenet release whose age in whole days (from `usenetdate`,
-    falling back to `pubDate`) exceeds `retention_days` is rejected with
-    `retention_exceeded`; torrents and releases without a timestamp skip the
-    retention check.
-  - Scoring: protocol preference breaks ties right after revision and before
-    indexer priority. For two Usenet releases, age in hours on a
-    `log10(age_hours + 1)` scale (smaller/newer wins; known age beats unknown)
-    replaces seeders, and releases in the same bucket fall through to size.
+    `protocol_not_allowed`. The retention limit for one release is the
+    smaller positive value of the configured `scoring.retention_days`
+    setting and the retention the indexer advertises in its Newznab caps
+    (`Candidate::indexer_retention_days`, threaded from the caps of the
+    indexer that returned the release). When a limit applies and `now` is
+    supplied, a Usenet release whose age in whole hours (from `usenetdate`,
+    falling back to `pubDate`) exceeds the limit times 24 is rejected with
+    `retention_exceeded`; torrents and releases without a timestamp skip
+    the retention check. The same two rules apply to TV releases as rules
+    14 and 15 below.
+  - Scoring: protocol preference breaks ties right after revision and
+    before indexer priority (for TV, right after the coverage step).
+    Protocol health uses one shared badness scale (step 6 above) for
+    movies and TV alike, so the order stays total when both protocols
+    mix. Within one protocol the scale keeps the old order: seeders for
+    torrents, age in hours on a `log10(age_hours + 1)` scale for Usenet
+    (smaller/newer wins; known age beats unknown), and releases in the
+    same bucket fall through to size.
 
 ## Test table
 
@@ -390,14 +422,17 @@ Replaces the list for movies when the target is an episode.
     covers more episodes than the release (a single episode never replaces a
     multi-episode file).
 13. The indexer has tags and shares none with the show.
-14. The torrent reports fewer seeders than `search.minimum_seeders`
-   (`too_few_seeders`). Usenet releases and torrents with no seeder count
-   skip this rule.
+14. The protocol preference allows only the other protocol.
+15. The release is a Usenet release older than the retention limit (the
+    movie rule 11, with the same configured and advertised limits).
+16. The torrent reports fewer seeders than `search.minimum_seeders`
+    (`too_few_seeders`). Usenet releases and torrents with no seeder count
+    skip this rule.
 
 A rejected release is still listed in manual search, with its reasons. A
 hand grab may override rules 3 and 4 (a multi-season pack, a pack that covers
 unwanted episodes); it never overrides rule 5, because two active downloads
-of one profile cannot cover the same episode. It does not override rule 14
+of one profile cannot cover the same episode. It does not override rule 16
 either.
 
 ### Season search
@@ -412,9 +447,10 @@ For each show profile and season, the missing search does this:
 
 Scoring uses the order for movies, with one step added after the revision:
 in a season search the release that covers more of the wanted episodes wins;
-in an episode search the release that covers fewer wins. Verify against
-Sonarr's decision comparer. A revision (`proper`, `repack`, anime `v2`) counts
-as for movies.
+in an episode search the release that covers fewer wins. The protocol
+preference step follows the coverage step, as the movie order puts it after
+the revision. Verify against Sonarr's decision comparer. A revision
+(`proper`, `repack`, anime `v2`) counts as for movies.
 
 ### Upgrade rules for TV
 

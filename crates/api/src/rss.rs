@@ -14,8 +14,7 @@ use unseenarr_core::availability::is_available;
 use unseenarr_core::newznab::{NewznabClient, NzbRelease};
 use unseenarr_core::release;
 use unseenarr_core::scoring::{
-    self, Candidate as ScoringCandidate, ProtocolPreference, ReleaseRef, TvContext, TvShow,
-    TvTarget,
+    self, Candidate as ScoringCandidate, ReleaseRef, TvContext, TvShow, TvTarget,
 };
 use unseenarr_core::search::{CachedRelease, CachedTarget};
 use unseenarr_core::torznab::{Release as TorznabRelease, TorznabClient};
@@ -167,6 +166,8 @@ struct Candidate {
     indexer_name: String,
     indexer_priority: i32,
     indexer_tags: Vec<i32>,
+    /// Retention in days the indexer advertises in its Newznab caps.
+    indexer_retention_days: Option<u32>,
     payload: Payload,
 }
 
@@ -176,6 +177,8 @@ struct Fetched {
     indexer_name: String,
     indexer_priority: i32,
     indexer_tags: Vec<i32>,
+    /// Retention in days the indexer advertises in its Newznab caps.
+    retention_days: Option<u32>,
     payloads: Vec<Payload>,
     /// The newest item of the feed, when the feed was not empty.
     marker: Option<(String, Option<String>)>,
@@ -235,7 +238,7 @@ fn newest(items: &[Payload]) -> Option<&Payload> {
 async fn fetch_feed(
     state: &AppState,
     indexer: &db::indexers::Indexer,
-) -> Result<Vec<Payload>, String> {
+) -> Result<(Vec<Payload>, Option<u32>), String> {
     let model = &indexer.model;
     let kind = model.kind.as_str();
     if !matches!(kind, TORZNAB | NEWZNAB) {
@@ -252,11 +255,17 @@ async fn fetch_feed(
         NEWZNAB => {
             let client = NewznabClient::new(http, &model.url, api_key.expose());
             let caps = client.caps().await.map_err(|error| error.to_string())?;
+            let retention_days = caps.retention_days;
             client
                 .rss(&caps, &categories)
                 .await
                 .map_err(|error| error.to_string())
-                .map(|items| items.into_iter().map(Payload::Usenet).collect())
+                .map(|items| {
+                    (
+                        items.into_iter().map(Payload::Usenet).collect(),
+                        retention_days,
+                    )
+                })
         }
         _ => {
             let client = TorznabClient::new(http, &model.url, api_key.expose());
@@ -265,7 +274,7 @@ async fn fetch_feed(
                 .latest(&caps, &categories)
                 .await
                 .map_err(|error| error.to_string())
-                .map(|items| items.into_iter().map(Payload::Torrent).collect())
+                .map(|items| (items.into_iter().map(Payload::Torrent).collect(), None))
         }
     }
 }
@@ -275,13 +284,14 @@ async fn fetch_indexer(
     state: &AppState,
     indexer: &db::indexers::Indexer,
 ) -> Result<Fetched, String> {
-    let items = fetch_feed(state, indexer).await?;
+    let (items, retention_days) = fetch_feed(state, indexer).await?;
     let Some(newest) = newest(&items) else {
         return Ok(Fetched {
             indexer_id: indexer.model.id,
             indexer_name: indexer.model.name.clone(),
             indexer_priority: indexer.model.priority,
             indexer_tags: indexer.tags.clone(),
+            retention_days,
             payloads: Vec::new(),
             marker: None,
         });
@@ -300,6 +310,7 @@ async fn fetch_indexer(
         indexer_name: indexer.model.name.clone(),
         indexer_priority: indexer.model.priority,
         indexer_tags: indexer.tags.clone(),
+        retention_days,
         payloads,
         marker: Some(marker),
     })
@@ -343,8 +354,8 @@ async fn grab_movie(
             custom_formats: &input.scored_formats,
             existing: input.existing,
             blocklisted: &input.blocklisted,
-            protocol_preference: ProtocolPreference::None,
-            retention_days: None,
+            protocol_preference: input.protocol_preference,
+            retention_days: input.retention_days,
             minimum_seeders: input.minimum_seeders,
             now: Some(now),
         };
@@ -355,6 +366,7 @@ async fn grab_movie(
                     release: candidate.payload.release_ref(),
                     indexer_priority: candidate.indexer_priority,
                     indexer_tags: &candidate.indexer_tags,
+                    indexer_retention_days: candidate.indexer_retention_days,
                 };
                 (candidate, entry)
             }),
@@ -465,6 +477,9 @@ async fn grab_show_season(
         manual_override: false,
         minimum_seeders: input.minimum_seeders,
         today: &today,
+        protocol_preference: input.protocol_preference,
+        retention_days: input.retention_days,
+        now: Some(now),
     };
     let ranked = scoring::rank_tv_entries(
         &context,
@@ -473,6 +488,7 @@ async fn grab_show_season(
                 release: candidate.payload.release_ref(),
                 indexer_priority: candidate.indexer_priority,
                 indexer_tags: &candidate.indexer_tags,
+                indexer_retention_days: candidate.indexer_retention_days,
             };
             (candidate, entry)
         }),
@@ -591,6 +607,7 @@ pub async fn run(state: &AppState) -> Result<(), String> {
                     indexer_name: feed.indexer_name.clone(),
                     indexer_priority: feed.indexer_priority,
                     indexer_tags: feed.indexer_tags.clone(),
+                    indexer_retention_days: feed.retention_days,
                     payload: payload.clone(),
                 });
             }
@@ -658,6 +675,7 @@ pub async fn run(state: &AppState) -> Result<(), String> {
                             indexer_name: feed.indexer_name.clone(),
                             indexer_priority: feed.indexer_priority,
                             indexer_tags: feed.indexer_tags.clone(),
+                            indexer_retention_days: feed.retention_days,
                             payload: payload.clone(),
                         });
                 }

@@ -706,6 +706,7 @@ impl Run<'_> {
                                 min_format_score: item.min_format_score,
                                 cutoff_format_score: item.cutoff_format_score,
                                 min_upgrade_format_score: min_upgrade,
+                                protocol_preference: None,
                                 format_scores: scores,
                             },
                         )
