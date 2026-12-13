@@ -134,6 +134,9 @@ is implemented.
    quality cutoff and the format score cutoff are met.
 8. The release is not better than the existing file.
 9. The indexer has tags and shares none with the movie.
+10. The torrent reports fewer seeders than `search.minimum_seeders`
+   (`too_few_seeders`, see [10-configuration.md](10-configuration.md)).
+   Usenet releases and torrents with no seeder count skip this rule.
 
 A rejected release is still listed in manual search, with its reasons.
 
@@ -203,6 +206,12 @@ same quality and score. Choices the doc left open:
   tagged release.
 - A quality without size limits, a release without a size and a movie without
   a runtime skip the size check.
+- `search.minimum_seeders` (default 1 in [10-configuration.md](10-configuration.md),
+  0 turns the check off) rejects a torrent that reports fewer seeders with
+  `too_few_seeders`. Usenet releases and torrents with no seeder count skip
+  the check, because neither can be shown to be below the minimum. The check
+  runs in manual search, missing search and RSS sync for movies and for TV,
+  and a hand grab does not override it.
 - Usenet (M9): `Candidate` accepts either a torrent (`torznab::Release`) or a
   Usenet release (`newznab::NzbRelease`) via `ReleaseRef`. `ProtocolPreference`
   (`None`, `PreferUsenet`, `PreferTorrent`, `OnlyUsenet`, `OnlyTorrent`) can be
@@ -381,11 +390,15 @@ Replaces the list for movies when the target is an episode.
     covers more episodes than the release (a single episode never replaces a
     multi-episode file).
 13. The indexer has tags and shares none with the show.
+14. The torrent reports fewer seeders than `search.minimum_seeders`
+   (`too_few_seeders`). Usenet releases and torrents with no seeder count
+   skip this rule.
 
 A rejected release is still listed in manual search, with its reasons. A
 hand grab may override rules 3 and 4 (a multi-season pack, a pack that covers
 unwanted episodes); it never overrides rule 5, because two active downloads
-of one profile cannot cover the same episode.
+of one profile cannot cover the same episode. It does not override rule 14
+either.
 
 ### Season search
 

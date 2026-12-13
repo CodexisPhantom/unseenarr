@@ -128,6 +128,8 @@ pub(crate) struct TvScoringInput {
     pub profile: Profile,
     pub upgrade_allowed: bool,
     pub size_limits: HashMap<Quality, SizeLimits>,
+    /// Minimum reported seeders for a torrent (`search.minimum_seeders`).
+    pub minimum_seeders: u32,
 }
 
 /// Resolves the profile for a TV search of one show: the given quality
@@ -217,12 +219,14 @@ pub(crate) async fn tv_scoring_input(
                 })
             })
             .collect();
+    let minimum_seeders = crate::releases::minimum_seeders(state).await;
     Ok(TvScoringInput {
         quality_profile_id,
         show_profile_id,
         profile,
         upgrade_allowed,
         size_limits,
+        minimum_seeders,
     })
 }
 
@@ -537,6 +541,7 @@ pub(crate) async fn search_tv(
         active_episode_ids: &active,
         blocklisted: &[],
         manual_override,
+        minimum_seeders: input.minimum_seeders,
         today: &today,
     };
     let ranked = scoring::rank_tv_entries(

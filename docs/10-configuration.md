@@ -75,7 +75,7 @@ Settings. A missing row means the default below.
 | `audit_log.retention_days` | `0`; `0` keeps every row. Above zero, rows older than this many days are deleted once a day and when the setting changes | `settings:manage` |
 | `history.retention_days` | `0`; `0` keeps every row. Above zero, rows older than this many days are deleted once a day and when the setting changes | `settings:manage` |
 | `backups.retention` | `7` | `settings:manage` |
-| `search.minimum_seeders` | `1` | `settings:manage` |
+| `search.minimum_seeders` | `1`; `0` turns the check off. A torrent that reports fewer seeders is rejected with `too_few_seeders`. Usenet releases and torrents with no seeder count skip the check | `settings:manage` |
 | `search.missing_run_limit` | `10` | `settings:manage` |
 | `search.missing_search_delay_ms` | `1000`; pause between two searches of a run | `settings:manage` |
 | `downloads.stalled_timeout_minutes` | `360`; `0` is off | `settings:manage` |

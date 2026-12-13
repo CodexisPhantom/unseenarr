@@ -117,6 +117,7 @@ struct Fixture {
     blocklisted: Vec<String>,
     protocol_preference: ProtocolPreference,
     retention_days: Option<u32>,
+    minimum_seeders: u32,
     now: Option<DateTime<Utc>>,
 }
 
@@ -133,6 +134,7 @@ impl Fixture {
             blocklisted: Vec::new(),
             protocol_preference: ProtocolPreference::None,
             retention_days: None,
+            minimum_seeders: 1,
             now: Some(fixed_now()),
         }
     }
@@ -154,6 +156,7 @@ impl Fixture {
             blocklisted: &self.blocklisted,
             protocol_preference: self.protocol_preference,
             retention_days: self.retention_days,
+            minimum_seeders: self.minimum_seeders,
             now: self.now,
         }
     }
@@ -643,6 +646,42 @@ fn the_order_does_not_depend_on_the_input_order() {
 }
 
 #[test]
+fn torrents_below_the_minimum_seeders_are_rejected_at_the_boundary() {
+    type SeederCase<'a> = (&'a str, u32, Option<u32>, Vec<R>);
+    let cases: Vec<SeederCase<'_>> = vec![
+        (
+            "one below the minimum is rejected",
+            3,
+            Some(2),
+            vec![R::TooFewSeeders],
+        ),
+        (
+            "zero seeders is rejected",
+            3,
+            Some(0),
+            vec![R::TooFewSeeders],
+        ),
+        ("at the minimum is accepted", 3, Some(3), vec![]),
+        ("above the minimum is accepted", 3, Some(4), vec![]),
+        ("a minimum of zero turns the check off", 0, Some(0), vec![]),
+        ("an unknown seeder count skips the check", 3, None, vec![]),
+    ];
+    for (name, minimum, seeders, expected) in cases {
+        let mut fixture = Fixture::new();
+        fixture.minimum_seeders = minimum;
+        assert_eq!(
+            fixture.rejections(&release(GOOD, 5000, seeders), &[]),
+            expected,
+            "{name}"
+        );
+    }
+    // Usenet releases carry no seeder count and are exempt.
+    let mut fixture = Fixture::new();
+    fixture.minimum_seeders = 3;
+    assert_eq!(fixture.rejections(&nzb(GOOD, 5000, Some(1)), &[]), vec![]);
+}
+
+#[test]
 fn rejection_codes_and_reasons_are_stable_and_distinct() {
     let all = [
         R::WrongMovie,
@@ -658,6 +697,7 @@ fn rejection_codes_and_reasons_are_stable_and_distinct() {
         R::IndexerTags,
         R::ProtocolNotAllowed,
         R::RetentionExceeded,
+        R::TooFewSeeders,
     ];
     let mut codes = std::collections::BTreeSet::new();
     for rejection in all {
@@ -1412,6 +1452,8 @@ struct TvFixture {
     existing: HashMap<i32, TvExisting>,
     active: Vec<i32>,
     manual_override: bool,
+    seeders: Option<u32>,
+    minimum_seeders: u32,
 }
 
 impl TvFixture {
@@ -1421,6 +1463,8 @@ impl TvFixture {
             existing: HashMap::new(),
             active: Vec::new(),
             manual_override: false,
+            seeders: Some(10),
+            minimum_seeders: 1,
         }
     }
 
@@ -1442,7 +1486,7 @@ impl TvFixture {
         let existing: &'static HashMap<i32, TvExisting> =
             Box::leak(Box::new(self.existing.clone()));
         let active: &'static [i32] = Box::leak(Box::new(self.active.clone()));
-        let rel = release(title, size_mb, Some(10));
+        let rel = release(title, size_mb, self.seeders);
         let ctx = TvContext {
             show: TvShow {
                 title: "Example Show",
@@ -1459,6 +1503,7 @@ impl TvFixture {
             active_episode_ids: active,
             blocklisted: &[],
             manual_override: self.manual_override,
+            minimum_seeders: self.minimum_seeders,
             today: "2026-06-01",
         };
         evaluate_tv(
@@ -1478,6 +1523,24 @@ fn a_matching_episode_release_is_accepted() {
     assert_eq!(d.covered_episode_ids, [2]);
     assert_eq!(d.quality, Quality::WebDl1080p);
     assert!(d.accepted(), "{:?}", d.rejections);
+}
+
+#[test]
+fn a_tv_torrent_below_the_minimum_seeders_is_rejected_even_by_hand() {
+    let title = "Example.Show.S01E02.1080p.WEBDL.x264-GRP";
+    let mut fixture = TvFixture::new();
+    fixture.minimum_seeders = 3;
+    fixture.seeders = Some(2);
+    let below = fixture.decide(title, 3000);
+    assert_eq!(below.rejections, vec![R::TooFewSeeders]);
+    fixture.manual_override = true;
+    let by_hand = fixture.decide(title, 3000);
+    assert_eq!(by_hand.rejections, vec![R::TooFewSeeders]);
+    fixture.manual_override = false;
+    fixture.seeders = Some(3);
+    assert!(fixture.decide(title, 3000).accepted());
+    fixture.seeders = None;
+    assert!(fixture.decide(title, 3000).accepted());
 }
 
 #[test]
@@ -1622,6 +1685,7 @@ fn a_season_search_prefers_the_pack_and_an_episode_search_the_single() {
         active_episode_ids: &fixture.active,
         blocklisted: &[],
         manual_override: false,
+        minimum_seeders: 1,
         today: "2026-06-01",
     };
     let ranked = rank_tv(&season_ctx, candidates(both));
