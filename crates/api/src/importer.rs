@@ -839,12 +839,90 @@ pub(crate) async fn import_with(
             .and_then(|client| client.model.local_path.as_deref()),
         content_path,
     );
-    let scan = content.clone();
-    let source = tokio::task::spawn_blocking(move || find_source_video(Path::new(&scan)))
-        .await
-        .map_err(join_failed)??;
-
     let movie_dir = Path::new(&root.path).join(&movie.model.folder_name);
+    let scan = content.clone();
+    let source = match tokio::task::spawn_blocking(move || find_source_video(Path::new(&scan)))
+        .await
+        .map_err(join_failed)?
+    {
+        Ok(source) => source,
+        Err(error) => {
+            // A Usenet import moves its file. When an earlier attempt placed
+            // and recorded it and then stopped before marking the download
+            // imported, the source scan finds nothing left. The recorded
+            // file of this profile, added after the grab at the download
+            // quality, counts as placed. An unmanaged file recorded by
+            // that attempt becomes the managed file, as the existing file
+            // branch below does for a source that is still there.
+            let known = db::movies::files_of(context.db, movie_id)
+                .await
+                .map_err(failed)?;
+            // An unmanaged candidate must sit at the exact target name,
+            // which the content path still gives when it names the moved
+            // file. A folder source names no file, so only a managed file
+            // counts then. Without this check any same quality file adopted
+            // after the grab could be taken for this download's file.
+            let expected = Path::new(&content)
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .filter(|name| is_movie_video(name) && !is_sample(name))
+                .map(|_| {
+                    target_name(
+                        &context.naming,
+                        &movie.model,
+                        &download,
+                        Path::new(&content),
+                    )
+                });
+            let candidate = known.iter().find(|file| {
+                file.quality_id == download.quality_id
+                    && file.added_at.as_str() >= download.grabbed_at.as_str()
+                    && (file.movie_profile_id == Some(profile_id)
+                        || (file.movie_profile_id.is_none()
+                            && expected
+                                .as_deref()
+                                .is_some_and(|name| same_name(&file.relative_path, name))))
+                    && movie_dir.join(&file.relative_path).exists()
+            });
+            let Some(candidate) = candidate.cloned() else {
+                return Err(error);
+            };
+            let target = movie_dir.join(&candidate.relative_path);
+            let mut deleted_files = Vec::new();
+            if candidate.movie_profile_id.is_none() {
+                db::movies::set_managed_file(context.db, profile_id, Some(candidate.id))
+                    .await
+                    .map_err(movie_failed)?;
+                let old = known
+                    .iter()
+                    .find(|file| {
+                        file.movie_profile_id == Some(profile_id) && file.id != candidate.id
+                    })
+                    .cloned();
+                if let Some(old) = old.as_ref() {
+                    deleted_files.push(DeletedFile::of(old));
+                    remove_replaced(
+                        context.db,
+                        &root.path,
+                        &movie.model.folder_name,
+                        old,
+                        &[],
+                        context.recycle_bin.as_deref(),
+                    )
+                    .await;
+                }
+            }
+            return Ok(Outcome {
+                movie_id,
+                file_id: Some(candidate.id),
+                target: Some(target),
+                hardlinked: false,
+                already: true,
+                deleted_files,
+                skipped_sidecars: Vec::new(),
+            });
+        }
+    };
     let name = target_name(&context.naming, &movie.model, &download, &source);
     let relative = name.clone();
     let files = db::movies::files_of(context.db, movie_id)
@@ -1207,10 +1285,28 @@ pub(crate) async fn import_tv_with(
             .and_then(|client| client.model.local_path.as_deref()),
         content_path,
     );
+    let show_dir = Path::new(&root.path).join(&show.folder_name);
     let scan = content.clone();
-    let videos = tokio::task::spawn_blocking(move || find_source_videos(Path::new(&scan)))
+    let videos = match tokio::task::spawn_blocking(move || find_source_videos(Path::new(&scan)))
         .await
-        .map_err(join_failed)??;
+        .map_err(join_failed)?
+    {
+        Ok(videos) => videos,
+        Err(error) => {
+            // A Usenet import moves its files out of the download folder.
+            // When an earlier attempt recorded every episode and then
+            // stopped before marking the download imported, the source
+            // scan finds nothing left. That rerun is already done, not a
+            // missing source (docs/06-state-machines.md, "Restart").
+            let wanted_ids: Vec<i32> = target_episodes.iter().map(|episode| episode.id).collect();
+            if let Some(outcome) =
+                already_imported_tv(context, &download, show_id, &wanted_ids, &show_dir).await?
+            {
+                return Ok(outcome);
+            }
+            return Err(error);
+        }
+    };
 
     let all_episodes = db::shows::episodes_of(context.db, show_id)
         .await
@@ -1235,7 +1331,6 @@ pub(crate) async fn import_tv_with(
         .map(|episode| (episode.id, episode))
         .collect();
 
-    let show_dir = Path::new(&root.path).join(&show.folder_name);
     let move_source = client
         .as_ref()
         .is_some_and(|client| client.model.kind == "sabnzbd");
@@ -1566,6 +1661,15 @@ pub(crate) async fn import_tv_with(
         return Err(error);
     }
     if placed.is_empty() {
+        // Every file left in a pack folder can be a skipped one (an episode
+        // this download does not list) after a move import already placed
+        // the rest. Recorded files for this download count as placed.
+        let wanted_ids: Vec<i32> = target_episodes.iter().map(|episode| episode.id).collect();
+        if let Some(outcome) =
+            already_imported_tv(context, &download, show_id, &wanted_ids, &show_dir).await?
+        {
+            return Ok(outcome);
+        }
         return Err(ImportError::Invalid(format!(
             "no match: no file in the download matched an episode of {} ({})",
             show.title,
@@ -1587,6 +1691,60 @@ pub(crate) async fn import_tv_with(
         skipped,
         skipped_sidecars,
     })
+}
+
+/// The outcome when an earlier attempt of this download already recorded
+/// a file for every episode it covers and each file is still at its target
+/// path. A recorded file counts only when it belongs to this download: its
+/// scene name is the release title the import stored, and its show profile
+/// is the download's. An upgrade's replaced files and adopted library
+/// files do not match, so a rerun with its source gone still fails instead
+/// of marking the download imported with somebody else's files.
+async fn already_imported_tv(
+    context: &Context<'_>,
+    download: &downloads::Model,
+    show_id: i32,
+    episode_ids: &[i32],
+    show_dir: &Path,
+) -> Result<Option<TvOutcome>, ImportError> {
+    if episode_ids.is_empty() {
+        return Ok(None);
+    }
+    let mut files = Vec::new();
+    let mut targets = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for episode_id in episode_ids {
+        let covering = db::shows::files_of_episode(context.db, *episode_id)
+            .await
+            .map_err(failed)?;
+        let found = covering.iter().find(|file| {
+            file.show_profile_id == download.show_profile_id
+                && file.scene_name.as_deref() == Some(download.release_title.as_str())
+                && show_dir.join(&file.relative_path).exists()
+        });
+        let Some(file) = found else {
+            return Ok(None);
+        };
+        if seen.insert(file.id) {
+            files.push(TvFileOutcome {
+                file_id: file.id,
+                deleted_files: Vec::new(),
+            });
+            targets.push(show_dir.join(&file.relative_path));
+        }
+    }
+    if files.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(TvOutcome {
+        show_id,
+        files,
+        targets,
+        hardlinked: false,
+        already: true,
+        skipped: Vec::new(),
+        skipped_sidecars: Vec::new(),
+    }))
 }
 
 /// The files next to a video named `<stem>.<anything>.<extension>` with an
@@ -2398,6 +2556,17 @@ mod tests {
         let target = placed.target.unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"movie");
         assert!(!source.exists(), "the usenet source is moved, not kept");
+
+        // Running the import again finds the source gone, because the move
+        // took it. The recorded file counts as placed, so the retry makes
+        // no second file and no error. This is the crash window between
+        // recording the file and marking the download imported.
+        let again = import_with(&context, download.id).await.unwrap();
+        assert!(again.already);
+        assert_eq!(again.file_id, placed.file_id);
+        assert_eq!(again.target.as_deref(), Some(target.as_path()));
+        let files = db::movies::files_of(&db, movie_id).await.unwrap();
+        assert_eq!(files.len(), 1);
     }
 
     #[test]
