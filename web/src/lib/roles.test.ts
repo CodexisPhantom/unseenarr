@@ -31,9 +31,9 @@ describe('roleTemplates', () => {
 	it('Member and Read-only follow docs/15-permissions.md', () => {
 		expect(byName('Member').permissions(catalog)).toEqual([
 			'library:read',
-			'library:add',
 			'search:run',
-			'queue:read'
+			'queue:read',
+			'requests:create'
 		]);
 		expect(byName('Read-only').permissions(catalog)).toEqual(['library:read', 'queue:read']);
 	});

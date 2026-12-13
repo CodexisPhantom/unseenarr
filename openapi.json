@@ -12592,7 +12592,9 @@
           "system:logs",
           "system:backup",
           "system:tasks",
-          "system:audit"
+          "system:audit",
+          "requests:create",
+          "requests:approve"
         ]
       },
       "Problem": {

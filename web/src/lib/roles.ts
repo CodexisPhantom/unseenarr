@@ -16,8 +16,8 @@ export const roleTemplates: readonly RoleTemplate[] = [
 	},
 	{
 		name: 'Member',
-		description: 'Browse, add movies, search and see downloads.',
-		permissions: () => ['library:read', 'library:add', 'search:run', 'queue:read']
+		description: 'Browse, request media, search and see downloads.',
+		permissions: () => ['library:read', 'search:run', 'queue:read', 'requests:create']
 	},
 	{
 		name: 'Read-only',
