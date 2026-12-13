@@ -18,6 +18,18 @@
 			return data;
 		}
 	}));
+
+	const showDefinitions = createQuery(() => ({
+		queryKey: ['quality-definitions-show'],
+		enabled: read,
+		queryFn: async () => {
+			const { data, error } = await api.GET('/api/v1/quality-definitions', {
+				params: { query: { mediaKind: 'show' } }
+			});
+			if (!data) throw new Error(error?.detail ?? 'The TV quality sizes could not be loaded.');
+			return data;
+		}
+	}));
 </script>
 
 <svelte:head>
@@ -29,9 +41,10 @@
 {:else}
 	<h1 class="text-2xl font-semibold">Quality sizes</h1>
 	<p class="mt-1 max-w-2xl text-sm text-muted-foreground">
-		The size a release of each quality may have, in megabytes per minute of the movie's runtime.
-		The defaults are Radarr's. A release below the minimum or above the maximum is rejected. An
-		empty maximum is no limit. A movie without a runtime is not checked.
+		The size a release of each quality may have, in megabytes per minute of runtime. The movie
+		defaults are Radarr's and the TV defaults are Sonarr's. A release below the minimum or above
+		the maximum is rejected. An empty maximum is no limit. A movie or episode without a runtime
+		is not checked.
 	</p>
 
 	{#if definitions.isPending}
@@ -55,5 +68,27 @@
 				{/each}
 			</Table.Body>
 		</Table.Root>
+
+		<h2 class="mt-8 text-lg font-semibold">TV sizes</h2>
+		{#if showDefinitions.isError}
+			<p class="mt-2 text-destructive">{showDefinitions.error.message}</p>
+		{:else if showDefinitions.data}
+			<Table.Root class="mt-4">
+				<Table.Header>
+					<Table.Row>
+						<Table.Head>Quality</Table.Head>
+						<Table.Head>Minimum</Table.Head>
+						<Table.Head>Preferred</Table.Head>
+						<Table.Head>Maximum</Table.Head>
+						{#if manage}<Table.Head class="text-end">Actions</Table.Head>{/if}
+					</Table.Row>
+				</Table.Header>
+				<Table.Body>
+					{#each showDefinitions.data as definition (definition.qualityId)}
+						<QualitySizeRow {definition} {manage} />
+					{/each}
+				</Table.Body>
+			</Table.Root>
+		{/if}
 	{/if}
 {/if}

@@ -29,6 +29,7 @@ import {
 const item = (over: Partial<GuideItem> = {}): GuideItem => ({
 	id: 1,
 	kind: 'quality_profile',
+	mediaKind: 'movie',
 	trashId: 'radarr-quality-profile-hd-bluray',
 	name: 'HD Bluray + WEB',
 	description: null,

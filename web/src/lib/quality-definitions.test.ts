@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { changes, draftOf, problem, type QualityDefinition } from './quality-definitions.js';
 
 const hd: QualityDefinition = {
+  mediaKind: 'movie',
   qualityId: 5,
   name: 'WEBDL-720p',
   title: 'WEBDL-720p',

@@ -598,8 +598,11 @@ pub fn routes() -> ApiRouter {
             routes!(shows::set_episode_monitored),
         )
         .require(Permission::LibraryDelete, routes!(shows::delete_show))
-        .require(Permission::LibraryAdd, routes!(shows::add_profile))
-        .require(Permission::LibraryDelete, routes!(shows::remove_profile))
+        .require(Permission::LibraryAdd, routes!(shows::add_show_profile))
+        .require(
+            Permission::LibraryDelete,
+            routes!(shows::remove_show_profile),
+        )
         .require(Permission::SearchRun, routes!(releases::search_movie))
         .require(
             Permission::SearchRun,

@@ -1335,6 +1335,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/quality-definitions/{mediaKind}/{qualityId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Changes the limits of one quality of one media kind. */
+        patch: operations["update_definition_for_kind"];
+        trace?: never;
+    };
     "/api/v1/quality-definitions/{qualityId}": {
         parameters: {
             query?: never;
@@ -1384,7 +1401,7 @@ export interface paths {
         get: operations["get_profile"];
         put?: never;
         post?: never;
-        /** Deletes a quality profile that no movie uses. */
+        /** Deletes a quality profile that no movie or show uses. */
         delete: operations["delete_profile"];
         options?: never;
         head?: never;
@@ -1938,6 +1955,44 @@ export interface paths {
         patch: operations["set_episode_monitored"];
         trace?: never;
     };
+    "/api/v1/shows/{id}/profiles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Attaches one more show quality profile to a show. It is not primary. */
+        post: operations["add_show_profile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/shows/{id}/profiles/{pid}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Detaches a show quality profile. Its episode files stay as unmanaged
+         *     files. The primary profile cannot be removed while another exists,
+         *     and the last profile never can.
+         */
+        delete: operations["remove_show_profile"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/shows/{id}/search": {
         parameters: {
             query?: never;
@@ -2277,6 +2332,8 @@ export interface components {
         ApplyItem: {
             keepInSync?: boolean;
             kind: string;
+            /** @description `movie` (the default) or `show`. */
+            mediaKind?: string | null;
             /**
              * Format: int32
              * @description For a `quality_profile` item: write the guide profile onto this
@@ -2472,6 +2529,8 @@ export interface components {
             /** Format: int32 */
             id: number;
             includeCustomFormatWhenRenaming: boolean;
+            /** @description `movie` or `show`. A name is unique within one kind. */
+            mediaKind: string;
             name: string;
             specifications: components["schemas"]["CustomFormatSpecification"][];
             trashId?: string | null;
@@ -2651,6 +2710,8 @@ export interface components {
             id: number;
             keepInSync: boolean;
             kind: string;
+            /** @description `movie` or `show`: which guide the item belongs to. */
+            mediaKind: string;
             name: string;
             /** @description `not_applied`, `applied`, `synced`, `update_available` or `changed_locally`. */
             state: string;
@@ -2801,6 +2862,11 @@ export interface components {
              *     movies that share a tag (docs/04-database.md).
              */
             tags: number[];
+            /**
+             * @description Torznab category ids to search for shows, for example `[5000]`.
+             *     Empty: TV search uses `categories`.
+             */
+            tvCategories: number[];
             url: string;
             /** @description Send the traffic through the configured proxy. */
             useProxy: boolean;
@@ -2815,6 +2881,7 @@ export interface components {
             priority?: number | null;
             /** @description Replaces the whole tag set. */
             tags?: number[] | null;
+            tvCategories?: number[] | null;
             url?: string | null;
             useProxy?: boolean | null;
         };
@@ -3187,6 +3254,8 @@ export interface components {
         };
         NewCustomFormat: {
             includeCustomFormatWhenRenaming?: boolean;
+            /** @description `movie` or `show`. Defaults to `movie`. */
+            mediaKind?: string;
             name: string;
             specifications?: components["schemas"]["CustomFormatSpecification"][];
         };
@@ -3221,6 +3290,7 @@ export interface components {
             /** Format: int32 */
             priority?: number;
             tags?: number[];
+            tvCategories?: number[];
             url: string;
             useProxy?: boolean;
         };
@@ -3268,6 +3338,8 @@ export interface components {
             formatScores?: components["schemas"]["FormatScoreInput"][];
             items: components["schemas"]["ProfileItem"][];
             language?: string;
+            /** @description `movie` or `show`. Defaults to `movie`. */
+            mediaKind?: string;
             /** Format: int32 */
             minFormatScore?: number;
             /** Format: int32 */
@@ -3286,6 +3358,8 @@ export interface components {
              * @description Library to place this root folder in. Defaults to the default library.
              */
             libraryId?: number | null;
+            /** @description `movie` or `show`. Defaults to `movie`. */
+            mediaKind?: string;
             /**
              * @description An absolute path on the server. It must exist, be a directory that
              *     Unseenarr can write to, and not lie inside or contain another root folder.
@@ -3296,8 +3370,14 @@ export interface components {
             monitorNewItems?: string;
             monitorOption?: string;
             monitored?: boolean;
+            /**
+             * @description One or more show quality profiles. The first is the primary
+             *     profile. Empty attaches the default show profile (`Any`).
+             */
+            qualityProfileIds?: number[];
             /** Format: int32 */
             rootFolderId: number;
+            tags?: number[];
             /**
              * Format: int32
              * @description TMDB id of the show. Required unless `tvdb_id` is given.
@@ -3308,6 +3388,10 @@ export interface components {
              * @description TVDB id of the show. Required unless `tmdb_id` is given.
              */
             tvdbId?: number | null;
+        };
+        NewShowProfile: {
+            /** Format: int32 */
+            qualityProfileId: number;
         };
         /** @description What a caller sends to add an import source. No `Debug`: it holds a key. */
         NewSource: {
@@ -3480,6 +3564,8 @@ export interface components {
              * @description Megabytes per minute. Absent: no limit.
              */
             maxSize?: number | null;
+            /** @description `movie` or `show`: which media kind the size limits belong to. */
+            mediaKind: string;
             /**
              * Format: double
              * @description Megabytes per minute of runtime.
@@ -3529,6 +3615,11 @@ export interface components {
             items: components["schemas"]["ProfileItem"][];
             /** @description `any`, `original` or a language code. */
             language: string;
+            /**
+             * @description `movie` or `show`. A name is unique within one kind, and a profile
+             *     scores only custom formats of its own kind.
+             */
+            mediaKind: string;
             /** Format: int32 */
             minFormatScore: number;
             /** Format: int32 */
@@ -3855,6 +3946,8 @@ export interface components {
             id: number;
             /** Format: int32 */
             libraryId: number;
+            /** @description `movie` or `show`: the kind of items the folder holds. */
+            mediaKind: string;
             path: string;
             /** @description Sub-folders on disk that no movie or show uses, sorted. */
             unmappedFolders: string[];
@@ -3966,6 +4059,7 @@ export interface components {
         };
         Show: {
             addedAt: string;
+            aliases: string[];
             folderName: string;
             /** Format: int32 */
             id: number;
@@ -3976,6 +4070,8 @@ export interface components {
             originalTitle?: string | null;
             overview?: string | null;
             posterPath?: string | null;
+            /** @description The primary profile first. */
+            profiles: components["schemas"]["ShowProfile"][];
             /** Format: int32 */
             rootFolderId: number;
             /** Format: int32 */
@@ -3984,6 +4080,7 @@ export interface components {
             seriesType: string;
             sortTitle: string;
             status: string;
+            tags: number[];
             title: string;
             /** Format: int32 */
             tmdbId?: number | null;
@@ -4050,6 +4147,24 @@ export interface components {
         ShowPatch: {
             monitorNewItems?: string | null;
             monitored?: boolean | null;
+            /**
+             * Format: int32
+             * @description Makes this profile attachment (`profiles[].id`) the primary one.
+             */
+            primaryProfileId?: number | null;
+            /** @description Replaces the whole tag set. */
+            tags?: number[] | null;
+        };
+        ShowProfile: {
+            /**
+             * Format: int32
+             * @description The id of this attachment, as `DELETE /shows/{id}/profiles/{pid}`
+             *     and `primaryProfileId` use it. Not the quality profile id.
+             */
+            id: number;
+            isPrimary: boolean;
+            /** Format: int32 */
+            qualityProfileId: number;
         };
         /** @description One episode a scanned show file covers. */
         ShowScanEpisode: {
@@ -4348,6 +4463,12 @@ export interface components {
             seasonNumber?: number | null;
             /** Format: int32 */
             showId: number;
+            /**
+             * Format: int32
+             * @description The show profile attachment the releases were scored for, when the
+             *     search named one.
+             */
+            showProfileId?: number | null;
         };
         TvdbSettings: {
             apiKeyMustBeReentered: boolean;
@@ -8425,7 +8546,10 @@ export interface operations {
     };
     list_definitions: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description `movie` (the default) or `show`. */
+                mediaKind?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -8443,6 +8567,71 @@ export interface operations {
             };
             /** @description Permission denied */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_definition_for_kind: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description `movie` or `show` */
+                mediaKind: string;
+                /** @description Radarr's id of the quality */
+                qualityId: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["QualityDefinitionPatch"];
+            };
+        };
+        responses: {
+            /** @description The changed definition */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QualityDefinition"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such quality */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -8664,7 +8853,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description A movie uses the profile */
+            /** @description A movie or show uses the profile */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -10784,6 +10973,119 @@ export interface operations {
             };
             /** @description No such show or episode */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    add_show_profile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Show id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewShowProfile"];
+            };
+        };
+        responses: {
+            /** @description The show with the new profile */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Show"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such show */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The show has this profile already */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such show quality profile */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    remove_show_profile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Show id */
+                id: number;
+                /** @description Profile attachment id (`profiles[].id`) */
+                pid: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such show or profile */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The profile is primary (`primary_profile`) or the last one (`last_profile`) */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

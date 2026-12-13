@@ -815,7 +815,7 @@ pub async fn set_episode_monitored(
         (status = 422, description = "No such show quality profile", body = Problem),
     )
 )]
-pub async fn add_profile(
+pub async fn add_show_profile(
     caller: Require<LibraryAdd>,
     State(state): State<AppState>,
     ip: ClientIp,
@@ -866,7 +866,7 @@ pub async fn add_profile(
         (status = 409, description = "The profile is primary (`primary_profile`) or the last one (`last_profile`)", body = Problem),
     )
 )]
-pub async fn remove_profile(
+pub async fn remove_show_profile(
     caller: Require<LibraryDelete>,
     State(state): State<AppState>,
     ip: ClientIp,

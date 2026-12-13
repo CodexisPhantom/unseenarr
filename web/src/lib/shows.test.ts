@@ -12,6 +12,7 @@ import {
 	noShowFilters,
 	seasonLabel,
 	showLookupYear,
+	unattachedShowProfiles,
 	visibleShows,
 	withEpisodeMonitored,
 	withSeasonMonitored,
@@ -242,5 +243,23 @@ describe('monitored patches', () => {
 		expect(next.seasons[1]?.monitored).toBe(false);
 		expect(next.seasons[0]?.episodes[0]?.monitored).toBe(true);
 		expect(base.seasons[1]?.episodes[0]?.monitored).toBe(false);
+	});
+});
+
+describe('unattachedShowProfiles', () => {
+	it('offers show-kind profiles the show does not have yet', () => {
+		const target = show({
+			profiles: [{ id: 9, qualityProfileId: 2, isPrimary: true }]
+		});
+		const offered = unattachedShowProfiles(
+			[
+				{ id: 1, mediaKind: 'movie' },
+				{ id: 2, mediaKind: 'show' },
+				{ id: 3, mediaKind: 'show' },
+				{ id: 4 }
+			],
+			target
+		);
+		expect(offered.map((profile) => profile.id)).toEqual([3]);
 	});
 });

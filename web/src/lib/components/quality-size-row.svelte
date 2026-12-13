@@ -25,15 +25,27 @@
 	const queryClient = useQueryClient();
 	const save = createMutation(() => ({
 		mutationFn: async () => {
-			const { error } = await api.PATCH('/api/v1/quality-definitions/{qualityId}', {
-				params: { path: { qualityId: definition.qualityId } },
-				body
-			});
+			const { error } =
+				definition.mediaKind === 'show'
+					? await api.PATCH('/api/v1/quality-definitions/{mediaKind}/{qualityId}', {
+							params: {
+								path: { mediaKind: definition.mediaKind, qualityId: definition.qualityId }
+							},
+							body
+						})
+					: await api.PATCH('/api/v1/quality-definitions/{qualityId}', {
+							params: { path: { qualityId: definition.qualityId } },
+							body
+						});
 			if (error) throw new Error(error.detail ?? error.title);
 		},
 		onSuccess: () => (failure = ''),
 		onError: (error) => (failure = error.message),
-		onSettled: () => queryClient.invalidateQueries({ queryKey: ['quality-definitions'] })
+		onSettled: () =>
+			Promise.all([
+				queryClient.invalidateQueries({ queryKey: ['quality-definitions'] }),
+				queryClient.invalidateQueries({ queryKey: ['quality-definitions-show'] })
+			])
 	}));
 
 	const label = (what: string) => `${what} of ${definition.name}`;
