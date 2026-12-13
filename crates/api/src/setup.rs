@@ -155,7 +155,10 @@ pub async fn create(
 
     // The library's own sign-up, so that hashing, validation and the session
     // cookie are the library's. `Policy` assigns the Owner role inside its
-    // transaction.
+    // transaction. The sign-up lock is held for the whole request, so no
+    // public auth request can run while the admission for this email is
+    // open (#321). The internal request uses a router without the
+    // `serialize_signup` layer, so it does not take the lock again.
     let mut request = Request::post("/api/auth/sign-up/email")
         .body(Body::from(
             json!({ "name": body.name, "email": body.email, "password": body.password })
@@ -169,7 +172,8 @@ pub async fn create(
     );
     request.headers_mut().remove(header::CONTENT_LENGTH);
 
-    state.policy.begin_owner_setup();
+    let _signup_guard = state.policy.signup_lock().lock().await;
+    state.policy.begin_owner_setup(&body.email);
     let response = state
         .auth
         .clone()

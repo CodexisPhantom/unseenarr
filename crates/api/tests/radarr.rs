@@ -174,7 +174,7 @@ impl App {
     }
 
     async fn member(&self, email: &str, permissions: &[&str]) -> (String, String, i32) {
-        self.state.policy.admit_next_signup();
+        self.state.policy.admit_next_signup(email);
         let body = json!({ "name": "Member", "email": email, "password": PASSWORD });
         let reply = self
             .send(

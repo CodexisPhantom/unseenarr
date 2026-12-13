@@ -8,8 +8,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use crate::AppState;
 use crate::base_path;
 use async_trait::async_trait;
+use axum::extract::{Request, State};
+use axum::http::Method;
+use axum::middleware::Next;
+use axum::response::Response;
 use better_auth::middleware::{RateLimitConfig, RateLimitStorageKind};
 use better_auth::plugins::endpoint_context::EndpointContext;
 use better_auth::plugins::user_admission::{
@@ -37,6 +42,17 @@ const SESSION_DAYS: i64 = 30;
 /// docs/11-security.md. Set before the first user exists.
 const PASSWORD_MIN_LENGTH: usize = 10;
 
+/// Shortest accepted root secret, in characters. The generated secret file
+/// holds 64 hex characters. A shorter `UNSEENARR_SECRET` would derive the
+/// signing key and the integration secret key from too little material.
+pub const SECRET_MIN_LENGTH: usize = 32;
+
+/// Fewest different characters in an accepted root secret. Length alone
+/// passes a repeated value such as 32 copies of one character. That value
+/// holds almost no entropy, so the count of different characters has its
+/// own floor. A random 64 character hex value clears it.
+pub const SECRET_MIN_DISTINCT: usize = 10;
+
 /// Admission rules that the library asks at request time.
 ///
 /// The state is in memory: the callbacks run inside the auth transaction,
@@ -44,39 +60,47 @@ const PASSWORD_MIN_LENGTH: usize = 10;
 /// SQLite connection and times out (ADR 0006).
 #[derive(Clone, Default)]
 pub struct Policy {
-    admit_next_signup: Arc<AtomicBool>,
+    /// Email address admitted for the next sign-up, normalized. `None`
+    /// closes sign-up. A sign-up for another address is refused and leaves
+    /// the admission in place for the sign-up it was opened for.
+    admitted_signup: Arc<RwLock<Option<String>>>,
     owner_setup: Arc<AtomicBool>,
     disabled: Arc<RwLock<HashSet<String>>>,
-    /// Serializes user creation: `admit_next_signup` is one flag for all.
+    /// Serializes user creation. Internal creation holds it while it runs
+    /// the library sign-up in process, and the public auth router takes it
+    /// for a sign-up request, so a direct request cannot run between an
+    /// admission and the sign-up that admission was opened for.
     signup: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Policy {
-    /// Seam for the first-run setup (#32): lets exactly one user creation
-    /// pass. Public sign-up is closed otherwise.
-    pub fn admit_next_signup(&self) {
-        self.admit_next_signup.store(true, Ordering::SeqCst);
+    /// Lets one user creation pass, for `email` only. Public sign-up is
+    /// closed otherwise. The caller holds [`Policy::signup_lock`] while the
+    /// creation runs, and calls [`Policy::deny_signup`] afterwards.
+    pub fn admit_next_signup(&self, email: &str) {
+        *self.admitted_signup.write().unwrap() = Some(normalized_email(email));
     }
 
-    /// First-run setup: the next user creation passes and its first session
-    /// assigns the Owner role, in the sign-up transaction. The caller holds
-    /// the setup lock and calls [`Policy::end_owner_setup`] afterwards.
-    pub fn begin_owner_setup(&self) {
+    /// First-run setup: the next user creation for `email` passes and its
+    /// first session assigns the Owner role, in the sign-up transaction.
+    /// The caller holds the setup lock and the sign-up lock, and calls
+    /// [`Policy::end_owner_setup`] afterwards.
+    pub fn begin_owner_setup(&self, email: &str) {
         self.owner_setup.store(true, Ordering::SeqCst);
-        self.admit_next_signup();
+        self.admit_next_signup(email);
     }
 
     /// Closes the admission that [`Policy::admit_next_signup`] opened, also
     /// when the sign-up failed before using it.
     pub fn deny_signup(&self) {
-        self.admit_next_signup.store(false, Ordering::SeqCst);
+        *self.admitted_signup.write().unwrap() = None;
     }
 
     /// Closes what [`Policy::begin_owner_setup`] opened, also when the
     /// sign-up failed before using it.
     pub fn end_owner_setup(&self) {
         self.owner_setup.store(false, Ordering::SeqCst);
-        self.admit_next_signup.store(false, Ordering::SeqCst);
+        self.deny_signup();
     }
 
     /// Stops new sessions for this user. The users API (#36) also deletes the
@@ -86,7 +110,10 @@ impl Policy {
         self.disabled.write().unwrap().insert(user_id.to_owned());
     }
 
-    /// Held while the users API creates a user through the library's sign-up.
+    /// Held while the users API or first-run setup creates a user through
+    /// the library's sign-up. The internal request runs on a router built
+    /// in process, without [`serialize_signup`], so it does not take this
+    /// lock a second time.
     pub fn signup_lock(&self) -> &tokio::sync::Mutex<()> {
         &self.signup
     }
@@ -104,6 +131,12 @@ impl Policy {
     }
 }
 
+/// The form sign-up validation compares and stores: the library lowercases
+/// the address, and surrounding space never reaches an account.
+fn normalized_email(email: &str) -> String {
+    email.trim().to_lowercase()
+}
+
 #[async_trait]
 impl ValidateUserInfo<AppAuthSchema> for Policy {
     async fn validate(
@@ -111,15 +144,44 @@ impl ValidateUserInfo<AppAuthSchema> for Policy {
         data: &UserValidationData,
         _context: &EndpointContext<'_, AppAuthSchema>,
     ) -> AuthResult<Option<UserValidationRejection>> {
-        Ok(match data.source.action {
-            UserValidationAction::CreateUser
-                if !self.admit_next_signup.swap(false, Ordering::SeqCst) =>
-            {
-                Some(UserValidationRejection::new("signup_closed"))
-            }
-            _ => None,
-        })
+        if data.source.action != UserValidationAction::CreateUser {
+            return Ok(None);
+        }
+        // Compare and consume under one write lock. A sign-up for a
+        // different address is refused without consuming the admission, so
+        // it cannot steal the sign-up the admission was opened for.
+        let mut admitted = self.admitted_signup.write().unwrap();
+        let email = data
+            .user
+            .get("email")
+            .and_then(|value| value.as_str())
+            .map(normalized_email);
+        if admitted.is_some() && *admitted == email {
+            *admitted = None;
+            return Ok(None);
+        }
+        Ok(Some(UserValidationRejection::new("signup_closed")))
     }
+}
+
+/// Serializes public sign-up requests with internal user creation.
+///
+/// Internal creation in the users API and in first-run setup holds
+/// [`Policy::signup_lock`] and runs the library sign-up on a router built
+/// in process. That router has no layer, so it never waits here. A direct
+/// request to the public auth router waits for the lock instead. It then
+/// reaches validation after the admission was consumed or closed, so it
+/// cannot take the admission for itself.
+pub async fn serialize_signup(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if request.method() == Method::POST && request.uri().path().ends_with("/sign-up/email") {
+        let _guard = state.policy.signup_lock().lock().await;
+        return next.run(request).await;
+    }
+    next.run(request).await
 }
 
 #[database_hooks]
@@ -235,7 +297,9 @@ pub async fn build(
         )
         .validate_user_info(Arc::new(policy.clone()))
         .plugin(
-            // Sign-up stays enabled in the library; `Policy` closes it.
+            // Sign-up stays enabled in the library; `Policy` closes it,
+            // admits one named email at a time, and `serialize_signup`
+            // takes the sign-up lock for public requests (#321).
             EmailPasswordPlugin::new()
                 .password_min_length(PASSWORD_MIN_LENGTH)
                 .password_hasher(Arc::new(Argon2PasswordHasher)),
@@ -265,15 +329,46 @@ fn passkey_relying_party(base_url: Option<&str>) -> (String, Option<String>) {
     (rp_id, Some(url.origin().ascii_serialization()))
 }
 
+/// Refuses a root secret shorter than [`SECRET_MIN_LENGTH`] characters,
+/// or one with fewer than [`SECRET_MIN_DISTINCT`] different characters.
+fn check_secret(secret: &str) -> io::Result<()> {
+    if secret.chars().count() < SECRET_MIN_LENGTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "the root secret must be at least {SECRET_MIN_LENGTH} characters long. Set a longer UNSEENARR_SECRET or replace the secret file with a random value."
+            ),
+        ));
+    }
+    let distinct = secret.chars().collect::<HashSet<_>>().len();
+    if distinct < SECRET_MIN_DISTINCT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "the root secret must contain at least {SECRET_MIN_DISTINCT} different characters. Set a random UNSEENARR_SECRET of at least {SECRET_MIN_LENGTH} characters or replace the secret file with a random value."
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// The root secret: `UNSEENARR_SECRET` when set, else the file `secret` in the
-/// data directory, created with a random value on first run.
+/// data directory, created with a random value on first run. A value from
+/// either source must hold at least [`SECRET_MIN_LENGTH`] characters and
+/// at least [`SECRET_MIN_DISTINCT`] different characters. The one exception
+/// is an empty environment value, which counts as unset.
 pub fn load_secret(env: Option<String>, data_dir: &Path) -> io::Result<String> {
     if let Some(secret) = env.filter(|secret| !secret.is_empty()) {
+        check_secret(&secret)?;
         return Ok(secret);
     }
     let path = data_dir.join("secret");
     match fs::read_to_string(&path) {
-        Ok(secret) => Ok(secret.trim().to_owned()),
+        Ok(secret) => {
+            let secret = secret.trim().to_owned();
+            check_secret(&secret)?;
+            Ok(secret)
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let secret = hex(&rand::random::<[u8; 32]>());
             let mut options = OpenOptions::new();
@@ -305,12 +400,83 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    // 32 characters and more, the shortest accepted root secret.
+    const LONG_SECRET: &str = "from-the-environment-0123456789ab";
+
     #[test]
     fn secret_from_the_environment_wins_and_writes_no_file() {
         let dir = tempfile::tempdir().unwrap();
-        let secret = load_secret(Some("from-env".into()), dir.path()).unwrap();
-        assert_eq!(secret, "from-env");
+        let secret = load_secret(Some(LONG_SECRET.into()), dir.path()).unwrap();
+        assert_eq!(secret, LONG_SECRET);
         assert!(!dir.path().join("secret").exists());
+    }
+
+    #[test]
+    fn short_secret_from_the_environment_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        // One character, a short word, and one character under the minimum.
+        for short in ["x", "from-env", "0123456789012345678901234567890"] {
+            assert!(short.chars().count() < SECRET_MIN_LENGTH, "{short}");
+            let error = load_secret(Some(short.into()), dir.path()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{short}");
+            assert!(error.to_string().contains("32"), "{error}");
+            assert!(!error.to_string().contains('\\'), "{error}");
+        }
+        assert!(!dir.path().join("secret").exists());
+        // Exactly the minimum length passes, with enough different
+        // characters to clear the distinct floor too.
+        let exact = "3f9a1c7e05b84d2a6c9e17f04b8d53a6";
+        assert_eq!(exact.chars().count(), SECRET_MIN_LENGTH);
+        assert_eq!(load_secret(Some(exact.into()), dir.path()).unwrap(), exact);
+    }
+
+    #[test]
+    fn short_secret_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("secret"), "too short\n").unwrap();
+        let error = load_secret(None, dir.path()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("32"), "{error}");
+    }
+
+    #[test]
+    fn repeated_secret_from_the_environment_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        // Each value clears the length minimum. Each one uses too few
+        // different characters: one repeated character at the minimum
+        // length and past it, a repeated word, and nine characters in
+        // rotation.
+        let weak = [
+            "a".repeat(SECRET_MIN_LENGTH),
+            "a".repeat(64),
+            "password".repeat(4),
+            "a9Kmz2QLpa9Kmz2QLpa9Kmz2QLpa9Kmz".to_owned(),
+        ];
+        for value in &weak {
+            assert!(value.chars().count() >= SECRET_MIN_LENGTH, "{value}");
+            let error = load_secret(Some(value.clone()), dir.path()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{value}");
+            assert!(error.to_string().contains("different"), "{error}");
+            assert!(error.to_string().contains("10"), "{error}");
+        }
+        assert!(!dir.path().join("secret").exists());
+    }
+
+    #[test]
+    fn repeated_secret_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("secret"), "a".repeat(40)).unwrap();
+        let error = load_secret(None, dir.path()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("different"), "{error}");
+    }
+
+    #[test]
+    fn normalized_email_trims_and_lowercases() {
+        assert_eq!(
+            normalized_email("  Owner@Example.COM "),
+            "owner@example.com"
+        );
     }
 
     #[test]

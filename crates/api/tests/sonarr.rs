@@ -200,7 +200,7 @@ impl App {
     }
 
     async fn member(&self, email: &str, permissions: &[&str]) -> String {
-        self.state.policy.admit_next_signup();
+        self.state.policy.admit_next_signup(email);
         let body = json!({ "name": "Member", "email": email, "password": PASSWORD });
         let reply = self
             .send(
@@ -256,7 +256,7 @@ impl App {
         library_ids: Option<&[i32]>,
     ) -> String {
         let prefix = &self.state.base_path;
-        self.state.policy.admit_next_signup();
+        self.state.policy.admit_next_signup(email);
         let sign_up = json!({ "email": email, "password": PASSWORD, "name": "Seerr" });
         let reply = self
             .send(
