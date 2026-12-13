@@ -452,8 +452,10 @@ pub(crate) async fn send_to_client(
 /// info hash when one is known and otherwise by an exact name match. When
 /// the listings run out, a known info hash is deleted from the category on a
 /// best effort basis, so a torrent that shows up after the last listing does
-/// not stay in the category untracked. A release without an info hash gives
-/// no hash to delete by.
+/// not stay in the category untracked. The delete removes only the torrent
+/// entry and keeps its files. Files stay on disk so the delete cannot
+/// remove data at a path another download shares. A release without an
+/// info hash gives no hash to delete by.
 async fn find_added_torrent(
     qbittorrent: &QbClient,
     category: &str,
@@ -478,7 +480,7 @@ async fn find_added_torrent(
     }
     if let Some(hash) = &wanted
         && let Err(error) = qbittorrent
-            .delete(category, std::slice::from_ref(hash), true, |_| true)
+            .delete(category, std::slice::from_ref(hash), false, |_| true)
             .await
     {
         tracing::error!(%error, "could not delete the unlisted torrent from the client");
@@ -592,15 +594,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_torrent_that_never_appears_is_deleted_by_its_hash_before_the_error() {
+    async fn a_torrent_that_never_appears_is_removed_without_its_files_before_the_error() {
         let server = MockServer::start().await;
         login_answer(&server).await;
         // Three empty polls, then the torrent is there for the listing that
-        // the delete makes before it sends anything.
+        // the delete makes before it sends anything. The delete sends
+        // `deleteFiles=false`, so it removes only the torrent entry.
         info_sequence(&server, json!([]), 3, json!([torrent("Other Name")])).await;
         Mock::given(method("POST"))
             .and(path("/api/v2/torrents/delete"))
-            .and(body_string_contains(format!("hashes={HASH}")))
+            .and(body_string_contains(format!(
+                "hashes={HASH}&deleteFiles=false"
+            )))
             .respond_with(ResponseTemplate::new(200))
             .expect(1)
             .mount(&server)

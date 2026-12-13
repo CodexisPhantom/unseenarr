@@ -202,8 +202,9 @@ Rules of the client in `core` (`qbittorrent.rs`):
   gives its info hash at once. A torrent URL does not, because qBittorrent
   fetches the file itself. The grab polls the category listing until that
   torrent appears, by info hash when the release has one and otherwise by
-  exact name. A torrent that never appears gets a delete by its known info
-  hash when it has one, so it does not stay in the category untracked.
+  exact name. A torrent that never appears gets its entry deleted by its
+  known info hash when it has one, so it does not stay in the category
+  untracked. The delete keeps its files.
 - The session cookie is kept between calls. A 403 on a call logs in again once
   and repeats the call; a second 403 is `Credentials`. An API key never logs in.
 
