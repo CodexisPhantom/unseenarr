@@ -18,6 +18,10 @@ RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
 ENV PATH=/root/.cargo/bin:$PATH
 RUN cargo install cargo-chef --version 0.1.78 --locked
 WORKDIR /src
+# The pinned compiler lives in rust-toolchain.toml, the same file CI uses.
+# With no argument, rustup toolchain install reads that file.
+COPY rust-toolchain.toml ./
+RUN rustup toolchain install
 
 # The recipe lists only the dependencies, so the layer below that builds
 # them stays cached until Cargo.toml or Cargo.lock change. No cache mount
@@ -40,7 +44,10 @@ RUN cargo build --release --locked -p api \
 
 # 3. Runtime.
 FROM ubuntu:26.04
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# The base image lags behind Ubuntu security updates. Upgrade at build time so
+# the Trivy gate in CI sees the patched packages.
+RUN apt-get update && apt-get upgrade -y --no-install-recommends \
+    && apt-get install -y --no-install-recommends \
         ca-certificates curl libssl3t64 libicu78 tzdata \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /unseenarr /usr/local/bin/unseenarr

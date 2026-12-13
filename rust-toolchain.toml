@@ -1,0 +1,7 @@
+# One pinned compiler for local builds, CI and Docker. Bump deliberately.
+# CI passes this channel to the toolchain action, which reads no file.
+# The minimum supported version is rust-version in Cargo.toml.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

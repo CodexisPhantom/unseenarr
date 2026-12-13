@@ -12,9 +12,9 @@ root layout). Tailwind CSS v4 through `@tailwindcss/vite`, configured in CSS
 Created with (2026-11-16: `sv` scaffolds SvelteKit 3, shadcn-svelte 1.8.1):
 
 ```
-pnpm dlx sv create web --template minimal --types ts --add tailwindcss="plugins:none" --install pnpm
+bun x sv create web --template minimal --types ts --add tailwindcss="plugins:none" --install bun
 cd web
-pnpm dlx shadcn-svelte@latest init --preset vega --base-color neutral --css src/routes/layout.css
+bun x shadcn-svelte@latest init --preset vega --base-color neutral --css src/routes/layout.css
 ```
 
 What SvelteKit 3 changes against older guides:

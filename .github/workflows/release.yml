@@ -22,6 +22,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      # Cosign keyless signing asks GitHub for an OIDC token.
+      id-token: write
     steps:
       - name: Check the Docker Hub secrets
         env:
@@ -68,6 +70,10 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          # SBOM and provenance attestations ride along with the image
+          # index. Both registries get the same digest and attestations.
+          sbom: true
+          provenance: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Check that both registries hold the same digest
@@ -83,3 +89,23 @@ jobs:
               exit 1
             fi
           done
+      # Scan the pushed digest. A fixable HIGH or CRITICAL stops the
+      # release before signing. The image is already pushed at this point,
+      # so a failed scan still needs a manual cleanup of the bad tags.
+      - name: Scan image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.GHCR_IMAGE }}@${{ steps.build.outputs.digest }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: "true"
+          exit-code: "1"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      # Keyless signing. The signature for a digest lives in the registry
+      # repository it was signed against, so sign both registries. The
+      # digest is the same in each.
+      - name: Sign image
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          cosign sign --yes "$GHCR_IMAGE@$DIGEST"
+          cosign sign --yes "$DOCKERHUB_IMAGE@$DIGEST"
