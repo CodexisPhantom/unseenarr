@@ -148,6 +148,8 @@ is implemented.
 12. The torrent reports fewer seeders than `search.minimum_seeders`
     (`too_few_seeders`, see [10-configuration.md](10-configuration.md)).
     Usenet releases and torrents with no seeder count skip this rule.
+13. The NZB is password protected (`password_protected`, see the Usenet
+    note below). Torrents and NZBs without the flag skip this rule.
 
 A rejected release is still listed in manual search, with its reasons.
 
@@ -250,6 +252,14 @@ same quality and score. Choices the doc left open:
     `retention_exceeded`; torrents and releases without a timestamp skip
     the retention check. The same two rules apply to TV releases as rules
     14 and 15 below.
+  - Password protected NZBs are rejected with code `password_protected`
+    (movie rule 13, TV rule 17). The Newznab `password` attribute is a
+    flag (0 or 1 in the recorded feeds), not the password itself, so
+    Unseenarr has no password to pass to SABnzbd. A protected release is
+    never sent to the client. It fails at search with its reason listed,
+    and the next best accepted release is grabbed instead of downloading
+    an NZB that cannot unpack and then taking the blocklist path.
+    Torrents and NZBs without the flag are not affected.
   - Scoring: protocol preference breaks ties right after revision and
     before indexer priority (for TV, right after the coverage step).
     Protocol health uses one shared badness scale (step 6 above) for
@@ -428,12 +438,14 @@ Replaces the list for movies when the target is an episode.
 16. The torrent reports fewer seeders than `search.minimum_seeders`
     (`too_few_seeders`). Usenet releases and torrents with no seeder count
     skip this rule.
+17. The NZB is password protected (the movie rule 13). A protected
+    season pack is rejected as a whole.
 
 A rejected release is still listed in manual search, with its reasons. A
 hand grab may override rules 3 and 4 (a multi-season pack, a pack that covers
 unwanted episodes); it never overrides rule 5, because two active downloads
 of one profile cannot cover the same episode. It does not override rule 16
-either.
+either, or rule 17, because Unseenarr has no password to give SABnzbd.
 
 ### Season search
 

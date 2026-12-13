@@ -173,6 +173,18 @@ the import fails with a clear error instead of overwriting. The default file
 template contains `{Quality Full}`, which keeps a 1080p and a 2160p file
 apart.
 
+That failure is for a target that belongs to something else. Running the
+import again is idempotent. A file already recorded for the same profile at
+the target path, an unmanaged file recorded at that path by an earlier
+attempt of this download, and an unrecorded target that is the same file as
+the source (same inode for a hardlink, same size and first bytes for a copy)
+all count as placed. The rerun makes no second file and no duplicate row.
+For a Usenet (move) import the source file is gone once placed, so the
+recorded file of this profile at the target path is what counts on a rerun
+after a crash. A target recorded for another profile, and an unrecorded
+target that is a different file, still fail the import instead of being
+overwritten.
+
 ### Sidecar subtitles
 
 The name rule below is the one for subtitles that Unseenarr downloads (M10) as
@@ -372,7 +384,13 @@ The download is `Imported` when every file was imported or skipped, and
 `ImportFailed` when a file failed (see
 [06-state-machines.md](06-state-machines.md)). The manual retry imports the
 files that are not in the library yet. For Usenet (M9) every file is moved,
-not linked.
+not linked. A move takes the imported files out of the pack folder, so a
+rerun after a crash finds none of them there. Files this download recorded
+for every covered episode, still at their target paths, count as imported
+for the whole pack. A rerun with only some episodes recorded imports the
+files still in the pack folder and keeps the recorded ones. Step 5 applies
+throughout: an existing target for other episodes, or for another profile,
+fails that file instead of overwriting it.
 
 ### Adopting a Sonarr library
 

@@ -59,7 +59,7 @@ stateDiagram-v2
   Removed --> [*]
 ```
 
-A SABnzbd job in a post-processing status (`Repairing`, `Extracting`, `Verifying`, `Unpacking`, `Moving`, …) is still `Downloading`, not a lost item.
+A SABnzbd job in a post-processing status (`Repairing`, `Extracting`, `Verifying`, `Unpacking`, `Moving`, and the same phase under the names `QuickCheck`, `Running` and `Postprocessing`) is still `Downloading`, not a lost item and not completed. SABnzbd leaves the percentage at 100 during these phases, so the stall clock does not run while the client reports one of them. A job that reaches the SABnzbd history as `Completed` completes the download, and a job recorded as `Failed` fails it with the SABnzbd failure message.
 
 Torrents import by hardlink, or by copy across filesystems, so they keep seeding. Usenet (SABnzbd) imports by move: the client's copy is removed once the library file is in place.
 
@@ -72,7 +72,7 @@ A failed Usenet item is blocklisted and the movie is searched again, so the next
 | Download client unreachable | Keep state, retry on next poll, mark client unhealthy after 3 misses | No |
 | Item missing from client (lost) | `Failed` after 2 consecutive polls (1 at startup reconcile) | Yes |
 | Client error (torrent `error`/`missingFiles`, SABnzbd job `Failed`) | `Failed` | Yes |
-| Stalled (no progress) | `Failed` after `downloads.stalled_timeout_minutes` without progress, default 360 (6 hours); 0 turns it off. Time while paused or while the client is unreachable does not count. | Yes |
+| Stalled (no progress) | `Failed` after `downloads.stalled_timeout_minutes` without progress, default 360 (6 hours); 0 turns it off. Time while paused, while the client is unreachable, or while SABnzbd reports post-processing does not count. | Yes |
 | Import error (path missing, no match, disk full) | `ImportFailed`, no automatic retry, manual retry in the queue | No |
 | Manual remove from the queue | `Removed` | Only when the remove request asks for it |
 | Indexer error during search | Skip that indexer, back off, do not fail the item | No |
@@ -104,7 +104,11 @@ On startup, before the scheduler runs:
 3. Reconcile: update state from the client; items missing from the client go
    to `Failed`.
 4. `Importing` at crash time: run the import again. Import is idempotent: a
-   hardlink that already exists with the same inode counts as success.
+   hardlink that already exists with the same inode counts as success. For
+   a Usenet (move) import the source file is gone after the move, so a
+   file this download already recorded for its profile at the target path
+   counts as placed instead. A target that belongs to another profile, or
+   to other episodes, still fails the import.
 
 Nothing is held only in memory. A search that was in progress is simply lost;
 the item is `Missing` again and the next run picks it up.
@@ -118,7 +122,11 @@ off, as in Radarr.
 - On: after the import succeeded and the client reports that seeding is
   finished (its ratio or time limit is reached and the torrent is stopped),
   Unseenarr removes the torrent and its data from the client. The library file
-  is a hardlink or a copy and is not affected.
+  is a hardlink or a copy and is not affected. The download poller runs this
+  check on every poll, including the startup reconcile, so an imported
+  torrent is removed on a later poll once its seeding limit is reached;
+  nothing runs at the moment of import itself. SABnzbd clients have no
+  seeding, so the option is always stored off for them.
 - A failed download is removed from the client when it is blocklisted,
   whatever the option says.
 
@@ -182,7 +190,11 @@ The restart steps above apply to every download. For a pack, an `Importing`
 download is imported again file by file. A file that is already in the library
 at the target path, with the same inode, counts as imported, so the rerun
 creates no duplicate row in `episode_files`. The targets come from
-`download_episodes`, not from a new decision.
+`download_episodes`, not from a new decision. For a SABnzbd pack every file
+was moved out of the pack folder, so a rerun finds only the files it skipped,
+or none at all. A file this download already recorded for every covered
+episode, still at its target path, then counts as imported for the whole
+pack and the rerun completes the download without recording a second file.
 
 ### Removal from the download client
 
