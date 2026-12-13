@@ -47,6 +47,12 @@ const PASSWORD_MIN_LENGTH: usize = 10;
 /// signing key and the integration secret key from too little material.
 pub const SECRET_MIN_LENGTH: usize = 32;
 
+/// Fewest different characters in an accepted root secret. Length alone
+/// passes a repeated value such as 32 copies of one character. That value
+/// holds almost no entropy, so the count of different characters has its
+/// own floor. A random 64 character hex value clears it.
+pub const SECRET_MIN_DISTINCT: usize = 10;
+
 /// Admission rules that the library asks at request time.
 ///
 /// The state is in memory: the callbacks run inside the auth transaction,
@@ -323,14 +329,23 @@ fn passkey_relying_party(base_url: Option<&str>) -> (String, Option<String>) {
     (rp_id, Some(url.origin().ascii_serialization()))
 }
 
-/// Refuses a root secret shorter than [`SECRET_MIN_LENGTH`] characters.
-fn check_secret_length(secret: &str) -> io::Result<()> {
+/// Refuses a root secret shorter than [`SECRET_MIN_LENGTH`] characters,
+/// or one with fewer than [`SECRET_MIN_DISTINCT`] different characters.
+fn check_secret(secret: &str) -> io::Result<()> {
     if secret.chars().count() < SECRET_MIN_LENGTH {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "the root secret must be at least {SECRET_MIN_LENGTH} characters long; \\
-                 set a longer UNSEENARR_SECRET or replace the secret file"
+                "the root secret must be at least {SECRET_MIN_LENGTH} characters long. Set a longer UNSEENARR_SECRET or replace the secret file with a random value."
+            ),
+        ));
+    }
+    let distinct = secret.chars().collect::<HashSet<_>>().len();
+    if distinct < SECRET_MIN_DISTINCT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "the root secret must contain at least {SECRET_MIN_DISTINCT} different characters. Set a random UNSEENARR_SECRET of at least {SECRET_MIN_LENGTH} characters or replace the secret file with a random value."
             ),
         ));
     }
@@ -339,18 +354,19 @@ fn check_secret_length(secret: &str) -> io::Result<()> {
 
 /// The root secret: `UNSEENARR_SECRET` when set, else the file `secret` in the
 /// data directory, created with a random value on first run. A value from
-/// either source must hold at least [`SECRET_MIN_LENGTH`] characters. The
-/// one exception is an empty environment value, which counts as unset.
+/// either source must hold at least [`SECRET_MIN_LENGTH`] characters and
+/// at least [`SECRET_MIN_DISTINCT`] different characters. The one exception
+/// is an empty environment value, which counts as unset.
 pub fn load_secret(env: Option<String>, data_dir: &Path) -> io::Result<String> {
     if let Some(secret) = env.filter(|secret| !secret.is_empty()) {
-        check_secret_length(&secret)?;
+        check_secret(&secret)?;
         return Ok(secret);
     }
     let path = data_dir.join("secret");
     match fs::read_to_string(&path) {
         Ok(secret) => {
             let secret = secret.trim().to_owned();
-            check_secret_length(&secret)?;
+            check_secret(&secret)?;
             Ok(secret)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -404,11 +420,14 @@ mod tests {
             let error = load_secret(Some(short.into()), dir.path()).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{short}");
             assert!(error.to_string().contains("32"), "{error}");
+            assert!(!error.to_string().contains('\\'), "{error}");
         }
         assert!(!dir.path().join("secret").exists());
-        // Exactly the minimum length passes.
-        let exact = "a".repeat(SECRET_MIN_LENGTH);
-        assert_eq!(load_secret(Some(exact.clone()), dir.path()).unwrap(), exact);
+        // Exactly the minimum length passes, with enough different
+        // characters to clear the distinct floor too.
+        let exact = "3f9a1c7e05b84d2a6c9e17f04b8d53a6";
+        assert_eq!(exact.chars().count(), SECRET_MIN_LENGTH);
+        assert_eq!(load_secret(Some(exact.into()), dir.path()).unwrap(), exact);
     }
 
     #[test]
@@ -418,6 +437,38 @@ mod tests {
         let error = load_secret(None, dir.path()).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(error.to_string().contains("32"), "{error}");
+    }
+
+    #[test]
+    fn repeated_secret_from_the_environment_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        // Each value clears the length minimum. Each one uses too few
+        // different characters: one repeated character at the minimum
+        // length and past it, a repeated word, and nine characters in
+        // rotation.
+        let weak = [
+            "a".repeat(SECRET_MIN_LENGTH),
+            "a".repeat(64),
+            "password".repeat(4),
+            "a9Kmz2QLpa9Kmz2QLpa9Kmz2QLpa9Kmz".to_owned(),
+        ];
+        for value in &weak {
+            assert!(value.chars().count() >= SECRET_MIN_LENGTH, "{value}");
+            let error = load_secret(Some(value.clone()), dir.path()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{value}");
+            assert!(error.to_string().contains("different"), "{error}");
+            assert!(error.to_string().contains("10"), "{error}");
+        }
+        assert!(!dir.path().join("secret").exists());
+    }
+
+    #[test]
+    fn repeated_secret_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("secret"), "a".repeat(40)).unwrap();
+        let error = load_secret(None, dir.path()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("different"), "{error}");
     }
 
     #[test]
