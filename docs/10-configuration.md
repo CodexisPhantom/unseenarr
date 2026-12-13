@@ -78,6 +78,8 @@ Settings. A missing row means the default below.
 | `search.minimum_seeders` | `1`; `0` turns the check off. A torrent that reports fewer seeders is rejected with `too_few_seeders`. Usenet releases and torrents with no seeder count skip the check | `settings:manage` |
 | `search.missing_run_limit` | `10` | `settings:manage` |
 | `search.missing_search_delay_ms` | `1000`; pause between two searches of a run | `settings:manage` |
+| `scoring.protocol_preference` | `none`; a quality profile with no preference of its own inherits it (`prefer_usenet`, `prefer_torrent`, `only_usenet`, `only_torrent` reject or prefer by protocol) | `settings:manage` |
+| `scoring.retention_days` | `0`; `0` sets no limit. Above zero, Usenet releases older than this many days are rejected in scoring. The smaller positive limit of this setting and the retention an indexer advertises in its Newznab caps applies | `settings:manage` |
 | `downloads.stalled_timeout_minutes` | `360`; `0` is off | `settings:manage` |
 | `tasks.rss_sync_interval_minutes` | `30` | `settings:manage` |
 | `tasks.missing_search_interval_hours` | `24` | `settings:manage` |

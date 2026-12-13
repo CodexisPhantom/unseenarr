@@ -5102,8 +5102,8 @@
             }
           }
         },
-        "x-permission": "authenticated",
-        "x-owner-only": true
+        "x-owner-only": true,
+        "x-permission": "authenticated"
       }
     },
     "/api/v1/permissions": {
@@ -7540,6 +7540,98 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/RetentionSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The environment sets this setting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A value is out of range",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      }
+    },
+    "/api/v1/settings/scoring": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "The global scoring settings.",
+        "operationId": "get_scoring_settings",
+        "responses": {
+          "200": {
+            "description": "The settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScoringSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:read"
+      },
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Changes the global scoring settings.",
+        "operationId": "update_scoring_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScoringPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The settings after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScoringSettings"
                 }
               }
             }
@@ -12772,6 +12864,13 @@
           "name": {
             "type": "string"
           },
+          "protocolPreference": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Protocol preference of the new profile. Absent inherits the global\n`scoring.protocol_preference` setting."
+          },
           "upgradeAllowed": {
             "type": "boolean"
           }
@@ -13559,6 +13658,13 @@
           "name": {
             "type": "string"
           },
+          "protocolPreference": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Protocol preference of this profile, or absent to inherit the global\n`scoring.protocol_preference` setting."
+          },
           "updatedAt": {
             "type": "string"
           },
@@ -13629,6 +13735,13 @@
               "string",
               "null"
             ]
+          },
+          "protocolPreference": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Protocol preference of this profile. Absent keeps the stored value;\n`null` clears it back to inheriting the global setting."
           },
           "upgradeAllowed": {
             "type": [
@@ -14603,6 +14716,52 @@
           },
           "trashId": {
             "type": "string"
+          }
+        }
+      },
+      "ScoringPatch": {
+        "type": "object",
+        "description": "A field that is absent keeps the stored value.",
+        "properties": {
+          "protocolPreference": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retentionDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          }
+        }
+      },
+      "ScoringSettings": {
+        "type": "object",
+        "description": "The global scoring settings.",
+        "required": [
+          "protocolPreference",
+          "retentionDays",
+          "overridden"
+        ],
+        "properties": {
+          "overridden": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Fields set by an environment variable (`UNSEENARR_SETTING_...`). They\nare read-only: a change is refused with 409 `setting_overridden`."
+          },
+          "protocolPreference": {
+            "type": "string",
+            "description": "Protocol preference inherited by profiles that set none."
+          },
+          "retentionDays": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Configured Usenet retention limit in days. Zero sets no limit."
           }
         }
       },

@@ -1835,6 +1835,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/settings/scoring": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The global scoring settings. */
+        get: operations["get_scoring_settings"];
+        /** Changes the global scoring settings. */
+        put: operations["update_scoring_settings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/settings/subtitles": {
         parameters: {
             query?: never;
@@ -3405,6 +3423,11 @@ export interface components {
             /** Format: int32 */
             minUpgradeFormatScore?: number;
             name: string;
+            /**
+             * @description Protocol preference of the new profile. Absent inherits the global
+             *     `scoring.protocol_preference` setting.
+             */
+            protocolPreference?: string | null;
             upgradeAllowed?: boolean;
         };
         NewRole: {
@@ -3685,6 +3708,11 @@ export interface components {
             /** Format: int32 */
             minUpgradeFormatScore: number;
             name: string;
+            /**
+             * @description Protocol preference of this profile, or absent to inherit the global
+             *     `scoring.protocol_preference` setting.
+             */
+            protocolPreference?: string | null;
             updatedAt: string;
             /** @description A better release replaces an existing file until the cutoff. */
             upgradeAllowed: boolean;
@@ -3703,6 +3731,11 @@ export interface components {
             /** Format: int32 */
             minUpgradeFormatScore?: number | null;
             name?: string | null;
+            /**
+             * @description Protocol preference of this profile. Absent keeps the stored value;
+             *     `null` clears it back to inheriting the global setting.
+             */
+            protocolPreference?: string | null;
             upgradeAllowed?: boolean | null;
         };
         QueueItem: {
@@ -4104,6 +4137,27 @@ export interface components {
              */
             oldScore?: number | null;
             trashId: string;
+        };
+        /** @description A field that is absent keeps the stored value. */
+        ScoringPatch: {
+            protocolPreference?: string | null;
+            /** Format: int64 */
+            retentionDays?: number | null;
+        };
+        /** @description The global scoring settings. */
+        ScoringSettings: {
+            /**
+             * @description Fields set by an environment variable (`UNSEENARR_SETTING_...`). They
+             *     are read-only: a change is refused with 409 `setting_overridden`.
+             */
+            overridden: string[];
+            /** @description Protocol preference inherited by profiles that set none. */
+            protocolPreference: string;
+            /**
+             * Format: int64
+             * @description Configured Usenet retention limit in days. Zero sets no limit.
+             */
+            retentionDays: number;
         };
         /** @description What one search did. */
         SearchSummary: {
@@ -10584,6 +10638,86 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RetentionSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The environment sets this setting */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A value is out of range */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_scoring_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScoringSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_scoring_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScoringPatch"];
+            };
+        };
+        responses: {
+            /** @description The settings after the change */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScoringSettings"];
                 };
             };
             /** @description Permission denied */
