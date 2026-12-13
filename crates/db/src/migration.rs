@@ -1664,17 +1664,21 @@ FROM shows s
 CROSS JOIN quality_profiles p
 WHERE p.media_kind = 'show' AND p.name = 'Any';
 
+-- A Trash Guide id is unique within one media kind, so the movie and
+-- show guides may carry the same id. Rows with no trash id still repeat:
+-- SQLite treats nulls as distinct in a unique constraint.
 CREATE TABLE custom_formats_new (
     id integer PRIMARY KEY AUTOINCREMENT,
     name text NOT NULL,
     media_kind text NOT NULL DEFAULT 'movie' CHECK (media_kind IN ('movie', 'show')),
     include_when_renaming boolean NOT NULL DEFAULT FALSE,
     specifications json NOT NULL,
-    trash_id text UNIQUE,
+    trash_id text,
     trash_synced boolean NOT NULL DEFAULT FALSE,
     created_at text NOT NULL,
     updated_at text NOT NULL,
-    UNIQUE (media_kind, name)
+    UNIQUE (media_kind, name),
+    UNIQUE (media_kind, trash_id)
 );
 INSERT INTO custom_formats_new (id, name, media_kind, include_when_renaming, specifications, trash_id, trash_synced, created_at, updated_at)
 SELECT id, name, 'movie', include_when_renaming, specifications, trash_id, trash_synced, created_at, updated_at FROM custom_formats;

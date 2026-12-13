@@ -637,6 +637,32 @@ mod tests {
                 .is_err()
         );
 
+        // The trash id above is taken for movies. A show format may carry
+        // the same id, once.
+        exec(
+            "INSERT INTO custom_formats (name, media_kind, specifications, trash_id, created_at, updated_at) \
+             VALUES ('CF4', 'show', '[]', 't1', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+        )
+        .await
+        .unwrap();
+        assert!(
+            exec(
+                "INSERT INTO custom_formats (name, media_kind, specifications, trash_id, created_at, updated_at) \
+                 VALUES ('CF5', 'show', '[]', 't1', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            )
+            .await
+            .is_err()
+        );
+        // Rows with no trash id repeat in either kind.
+        for (name, kind) in [("CF6", "show"), ("CF7", "show"), ("CF8", "movie")] {
+            exec(&format!(
+                "INSERT INTO custom_formats (name, media_kind, specifications, created_at, updated_at) \
+                 VALUES ('{name}', '{kind}', '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            ))
+            .await
+            .unwrap();
+        }
+
         let profile = crate::profiles::create(
             &db,
             crate::profiles::Values {
@@ -703,6 +729,68 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(left.try_get::<i64>("", "n").unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn migrates_movie_custom_formats_with_trash_ids_into_m0031() {
+        // A database as m0030 left it, holding movie custom formats: one
+        // with a Trash Guide id and one without.
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        migration::Migrator::up(&db, Some(30)).await.unwrap();
+        let backend = db.get_database_backend();
+        db.execute_raw(Statement::from_string(
+            backend,
+            "INSERT INTO custom_formats (name, specifications, trash_id, created_at, updated_at) \
+             VALUES ('Existing', '[]', 't-keep', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'); \
+             INSERT INTO custom_formats (name, specifications, created_at, updated_at) \
+             VALUES ('Plain', '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+        ))
+        .await
+        .unwrap();
+        db.close().await.unwrap();
+
+        let db = connect(dir.path()).await.unwrap();
+        let backend = db.get_database_backend();
+        let one = |sql: &str| db.query_one_raw(Statement::from_string(backend, sql.to_owned()));
+        let existing = one(
+            "SELECT media_kind AS k, trash_id AS t FROM custom_formats WHERE name = 'Existing'",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(existing.try_get::<String>("", "k").unwrap(), "movie");
+        assert_eq!(
+            existing
+                .try_get::<Option<String>>("", "t")
+                .unwrap()
+                .as_deref(),
+            Some("t-keep")
+        );
+
+        let exec = |sql: &str| db.execute_raw(Statement::from_string(backend, sql.to_owned()));
+        // The id is still taken for movies and free for shows.
+        assert!(
+            exec(
+                "INSERT INTO custom_formats (name, specifications, trash_id, created_at, updated_at) \
+                 VALUES ('Movie copy', '[]', 't-keep', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            )
+            .await
+            .is_err()
+        );
+        exec(
+            "INSERT INTO custom_formats (name, media_kind, specifications, trash_id, created_at, updated_at) \
+             VALUES ('Show copy', 'show', '[]', 't-keep', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+        )
+        .await
+        .unwrap();
+        // Null trash ids still repeat.
+        exec(
+            "INSERT INTO custom_formats (name, specifications, created_at, updated_at) \
+             VALUES ('Another plain', '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

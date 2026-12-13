@@ -244,4 +244,48 @@ mod tests {
             Err(CustomFormatError::NotFound)
         ));
     }
+
+    #[tokio::test]
+    async fn same_trash_id_may_exist_once_per_media_kind() {
+        let (db, _dir) = temp_db().await;
+        let mut movie = sample("Movie HDR");
+        movie.trash_id = Some("t-shared".into());
+        create(&db, movie).await.unwrap();
+
+        let mut show = sample("Show HDR");
+        show.media_kind = crate::profiles::SHOW.into();
+        show.trash_id = Some("t-shared".into());
+        let show_created = create(&db, show).await.unwrap();
+
+        let found = find_by_trash_id_for_kind(&db, crate::profiles::SHOW, "t-shared")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.id, show_created.id);
+    }
+
+    #[tokio::test]
+    async fn duplicate_trash_id_within_one_media_kind_is_rejected() {
+        let (db, _dir) = temp_db().await;
+        let mut first = sample("First");
+        first.trash_id = Some("t1".into());
+        create(&db, first).await.unwrap();
+
+        let mut second = sample("Second");
+        second.trash_id = Some("t1".into());
+        assert!(matches!(
+            create(&db, second).await,
+            Err(CustomFormatError::NameTaken)
+        ));
+    }
+
+    #[tokio::test]
+    async fn null_trash_ids_may_repeat_within_one_kind() {
+        let (db, _dir) = temp_db().await;
+        create(&db, sample("One")).await.unwrap();
+        create(&db, sample("Two")).await.unwrap();
+        let mut show = sample("Three");
+        show.media_kind = crate::profiles::SHOW.into();
+        create(&db, show).await.unwrap();
+    }
 }
