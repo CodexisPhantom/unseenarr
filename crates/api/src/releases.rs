@@ -39,6 +39,31 @@ use crate::proxy::indexer_client;
 const TORZNAB: &str = "torznab";
 const NEWZNAB: &str = "newznab";
 
+/// Setting for the minimum reported seeders of a torrent
+/// (`docs/10-configuration.md`, `search.minimum_seeders`).
+pub const MINIMUM_SEEDERS_KEY: &str = "search.minimum_seeders";
+/// Default minimum seeders. `0` turns the check off.
+pub const DEFAULT_MINIMUM_SEEDERS: i64 = 1;
+
+/// Resolves `search.minimum_seeders`: the environment override
+/// (`UNSEENARR_SETTING_SEARCH_MINIMUM_SEEDERS`) wins, then the settings
+/// table, then the default. Negative values clamp to 0, which turns the
+/// check off.
+pub(crate) async fn minimum_seeders(state: &AppState) -> u32 {
+    let value = if let Some(raw) = state.settings_overrides.get(MINIMUM_SEEDERS_KEY)
+        && let Ok(value) = raw.expose().trim().parse::<i64>()
+    {
+        value
+    } else {
+        db::settings::get_i64(&state.db, MINIMUM_SEEDERS_KEY)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(DEFAULT_MINIMUM_SEEDERS)
+    };
+    u32::try_from(value.max(0)).unwrap_or(u32::MAX)
+}
+
 /// Query of `GET /api/v1/movies/{id}/releases`.
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -247,6 +272,8 @@ pub(crate) struct ScoringInput {
     pub existing: Option<scoring::Existing>,
     /// Release titles on the movie's blocklist.
     pub blocklisted: Vec<String>,
+    /// Minimum reported seeders for a torrent (`search.minimum_seeders`).
+    pub minimum_seeders: u32,
 }
 
 /// Resolves the movie profile (the given one, else the primary), its quality
@@ -350,6 +377,7 @@ pub(crate) async fn scoring_input(
         .into_iter()
         .map(|row| row.release_title_normalized)
         .collect();
+    let minimum_seeders = minimum_seeders(state).await;
 
     Ok(ScoringInput {
         movie_profile_id: selected_profile.id,
@@ -360,6 +388,7 @@ pub(crate) async fn scoring_input(
         size_limits,
         existing,
         blocklisted,
+        minimum_seeders,
     })
 }
 
@@ -629,6 +658,7 @@ pub(crate) async fn search_movie_profile(
         blocklisted: &scoring_input.blocklisted,
         protocol_preference: ProtocolPreference::None,
         retention_days: None,
+        minimum_seeders: scoring_input.minimum_seeders,
         now: Some(now),
     };
 

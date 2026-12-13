@@ -233,6 +233,9 @@ pub struct Context<'a> {
     /// Maximum age in days for Usenet releases (`None` or `Some(0)` means
     /// unlimited). Torrents ignore this limit.
     pub retention_days: Option<u32>,
+    /// Minimum reported seeders for a torrent (`0` turns the check off).
+    /// Usenet releases and torrents without a seeder count skip the check.
+    pub minimum_seeders: u32,
     /// Reference timestamp used to compute release age for Usenet retention
     /// and age scoring. `None` skips age-based rules.
     pub now: Option<DateTime<Utc>>,
@@ -277,6 +280,8 @@ pub enum Rejection {
     ProtocolNotAllowed,
     /// The Usenet release is older than the configured retention limit.
     RetentionExceeded,
+    /// The torrent reports fewer seeders than the configured minimum.
+    TooFewSeeders,
     /// The title or the year does not match the show (TV searches).
     WrongShow,
     /// The release name matches no episode of the show, or none of the
@@ -311,6 +316,7 @@ impl Rejection {
             Self::IndexerTags => "indexer_tags_mismatch",
             Self::ProtocolNotAllowed => "protocol_not_allowed",
             Self::RetentionExceeded => "retention_exceeded",
+            Self::TooFewSeeders => "too_few_seeders",
             Self::WrongShow => "wrong_show",
             Self::WrongEpisode => "wrong_episode",
             Self::MultiSeasonPack => "multi_season_pack",
@@ -337,6 +343,7 @@ impl Rejection {
             Self::IndexerTags => "Indexer tags do not match any tag on the movie",
             Self::ProtocolNotAllowed => "Protocol is not allowed by the protocol preference",
             Self::RetentionExceeded => "Release age exceeds the configured Usenet retention limit",
+            Self::TooFewSeeders => "Torrent has fewer seeders than the configured minimum",
             Self::WrongShow => "Title or year does not match the show",
             Self::WrongEpisode => "Release matches no episode of the show",
             Self::MultiSeasonPack => "A multi-season pack can only be grabbed by hand",
@@ -731,6 +738,9 @@ pub fn evaluate<'a>(ctx: &Context<'a>, candidate: Candidate<'a>) -> Decision<'a>
     {
         rejections.push(Rejection::RetentionExceeded);
     }
+    if too_few_seeders(release, ctx.minimum_seeders) {
+        rejections.push(Rejection::TooFewSeeders);
+    }
 
     let preferred_distance = limits
         .and_then(|limits| limits.preferred_bytes(ctx.movie.runtime_minutes))
@@ -754,6 +764,16 @@ pub fn evaluate<'a>(ctx: &Context<'a>, candidate: Candidate<'a>) -> Decision<'a>
         age_bucket,
         preferred_distance,
     }
+}
+
+/// Whether a torrent reports fewer seeders than the configured minimum.
+/// A minimum of 0 turns the check off. Usenet releases carry no seeder
+/// count, and a torrent without one cannot be shown to be below the
+/// minimum, so both skip the check.
+fn too_few_seeders(release: ReleaseRef<'_>, minimum: u32) -> bool {
+    minimum > 0
+        && release.protocol() == Protocol::Torrent
+        && release.seeders().is_some_and(|seeders| seeders < minimum)
 }
 
 /// Seeders on a log scale, so 40 and 45 seeders count as equal.
@@ -923,6 +943,10 @@ pub struct TvContext<'a> {
     /// episode and not-wanted rules (docs/07-release-scoring.md). Automatic
     /// searches (missing, RSS) never override.
     pub manual_override: bool,
+    /// Minimum reported seeders for a torrent (`0` turns the check off).
+    /// Usenet releases and torrents without a seeder count skip the check.
+    /// A hand grab does not override this rule.
+    pub minimum_seeders: u32,
     /// Reference date (`YYYY-MM-DD`) for the aired check.
     pub today: &'a str,
 }
@@ -1249,6 +1273,10 @@ pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecis
         }
     }
     // 13. Indexer tags: shows carry no tags yet, so the check does not apply.
+    // 14. Minimum seeders (torrents only; a hand grab does not override it).
+    if too_few_seeders(release, ctx.minimum_seeders) {
+        rejections.push(Rejection::TooFewSeeders);
+    }
 
     let preferred_distance = limits
         .and_then(|limits| limits.preferred_bytes(total_runtime.filter(|m| *m > 0)))
