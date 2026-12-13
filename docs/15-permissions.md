@@ -43,19 +43,16 @@ Fixed in code as a Rust enum in `crates/core`. Format `resource:action`.
 | `system:backup` | Create and download backups; restore |
 | `system:tasks` | See scheduled tasks and run them now |
 | `system:audit` | Read the audit log |
+| `requests:create` | Create a request for a movie or show, list and cancel own requests, use the requester lookup; scoped per library |
+| `requests:approve` | See the approver inbox for a library, approve (which fulfils through the normal add), deny and retry fulfilment; scoped per library |
 
 Every user manages their own API keys without a permission.
 
-## Request flow (design, ADR 0013)
+## Request flow (ADR 0013)
 
-Decided in the request design (#139, ADR 0013); the permissions join the
-catalog above with their implementation (#395), so this section is not part of
-the catalog yet:
-
-| Planned permission | Meaning |
-|---|---|
-| `requests:create` | Create a request for a movie or show, list and cancel own requests, use the requester lookup; scoped per library |
-| `requests:approve` | See the approver inbox for a library, approve (which fulfils through the normal add), deny and retry fulfilment; scoped per library |
+Decided in the request design (#139, ADR 0013). The two permissions above
+joined the catalog with #395. The endpoints come in #396 and the pages in
+#397.
 
 Rules that come with them:
 
@@ -94,7 +91,7 @@ Rules that come with them:
 | Template | Permissions |
 |---|---|
 | Admin | Every permission in the catalog at the time the role is created, listed explicitly. Does not gain future permissions; the Owner-only rules still apply |
-| Member | `library:read`, `library:add`, `search:run`, `queue:read` |
+| Member | `library:read`, `search:run`, `queue:read`, `requests:create` |
 | Read-only | `library:read`, `queue:read` |
 
 ## Direct grants
@@ -229,8 +226,8 @@ Access is scoped per library, not per root folder or per movie.
 - Scoping: per library, after V1.
 - Direct per-user grants: yes, in V1.
 - Ownership transfer: yes, in V1.
-- Audit log: yes, in V1, with the permission `system:audit` (25 permissions
-  in total).
+- Audit log: yes, in V1, with the permission `system:audit` (27 permissions
+  in total since #395).
 - Request and approval flow: wanted, after V1. Seerr covers it until then. The
   design is ADR 0013 (#139, 2026-12-10): new permissions `requests:create` and
   `requests:approve`, per-library limits and expiry, compat API stays a

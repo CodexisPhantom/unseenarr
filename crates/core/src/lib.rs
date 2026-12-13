@@ -13,6 +13,7 @@ pub mod profile;
 pub mod qbittorrent;
 pub mod quality;
 pub mod release;
+pub mod request;
 pub mod root_folder;
 pub mod sabnzbd;
 pub mod scoring;
