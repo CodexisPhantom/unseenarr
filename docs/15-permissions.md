@@ -60,7 +60,7 @@ Rules that come with them:
   the requester (the Owner may approve their own request), and fulfilment
   additionally needs the approver's `library:add` in that library at that
   moment. Nobody gains `library:add` from approving.
-- The Member template pre-fills `requests:create` instead of `library:add`
+- The Member template keeps `library:add` and gains `requests:create`
   for new roles. Existing roles and grants do not change.
 - Escalation and library scoping follow the existing rules with no additions:
   an editor can only grant `requests:*` they hold for the target libraries.
@@ -91,7 +91,7 @@ Rules that come with them:
 | Template | Permissions |
 |---|---|
 | Admin | Every permission in the catalog at the time the role is created, listed explicitly. Does not gain future permissions; the Owner-only rules still apply |
-| Member | `library:read`, `search:run`, `queue:read`, `requests:create` |
+| Member | `library:read`, `library:add`, `search:run`, `queue:read`, `requests:create` |
 | Read-only | `library:read`, `queue:read` |
 
 ## Direct grants
