@@ -774,3 +774,76 @@ async fn a_sabnzbd_pack_rerun_after_the_move_records_no_second_files() {
         .unwrap();
     assert_eq!(stored.state, "imported");
 }
+
+#[tokio::test]
+async fn a_sabnzbd_pack_rerun_with_an_invalid_source_path_fails() {
+    let (state, _dir) = direct_state().await;
+    let library = tempfile::tempdir().unwrap();
+    let downloads_dir = tempfile::tempdir().unwrap();
+    let (show_id, _episode_ids, download_id) =
+        sab_pack_download(&state, &library, &downloads_dir, false).await;
+
+    let summary = api::importer::run_pending(&state).await;
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 1,
+            failed: 0
+        }
+    );
+    let before: Vec<i32> = db::shows::files_of(&state.db, show_id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|file| file.id)
+        .collect();
+    assert_eq!(before.len(), 3);
+
+    // The recorded files match this download, but the rerun source scan
+    // fails for a reason a move does not explain. A present file that is
+    // not an episode video is not a moved pack, so the rerun must fail
+    // instead of finishing from the records.
+    let not_video = downloads_dir.path().join("notes.txt");
+    std::fs::write(&not_video, "notes").unwrap();
+    let stored = downloads::Entity::find_by_id(download_id)
+        .one(&state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut active: downloads::ActiveModel = stored.into();
+    active.state = Set("importing".into());
+    active.update(&state.db).await.unwrap();
+    db::downloads::set_content_path(&state.db, download_id, &not_video.to_string_lossy())
+        .await
+        .unwrap();
+
+    let summary = api::importer::run_pending(&state).await;
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 0,
+            failed: 1
+        }
+    );
+    let after: Vec<i32> = db::shows::files_of(&state.db, show_id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|file| file.id)
+        .collect();
+    assert_eq!(after, before, "the failed rerun records no second files");
+    let stored = db::downloads::find(&state.db, download_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, "importFailed");
+    assert!(
+        stored
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("not an episode video file"),
+        "{:?}",
+        stored.error
+    );
+}
