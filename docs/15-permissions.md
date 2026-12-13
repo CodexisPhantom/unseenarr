@@ -186,6 +186,8 @@ The generated OpenAPI document is authoritative. This table is the plan.
 | `GET /logs` | `system:logs` |
 | `GET/POST /backups`, `GET/DELETE /backups/{id}`, `POST /backups/{id}/restore` | `system:backup` |
 | `GET/PUT /settings/backup` | `settings:read` / `settings:manage` |
+| `GET/PUT /settings/logs` | `settings:read` / `settings:manage` |
+| `GET/PUT /settings/retention` | `settings:read` / `settings:manage` |
 | `/radarr/api/v3/*` | see [14-compatibility.md](14-compatibility.md) |
 | `POST /requests`, `GET /requests/lookup`, `POST /requests/{id}/cancel`, `GET /me/requests` | `requests:create` (planned, ADR 0013) |
 | `GET /requests`, `POST /requests/{id}/approve`, `/deny`, `/retry-fulfilment` | `requests:approve` (planned, ADR 0013) |

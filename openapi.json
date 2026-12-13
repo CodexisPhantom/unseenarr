@@ -5102,8 +5102,8 @@
             }
           }
         },
-        "x-permission": "authenticated",
-        "x-owner-only": true
+        "x-owner-only": true,
+        "x-permission": "authenticated"
       }
     },
     "/api/v1/permissions": {
@@ -6619,6 +6619,98 @@
         "x-permission": "settings:manage"
       }
     },
+    "/api/v1/settings/logs": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "The log retention setting.",
+        "operationId": "get_log_settings",
+        "responses": {
+          "200": {
+            "description": "The settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:read"
+      },
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Changes the log retention setting, then prunes with the new window\nright away.",
+        "operationId": "update_log_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LogSettingsPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The settings after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The environment sets this setting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A value is out of range",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      }
+    },
     "/api/v1/settings/naming": {
       "get": {
         "tags": [
@@ -7278,6 +7370,98 @@
           },
           "422": {
             "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      }
+    },
+    "/api/v1/settings/retention": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "The retention settings for audit log and history rows.",
+        "operationId": "get_retention_settings",
+        "responses": {
+          "200": {
+            "description": "The settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetentionSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:read"
+      },
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Changes the retention settings for audit log and history rows, then\nprunes with the new windows right away.",
+        "operationId": "update_retention_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetentionPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The settings after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetentionSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The environment sets this setting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A value is out of range",
             "content": {
               "application/json": {
                 "schema": {
@@ -11162,6 +11346,42 @@
           }
         }
       },
+      "LogSettings": {
+        "type": "object",
+        "description": "The log retention setting.",
+        "required": [
+          "retentionDays",
+          "overridden"
+        ],
+        "properties": {
+          "overridden": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Fields set by an environment variable (`UNSEENARR_SETTING_...`). They are\nread-only: a change is refused with 409 `setting_overridden`."
+          },
+          "retentionDays": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many daily log files are kept, today included.",
+            "minimum": 0
+          }
+        }
+      },
+      "LogSettingsPatch": {
+        "type": "object",
+        "description": "A field that is absent keeps the stored value.",
+        "properties": {
+          "retentionDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          }
+        }
+      },
       "LogsResponse": {
         "type": "object",
         "description": "Response body of `GET /api/v1/logs`.",
@@ -13611,6 +13831,54 @@
             "format": "int32",
             "description": "Movies left untouched because their folder could not be read.",
             "minimum": 0
+          }
+        }
+      },
+      "RetentionPatch": {
+        "type": "object",
+        "description": "A field that is absent keeps the stored value.",
+        "properties": {
+          "auditLogRetentionDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "historyRetentionDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          }
+        }
+      },
+      "RetentionSettings": {
+        "type": "object",
+        "description": "The retention settings for audit log and history rows.",
+        "required": [
+          "auditLogRetentionDays",
+          "historyRetentionDays",
+          "overridden"
+        ],
+        "properties": {
+          "auditLogRetentionDays": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Days audit log rows are kept. Zero keeps them all."
+          },
+          "historyRetentionDays": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Days history rows are kept. Zero keeps them all."
+          },
+          "overridden": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Fields set by an environment variable (`UNSEENARR_SETTING_...`). They are\nread-only: a change is refused with 409 `setting_overridden`."
           }
         }
       },

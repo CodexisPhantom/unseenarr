@@ -241,7 +241,12 @@ the email that was tried and no user. The address is the peer of the
 connection, or, when that peer is in `UNSEENARR_TRUSTED_PROXIES`, the
 rightmost untrusted entry of its `X-Forwarded-For` header (the same
 resolution the sign-in rate limiter above uses). Nothing in the app
-updates or deletes a row; retention is still open (docs/04).
+updates a row. Rows are deleted only by retention pruning.
+`audit_log.retention_days` defaults to `0`, which keeps every row. A
+value above zero deletes rows older than that many days, once a day in
+the `audit_log.prune` task and at once when the setting changes. The
+audit row for a setting change is written after that prune, so a change
+never deletes its own record.
 
 Note: the compat API accepts `?apikey=` because Seerr sends it that way. Keys
 in URLs can end up in proxy logs. Document this for users.
@@ -288,10 +293,11 @@ The secret file decrypts them. Treat a backup that holds both as sensitive. See 
 
 ## Open questions
 
-- Audit log retention. Kept open on purpose: the audit log issue (#116)
-  decides it; pruning needs no schema change.
-
 Answered (2026-11-16):
+
+- Audit log retention (issue #372): `audit_log.retention_days` defaults
+  to `0` and keeps every row. A value above zero prunes older rows daily
+  and on change. See [10-configuration.md](10-configuration.md).
 
 - Rotation of `UNSEENARR_SECRET`: no rotation command in V1. A changed or lost
   secret means the integration secrets are entered again, and the UI shows

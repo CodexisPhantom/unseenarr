@@ -44,6 +44,7 @@ mod radarr_movies;
 mod radarr_recyclarr;
 mod recycle_bin;
 mod releases;
+pub mod retention;
 mod roles;
 mod root_folders;
 pub mod rss;
@@ -716,6 +717,13 @@ pub fn routes() -> ApiRouter {
         .require(
             Permission::SettingsManage,
             routes!(backups::update_settings),
+        )
+        .require(Permission::SettingsRead, routes!(logs::get_settings))
+        .require(Permission::SettingsManage, routes!(logs::update_settings))
+        .require(Permission::SettingsRead, routes!(retention::get_settings))
+        .require(
+            Permission::SettingsManage,
+            routes!(retention::update_settings),
         )
         .require(
             Permission::SettingsRead,

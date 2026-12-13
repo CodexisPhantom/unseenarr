@@ -1,5 +1,7 @@
-//! The audit log: append-only (docs/11-security.md, "Audit log"). This module
-//! only inserts and reads; nothing updates or deletes a row.
+//! The audit log: append-only except for retention pruning
+//! (docs/11-security.md, "Audit log"). Nothing updates a row. The daily
+//! retention task deletes rows older than `audit_log.retention_days` when
+//! that setting is above zero.
 
 use sea_orm::prelude::Json;
 use sea_orm::{
@@ -79,6 +81,18 @@ impl Filter {
     }
 }
 
+/// Deletes rows created before `cutoff`, in the stored timestamp format
+/// (`crate::now`). Returns the number of rows deleted. This is the one
+/// place a row is deleted: the retention task calls it, and only when
+/// `audit_log.retention_days` is above zero.
+pub async fn prune_older_than(db: &DatabaseConnection, cutoff: &str) -> Result<u64, DbErr> {
+    let result = audit_log::Entity::delete_many()
+        .filter(audit_log::Column::CreatedAt.lt(cutoff))
+        .exec(db)
+        .await?;
+    Ok(result.rows_affected)
+}
+
 /// One page of the matching rows, newest first, and the number of matches.
 /// `page` starts at 1.
 pub async fn list(
@@ -153,6 +167,38 @@ mod tests {
         // Pages of two: the second holds the oldest row.
         let (second, total) = list(&db, &Filter::default(), 2, 2).await.unwrap();
         assert_eq!((second.len(), total), (1, 3));
+    }
+
+    #[tokio::test]
+    async fn prune_deletes_only_rows_before_the_cutoff() {
+        use sea_orm::{ActiveModelTrait, Set};
+
+        let (db, _dir) = temp_db().await;
+        for (stamp, action) in [
+            ("2026-01-01T00:00:00.000Z", "old"),
+            ("2026-06-01T00:00:00.000Z", "at_cutoff"),
+            ("2026-12-01T00:00:00.000Z", "fresh"),
+        ] {
+            audit_log::ActiveModel {
+                created_at: Set(stamp.into()),
+                actor_name: Set("tester".into()),
+                action: Set(action.into()),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+        }
+
+        let removed = prune_older_than(&db, "2026-06-01T00:00:00.000Z")
+            .await
+            .unwrap();
+        assert_eq!(removed, 1);
+
+        let (rows, total) = list(&db, &Filter::default(), 1, 50).await.unwrap();
+        assert_eq!(total, 2);
+        let actions: Vec<&str> = rows.iter().map(|row| row.action.as_str()).collect();
+        assert_eq!(actions, ["fresh", "at_cutoff"]);
     }
 
     #[tokio::test]
