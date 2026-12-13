@@ -5,7 +5,10 @@ done.
 
 ## Requirements
 
-- Rust stable (edition 2024), `just`, [`cargo-nextest`](https://nexte.st)
+- Rust 1.100.1 (edition 2024). The version is pinned in `rust-toolchain.toml`
+  at the repository root, so rustup installs it on the first `cargo` command.
+  `rust-version` in `Cargo.toml` states the same version as the minimum.
+  `just`, [`cargo-nextest`](https://nexte.st)
 - Bun
 - OpenSSL 3 and ICU 78 development files. `rustls` does not remove the
   OpenSSL requirement (ADR 0006). Set `RUST_ICU_MAJOR_VERSION_NUMBER=78`. On
@@ -17,14 +20,18 @@ done.
 | Command | Does |
 |---|---|
 | `just dev` | Runs the API with reload and the Vite dev server |
-| `just check` | `cargo fmt --check`, `cargo clippy -- -D warnings`, `bun run check`, `bun run lint` |
+| `just check` | `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo audit`, `bun run check`, `bun run lint` |
+| `just audit` | `cargo audit` against `.cargo/audit.toml` |
 | `just coverage` | Rust tests with `cargo llvm-cov nextest`; fails below the minimums in docs/12 |
 | `just test` | Rust tests (`cargo nextest`) and frontend tests |
 | `just gen` | Regenerates `openapi.json` and the TypeScript client |
 | `just gen-auth` | Regenerates `crates/db/src/auth_schema.rs` with the Better Auth CLI |
 | `just build` | Builds the frontend, then the release binary with the UI embedded |
 
-CI fails when `just gen` changes a committed file.
+CI fails when `just gen` changes a committed file. CI also runs `cargo audit`
+and fails on any advisory outside the allowlist in `.cargo/audit.toml`. Each
+allowlist entry names the upstream release that unblocks the fix. Remove the
+entry when that upstream moves.
 
 ## Add a shadcn-svelte component
 
@@ -62,10 +69,15 @@ Auth tables change only through our own migrations. See
 ## Release
 
 Push a version tag such as `v0.1.0`. `.github/workflows/release.yml` builds the
-image once and pushes `x.y.z`, `x.y` and `latest` to
-`ghcr.io/codexisphantom/unseenarr` and `codexisphantom/unseenarr`. A pre-release tag
-(`v0.2.0-rc.1`) gets only its own version tag. The workflow ends by checking
-that both registries hold the same digest.
+image once with SBOM and provenance attestations, and pushes `x.y.z`, `x.y`
+and `latest` to `ghcr.io/codexisphantom/unseenarr` and
+`codexisphantom/unseenarr`. A pre-release tag (`v0.2.0-rc.1`) gets only its own
+version tag. The workflow checks that both registries hold the same digest,
+scans that digest with Trivy, and fails the release on a fixable HIGH or
+CRITICAL advisory. It then signs the digest with cosign in both registries.
+Signing needs no repository secret, since cosign uses the workflow OIDC
+token. A scan failure happens after the push, so delete the pushed tags by
+hand before tagging again. See [docs/13-deployment.md](docs/13-deployment.md).
 
 Repository secrets (Settings > Secrets and variables > Actions):
 

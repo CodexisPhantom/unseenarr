@@ -13,7 +13,7 @@ Status: reviewed (2026-11-16).
 | Permission behaviour | For each route: 401 without credentials, 403 without the permission, success with it. Generated from the OpenAPI document. | `crates/api/tests` |
 | Compat contract | Our responses validate against the upstream Radarr and Sonarr OpenAPI schemas; recorded request/response pairs from a real Radarr or Sonarr are the fixtures. | `crates/arr-compat/tests` |
 | Frontend unit | Stores and helpers with Vitest. | `web` |
-| End to end | A few Playwright tests against the real binary: setup, login, add movie, see queue. | `web/e2e` |
+| End to end | A few Playwright tests against the real binary: setup, login, add movie, see queue. Planned. `web/e2e` does not exist yet, so no end to end test runs in CI. | `web/e2e` (planned) |
 
 ## Fixtures
 
@@ -97,19 +97,31 @@ push to `main`:
 
 | Job | Steps |
 |---|---|
-| Rust | `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `just coverage` (all Rust tests under `cargo llvm-cov nextest`, with the minimums below); `just gen`, then `git diff --exit-code` |
+| Rust | `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo audit` (fails on any advisory outside the allowlist in `.cargo/audit.toml`); `just coverage` (all Rust tests under `cargo llvm-cov nextest`, with the minimums below); `bun install --frozen-lockfile` in `web`, then `just gen` and `git diff --exit-code`, so a stale `openapi.json` or `schema.d.ts` fails the PR |
 | Web | `bun run check` (static-SPA check and `svelte-check`), `bun run lint` (ESLint), `bun run test` (Vitest with coverage), `bun run build` |
 | Core tests on Windows | `cargo nextest run -p core` |
-| Docker image | Builds the image, no push |
+| Docker image | Builds the image with no push on every PR and push to `main`, then scans it with Trivy. A fixable HIGH or CRITICAL advisory fails the job. No path filter: the `Dockerfile` reads `crates/`, `Cargo.lock` and `web/`, so most changes can break the build. |
 
 The Rust job runs in an `ubuntu:26.04` container, because the auth library
 links OpenSSL 3 and ICU 78 (ADR 0006).
+
+Supply chain gates. The Rust job runs `cargo audit` with no
+`continue-on-error`. Four transitive advisories sit in the allowlist in
+`.cargo/audit.toml` because the fix needs a breaking upstream release that
+better-auth or sea-orm has not taken. Each entry names the upstream that
+unblocks it. Remove the entry when that upstream moves. Any other advisory,
+including a new one in a pinned crate, fails the job. The release workflow
+scans the pushed image digest with Trivy, attaches SBOM and provenance
+attestations at build time, and signs the digest with cosign in both
+registries. [13-deployment.md](13-deployment.md) has the release side.
 
 Planned, not in the workflow yet:
 
 - The importer tests on Windows, when the importer exists (M4,
   [09-filesystem.md](09-filesystem.md)).
-- On `main` only: the Playwright tests, and the image push on a release (M6).
+- The Playwright tests on `main` only, when `web/e2e` exists. Publishing
+  already happens from release tags in `.github/workflows/release.yml`
+  (see [13-deployment.md](13-deployment.md)).
 
 The compat contract tests (#80 for Radarr, #96 for Sonarr) run in the Rust
 job: they need no Radarr or Sonarr instance, only the pinned documents and
