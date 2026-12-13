@@ -36,6 +36,8 @@ const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 pub struct GuideItem {
     id: i32,
     kind: String,
+    /// `movie` or `show`: which guide the item belongs to.
+    media_kind: String,
     trash_id: String,
     name: String,
     description: Option<String>,
@@ -81,6 +83,9 @@ pub struct ApplyItem {
     /// Ignored items still create or update by guide trash id linkage.
     #[serde(default)]
     target_profile_id: Option<i32>,
+    /// `movie` (the default) or `show`.
+    #[serde(default)]
+    media_kind: Option<String>,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -277,7 +282,9 @@ async fn local_profile(
     keys: &[String],
 ) -> Result<ProfileSnapshot, Problem> {
     let items: Vec<Item> = serde_json::from_value(row.items.clone()).map_err(failed)?;
-    let formats = db::custom_formats::list(db_conn).await.map_err(failed)?;
+    let formats = db::custom_formats::list_for_kind(db_conn, &row.media_kind)
+        .await
+        .map_err(failed)?;
     let scores = db::profiles::format_scores(db_conn, row.id)
         .await
         .map_err(failed)?;
@@ -366,17 +373,19 @@ async fn current_local(
     row: &trash_guide_items::Model,
 ) -> Result<Option<Value>, Problem> {
     match Kind::parse(&row.kind) {
-        Some(Kind::CustomFormat) => Ok(db::custom_formats::find_by_trash_id(
+        Some(Kind::CustomFormat) => Ok(db::custom_formats::find_by_trash_id_for_kind(
             &state.db,
+            &row.media_kind,
             &row.trash_id,
         )
         .await
         .map_err(failed)?
         .map(|local| cf_snapshot(&local))),
         Some(Kind::QualityProfile) => {
-            let Some(local) = db::profiles::find_by_trash_id(&state.db, &row.trash_id)
-                .await
-                .map_err(failed)?
+            let Some(local) =
+                db::profiles::find_by_trash_id_for_kind(&state.db, &row.media_kind, &row.trash_id)
+                    .await
+                    .map_err(failed)?
             else {
                 return Ok(None);
             };
@@ -389,7 +398,7 @@ async fn current_local(
             let Ok(guide) = serde_json::from_value::<QualitySize>(row.data.clone()) else {
                 return Ok(None);
             };
-            let defs = db::quality_definitions::list(&state.db)
+            let defs = db::quality_definitions::list_for_kind(&state.db, &row.media_kind)
                 .await
                 .map_err(failed)?;
             let ids = applied_size_ids(row, &size_ids(&guide));
@@ -409,12 +418,15 @@ fn guide_score_keys(row: &trash_guide_items::Model) -> Vec<String> {
 fn format_map(
     guide: &GuideProfile,
     cf_rows: &HashMap<String, &trash_guide_items::Model>,
+    media_kind: &str,
 ) -> HashMap<String, GuideCustomFormat> {
     guide
         .format_items
         .values()
         .filter_map(|trash_id| {
-            let item = cf_rows.get(trash_id)?;
+            let item = cf_rows
+                .values()
+                .find(|item| item.trash_id == *trash_id && item.media_kind == media_kind)?;
             let format = serde_json::from_value(item.data.clone()).ok()?;
             Some((trash_id.clone(), format))
         })
@@ -434,7 +446,8 @@ async fn guide_hash(state: &AppState, row: &trash_guide_items::Model) -> Result<
             .filter(|item| item.kind == trash::CUSTOM_FORMAT)
             .map(|item| (item.trash_id.clone(), item))
             .collect();
-        if let Ok(snapshot) = guide_profile(&guide, &format_map(&guide, &cf_rows)) {
+        if let Ok(snapshot) = guide_profile(&guide, &format_map(&guide, &cf_rows, &row.media_kind))
+        {
             return Ok(trash::hash(&json!(snapshot)));
         }
     }
@@ -456,7 +469,8 @@ fn guide_snapshot(
         }
         Kind::QualityProfile => {
             let guide = serde_json::from_value::<GuideProfile>(row.data.clone()).ok()?;
-            let mut snapshot = guide_profile(&guide, &format_map(&guide, cf_rows)).ok()?;
+            let mut snapshot =
+                guide_profile(&guide, &format_map(&guide, cf_rows, &row.media_kind)).ok()?;
             if let Some(name) = row
                 .applied_local
                 .as_ref()
@@ -527,6 +541,7 @@ enum Operation {
 }
 
 struct ProfileValues {
+    media_kind: String,
     name: String,
     upgrade_allowed: bool,
     cutoff: i32,
@@ -541,6 +556,7 @@ struct ProfileValues {
 struct Planned {
     change: AppliedChange,
     operation: Operation,
+    media_kind: String,
     keep_in_sync: bool,
     /// The stored item row.
     item_id: i32,
@@ -569,6 +585,7 @@ fn plan(
             score_changes,
         },
         operation,
+        media_kind: row.media_kind.clone(),
         keep_in_sync,
         item_id: row.id,
         data_hash: trash::hash(&row.data),
@@ -604,13 +621,18 @@ async fn plan_custom_format(
     if guide.format.validate().is_err() {
         return Ok(skip(row, keep, "invalid_guide_item"));
     }
-    let local = db::custom_formats::find_by_trash_id(&state.db, &row.trash_id)
-        .await
-        .map_err(failed)?;
-    let Some(local) = local else {
-        let taken = db::custom_formats::find_by_name(&state.db, &guide.format.name)
+    let local =
+        db::custom_formats::find_by_trash_id_for_kind(&state.db, &row.media_kind, &row.trash_id)
             .await
             .map_err(failed)?;
+    let Some(local) = local else {
+        let taken = db::custom_formats::find_by_name_for_kind(
+            &state.db,
+            &row.media_kind,
+            &guide.format.name,
+        )
+        .await
+        .map_err(failed)?;
         if taken.is_some() {
             return Ok(skip(row, keep, "name_taken"));
         }
@@ -662,6 +684,7 @@ fn cf_values(
 ) -> Result<db::custom_formats::Values, Problem> {
     Ok(db::custom_formats::Values {
         name: guide.format.name.clone(),
+        media_kind: row.media_kind.clone(),
         include_when_renaming: guide.format.include_custom_format_when_renaming,
         specifications: serde_json::to_value(&guide.format.specifications).map_err(failed)?,
         trash_id: Some(row.trash_id.clone()),
@@ -682,7 +705,7 @@ async fn plan_profile(
         invalid(planned);
         return Ok(());
     };
-    let formats = format_map(&guide, cf_rows);
+    let formats = format_map(&guide, cf_rows, &row.media_kind);
     let Ok(mut snapshot) = guide_profile(&guide, &formats) else {
         invalid(planned);
         return Ok(());
@@ -701,9 +724,10 @@ async fn plan_profile(
         return Ok(());
     }
 
-    let by_trash_id = db::profiles::find_by_trash_id(&state.db, &row.trash_id)
-        .await
-        .map_err(failed)?;
+    let by_trash_id =
+        db::profiles::find_by_trash_id_for_kind(&state.db, &row.media_kind, &row.trash_id)
+            .await
+            .map_err(failed)?;
     // The profile this apply writes to: the chosen target when one is given,
     // else the profile already linked to this guide item. A target keeps its
     // own name; only its settings and scores come from the guide.
@@ -724,7 +748,7 @@ async fn plan_profile(
         existing = Some(target);
     }
     if existing.is_none() {
-        let taken = db::profiles::list(&state.db)
+        let taken = db::profiles::list_for_kind(&state.db, &row.media_kind)
             .await
             .map_err(failed)?
             .into_iter()
@@ -747,9 +771,10 @@ async fn plan_profile(
     let mut exists = HashSet::new();
     let mut present = HashSet::new();
     for trash_id in snapshot.format_scores.keys() {
-        let local = db::custom_formats::find_by_trash_id(&state.db, trash_id)
-            .await
-            .map_err(failed)?;
+        let local =
+            db::custom_formats::find_by_trash_id_for_kind(&state.db, &row.media_kind, trash_id)
+                .await
+                .map_err(failed)?;
         if local.is_some() {
             exists.insert(trash_id.clone());
             present.insert(trash_id.clone());
@@ -847,6 +872,7 @@ async fn plan_profile(
         Operation::Profile {
             id: existing.as_ref().map(|local| local.id),
             values: ProfileValues {
+                media_kind: row.media_kind.clone(),
                 name: snapshot.name,
                 upgrade_allowed: snapshot.upgrade_allowed,
                 cutoff: snapshot.cutoff,
@@ -874,7 +900,7 @@ async fn plan_quality_size(
     let Ok(guide) = serde_json::from_value::<QualitySize>(row.data.clone()) else {
         return Ok(skip(row, keep, "invalid_guide_item"));
     };
-    let defs = db::quality_definitions::list(&state.db)
+    let defs = db::quality_definitions::list_for_kind(&state.db, &row.media_kind)
         .await
         .map_err(failed)?;
     let mut rows = Vec::new();
@@ -967,9 +993,23 @@ async fn plan_items(state: &AppState, items: &[ApplyItem]) -> Result<Vec<Planned
                 "only quality profiles take a target profile",
             ));
         }
+        let media_kind = item
+            .media_kind
+            .as_deref()
+            .unwrap_or(db::trash_guides::MOVIE);
+        if !matches!(media_kind, db::trash_guides::MOVIE | db::profiles::SHOW) {
+            return Err(Problem::validation(
+                "mediaKind",
+                "must be `movie` or `show`",
+            ));
+        }
         let row = rows
             .iter()
-            .find(|row| row.kind == item.kind && row.trash_id == item.trash_id)
+            .find(|row| {
+                row.kind == item.kind
+                    && row.trash_id == item.trash_id
+                    && row.media_kind == media_kind
+            })
             .ok_or_else(Problem::not_found)?;
         requested.push((kind, row, item.keep_in_sync, item.target_profile_id));
     }
@@ -1013,6 +1053,12 @@ fn profile_error(error: ProfileError) -> Problem {
         ProfileError::NameTaken => {
             Problem::conflict("name_taken", "A quality profile has this name")
         }
+        ProfileError::FormatKindMismatch | ProfileError::UnknownCustomFormat => {
+            Problem::validation(
+                "formatScores",
+                "must reference existing custom formats of the same media kind",
+            )
+        }
         other => failed(other),
     }
 }
@@ -1032,6 +1078,7 @@ async fn execute_transaction(
 
 async fn execute_in(db_conn: &impl ConnectionTrait, planned: Vec<Planned>) -> Result<(), Problem> {
     for item in planned {
+        let media_kind = item.media_kind.clone();
         let snapshot = match item.operation {
             Operation::None => match item.unchanged {
                 Some(snapshot) => snapshot,
@@ -1046,18 +1093,23 @@ async fn execute_in(db_conn: &impl ConnectionTrait, planned: Vec<Planned>) -> Re
                         .map(drop),
                 }
                 .map_err(cf_error)?;
-                let local = db::custom_formats::find_by_trash_id(db_conn, &trash_id)
-                    .await
-                    .map_err(failed)?
-                    .ok_or_else(Problem::internal)?;
+                let local =
+                    db::custom_formats::find_by_trash_id_for_kind(db_conn, &media_kind, &trash_id)
+                        .await
+                        .map_err(failed)?
+                        .ok_or_else(Problem::internal)?;
                 cf_snapshot(&local)
             }
             Operation::Profile { id, values } => {
                 let mut format_scores = Vec::new();
                 for (trash_id, score) in &values.scores {
-                    if let Some(format) = db::custom_formats::find_by_trash_id(db_conn, trash_id)
-                        .await
-                        .map_err(failed)?
+                    if let Some(format) = db::custom_formats::find_by_trash_id_for_kind(
+                        db_conn,
+                        &values.media_kind,
+                        trash_id,
+                    )
+                    .await
+                    .map_err(failed)?
                     {
                         format_scores.push(FormatScore {
                             custom_format_id: format.id,
@@ -1068,6 +1120,7 @@ async fn execute_in(db_conn: &impl ConnectionTrait, planned: Vec<Planned>) -> Re
                 let keys: Vec<String> = values.scores.keys().cloned().collect();
                 let stored = db::profiles::Values {
                     name: values.name,
+                    media_kind: values.media_kind,
                     upgrade_allowed: values.upgrade_allowed,
                     cutoff_quality_id: values.cutoff,
                     items: serde_json::to_value(&values.items).map_err(failed)?,
@@ -1085,20 +1138,24 @@ async fn execute_in(db_conn: &impl ConnectionTrait, planned: Vec<Planned>) -> Re
                 db::profiles::set_trash_id(db_conn, saved.id, &item.change.trash_id)
                     .await
                     .map_err(failed)?;
-                let local = db::profiles::find_by_trash_id(db_conn, &item.change.trash_id)
-                    .await
-                    .map_err(failed)?
-                    .ok_or_else(Problem::internal)?;
+                let local = db::profiles::find_by_trash_id_for_kind(
+                    db_conn,
+                    &media_kind,
+                    &item.change.trash_id,
+                )
+                .await
+                .map_err(failed)?
+                .ok_or_else(Problem::internal)?;
                 json!(local_profile(db_conn, &local, &keys).await?)
             }
             Operation::QualitySize { rows } => {
                 let ids: Vec<i32> = rows.iter().map(|(id, _)| *id).collect();
                 for (id, values) in rows {
-                    db::quality_definitions::update(db_conn, id, values)
+                    db::quality_definitions::update_for_kind(db_conn, &media_kind, id, values)
                         .await
                         .map_err(failed)?;
                 }
-                let defs = db::quality_definitions::list(db_conn)
+                let defs = db::quality_definitions::list_for_kind(db_conn, &media_kind)
                     .await
                     .map_err(failed)?;
                 local_sizes(&defs, &ids)
@@ -1127,6 +1184,7 @@ mod tests {
         let (db_conn, _dir) = temp_db().await;
         let values = |name: &str| db::profiles::Values {
             name: name.to_owned(),
+            media_kind: db::profiles::MOVIE.to_owned(),
             upgrade_allowed: false,
             cutoff_quality_id: 7,
             items: json!([]),
@@ -1144,6 +1202,7 @@ mod tests {
             vec![
                 db::trash_guides::Values {
                     kind: Kind::CustomFormat,
+                    media_kind: db::profiles::MOVIE.to_owned(),
                     trash_id: "cf".to_owned(),
                     name: "Format".to_owned(),
                     description: None,
@@ -1153,6 +1212,7 @@ mod tests {
                 },
                 db::trash_guides::Values {
                     kind: Kind::QualityProfile,
+                    media_kind: db::profiles::MOVIE.to_owned(),
                     trash_id: "profile".to_owned(),
                     name: "Taken".to_owned(),
                     description: None,
@@ -1177,6 +1237,7 @@ mod tests {
                     id: None,
                     values: db::custom_formats::Values {
                         name: "Format".to_owned(),
+                        media_kind: db::profiles::MOVIE.to_owned(),
                         include_when_renaming: false,
                         specifications: json!([]),
                         trash_id: Some("cf".to_owned()),
@@ -1194,6 +1255,7 @@ mod tests {
                 Operation::Profile {
                     id: None,
                     values: ProfileValues {
+                        media_kind: db::profiles::MOVIE.to_owned(),
                         name: "Taken".to_owned(),
                         upgrade_allowed: false,
                         cutoff: 7,
@@ -1272,6 +1334,7 @@ pub async fn list(
         out.push(GuideItem {
             id: row.id,
             kind: row.kind.clone(),
+            media_kind: row.media_kind.clone(),
             trash_id: row.trash_id.clone(),
             name: row.name.clone(),
             description: row.description.clone(),
@@ -1465,6 +1528,7 @@ pub(crate) async fn run_sync(state: &AppState) -> Result<SyncResult, Problem> {
         .into_iter()
         .map(|item| db::trash_guides::Values {
             kind: item.kind,
+            media_kind: db::trash_guides::MOVIE.to_owned(),
             trash_id: item.trash_id,
             name: item.name,
             description: item.description,
@@ -1501,6 +1565,7 @@ pub(crate) async fn run_sync(state: &AppState) -> Result<SyncResult, Problem> {
             trash_id: row.trash_id.clone(),
             keep_in_sync: true,
             target_profile_id: None,
+            media_kind: Some(row.media_kind.clone()),
         };
         let planned = plan_items(state, std::slice::from_ref(&item)).await?;
         applied.extend(

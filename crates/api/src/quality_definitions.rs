@@ -2,11 +2,12 @@
 //! (size limits)").
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use db::entities::quality_definitions;
 use db::quality_definitions::Values;
 use serde::{Deserialize, Deserializer, Serialize};
 use unseenarr_core::quality::{Quality, SizeLimits};
+use utoipa::IntoParams;
 use utoipa::ToSchema;
 
 use crate::AppState;
@@ -17,6 +18,8 @@ use crate::error::Problem;
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct QualityDefinition {
+    /// `movie` or `show`: which media kind the size limits belong to.
+    media_kind: String,
     /// Radarr's id of the quality.
     quality_id: i32,
     /// Radarr's name of the quality, for example `Bluray-1080p`.
@@ -59,6 +62,7 @@ fn failed(error: impl std::fmt::Display) -> Problem {
 fn response(model: quality_definitions::Model) -> Option<QualityDefinition> {
     let quality = Quality::from_id(model.quality_id)?;
     Some(QualityDefinition {
+        media_kind: model.media_kind,
         quality_id: model.quality_id,
         name: quality.name().to_owned(),
         title: model.title,
@@ -66,6 +70,27 @@ fn response(model: quality_definitions::Model) -> Option<QualityDefinition> {
         preferred_size: model.preferred_size,
         max_size: model.max_size,
     })
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(rename_all = "camelCase")]
+pub struct ListParams {
+    /// `movie` (the default) or `show`.
+    media_kind: Option<String>,
+}
+
+fn checked_kind(kind: Option<String>) -> Result<String, Problem> {
+    match kind.as_deref() {
+        None | Some(db::quality_definitions::MOVIE) => {
+            Ok(db::quality_definitions::MOVIE.to_owned())
+        }
+        Some(db::quality_definitions::SHOW) => Ok(db::quality_definitions::SHOW.to_owned()),
+        Some(_) => Err(Problem::validation(
+            "mediaKind",
+            "must be `movie` or `show`",
+        )),
+    }
 }
 
 /// Every quality with its size limits, lowest quality first.
@@ -76,13 +101,17 @@ fn response(model: quality_definitions::Model) -> Option<QualityDefinition> {
     responses(
         (status = 200, description = "The definitions, in the default quality order", body = Vec<QualityDefinition>),
         (status = 403, description = "Permission denied", body = Problem),
-    )
+        (status = 422, description = "Validation failed", body = Problem),
+    ),
+    params(ListParams),
 )]
 pub async fn list_definitions(
     _: Require<ProfilesRead>,
     State(state): State<AppState>,
+    Query(params): Query<ListParams>,
 ) -> Result<Json<Vec<QualityDefinition>>, Problem> {
-    let mut rows = db::quality_definitions::list(&state.db)
+    let kind = checked_kind(params.media_kind)?;
+    let mut rows = db::quality_definitions::list_for_kind(&state.db, &kind)
         .await
         .map_err(failed)?;
     let position = |id: i32| Quality::ALL.iter().position(|quality| quality.id() == id);
@@ -111,7 +140,54 @@ pub async fn update_definition(
     Path(quality_id): Path<i32>,
     Json(body): Json<QualityDefinitionPatch>,
 ) -> Result<Json<QualityDefinition>, Problem> {
-    let current = db::quality_definitions::find(&state.db, quality_id)
+    update_for_kind(
+        caller,
+        state,
+        ip,
+        db::quality_definitions::MOVIE.to_owned(),
+        quality_id,
+        body,
+    )
+    .await
+}
+
+/// Changes the limits of one quality of one media kind.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/quality-definitions/{mediaKind}/{qualityId}",
+    tag = "quality-definitions",
+    params(
+        ("mediaKind" = String, Path, description = "`movie` or `show`"),
+        ("qualityId" = i32, Path, description = "Radarr's id of the quality")
+    ),
+    request_body = QualityDefinitionPatch,
+    responses(
+        (status = 200, description = "The changed definition", body = QualityDefinition),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such quality", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
+    )
+)]
+pub async fn update_definition_for_kind(
+    caller: Require<ProfilesManage>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Path((media_kind, quality_id)): Path<(String, i32)>,
+    Json(body): Json<QualityDefinitionPatch>,
+) -> Result<Json<QualityDefinition>, Problem> {
+    let kind = checked_kind(Some(media_kind))?;
+    update_for_kind(caller, state, ip, kind, quality_id, body).await
+}
+
+async fn update_for_kind(
+    caller: Require<ProfilesManage>,
+    state: AppState,
+    ip: ClientIp,
+    media_kind: String,
+    quality_id: i32,
+    body: QualityDefinitionPatch,
+) -> Result<Json<QualityDefinition>, Problem> {
+    let current = db::quality_definitions::find_for_kind(&state.db, &media_kind, quality_id)
         .await
         .map_err(failed)?
         .and_then(response)
@@ -138,11 +214,12 @@ pub async fn update_definition(
         return Err(Problem::validation(error.field, error.message));
     }
 
-    let updated = db::quality_definitions::update(&state.db, quality_id, values)
-        .await
-        .map_err(failed)?
-        .and_then(response)
-        .ok_or_else(Problem::not_found)?;
+    let updated =
+        db::quality_definitions::update_for_kind(&state.db, &media_kind, quality_id, values)
+            .await
+            .map_err(failed)?
+            .and_then(response)
+            .ok_or_else(Problem::not_found)?;
     let changes = Changes::new()
         .field("title", &current.title, &updated.title)
         .field("minSize", current.min_size, updated.min_size)

@@ -669,6 +669,7 @@ async fn a_prowlarr_run_imports_indexers_and_a_second_run_creates_nothing() {
     db::indexers::create(
         &app.state.db,
         db::indexers::Values {
+            tv_categories: serde_json::json!([]),
             name: "Example Tracker".to_owned(),
             kind: "torznab".to_owned(),
             url: "http://elsewhere.test/api".to_owned(),

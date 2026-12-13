@@ -153,6 +153,7 @@ async fn lists_every_quality_in_the_default_order_with_radarrs_defaults() {
     assert_eq!(
         by_name("Bluray-720p"),
         &json!({
+            "mediaKind": "movie",
             "qualityId": 6,
             "name": "Bluray-720p",
             "title": "Bluray-720p",
@@ -285,4 +286,60 @@ async fn reading_needs_profiles_read_and_writing_needs_profiles_manage() {
     let (status, _, reply) = app.send(Method::GET, PATH, Some(&nobody), None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(reply["requiredPermission"], "profiles:read");
+}
+
+#[tokio::test]
+async fn show_definitions_are_seeded_and_patch_independently_of_movie_ones() {
+    let app = App::new().await;
+    let (status, reply) = app
+        .owner(Method::GET, &format!("{PATH}?mediaKind=show"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let list = reply.as_array().unwrap();
+    // Sonarr's default TV definitions cover the 22 TV qualities.
+    assert_eq!(list.len(), 22);
+    assert!(list.iter().all(|d| d["mediaKind"] == "show"));
+    let bluray = list
+        .iter()
+        .find(|d| d["qualityId"] == BLURAY_1080P)
+        .expect("show Bluray-1080p row");
+    assert_eq!(bluray["minSize"], 4.0);
+    assert_eq!(bluray["maxSize"], 155.0);
+
+    // The kind-scoped patch writes only the show row.
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &one(&format!("show/{BLURAY_1080P}")),
+            Some(json!({ "minSize": 9.0 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["mediaKind"], "show");
+    assert_eq!(reply["minSize"], 9.0);
+
+    let (status, movie) = app.owner(Method::GET, PATH, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let movie_row = movie
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["qualityId"] == BLURAY_1080P)
+        .unwrap();
+    assert_eq!(movie_row["minSize"], 0.0);
+
+    // An unknown kind is a validation error, not a movie row.
+    let (status, reply) = app
+        .owner(Method::GET, &format!("{PATH}?mediaKind=book"), None)
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "mediaKind");
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &one(&format!("book/{BLURAY_1080P}")),
+            Some(json!({ "minSize": 1.0 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
 }

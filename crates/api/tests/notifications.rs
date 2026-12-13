@@ -315,6 +315,7 @@ impl App {
         let download = db::downloads::create_for_show(
             &self.state.db,
             db::downloads::NewShowDownload {
+                show_profile_id: None,
                 show_id,
                 episode_ids: vec![episode_id],
                 indexer_id: None,
@@ -414,6 +415,7 @@ fn cached_tv_release(show_id: i32, episode_id: i32, quality_id: i32, title: &str
             show_id,
             episode_ids: vec![episode_id],
             quality_profile_id: 0,
+            show_profile_id: None,
         },
         indexer_id: 1,
         indexer_name: "Alpha".to_owned(),

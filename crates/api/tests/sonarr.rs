@@ -806,6 +806,7 @@ async fn quality_profiles_translate_tv_quality_ids_and_match_case_insensitively(
     let custom = db::profiles::create(
         &app.state.db,
         db::profiles::Values {
+            media_kind: "show".to_owned(),
             name: "Remux TV".to_owned(),
             upgrade_allowed: true,
             cutoff_quality_id: CoreQuality::Remux1080p.id(), // Unseenarr 30 -> Sonarr 20
@@ -1155,7 +1156,7 @@ async fn seerr_sonarr_request_sequence_lookup_add_sync_update_delete() {
     db::root_folders::create(&app.state.db, root_path.clone())
         .await
         .unwrap();
-    let profile = db::profiles::list(&app.state.db)
+    let profile = db::profiles::list_for_kind(&app.state.db, "show")
         .await
         .unwrap()
         .first()
@@ -2165,7 +2166,7 @@ async fn post_series_adds_show_from_tvdb_and_rejects_duplicate_and_bad_input() {
     db::root_folders::create(&app.state.db, root_path.clone())
         .await
         .unwrap();
-    let profile = db::profiles::list(&app.state.db)
+    let profile = db::profiles::list_for_kind(&app.state.db, "show")
         .await
         .unwrap()
         .first()
@@ -2234,8 +2235,9 @@ async fn post_series_adds_show_from_tvdb_and_rejects_duplicate_and_bad_input() {
     assert!(show.monitored);
     assert_eq!(show.root_folder_path, root_path);
     assert_eq!(show.folder, "Test Show (2020)");
-    // The profile id and tags are accepted and ignored (no such columns).
-    assert_eq!(show.quality_profile_id, 0);
+    // The request profile id names a show quality profile, so it is the
+    // show's primary profile.
+    assert_eq!(show.quality_profile_id, profile);
     assert!(show.tags.is_empty());
     // The explicit season list decided the starting monitored flags.
     assert_eq!(show.seasons.len(), 2);
@@ -2536,7 +2538,7 @@ async fn delete_with_import_exclusion_blocks_readding_until_removed() {
     let root = db::root_folders::create(&app.state.db, root_path.clone())
         .await
         .unwrap();
-    let profile = db::profiles::list(&app.state.db)
+    let profile = db::profiles::list_for_kind(&app.state.db, "show")
         .await
         .unwrap()
         .first()

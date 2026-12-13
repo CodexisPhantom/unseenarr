@@ -426,17 +426,22 @@ async fn grab_show_season(
     candidates: &[Candidate],
     now: DateTime<Utc>,
 ) -> Result<(bool, Option<i32>), String> {
-    let input = tv_scoring_input(state, None)
+    let input = tv_scoring_input(state, show.id, None)
         .await
         .map_err(|problem| problem.detail.unwrap_or(problem.title))?;
-    let existing = existing_episode_files(state, show.id)
+    let existing = existing_episode_files(state, show.id, input.show_profile_id)
         .await
         .map_err(|problem| problem.detail.unwrap_or(problem.title))?;
     let active: Vec<i32> = db::downloads::list_active(&state.db)
         .await
         .map_err(|error| error.to_string())?
         .into_iter()
-        .filter(|row| row.show_id == Some(show.id))
+        .filter(|row| {
+            row.show_id == Some(show.id)
+                && input
+                    .show_profile_id
+                    .is_none_or(|link| row.download.show_profile_id == Some(link))
+        })
         .flat_map(|row| row.episode_ids)
         .collect();
     let refs = tv_episode_refs(episodes);
@@ -479,6 +484,7 @@ async fn grab_show_season(
             show_id: show.id,
             episode_ids: decision.covered_episode_ids.clone(),
             quality_profile_id: input.quality_profile_id,
+            show_profile_id: input.show_profile_id,
         },
         best.indexer_id,
         &best.indexer_name,

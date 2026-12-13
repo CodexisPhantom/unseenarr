@@ -647,6 +647,7 @@ async fn applying_to_a_target_profile_keeps_its_name_and_links_the_guide() {
     let target_id = db::profiles::create(
         &app.state.db,
         db::profiles::Values {
+            media_kind: "movie".to_owned(),
             name: "Mine".to_owned(),
             upgrade_allowed: false,
             cutoff_quality_id: 7,

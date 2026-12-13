@@ -115,6 +115,9 @@ pub struct FormatScoreInput {
 pub struct QualityProfile {
     id: i32,
     name: String,
+    /// `movie` or `show`. A name is unique within one kind, and a profile
+    /// scores only custom formats of its own kind.
+    media_kind: String,
     /// A better release replaces an existing file until the cutoff.
     upgrade_allowed: bool,
     /// The id of an allowed quality or group at which upgrades stop.
@@ -139,6 +142,7 @@ fn into_response(
     Ok(QualityProfile {
         id: model.id,
         name: model.name,
+        media_kind: model.media_kind,
         upgrade_allowed: model.upgrade_allowed,
         cutoff: model.cutoff_quality_id,
         items: items.into_iter().map(Into::into).collect(),
@@ -156,6 +160,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_media_kind() -> String {
+    db::profiles::MOVIE.to_owned()
+}
+
 fn default_language() -> String {
     profile::LANGUAGE_ANY.to_owned()
 }
@@ -168,6 +176,9 @@ fn default_min_upgrade() -> i32 {
 #[serde(rename_all = "camelCase")]
 pub struct NewQualityProfile {
     name: String,
+    /// `movie` or `show`. Defaults to `movie`.
+    #[serde(default = "default_media_kind")]
+    media_kind: String,
     #[serde(default = "default_true")]
     upgrade_allowed: bool,
     cutoff: i32,
@@ -200,6 +211,7 @@ impl NewQualityProfile {
     ) -> Self {
         Self {
             name,
+            media_kind: db::profiles::MOVIE.to_owned(),
             upgrade_allowed,
             cutoff,
             items: items.into_iter().map(Into::into).collect(),
@@ -246,7 +258,11 @@ fn profile_error(error: ProfileError) -> Problem {
         }
         ProfileError::InUse => Problem::conflict(
             "profile_in_use",
-            "A movie uses this quality profile; change the movie first",
+            "A movie or show uses this quality profile; change it first",
+        ),
+        ProfileError::FormatKindMismatch => Problem::validation(
+            "formatScores",
+            "must reference custom formats of the same media kind as the profile",
         ),
         ProfileError::UnknownCustomFormat => {
             Problem::validation("formatScores", "must reference existing custom formats")
@@ -259,6 +275,33 @@ fn profile_error(error: ProfileError) -> Problem {
 pub(crate) fn checked(mut profile: NewQualityProfile) -> Result<Values, Problem> {
     profile.name = profile.name.trim().to_owned();
     let items: Vec<Item> = profile.items.into_iter().map(Into::into).collect();
+    if !matches!(
+        profile.media_kind.as_str(),
+        db::profiles::MOVIE | db::profiles::SHOW
+    ) {
+        return Err(Problem::validation(
+            "mediaKind",
+            "must be `movie` or `show`",
+        ));
+    }
+    if profile.media_kind == db::profiles::SHOW {
+        let tv_only = items.iter().all(|item| match item {
+            Item::Quality { quality_id, .. } => {
+                unseenarr_core::quality::Quality::from_id(*quality_id)
+                    .is_some_and(|quality| quality.is_tv())
+            }
+            Item::Group { quality_ids, .. } => quality_ids.iter().all(|id| {
+                unseenarr_core::quality::Quality::from_id(*id)
+                    .is_some_and(|quality| quality.is_tv())
+            }),
+        });
+        if !tv_only {
+            return Err(Problem::validation(
+                "items",
+                "a show profile may allow only TV qualities",
+            ));
+        }
+    }
     profile::validate(&Profile {
         name: profile.name.clone(),
         items: items.clone(),
@@ -285,6 +328,7 @@ pub(crate) fn checked(mut profile: NewQualityProfile) -> Result<Values, Problem>
     }
     Ok(Values {
         name: profile.name,
+        media_kind: profile.media_kind,
         upgrade_allowed: profile.upgrade_allowed,
         cutoff_quality_id: profile.cutoff,
         items: serde_json::to_value(items).map_err(failed)?,
@@ -327,7 +371,15 @@ pub async fn list_profiles(
     _: Require<ProfilesRead>,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<QualityProfile>>, Problem> {
-    let profiles = db::profiles::list(&state.db).await.map_err(failed)?;
+    let mut profiles = db::profiles::list_for_kind(&state.db, db::profiles::MOVIE)
+        .await
+        .map_err(failed)?;
+    profiles.extend(
+        db::profiles::list_for_kind(&state.db, db::profiles::SHOW)
+            .await
+            .map_err(failed)?,
+    );
+    profiles.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
     let ids: Vec<i32> = profiles.iter().map(|profile| profile.id).collect();
     let mut scores_map = db::profiles::format_scores_for_profiles(&state.db, &ids)
         .await
@@ -423,6 +475,7 @@ pub async fn update_profile(
     let before = load_response(&state, model).await?;
     let merged = NewQualityProfile {
         name: body.name.unwrap_or_else(|| before.name.clone()),
+        media_kind: before.media_kind.clone(),
         upgrade_allowed: body.upgrade_allowed.unwrap_or(before.upgrade_allowed),
         cutoff: body.cutoff.unwrap_or(before.cutoff),
         items: body.items.unwrap_or_else(|| before.items.clone()),
@@ -483,7 +536,7 @@ pub async fn update_profile(
     Ok(Json(after))
 }
 
-/// Deletes a quality profile that no movie uses.
+/// Deletes a quality profile that no movie or show uses.
 #[utoipa::path(
     delete,
     path = "/api/v1/quality-profiles/{id}",
@@ -493,7 +546,7 @@ pub async fn update_profile(
         (status = 204, description = "Deleted"),
         (status = 403, description = "Permission denied", body = Problem),
         (status = 404, description = "No such profile", body = Problem),
-        (status = 409, description = "A movie uses the profile", body = Problem),
+        (status = 409, description = "A movie or show uses the profile", body = Problem),
     )
 )]
 pub async fn delete_profile(

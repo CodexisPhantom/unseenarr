@@ -164,6 +164,7 @@ async fn a_new_install_lists_the_seeded_profiles() {
         names,
         [
             "Any",
+            "Any",
             "HD - 720p/1080p",
             "HD-1080p",
             "HD-720p",
@@ -171,6 +172,17 @@ async fn a_new_install_lists_the_seeded_profiles() {
             "Ultra-HD"
         ]
     );
+    // One `Any` per media kind; every other seeded profile is a movie profile.
+    let mut any_kinds: Vec<_> = reply
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["name"] == "Any")
+        .map(|p| p["mediaKind"].as_str().unwrap())
+        .collect();
+    any_kinds.sort_unstable();
+    assert_eq!(any_kinds, ["movie", "show"]);
+    assert_eq!(reply[2]["mediaKind"], "movie");
     let hd = &reply[2];
     assert_eq!(hd["language"], "any");
     assert_eq!(hd["upgradeAllowed"], true);
@@ -425,4 +437,48 @@ async fn custom_format_scores_and_thresholds_round_trip_and_validate() {
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
     assert_eq!(reply["errors"][0]["field"], "formatScores");
+}
+
+#[tokio::test]
+async fn a_show_profile_may_share_a_movie_profile_name_but_not_movie_only_qualities() {
+    let app = App::new().await;
+    let show_body = json!({
+        "name": "HD-1080p",
+        "mediaKind": "show",
+        "cutoff": 7,
+        "items": [
+            { "type": "quality", "qualityId": 7, "allowed": true },
+        ],
+    });
+    let (status, reply) = app.owner(Method::POST, PATH, Some(show_body.clone())).await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    assert_eq!(reply["mediaKind"], "show");
+
+    // The name is taken within the show kind.
+    let (status, reply) = app.owner(Method::POST, PATH, Some(show_body)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+
+    // CAM (25) is a movie-only quality.
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            PATH,
+            Some(json!({
+                "name": "Bad TV",
+                "mediaKind": "show",
+                "cutoff": 25,
+                "items": [
+                    { "type": "quality", "qualityId": 25, "allowed": true },
+                ],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "items");
+
+    let mut bad_kind = body("Bad Kind");
+    bad_kind["mediaKind"] = json!("book");
+    let (status, reply) = app.owner(Method::POST, PATH, Some(bad_kind)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "mediaKind");
 }
