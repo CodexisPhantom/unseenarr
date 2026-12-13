@@ -632,6 +632,44 @@ async fn deleting_with_files_works_when_the_folder_is_already_gone() {
 }
 
 #[tokio::test]
+async fn a_failed_folder_discard_deletes_nothing_and_says_so() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let (_, folder) = with_file(&lib, &movie, "Matrix.mkv", true).await;
+    // Force the discard to fail: a recycle bin path overlapping the root
+    // folder is refused by `recycle_bin::discard`.
+    db::settings::set_string(
+        &lib.app.state.db,
+        "recycle_bin.path",
+        &lib.dir.path().to_string_lossy(),
+    )
+    .await
+    .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{MOVIES}/{}?deleteFiles=true", movie["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+    assert_eq!(reply["code"], "recycle_bin_discard_failed", "{reply}");
+    let detail = reply["detail"].as_str().unwrap_or_default();
+    assert!(detail.starts_with("Nothing was deleted"), "{detail}");
+    // The discard runs before the row goes, so both survive the failure.
+    let (status, _) = lib
+        .app
+        .owner(Method::GET, &format!("{MOVIES}/{}", movie["id"]), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(folder.join("Matrix.mkv").exists());
+}
+
+#[tokio::test]
 async fn tags_are_created_renamed_and_deleted() {
     let server = MockServer::start().await;
     tmdb_movie(&server).await;

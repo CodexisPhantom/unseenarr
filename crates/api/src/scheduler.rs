@@ -42,6 +42,11 @@ pub const DEFAULT_RECYCLE_BIN_HOURS: u64 = 24;
 
 const DOWNLOAD_ACTIVE_SECONDS: u64 = 5;
 const DOWNLOAD_IDLE_SECONDS: u64 = 60;
+/// Retention prunes run once a day. The window they prune by is a setting
+/// (`logs.retention_days`, `audit_log.retention_days`,
+/// `history.retention_days`); the interval itself is fixed so a prune
+/// setting never needs its own interval setting.
+const RETENTION_PRUNE_SECONDS: u64 = 86_400;
 
 /// What one run returns: `Ok(Some(seconds))` overrides the next interval,
 /// `Ok(None)` keeps the configured one, `Err` records the failure.
@@ -122,7 +127,8 @@ pub struct Scheduler {
 impl Scheduler {
     /// Registers the built-in work: download polling, metadata refresh, RSS
     /// sync, subtitle search, backups, notification delivery, disk scan and
-    /// request expiry.
+    /// request expiry and the daily retention prunes for log files, audit
+    /// log and history rows.
     pub async fn new(state: AppState) -> Result<Arc<Self>, DbErr> {
         let poller = Arc::new(Mutex::new(Poller::new()));
         let download_state = state.clone();
@@ -297,6 +303,33 @@ impl Scheduler {
             Box::pin(async move { crate::requests::expire_requests(&state).await })
         });
 
+        let logs_state = state.clone();
+        let logs_prune: TaskHandler = Arc::new(move || {
+            let state = logs_state.clone();
+            Box::pin(async move {
+                crate::logs::prune_expired(&state).await?;
+                Ok(None)
+            })
+        });
+
+        let audit_prune_state = state.clone();
+        let audit_prune: TaskHandler = Arc::new(move || {
+            let state = audit_prune_state.clone();
+            Box::pin(async move {
+                crate::retention::prune_audit(&state).await?;
+                Ok(None)
+            })
+        });
+
+        let history_prune_state = state.clone();
+        let history_prune: TaskHandler = Arc::new(move || {
+            let state = history_prune_state.clone();
+            Box::pin(async move {
+                crate::retention::prune_history(&state).await?;
+                Ok(None)
+            })
+        });
+
         let missing_state = state.clone();
         let missing: TaskHandler = Arc::new(move || {
             let state = missing_state.clone();
@@ -406,6 +439,21 @@ impl Scheduler {
                         default_seconds: crate::requests::DEFAULT_EXPIRE_HOURS,
                     },
                     expire,
+                ),
+                Task::new(
+                    crate::logs::PRUNE_TASK,
+                    Interval::Fixed(RETENTION_PRUNE_SECONDS),
+                    logs_prune,
+                ),
+                Task::new(
+                    crate::retention::AUDIT_PRUNE_TASK,
+                    Interval::Fixed(RETENTION_PRUNE_SECONDS),
+                    audit_prune,
+                ),
+                Task::new(
+                    crate::retention::HISTORY_PRUNE_TASK,
+                    Interval::Fixed(RETENTION_PRUNE_SECONDS),
+                    history_prune,
                 ),
             ],
         )

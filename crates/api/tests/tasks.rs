@@ -267,28 +267,49 @@ async fn the_built_in_tasks_are_registered() {
             "recycle_bin.cleanup",
             "movies.missing_search",
             "library.disk_scan",
-            "requests.expire"
+            "requests.expire",
+            "logs.prune",
+            "audit_log.prune",
+            "history.prune"
         ]
     );
     let rows = db::tasks::list(&state.db).await.unwrap();
-    assert_eq!(rows.len(), 11);
-    assert_eq!(rows[0].name, "backups.create");
-    assert_eq!(rows[1].name, "downloads.poll");
-    assert_eq!(rows[2].name, "library.disk_scan");
-    assert_eq!(rows[3].name, "metadata.refresh");
-    assert_eq!(rows[4].name, "movies.missing_search");
-    assert_eq!(rows[5].name, "notifications.deliver");
-    assert_eq!(rows[6].name, "recycle_bin.cleanup");
-    assert_eq!(rows[7].name, "requests.expire");
-    assert_eq!(rows[8].name, "rss.sync");
-    assert_eq!(rows[9].name, "subtitles.search");
-    assert_eq!(rows[10].name, "trash.sync");
-    assert!(rows[0].interval_seconds >= 3600);
-    assert_eq!(rows[2].interval_seconds, 86400);
-    assert!(rows[3].interval_seconds >= 3600);
-    assert!(rows[4].interval_seconds >= 3600);
-    assert_eq!(rows[6].interval_seconds, 86400);
-    assert_eq!(rows[7].interval_seconds, 86400);
-    assert_eq!(rows[8].interval_seconds, 1800);
-    assert!(rows[10].interval_seconds >= 3600);
+    assert_eq!(rows.len(), 14);
+    let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "audit_log.prune",
+            "backups.create",
+            "downloads.poll",
+            "history.prune",
+            "library.disk_scan",
+            "logs.prune",
+            "metadata.refresh",
+            "movies.missing_search",
+            "notifications.deliver",
+            "recycle_bin.cleanup",
+            "requests.expire",
+            "rss.sync",
+            "subtitles.search",
+            "trash.sync",
+        ]
+    );
+    let interval_of = |name: &str| {
+        rows.iter()
+            .find(|row| row.name == name)
+            .unwrap()
+            .interval_seconds
+    };
+    assert!(interval_of("backups.create") >= 3600);
+    assert_eq!(interval_of("library.disk_scan"), 86400);
+    assert_eq!(interval_of("logs.prune"), 86400);
+    assert_eq!(interval_of("audit_log.prune"), 86400);
+    assert_eq!(interval_of("history.prune"), 86400);
+    assert!(interval_of("metadata.refresh") >= 3600);
+    assert!(interval_of("movies.missing_search") >= 3600);
+    assert_eq!(interval_of("recycle_bin.cleanup"), 86400);
+    assert_eq!(interval_of("requests.expire"), 86400);
+    assert_eq!(interval_of("rss.sync"), 1800);
+    assert!(interval_of("trash.sync") >= 3600);
 }

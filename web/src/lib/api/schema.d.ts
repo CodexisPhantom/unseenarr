@@ -1632,6 +1632,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/settings/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The log retention setting. */
+        get: operations["get_log_settings"];
+        /**
+         * Changes the log retention setting, then prunes with the new window
+         *     right away.
+         */
+        put: operations["update_log_settings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/settings/naming": {
         parameters: {
             query?: never;
@@ -1769,6 +1790,27 @@ export interface paths {
         get: operations["get_recycle_bin"];
         /** Changes the recycle bin settings. */
         put: operations["update_recycle_bin"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/settings/retention": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The retention settings for audit log and history rows. */
+        get: operations["get_retention_settings"];
+        /**
+         * Changes the retention settings for audit log and history rows, then
+         *     prunes with the new windows right away.
+         */
+        put: operations["update_retention_settings"];
         post?: never;
         delete?: never;
         options?: never;
@@ -2904,6 +2946,24 @@ export interface components {
              */
             sizeBytes: number;
         };
+        /** @description The log retention setting. */
+        LogSettings: {
+            /**
+             * @description Fields set by an environment variable (`UNSEENARR_SETTING_...`). They are
+             *     read-only: a change is refused with 409 `setting_overridden`.
+             */
+            overridden: string[];
+            /**
+             * Format: int32
+             * @description How many daily log files are kept, today included.
+             */
+            retentionDays: number;
+        };
+        /** @description A field that is absent keeps the stored value. */
+        LogSettingsPatch: {
+            /** Format: int64 */
+            retentionDays?: number | null;
+        };
         /** @description Response body of `GET /api/v1/logs`. */
         LogsResponse: {
             /** @description Available daily log files, newest first. */
@@ -3797,6 +3857,31 @@ export interface components {
              * @description Movies left untouched because their folder could not be read.
              */
             moviesSkipped: number;
+        };
+        /** @description A field that is absent keeps the stored value. */
+        RetentionPatch: {
+            /** Format: int64 */
+            auditLogRetentionDays?: number | null;
+            /** Format: int64 */
+            historyRetentionDays?: number | null;
+        };
+        /** @description The retention settings for audit log and history rows. */
+        RetentionSettings: {
+            /**
+             * Format: int64
+             * @description Days audit log rows are kept. Zero keeps them all.
+             */
+            auditLogRetentionDays: number;
+            /**
+             * Format: int64
+             * @description Days history rows are kept. Zero keeps them all.
+             */
+            historyRetentionDays: number;
+            /**
+             * @description Fields set by an environment variable (`UNSEENARR_SETTING_...`). They are
+             *     read-only: a change is refused with 409 `setting_overridden`.
+             */
+            overridden: string[];
         };
         /** @description What a manual import retry did. */
         RetryResult: {
@@ -9618,6 +9703,86 @@ export interface operations {
             };
         };
     };
+    get_log_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LogSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_log_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LogSettingsPatch"];
+            };
+        };
+        responses: {
+            /** @description The settings after the change */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LogSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The environment sets this setting */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A value is out of range */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     get_naming: {
         parameters: {
             query?: never;
@@ -10171,6 +10336,86 @@ export interface operations {
                 };
             };
             /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_retention_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RetentionSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_retention_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RetentionPatch"];
+            };
+        };
+        responses: {
+            /** @description The settings after the change */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RetentionSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The environment sets this setting */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A value is out of range */
             422: {
                 headers: {
                     [name: string]: unknown;
