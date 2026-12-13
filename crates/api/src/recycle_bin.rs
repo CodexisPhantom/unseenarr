@@ -156,22 +156,67 @@ fn rename_or_copy(
     Ok(())
 }
 
-/// Copies a file or a folder tree to `target`, creating folders as needed.
-/// A symlink is copied as the content it points at; a dangling symlink
-/// fails like any other unreadable entry and the caller drops the target.
-fn copy_tree(source: &Path, target: &Path) -> io::Result<()> {
-    let meta = std::fs::symlink_metadata(source)?;
-    let is_dir = if meta.file_type().is_symlink() {
-        std::fs::metadata(source).is_ok_and(|followed| followed.is_dir())
+/// Creates the parent folder of `target` when `target` has one.
+fn ensure_parent(target: &Path) -> io::Result<()> {
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}
+
+/// Recreates the symlink at `source` as a symlink at `target`, with the
+/// same link target. The link itself is never followed.
+#[cfg(unix)]
+fn copy_symlink(source: &Path, target: &Path) -> io::Result<()> {
+    ensure_parent(target)?;
+    let link_target = std::fs::read_link(source)?;
+    std::os::unix::fs::symlink(&link_target, target)
+}
+
+/// Recreates the symlink at `source` as a symlink at `target`, with the
+/// same link target. The link itself is never followed. Windows needs to
+/// know whether the link points at a file or a folder, so only this check
+/// looks through the link. A link whose target is gone is made a file link.
+#[cfg(windows)]
+fn copy_symlink(source: &Path, target: &Path) -> io::Result<()> {
+    ensure_parent(target)?;
+    let link_target = std::fs::read_link(source)?;
+    let is_dir = std::fs::metadata(source).is_ok_and(|meta| meta.is_dir());
+    if is_dir {
+        std::os::windows::fs::symlink_dir(&link_target, target)
     } else {
-        meta.is_dir()
-    };
-    if !is_dir {
-        if let Some(parent) = target.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
+        std::os::windows::fs::symlink_file(&link_target, target)
+    }
+}
+
+/// Recreates the symlink at `source` as a symlink at `target`.
+#[cfg(not(any(unix, windows)))]
+fn copy_symlink(source: &Path, _target: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "copying a symlink is not supported on this platform: {}",
+            source.display()
+        ),
+    ))
+}
+
+/// Copies a file, symlink or folder tree to `target`, creating folders as
+/// needed. Entries are classified with `symlink_metadata`, which does not
+/// follow links. A symlink is recreated as a symlink and never followed,
+/// so a link that points at the tree or at one of its ancestors cannot
+/// make the recursion loop. A dangling symlink copies like any other,
+/// because `read_link` does not need its target to exist. The caller
+/// removes the source only after this copy has fully succeeded.
+fn copy_tree(source: &Path, target: &Path) -> io::Result<()> {
+    let file_type = std::fs::symlink_metadata(source)?.file_type();
+    if file_type.is_symlink() {
+        return copy_symlink(source, target);
+    }
+    if !file_type.is_dir() {
+        ensure_parent(target)?;
         std::fs::copy(source, target)?;
         return Ok(());
     }
@@ -677,16 +722,68 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_tree_with_a_dangling_symlink_fails_the_copy_and_leaves_the_source() {
+    fn a_symlink_to_its_own_ancestor_is_copied_as_a_link_and_the_copy_terminates() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file in the ancestor the loop link points at. It must survive
+        // both the copy and the removal of the source tree.
+        let outside = dir.path().join("outside.txt");
+        std::fs::write(&outside, b"keep me").unwrap();
+        let source = dir.path().join("The Movie (2020)");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("movie.mkv"), b"movie").unwrap();
+        std::os::unix::fs::symlink("movie.mkv", source.join("episode-link.mkv")).unwrap();
+        std::os::unix::fs::symlink("..", source.join("loop")).unwrap();
+        let target = dir.path().join("copy").join("The Movie (2020)");
+        rename_or_copy(&source, &target, refused).unwrap();
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(target.join("movie.mkv")).unwrap(), b"movie");
+        let file_link = target.join("episode-link.mkv");
+        assert!(
+            std::fs::symlink_metadata(&file_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_link(&file_link).unwrap(),
+            Path::new("movie.mkv")
+        );
+        assert_eq!(std::fs::read(&file_link).unwrap(), b"movie");
+        let ancestor_link = target.join("loop");
+        assert!(
+            std::fs::symlink_metadata(&ancestor_link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link is kept as a link, not copied as a tree"
+        );
+        assert_eq!(std::fs::read_link(&ancestor_link).unwrap(), Path::new(".."));
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep me");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_is_copied_as_a_link_and_the_source_is_removed() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("The Movie (2020)");
         std::fs::create_dir_all(&source).unwrap();
         std::fs::write(source.join("movie.mkv"), b"movie").unwrap();
         std::os::unix::fs::symlink("nowhere.mkv", source.join("dangling.mkv")).unwrap();
         let target = dir.path().join("copy").join("The Movie (2020)");
-        assert!(rename_or_copy(&source, &target, refused).is_err());
-        assert_eq!(std::fs::read(source.join("movie.mkv")).unwrap(), b"movie");
-        assert!(!target.exists(), "the partial copy is dropped");
+        rename_or_copy(&source, &target, refused).unwrap();
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(target.join("movie.mkv")).unwrap(), b"movie");
+        let dangling = target.join("dangling.mkv");
+        assert!(
+            std::fs::symlink_metadata(&dangling)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_link(&dangling).unwrap(),
+            Path::new("nowhere.mkv")
+        );
     }
 
     #[test]

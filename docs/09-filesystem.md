@@ -416,7 +416,9 @@ byte-identical, which is the test of #92.
   on a different filesystem than the library (a common Docker split): a
   discard whose rename is refused there is copied into the bin instead —
   a folder recursively, with everything in it, sidecar subtitles included —
-  and the original is removed only after the copy. When a discard fails,
+  and the original is removed only after the copy. Symlinks in the tree are
+  recreated as links and are not followed, so a link that points at the tree
+  or at one of its ancestors cannot loop the copy. When a discard fails,
   the delete that asked for it deletes nothing: no file is discarded and
   no library row is removed, and the response is 500
   `recycle_bin_discard_failed` with a detail saying so, so the surviving
