@@ -702,6 +702,7 @@ fn rejection_codes_and_reasons_are_stable_and_distinct() {
         R::ProtocolNotAllowed,
         R::RetentionExceeded,
         R::TooFewSeeders,
+        R::PasswordProtected,
     ];
     let mut codes = std::collections::BTreeSet::new();
     for rejection in all {
@@ -1027,6 +1028,26 @@ fn usenet_retention_and_protocol_rejection_table() {
         fixture.now = now;
         assert_eq!(fixture.rejections(rel, &[]), expected, "{name}");
     }
+}
+
+#[test]
+fn a_password_protected_nzb_is_rejected_and_an_unprotected_one_is_not() {
+    let fixture = Fixture::new();
+    let mut protected = nzb(GOOD, 5000, Some(24));
+    protected.password_protected = Some(true);
+    assert_eq!(
+        fixture.rejections(&protected, &[]),
+        vec![R::PasswordProtected]
+    );
+    assert_eq!(R::PasswordProtected.code(), "password_protected");
+
+    let mut clean = nzb(GOOD, 5000, Some(24));
+    clean.password_protected = Some(false);
+    assert_eq!(fixture.rejections(&clean, &[]), vec![]);
+    let unmarked = nzb(GOOD, 5000, Some(24));
+    assert_eq!(fixture.rejections(&unmarked, &[]), vec![]);
+    // Torrents carry no password flag and are never rejected for it.
+    assert_eq!(fixture.rejections(&release(GOOD, 5000, None), &[]), vec![]);
 }
 
 #[test]
@@ -1689,6 +1710,19 @@ impl TvFixture {
         size_mb: u64,
         target: TvTarget,
     ) -> super::TvDecision<'static> {
+        let rel = release(title, size_mb, self.seeders);
+        self.decide_release(ReleaseRef::Torrent(Box::leak(Box::new(rel))), target)
+    }
+
+    fn decide_usenet(&self, release: NzbRelease, target: TvTarget) -> super::TvDecision<'static> {
+        self.decide_release(ReleaseRef::Usenet(Box::leak(Box::new(release))), target)
+    }
+
+    fn decide_release(
+        &self,
+        release: ReleaseRef<'static>,
+        target: TvTarget,
+    ) -> super::TvDecision<'static> {
         let profile = Box::leak(Box::new(profile("any")));
         let limits = Box::leak(Box::new(limits()));
         // The decision borrows the context pieces, so leak clones for the
@@ -1697,7 +1731,6 @@ impl TvFixture {
         let existing: &'static HashMap<i32, TvExisting> =
             Box::leak(Box::new(self.existing.clone()));
         let active: &'static [i32] = Box::leak(Box::new(self.active.clone()));
-        let rel = release(title, size_mb, self.seeders);
         let ctx = TvContext {
             show: TvShow {
                 title: "Example Show",
@@ -1723,7 +1756,7 @@ impl TvFixture {
         evaluate_tv(
             &ctx,
             Candidate {
-                release: ReleaseRef::Torrent(Box::leak(Box::new(rel))),
+                release,
                 indexer_priority: 1,
                 indexer_tags: &[],
                 indexer_retention_days: None,
@@ -1775,6 +1808,20 @@ fn a_season_pack_covers_the_whole_season() {
         TvTarget::Season(1),
     );
     assert_eq!(d.covered_episode_ids, [1, 2, 3]);
+    assert!(d.accepted(), "{:?}", d.rejections);
+}
+
+#[test]
+fn a_password_protected_nzb_pack_is_rejected_for_tv() {
+    let mut protected = nzb("Example.Show.S01.1080p.WEBDL.x264-GRP", 9000, Some(24));
+    protected.password_protected = Some(true);
+    let d = TvFixture::new().decide_usenet(protected, TvTarget::Season(1));
+    assert_eq!(d.rejections, vec![R::PasswordProtected]);
+    assert!(!d.accepted());
+
+    let mut clean = nzb("Example.Show.S01.1080p.WEBDL.x264-GRP", 9000, Some(24));
+    clean.password_protected = Some(false);
+    let d = TvFixture::new().decide_usenet(clean, TvTarget::Season(1));
     assert!(d.accepted(), "{:?}", d.rejections);
 }
 

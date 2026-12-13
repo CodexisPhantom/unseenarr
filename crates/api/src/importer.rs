@@ -34,17 +34,34 @@ const CROSS_DEVICE_ERROR: i32 = 17;
 #[derive(Debug)]
 pub enum ImportError {
     NotFound(String),
+    /// The source is a folder that holds no video file.
+    NoVideo(String),
     Invalid(String),
     Failed(String),
     Io(io::Error),
 }
 
+impl ImportError {
+    /// Whether a source scan failed the way a completed move import leaves
+    /// the source. `find_source_video` and `find_source_videos` return
+    /// `NotFound` only when the source path itself is gone, and `NoVideo`
+    /// only when the source folder holds no video file. Those are the two
+    /// outcomes a move import explains. Every other scan error (an I/O
+    /// error, or a source that is present but is not a video file) says
+    /// nothing about an earlier move, so the move-retry fallback in the
+    /// importers must not treat it as one.
+    fn source_gone_after_move(&self) -> bool {
+        matches!(self, Self::NotFound(_) | Self::NoVideo(_))
+    }
+}
+
 impl fmt::Display for ImportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotFound(message) | Self::Invalid(message) | Self::Failed(message) => {
-                f.write_str(message)
-            }
+            Self::NotFound(message)
+            | Self::NoVideo(message)
+            | Self::Invalid(message)
+            | Self::Failed(message) => f.write_str(message),
             Self::Io(error) => error.fmt(f),
         }
     }
@@ -839,12 +856,93 @@ pub(crate) async fn import_with(
             .and_then(|client| client.model.local_path.as_deref()),
         content_path,
     );
-    let scan = content.clone();
-    let source = tokio::task::spawn_blocking(move || find_source_video(Path::new(&scan)))
-        .await
-        .map_err(join_failed)??;
-
     let movie_dir = Path::new(&root.path).join(&movie.model.folder_name);
+    let scan = content.clone();
+    let source = match tokio::task::spawn_blocking(move || find_source_video(Path::new(&scan)))
+        .await
+        .map_err(join_failed)?
+    {
+        Ok(source) => source,
+        Err(error) => {
+            if !error.source_gone_after_move() {
+                return Err(error);
+            }
+            // A Usenet import moves its file. When an earlier attempt placed
+            // and recorded it and then stopped before marking the download
+            // imported, the source scan finds nothing left. The recorded
+            // file of this profile, added after the grab at the download
+            // quality, counts as placed. An unmanaged file recorded by
+            // that attempt becomes the managed file, as the existing file
+            // branch below does for a source that is still there.
+            let known = db::movies::files_of(context.db, movie_id)
+                .await
+                .map_err(failed)?;
+            // An unmanaged candidate must sit at the exact target name,
+            // which the content path still gives when it names the moved
+            // file. A folder source names no file, so only a managed file
+            // counts then. Without this check any same quality file adopted
+            // after the grab could be taken for this download's file.
+            let expected = Path::new(&content)
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .filter(|name| is_movie_video(name) && !is_sample(name))
+                .map(|_| {
+                    target_name(
+                        &context.naming,
+                        &movie.model,
+                        &download,
+                        Path::new(&content),
+                    )
+                });
+            let candidate = known.iter().find(|file| {
+                file.quality_id == download.quality_id
+                    && file.added_at.as_str() >= download.grabbed_at.as_str()
+                    && (file.movie_profile_id == Some(profile_id)
+                        || (file.movie_profile_id.is_none()
+                            && expected
+                                .as_deref()
+                                .is_some_and(|name| same_name(&file.relative_path, name))))
+                    && movie_dir.join(&file.relative_path).exists()
+            });
+            let Some(candidate) = candidate.cloned() else {
+                return Err(error);
+            };
+            let target = movie_dir.join(&candidate.relative_path);
+            let mut deleted_files = Vec::new();
+            if candidate.movie_profile_id.is_none() {
+                db::movies::set_managed_file(context.db, profile_id, Some(candidate.id))
+                    .await
+                    .map_err(movie_failed)?;
+                let old = known
+                    .iter()
+                    .find(|file| {
+                        file.movie_profile_id == Some(profile_id) && file.id != candidate.id
+                    })
+                    .cloned();
+                if let Some(old) = old.as_ref() {
+                    deleted_files.push(DeletedFile::of(old));
+                    remove_replaced(
+                        context.db,
+                        &root.path,
+                        &movie.model.folder_name,
+                        old,
+                        &[],
+                        context.recycle_bin.as_deref(),
+                    )
+                    .await;
+                }
+            }
+            return Ok(Outcome {
+                movie_id,
+                file_id: Some(candidate.id),
+                target: Some(target),
+                hardlinked: false,
+                already: true,
+                deleted_files,
+                skipped_sidecars: Vec::new(),
+            });
+        }
+    };
     let name = target_name(&context.naming, &movie.model, &download, &source);
     let relative = name.clone();
     let files = db::movies::files_of(context.db, movie_id)
@@ -1109,7 +1207,7 @@ pub fn find_source_videos(content: &Path) -> Result<Vec<PathBuf>, ImportError> {
     walk_all_videos(content, &mut found)?;
     found.sort();
     if found.is_empty() {
-        return Err(ImportError::Invalid(format!(
+        return Err(ImportError::NoVideo(format!(
             "{} holds no episode video file",
             content.display()
         )));
@@ -1207,10 +1305,31 @@ pub(crate) async fn import_tv_with(
             .and_then(|client| client.model.local_path.as_deref()),
         content_path,
     );
+    let show_dir = Path::new(&root.path).join(&show.folder_name);
     let scan = content.clone();
-    let videos = tokio::task::spawn_blocking(move || find_source_videos(Path::new(&scan)))
+    let videos = match tokio::task::spawn_blocking(move || find_source_videos(Path::new(&scan)))
         .await
-        .map_err(join_failed)??;
+        .map_err(join_failed)?
+    {
+        Ok(videos) => videos,
+        Err(error) => {
+            if !error.source_gone_after_move() {
+                return Err(error);
+            }
+            // A Usenet import moves its files out of the download folder.
+            // When an earlier attempt recorded every episode and then
+            // stopped before marking the download imported, the source
+            // scan finds nothing left. That rerun is already done, not a
+            // missing source (docs/06-state-machines.md, "Restart").
+            let wanted_ids: Vec<i32> = target_episodes.iter().map(|episode| episode.id).collect();
+            if let Some(outcome) =
+                already_imported_tv(context, &download, show_id, &wanted_ids, &show_dir).await?
+            {
+                return Ok(outcome);
+            }
+            return Err(error);
+        }
+    };
 
     let all_episodes = db::shows::episodes_of(context.db, show_id)
         .await
@@ -1235,7 +1354,6 @@ pub(crate) async fn import_tv_with(
         .map(|episode| (episode.id, episode))
         .collect();
 
-    let show_dir = Path::new(&root.path).join(&show.folder_name);
     let move_source = client
         .as_ref()
         .is_some_and(|client| client.model.kind == "sabnzbd");
@@ -1566,6 +1684,15 @@ pub(crate) async fn import_tv_with(
         return Err(error);
     }
     if placed.is_empty() {
+        // Every file left in a pack folder can be a skipped one (an episode
+        // this download does not list) after a move import already placed
+        // the rest. Recorded files for this download count as placed.
+        let wanted_ids: Vec<i32> = target_episodes.iter().map(|episode| episode.id).collect();
+        if let Some(outcome) =
+            already_imported_tv(context, &download, show_id, &wanted_ids, &show_dir).await?
+        {
+            return Ok(outcome);
+        }
         return Err(ImportError::Invalid(format!(
             "no match: no file in the download matched an episode of {} ({})",
             show.title,
@@ -1587,6 +1714,60 @@ pub(crate) async fn import_tv_with(
         skipped,
         skipped_sidecars,
     })
+}
+
+/// The outcome when an earlier attempt of this download already recorded
+/// a file for every episode it covers and each file is still at its target
+/// path. A recorded file counts only when it belongs to this download: its
+/// scene name is the release title the import stored, and its show profile
+/// is the download's. An upgrade's replaced files and adopted library
+/// files do not match, so a rerun with its source gone still fails instead
+/// of marking the download imported with somebody else's files.
+async fn already_imported_tv(
+    context: &Context<'_>,
+    download: &downloads::Model,
+    show_id: i32,
+    episode_ids: &[i32],
+    show_dir: &Path,
+) -> Result<Option<TvOutcome>, ImportError> {
+    if episode_ids.is_empty() {
+        return Ok(None);
+    }
+    let mut files = Vec::new();
+    let mut targets = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for episode_id in episode_ids {
+        let covering = db::shows::files_of_episode(context.db, *episode_id)
+            .await
+            .map_err(failed)?;
+        let found = covering.iter().find(|file| {
+            file.show_profile_id == download.show_profile_id
+                && file.scene_name.as_deref() == Some(download.release_title.as_str())
+                && show_dir.join(&file.relative_path).exists()
+        });
+        let Some(file) = found else {
+            return Ok(None);
+        };
+        if seen.insert(file.id) {
+            files.push(TvFileOutcome {
+                file_id: file.id,
+                deleted_files: Vec::new(),
+            });
+            targets.push(show_dir.join(&file.relative_path));
+        }
+    }
+    if files.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(TvOutcome {
+        show_id,
+        files,
+        targets,
+        hardlinked: false,
+        already: true,
+        skipped: Vec::new(),
+        skipped_sidecars: Vec::new(),
+    }))
 }
 
 /// The files next to a video named `<stem>.<anything>.<extension>` with an
@@ -1842,7 +2023,7 @@ pub fn find_source_video(content: &Path) -> Result<PathBuf, ImportError> {
     let mut best: Option<(u64, PathBuf)> = None;
     walk_videos(content, &mut best)?;
     best.map(|(_, path)| path).ok_or_else(|| {
-        ImportError::Invalid(format!("{} holds no movie video file", content.display()))
+        ImportError::NoVideo(format!("{} holds no movie video file", content.display()))
     })
 }
 
@@ -2398,6 +2579,149 @@ mod tests {
         let target = placed.target.unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"movie");
         assert!(!source.exists(), "the usenet source is moved, not kept");
+
+        // Running the import again finds the source gone, because the move
+        // took it. The recorded file counts as placed, so the retry makes
+        // no second file and no error. This is the crash window between
+        // recording the file and marking the download imported.
+        let again = import_with(&context, download.id).await.unwrap();
+        assert!(again.already);
+        assert_eq!(again.file_id, placed.file_id);
+        assert_eq!(again.target.as_deref(), Some(target.as_path()));
+        let files = db::movies::files_of(&db, movie_id).await.unwrap();
+        assert_eq!(files.len(), 1);
+    }
+
+    #[test]
+    fn only_a_missing_source_or_a_folder_without_videos_counts_as_moved() {
+        assert!(
+            ImportError::NotFound("the source /gone/movie.mkv does not exist".into())
+                .source_gone_after_move()
+        );
+        assert!(
+            ImportError::NoVideo("/done holds no movie video file".into()).source_gone_after_move()
+        );
+        assert!(
+            !ImportError::Invalid("/notes.txt is not a movie video file".into())
+                .source_gone_after_move()
+        );
+        assert!(
+            !ImportError::Invalid("/odd is neither a file nor a directory".into())
+                .source_gone_after_move()
+        );
+        assert!(
+            !ImportError::Io(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+                .source_gone_after_move()
+        );
+        assert!(!ImportError::Failed("boom".into()).source_gone_after_move());
+    }
+
+    #[tokio::test]
+    async fn a_usenet_folder_import_retry_counts_the_recorded_file() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let profile = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[profile]).await;
+        let client = sab_client(&db).await;
+        let folder = downloads.path().join("The.Matrix.1999.1080p.BluRay");
+        fs::create_dir(&folder).unwrap();
+        let source = folder.join("The.Matrix.1999.1080p.BluRay.mkv");
+        fs::write(&source, b"movie").unwrap();
+        let download = db::downloads::create(
+            &db,
+            db::downloads::NewDownload {
+                movie_id,
+                movie_profile_id: Some(profiles[0]),
+                indexer_id: None,
+                download_client_id: Some(client),
+                client_download_id: "SABnzbd_nzo_folder".into(),
+                release_title: "The.Matrix.1999.1080p.BluRay".into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 10_000_000_000,
+                state: "completed".into(),
+            },
+        )
+        .await
+        .unwrap();
+        db::downloads::set_content_path(&db, download.id, &folder.to_string_lossy())
+            .await
+            .unwrap();
+        let context = context(&db).await;
+
+        let placed = import_with(&context, download.id).await.unwrap();
+        assert!(!source.exists(), "the usenet source is moved, not kept");
+        assert!(folder.exists(), "the emptied folder is left behind");
+
+        // The retry scan finds the folder holds no video, which the move
+        // explains. The recorded file counts as placed.
+        let again = import_with(&context, download.id).await.unwrap();
+        assert!(again.already);
+        assert_eq!(again.file_id, placed.file_id);
+        let files = db::movies::files_of(&db, movie_id).await.unwrap();
+        assert_eq!(files.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unrelated_source_scan_error_does_not_count_the_recorded_file() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let profile = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[profile]).await;
+        let client = sab_client(&db).await;
+        let source = downloads.path().join("The.Matrix.1999.1080p.BluRay.mkv");
+        fs::write(&source, b"movie").unwrap();
+        let download = db::downloads::create(
+            &db,
+            db::downloads::NewDownload {
+                movie_id,
+                movie_profile_id: Some(profiles[0]),
+                indexer_id: None,
+                download_client_id: Some(client),
+                client_download_id: "SABnzbd_nzo_bad_source".into(),
+                release_title: "The.Matrix.1999.1080p.BluRay".into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 10_000_000_000,
+                state: "completed".into(),
+            },
+        )
+        .await
+        .unwrap();
+        db::downloads::set_content_path(&db, download.id, &source.to_string_lossy())
+            .await
+            .unwrap();
+        let context = context(&db).await;
+
+        let placed = import_with(&context, download.id).await.unwrap();
+        let files = db::movies::files_of(&db, movie_id).await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].id, placed.file_id.unwrap());
+
+        // The recorded file matches this download, but the scan now fails
+        // for a reason a move does not explain. The retry must fail too.
+        let not_video = downloads.path().join("notes.txt");
+        fs::write(&not_video, b"notes").unwrap();
+        db::downloads::set_content_path(&db, download.id, &not_video.to_string_lossy())
+            .await
+            .unwrap();
+        let error = import_with(&context, download.id).await.unwrap_err();
+        assert!(error.to_string().contains("not a movie video file"));
+
+        // A path under a regular file fails the scan with an I/O error.
+        let blocker = downloads.path().join("blocker");
+        fs::write(&blocker, b"file").unwrap();
+        let bad_path = blocker.join("The.Matrix.1999.1080p.BluRay.mkv");
+        db::downloads::set_content_path(&db, download.id, &bad_path.to_string_lossy())
+            .await
+            .unwrap();
+        let error = import_with(&context, download.id).await.unwrap_err();
+        assert!(matches!(error, ImportError::Io(_)), "{error:?}");
+
+        let files = db::movies::files_of(&db, movie_id).await.unwrap();
+        assert_eq!(files.len(), 1);
     }
 
     #[test]

@@ -154,6 +154,18 @@ impl<'a> ReleaseRef<'a> {
         }
     }
 
+    /// Whether the indexer marks the release password protected. The
+    /// `password` attribute is a flag, not the password itself, so
+    /// `Some(true)` means Unseenarr has no password to give SABnzbd.
+    /// Torrents and unmarked NZBs answer `None` or `Some(false)`.
+    #[must_use]
+    pub const fn password_protected(self) -> Option<bool> {
+        match self {
+            Self::Torrent(_) => None,
+            Self::Usenet(r) => r.password_protected,
+        }
+    }
+
     /// Posting date on Usenet (`usenetdate` falling back to `pubDate`) for
     /// NZBs, or `pubDate` for torrents.
     #[must_use]
@@ -303,6 +315,9 @@ pub enum Rejection {
     EpisodeNotWanted,
     /// A covered episode is already in an active download (TV searches).
     AlreadyDownloading,
+    /// The NZB is password protected and the indexer gives no password to
+    /// pass to SABnzbd, so the release cannot be unpacked.
+    PasswordProtected,
 }
 
 impl Rejection {
@@ -330,6 +345,7 @@ impl Rejection {
             Self::SplitEpisode => "split_episode",
             Self::EpisodeNotWanted => "episode_not_wanted",
             Self::AlreadyDownloading => "already_downloading",
+            Self::PasswordProtected => "password_protected",
         }
     }
 
@@ -357,6 +373,7 @@ impl Rejection {
             Self::SplitEpisode => "A split episode can only be grabbed by hand",
             Self::EpisodeNotWanted => "An episode this release covers is not wanted",
             Self::AlreadyDownloading => "An episode this release covers is already downloading",
+            Self::PasswordProtected => "Release is password protected",
         }
     }
 }
@@ -749,6 +766,9 @@ pub fn evaluate<'a>(ctx: &Context<'a>, candidate: Candidate<'a>) -> Decision<'a>
     }
     if too_few_seeders(release, ctx.minimum_seeders) {
         rejections.push(Rejection::TooFewSeeders);
+    }
+    if release.password_protected() == Some(true) {
+        rejections.push(Rejection::PasswordProtected);
     }
 
     let preferred_distance = limits
@@ -1363,6 +1383,11 @@ pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecis
     // 16. Minimum seeders (torrents only; a hand grab does not override it).
     if too_few_seeders(release, ctx.minimum_seeders) {
         rejections.push(Rejection::TooFewSeeders);
+    }
+    // 17. Password protected NZB. The indexer gives no password to pass
+    // to SABnzbd, as for movies.
+    if release.password_protected() == Some(true) {
+        rejections.push(Rejection::PasswordProtected);
     }
 
     let preferred_distance = limits

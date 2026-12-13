@@ -579,3 +579,271 @@ async fn a_season_pack_fixture_imports_every_episode_with_the_sonarr_names() {
         .await
         .unwrap();
 }
+
+/// A SABnzbd season pack download over a fresh show: three episode files in
+/// the pack folder, plus the skipped files when `with_skipped` is set.
+/// Returns the show id, its episode ids and the download id.
+async fn sab_pack_download(
+    state: &AppState,
+    library: &TempDir,
+    downloads_dir: &TempDir,
+    with_skipped: bool,
+) -> (i32, Vec<i32>, i32) {
+    let (show_id, episode_ids) = seed_show(state, &library.path().to_string_lossy()).await;
+    let client_id = db::download_clients::create(
+        &state.db,
+        db::download_clients::Values {
+            name: "SABnzbd".into(),
+            kind: "sabnzbd".into(),
+            url: "http://sabnzbd.test:8080".into(),
+            username: None,
+            password: None,
+            api_key: Some(db::secret::encrypt(
+                &state.secrets,
+                &db::secret::Secret::new("key"),
+            )),
+            category: CATEGORY.into(),
+            remote_path: None,
+            local_path: None,
+            enabled: true,
+            remove_completed: false,
+            tags: Vec::new(),
+        },
+    )
+    .await
+    .unwrap()
+    .model
+    .id;
+    let pack = downloads_dir.path();
+    for number in 1..=3 {
+        std::fs::write(
+            pack.join(format!(
+                "Example.Show.S01E{number:02}.1080p.WEBDL.x264-GRP.mkv"
+            )),
+            format!("episode {number}"),
+        )
+        .unwrap();
+    }
+    if with_skipped {
+        std::fs::write(
+            pack.join("Example.Show.S01E04.1080p.WEBDL.x264-GRP.mkv"),
+            "episode 4",
+        )
+        .unwrap();
+        std::fs::write(pack.join("Example.Show.S01E02.sample.mkv"), "sample").unwrap();
+    }
+    let download = db::downloads::create_for_show(
+        &state.db,
+        db::downloads::NewShowDownload {
+            show_profile_id: None,
+            show_id,
+            episode_ids: episode_ids.clone(),
+            indexer_id: None,
+            download_client_id: Some(client_id),
+            client_download_id: "SABnzbd_nzo_pack".into(),
+            release_title: "Example.Show.S01.1080p.WEBDL.x264-GRP".into(),
+            quality_id: 3,
+            custom_format_score: 0,
+            size: 9_000_000_000,
+            state: "completed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::downloads::set_content_path(&state.db, download.id, &pack.to_string_lossy())
+        .await
+        .unwrap();
+    (show_id, episode_ids, download.id)
+}
+
+#[tokio::test]
+async fn a_sabnzbd_season_pack_moves_each_episode_out_of_the_pack_folder() {
+    let (state, _dir) = direct_state().await;
+    let library = tempfile::tempdir().unwrap();
+    let downloads_dir = tempfile::tempdir().unwrap();
+    let pack = downloads_dir.path().to_path_buf();
+    let (show_id, episode_ids, download_id) =
+        sab_pack_download(&state, &library, &downloads_dir, true).await;
+
+    let summary = api::importer::run_pending(&state).await;
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 1,
+            failed: 0
+        }
+    );
+
+    let season_dir = library.path().join("Example Show").join("Season 1");
+    for number in 1..=3 {
+        let target = season_dir.join(format!(
+            "Example Show - S01E{number:02} - Episode {number} WEBDL-1080p.mkv"
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&target)
+                .unwrap_or_else(|_| panic!("expected imported file {}", target.display())),
+            format!("episode {number}")
+        );
+        // Usenet imports move: the pack keeps none of the imported files.
+        assert!(
+            !pack
+                .join(format!(
+                    "Example.Show.S01E{number:02}.1080p.WEBDL.x264-GRP.mkv"
+                ))
+                .exists(),
+            "episode {number} source should be moved"
+        );
+    }
+    // Files the download does not list stay where they are.
+    assert!(
+        pack.join("Example.Show.S01E04.1080p.WEBDL.x264-GRP.mkv")
+            .exists()
+    );
+    assert!(pack.join("Example.Show.S01E02.sample.mkv").exists());
+
+    let files = db::shows::files_of(&state.db, show_id).await.unwrap();
+    assert_eq!(files.len(), 3, "every pack episode is recorded once");
+    for (index, file) in files.iter().enumerate() {
+        let linked = db::shows::episodes_of_file(&state.db, file.id)
+            .await
+            .unwrap();
+        assert_eq!(linked.len(), 1, "{}", file.relative_path);
+        assert_eq!(linked[0].id, episode_ids[index]);
+    }
+    let stored = db::downloads::find(&state.db, download_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, "imported");
+}
+
+#[tokio::test]
+async fn a_sabnzbd_pack_rerun_after_the_move_records_no_second_files() {
+    let (state, _dir) = direct_state().await;
+    let library = tempfile::tempdir().unwrap();
+    let downloads_dir = tempfile::tempdir().unwrap();
+    let (show_id, _episode_ids, download_id) =
+        sab_pack_download(&state, &library, &downloads_dir, false).await;
+
+    let summary = api::importer::run_pending(&state).await;
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 1,
+            failed: 0
+        }
+    );
+    let before: Vec<i32> = db::shows::files_of(&state.db, show_id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|file| file.id)
+        .collect();
+    assert_eq!(before.len(), 3);
+
+    // A crash after the moves and records, before the download was marked
+    // imported, leaves it in `importing` with an empty pack folder. The
+    // rerun finds no source left and must finish from the records alone.
+    let stored = downloads::Entity::find_by_id(download_id)
+        .one(&state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut active: downloads::ActiveModel = stored.into();
+    active.state = Set("importing".into());
+    active.update(&state.db).await.unwrap();
+
+    let summary = api::importer::run_pending(&state).await;
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 1,
+            failed: 0
+        }
+    );
+    let after: Vec<i32> = db::shows::files_of(&state.db, show_id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|file| file.id)
+        .collect();
+    assert_eq!(after, before, "the rerun records no second files");
+    let stored = db::downloads::find(&state.db, download_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, "imported");
+}
+
+#[tokio::test]
+async fn a_sabnzbd_pack_rerun_with_an_invalid_source_path_fails() {
+    let (state, _dir) = direct_state().await;
+    let library = tempfile::tempdir().unwrap();
+    let downloads_dir = tempfile::tempdir().unwrap();
+    let (show_id, _episode_ids, download_id) =
+        sab_pack_download(&state, &library, &downloads_dir, false).await;
+
+    let summary = api::importer::run_pending(&state).await;
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 1,
+            failed: 0
+        }
+    );
+    let before: Vec<i32> = db::shows::files_of(&state.db, show_id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|file| file.id)
+        .collect();
+    assert_eq!(before.len(), 3);
+
+    // The recorded files match this download, but the rerun source scan
+    // fails for a reason a move does not explain. A present file that is
+    // not an episode video is not a moved pack, so the rerun must fail
+    // instead of finishing from the records.
+    let not_video = downloads_dir.path().join("notes.txt");
+    std::fs::write(&not_video, "notes").unwrap();
+    let stored = downloads::Entity::find_by_id(download_id)
+        .one(&state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut active: downloads::ActiveModel = stored.into();
+    active.state = Set("importing".into());
+    active.update(&state.db).await.unwrap();
+    db::downloads::set_content_path(&state.db, download_id, &not_video.to_string_lossy())
+        .await
+        .unwrap();
+
+    let summary = api::importer::run_pending(&state).await;
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 0,
+            failed: 1
+        }
+    );
+    let after: Vec<i32> = db::shows::files_of(&state.db, show_id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|file| file.id)
+        .collect();
+    assert_eq!(after, before, "the failed rerun records no second files");
+    let stored = db::downloads::find(&state.db, download_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, "importFailed");
+    assert!(
+        stored
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("not an episode video file"),
+        "{:?}",
+        stored.error
+    );
+}

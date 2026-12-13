@@ -99,6 +99,23 @@ fn map_qb_state(raw: &str) -> Option<&'static str> {
     }
 }
 
+/// SABnzbd statuses for work after the bytes arrive. The percentage stays
+/// at 100 during these phases, so their time does not count as a stall
+/// (docs/06-state-machines.md, "Download").
+pub(crate) fn sab_post_processing(raw: &str) -> bool {
+    matches!(
+        raw,
+        "Verifying"
+            | "QuickCheck"
+            | "Repairing"
+            | "Extracting"
+            | "Unpacking"
+            | "Moving"
+            | "Running"
+            | "Postprocessing"
+    )
+}
+
 fn map_sab_state(raw: &str) -> Option<&'static str> {
     match raw {
         "Paused" => Some("paused"),
@@ -637,4 +654,37 @@ pub async fn match_queue_item(
         .map_err(failed)?
         .ok_or_else(Problem::not_found)?;
     rerun_import(&state, &matched, &movie.model.title, library_id).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{map_sab_state, sab_post_processing};
+
+    #[test]
+    fn every_sab_post_processing_status_stays_downloading() {
+        // docs/06-state-machines.md names Repairing, Extracting, Verifying,
+        // Unpacking and Moving. The rest are the same phase in SABnzbd.
+        for status in [
+            "Repairing",
+            "Extracting",
+            "Verifying",
+            "Unpacking",
+            "Moving",
+            "QuickCheck",
+            "Running",
+            "Postprocessing",
+        ] {
+            assert_eq!(map_sab_state(status), Some("downloading"), "{status}");
+            assert!(sab_post_processing(status), "{status}");
+        }
+        for status in ["Downloading", "Fetching", "Grabbing"] {
+            assert_eq!(map_sab_state(status), Some("downloading"), "{status}");
+            assert!(!sab_post_processing(status), "{status}");
+        }
+        assert_eq!(map_sab_state("Paused"), Some("paused"));
+        assert_eq!(map_sab_state("Queued"), Some("queued"));
+        assert_eq!(map_sab_state("Completed"), None);
+        assert!(!sab_post_processing("Completed"));
+        assert!(!sab_post_processing(""));
+    }
 }

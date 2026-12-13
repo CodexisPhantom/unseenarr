@@ -171,6 +171,14 @@ Implementation notes (`newznab.rs`):
 - Parses `newznab:attr` fields (`size`, `category`, `grabs`, `usenetdate`,
   `imdb`, `tmdbid`, `files`, `poster`, `group`, `password`) and computes
   `age_hours` / `age_days` from `usenetdate` (falling back to `pubDate`).
+  The `password` attribute is a flag in the recorded feeds (0 and 1, also
+  read as yes/no and true/false). It is not the password itself.
+  `password_protected` is `true` only when the flag says so. Scoring
+  rejects a protected NZB with `password_protected` (see
+  [07-release-scoring.md](07-release-scoring.md)), so SABnzbd is never
+  sent one and no password parameter is passed on add. A protected NZB
+  therefore never reaches the unpack step, where it would fail and take
+  the blocklist path.
 - Indexer rows accept `kind = "newznab"` alongside `"torznab"`, share the same
   write-only encrypted `api_key` and outbound proxy rules, and validate via
   `t=caps` followed by an RSS fetch with `limit=1`.
@@ -207,6 +215,16 @@ Rules of the client in `core` (`qbittorrent.rs`):
   untracked. The delete keeps its files.
 - The session cookie is kept between calls. A 403 on a call logs in again once
   and repeats the call; a second 403 is `Credentials`. An API key never logs in.
+- Seeding finished, for the per-client `remove_completed` option, means:
+  progress is complete, the torrent state is `pausedUP` or `stoppedUP`, and
+  a limit set in qBittorrent is reached. The ratio limit wins first, then the
+  seeding time limit. A per-torrent limit of -2 means the global max ratio or
+  max seeding time from app preferences. A limit of -1, or no limit, never
+  finishes. The download poller checks every imported torrent of a client
+  with the option on, on each poll, and deletes a finished torrent only
+  after listing it again in the same call, so a torrent that resumed seeding
+  since the first listing is left alone. With the option off no delete call
+  is sent for an imported torrent.
 
 ## SABnzbd (M9)
 
@@ -220,7 +238,16 @@ Rules of the client in `core` (`qbittorrent.rs`):
 
 - Add takes an http(s) NZB URL as `name` and the category as `cat`, with
   `nzbname` only when a display name is given, and returns the first of
-  `nzo_ids`.
+  `nzo_ids`. No password is sent: password protected NZBs are rejected at
+  scoring and never grabbed (see the Newznab notes above).
+- A queue slot in a post-processing status (`Verifying`, `QuickCheck`,
+  `Repairing`, `Extracting`, `Unpacking`, `Moving`, `Running`,
+  `Postprocessing`) is an active download. The poller keeps the download in
+  `Downloading` and does not count its time toward the stall limit.
+  `Fetching` and `Grabbing` are active download phases and do count. A
+  history slot counts the same way when the job is no longer in the queue:
+  `Completed` completes the download, `Failed` fails it with
+  `fail_message`, and any other status stays in progress.
 - Queue and history take `cat` and keep only the slots of that category.
 - Delete finds our ids first and deletes queue ids with
   `mode=queue&name=delete&value=&del_files=`, history ids with
