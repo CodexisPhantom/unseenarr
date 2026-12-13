@@ -8,7 +8,7 @@
 
 use axum::Json;
 use axum::extract::State;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -90,16 +90,16 @@ pub async fn history_retention_days(state: &AppState) -> i64 {
 }
 
 /// The cutoff for a retention window, in the stored timestamp format.
-/// `None` when the window is zero: nothing is pruned.
+/// `None` when the window is zero: nothing is pruned. A window too large
+/// to subtract from `now` also prunes nothing: every stored row is newer
+/// than any cutoff that far back, and the unchecked subtraction would
+/// panic instead.
 fn cutoff(retention_days: i64, now: DateTime<Utc>) -> Option<String> {
     if retention_days <= 0 {
         return None;
     }
-    Some(
-        (now - Duration::days(retention_days))
-            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-            .to_string(),
-    )
+    let start = now.checked_sub_signed(TimeDelta::try_days(retention_days)?)?;
+    Some(start.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
 }
 
 /// Deletes audit log rows older than `audit_log.retention_days` and
@@ -248,6 +248,7 @@ mod tests {
             .with_timezone(&Utc);
         assert_eq!(cutoff(0, now), None);
         assert_eq!(cutoff(-1, now), None);
+        assert_eq!(cutoff(i64::MAX, now), None);
         assert_eq!(cutoff(7, now).as_deref(), Some("2026-11-24T12:00:00.000Z"));
     }
 }
