@@ -807,6 +807,26 @@ fn app_router_passes_route_coverage() {
             ),
             profiles(
                 Method::GET,
+                "/api/v1/settings/logs",
+                Permission::SettingsRead
+            ),
+            profiles(
+                Method::PUT,
+                "/api/v1/settings/logs",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::GET,
+                "/api/v1/settings/retention",
+                Permission::SettingsRead
+            ),
+            profiles(
+                Method::PUT,
+                "/api/v1/settings/retention",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::GET,
                 "/api/v1/settings/notifications",
                 Permission::SettingsRead
             ),

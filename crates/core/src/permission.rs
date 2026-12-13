@@ -66,6 +66,8 @@ macro_rules! for_each_permission {
             SystemBackup => "system:backup",
             SystemTasks => "system:tasks",
             SystemAudit => "system:audit",
+            RequestsCreate => "requests:create",
+            RequestsApprove => "requests:approve",
         }
     };
 }
@@ -398,7 +400,13 @@ mod tests {
 
     #[test]
     fn unknown_strings_are_ignored() {
-        let user = EffectivePermissions::new(false, ["library:read", "requests:approve", "", "*"]);
+        let user = EffectivePermissions::new(false, ["library:read", "requests:delete", "", "*"]);
+        assert!(
+            EffectivePermissions::new(false, ["requests:create"]).has(Permission::RequestsCreate)
+        );
+        assert!(
+            EffectivePermissions::new(false, ["requests:approve"]).has(Permission::RequestsApprove)
+        );
         assert_eq!(user.iter().collect::<Vec<_>>(), [Permission::LibraryRead]);
     }
 

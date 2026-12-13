@@ -628,6 +628,46 @@ async fn deleting_a_show_removes_it() {
 }
 
 #[tokio::test]
+async fn a_failed_show_folder_discard_deletes_nothing_and_says_so() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let show = add(&lib, "all").await;
+    let folder = lib.dir.path().join(show["folderName"].as_str().unwrap());
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("ep.mkv"), b"video").unwrap();
+    // Force the discard to fail: a recycle bin path overlapping the root
+    // folder is refused by `recycle_bin::discard`.
+    db::settings::set_string(
+        &lib.app.state.db,
+        "recycle_bin.path",
+        &lib.dir.path().to_string_lossy(),
+    )
+    .await
+    .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{SHOWS}/{}?deleteFiles=true", show["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+    assert_eq!(reply["code"], "recycle_bin_discard_failed", "{reply}");
+    let detail = reply["detail"].as_str().unwrap_or_default();
+    assert!(detail.starts_with("Nothing was deleted"), "{detail}");
+    // The discard runs before the row goes, so both survive the failure.
+    let (status, _) = lib
+        .app
+        .owner(Method::GET, &format!("{SHOWS}/{}", show["id"]), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(folder.join("ep.mkv").exists());
+}
+
+#[tokio::test]
 async fn changes_are_audited() {
     let server = MockServer::start().await;
     tmdb_show(&server).await;

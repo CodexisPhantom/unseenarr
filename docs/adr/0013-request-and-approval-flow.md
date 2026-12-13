@@ -29,8 +29,8 @@ are scoped per library like every other permission.
   [15-permissions.md](../15-permissions.md) under "Request flow (design)" only,
   so the catalog test keeps matching the enum. Both follow the existing rules:
   per-library scope, Owner gets them automatically, custom roles only through
-  an explicit grant, and the Member template pre-fills `requests:create`
-  instead of `library:add` for new roles. Existing roles do not change.
+  an explicit grant, and the Member template keeps `library:add` and
+  gains `requests:create` for new roles. Existing roles do not change.
 - **Who may request:** any enabled user with `requests:create` in the target
   library, by session or by an API key that carries the permission. Requesters
   get their own lookup route (`GET /requests/lookup`), so they need no

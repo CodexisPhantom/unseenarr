@@ -708,6 +708,116 @@ async fn retention_setting_override_and_startup_pruning() {
 }
 
 #[tokio::test]
+async fn log_retention_settings_endpoint_saves_validates_and_prunes() {
+    let mut app = App::new().await;
+    std::fs::create_dir_all(&app.logs_dir).unwrap();
+
+    let (status, body) = app.owner("/api/v1/settings/logs").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["retentionDays"], 14);
+    assert_eq!(body["overridden"], json!([]));
+
+    // Unauthenticated, and without the settings permissions, are refused.
+    let (status, _, _) = app
+        .send(Method::GET, "/api/v1/settings/logs", None, None)
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let reader = app
+        .member("log-reader@example.com", &["settings:read"])
+        .await;
+    let (status, _, _) = app
+        .send(Method::GET, "/api/v1/settings/logs", Some(&reader), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, body) = app
+        .send(
+            Method::PUT,
+            "/api/v1/settings/logs",
+            Some(&reader),
+            Some(json!({ "retentionDays": 3 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["requiredPermission"], "settings:manage");
+    let no_access = app
+        .member("log-no-access@example.com", &["system:logs"])
+        .await;
+    let (status, _, body) = app
+        .send(Method::GET, "/api/v1/settings/logs", Some(&no_access), None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["requiredPermission"], "settings:read");
+
+    // Out of range values are refused and change nothing.
+    let owner_cookie = app.owner.clone();
+    for patch in [
+        json!({ "retentionDays": 0 }),
+        json!({ "retentionDays": -1 }),
+        json!({ "retentionDays": 3651 }),
+    ] {
+        let (status, _, body) = app
+            .send(
+                Method::PUT,
+                "/api/v1/settings/logs",
+                Some(&owner_cookie),
+                Some(patch),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["code"], "validation");
+    }
+
+    // Saving a window prunes with it at once, not only at the next daily run.
+    let today = Utc::now().date_naive();
+    let drop = log_file_name(today - TimeDelta::days(10));
+    let keep = log_file_name(today);
+    std::fs::write(app.logs_dir.join(&drop), "line\n").unwrap();
+    std::fs::write(app.logs_dir.join(&keep), "line\n").unwrap();
+    let (status, _, body) = app
+        .send(
+            Method::PUT,
+            "/api/v1/settings/logs",
+            Some(&owner_cookie),
+            Some(json!({ "retentionDays": 3 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["retentionDays"], 3);
+    assert!(!app.logs_dir.join(&drop).exists());
+    assert!(app.logs_dir.join(&keep).exists());
+
+    let (_, body) = app.owner("/api/v1/logs").await;
+    assert_eq!(body["retentionDays"], 3);
+
+    // An environment override is read-only.
+    app.state.settings_overrides = Overrides::from_vars([(
+        "UNSEENARR_SETTING_LOGS_RETENTION_DAYS".to_owned(),
+        "9".to_owned(),
+    )]);
+    app.router = router(app.state.clone());
+    let (status, body) = app.owner("/api/v1/settings/logs").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["retentionDays"], 9);
+    assert_eq!(body["overridden"], json!(["retentionDays"]));
+    let (status, _, body) = app
+        .send(
+            Method::PUT,
+            "/api/v1/settings/logs",
+            Some(&owner_cookie),
+            Some(json!({ "retentionDays": 2 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "setting_overridden");
+    assert!(
+        body["detail"]
+            .as_str()
+            .unwrap()
+            .contains("UNSEENARR_SETTING_LOGS_RETENTION_DAYS")
+    );
+}
+
+#[tokio::test]
 async fn downloads_log_file_and_blocks_path_traversal() {
     let app = App::new().await;
     std::fs::create_dir_all(&app.logs_dir).unwrap();

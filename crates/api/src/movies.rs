@@ -596,7 +596,7 @@ pub async fn delete_movie(
             .ok_or_else(|| failed(format!("unsafe folder name {:?}", movie.folder_name)))?;
         crate::recycle_bin::discard(&state, dir, &movie.folder_name)
             .await
-            .map_err(failed)?;
+            .map_err(crate::recycle_bin::discard_failed)?;
     }
     db::movies::delete(&state.db, id)
         .await
@@ -767,7 +767,7 @@ pub async fn delete_file(
         .ok_or_else(|| failed(format!("unsafe file path {:?}", file.relative_path)))?;
     crate::recycle_bin::discard(&state, path, &file.relative_path)
         .await
-        .map_err(failed)?;
+        .map_err(crate::recycle_bin::discard_failed)?;
     db::movies::delete_file(&state.db, fid)
         .await
         .map_err(failed)?;

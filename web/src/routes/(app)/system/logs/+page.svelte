@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { createInfiniteQuery } from '@tanstack/svelte-query';
+	import { createInfiniteQuery, createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
 	import type { components } from '#lib/api/schema.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
@@ -32,6 +32,8 @@
 	let downloadError = $state('');
 
 	const allowed = $derived(session.can('system:logs'));
+	const canReadSettings = $derived(session.can('settings:read'));
+	const canManageSettings = $derived(session.can('settings:manage'));
 
 	const logs = createInfiniteQuery(() => ({
 		queryKey: ['logs', level, search.trim()],
@@ -61,6 +63,52 @@
 		files.some((file) => file.name === chosenFile) ? chosenFile : (files[0]?.name ?? '')
 	);
 	const selectedFileInfo = $derived(files.find((file) => file.name === selectedFile));
+
+	const settings = createQuery(() => ({
+		queryKey: ['log-settings'],
+		enabled: canReadSettings,
+		queryFn: async () => {
+			const { data, error } = await api.GET('/api/v1/settings/logs');
+			if (!data) throw new Error(error?.detail ?? 'The log settings could not be loaded.');
+			return data;
+		}
+	}));
+
+	let retentionDraft = $state(14);
+	let settingsFailure = $state('');
+
+	$effect(() => {
+		if (settings.data) retentionDraft = settings.data.retentionDays;
+	});
+
+	/** An emptied number input binds as `null`: it is not a change. */
+	function changed(value: unknown, saved: number): value is number {
+		return typeof value === 'number' && Number.isFinite(value) && value !== saved;
+	}
+
+	const retentionDirty = $derived(
+		settings.data ? changed(retentionDraft, settings.data.retentionDays) : false
+	);
+
+	const queryClient = useQueryClient();
+	const saveSettings = createMutation(() => ({
+		mutationFn: async (retentionDays: number) => {
+			const { error } = await api.PUT('/api/v1/settings/logs', { body: { retentionDays } });
+			if (error) throw new Error(error.detail ?? error.title);
+		},
+		onSuccess: () => (settingsFailure = ''),
+		onError: (error) => (settingsFailure = error.message),
+		onSettled: () => {
+			queryClient.invalidateQueries({ queryKey: ['log-settings'] });
+			queryClient.invalidateQueries({ queryKey: ['logs'] });
+		}
+	}));
+
+	function submitSettings() {
+		const current = settings.data;
+		if (!current) return;
+		if (changed(retentionDraft, current.retentionDays)) saveSettings.mutate(retentionDraft);
+	}
 
 	function triggerTextDownload(filename: string, content: string) {
 		const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
@@ -246,4 +294,54 @@
 			</div>
 		{/if}
 	{/if}
+{/if}
+
+{#if canReadSettings}
+	<section aria-labelledby="log-retention-title" class="mt-8">
+		<h2 id="log-retention-title" class="text-lg font-semibold">Retention</h2>
+		<p class="mt-1 text-sm text-muted-foreground">
+			Daily log files older than this many days are deleted once a day. Saving prunes older
+			files at once.
+		</p>
+		{#if settings.isPending}
+			<p class="mt-4 text-muted-foreground">Loading…</p>
+		{:else if settings.isError}
+			<p class="mt-4 text-destructive">{settings.error.message}</p>
+		{:else}
+			{@const current = settings.data}
+			<form
+				class="mt-4 grid max-w-xl gap-4"
+				onsubmit={(event) => {
+					event.preventDefault();
+					submitSettings();
+				}}
+			>
+				<label class="text-sm">
+					<span class="block text-muted-foreground">Daily files kept for, in days</span>
+					<span class="flex items-center gap-2">
+						<Input
+							class="w-32"
+							type="number"
+							required
+							min={1}
+							max={3650}
+							bind:value={retentionDraft}
+							disabled={!canManageSettings || current.overridden.includes('retentionDays')}
+						/>
+						{#if current.overridden.includes('retentionDays')}
+							<Badge variant="secondary">Set by an environment variable</Badge>
+						{/if}
+					</span>
+				</label>
+				{#if settingsFailure}
+					<p role="alert" class="text-sm text-destructive">{settingsFailure}</p>
+				{/if}
+				{#if canManageSettings}
+					<div>
+						<Button type="submit" disabled={!retentionDirty || saveSettings.isPending}>Save</Button>
+					</div>
+				{/if}
+			</form>
+		{/if}
+	</section>
 {/if}

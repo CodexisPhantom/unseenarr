@@ -87,8 +87,12 @@ permission in the catalog". Unknown permission strings in the database are
 ignored at load time. `user_permissions` holds direct grants; a user's
 effective permissions are the union of their roles and their direct grants.
 
-`audit_log` is append-only. `actor_name` is copied at write time so a row
-stays readable after the user is deleted.
+`audit_log` is append-only except for retention pruning. `actor_name` is
+copied at write time so a row stays readable after the user is deleted.
+The daily `audit_log.prune` task deletes rows older than
+`audit_log.retention_days` when that setting is above zero; the default
+is `0`, which keeps every row. `history` rows have the same rule under
+`history.retention_days`.
 
 API keys use our own tables, not the Better Auth API-key plugin. The plugin
 works, but it writes on every verification, uses text ids and has another
@@ -197,8 +201,8 @@ before the send is discarded, and so is a row whose URL cannot be decrypted.
 
 ## Request tables (M11 design)
 
-Designed in the request design (#139, ADR 0013). Created by the requests
-migration (`m0027_requests` as numbered at design time), issue #395.
+Designed in the request design (#139, ADR 0013). Created by migration
+`m0031_requests`, issue #395.
 
 | Table | Columns | Keys and constraints |
 |---|---|---|
@@ -408,7 +412,8 @@ Not in the diagram, because no foreign key touches them: `verification`,
 
 ## Open questions
 
-- Retention of `audit_log` and `history` rows: keep forever, or prune by age.
-  Kept open on purpose: nothing writes these rows before M1 (`audit_log`)
-  and M4 (`history`). The audit log issue (#116) decides for `audit_log`;
-  pruning can be added later without a schema change.
+None. Retention of `audit_log` and `history` rows is decided (issue
+#372): both default to `0` and keep every row. A value above zero in
+`audit_log.retention_days` or `history.retention_days` prunes rows older
+than that many days, daily and on change. See
+[10-configuration.md](10-configuration.md).

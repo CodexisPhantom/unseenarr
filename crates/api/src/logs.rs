@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::io::ReaderStream;
 use tracing::field::{Field, Visit};
-use tracing::{Event, Subscriber};
+use tracing::{Event as TracingEvent, Subscriber};
 use tracing_subscriber::Layer;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::{Context, SubscriberExt};
@@ -31,13 +31,16 @@ use tracing_subscriber::util::SubscriberInitExt;
 use utoipa::{IntoParams, ToSchema};
 
 use crate::AppState;
-use crate::access::{Require, SystemLogs};
+use crate::access::{Require, SettingsManage, SettingsRead, SystemLogs};
+use crate::audit::{Actor, Changes, ClientIp, Event, record};
 use crate::error::Problem;
 
 /// Database setting key for daily log file retention.
 pub const RETENTION_DAYS_KEY: &str = "logs.retention_days";
 /// Default number of daily log files retained (`docs/10-configuration.md`).
 pub const DEFAULT_RETENTION_DAYS: u32 = 14;
+/// The name of the log prune task.
+pub const PRUNE_TASK: &str = "logs.prune";
 
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 500;
@@ -353,7 +356,7 @@ where
     Sub: Subscriber,
     S: LineSink,
 {
-    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, Sub>) {
+    fn on_event(&self, event: &TracingEvent<'_>, _ctx: Context<'_, Sub>) {
         let now = (self.clock)();
         let mut visitor = JsonFieldVisitor::new();
         event.record(&mut visitor);
@@ -462,26 +465,143 @@ pub fn prune_old_logs(logs_dir: &Path, retention_days: u32, today: NaiveDate) ->
     Ok(removed)
 }
 
-/// Runs log retention cleanup at startup using the effective `logs.retention_days`.
-pub async fn prune_expired_on_startup(state: &AppState) {
-    let days = match retention_days(state).await {
-        Ok(days) => days,
-        Err(_) => DEFAULT_RETENTION_DAYS,
-    };
+/// Prunes daily log files older than the effective `logs.retention_days`
+/// and returns how many files were removed.
+pub async fn prune_expired(state: &AppState) -> Result<usize, String> {
+    let days = retention_days(state).await.map_err(|error| error.title)?;
     let dir = state.logs_dir.clone();
     let today = DateTime::<Utc>::from(SystemTime::now()).date_naive();
-    match tokio::task::spawn_blocking(move || prune_old_logs(&dir, days, today)).await {
-        Ok(Ok(removed)) if removed > 0 => {
-            tracing::info!(removed, retention_days = days, "pruned expired log files");
+    let removed = tokio::task::spawn_blocking(move || prune_old_logs(&dir, days, today))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+    if removed > 0 {
+        tracing::info!(removed, retention_days = days, "pruned expired log files");
+    }
+    Ok(removed)
+}
+
+/// Runs log retention cleanup at startup using the effective `logs.retention_days`.
+/// The daily `logs.prune` task runs the same cleanup after startup, so a
+/// long-running instance does not depend on a restart to prune.
+pub async fn prune_expired_on_startup(state: &AppState) {
+    if let Err(error) = prune_expired(state).await {
+        tracing::warn!(%error, "failed to prune expired log files");
+    }
+}
+
+/// The log retention setting.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LogSettings {
+    /// How many daily log files are kept, today included.
+    retention_days: u32,
+    /// Fields set by an environment variable (`UNSEENARR_SETTING_...`). They are
+    /// read-only: a change is refused with 409 `setting_overridden`.
+    overridden: Vec<&'static str>,
+}
+
+/// A field that is absent keeps the stored value.
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LogSettingsPatch {
+    retention_days: Option<i64>,
+}
+
+fn failed(error: impl fmt::Display) -> Problem {
+    tracing::error!(%error, "log settings");
+    Problem::internal()
+}
+
+fn overridden() -> Problem {
+    let mut problem = Problem::conflict("setting_overridden", "The environment sets this setting");
+    problem.detail = Some(format!(
+        "Change {} in the environment instead.",
+        db::settings::Overrides::var_name(RETENTION_DAYS_KEY)
+    ));
+    problem
+}
+
+async fn current(state: &AppState) -> Result<LogSettings, Problem> {
+    Ok(LogSettings {
+        retention_days: retention_days(state).await?,
+        overridden: if state.settings_overrides.contains(RETENTION_DAYS_KEY) {
+            vec!["retentionDays"]
+        } else {
+            Vec::new()
+        },
+    })
+}
+
+/// The log retention setting.
+#[utoipa::path(
+    get,
+    path = "/api/v1/settings/logs",
+    operation_id = "get_log_settings",
+    tag = "settings",
+    responses(
+        (status = 200, description = "The settings", body = LogSettings),
+        (status = 403, description = "Permission denied", body = Problem),
+    )
+)]
+pub async fn get_settings(
+    _: Require<SettingsRead>,
+    State(state): State<AppState>,
+) -> Result<Json<LogSettings>, Problem> {
+    current(&state).await.map(Json)
+}
+
+/// Changes the log retention setting, then prunes with the new window
+/// right away.
+#[utoipa::path(
+    put,
+    path = "/api/v1/settings/logs",
+    operation_id = "update_log_settings",
+    tag = "settings",
+    request_body = LogSettingsPatch,
+    responses(
+        (status = 200, description = "The settings after the change", body = LogSettings),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 409, description = "The environment sets this setting", body = Problem),
+        (status = 422, description = "A value is out of range", body = Problem),
+    )
+)]
+pub async fn update_settings(
+    caller: Require<SettingsManage>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Json(body): Json<LogSettingsPatch>,
+) -> Result<Json<LogSettings>, Problem> {
+    if let Some(value) = body.retention_days {
+        if state.settings_overrides.contains(RETENTION_DAYS_KEY) {
+            return Err(overridden());
         }
-        Ok(Ok(_)) => {}
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "failed to prune expired log files");
-        }
-        Err(error) => {
-            tracing::warn!(%error, "log pruning task failed");
+        if !(1..=3650).contains(&value) {
+            return Err(Problem::validation(
+                "retentionDays",
+                "must be between 1 and 3650",
+            ));
         }
     }
+
+    let before = current(&state).await?;
+    if let Some(value) = body.retention_days {
+        db::settings::set_i64(&state.db, RETENTION_DAYS_KEY, value)
+            .await
+            .map_err(failed)?;
+    }
+    if let Err(error) = prune_expired(&state).await {
+        tracing::warn!(%error, "prune log files after a settings change failed");
+    }
+    let after = current(&state).await?;
+
+    let changes =
+        Changes::new().field("retentionDays", before.retention_days, after.retention_days);
+    let event = Event::new("setting.updated")
+        .target("setting", "logs")
+        .data(changes.into_data());
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    Ok(Json(after))
 }
 
 /// Lists valid daily log files in `logs_dir`, sorted newest date first.

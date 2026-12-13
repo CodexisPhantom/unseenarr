@@ -437,7 +437,7 @@ pub async fn show_count(db: &DatabaseConnection, id: i32) -> Result<u64, DbErr> 
 /// Creates the default profiles once, on a database that has none of a
 /// kind: Radarr's profiles for movies, Sonarr's default TV profile (`Any`,
 /// every TV quality allowed) for shows. The show profile usually arrives
-/// with migration `m0031`, which also attaches it to the shows that already
+/// with migration `m0032`, which also attaches it to the shows that already
 /// exist; this covers a database seeded before that migration ran.
 pub(crate) async fn seed_defaults(db: &DatabaseConnection) -> Result<(), DbErr> {
     let backend = db.get_database_backend();

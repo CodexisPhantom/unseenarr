@@ -71,7 +71,9 @@ Settings. A missing row means the default below.
 | `proxy.url` | none (secret when it holds credentials) | `settings:manage` |
 | `proxy.bypass_local` | `true` | `settings:manage` |
 | `trash.sync_interval_hours` | `24` | `settings:manage` |
-| `logs.retention_days` | `14` | `settings:manage` |
+| `logs.retention_days` | `14`; daily files older than this are pruned at startup, once a day after that, and when the setting changes | `settings:manage` |
+| `audit_log.retention_days` | `0`; `0` keeps every row. Above zero, rows older than this many days are deleted once a day and when the setting changes | `settings:manage` |
+| `history.retention_days` | `0`; `0` keeps every row. Above zero, rows older than this many days are deleted once a day and when the setting changes | `settings:manage` |
 | `backups.retention` | `7` | `settings:manage` |
 | `search.minimum_seeders` | `1` | `settings:manage` |
 | `search.missing_run_limit` | `10` | `settings:manage` |
