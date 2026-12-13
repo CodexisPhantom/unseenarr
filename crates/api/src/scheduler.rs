@@ -5,6 +5,16 @@
 //! run-now request from overlapping; a run is spawned so a panic is caught as
 //! a [`tokio::task::JoinError`] and recorded as a failure instead of ending
 //! the loop.
+//!
+//! A task definition and the settings table are the only source of a sleep
+//! interval. The loop resolves the interval after each run, sleeps for it,
+//! and writes that value to `scheduled_tasks.interval_seconds` (issue #343).
+//! The column is a report for the tasks API. Nothing reads it to decide when
+//! a task runs. A download poll handler may return the next sleep instead (5
+//! seconds while downloads are active, 60 seconds when idle).
+//!
+//! Registration recovers rows a killed process left at `running`: startup
+//! marks those runs `failed` before any new run starts.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -23,14 +33,10 @@ use crate::notifications::DELIVERY_INTERVAL_SECONDS;
 pub const METADATA_REFRESH_KEY: &str = "tasks.metadata_refresh_interval_hours";
 /// Default metadata refresh interval, in hours.
 pub const DEFAULT_METADATA_REFRESH_HOURS: u64 = 24;
-/// Setting for the RSS sync interval (`docs/10-configuration.md`, issue #68).
-pub const RSS_SYNC_INTERVAL_KEY: &str = "tasks.rss_sync_interval_minutes";
-/// Default RSS sync interval, in minutes.
-pub const DEFAULT_RSS_SYNC_MINUTES: u64 = 30;
-/// Setting for the missing search interval (`docs/10-configuration.md`, issue #69).
-pub const MISSING_SEARCH_INTERVAL_KEY: &str = "tasks.missing_search_interval_hours";
-/// Default missing search interval, in hours.
-pub const DEFAULT_MISSING_SEARCH_HOURS: u64 = 24;
+/// The RSS sync interval setting lives in `rss` (`tasks.rss_sync_interval_minutes`,
+/// issue #68). The missing search interval setting lives in `missing_search`
+/// (`tasks.missing_search_interval_hours`, issue #69). Each setting has one
+/// definition so the key and the default cannot drift apart (issue #343).
 /// Setting for the subtitle search interval (`docs/10-configuration.md`).
 pub const SUBTITLE_SEARCH_KEY: &str = "tasks.subtitle_search_interval_hours";
 /// Default subtitle search interval, in hours.
@@ -413,6 +419,9 @@ impl Scheduler {
                     },
                     recycle,
                 ),
+                // The name predates episode search and stays for the tasks
+                // API. The run covers wanted episodes as well as movies
+                // (issues #91 and #343).
                 Task::new(
                     "movies.missing_search",
                     Interval::Setting {
@@ -461,7 +470,17 @@ impl Scheduler {
     }
 
     /// Registers an arbitrary task set. Tests use it to inject a task.
+    /// Registration is startup, so it first marks runs a previous process
+    /// left at `running` as failed. The loop then runs each task at once and
+    /// overwrites that status with the new result.
     pub async fn with_tasks(state: AppState, tasks: Vec<Task>) -> Result<Arc<Self>, DbErr> {
+        let recovered = db::tasks::recover_stale_running(&state.db).await?;
+        if recovered > 0 {
+            tracing::warn!(
+                recovered,
+                "marked scheduled task runs interrupted by a restart as failed"
+            );
+        }
         for task in &tasks {
             let interval = task.interval.resolve(&state).await;
             db::tasks::upsert(&state.db, &task.name, interval).await?;

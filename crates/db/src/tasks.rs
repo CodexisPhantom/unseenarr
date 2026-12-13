@@ -61,6 +61,27 @@ pub async fn mark_running(db: &DatabaseConnection, name: &str, at: &str) -> Resu
     Ok(())
 }
 
+/// Marks every row still at `running` as failed. Startup calls this before
+/// it registers tasks. A row at `running` at that point belongs to a run the
+/// previous process did not finish, so the status would otherwise stay
+/// `running` until the task next finishes a run. Rows for tasks that are no
+/// longer registered recover the same way. Returns how many rows changed.
+pub async fn recover_stale_running(db: &DatabaseConnection) -> Result<u64, DbErr> {
+    let result = scheduled_tasks::Entity::update_many()
+        .col_expr(
+            scheduled_tasks::Column::LastStatus,
+            sea_orm::sea_query::Expr::value("failed"),
+        )
+        .col_expr(
+            scheduled_tasks::Column::LastError,
+            sea_orm::sea_query::Expr::value("Interrupted by a restart."),
+        )
+        .filter(scheduled_tasks::Column::LastStatus.eq("running"))
+        .exec(db)
+        .await?;
+    Ok(result.rows_affected)
+}
+
 /// Stores the final status and the error, if any.
 pub async fn mark_finished(
     db: &DatabaseConnection,
@@ -165,5 +186,40 @@ mod tests {
             find(&db, "job").await.unwrap().unwrap().interval_seconds,
             90
         );
+    }
+
+    #[tokio::test]
+    async fn recover_stale_running_marks_only_running_rows_failed() {
+        let (db, _dir) = temp_db().await;
+        upsert(&db, "interrupted", 60).await.unwrap();
+        mark_running(&db, "interrupted", "2026-01-01T00:00:00.000Z")
+            .await
+            .unwrap();
+        upsert(&db, "orphan", 60).await.unwrap();
+        mark_running(&db, "orphan", "2026-01-01T01:00:00.000Z")
+            .await
+            .unwrap();
+        upsert(&db, "finished", 60).await.unwrap();
+        mark_finished(&db, "finished", "ok", None).await.unwrap();
+
+        assert_eq!(recover_stale_running(&db).await.unwrap(), 2);
+
+        let row = find(&db, "interrupted").await.unwrap().unwrap();
+        assert_eq!(row.last_status.as_deref(), Some("failed"));
+        assert_eq!(row.last_error.as_deref(), Some("Interrupted by a restart."));
+        assert_eq!(row.last_run_at.as_deref(), Some("2026-01-01T00:00:00.000Z"));
+        let orphan = find(&db, "orphan").await.unwrap().unwrap();
+        assert_eq!(orphan.last_status.as_deref(), Some("failed"));
+        let finished = find(&db, "finished").await.unwrap().unwrap();
+        assert_eq!(finished.last_status.as_deref(), Some("ok"));
+
+        // A second startup finds nothing left to recover.
+        assert_eq!(recover_stale_running(&db).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn recover_stale_running_on_an_empty_table_changes_nothing() {
+        let (db, _dir) = temp_db().await;
+        assert_eq!(recover_stale_running(&db).await.unwrap(), 0);
     }
 }
