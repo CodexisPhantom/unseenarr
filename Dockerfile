@@ -18,6 +18,10 @@ RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
 ENV PATH=/root/.cargo/bin:$PATH
 RUN cargo install cargo-chef --version 0.1.78 --locked
 WORKDIR /src
+# The pinned compiler lives in rust-toolchain.toml, the same file CI uses.
+# With no argument, rustup toolchain install reads that file.
+COPY rust-toolchain.toml ./
+RUN rustup toolchain install
 
 # The recipe lists only the dependencies, so the layer below that builds
 # them stays cached until Cargo.toml or Cargo.lock change. No cache mount
