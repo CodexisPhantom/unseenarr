@@ -110,7 +110,7 @@ impl App {
     }
 
     async fn member(&self, email: &str, permissions: &[&str]) -> String {
-        self.state.policy.admit_next_signup();
+        self.state.policy.admit_next_signup(email);
         let body = json!({ "name": "Member", "email": email, "password": PASSWORD });
         let response = self
             .router
@@ -261,7 +261,7 @@ async fn scoped_member(
     permissions: &[&str],
     library_ids: &[i32],
 ) -> String {
-    app.state.policy.admit_next_signup();
+    app.state.policy.admit_next_signup(email);
     let body = json!({ "name": "Member", "email": email, "password": PASSWORD });
     let response = app
         .router

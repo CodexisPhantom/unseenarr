@@ -861,15 +861,21 @@ pub fn router(state: AppState) -> Router {
     let api = routes().into_router(&state);
     // The auth routes are the library's own; they are not in our OpenAPI
     // document.
-    let auth =
-        state
-            .auth
-            .clone()
-            .axum_router_with_state()
-            .layer(axum::middleware::from_fn_with_state(
-                state.clone(),
-                audit::auth_events,
-            ));
+    // `serialize_signup` is the outer layer: it takes the sign-up lock for
+    // a public sign-up request before the audit layer and the library see
+    // it (#321).
+    let auth = state
+        .auth
+        .clone()
+        .axum_router_with_state()
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            audit::auth_events,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth::serialize_signup,
+        ));
     let radarr = radarr_routes().into_service(&state);
     let radarr_fallback = radarr.clone();
     let sonarr = sonarr_routes().into_service(&state);

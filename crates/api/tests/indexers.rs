@@ -93,7 +93,7 @@ impl App {
     /// A user who holds a new role with `permissions`. Returns the user's
     /// cookie and the role id.
     async fn member(&self, email: &str, permissions: &[&str]) -> (String, String, i32) {
-        self.state.policy.admit_next_signup();
+        self.state.policy.admit_next_signup(email);
         let body = json!({ "name": "Member", "email": email, "password": PASSWORD });
         let (status, cookie, reply) = self
             .send(Method::POST, "/api/auth/sign-up/email", None, Some(body))
