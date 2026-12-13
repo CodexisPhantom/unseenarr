@@ -13,7 +13,7 @@ in the UI. There is no config file.
 | `UNSEENARR_DATA_DIR` | `/config` | Holds `unseenarr.db`, `backups/`, `logs/` and the generated secret |
 | `UNSEENARR_BIND` | `0.0.0.0:7979` | Listen address |
 | `UNSEENARR_BASE_URL` | none | Public URL, for example `https://unseenarr.example.com`. It may include a sub-path, for example `https://unseenarr.example.com/unseenarr`; the app then serves every route, the API, auth and the UI under that prefix. Needed for secure cookies behind a proxy. |
-| `UNSEENARR_SECRET` | generated and stored in the data dir on first run | Root secret. The auth signing key and the key that encrypts integration secrets are derived from it. Without it the stored integration secrets cannot be read. |
+| `UNSEENARR_SECRET` | generated and stored in the data dir on first run | Root secret. The auth signing key and the key that encrypts integration secrets are derived from it. Without it the stored integration secrets cannot be read. Must be at least 32 characters long. The server refuses to start with a shorter value from this variable or from the secret file. The generated file value is 64 hex characters. |
 | `UNSEENARR_TRUSTED_PROXIES` | none | Comma-separated CIDRs (a bare IP is one host) of reverse proxies whose `X-Forwarded-For` header is trusted. When the peer is in this list, the client address is the rightmost untrusted entry of that header; it is what the audit log records and what the sign-in rate limiter keys on. When the peer is not in the list, the header is ignored. An entry that is neither an IP nor a CIDR stops the server at startup |
 | `UNSEENARR_LOG_LEVEL` | `info` | `error`, `warn`, `info`, `debug`, `trace` |
 | `UNSEENARR_LOG_FORMAT` | `text` | `text` or `json` |
