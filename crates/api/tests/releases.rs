@@ -1767,3 +1767,260 @@ async fn manual_search_rejects_torrents_below_the_minimum_seeders() {
     assert!(at_minimum.1, "seeders-3 is at the minimum and accepted");
     assert_eq!(results[0].0, "seeders-3");
 }
+
+fn nzb_feed(usenet_date: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+  <channel>
+    <item>
+      <title>The.Matrix.1999.1080p.BluRay.x264-NZB</title>
+      <guid>nzb-bluray</guid>
+      <pubDate>Sun, 22 Nov 2026 18:30:00 +0000</pubDate>
+      <enclosure url="https://nzb.test/getnzb/bluray.nzb" type="application/x-nzb" />
+      <newznab:attr name="size" value="10000000000" />
+      <newznab:attr name="category" value="2040" />
+      <newznab:attr name="usenetdate" value="{usenet_date}" />
+    </item>
+  </channel>
+</rss>"#
+    )
+}
+
+async fn mount_newznab(server: &MockServer, caps: &str, feed: &str) {
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .and(query_param("apikey", "nzb-key"))
+        .respond_with(xml(caps))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "movie"))
+        .and(query_param("imdbid", "0133093"))
+        .and(query_param("apikey", "nzb-key"))
+        .respond_with(xml(feed))
+        .mount(server)
+        .await;
+}
+
+/// A torrent and a Usenet indexer, each returning one Bluray-1080p release
+/// of The Matrix. The servers stay owned by the caller so the mocks live
+/// until the search runs.
+async fn mixed_indexers(fx: &Fixture, caps: &str, usenet_date: &str) -> (MockServer, MockServer) {
+    let torrent_server = MockServer::start().await;
+    mount_torznab(
+        &torrent_server,
+        "tor-key",
+        torznab_feed(&[MockItem {
+            title: "The.Matrix.1999.1080p.BluRay.x264-TOR",
+            guid: "tor-bluray",
+            size: 10_000 * MIB,
+            seeders: 100,
+            peers: 120,
+            download_url: Some("http://tor.test/dl/bluray"),
+            magnet_url: None,
+            info_hash: None,
+            pub_date: None,
+        }]),
+    )
+    .await;
+    let usenet_server = MockServer::start().await;
+    mount_newznab(&usenet_server, caps, &nzb_feed(usenet_date)).await;
+
+    fx.add_indexer(json!({
+        "name": "TorrentIdx",
+        "kind": "torznab",
+        "url": torrent_server.uri(),
+        "apiKey": "tor-key",
+        "priority": 25,
+        "enabled": true,
+    }))
+    .await;
+    fx.add_indexer(json!({
+        "name": "UsenetIdx",
+        "kind": "newznab",
+        "url": usenet_server.uri(),
+        "apiKey": "nzb-key",
+        "priority": 25,
+        "enabled": true,
+    }))
+    .await;
+    (torrent_server, usenet_server)
+}
+
+async fn search_releases(fx: &Fixture, movie_id: i64) -> Vec<Value> {
+    let (status, reply) = fx
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{movie_id}/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["indexerErrors"], json!([]));
+    reply["releases"].as_array().unwrap().clone()
+}
+
+fn rejection_codes(release: &Value) -> Vec<&str> {
+    release["rejections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|rejection| rejection["code"].as_str().unwrap())
+        .collect()
+}
+
+fn by_guid<'a>(releases: &'a [Value], guid: &str) -> &'a Value {
+    releases
+        .iter()
+        .find(|release| release["guid"] == guid)
+        .unwrap()
+}
+
+async fn create_profile_with_preference(
+    fx: &Fixture,
+    name: &str,
+    preference: &str,
+) -> i64 {
+    let (status, profile) = fx
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/quality-profiles",
+            Some(json!({
+                "name": name,
+                "upgradeAllowed": true,
+                "cutoff": 7,
+                "protocolPreference": preference,
+                "items": [{ "type": "quality", "qualityId": 7, "allowed": true }],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{profile}");
+    profile["id"].as_i64().unwrap()
+}
+
+const RECENT_USENET_DATE: &str = "Sat, 21 Nov 2026 12:30:00 +0000";
+const OLD_USENET_DATE: &str = "Wed, 01 Jan 2020 12:30:00 +0000";
+
+#[tokio::test]
+async fn profile_only_torrent_rejects_usenet_in_manual_search() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let profile_id =
+        create_profile_with_preference(&fx, "Torrent only", "only_torrent").await;
+    let movie = fx.add_matrix(&[profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+    let _servers = mixed_indexers(&fx, NZBGEEK_CAPS, RECENT_USENET_DATE).await;
+
+    let releases = search_releases(&fx, movie_id).await;
+    assert_eq!(releases.len(), 2);
+    let torrent = by_guid(&releases, "tor-bluray");
+    assert_eq!(torrent["accepted"], true);
+    let usenet = by_guid(&releases, "nzb-bluray");
+    assert_eq!(usenet["accepted"], false);
+    assert_eq!(rejection_codes(usenet), ["protocol_not_allowed"]);
+    assert_eq!(releases[0]["guid"], "tor-bluray");
+}
+
+#[tokio::test]
+async fn global_only_usenet_rejects_torrent_when_the_profile_inherits() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+    let _servers = mixed_indexers(&fx, NZBGEEK_CAPS, RECENT_USENET_DATE).await;
+
+    let (status, reply) = fx
+        .app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/scoring",
+            Some(json!({ "protocolPreference": "only_usenet" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["protocolPreference"], "only_usenet");
+
+    let releases = search_releases(&fx, movie_id).await;
+    let torrent = by_guid(&releases, "tor-bluray");
+    assert_eq!(torrent["accepted"], false);
+    assert_eq!(rejection_codes(torrent), ["protocol_not_allowed"]);
+    let usenet = by_guid(&releases, "nzb-bluray");
+    assert_eq!(usenet["accepted"], true);
+    assert_eq!(releases[0]["guid"], "nzb-bluray");
+}
+
+#[tokio::test]
+async fn profile_explicit_none_overrides_the_global_preference() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let profile_id = create_profile_with_preference(&fx, "No preference", "none").await;
+    let movie = fx.add_matrix(&[profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+    let _servers = mixed_indexers(&fx, NZBGEEK_CAPS, RECENT_USENET_DATE).await;
+
+    let (status, reply) = fx
+        .app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/scoring",
+            Some(json!({ "protocolPreference": "only_torrent" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let releases = search_releases(&fx, movie_id).await;
+    assert_eq!(releases.len(), 2);
+    for release in &releases {
+        assert_eq!(release["accepted"], true, "{release}");
+    }
+}
+
+#[tokio::test]
+async fn global_retention_rejects_old_usenet_in_manual_search() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+    let _servers = mixed_indexers(&fx, NZBGEEK_CAPS, OLD_USENET_DATE).await;
+
+    let (status, reply) = fx
+        .app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/scoring",
+            Some(json!({ "retentionDays": 30 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["retentionDays"], 30);
+
+    let releases = search_releases(&fx, movie_id).await;
+    let usenet = by_guid(&releases, "nzb-bluray");
+    assert_eq!(usenet["accepted"], false);
+    assert_eq!(rejection_codes(usenet), ["retention_exceeded"]);
+    let torrent = by_guid(&releases, "tor-bluray");
+    assert_eq!(torrent["accepted"], true);
+    assert_eq!(releases[0]["guid"], "tor-bluray");
+}
+
+#[tokio::test]
+async fn indexer_caps_retention_rejects_old_usenet_in_manual_search() {
+    let caps = NZBGEEK_CAPS.replace(r#"days="3500""#, r#"days="10""#);
+    assert!(caps.contains(r#"days="10""#), "fixture caps carry retention");
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+    let _servers = mixed_indexers(&fx, &caps, OLD_USENET_DATE).await;
+
+    // No configured retention: only the advertised caps limit applies.
+    let releases = search_releases(&fx, movie_id).await;
+    let usenet = by_guid(&releases, "nzb-bluray");
+    assert_eq!(usenet["accepted"], false);
+    assert_eq!(rejection_codes(usenet), ["retention_exceeded"]);
+    let torrent = by_guid(&releases, "tor-bluray");
+    assert_eq!(torrent["accepted"], true);
+}

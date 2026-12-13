@@ -41,6 +41,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0030ImportExclusions),
             Box::new(M0031Requests),
             Box::new(M0032ShowProfilesAndMediaKind),
+            Box::new(M0033ProfileProtocolPreference),
         ]
     }
 }
@@ -1852,6 +1853,34 @@ impl MigrationTrait for M0032ShowProfilesAndMediaKind {
                 violations.len()
             )));
         }
+        Ok(())
+    }
+}
+
+struct M0033ProfileProtocolPreference;
+
+impl MigrationName for M0033ProfileProtocolPreference {
+    fn name(&self) -> &str {
+        "m0033_profile_protocol_preference"
+    }
+}
+
+/// Per-profile protocol preference (issue #333). Null inherits the global
+/// `scoring.protocol_preference` setting; the stored strings are the ones
+/// `ProtocolPreference::as_str` gives in core scoring.
+const M0033_UP: &str = r#"
+ALTER TABLE quality_profiles ADD COLUMN protocol_preference text
+    CHECK (protocol_preference IS NULL OR protocol_preference IN (
+        'none', 'prefer_usenet', 'prefer_torrent', 'only_usenet', 'only_torrent'));
+"#;
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0033ProfileProtocolPreference {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .get_connection()
+            .execute_unprepared(M0033_UP)
+            .await?;
         Ok(())
     }
 }

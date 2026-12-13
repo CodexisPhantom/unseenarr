@@ -19,7 +19,8 @@ use unseenarr_core::permission::Permission;
 use unseenarr_core::profile::{Item, Profile, default_tv_profile};
 use unseenarr_core::quality::{Quality, SizeLimits};
 use unseenarr_core::scoring::{
-    self, Candidate, Existing, ReleaseRef, TvContext, TvEpisode, TvExisting, TvShow, TvTarget,
+    self, Candidate, Existing, ProtocolPreference, ReleaseRef, TvContext, TvEpisode, TvExisting,
+    TvShow, TvTarget,
 };
 use unseenarr_core::search::{CachedRelease, CachedTarget};
 use unseenarr_core::torznab::{TorznabClient, TvQuery};
@@ -130,6 +131,11 @@ pub(crate) struct TvScoringInput {
     pub size_limits: HashMap<Quality, SizeLimits>,
     /// Minimum reported seeders for a torrent (`search.minimum_seeders`).
     pub minimum_seeders: u32,
+    /// Effective protocol preference: the profile preference resolved
+    /// against the global setting.
+    pub protocol_preference: ProtocolPreference,
+    /// Configured Usenet retention limit, or `None` for no limit.
+    pub retention_days: Option<u32>,
 }
 
 /// Resolves the profile for a TV search of one show: the given quality
@@ -179,7 +185,7 @@ pub(crate) async fn tv_scoring_input(
                 .or_else(|| models.first())
         }
     };
-    let (quality_profile_id, profile, upgrade_allowed) = match chosen {
+    let (quality_profile_id, profile, upgrade_allowed, stored_preference) = match chosen {
         Some(model) => {
             let items: Vec<Item> = serde_json::from_value(model.items.clone()).map_err(failed)?;
             (
@@ -194,10 +200,30 @@ pub(crate) async fn tv_scoring_input(
                     min_upgrade_format_score: model.min_upgrade_format_score,
                 },
                 model.upgrade_allowed,
+                model.protocol_preference.clone(),
             )
         }
-        None => (0, default_tv_profile(), true),
+        None => (0, default_tv_profile(), true, None),
     };
+    let profile_preference = match stored_preference.as_deref() {
+        Some(raw) => match ProtocolPreference::parse(raw) {
+            Some(preference) => Some(preference),
+            None => {
+                tracing::warn!(
+                    quality_profile_id,
+                    value = %raw,
+                    "stored protocol_preference is unreadable; inheriting the global setting"
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    let protocol_preference = ProtocolPreference::resolve(
+        profile_preference,
+        crate::scoring_settings::protocol_preference(state).await,
+    );
+    let retention_days = crate::scoring_settings::retention_days(state).await;
     let show_profile_id = (quality_profile_id != 0)
         .then(|| link_for(quality_profile_id))
         .flatten();
@@ -227,6 +253,8 @@ pub(crate) async fn tv_scoring_input(
         upgrade_allowed,
         size_limits,
         minimum_seeders,
+        protocol_preference,
+        retention_days,
     })
 }
 
@@ -543,6 +571,9 @@ pub(crate) async fn search_tv(
         manual_override,
         minimum_seeders: input.minimum_seeders,
         today: &today,
+        protocol_preference: input.protocol_preference,
+        retention_days: input.retention_days,
+        now: Some(now),
     };
     let ranked = scoring::rank_tv_entries(
         &context,
@@ -553,6 +584,8 @@ pub(crate) async fn search_tv(
                     release: ReleaseRef::Torrent(&item.release),
                     indexer_priority: item.indexer_priority,
                     indexer_tags: &item.indexer_tags,
+                    // Torznab caps advertise no retention.
+                    indexer_retention_days: None,
                 },
             )
         }),

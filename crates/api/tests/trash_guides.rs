@@ -716,6 +716,7 @@ async fn applying_to_a_target_profile_keeps_its_name_and_links_the_guide() {
             min_format_score: 0,
             cutoff_format_score: 0,
             min_upgrade_format_score: 1,
+            protocol_preference: None,
             format_scores: Vec::new(),
         },
     )

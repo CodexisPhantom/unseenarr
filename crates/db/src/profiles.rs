@@ -58,6 +58,9 @@ pub struct Values {
     pub min_format_score: i32,
     pub cutoff_format_score: i32,
     pub min_upgrade_format_score: i32,
+    /// Protocol preference of the profile, or `None` to inherit the global
+    /// `scoring.protocol_preference` setting.
+    pub protocol_preference: Option<String>,
     pub format_scores: Vec<FormatScore>,
 }
 
@@ -303,6 +306,7 @@ pub async fn create(
         min_format_score: Set(values.min_format_score),
         cutoff_format_score: Set(values.cutoff_format_score),
         min_upgrade_format_score: Set(values.min_upgrade_format_score),
+        protocol_preference: Set(values.protocol_preference),
         created_at: Set(now.clone()),
         updated_at: Set(now),
         ..Default::default()
@@ -335,6 +339,7 @@ pub async fn update(
     profile.min_format_score = Set(values.min_format_score);
     profile.cutoff_format_score = Set(values.cutoff_format_score);
     profile.min_upgrade_format_score = Set(values.min_upgrade_format_score);
+    profile.protocol_preference = Set(values.protocol_preference);
     profile.updated_at = Set(crate::now());
     let updated = profile.update(&txn).await?;
     replace_format_scores(&txn, id, &values.media_kind, &values.format_scores).await?;
@@ -358,6 +363,7 @@ pub async fn create_in(
         min_format_score: Set(values.min_format_score),
         cutoff_format_score: Set(values.cutoff_format_score),
         min_upgrade_format_score: Set(values.min_upgrade_format_score),
+        protocol_preference: Set(values.protocol_preference),
         created_at: Set(now.clone()),
         updated_at: Set(now),
         ..Default::default()
@@ -388,6 +394,7 @@ pub async fn update_in(
     profile.min_format_score = Set(values.min_format_score);
     profile.cutoff_format_score = Set(values.cutoff_format_score);
     profile.min_upgrade_format_score = Set(values.min_upgrade_format_score);
+    profile.protocol_preference = Set(values.protocol_preference);
     profile.updated_at = Set(crate::now());
     let updated = profile.update(db).await?;
     replace_format_scores(db, id, &values.media_kind, &values.format_scores).await?;
@@ -471,6 +478,7 @@ pub(crate) async fn seed_defaults(db: &DatabaseConnection) -> Result<(), DbErr> 
                     min_format_score: 0,
                     cutoff_format_score: 0,
                     min_upgrade_format_score: 1,
+                    protocol_preference: None,
                     format_scores: Vec::new(),
                 },
             )
@@ -501,6 +509,7 @@ pub(crate) async fn seed_defaults(db: &DatabaseConnection) -> Result<(), DbErr> 
                 min_format_score: 0,
                 cutoff_format_score: 0,
                 min_upgrade_format_score: 1,
+                protocol_preference: None,
                 format_scores: Vec::new(),
             },
         )
@@ -535,6 +544,7 @@ mod tests {
             min_format_score: 0,
             cutoff_format_score: 0,
             min_upgrade_format_score: 1,
+            protocol_preference: None,
             format_scores: Vec::new(),
         }
     }
@@ -592,11 +602,21 @@ mod tests {
         ));
         let mut changed = values("Mine 2");
         changed.upgrade_allowed = true;
+        changed.protocol_preference = Some("only_torrent".into());
         let updated = update(&db, created.id, changed).await.unwrap();
         assert_eq!(
             (updated.name.as_str(), updated.upgrade_allowed),
             ("Mine 2", true)
         );
+        assert_eq!(
+            updated.protocol_preference.as_deref(),
+            Some("only_torrent")
+        );
+        // Clearing the preference stores inherit again.
+        let mut cleared = values("Mine 2");
+        cleared.upgrade_allowed = true;
+        let updated = update(&db, created.id, cleared).await.unwrap();
+        assert_eq!(updated.protocol_preference, None);
         assert!(matches!(
             update(&db, 9999, values("x")).await,
             Err(ProfileError::NotFound)

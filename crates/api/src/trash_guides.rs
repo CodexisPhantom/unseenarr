@@ -7,9 +7,9 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use db::custom_formats::CustomFormatError;
-use db::entities::{custom_formats, trash_guide_items};
+use db::entities::{custom_formats, quality_profiles, trash_guide_items};
 use db::profiles::{FormatScore, ProfileError};
-use sea_orm::{ConnectionTrait, TransactionTrait};
+use sea_orm::{ConnectionTrait, EntityTrait, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use unseenarr_core::custom_format::{CustomFormat, Specification};
@@ -1122,6 +1122,16 @@ async fn execute_in(db_conn: &impl ConnectionTrait, planned: Vec<Planned>) -> Re
                     }
                 }
                 let keys: Vec<String> = values.scores.keys().cloned().collect();
+                // The guide data has no protocol preference. Keep the one the
+                // profile already has instead of resetting it to inherit.
+                let protocol_preference = match id {
+                    Some(existing_id) => quality_profiles::Entity::find_by_id(existing_id)
+                        .one(db_conn)
+                        .await
+                        .map_err(failed)?
+                        .and_then(|model| model.protocol_preference),
+                    None => None,
+                };
                 let stored = db::profiles::Values {
                     name: values.name,
                     media_kind: values.media_kind,
@@ -1132,6 +1142,7 @@ async fn execute_in(db_conn: &impl ConnectionTrait, planned: Vec<Planned>) -> Re
                     min_format_score: values.min_format_score,
                     cutoff_format_score: values.cutoff_format_score,
                     min_upgrade_format_score: values.min_upgrade_format_score,
+                    protocol_preference,
                     format_scores,
                 };
                 let saved = match id {
@@ -1196,6 +1207,7 @@ mod tests {
             min_format_score: 0,
             cutoff_format_score: 0,
             min_upgrade_format_score: 1,
+            protocol_preference: None,
             format_scores: Vec::new(),
         };
         db::profiles::create(&db_conn, values("Taken"))

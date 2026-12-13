@@ -1024,6 +1024,7 @@ async fn show_profiles_attach_move_primary_and_detach_by_the_movie_rules() {
             min_format_score: 0,
             cutoff_format_score: 0,
             min_upgrade_format_score: 1,
+            protocol_preference: None,
             format_scores: Vec::new(),
         },
     )

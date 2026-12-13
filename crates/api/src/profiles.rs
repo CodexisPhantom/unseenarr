@@ -7,9 +7,10 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use db::entities::quality_profiles;
 use db::profiles::{FormatScore, ProfileError, ProfileFormatScore as StoredFormatScore, Values};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use unseenarr_core::profile::{self, Item, Profile};
+use unseenarr_core::scoring::ProtocolPreference;
 use utoipa::ToSchema;
 
 use crate::AppState;
@@ -128,6 +129,9 @@ pub struct QualityProfile {
     min_format_score: i32,
     cutoff_format_score: i32,
     min_upgrade_format_score: i32,
+    /// Protocol preference of this profile, or absent to inherit the global
+    /// `scoring.protocol_preference` setting.
+    protocol_preference: Option<String>,
     /// Every custom format, ordered by name, with its score for this profile.
     format_scores: Vec<ProfileFormatScore>,
     created_at: String,
@@ -150,6 +154,7 @@ fn into_response(
         min_format_score: model.min_format_score,
         cutoff_format_score: model.cutoff_format_score,
         min_upgrade_format_score: model.min_upgrade_format_score,
+        protocol_preference: model.protocol_preference,
         format_scores: format_scores.into_iter().map(Into::into).collect(),
         created_at: model.created_at,
         updated_at: model.updated_at,
@@ -191,6 +196,10 @@ pub struct NewQualityProfile {
     cutoff_format_score: i32,
     #[serde(default = "default_min_upgrade")]
     min_upgrade_format_score: i32,
+    /// Protocol preference of the new profile. Absent inherits the global
+    /// `scoring.protocol_preference` setting.
+    #[serde(default)]
+    protocol_preference: Option<String>,
     #[serde(default)]
     format_scores: Vec<FormatScoreInput>,
 }
@@ -219,6 +228,7 @@ impl NewQualityProfile {
             min_format_score,
             cutoff_format_score,
             min_upgrade_format_score,
+            protocol_preference: None,
             format_scores: format_scores
                 .into_iter()
                 .map(|(custom_format_id, score)| FormatScoreInput {
@@ -241,8 +251,20 @@ pub struct QualityProfilePatch {
     min_format_score: Option<i32>,
     cutoff_format_score: Option<i32>,
     min_upgrade_format_score: Option<i32>,
+    /// Protocol preference of this profile. Absent keeps the stored value;
+    /// `null` clears it back to inheriting the global setting.
+    #[serde(default, deserialize_with = "nullable_preference")]
+    #[schema(value_type = Option<String>, nullable = true)]
+    protocol_preference: Option<Option<String>>,
     /// Replaces all custom format scores on this profile when provided.
     format_scores: Option<Vec<FormatScoreInput>>,
+}
+
+/// Tells an absent field (`None`) from a `null` one (`Some(None)`).
+fn nullable_preference<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 fn failed(error: impl std::fmt::Display) -> Problem {
@@ -274,6 +296,14 @@ fn profile_error(error: ProfileError) -> Problem {
 /// Checks the rules and turns the profile into what the database stores.
 pub(crate) fn checked(mut profile: NewQualityProfile) -> Result<Values, Problem> {
     profile.name = profile.name.trim().to_owned();
+    if let Some(preference) = profile.protocol_preference.as_deref()
+        && ProtocolPreference::parse(preference).is_none()
+    {
+        return Err(Problem::validation(
+            "protocolPreference",
+            "must be one of none, prefer_usenet, prefer_torrent, only_usenet, only_torrent",
+        ));
+    }
     let items: Vec<Item> = profile.items.into_iter().map(Into::into).collect();
     if !matches!(
         profile.media_kind.as_str(),
@@ -336,6 +366,7 @@ pub(crate) fn checked(mut profile: NewQualityProfile) -> Result<Values, Problem>
         min_format_score: profile.min_format_score,
         cutoff_format_score: profile.cutoff_format_score,
         min_upgrade_format_score: profile.min_upgrade_format_score,
+        protocol_preference: profile.protocol_preference,
         format_scores,
     })
 }
@@ -487,6 +518,10 @@ pub async fn update_profile(
         min_upgrade_format_score: body
             .min_upgrade_format_score
             .unwrap_or(before.min_upgrade_format_score),
+        protocol_preference: match body.protocol_preference {
+            Some(preference) => preference,
+            None => before.protocol_preference.clone(),
+        },
         format_scores: body.format_scores.unwrap_or_else(|| {
             before
                 .format_scores
@@ -527,6 +562,11 @@ pub async fn update_profile(
             "minUpgradeFormatScore",
             before.min_upgrade_format_score,
             after.min_upgrade_format_score,
+        )
+        .field(
+            "protocolPreference",
+            &before.protocol_preference,
+            &after.protocol_preference,
         )
         .field("formatScores", &before.format_scores, &after.format_scores);
     let event = Event::new("quality_profile.updated")

@@ -195,6 +195,8 @@ struct FetchedRelease {
     indexer_name: String,
     indexer_priority: i32,
     indexer_tags: Vec<i32>,
+    /// Retention in days the indexer advertises in its Newznab caps.
+    indexer_retention_days: Option<u32>,
     payload: FetchedPayload,
 }
 
@@ -204,7 +206,7 @@ struct IndexerOutcome {
     indexer_name: String,
     indexer_priority: i32,
     indexer_tags: Vec<i32>,
-    result: Result<Vec<FetchedPayload>, String>,
+    result: Result<(Vec<FetchedPayload>, Option<u32>), String>,
 }
 
 fn failed(error: impl std::fmt::Display) -> Problem {
@@ -274,6 +276,11 @@ pub(crate) struct ScoringInput {
     pub blocklisted: Vec<String>,
     /// Minimum reported seeders for a torrent (`search.minimum_seeders`).
     pub minimum_seeders: u32,
+    /// Effective protocol preference: the profile preference resolved
+    /// against the global setting.
+    pub protocol_preference: ProtocolPreference,
+    /// Configured Usenet retention limit, or `None` for no limit.
+    pub retention_days: Option<u32>,
 }
 
 /// Resolves the movie profile (the given one, else the primary), its quality
@@ -379,6 +386,26 @@ pub(crate) async fn scoring_input(
         .collect();
     let minimum_seeders = minimum_seeders(state).await;
 
+    let profile_preference = match quality_profile_model.protocol_preference.as_deref() {
+        Some(raw) => match ProtocolPreference::parse(raw) {
+            Some(preference) => Some(preference),
+            None => {
+                tracing::warn!(
+                    quality_profile_id,
+                    value = %raw,
+                    "stored protocol_preference is unreadable; inheriting the global setting"
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    let protocol_preference = ProtocolPreference::resolve(
+        profile_preference,
+        crate::scoring_settings::protocol_preference(state).await,
+    );
+    let retention_days = crate::scoring_settings::retention_days(state).await;
+
     Ok(ScoringInput {
         movie_profile_id: selected_profile.id,
         quality_profile_id,
@@ -389,6 +416,8 @@ pub(crate) async fn scoring_input(
         existing,
         blocklisted,
         minimum_seeders,
+        protocol_preference,
+        retention_days,
     })
 }
 
@@ -553,10 +582,17 @@ pub(crate) async fn search_movie_profile(
                     let client = NewznabClient::new(http, &indexer_url, api_key.expose());
                     async {
                         let caps = client.caps().await?;
-                        client.search_movie(&caps, &query).await
+                        let retention_days = caps.retention_days;
+                        let items = client.search_movie(&caps, &query).await?;
+                        Ok::<_, unseenarr_core::newznab::NewznabError>((items, retention_days))
                     }
                     .await
-                    .map(|items| items.into_iter().map(FetchedPayload::Usenet).collect())
+                    .map(|(items, retention_days)| {
+                        (
+                            items.into_iter().map(FetchedPayload::Usenet).collect(),
+                            retention_days,
+                        )
+                    })
                     .map_err(|error| error.to_string())
                 }
                 _ => {
@@ -573,7 +609,12 @@ pub(crate) async fn search_movie_profile(
                         client.search_movie(&caps, &query).await
                     }
                     .await
-                    .map(|items| items.into_iter().map(FetchedPayload::Torrent).collect())
+                    .map(|items| {
+                        (
+                            items.into_iter().map(FetchedPayload::Torrent).collect(),
+                            None,
+                        )
+                    })
                     .map_err(|error| error.to_string())
                 }
             };
@@ -592,7 +633,7 @@ pub(crate) async fn search_movie_profile(
     while let Some(joined) = join_set.join_next().await {
         match joined {
             Ok(outcome) => match outcome.result {
-                Ok(found) => {
+                Ok((found, retention_days)) => {
                     let batch = found
                         .into_iter()
                         .map(|payload| FetchedRelease {
@@ -600,6 +641,7 @@ pub(crate) async fn search_movie_profile(
                             indexer_name: outcome.indexer_name.clone(),
                             indexer_priority: outcome.indexer_priority,
                             indexer_tags: outcome.indexer_tags.clone(),
+                            indexer_retention_days: retention_days,
                             payload,
                         })
                         .collect();
@@ -656,8 +698,8 @@ pub(crate) async fn search_movie_profile(
         custom_formats: &scoring_input.scored_formats,
         existing: scoring_input.existing,
         blocklisted: &scoring_input.blocklisted,
-        protocol_preference: ProtocolPreference::None,
-        retention_days: None,
+        protocol_preference: scoring_input.protocol_preference,
+        retention_days: scoring_input.retention_days,
         minimum_seeders: scoring_input.minimum_seeders,
         now: Some(now),
     };
@@ -669,6 +711,7 @@ pub(crate) async fn search_movie_profile(
                 release: item.payload.as_release_ref(),
                 indexer_priority: item.indexer_priority,
                 indexer_tags: &item.indexer_tags,
+                indexer_retention_days: item.indexer_retention_days,
             };
             (item, candidate)
         }),

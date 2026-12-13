@@ -479,3 +479,205 @@ async fn unmonitored_movies_and_movies_before_minimum_availability_are_ignored()
     assert_eq!(fixture.download_count().await, 0);
     qbittorrent.verify().await;
 }
+
+use chrono::{Duration, Utc};
+
+impl Fixture {
+    async fn add_newznab_indexer(&self, server: &MockServer) {
+        db::indexers::create(
+            &self.state.db,
+            db::indexers::Values {
+                tv_categories: serde_json::json!([]),
+                name: "Usenet".into(),
+                kind: "newznab".into(),
+                url: format!("{}/api", server.uri()),
+                api_key: db::secret::encrypt(&self.state.secrets, &db::secret::Secret::new("key")),
+                categories: json!([]),
+                priority: 25,
+                use_proxy: false,
+                enabled: true,
+                tags: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn add_sab_client(&self, server: &MockServer) {
+        db::download_clients::create(
+            &self.state.db,
+            db::download_clients::Values {
+                name: "Sab".into(),
+                kind: "sabnzbd".into(),
+                url: server.uri(),
+                username: None,
+                password: None,
+                api_key: Some(db::secret::encrypt(
+                    &self.state.secrets,
+                    &db::secret::Secret::new("sabkey"),
+                )),
+                category: CATEGORY.into(),
+                remote_path: None,
+                local_path: None,
+                enabled: true,
+                remove_completed: false,
+                tags: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+}
+
+fn newznab_caps(retention_days: u32) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<caps>
+  <searching>
+    <search available="yes" supportedParams="q"/>
+    <movie-search available="yes" supportedParams="imdbid,title"/>
+  </searching>
+  <retention days="{retention_days}" />
+  <categories>
+    <category id="2000" name="Movies"/>
+  </categories>
+</caps>"#
+    )
+}
+
+fn nzb_rss_feed(usenet_date: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+<channel>
+<title>Test</title>
+<item>
+  <title>The.Matrix.1999.1080p.BluRay.x264-GROUP</title>
+  <guid>guid-nzb-matrix</guid>
+  <pubDate>Mon, 30 Nov 2026 10:00:00 +0000</pubDate>
+  <enclosure url="https://nzb.test/getnzb/matrix.nzb" length="10000000000" type="application/x-nzb" />
+  <newznab:attr name="size" value="10000000000" />
+  <newznab:attr name="category" value="2040" />
+  <newznab:attr name="usenetdate" value="{usenet_date}" />
+</item>
+</channel></rss>"#
+    )
+}
+
+async fn mount_newznab(server: &MockServer, retention_days: u32, feed_body: String) {
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "caps"))
+        .and(query_param("apikey", "key"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(newznab_caps(retention_days)),
+        )
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("apikey", "key"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed_body))
+        .mount(server)
+        .await;
+}
+
+async fn mount_sabnzbd(server: &MockServer, adds: u64) {
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("mode", "addurl"))
+        .and(query_param("apikey", "sabkey"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": true,
+            "nzo_ids": ["SABnzbd_nzo_rss1"],
+        })))
+        .expect(adds)
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn rss_does_not_grab_usenet_when_the_global_preference_is_only_torrent() {
+    let usenet = MockServer::start().await;
+    mount_newznab(
+        &usenet,
+        3500,
+        nzb_rss_feed("Sat, 21 Nov 2026 12:30:00 +0000"),
+    )
+    .await;
+    let sabnzbd = MockServer::start().await;
+    mount_sabnzbd(&sabnzbd, 0).await;
+
+    let fixture = Fixture::new().await;
+    fixture
+        .seed_movie("The Matrix", 1999, true, Some("1999-03-31"))
+        .await;
+    db::settings::set_string(&fixture.state.db, "scoring.protocol_preference", "only_torrent")
+        .await
+        .unwrap();
+    fixture.add_newznab_indexer(&usenet).await;
+    fixture.add_sab_client(&sabnzbd).await;
+
+    api::rss::run(&fixture.state).await.unwrap();
+    assert_eq!(
+        fixture.download_count().await,
+        0,
+        "only_torrent rejects the NZB in RSS sync"
+    );
+    sabnzbd.verify().await;
+}
+
+#[tokio::test]
+async fn rss_does_not_grab_usenet_past_the_indexer_retention() {
+    let usenet = MockServer::start().await;
+    mount_newznab(
+        &usenet,
+        10,
+        nzb_rss_feed("Wed, 01 Jan 2020 12:30:00 +0000"),
+    )
+    .await;
+    let sabnzbd = MockServer::start().await;
+    mount_sabnzbd(&sabnzbd, 0).await;
+
+    let fixture = Fixture::new().await;
+    fixture
+        .seed_movie("The Matrix", 1999, true, Some("1999-03-31"))
+        .await;
+    fixture.add_newznab_indexer(&usenet).await;
+    fixture.add_sab_client(&sabnzbd).await;
+
+    api::rss::run(&fixture.state).await.unwrap();
+    assert_eq!(
+        fixture.download_count().await,
+        0,
+        "an NZB older than the caps retention is not grabbed"
+    );
+    sabnzbd.verify().await;
+}
+
+#[tokio::test]
+async fn rss_grabs_usenet_within_the_indexer_retention() {
+    let recent = (Utc::now() - Duration::days(1))
+        .format("%a, %d %b %Y %H:%M:%S +0000")
+        .to_string();
+    let usenet = MockServer::start().await;
+    mount_newznab(&usenet, 10, nzb_rss_feed(&recent)).await;
+    let sabnzbd = MockServer::start().await;
+    mount_sabnzbd(&sabnzbd, 1).await;
+
+    let fixture = Fixture::new().await;
+    fixture
+        .seed_movie("The Matrix", 1999, true, Some("1999-03-31"))
+        .await;
+    fixture.add_newznab_indexer(&usenet).await;
+    fixture.add_sab_client(&sabnzbd).await;
+
+    api::rss::run(&fixture.state).await.unwrap();
+    assert_eq!(
+        fixture.download_count().await,
+        1,
+        "a fresh NZB within the caps retention is grabbed"
+    );
+    sabnzbd.verify().await;
+}
