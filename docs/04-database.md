@@ -197,8 +197,8 @@ before the send is discarded, and so is a row whose URL cannot be decrypted.
 
 ## Request tables (M11 design)
 
-Designed in the request design (#139, ADR 0013). Created by the requests
-migration (`m0027_requests` as numbered at design time), issue #395.
+Designed in the request design (#139, ADR 0013). Created by migration
+`m0031_requests`, issue #395.
 
 | Table | Columns | Keys and constraints |
 |---|---|---|

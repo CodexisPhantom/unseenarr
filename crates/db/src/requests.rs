@@ -1,0 +1,635 @@
+//! Native requests (docs/04-database.md, "Request tables", ADR 0013,
+//! issue #395): the per-library limit rows, the effective limits and the
+//! expiry transition the scheduled task runs. Creating and deciding
+//! requests belongs to the endpoints of #396.
+
+use sea_orm::sea_query::OnConflict;
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, Set,
+};
+use unseenarr_core::request::State;
+
+use crate::entities::{libraries, media_requests, request_limits};
+use crate::settings::Overrides;
+
+/// Setting for the most open requests one user may hold in one library
+/// (`docs/10-configuration.md`). `0` means unlimited.
+pub const MAX_OPEN_PER_USER_KEY: &str = "requests.max_open_per_user";
+/// Default for [`MAX_OPEN_PER_USER_KEY`].
+pub const DEFAULT_MAX_OPEN_PER_USER: i64 = 20;
+/// Setting for how many days a `pending` request stays open before it
+/// expires (`docs/10-configuration.md`), applied when the request is
+/// created. `0` means requests never expire.
+pub const EXPIRY_DAYS_KEY: &str = "requests.expiry_days";
+/// Default for [`EXPIRY_DAYS_KEY`].
+pub const DEFAULT_EXPIRY_DAYS: i64 = 7;
+
+/// The per-library override row for `library_id`, if one exists. A `None`
+/// column in the row means the global setting applies.
+pub async fn limit_for_library(
+    db: &DatabaseConnection,
+    library_id: i32,
+) -> Result<Option<request_limits::Model>, DbErr> {
+    request_limits::Entity::find_by_id(library_id).one(db).await
+}
+
+/// Writes the per-library override row, replacing any existing one. A
+/// negative value is refused by the table check.
+pub async fn set_limit(
+    db: &DatabaseConnection,
+    library_id: i32,
+    max_open_per_user: Option<i32>,
+    expiry_days: Option<i32>,
+) -> Result<request_limits::Model, DbErr> {
+    let active = request_limits::ActiveModel {
+        library_id: Set(library_id),
+        max_open_per_user: Set(max_open_per_user),
+        expiry_days: Set(expiry_days),
+    };
+    request_limits::Entity::insert(active)
+        .on_conflict(
+            OnConflict::column(request_limits::Column::LibraryId)
+                .update_columns([
+                    request_limits::Column::MaxOpenPerUser,
+                    request_limits::Column::ExpiryDays,
+                ])
+                .to_owned(),
+        )
+        .exec_without_returning(db)
+        .await?;
+    Ok(limit_for_library(db, library_id)
+        .await?
+        .expect("the row was just written or updated"))
+}
+
+async fn global_number(
+    db: &DatabaseConnection,
+    overrides: &Overrides,
+    key: &str,
+    default: i64,
+) -> Result<i64, DbErr> {
+    let from_env = overrides
+        .get(key)
+        .and_then(|raw| raw.expose().trim().parse::<i64>().ok());
+    let value = match from_env {
+        Some(value) => Some(value),
+        None => crate::settings::get_i64(db, key).await?,
+    };
+    Ok(value.unwrap_or(default).max(0))
+}
+
+/// How many open requests one user may hold in `library_id`: the
+/// per-library override when its column is set, else the
+/// `requests.max_open_per_user` setting (environment override first), else
+/// the default. `0` means unlimited.
+pub async fn effective_max_open_per_user(
+    db: &DatabaseConnection,
+    overrides: &Overrides,
+    library_id: i32,
+) -> Result<i64, DbErr> {
+    if let Some(expiry) = limit_for_library(db, library_id).await?
+        && let Some(value) = expiry.max_open_per_user
+    {
+        return Ok(i64::from(value).max(0));
+    }
+    global_number(
+        db,
+        overrides,
+        MAX_OPEN_PER_USER_KEY,
+        DEFAULT_MAX_OPEN_PER_USER,
+    )
+    .await
+}
+
+/// How many days a request created in `library_id` stays open: the
+/// per-library override when its column is set, else the
+/// `requests.expiry_days` setting (environment override first), else the
+/// default. `0` means requests never expire.
+pub async fn effective_expiry_days(
+    db: &DatabaseConnection,
+    overrides: &Overrides,
+    library_id: i32,
+) -> Result<i64, DbErr> {
+    if let Some(row) = limit_for_library(db, library_id).await?
+        && let Some(value) = row.expiry_days
+    {
+        return Ok(i64::from(value).max(0));
+    }
+    global_number(db, overrides, EXPIRY_DAYS_KEY, DEFAULT_EXPIRY_DAYS).await
+}
+
+/// How many open (`pending`, `approved`, `failed`) requests `user_id`
+/// holds in `library_id`. Requesters whose account was deleted have no id
+/// left to count.
+pub async fn count_open(
+    db: &DatabaseConnection,
+    user_id: &str,
+    library_id: i32,
+) -> Result<i64, DbErr> {
+    let mut open: Option<Condition> = None;
+    for state in State::OPEN {
+        let condition = media_requests::Column::State.eq(state.as_str());
+        open = Some(match open {
+            Some(existing) => existing.add(condition),
+            None => Condition::any().add(condition),
+        });
+    }
+    let open = open.expect("there is always an open state");
+    let count = media_requests::Entity::find()
+        .filter(media_requests::Column::RequesterId.eq(user_id))
+        .filter(media_requests::Column::LibraryId.eq(library_id))
+        .filter(open)
+        .count(db)
+        .await?;
+    Ok(i64::try_from(count).unwrap_or(i64::MAX))
+}
+
+/// One request by id, if it exists.
+pub async fn find(
+    db: &DatabaseConnection,
+    id: i32,
+) -> Result<Option<media_requests::Model>, DbErr> {
+    media_requests::Entity::find_by_id(id).one(db).await
+}
+
+/// Moves every due `pending` request to `expired` and returns the rows
+/// that changed, oldest expiry first. Due means `expires_at` is set and
+/// not after `now` (the stored timestamp format compares as text).
+/// Approved and failed requests never expire: the decision already
+/// happened. Each update repeats the state and expiry conditions, so a
+/// request decided between the read and the update is left alone.
+pub async fn expire_due(
+    db: &DatabaseConnection,
+    now: &str,
+) -> Result<Vec<media_requests::Model>, DbErr> {
+    let due = media_requests::Entity::find()
+        .filter(media_requests::Column::State.eq(State::Pending.as_str()))
+        .filter(media_requests::Column::ExpiresAt.is_not_null())
+        .filter(media_requests::Column::ExpiresAt.lte(now))
+        .order_by_asc(media_requests::Column::ExpiresAt)
+        .order_by_asc(media_requests::Column::Id)
+        .all(db)
+        .await?;
+    let mut expired = Vec::new();
+    for row in due {
+        let changed = media_requests::Entity::update_many()
+            .col_expr(
+                media_requests::Column::State,
+                sea_orm::sea_query::Expr::value(State::Expired.as_str()),
+            )
+            .col_expr(
+                media_requests::Column::UpdatedAt,
+                sea_orm::sea_query::Expr::value(now),
+            )
+            .filter(media_requests::Column::Id.eq(row.id))
+            .filter(media_requests::Column::State.eq(State::Pending.as_str()))
+            .filter(media_requests::Column::ExpiresAt.lte(now))
+            .exec(db)
+            .await?;
+        if changed.rows_affected == 1 {
+            expired.push(media_requests::Model {
+                state: State::Expired.as_str().to_owned(),
+                updated_at: now.to_owned(),
+                ..row
+            });
+        }
+    }
+    Ok(expired)
+}
+
+#[cfg(test)]
+mod tests {
+    use sea_orm::{ConnectionTrait, Statement};
+
+    use super::*;
+    use crate::testing::{insert_user, temp_db};
+
+    const PAST: &str = "2026-01-01T00:00:00.000Z";
+    const NOW: &str = "2026-01-02T00:00:00.000Z";
+    const FUTURE: &str = "2026-02-01T00:00:00.000Z";
+
+    /// A movie request in the default library with no requester account,
+    /// no root folder and no profile.
+    async fn insert(
+        db: &DatabaseConnection,
+        tmdb_id: i32,
+        state: State,
+        expires_at: Option<&str>,
+    ) -> Result<media_requests::Model, DbErr> {
+        let library_id = libraries::Entity::find()
+            .order_by_asc(libraries::Column::Id)
+            .one(db)
+            .await?
+            .expect("the Default library exists")
+            .id;
+        media_requests::ActiveModel {
+            target_kind: Set("movie".into()),
+            tmdb_id: Set(Some(tmdb_id)),
+            title: Set(format!("Movie {tmdb_id}")),
+            library_id: Set(library_id),
+            requester_name: Set("Requester".into()),
+            state: Set(state.as_str().into()),
+            expires_at: Set(expires_at.map(str::to_owned)),
+            created_at: Set(PAST.into()),
+            updated_at: Set(PAST.into()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+    }
+
+    async fn state_of(db: &DatabaseConnection, id: i32) -> String {
+        find(db, id).await.unwrap().unwrap().state
+    }
+
+    #[tokio::test]
+    async fn expire_due_expires_only_due_pending_requests() {
+        let (db, _dir) = temp_db().await;
+        let due = insert(&db, 1, State::Pending, Some(PAST)).await.unwrap();
+        let due_at_now = insert(&db, 2, State::Pending, Some(NOW)).await.unwrap();
+        let not_yet = insert(&db, 3, State::Pending, Some(FUTURE)).await.unwrap();
+        let no_expiry = insert(&db, 4, State::Pending, None).await.unwrap();
+        let approved = insert(&db, 5, State::Approved, Some(PAST)).await.unwrap();
+        let failed = insert(&db, 6, State::Failed, Some(PAST)).await.unwrap();
+        let denied = insert(&db, 7, State::Denied, Some(PAST)).await.unwrap();
+        let cancelled = insert(&db, 8, State::Cancelled, Some(PAST)).await.unwrap();
+        let fulfilled = insert(&db, 9, State::Fulfilled, Some(PAST)).await.unwrap();
+
+        let expired = expire_due(&db, NOW).await.unwrap();
+        assert_eq!(
+            expired.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [due.id, due_at_now.id]
+        );
+        assert_eq!(expired[0].state, State::Expired.as_str());
+        assert_eq!(expired[0].updated_at, NOW);
+        assert_eq!(expired[0].created_at, PAST);
+
+        assert_eq!(state_of(&db, due.id).await, "expired");
+        assert_eq!(state_of(&db, due_at_now.id).await, "expired");
+        assert_eq!(state_of(&db, not_yet.id).await, "pending");
+        assert_eq!(state_of(&db, no_expiry.id).await, "pending");
+        assert_eq!(state_of(&db, approved.id).await, "approved");
+        assert_eq!(state_of(&db, failed.id).await, "failed");
+        assert_eq!(state_of(&db, denied.id).await, "denied");
+        assert_eq!(state_of(&db, cancelled.id).await, "cancelled");
+        assert_eq!(state_of(&db, fulfilled.id).await, "fulfilled");
+
+        // A second run finds nothing left to expire.
+        assert!(expire_due(&db, NOW).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn deleting_a_user_nulls_requester_and_decider_but_keeps_the_names() {
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "requester").await;
+        insert_user(&db, "decider").await;
+        let library_id = crate::libraries::default_id(&db).await.unwrap().unwrap();
+        let row = media_requests::ActiveModel {
+            target_kind: Set("show".into()),
+            tvdb_id: Set(Some(2001)),
+            title: Set("A Show".into()),
+            library_id: Set(library_id),
+            requester_id: Set(Some("requester".into())),
+            requester_name: Set("Rita Requester".into()),
+            state: Set(State::Denied.as_str().into()),
+            decided_by: Set(Some("decider".into())),
+            decided_by_name: Set(Some("Dan Decider".into())),
+            deny_reason: Set(Some("not for the kids".into())),
+            created_at: Set(PAST.into()),
+            updated_at: Set(PAST.into()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        assert!(crate::users::delete(&db, "requester").await.unwrap());
+        assert!(crate::users::delete(&db, "decider").await.unwrap());
+
+        let kept = find(&db, row.id).await.unwrap().unwrap();
+        assert_eq!(kept.requester_id, None);
+        assert_eq!(kept.requester_name, "Rita Requester");
+        assert_eq!(kept.decided_by, None);
+        assert_eq!(kept.decided_by_name.as_deref(), Some("Dan Decider"));
+        assert_eq!(kept.deny_reason.as_deref(), Some("not for the kids"));
+    }
+
+    #[tokio::test]
+    async fn the_table_checks_hold_and_one_open_request_per_title_wins() {
+        let (db, _dir) = temp_db().await;
+        let library_id = crate::libraries::default_id(&db).await.unwrap().unwrap();
+        let backend = db.get_database_backend();
+        let sql = |extra: &str| {
+            format!(
+                "INSERT INTO media_requests (target_kind, tmdb_id, tvdb_id, title, library_id, requester_name, state, created_at, updated_at) \
+                 VALUES ({extra}, {library_id}, 'Requester', 'pending', '{PAST}', '{PAST}')"
+            )
+        };
+
+        // A movie sets a TMDB id only, and must set one.
+        assert!(
+            db.execute_raw(Statement::from_string(
+                backend,
+                sql("'movie', 10, 20, 'Both'")
+            ))
+            .await
+            .is_err()
+        );
+        assert!(
+            db.execute_raw(Statement::from_string(
+                backend,
+                sql("'movie', NULL, NULL, 'None'")
+            ))
+            .await
+            .is_err()
+        );
+        assert!(
+            db.execute_raw(Statement::from_string(
+                backend,
+                sql("'movie', NULL, 20, 'Tvdb'")
+            ))
+            .await
+            .is_err()
+        );
+        // A show sets a TVDB id, a TMDB id, or both, but not neither.
+        assert!(
+            db.execute_raw(Statement::from_string(
+                backend,
+                sql("'show', NULL, NULL, 'None'")
+            ))
+            .await
+            .is_err()
+        );
+        db.execute_raw(Statement::from_string(
+            backend,
+            sql("'show', 30, NULL, 'TmdbOnly'"),
+        ))
+        .await
+        .unwrap();
+        db.execute_raw(Statement::from_string(
+            backend,
+            sql("'show', 31, 32, 'Both'"),
+        ))
+        .await
+        .unwrap();
+
+        // One open request per title and library, whoever requests it.
+        let first = insert(&db, 40, State::Pending, None).await.unwrap();
+        assert!(insert(&db, 40, State::Pending, None).await.is_err());
+        assert!(insert(&db, 40, State::Failed, None).await.is_err());
+
+        // Once the first is denied, the title is free again.
+        db.execute_raw(Statement::from_string(
+            backend,
+            format!(
+                "UPDATE media_requests SET state = 'denied' WHERE id = {}",
+                first.id
+            ),
+        ))
+        .await
+        .unwrap();
+        insert(&db, 40, State::Pending, None).await.unwrap();
+
+        // The same title in another library is a different request.
+        let kids = crate::libraries::create(&db, "Kids".into()).await.unwrap();
+        media_requests::ActiveModel {
+            target_kind: Set("movie".into()),
+            tmdb_id: Set(Some(40)),
+            title: Set("Movie 40".into()),
+            library_id: Set(kids.library.id),
+            requester_name: Set("Requester".into()),
+            state: Set(State::Pending.as_str().into()),
+            created_at: Set(PAST.into()),
+            updated_at: Set(PAST.into()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_request_cannot_link_both_a_movie_and_a_show() {
+        let (db, _dir) = temp_db().await;
+        let backend = db.get_database_backend();
+        let exec = |sql: String| db.execute_raw(Statement::from_string(backend, sql));
+        exec(
+            "INSERT INTO root_folders (path, library_id, created_at) \
+             VALUES ('/movies', 1, '2026-01-01T00:00:00.000Z')"
+                .into(),
+        )
+        .await
+        .unwrap();
+        exec(
+            "INSERT INTO movies (tmdb_id, title, sort_title, year, status, root_folder_id, folder_name, monitored, minimum_availability, added_at, updated_at) \
+             VALUES (603, 'The Matrix', 'matrix', 1999, 'released', 1, 'The Matrix (1999)', 1, 'released', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')"
+                .into(),
+        )
+        .await
+        .unwrap();
+        exec(
+            "INSERT INTO shows (tmdb_id, metadata_provider, title, sort_title, year, status, series_type, root_folder_id, folder_name, monitored, added_at, updated_at) \
+             VALUES (1001, 'tmdb', 'A Show', 'a show', 2020, 'continuing', 'standard', 1, 'A Show', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')"
+                .into(),
+        )
+        .await
+        .unwrap();
+        let linked = |movie_id: &str, show_id: &str| {
+            format!(
+                "INSERT INTO media_requests (target_kind, tmdb_id, title, library_id, requester_name, state, movie_id, show_id, created_at, updated_at) \
+                 VALUES ('movie', 603, 'The Matrix', 1, 'Requester', 'fulfilled', {movie_id}, {show_id}, '{PAST}', '{PAST}')"
+            )
+        };
+        exec(linked("1", "NULL")).await.unwrap();
+        exec(linked("NULL", "1")).await.unwrap();
+        assert!(exec(linked("1", "1")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn limits_fall_back_from_library_row_to_setting_to_default() {
+        let (db, _dir) = temp_db().await;
+        let library_id = crate::libraries::default_id(&db).await.unwrap().unwrap();
+        let empty = Overrides::default();
+        assert_eq!(
+            effective_max_open_per_user(&db, &empty, library_id)
+                .await
+                .unwrap(),
+            DEFAULT_MAX_OPEN_PER_USER
+        );
+        assert_eq!(
+            effective_expiry_days(&db, &empty, library_id)
+                .await
+                .unwrap(),
+            DEFAULT_EXPIRY_DAYS
+        );
+
+        crate::settings::set_i64(&db, MAX_OPEN_PER_USER_KEY, 3)
+            .await
+            .unwrap();
+        crate::settings::set_i64(&db, EXPIRY_DAYS_KEY, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            effective_max_open_per_user(&db, &empty, library_id)
+                .await
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            effective_expiry_days(&db, &empty, library_id)
+                .await
+                .unwrap(),
+            0
+        );
+
+        // The environment wins over the stored global setting.
+        let env = Overrides::from_vars([(
+            "UNSEENARR_SETTING_REQUESTS_MAX_OPEN_PER_USER".to_owned(),
+            "9".to_owned(),
+        )]);
+        assert_eq!(
+            effective_max_open_per_user(&db, &env, library_id)
+                .await
+                .unwrap(),
+            9
+        );
+
+        // A set per-library column wins over both, and upsert replaces it.
+        let row = set_limit(&db, library_id, Some(5), None).await.unwrap();
+        assert_eq!(row.max_open_per_user, Some(5));
+        assert_eq!(row.expiry_days, None);
+        assert_eq!(
+            effective_max_open_per_user(&db, &env, library_id)
+                .await
+                .unwrap(),
+            5
+        );
+        // An unset column still falls back to the global setting.
+        assert_eq!(
+            effective_expiry_days(&db, &empty, library_id)
+                .await
+                .unwrap(),
+            0
+        );
+
+        // A library with no row of its own uses the environment value.
+        let kids = crate::libraries::create(&db, "Kids".into()).await.unwrap();
+        assert_eq!(
+            effective_max_open_per_user(&db, &env, kids.library.id)
+                .await
+                .unwrap(),
+            9
+        );
+        set_limit(&db, kids.library.id, None, Some(30))
+            .await
+            .unwrap();
+        assert_eq!(
+            effective_expiry_days(&db, &empty, kids.library.id)
+                .await
+                .unwrap(),
+            30
+        );
+        assert_eq!(
+            effective_max_open_per_user(&db, &env, kids.library.id)
+                .await
+                .unwrap(),
+            9
+        );
+        assert!(
+            set_limit(&db, kids.library.id, Some(-1), None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn count_open_counts_only_open_states_for_the_user_and_library() {
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "fan").await;
+        let library_id = crate::libraries::default_id(&db).await.unwrap().unwrap();
+        for (state, tmdb_id) in [
+            (State::Pending, 51),
+            (State::Approved, 52),
+            (State::Failed, 53),
+            (State::Denied, 54),
+            (State::Expired, 55),
+        ] {
+            let mut active: media_requests::ActiveModel =
+                insert(&db, tmdb_id, state, None).await.unwrap().into();
+            active.requester_id = Set(Some("fan".into()));
+            active.update(&db).await.unwrap();
+        }
+        insert(&db, 56, State::Pending, None).await.unwrap();
+
+        assert_eq!(count_open(&db, "fan", library_id).await.unwrap(), 3);
+        assert_eq!(
+            count_open(&db, "someone-else", library_id).await.unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn a_library_with_requests_cannot_be_deleted() {
+        let (db, _dir) = temp_db().await;
+        let kids = crate::libraries::create(&db, "Kids".into()).await.unwrap();
+        let row = media_requests::ActiveModel {
+            target_kind: Set("movie".into()),
+            tmdb_id: Set(Some(70)),
+            title: Set("Movie 70".into()),
+            library_id: Set(kids.library.id),
+            requester_name: Set("Requester".into()),
+            state: Set(State::Pending.as_str().into()),
+            created_at: Set(PAST.into()),
+            updated_at: Set(PAST.into()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            crate::libraries::delete(&db, kids.library.id).await,
+            Err(crate::libraries::LibraryError::InUse)
+        ));
+
+        media_requests::Entity::delete_by_id(row.id)
+            .exec(&db)
+            .await
+            .unwrap();
+        crate::libraries::delete(&db, kids.library.id)
+            .await
+            .unwrap();
+        assert!(
+            crate::libraries::find(&db, kids.library.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_existing_database_gains_the_request_tables_empty() {
+        use sea_orm_migration::MigratorTrait;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::open(dir.path()).await.unwrap();
+        // The schema m0030 left behind: no request tables yet.
+        crate::migration::Migrator::up(&db, Some(30)).await.unwrap();
+        assert_eq!(crate::applied_schema_version(&db).await.unwrap(), 30);
+        db.close().await.unwrap();
+
+        // Reopening runs m0031 on top of the older schema.
+        let db = crate::connect(dir.path()).await.unwrap();
+        assert_eq!(
+            crate::applied_schema_version(&db).await.unwrap(),
+            crate::current_schema_version()
+        );
+        assert_eq!(media_requests::Entity::find().count(&db).await.unwrap(), 0);
+        assert_eq!(request_limits::Entity::find().count(&db).await.unwrap(), 0);
+        let library_id = crate::libraries::default_id(&db).await.unwrap().unwrap();
+        insert(&db, 60, State::Pending, None).await.unwrap();
+        assert_eq!(count_open(&db, "nobody", library_id).await.unwrap(), 0);
+        db.close().await.unwrap();
+    }
+}

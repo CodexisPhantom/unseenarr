@@ -7,7 +7,9 @@ use sea_orm::{
     QueryFilter, QueryOrder, Set, SqlErr,
 };
 
-use crate::entities::{libraries, root_folders, user_permission_libraries, user_role_libraries};
+use crate::entities::{
+    libraries, media_requests, root_folders, user_permission_libraries, user_role_libraries,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LibraryDetail {
@@ -137,13 +139,22 @@ pub async fn rename(
     })
 }
 
-/// Deletes a library that holds no root folders.
+/// Deletes a library that holds no root folders and that no request
+/// references. Requests pin their library as a snapshot (docs/04-database.md),
+/// so a request's library cannot vanish under it.
 pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<(), LibraryError> {
     let used = root_folders::Entity::find()
         .filter(root_folders::Column::LibraryId.eq(id))
         .count(db)
         .await?;
     if used > 0 {
+        return Err(LibraryError::InUse);
+    }
+    let requested = media_requests::Entity::find()
+        .filter(media_requests::Column::LibraryId.eq(id))
+        .count(db)
+        .await?;
+    if requested > 0 {
         return Err(LibraryError::InUse);
     }
     if libraries::Entity::delete_by_id(id)

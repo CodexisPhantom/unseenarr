@@ -29,6 +29,7 @@ pub mod movies;
 pub mod notifications;
 pub mod profiles;
 pub mod quality_definitions;
+pub mod requests;
 pub mod roles;
 pub mod root_folders;
 pub mod secret;
@@ -493,6 +494,7 @@ mod tests {
             "indexers",
             "language_profiles",
             "libraries",
+            "media_requests",
             "movie_files",
             "movie_profiles",
             "movie_tags",
@@ -500,6 +502,7 @@ mod tests {
             "passkey",
             "quality_profiles",
             "quality_profile_custom_formats",
+            "request_limits",
             "role_permissions",
             "roles",
             "root_folders",
