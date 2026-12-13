@@ -199,8 +199,12 @@ Rules of the client in `core` (`qbittorrent.rs`):
   nothing else. The save path is left to qBittorrent, and Unseenarr reads
   `content_path` from the torrent list. The category is created when
   `torrents/categories` does not have it, without a save path. A magnet link
-  gives its info hash at once; a torrent URL does not, because qBittorrent
-  fetches it, so the caller finds that torrent by listing the category.
+  gives its info hash at once. A torrent URL does not, because qBittorrent
+  fetches the file itself. The grab polls the category listing until that
+  torrent appears, by info hash when the release has one and otherwise by
+  exact name. A torrent that never appears gets its entry deleted by its
+  known info hash when it has one, so it does not stay in the category
+  untracked. The delete keeps its files.
 - The session cookie is kept between calls. A 403 on a call logs in again once
   and repeats the call; a second 403 is `Credentials`. An API key never logs in.
 

@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::State;
@@ -17,6 +18,7 @@ use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use unseenarr_core::permission::Permission;
+use unseenarr_core::qbittorrent::QbClient;
 use unseenarr_core::search::{CachedRelease, CachedTarget};
 use utoipa::ToSchema;
 
@@ -29,6 +31,10 @@ use crate::error::Problem;
 const SABNZBD: &str = "sabnzbd";
 /// The protocol of Usenet releases.
 const USENET: &str = "usenet";
+/// Listings to try while qBittorrent fetches a torrent URL itself.
+const ADDED_TORRENT_ATTEMPTS: usize = 10;
+/// Pause between two listings of the category.
+const ADDED_TORRENT_DELAY: Duration = Duration::from_millis(500);
 
 /// One lock per movie profile or show, so that the one-active-download
 /// guard and the add cannot interleave with another grab of the same
@@ -269,24 +275,15 @@ pub(crate) async fn send_to_client(
                 // qBittorrent fetches a torrent URL itself and reports no hash,
                 // so the torrent is found again in the list of the category.
                 None => {
-                    let torrents = qbittorrent.torrents(&category).await.map_err(qb_error)?;
-                    let wanted = release.info_hash.as_deref().map(str::to_ascii_lowercase);
-                    let found = wanted
-                        .as_deref()
-                        .and_then(|hash| torrents.iter().find(|torrent| torrent.hash == hash))
-                        .or_else(|| {
-                            torrents
-                                .iter()
-                                .find(|torrent| torrent.name == release.title)
-                        })
-                        .ok_or_else(|| {
-                            Problem::new(
-                                StatusCode::BAD_GATEWAY,
-                                "client_torrent_missing",
-                                "The client accepted the release but did not list it",
-                            )
-                        })?;
-                    found.hash.clone()
+                    find_added_torrent(
+                        qbittorrent,
+                        &category,
+                        &release.title,
+                        release.info_hash.as_deref(),
+                        ADDED_TORRENT_ATTEMPTS,
+                        ADDED_TORRENT_DELAY,
+                    )
+                    .await?
                 }
             }
         }
@@ -450,6 +447,51 @@ pub(crate) async fn send_to_client(
     })
 }
 
+/// Finds the torrent qBittorrent added for a release whose add call reported
+/// no hash. It lists the category until the torrent appears, by the release
+/// info hash when one is known and otherwise by an exact name match. When
+/// the listings run out, a known info hash is deleted from the category on a
+/// best effort basis, so a torrent that shows up after the last listing does
+/// not stay in the category untracked. The delete removes only the torrent
+/// entry and keeps its files. Files stay on disk so the delete cannot
+/// remove data at a path another download shares. A release without an
+/// info hash gives no hash to delete by.
+async fn find_added_torrent(
+    qbittorrent: &QbClient,
+    category: &str,
+    title: &str,
+    info_hash: Option<&str>,
+    attempts: usize,
+    delay: Duration,
+) -> Result<String, Problem> {
+    let wanted = info_hash.map(str::to_ascii_lowercase);
+    for attempt in 0..attempts {
+        let torrents = qbittorrent.torrents(category).await.map_err(qb_error)?;
+        let found = wanted
+            .as_deref()
+            .and_then(|hash| torrents.iter().find(|torrent| torrent.hash == hash))
+            .or_else(|| torrents.iter().find(|torrent| torrent.name == title));
+        if let Some(found) = found {
+            return Ok(found.hash.clone());
+        }
+        if attempt + 1 < attempts {
+            tokio::time::sleep(delay).await;
+        }
+    }
+    if let Some(hash) = &wanted
+        && let Err(error) = qbittorrent
+            .delete(category, std::slice::from_ref(hash), false, |_| true)
+            .await
+    {
+        tracing::error!(%error, "could not delete the unlisted torrent from the client");
+    }
+    Err(Problem::new(
+        StatusCode::BAD_GATEWAY,
+        "client_torrent_missing",
+        "The client accepted the release but did not list it",
+    ))
+}
+
 /// The tag rule (docs/04-database.md): a client without tags serves every
 /// movie, one with tags only the movies that share a tag with it.
 fn serves_movie(client: &db::download_clients::Client, movie_tags: &[i32]) -> bool {
@@ -460,4 +502,145 @@ fn serves_movie(client: &db::download_clients::Client, movie_tags: &[i32]) -> bo
 fn failed(error: impl std::fmt::Display) -> Problem {
     tracing::error!(%error, "grab failed");
     Problem::internal()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use serde_json::json;
+    use unseenarr_core::http::OutboundClient;
+    use unseenarr_core::qbittorrent::{QbAuth, QbClient};
+    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::find_added_torrent;
+
+    const CATEGORY: &str = "unseenarr";
+    const HASH: &str = "aaaabbbbccccddddeeeeffff0000111122223333";
+    const TITLE: &str = "The.Matrix.1999.1080p.BluRay";
+
+    fn client(server: &MockServer) -> QbClient {
+        QbClient::new(
+            OutboundClient::new().unwrap(),
+            &server.uri(),
+            QbAuth::Password {
+                username: "admin".into(),
+                password: "pw".into(),
+            },
+        )
+    }
+
+    async fn login_answer(server: &MockServer) {
+        Mock::given(method("POST"))
+            .and(path("/api/v2/auth/login"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+            .mount(server)
+            .await;
+    }
+
+    fn torrent(name: &str) -> serde_json::Value {
+        json!({ "hash": HASH, "name": name, "category": CATEGORY })
+    }
+
+    /// `torrents/info` answers `first` for the first `count` listings, then
+    /// `second` for every listing after that.
+    async fn info_sequence(
+        server: &MockServer,
+        first: serde_json::Value,
+        count: u64,
+        second: serde_json::Value,
+    ) {
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(first))
+            .up_to_n_times(count)
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(second))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn the_torrent_is_found_on_the_second_listing_by_its_hash() {
+        let server = MockServer::start().await;
+        login_answer(&server).await;
+        // The internal name differs from the release title, so only the
+        // known info hash can find this torrent.
+        info_sequence(&server, json!([]), 1, json!([torrent("Other Name")])).await;
+        let found = find_added_torrent(
+            &client(&server),
+            CATEGORY,
+            TITLE,
+            Some(&HASH.to_ascii_uppercase()),
+            3,
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(found.unwrap(), HASH);
+    }
+
+    #[tokio::test]
+    async fn the_torrent_is_found_by_name_when_the_release_has_no_hash() {
+        let server = MockServer::start().await;
+        login_answer(&server).await;
+        info_sequence(&server, json!([]), 1, json!([torrent(TITLE)])).await;
+        let found =
+            find_added_torrent(&client(&server), CATEGORY, TITLE, None, 3, Duration::ZERO).await;
+        assert_eq!(found.unwrap(), HASH);
+    }
+
+    #[tokio::test]
+    async fn a_torrent_that_never_appears_is_removed_without_its_files_before_the_error() {
+        let server = MockServer::start().await;
+        login_answer(&server).await;
+        // Three empty polls, then the torrent is there for the listing that
+        // the delete makes before it sends anything. The delete sends
+        // `deleteFiles=false`, so it removes only the torrent entry.
+        info_sequence(&server, json!([]), 3, json!([torrent("Other Name")])).await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/delete"))
+            .and(body_string_contains(format!(
+                "hashes={HASH}&deleteFiles=false"
+            )))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let missing = find_added_torrent(
+            &client(&server),
+            CATEGORY,
+            TITLE,
+            Some(HASH),
+            3,
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(missing.unwrap_err().code, "client_torrent_missing");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_missing_torrent_without_a_known_hash_sends_no_delete() {
+        let server = MockServer::start().await;
+        login_answer(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/delete"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let missing =
+            find_added_torrent(&client(&server), CATEGORY, TITLE, None, 2, Duration::ZERO).await;
+        assert_eq!(missing.unwrap_err().code, "client_torrent_missing");
+        server.verify().await;
+    }
 }
