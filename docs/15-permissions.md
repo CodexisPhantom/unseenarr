@@ -10,7 +10,9 @@ Status: reviewed (2026-11-16). Decisions: ADR 0006 (authentication), ADR 0007 (a
 2. The setup endpoint creates the first user and assigns the Owner role in
    one transaction.
 3. After that the setup endpoint returns 409 for good. Public sign-up never
-   exists. Only users with `users:manage` create accounts.
+   exists. Only users with `users:manage` create accounts. An internal
+   creation admits one named email address, and the public sign-up route
+   waits behind the same lock the internal creation holds.
 
 ## Permission catalog
 

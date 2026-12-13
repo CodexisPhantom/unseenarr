@@ -179,7 +179,7 @@ impl App {
     /// one library: the key inherits that scope, as a dashboard key
     /// handed to a restricted account would.
     async fn scoped_key(&self, email: &str, permissions: &[&str], library_id: i32) -> String {
-        self.state.policy.admit_next_signup();
+        self.state.policy.admit_next_signup(email);
         let (status, _, cookie, body) = self
             .raw(
                 Method::POST,

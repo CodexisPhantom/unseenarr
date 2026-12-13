@@ -461,7 +461,11 @@ pub async fn create_user(
         return Err(user_error(UserError::EmailTaken));
     }
     // The library's own sign-up, so that hashing and validation are the
-    // library's. It also opens a session, which is dropped below.
+    // library's. It also opens a session, which is dropped below. The
+    // admission names this email only, and `_guard` above is held for the
+    // whole request, so a direct sign-up to the public auth router waits
+    // on `serialize_signup` and cannot spend the admission (#321). The
+    // internal request uses a router without that layer.
     let mut request = Request::post("/api/auth/sign-up/email")
         .body(Body::from(
             json!({ "name": name, "email": email, "password": body.password }).to_string(),
@@ -475,7 +479,7 @@ pub async fn create_user(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/json"),
     );
-    state.policy.admit_next_signup();
+    state.policy.admit_next_signup(&email);
     let response = state
         .auth
         .clone()

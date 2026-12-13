@@ -251,6 +251,97 @@ async fn run_now_returns_at_once_and_rejects_an_overlap() {
 }
 
 #[tokio::test]
+async fn registration_recovers_stale_running_rows() {
+    let (state, _dir) = temp_state().await;
+    db::tasks::upsert(&state.db, "test.stale", 60)
+        .await
+        .unwrap();
+    db::tasks::mark_running(&state.db, "test.stale", "2026-01-01T00:00:00.000Z")
+        .await
+        .unwrap();
+    db::tasks::upsert(&state.db, "test.orphan", 60)
+        .await
+        .unwrap();
+    db::tasks::mark_running(&state.db, "test.orphan", "2026-01-01T01:00:00.000Z")
+        .await
+        .unwrap();
+    db::tasks::upsert(&state.db, "test.finished", 60)
+        .await
+        .unwrap();
+    db::tasks::mark_finished(&state.db, "test.finished", "ok", None)
+        .await
+        .unwrap();
+
+    let task = Task::new(
+        "test.stale",
+        Interval::Fixed(3600),
+        handler(|| async { Ok(None) }),
+    );
+    let _scheduler = Scheduler::with_tasks(state.clone(), vec![task])
+        .await
+        .unwrap();
+
+    let stale = db::tasks::find(&state.db, "test.stale")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stale.last_status.as_deref(), Some("failed"));
+    assert_eq!(
+        stale.last_error.as_deref(),
+        Some("Interrupted by a restart.")
+    );
+    assert_eq!(
+        stale.last_run_at.as_deref(),
+        Some("2026-01-01T00:00:00.000Z")
+    );
+    let orphan = db::tasks::find(&state.db, "test.orphan")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(orphan.last_status.as_deref(), Some("failed"));
+    let finished = db::tasks::find(&state.db, "test.finished")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(finished.last_status.as_deref(), Some("ok"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_database_interval_does_not_schedule_runs() {
+    let (state, _dir) = temp_state().await;
+    let runs = Arc::new(AtomicUsize::new(0));
+    let task = Task::new(
+        "test.db_interval",
+        Interval::Fixed(1),
+        handler({
+            let runs = runs.clone();
+            move || {
+                let runs = runs.clone();
+                async move {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    Ok(None)
+                }
+            }
+        }),
+    );
+    let scheduler = Scheduler::with_tasks(state.clone(), vec![task])
+        .await
+        .unwrap();
+    // A stale or edited column value must not change when the task runs. The
+    // loop resolves the 1 second task interval and overwrites this value.
+    db::tasks::set_interval(&state.db, "test.db_interval", 3600)
+        .await
+        .unwrap();
+
+    let state = state.with_scheduler(scheduler.clone());
+    scheduler.spawn();
+
+    wait_until("two runs", || runs.load(Ordering::SeqCst) >= 2).await;
+    let row = wait_for_status(&state, "test.db_interval", "ok").await;
+    assert_eq!(row.interval_seconds, 1);
+}
+
+#[tokio::test]
 async fn the_built_in_tasks_are_registered() {
     let (state, _dir) = temp_state().await;
     let scheduler = Scheduler::new(state.clone()).await.unwrap();

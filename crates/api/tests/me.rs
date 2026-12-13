@@ -73,7 +73,7 @@ impl App {
 
     /// A second user, created the way the users API will: one admitted sign-up.
     async fn user(&self, email: &str) -> (String, String) {
-        self.state.policy.admit_next_signup();
+        self.state.policy.admit_next_signup(email);
         let body = json!({ "name": "Member", "email": email, "password": PASSWORD });
         let (status, cookie, reply) = self.post("/api/auth/sign-up/email", body).await;
         assert_eq!(status, StatusCode::OK, "{reply}");
