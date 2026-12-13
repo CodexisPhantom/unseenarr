@@ -59,7 +59,8 @@ V1 is the result of milestones M0 to M6. It contains:
 
 Leaves out: TV, Usenet, subtitles, notifications, backup UI, 2FA and
 passkeys, Prowlarr import, Recyclarr support, a request and approval flow,
-per-library access scoping, a recycle bin, sub-path hosting.
+per-library access scoping, a recycle bin, sub-path hosting and delay
+profiles.
 
 ## Features by milestone
 
@@ -102,3 +103,11 @@ per-library access scoping, a recycle bin, sub-path hosting.
   Kept open on purpose: no feature before M7 needs a third provider. The
   provider trait and the child id table make a new provider an addition, so
   the choice can wait for the feature that needs it.
+- Delay profiles, as in Radarr and Sonarr, are out of V1 and have no
+  milestone. Automatic search and RSS grab the best accepted release at
+  once. Building them needs a design first. The design has to settle the
+  profile fields, the per-protocol delays and the preferred protocol, how a
+  profile applies to a movie or show, and whether the wait applies only to
+  automatic grabs or also rejects releases in manual search. #100 deferred
+  the question, and #352 records that deferral here. No delay-profile code
+  or settings exist until that design is agreed.
