@@ -1327,10 +1327,6 @@ pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecis
     if 0 < ctx.profile.min_format_score {
         rejections.push(Rejection::MinFormatScore);
     }
-    // A password protected NZB gives SABnzbd no password, as for movies.
-    if release.password_protected() == Some(true) {
-        rejections.push(Rejection::PasswordProtected);
-    }
     // 11 and 12. Upgrades, per covered episode with a file.
     if allowed && let Some(rank) = rank {
         let mut upgrades_disabled = false;
@@ -1387,6 +1383,11 @@ pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecis
     // 16. Minimum seeders (torrents only; a hand grab does not override it).
     if too_few_seeders(release, ctx.minimum_seeders) {
         rejections.push(Rejection::TooFewSeeders);
+    }
+    // 17. Password protected NZB. The indexer gives no password to pass
+    // to SABnzbd, as for movies.
+    if release.password_protected() == Some(true) {
+        rejections.push(Rejection::PasswordProtected);
     }
 
     let preferred_distance = limits
