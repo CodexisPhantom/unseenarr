@@ -1,0 +1,27 @@
+# Allowlist for `cargo audit`, run in CI without continue-on-error.
+# Every entry here is transitive. A fix needs a breaking upstream release
+# that the pinning crate has not taken yet. Remove each entry when the
+# upstream named in it moves, then keep the fix if the entry is gone.
+# Any advisory not listed here fails the CI Rust job.
+[advisories]
+ignore = [
+    # crypto-bigint 0.5.5, fixed in 0.7.6. Path: elliptic-curve, then ecdsa
+    # and p256/p384, then jsonwebtoken, then better-auth, pinned exactly
+    # in the workspace Cargo.toml. Remove when better-auth moves
+    # jsonwebtoken to a release on the fixed elliptic-curve line.
+    "RUSTSEC-2026-0387",
+
+    # curve25519-dalek 4.1.3, fixed in 5.1.0. Path: ed25519-dalek, then
+    # jsonwebtoken, then better-auth. Remove when better-auth moves
+    # jsonwebtoken past the dalek fix.
+    "RUSTSEC-2026-0620",
+
+    # rsa 0.9.10, fixed in 0.10.0. Path: jsonwebtoken, then better-auth.
+    # Remove when better-auth moves jsonwebtoken past the rsa fix.
+    "RUSTSEC-2023-0071",
+
+    # libsqlite3-sys 0.37.0, fixed in 0.39.0. Path: sqlx-sqlite, then sqlx,
+    # then sea-orm 2.0.4. Remove when sea-orm takes a sqlx release on
+    # libsqlite3-sys 0.39 or newer.
+    "RUSTSEC-2026-0459",
+]
