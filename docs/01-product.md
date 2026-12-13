@@ -109,5 +109,5 @@ profiles.
   profile fields, the per-protocol delays and the preferred protocol, how a
   profile applies to a movie or show, and whether the wait applies only to
   automatic grabs or also rejects releases in manual search. #100 deferred
-  the question, and #352 records that deferral here. No code or settings
-  exist until that design is agreed.
+  the question, and #352 records that deferral here. No delay-profile code
+  or settings exist until that design is agreed.
