@@ -120,9 +120,9 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
-    /// Registers the built-in work: download polling, metadata refresh and
     /// Registers the built-in work: download polling, metadata refresh, RSS
-    /// sync, subtitle search, backups, notification delivery and disk scan.
+    /// sync, subtitle search, backups, notification delivery, disk scan and
+    /// request expiry.
     pub async fn new(state: AppState) -> Result<Arc<Self>, DbErr> {
         let poller = Arc::new(Mutex::new(Poller::new()));
         let download_state = state.clone();
@@ -291,6 +291,12 @@ impl Scheduler {
             })
         });
 
+        let expire_state = state.clone();
+        let expire: TaskHandler = Arc::new(move || {
+            let state = expire_state.clone();
+            Box::pin(async move { crate::requests::expire_requests(&state).await })
+        });
+
         let missing_state = state.clone();
         let missing: TaskHandler = Arc::new(move || {
             let state = missing_state.clone();
@@ -391,6 +397,15 @@ impl Scheduler {
                         default_seconds: crate::library::DEFAULT_DISK_SCAN_HOURS,
                     },
                     disk_scan,
+                ),
+                Task::new(
+                    crate::requests::EXPIRE_TASK,
+                    Interval::Setting {
+                        key: crate::requests::EXPIRE_INTERVAL_KEY,
+                        unit_seconds: 3600,
+                        default_seconds: crate::requests::DEFAULT_EXPIRE_HOURS,
+                    },
+                    expire,
                 ),
             ],
         )

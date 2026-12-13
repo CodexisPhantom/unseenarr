@@ -44,6 +44,7 @@ mod radarr_movies;
 mod radarr_recyclarr;
 mod recycle_bin;
 mod releases;
+mod requests;
 mod roles;
 mod root_folders;
 pub mod rss;

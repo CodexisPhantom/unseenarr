@@ -5,12 +5,12 @@
 
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, Set,
+    ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, Set,
 };
 use unseenarr_core::request::State;
 
-use crate::entities::{libraries, media_requests, request_limits};
+use crate::entities::{media_requests, request_limits};
 use crate::settings::Overrides;
 
 /// Setting for the most open requests one user may hold in one library
@@ -200,9 +200,10 @@ pub async fn expire_due(
 
 #[cfg(test)]
 mod tests {
-    use sea_orm::{ConnectionTrait, Statement};
+    use sea_orm::{ActiveModelTrait, ConnectionTrait, Statement};
 
     use super::*;
+    use crate::entities::libraries;
     use crate::testing::{insert_user, temp_db};
 
     const PAST: &str = "2026-01-01T00:00:00.000Z";
