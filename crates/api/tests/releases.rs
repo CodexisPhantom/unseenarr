@@ -1675,3 +1675,95 @@ async fn custom_format_scores_rank_reject_and_enforce_cutoff_in_release_search()
     assert_eq!(high["accepted"], false);
     assert_eq!(high["rejections"][0]["code"], "cutoff_met");
 }
+
+#[tokio::test]
+async fn manual_search_rejects_torrents_below_the_minimum_seeders() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+
+    let server = MockServer::start().await;
+    // One title per count is enough: the guid carries the count.
+    let items: Vec<MockItem<'_>> = [0u32, 1, 2, 3]
+        .into_iter()
+        .map(|seeders| MockItem {
+            title: "The.Matrix.1999.1080p.BluRay.x264-SEED",
+            guid: Box::leak(format!("seeders-{seeders}").into_boxed_str()),
+            size: 8000 * MIB,
+            seeders,
+            peers: seeders + 2,
+            download_url: Some("http://idx.test/dl"),
+            magnet_url: None,
+            info_hash: None,
+            pub_date: None,
+        })
+        .collect();
+    mount_torznab(&server, "key", torznab_feed(&items)).await;
+    fx.add_indexer(json!({ "name": "Idx", "url": server.uri(), "apiKey": "key" }))
+        .await;
+
+    async fn search(app: &App, movie_id: i64) -> Value {
+        let (status, reply) = app
+            .owner(
+                Method::GET,
+                &format!("/api/v1/movies/{movie_id}/releases"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        reply
+    }
+    let by_guid = |reply: &Value| -> Vec<(String, bool, Vec<String>)> {
+        reply["releases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|release| {
+                (
+                    release["guid"].as_str().unwrap().to_owned(),
+                    release["accepted"].as_bool().unwrap(),
+                    release["rejections"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|r| r["code"].as_str().unwrap().to_owned())
+                        .collect(),
+                )
+            })
+            .collect()
+    };
+
+    // The documented default is 1, with no setting row stored.
+    let reply = search(&fx.app, movie_id).await;
+    let results = by_guid(&reply);
+    let rejected: Vec<&String> = results
+        .iter()
+        .filter(|(_, accepted, _)| !accepted)
+        .map(|(guid, _, _)| guid)
+        .collect();
+    assert_eq!(rejected, ["seeders-0"]);
+    let dead = results
+        .iter()
+        .find(|(guid, _, _)| guid == "seeders-0")
+        .unwrap();
+    assert_eq!(dead.2, ["too_few_seeders"]);
+    assert!(results.iter().filter(|(_, a, _)| *a).count() == 3);
+    // Accepted releases sort before the rejected one.
+    assert_eq!(results.last().unwrap().0, "seeders-0");
+
+    // Raising the setting to 3 moves the boundary.
+    db::settings::set_i64(&fx.app.state.db, "search.minimum_seeders", 3)
+        .await
+        .unwrap();
+    let reply = search(&fx.app, movie_id).await;
+    let results = by_guid(&reply);
+    for guid in ["seeders-0", "seeders-1", "seeders-2"] {
+        let entry = results.iter().find(|(g, _, _)| g == guid).unwrap();
+        assert!(!entry.1, "{guid} should be rejected");
+        assert_eq!(entry.2, ["too_few_seeders"], "{guid}");
+    }
+    let at_minimum = results.iter().find(|(g, _, _)| g == "seeders-3").unwrap();
+    assert!(at_minimum.1, "seeders-3 is at the minimum and accepted");
+    assert_eq!(results[0].0, "seeders-3");
+}

@@ -345,6 +345,7 @@ async fn grab_movie(
             blocklisted: &input.blocklisted,
             protocol_preference: ProtocolPreference::None,
             retention_days: None,
+            minimum_seeders: input.minimum_seeders,
             now: Some(now),
         };
         let ranked = scoring::rank_entries(
@@ -462,6 +463,7 @@ async fn grab_show_season(
         active_episode_ids: &active,
         blocklisted: &[],
         manual_override: false,
+        minimum_seeders: input.minimum_seeders,
         today: &today,
     };
     let ranked = scoring::rank_tv_entries(
