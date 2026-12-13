@@ -569,9 +569,7 @@ async fn mount_newznab(server: &MockServer, retention_days: u32, feed_body: Stri
         .and(path("/api"))
         .and(query_param("t", "caps"))
         .and(query_param("apikey", "key"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_string(newznab_caps(retention_days)),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_string(newznab_caps(retention_days)))
         .mount(server)
         .await;
     Mock::given(method("GET"))
@@ -613,9 +611,13 @@ async fn rss_does_not_grab_usenet_when_the_global_preference_is_only_torrent() {
     fixture
         .seed_movie("The Matrix", 1999, true, Some("1999-03-31"))
         .await;
-    db::settings::set_string(&fixture.state.db, "scoring.protocol_preference", "only_torrent")
-        .await
-        .unwrap();
+    db::settings::set_string(
+        &fixture.state.db,
+        "scoring.protocol_preference",
+        "only_torrent",
+    )
+    .await
+    .unwrap();
     fixture.add_newznab_indexer(&usenet).await;
     fixture.add_sab_client(&sabnzbd).await;
 
@@ -631,12 +633,7 @@ async fn rss_does_not_grab_usenet_when_the_global_preference_is_only_torrent() {
 #[tokio::test]
 async fn rss_does_not_grab_usenet_past_the_indexer_retention() {
     let usenet = MockServer::start().await;
-    mount_newznab(
-        &usenet,
-        10,
-        nzb_rss_feed("Wed, 01 Jan 2020 12:30:00 +0000"),
-    )
-    .await;
+    mount_newznab(&usenet, 10, nzb_rss_feed("Wed, 01 Jan 2020 12:30:00 +0000")).await;
     let sabnzbd = MockServer::start().await;
     mount_sabnzbd(&sabnzbd, 0).await;
 

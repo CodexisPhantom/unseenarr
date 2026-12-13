@@ -561,14 +561,19 @@ async fn an_unknown_protocol_preference_is_rejected_on_create_and_patch() {
 #[tokio::test]
 async fn scoring_settings_default_validate_and_round_trip() {
     let app = App::new().await;
-    let (status, reply) = app.owner(Method::GET, "/api/v1/settings/scoring", None).await;
+    let (status, reply) = app
+        .owner(Method::GET, "/api/v1/settings/scoring", None)
+        .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["protocolPreference"], "none");
     assert_eq!(reply["retentionDays"], 0);
     assert_eq!(reply["overridden"], json!([]));
 
     for (body, field) in [
-        (json!({ "protocolPreference": "usenet_first" }), "protocolPreference"),
+        (
+            json!({ "protocolPreference": "usenet_first" }),
+            "protocolPreference",
+        ),
         (json!({ "retentionDays": 3651 }), "retentionDays"),
         (json!({ "retentionDays": -1 }), "retentionDays"),
     ] {

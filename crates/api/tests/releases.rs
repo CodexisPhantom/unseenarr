@@ -1878,11 +1878,7 @@ fn by_guid<'a>(releases: &'a [Value], guid: &str) -> &'a Value {
         .unwrap()
 }
 
-async fn create_profile_with_preference(
-    fx: &Fixture,
-    name: &str,
-    preference: &str,
-) -> i64 {
+async fn create_profile_with_preference(fx: &Fixture, name: &str, preference: &str) -> i64 {
     let (status, profile) = fx
         .app
         .owner(
@@ -1908,8 +1904,7 @@ const OLD_USENET_DATE: &str = "Wed, 01 Jan 2020 12:30:00 +0000";
 async fn profile_only_torrent_rejects_usenet_in_manual_search() {
     let tmdb = MockServer::start().await;
     let fx = Fixture::new(&tmdb).await;
-    let profile_id =
-        create_profile_with_preference(&fx, "Torrent only", "only_torrent").await;
+    let profile_id = create_profile_with_preference(&fx, "Torrent only", "only_torrent").await;
     let movie = fx.add_matrix(&[profile_id]).await;
     let movie_id = movie["id"].as_i64().unwrap();
     let _servers = mixed_indexers(&fx, NZBGEEK_CAPS, RECENT_USENET_DATE).await;
@@ -2009,7 +2004,10 @@ async fn global_retention_rejects_old_usenet_in_manual_search() {
 #[tokio::test]
 async fn indexer_caps_retention_rejects_old_usenet_in_manual_search() {
     let caps = NZBGEEK_CAPS.replace(r#"days="3500""#, r#"days="10""#);
-    assert!(caps.contains(r#"days="10""#), "fixture caps carry retention");
+    assert!(
+        caps.contains(r#"days="10""#),
+        "fixture caps carry retention"
+    );
     let tmdb = MockServer::start().await;
     let fx = Fixture::new(&tmdb).await;
     let movie = fx.add_matrix(&[fx.hd_profile_id]).await;

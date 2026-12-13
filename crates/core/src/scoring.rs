@@ -827,9 +827,9 @@ const HEALTH_UNKNOWN_AGE: u32 = HEALTH_SATURATION + 1;
 /// NZB, and a new NZB beats a torrent with few seeders.
 fn health_badness(protocol: Protocol, seeder_score: u32, age_bucket: Option<u32>) -> u32 {
     match protocol {
-        Protocol::Usenet => age_bucket.map_or(HEALTH_UNKNOWN_AGE, |bucket| {
-            bucket.min(HEALTH_SATURATION)
-        }),
+        Protocol::Usenet => {
+            age_bucket.map_or(HEALTH_UNKNOWN_AGE, |bucket| bucket.min(HEALTH_SATURATION))
+        }
         Protocol::Torrent => HEALTH_SATURATION - seeder_score.min(HEALTH_SATURATION),
     }
 }

@@ -1207,8 +1207,14 @@ fn mixed_protocols_compare_health_on_one_scale_under_no_preference() {
     let ordered = order_mixed(
         &fixture,
         &[
-            (AnyRelease::Usenet(nzb(&title("OLD"), 9000, Some(24 * 400))), 25),
-            (AnyRelease::Torrent(release(&title("TOR"), 4000, Some(5000))), 25),
+            (
+                AnyRelease::Usenet(nzb(&title("OLD"), 9000, Some(24 * 400))),
+                25,
+            ),
+            (
+                AnyRelease::Torrent(release(&title("TOR"), 4000, Some(5000))),
+                25,
+            ),
         ],
     );
     assert_eq!(ordered, [title("TOR"), title("OLD")]);
@@ -1218,7 +1224,10 @@ fn mixed_protocols_compare_health_on_one_scale_under_no_preference() {
     let ordered = order_mixed(
         &fixture,
         &[
-            (AnyRelease::Torrent(release(&title("TOR"), 9000, Some(0))), 25),
+            (
+                AnyRelease::Torrent(release(&title("TOR"), 9000, Some(0))),
+                25,
+            ),
             (AnyRelease::Usenet(nzb(&title("NEW"), 4000, Some(1))), 25),
         ],
     );
@@ -1230,7 +1239,10 @@ fn mixed_protocols_compare_health_on_one_scale_under_no_preference() {
         &fixture,
         &[
             (AnyRelease::Usenet(nzb(&title("UNK"), 9000, None)), 25),
-            (AnyRelease::Torrent(release(&title("TOR"), 4000, Some(0))), 25),
+            (
+                AnyRelease::Torrent(release(&title("TOR"), 4000, Some(0))),
+                25,
+            ),
         ],
     );
     assert_eq!(ordered, [title("TOR"), title("UNK")]);
@@ -1241,16 +1253,28 @@ fn mixed_protocols_compare_health_on_one_scale_under_no_preference() {
     let ordered = order_mixed(
         &fixture,
         &[
-            (AnyRelease::Torrent(release(&title("TOR"), 9000, Some(99))), 25),
-            (AnyRelease::Usenet(nzb(&title("NZBP"), 5000, Some(24 * 400))), 25),
+            (
+                AnyRelease::Torrent(release(&title("TOR"), 9000, Some(99))),
+                25,
+            ),
+            (
+                AnyRelease::Usenet(nzb(&title("NZBP"), 5000, Some(24 * 400))),
+                25,
+            ),
         ],
     );
     assert_eq!(ordered, [title("NZBP"), title("TOR")]);
     let ordered = order_mixed(
         &fixture,
         &[
-            (AnyRelease::Usenet(nzb(&title("NZBP"), 9000, Some(24 * 400))), 25),
-            (AnyRelease::Torrent(release(&title("TOR"), 5000, Some(99))), 25),
+            (
+                AnyRelease::Usenet(nzb(&title("NZBP"), 9000, Some(24 * 400))),
+                25,
+            ),
+            (
+                AnyRelease::Torrent(release(&title("TOR"), 5000, Some(99))),
+                25,
+            ),
         ],
     );
     assert_eq!(ordered, [title("TOR"), title("NZBP")]);
@@ -1259,7 +1283,8 @@ fn mixed_protocols_compare_health_on_one_scale_under_no_preference() {
 #[test]
 fn indexer_advertised_retention_combines_with_the_configured_limit() {
     let title = "The.Matrix.1999.1080p.BluRay.x264-SPARKS";
-    let cases: Vec<(&str, NzbRelease, Option<u32>, Option<u32>, Vec<R>)> = vec![
+    type RetentionCase = (&'static str, NzbRelease, Option<u32>, Option<u32>, Vec<R>);
+    let cases: Vec<RetentionCase> = vec![
         (
             "advertised limit alone rejects",
             nzb(title, 5000, Some(1001 * 24)),
@@ -1313,7 +1338,7 @@ fn indexer_advertised_retention_combines_with_the_configured_limit() {
 
     // Torrents ignore the advertised limit too.
     let rel = release(title, 5000, Some(50));
-    let mut fixture = Fixture::new();
+    let fixture = Fixture::new();
     let decision = evaluate(
         &fixture.ctx(),
         Candidate {
@@ -1868,19 +1893,39 @@ fn tv_protocol_preference_and_retention_reject_and_order() {
     };
     let episode_title = "Example.Show.S01E02.1080p.WEBDL.x264-GRP";
     assert_eq!(
-        check(P::OnlyTorrent, None, None, nzb(episode_title, 3000, Some(24))),
+        check(
+            P::OnlyTorrent,
+            None,
+            None,
+            nzb(episode_title, 3000, Some(24))
+        ),
         vec![R::ProtocolNotAllowed]
     );
     assert_eq!(
-        check(P::None, Some(1000), None, nzb(episode_title, 3000, Some(2000 * 24))),
+        check(
+            P::None,
+            Some(1000),
+            None,
+            nzb(episode_title, 3000, Some(2000 * 24))
+        ),
         vec![R::RetentionExceeded]
     );
     assert_eq!(
-        check(P::None, None, Some(1000), nzb(episode_title, 3000, Some(2000 * 24))),
+        check(
+            P::None,
+            None,
+            Some(1000),
+            nzb(episode_title, 3000, Some(2000 * 24))
+        ),
         vec![R::RetentionExceeded]
     );
     assert_eq!(
-        check(P::None, Some(1000), Some(2000), nzb(episode_title, 3000, Some(500 * 24))),
+        check(
+            P::None,
+            Some(1000),
+            Some(2000),
+            nzb(episode_title, 3000, Some(500 * 24))
+        ),
         Vec::<R>::new()
     );
 }

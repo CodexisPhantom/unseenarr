@@ -608,10 +608,7 @@ mod tests {
             (updated.name.as_str(), updated.upgrade_allowed),
             ("Mine 2", true)
         );
-        assert_eq!(
-            updated.protocol_preference.as_deref(),
-            Some("only_torrent")
-        );
+        assert_eq!(updated.protocol_preference.as_deref(), Some("only_torrent"));
         // Clearing the preference stores inherit again.
         let mut cleared = values("Mine 2");
         cleared.upgrade_allowed = true;

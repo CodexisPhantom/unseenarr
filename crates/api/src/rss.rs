@@ -274,9 +274,7 @@ async fn fetch_feed(
                 .latest(&caps, &categories)
                 .await
                 .map_err(|error| error.to_string())
-                .map(|items| {
-                    (items.into_iter().map(Payload::Torrent).collect(), None)
-                })
+                .map(|items| (items.into_iter().map(Payload::Torrent).collect(), None))
         }
     }
 }

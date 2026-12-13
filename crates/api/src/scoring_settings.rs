@@ -166,10 +166,7 @@ pub async fn update_settings(
             Ok(())
         }
     };
-    refused(
-        PROTOCOL_PREFERENCE_KEY,
-        body.protocol_preference.is_some(),
-    )?;
+    refused(PROTOCOL_PREFERENCE_KEY, body.protocol_preference.is_some())?;
     refused(RETENTION_DAYS_KEY, body.retention_days.is_some())?;
     if let Some(value) = body.protocol_preference.as_deref()
         && ProtocolPreference::parse(value).is_none()
