@@ -1,0 +1,253 @@
+//! Retention for audit log and history rows (issue #372,
+//! docs/10-configuration.md, docs/11-security.md).
+//!
+//! Both settings default to 0, which keeps every row. A value above zero
+//! is a number of days: the daily prune tasks delete rows older than that.
+//! The default deletes nothing, so turning retention on is a decision an
+//! operator makes in settings, not a side effect of an upgrade.
+
+use axum::Json;
+use axum::extract::State;
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+use crate::AppState;
+use crate::access::{Require, SettingsManage, SettingsRead};
+use crate::audit::{Actor, Changes, ClientIp, Event, record};
+use crate::error::Problem;
+
+/// Setting for how long audit log rows are kept, in days. Zero keeps them all.
+pub const AUDIT_RETENTION_KEY: &str = "audit_log.retention_days";
+/// Setting for how long history rows are kept, in days. Zero keeps them all.
+pub const HISTORY_RETENTION_KEY: &str = "history.retention_days";
+/// Default retention for both, in days. Zero means keep forever.
+pub const DEFAULT_RETENTION_DAYS: i64 = 0;
+/// The name of the audit log prune task.
+pub const AUDIT_PRUNE_TASK: &str = "audit_log.prune";
+/// The name of the history prune task.
+pub const HISTORY_PRUNE_TASK: &str = "history.prune";
+
+/// The retention settings for audit log and history rows.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RetentionSettings {
+    /// Days audit log rows are kept. Zero keeps them all.
+    audit_log_retention_days: i64,
+    /// Days history rows are kept. Zero keeps them all.
+    history_retention_days: i64,
+    /// Fields set by an environment variable (`UNSEENARR_SETTING_...`). They are
+    /// read-only: a change is refused with 409 `setting_overridden`.
+    overridden: Vec<&'static str>,
+}
+
+/// A field that is absent keeps the stored value.
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RetentionPatch {
+    audit_log_retention_days: Option<i64>,
+    history_retention_days: Option<i64>,
+}
+
+const FIELDS: [(&str, &str); 2] = [
+    ("auditLogRetentionDays", AUDIT_RETENTION_KEY),
+    ("historyRetentionDays", HISTORY_RETENTION_KEY),
+];
+
+fn failed(error: impl std::fmt::Display) -> Problem {
+    tracing::error!(%error, "retention settings");
+    Problem::internal()
+}
+
+fn overridden(key: &str) -> Problem {
+    let mut problem = Problem::conflict("setting_overridden", "The environment sets this setting");
+    problem.detail = Some(format!(
+        "Change {} in the environment instead.",
+        db::settings::Overrides::var_name(key)
+    ));
+    problem
+}
+
+async fn days(state: &AppState, key: &str) -> i64 {
+    let value = if let Some(raw) = state.settings_overrides.get(key) {
+        raw.expose().trim().parse::<i64>().ok()
+    } else {
+        db::settings::get_i64(&state.db, key).await.ok().flatten()
+    };
+    value
+        .filter(|days| *days >= 0)
+        .unwrap_or(DEFAULT_RETENTION_DAYS)
+}
+
+/// How long audit log rows are kept, in days. Zero keeps them all.
+pub async fn audit_retention_days(state: &AppState) -> i64 {
+    days(state, AUDIT_RETENTION_KEY).await
+}
+
+/// How long history rows are kept, in days. Zero keeps them all.
+pub async fn history_retention_days(state: &AppState) -> i64 {
+    days(state, HISTORY_RETENTION_KEY).await
+}
+
+/// The cutoff for a retention window, in the stored timestamp format.
+/// `None` when the window is zero: nothing is pruned.
+fn cutoff(retention_days: i64, now: DateTime<Utc>) -> Option<String> {
+    if retention_days <= 0 {
+        return None;
+    }
+    Some(
+        (now - Duration::days(retention_days))
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string(),
+    )
+}
+
+/// Deletes audit log rows older than `audit_log.retention_days`. A zero
+/// setting deletes nothing.
+pub async fn prune_audit(state: &AppState) -> Result<Option<u64>, String> {
+    let retention_days = audit_retention_days(state).await;
+    let Some(cutoff) = cutoff(retention_days, Utc::now()) else {
+        return Ok(None);
+    };
+    let removed = db::audit::prune_older_than(&state.db, &cutoff)
+        .await
+        .map_err(|error| error.to_string())?;
+    if removed > 0 {
+        tracing::info!(removed, retention_days, "pruned audit log rows");
+    }
+    Ok(None)
+}
+
+/// Deletes history rows older than `history.retention_days`. A zero
+/// setting deletes nothing.
+pub async fn prune_history(state: &AppState) -> Result<Option<u64>, String> {
+    let retention_days = history_retention_days(state).await;
+    let Some(cutoff) = cutoff(retention_days, Utc::now()) else {
+        return Ok(None);
+    };
+    let removed = db::history::prune_older_than(&state.db, &cutoff)
+        .await
+        .map_err(|error| error.to_string())?;
+    if removed > 0 {
+        tracing::info!(removed, retention_days, "pruned history rows");
+    }
+    Ok(None)
+}
+
+async fn current(state: &AppState) -> RetentionSettings {
+    RetentionSettings {
+        audit_log_retention_days: audit_retention_days(state).await,
+        history_retention_days: history_retention_days(state).await,
+        overridden: FIELDS
+            .iter()
+            .filter(|(_, key)| state.settings_overrides.contains(key))
+            .map(|(field, _)| *field)
+            .collect(),
+    }
+}
+
+/// The retention settings for audit log and history rows.
+#[utoipa::path(
+    get,
+    path = "/api/v1/settings/retention",
+    operation_id = "get_retention_settings",
+    tag = "settings",
+    responses(
+        (status = 200, description = "The settings", body = RetentionSettings),
+        (status = 403, description = "Permission denied", body = Problem),
+    )
+)]
+pub async fn get_settings(
+    _: Require<SettingsRead>,
+    State(state): State<AppState>,
+) -> Json<RetentionSettings> {
+    Json(current(&state).await)
+}
+
+/// Changes the retention settings for audit log and history rows, then
+/// prunes with the new windows right away.
+#[utoipa::path(
+    put,
+    path = "/api/v1/settings/retention",
+    operation_id = "update_retention_settings",
+    tag = "settings",
+    request_body = RetentionPatch,
+    responses(
+        (status = 200, description = "The settings after the change", body = RetentionSettings),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 409, description = "The environment sets this setting", body = Problem),
+        (status = 422, description = "A value is out of range", body = Problem),
+    )
+)]
+pub async fn update_settings(
+    caller: Require<SettingsManage>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Json(body): Json<RetentionPatch>,
+) -> Result<Json<RetentionSettings>, Problem> {
+    for ((field, key), value) in FIELDS
+        .iter()
+        .zip([body.audit_log_retention_days, body.history_retention_days])
+    {
+        let Some(value) = value else { continue };
+        if state.settings_overrides.contains(key) {
+            return Err(overridden(key));
+        }
+        if !(0..=3650).contains(&value) {
+            return Err(Problem::validation(field, "must be between 0 and 3650"));
+        }
+    }
+
+    let before = current(&state).await;
+    if let Some(value) = body.audit_log_retention_days {
+        db::settings::set_i64(&state.db, AUDIT_RETENTION_KEY, value)
+            .await
+            .map_err(failed)?;
+    }
+    if let Some(value) = body.history_retention_days {
+        db::settings::set_i64(&state.db, HISTORY_RETENTION_KEY, value)
+            .await
+            .map_err(failed)?;
+    }
+    // Prune before recording the change, so the audit row for this change
+    // is never a candidate for its own prune.
+    if let Err(error) = prune_audit(&state).await {
+        tracing::warn!(%error, "prune audit log rows after a settings change failed");
+    }
+    if let Err(error) = prune_history(&state).await {
+        tracing::warn!(%error, "prune history rows after a settings change failed");
+    }
+    let after = current(&state).await;
+
+    let changes = Changes::new()
+        .field(
+            "auditLogRetentionDays",
+            before.audit_log_retention_days,
+            after.audit_log_retention_days,
+        )
+        .field(
+            "historyRetentionDays",
+            before.history_retention_days,
+            after.history_retention_days,
+        );
+    let event = Event::new("setting.updated")
+        .target("setting", "retention")
+        .data(changes.into_data());
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    Ok(Json(after))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn zero_retention_has_no_cutoff_and_a_window_counts_back_days() {
+        let now = DateTime::parse_from_rfc3339("2026-12-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(cutoff(0, now), None);
+        assert_eq!(cutoff(-1, now), None);
+        assert_eq!(cutoff(7, now).as_deref(), Some("2026-11-24T12:00:00.000Z"));
+    }
+}
