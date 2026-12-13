@@ -142,7 +142,7 @@ impl App {
         permissions: &[&str],
         library_ids: Option<&[i32]>,
     ) -> String {
-        self.state.policy.admit_next_signup();
+        self.state.policy.admit_next_signup(email);
         let (status, cookie, payload) = self
             .send(
                 Method::POST,

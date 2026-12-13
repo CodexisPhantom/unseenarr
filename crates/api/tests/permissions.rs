@@ -124,7 +124,7 @@ impl TestApp {
     }
 
     async fn create_user_and_sign_in(&self, router: &Router, email: &str) -> (String, String) {
-        self.state.policy.admit_next_signup();
+        self.state.policy.admit_next_signup(email);
         let sign_up = self
             .post_json(
                 router,

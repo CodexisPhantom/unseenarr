@@ -158,7 +158,7 @@ impl App {
     /// A second user through one admitted sign-up. Returns the id and the
     /// session cookie pair of that sign-up.
     async fn create_member(&self, email: &str) -> (String, String) {
-        self.state.policy.admit_next_signup();
+        self.state.policy.admit_next_signup(email);
         let body = json!({ "name": "Member", "email": email, "password": PASSWORD });
         let reply = self.post("/api/auth/sign-up/email", body, None).await;
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
@@ -256,6 +256,92 @@ async fn public_sign_up_is_refused() {
         user::Entity::find().all(&app.state.db).await.unwrap().len(),
         1
     );
+}
+
+#[tokio::test]
+async fn an_admission_cannot_be_spent_on_another_email() {
+    let app = App::new(None).await;
+    app.seed_user().await;
+
+    // An admission opened for one address refuses a sign-up for another
+    // address, and the refusal does not spend the admission (#321).
+    app.state.policy.admit_next_signup("member@example.com");
+    let body = json!({ "name": "Mallory", "email": "mallory@example.com", "password": PASSWORD });
+    let reply = app.post("/api/auth/sign-up/email", body, None).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.body);
+    assert_eq!(reply.body["code"], "signup_closed");
+    assert_eq!(
+        user::Entity::find().all(&app.state.db).await.unwrap().len(),
+        1
+    );
+
+    // The sign-up the admission was opened for still passes, once. Case
+    // does not matter, because the library stores the address lowercased.
+    let body = json!({ "name": "Member", "email": "Member@Example.com", "password": PASSWORD });
+    let reply = app.post("/api/auth/sign-up/email", body, None).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(
+        user::Entity::find().all(&app.state.db).await.unwrap().len(),
+        2
+    );
+
+    // The admission is spent.
+    let body = json!({ "name": "Again", "email": "again@example.com", "password": PASSWORD });
+    let reply = app.post("/api/auth/sign-up/email", body, None).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.body);
+}
+
+#[tokio::test]
+async fn concurrent_signups_only_the_admitted_email_succeeds() {
+    let app = App::new(None).await;
+    app.seed_user().await;
+    app.state.policy.admit_next_signup("member@example.com");
+
+    // Whichever request reaches validation first, the admitted address
+    // wins and the other one is refused (#321).
+    let attacker =
+        json!({ "name": "Mallory", "email": "mallory@example.com", "password": PASSWORD });
+    let member = json!({ "name": "Member", "email": "member@example.com", "password": PASSWORD });
+    let (attacker, member) = tokio::join!(
+        app.post("/api/auth/sign-up/email", attacker, None),
+        app.post("/api/auth/sign-up/email", member, None),
+    );
+    assert_eq!(attacker.status, StatusCode::FORBIDDEN, "{}", attacker.body);
+    assert_eq!(member.status, StatusCode::OK, "{}", member.body);
+    let users = user::Entity::find().all(&app.state.db).await.unwrap();
+    assert_eq!(users.len(), 2);
+    assert!(
+        users
+            .iter()
+            .any(|user| user.email.as_deref() == Some("member@example.com"))
+    );
+    assert!(
+        !users
+            .iter()
+            .any(|user| user.email.as_deref() == Some("mallory@example.com"))
+    );
+}
+
+#[tokio::test]
+async fn a_public_signup_waits_for_the_signup_lock() {
+    let app = App::new(None).await;
+    app.seed_user().await;
+
+    // Internal creation holds this lock. A direct sign-up request waits
+    // behind it instead of running while an admission is open (#321).
+    let guard = app.state.policy.signup_lock().lock().await;
+    app.state.policy.admit_next_signup("member@example.com");
+    let body = json!({ "name": "Member", "email": "member@example.com", "password": PASSWORD });
+    let mut pending = Box::pin(app.post("/api/auth/sign-up/email", body, None));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(250), &mut pending)
+            .await
+            .is_err(),
+        "the sign-up finished while the lock was held"
+    );
+    drop(guard);
+    let reply = pending.await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
 }
 
 #[tokio::test]

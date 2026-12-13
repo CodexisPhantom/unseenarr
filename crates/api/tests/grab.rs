@@ -194,6 +194,15 @@ async fn mount_qbittorrent(server: &MockServer, add_status: u16, adds: u64) {
         .await;
 }
 
+/// A release the client must fetch itself: a torrent URL and no magnet
+/// link, so the add call reports no hash.
+fn torrent_url_release(movie_id: i32, movie_profile_id: i32) -> CachedRelease {
+    let mut release = cached_release(movie_id, movie_profile_id, true);
+    release.magnet_url = None;
+    release.download_url = Some("https://tracker.example.org/dl/1.torrent".into());
+    release
+}
+
 fn cached_release(movie_id: i32, movie_profile_id: i32, accepted: bool) -> CachedRelease {
     CachedRelease {
         target: CachedTarget::Movie {
@@ -596,4 +605,98 @@ async fn a_second_profile_grab_of_the_same_release_leaves_the_client_item() {
         "only the first profile's download is recorded"
     );
     server.verify().await;
+}
+
+/// `torrents/info` answers `first` for the first `count` listings, then
+/// `second` for every listing after that.
+async fn info_sequence(server: &MockServer, first: Value, count: u64, second: Value) {
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(first))
+        .up_to_n_times(count)
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(second))
+        .mount(server)
+        .await;
+}
+
+/// A torrent URL grab: qBittorrent reports no hash and the torrent shows up
+/// in the category only on the second listing, under an internal name that
+/// differs from the release title. The known info hash finds it.
+#[tokio::test]
+async fn a_torrent_url_grab_finds_the_torrent_on_a_later_listing() {
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 1).await;
+    info_sequence(
+        &server,
+        json!([]),
+        1,
+        json!([{
+            "hash": HASH,
+            "name": "Different Internal Name",
+            "category": CATEGORY,
+        }]),
+    )
+    .await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    app.add_client(&server).await;
+    app.state.search_cache.insert(
+        "rel1".into(),
+        torrent_url_release(movie_id, movie_profile_id),
+    );
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["clientDownloadId"], HASH);
+    let download = db::downloads::find(&app.state.db, reply["downloadId"].as_i64().unwrap() as i32)
+        .await
+        .unwrap()
+        .expect("the download row exists");
+    assert_eq!(download.state, "queued");
+    assert_eq!(download.client_download_id, HASH);
+    server.verify().await;
+}
+
+/// A torrent URL grab whose torrent never appears in the category fails
+/// with no download row, and the cached release stays usable for a retry.
+#[tokio::test]
+async fn a_torrent_url_grab_that_never_appears_fails_and_records_nothing() {
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 1).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    app.add_client(&server).await;
+    app.state.search_cache.insert(
+        "rel1".into(),
+        torrent_url_release(movie_id, movie_profile_id),
+    );
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(reply["code"], "client_torrent_missing");
+    assert!(app.state.search_cache.get("rel1").is_some());
+    assert!(
+        db::downloads::list_active(&app.state.db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        history::Entity::find()
+            .all(&app.state.db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
