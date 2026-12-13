@@ -555,7 +555,7 @@ pub async fn delete_show(
             .ok_or_else(|| failed(format!("unsafe folder name {:?}", show.folder_name)))?;
         crate::recycle_bin::discard(&state, dir, &show.folder_name)
             .await
-            .map_err(failed)?;
+            .map_err(crate::recycle_bin::discard_failed)?;
     }
     db::shows::delete(&state.db, id).await.map_err(show_error)?;
     let add_import_exclusion = params.add_import_exclusion.unwrap_or(false);
