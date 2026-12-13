@@ -7,6 +7,7 @@
 	import RecycleBinSection from '#lib/components/recycle-bin-section.svelte';
 	import RetentionSection from '#lib/components/retention-section.svelte';
 	import RootFoldersSection from '#lib/components/root-folders-section.svelte';
+	import ScoringSection from '#lib/components/scoring-section.svelte';
 	import SecuritySection from '#lib/components/security-section.svelte';
 	import TmdbSection from '#lib/components/tmdb-section.svelte';
 	import TvdbSection from '#lib/components/tvdb-section.svelte';
@@ -43,6 +44,7 @@
 	{/if}
 	{#if session.can('settings:read')}
 		<RetentionSection />
+		<ScoringSection />
 	{/if}
 	<SecuritySection />
 </div>
