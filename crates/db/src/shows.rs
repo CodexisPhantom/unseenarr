@@ -12,7 +12,8 @@ use unseenarr_core::naming;
 
 use crate::downloads::FINAL_STATES;
 use crate::entities::{
-    download_episodes, downloads, episode_file_episodes, episode_files, episodes, seasons, shows,
+    download_episodes, downloads, episode_file_episodes, episode_files, episodes, quality_profiles,
+    seasons, show_aliases, show_profiles, show_tags, shows,
 };
 
 /// Loads one show by id.
@@ -332,10 +333,141 @@ pub async fn episodes_of_file(
         .await
 }
 
+/// One quality profile of a show. The primary profile comes first when a
+/// caller orders by [`profiles_of`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileLink {
+    pub id: i32,
+    pub quality_profile_id: i32,
+    pub is_primary: bool,
+}
+
+impl From<show_profiles::Model> for ProfileLink {
+    fn from(link: show_profiles::Model) -> Self {
+        Self {
+            id: link.id,
+            quality_profile_id: link.quality_profile_id,
+            is_primary: link.is_primary,
+        }
+    }
+}
+
+/// Every profile of `show_id`, primary first then by id.
+pub async fn profiles_of(
+    db: &DatabaseConnection,
+    show_id: i32,
+) -> Result<Vec<show_profiles::Model>, DbErr> {
+    show_profiles::Entity::find()
+        .filter(show_profiles::Column::ShowId.eq(show_id))
+        .order_by_desc(show_profiles::Column::IsPrimary)
+        .order_by_asc(show_profiles::Column::Id)
+        .all(db)
+        .await
+}
+
+/// Every profile of the given shows, primary first within each show.
+pub async fn profiles_of_shows(
+    db: &DatabaseConnection,
+    show_ids: &[i32],
+) -> Result<Vec<show_profiles::Model>, DbErr> {
+    if show_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    show_profiles::Entity::find()
+        .filter(show_profiles::Column::ShowId.is_in(show_ids.iter().copied()))
+        .order_by_asc(show_profiles::Column::ShowId)
+        .order_by_desc(show_profiles::Column::IsPrimary)
+        .order_by_asc(show_profiles::Column::Id)
+        .all(db)
+        .await
+}
+
+/// The primary profile of a show, if it has one.
+pub async fn primary_profile(
+    db: &DatabaseConnection,
+    show_id: i32,
+) -> Result<Option<show_profiles::Model>, DbErr> {
+    show_profiles::Entity::find()
+        .filter(show_profiles::Column::ShowId.eq(show_id))
+        .filter(show_profiles::Column::IsPrimary.eq(true))
+        .one(db)
+        .await
+}
+
+/// The link of `quality_profile_id` on a show, if attached.
+pub async fn profile_link(
+    db: &DatabaseConnection,
+    show_id: i32,
+    quality_profile_id: i32,
+) -> Result<Option<show_profiles::Model>, DbErr> {
+    show_profiles::Entity::find()
+        .filter(show_profiles::Column::ShowId.eq(show_id))
+        .filter(show_profiles::Column::QualityProfileId.eq(quality_profile_id))
+        .one(db)
+        .await
+}
+
+/// The tag ids of a show, sorted.
+pub async fn tag_ids_of(db: &DatabaseConnection, show_id: i32) -> Result<Vec<i32>, DbErr> {
+    Ok(show_tags::Entity::find()
+        .filter(show_tags::Column::ShowId.eq(show_id))
+        .order_by_asc(show_tags::Column::TagId)
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|link| link.tag_id)
+        .collect())
+}
+
+/// The tag links of the given shows.
+pub async fn tag_links_of_shows(
+    db: &DatabaseConnection,
+    show_ids: &[i32],
+) -> Result<Vec<show_tags::Model>, DbErr> {
+    if show_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    show_tags::Entity::find()
+        .filter(show_tags::Column::ShowId.is_in(show_ids.iter().copied()))
+        .order_by_asc(show_tags::Column::TagId)
+        .all(db)
+        .await
+}
+
+/// The aliases of a show, by title.
+pub async fn aliases_of(db: &DatabaseConnection, show_id: i32) -> Result<Vec<String>, DbErr> {
+    Ok(show_aliases::Entity::find()
+        .filter(show_aliases::Column::ShowId.eq(show_id))
+        .order_by_asc(show_aliases::Column::Title)
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|alias| alias.title)
+        .collect())
+}
+
+/// The alias rows of the given shows.
+pub async fn aliases_of_shows(
+    db: &DatabaseConnection,
+    show_ids: &[i32],
+) -> Result<Vec<show_aliases::Model>, DbErr> {
+    if show_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    show_aliases::Entity::find()
+        .filter(show_aliases::Column::ShowId.is_in(show_ids.iter().copied()))
+        .order_by_asc(show_aliases::Column::Title)
+        .all(db)
+        .await
+}
+
 /// Values to insert one imported episode file with its episode links.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewEpisodeFile {
     pub show_id: i32,
+    /// The show profile this file is the managed file of, or `None` for an
+    /// unmanaged file.
+    pub show_profile_id: Option<i32>,
     /// From the show folder, with `/` between the parts.
     pub relative_path: String,
     pub size: i64,
@@ -372,6 +504,7 @@ pub async fn create_episode_file(
         quality_id: Set(new.quality_id),
         release_group: Set(new.release_group.clone()),
         scene_name: Set(new.scene_name.clone()),
+        show_profile_id: Set(new.show_profile_id),
         added_at: Set(crate::now()),
         ..Default::default()
     }
@@ -535,6 +668,11 @@ pub struct NewShow {
     /// monitored. Independent of `monitor_new_items`, which only decides how
     /// later refreshes monitor new episodes.
     pub monitor_option: String,
+    /// The quality profiles attached to the new show. The first is primary.
+    /// Empty attaches the seeded default show profile (`Any`).
+    pub quality_profile_ids: Vec<i32>,
+    /// The tags attached to the new show.
+    pub tag_ids: Vec<i32>,
 }
 
 #[derive(Debug)]
@@ -550,6 +688,15 @@ pub enum ShowError {
     TvdbTaken,
     /// The show is on the import exclusion list, by TMDB or TVDB id.
     Excluded,
+    /// A root folder, quality profile or tag id does not exist.
+    UnknownReference,
+    /// The quality profile is attached to the show already.
+    ProfileTaken,
+    /// The primary profile stays while another profile exists; make another
+    /// profile primary first.
+    PrimaryProfile,
+    /// A show keeps at least one profile.
+    LastProfile,
     Provider(MetadataError),
     Db(DbErr),
 }
@@ -800,6 +947,9 @@ pub async fn create_with_episode_files(
             quality_id: Set(file.quality_id),
             release_group: Set(file.release_group.clone()),
             scene_name: Set(file.scene_name.clone()),
+            // Adopted files belong to no profile yet: unmanaged, as on
+            // disk (docs/03, "Several profiles per show").
+            show_profile_id: Set(None),
             added_at: Set(crate::now()),
             ..Default::default()
         }
@@ -870,6 +1020,8 @@ async fn insert_show<C: ConnectionTrait>(
 ) -> Result<(shows::Model, HashMap<(i32, i32), i32>), ShowError> {
     let flag_overrides: HashMap<i32, bool> = season_flags.iter().copied().collect();
     let now = crate::now();
+    let quality_profile_ids = new.quality_profile_ids.clone();
+    let tag_ids = new.tag_ids.clone();
     let mut meta = new.metadata;
     let seasons = std::mem::take(&mut meta.seasons);
     let mut episode_ids: HashMap<(i32, i32), i32> = HashMap::new();
@@ -908,6 +1060,17 @@ async fn insert_show<C: ConnectionTrait>(
         Some(SqlErr::UniqueConstraintViolation(_)) => ShowError::TmdbTaken,
         _ => error.into(),
     })?;
+    // One or more show profiles: the caller's list, or the seeded default
+    // show profile when the caller named none (the add paths that carry no
+    // profile choice). The first profile is primary.
+    let mut wanted = unique(&quality_profile_ids);
+    if wanted.is_empty() {
+        wanted.push(default_show_profile_id(db).await?);
+    }
+    for (index, profile_id) in wanted.into_iter().enumerate() {
+        insert_profile(db, show.id, profile_id, index == 0).await?;
+    }
+    set_tags(db, show.id, &tag_ids).await?;
     for season in &seasons {
         let override_flag = flag_overrides.get(&season.season_number).copied();
         let season_monitored = override_flag
@@ -939,11 +1102,135 @@ async fn insert_show<C: ConnectionTrait>(
     Ok((show, episode_ids))
 }
 
+fn unique(ids: &[i32]) -> Vec<i32> {
+    let mut seen = Vec::new();
+    for id in ids {
+        if !seen.contains(id) {
+            seen.push(*id);
+        }
+    }
+    seen
+}
+
+async fn insert_profile(
+    db: &impl ConnectionTrait,
+    show_id: i32,
+    quality_profile_id: i32,
+    is_primary: bool,
+) -> Result<show_profiles::Model, ShowError> {
+    show_profiles::ActiveModel {
+        show_id: Set(show_id),
+        quality_profile_id: Set(quality_profile_id),
+        is_primary: Set(is_primary),
+        created_at: Set(crate::now()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .map_err(|error| match error.sql_err() {
+        Some(SqlErr::UniqueConstraintViolation(_)) => ShowError::ProfileTaken,
+        Some(SqlErr::ForeignKeyConstraintViolation(_)) => ShowError::UnknownReference,
+        _ => error.into(),
+    })
+}
+
+async fn set_tags(
+    db: &impl ConnectionTrait,
+    show_id: i32,
+    tag_ids: &[i32],
+) -> Result<(), ShowError> {
+    show_tags::Entity::delete_many()
+        .filter(show_tags::Column::ShowId.eq(show_id))
+        .exec(db)
+        .await?;
+    for tag_id in unique(tag_ids) {
+        show_tags::ActiveModel {
+            show_id: Set(show_id),
+            tag_id: Set(tag_id),
+        }
+        .insert(db)
+        .await
+        .map_err(|error| match error.sql_err() {
+            Some(SqlErr::ForeignKeyConstraintViolation(_)) => ShowError::UnknownReference,
+            _ => error.into(),
+        })?;
+    }
+    Ok(())
+}
+
+/// The quality profile a show with no profile choice starts with: the
+/// seeded default show profile (`Any` of the `show` kind), else the first
+/// show profile by name.
+async fn default_show_profile_id(db: &impl ConnectionTrait) -> Result<i32, ShowError> {
+    let profiles = quality_profiles::Entity::find()
+        .filter(quality_profiles::Column::MediaKind.eq("show"))
+        .order_by_asc(quality_profiles::Column::Name)
+        .order_by_asc(quality_profiles::Column::Id)
+        .all(db)
+        .await?;
+    profiles
+        .iter()
+        .find(|profile| profile.name == "Any")
+        .or_else(|| profiles.first())
+        .map(|profile| profile.id)
+        .ok_or_else(|| {
+            ShowError::Db(DbErr::Custom(
+                "no show quality profile exists to attach to a new show".into(),
+            ))
+        })
+}
+
+/// Attaches a quality profile to a show as a non-primary profile.
+pub async fn add_profile(
+    db: &DatabaseConnection,
+    show_id: i32,
+    quality_profile_id: i32,
+) -> Result<shows::Model, ShowError> {
+    if shows::Entity::find_by_id(show_id).one(db).await?.is_none() {
+        return Err(ShowError::NotFound);
+    }
+    insert_profile(db, show_id, quality_profile_id, false).await?;
+    find(db, show_id).await?.ok_or(ShowError::NotFound)
+}
+
+/// Detaches a profile. Its episode files stay as unmanaged files and its
+/// downloads keep their rows with `show_profile_id` null (the schema's
+/// `ON DELETE SET NULL`). The primary profile cannot go while another
+/// exists, and the last one never.
+pub async fn remove_profile(
+    db: &DatabaseConnection,
+    show_id: i32,
+    show_profile_id: i32,
+) -> Result<shows::Model, ShowError> {
+    let profiles = show_profiles::Entity::find()
+        .filter(show_profiles::Column::ShowId.eq(show_id))
+        .all(db)
+        .await?;
+    let target = profiles
+        .iter()
+        .find(|profile| profile.id == show_profile_id)
+        .ok_or(ShowError::NotFound)?;
+    if profiles.len() == 1 {
+        return Err(ShowError::LastProfile);
+    }
+    if target.is_primary {
+        return Err(ShowError::PrimaryProfile);
+    }
+    show_profiles::Entity::delete_by_id(show_profile_id)
+        .exec(db)
+        .await?;
+    find(db, show_id).await?.ok_or(ShowError::NotFound)
+}
+
 /// The editable parts of a show. `None` keeps the stored value.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Patch {
     pub monitored: Option<bool>,
     pub monitor_new_items: Option<String>,
+    /// Replaces the whole tag set.
+    pub tags: Option<Vec<i32>>,
+    /// A `show_profiles` id of this show.
+    pub primary_profile_id: Option<i32>,
 }
 
 /// Changes the editable parts of a show.
@@ -980,6 +1267,29 @@ pub async fn update_with_seasons(
     }
     show.updated_at = Set(crate::now());
     let show = show.update(&txn).await?;
+    if let Some(tags) = &patch.tags {
+        set_tags(&txn, id, tags).await?;
+    }
+    if let Some(profile_id) = patch.primary_profile_id {
+        let profiles = show_profiles::Entity::find()
+            .filter(show_profiles::Column::ShowId.eq(id))
+            .all(&txn)
+            .await?;
+        if !profiles.iter().any(|p| p.id == profile_id) {
+            return Err(ShowError::UnknownReference);
+        }
+        // At most one primary row can exist, so clear the old one first.
+        show_profiles::Entity::update_many()
+            .col_expr(show_profiles::Column::IsPrimary, false.into())
+            .filter(show_profiles::Column::ShowId.eq(id))
+            .exec(&txn)
+            .await?;
+        show_profiles::Entity::update_many()
+            .col_expr(show_profiles::Column::IsPrimary, true.into())
+            .filter(show_profiles::Column::Id.eq(profile_id))
+            .exec(&txn)
+            .await?;
+    }
     for &(season_number, monitored) in seasons {
         set_season_monitored_in(&txn, id, season_number, monitored)
             .await?

@@ -160,13 +160,24 @@ pub(crate) async fn send_to_client(
         CachedTarget::Movie {
             movie_profile_id, ..
         } => format!("movie-profile:{movie_profile_id}"),
-        CachedTarget::Tv { show_id, .. } => format!("show:{show_id}"),
+        CachedTarget::Tv {
+            show_id,
+            show_profile_id,
+            ..
+        } => match show_profile_id {
+            Some(link) => format!("show-profile:{link}"),
+            None => format!("show:{show_id}"),
+        },
     };
     let _guard = state.grabs.acquire(&lock_key).await;
     let already_active = match &release.target {
         CachedTarget::Movie {
             movie_profile_id, ..
         } => db::downloads::has_active_for_profile(&state.db, *movie_profile_id).await,
+        CachedTarget::Tv {
+            show_profile_id: Some(link),
+            ..
+        } => db::downloads::has_active_for_show_profile(&state.db, *link).await,
         CachedTarget::Tv { episode_ids, .. } => {
             db::downloads::has_active_for_episodes(&state.db, episode_ids).await
         }
@@ -217,6 +228,12 @@ pub(crate) async fn send_to_client(
     }
     // Every database prerequisite is resolved before the client is asked, so a
     // failure here leaves the client untouched.
+    let show_tag_ids = match &resolved {
+        Resolved::Tv(show) => db::shows::tag_ids_of(&state.db, show.id)
+            .await
+            .map_err(failed)?,
+        Resolved::Movie(_) => Vec::new(),
+    };
     let indexer_id = db::indexers::find(&state.db, release.indexer_id)
         .await
         .map_err(failed)?
@@ -228,8 +245,7 @@ pub(crate) async fn send_to_client(
         .into_iter()
         .filter(|client| match &resolved {
             Resolved::Movie(movie) => serves_movie(client, &movie.tags),
-            // Shows carry no tags yet, so only an untagged client serves them.
-            Resolved::Tv(_) => client.model.enabled && client.tags.is_empty(),
+            Resolved::Tv(_) => serves_movie(client, &show_tag_ids),
         })
         .find(|client| (client.model.kind == SABNZBD) == usenet)
         .ok_or_else(|| {
@@ -311,6 +327,7 @@ pub(crate) async fn send_to_client(
         }
         CachedTarget::Tv {
             show_id,
+            show_profile_id,
             episode_ids,
             ..
         } => {
@@ -318,6 +335,7 @@ pub(crate) async fn send_to_client(
                 &state.db,
                 db::downloads::NewShowDownload {
                     show_id: *show_id,
+                    show_profile_id: *show_profile_id,
                     episode_ids: episode_ids.clone(),
                     indexer_id,
                     download_client_id: Some(client.model.id),

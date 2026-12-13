@@ -628,6 +628,46 @@ async fn deleting_a_show_removes_it() {
 }
 
 #[tokio::test]
+async fn a_failed_show_folder_discard_deletes_nothing_and_says_so() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let show = add(&lib, "all").await;
+    let folder = lib.dir.path().join(show["folderName"].as_str().unwrap());
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("ep.mkv"), b"video").unwrap();
+    // Force the discard to fail: a recycle bin path overlapping the root
+    // folder is refused by `recycle_bin::discard`.
+    db::settings::set_string(
+        &lib.app.state.db,
+        "recycle_bin.path",
+        &lib.dir.path().to_string_lossy(),
+    )
+    .await
+    .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{SHOWS}/{}?deleteFiles=true", show["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+    assert_eq!(reply["code"], "recycle_bin_discard_failed", "{reply}");
+    let detail = reply["detail"].as_str().unwrap_or_default();
+    assert!(detail.starts_with("Nothing was deleted"), "{detail}");
+    // The discard runs before the row goes, so both survive the failure.
+    let (status, _) = lib
+        .app
+        .owner(Method::GET, &format!("{SHOWS}/{}", show["id"]), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(folder.join("ep.mkv").exists());
+}
+
+#[tokio::test]
 async fn changes_are_audited() {
     let server = MockServer::start().await;
     tmdb_show(&server).await;
@@ -963,4 +1003,204 @@ async fn adding_a_show_by_tvdb_id_needs_library_add() {
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
     assert_eq!(reply["requiredPermission"], "library:add");
+}
+
+#[tokio::test]
+async fn show_profiles_attach_move_primary_and_detach_by_the_movie_rules() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+
+    // A second show-kind profile beside the seeded default (`Any`).
+    let mine = db::profiles::create(
+        &lib.app.state.db,
+        db::profiles::Values {
+            name: "Mine".into(),
+            media_kind: "show".into(),
+            upgrade_allowed: true,
+            cutoff_quality_id: 7,
+            items: json!([{ "type": "quality", "qualityId": 7, "allowed": true }]),
+            language: "any".into(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_format_score: 1,
+            format_scores: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let any_show = db::profiles::list_for_kind(&lib.app.state.db, "show")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|profile| profile.name == "Any")
+        .unwrap();
+
+    let (status, tag) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/tags",
+            Some(json!({ "label": "kids" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{tag}");
+
+    // Create with the named profile primary and a tag attached.
+    let (status, show) = lib
+        .app
+        .owner(
+            Method::POST,
+            SHOWS,
+            Some(json!({
+                "tmdbId": 1001,
+                "rootFolderId": lib.root,
+                "qualityProfileIds": [mine.id],
+                "tags": [tag["id"]],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{show}");
+    let id = show["id"].as_i64().unwrap();
+    assert_eq!(show["tags"], json!([tag["id"]]));
+    assert_eq!(show["profiles"].as_array().unwrap().len(), 1);
+    assert_eq!(show["profiles"][0]["qualityProfileId"], mine.id);
+    assert_eq!(show["profiles"][0]["isPrimary"], true);
+    let mine_link = show["profiles"][0]["id"].as_i64().unwrap();
+
+    // A movie profile id cannot be named for a show.
+    let movie_profile = db::profiles::list(&lib.app.state.db)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|profile| profile.name == "Any")
+        .unwrap();
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            SHOWS,
+            Some(json!({
+                "tmdbId": 1002,
+                "rootFolderId": lib.root,
+                "qualityProfileIds": [movie_profile.id],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "qualityProfileIds");
+
+    // Attach the seeded default as a second, non-primary profile.
+    let (status, show) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("{SHOWS}/{id}/profiles"),
+            Some(json!({ "qualityProfileId": any_show.id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{show}");
+    assert_eq!(show["profiles"].as_array().unwrap().len(), 2);
+    let any_link = show["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|link| link["qualityProfileId"] == any_show.id)
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    // Attaching it again conflicts.
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("{SHOWS}/{id}/profiles"),
+            Some(json!({ "qualityProfileId": any_show.id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "profile_taken");
+
+    // The primary profile cannot be removed while another exists.
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{SHOWS}/{id}/profiles/{mine_link}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "primary_profile");
+
+    // Make the default primary through the show patch, then remove the old one.
+    let (status, show) = lib
+        .app
+        .owner(
+            Method::PATCH,
+            &format!("{SHOWS}/{id}"),
+            Some(json!({ "primaryProfileId": any_link })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{show}");
+    assert_eq!(show["profiles"][0]["id"], any_link);
+    assert_eq!(show["profiles"][0]["isPrimary"], true);
+
+    let (status, _) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{SHOWS}/{id}/profiles/{mine_link}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // The last profile never comes off.
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{SHOWS}/{id}/profiles/{any_link}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "last_profile");
+}
+
+#[tokio::test]
+async fn root_folders_carry_a_media_kind() {
+    let server = MockServer::start().await;
+    let lib = library(&server).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({
+                "path": dir.path().to_str().unwrap(),
+                "mediaKind": "show",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    assert_eq!(reply["mediaKind"], "show");
+
+    let other = tempfile::tempdir().unwrap();
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({
+                "path": other.path().to_str().unwrap(),
+                "mediaKind": "book",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "mediaKind");
 }

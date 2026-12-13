@@ -186,7 +186,7 @@ pub(crate) async fn search_show_missing(
     if max_searches == 0 {
         return summary;
     }
-    let input = match tv_scoring_input(state, None).await {
+    let input = match tv_scoring_input(state, show.id, None).await {
         Ok(input) => input,
         Err(problem) => {
             tracing::warn!(
@@ -204,7 +204,7 @@ pub(crate) async fn search_show_missing(
             return summary;
         }
     };
-    let existing = match existing_episode_files(state, show.id).await {
+    let existing = match existing_episode_files(state, show.id, input.show_profile_id).await {
         Ok(existing) => existing,
         Err(problem) => {
             tracing::warn!(

@@ -33,7 +33,8 @@ describe('roleTemplates', () => {
 			'library:read',
 			'library:add',
 			'search:run',
-			'queue:read'
+			'queue:read',
+			'requests:create'
 		]);
 		expect(byName('Read-only').permissions(catalog)).toEqual(['library:read', 'queue:read']);
 	});

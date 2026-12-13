@@ -5,6 +5,18 @@ export type Show = components['schemas']['Show'];
 export type Season = components['schemas']['Season'];
 export type Episode = components['schemas']['Episode'];
 export type ShowLookup = components['schemas']['ShowLookup'];
+export type ShowProfile = components['schemas']['ShowProfile'];
+
+/** The show-kind profiles in `profiles` that the show does not have yet. */
+export function unattachedShowProfiles<T extends { id: number; mediaKind?: string }>(
+	profiles: readonly T[],
+	show: Pick<Show, 'profiles'>
+): T[] {
+	const attached = new Set(show.profiles.map((link) => link.qualityProfileId));
+	return profiles.filter(
+		(profile) => profile.mediaKind === 'show' && !attached.has(profile.id)
+	);
+}
 
 export interface ShowFilters {
 	text: string;

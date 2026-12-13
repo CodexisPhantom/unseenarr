@@ -544,6 +544,7 @@ impl Run<'_> {
                             &self.state.db,
                             custom_formats::Values {
                                 name: name.clone(),
+                                media_kind: db::custom_formats::MOVIE.to_owned(),
                                 include_when_renaming: format
                                     .include_custom_format_when_renaming
                                     .unwrap_or(false),
@@ -697,6 +698,7 @@ impl Run<'_> {
                             &self.state.db,
                             profiles::Values {
                                 name: name.clone(),
+                                media_kind: db::profiles::MOVIE.to_owned(),
                                 upgrade_allowed: item.upgrade_allowed,
                                 cutoff_quality_id: item.cutoff,
                                 items: items.clone(),
@@ -1101,6 +1103,7 @@ impl Run<'_> {
                         url,
                         api_key: String::new(),
                         categories: json!([]),
+                        tv_categories: json!([]),
                         priority: item.priority,
                         use_proxy: false,
                         enabled: false,
@@ -1186,6 +1189,7 @@ impl Run<'_> {
                                 url,
                                 api_key: self.source.api_key.clone(),
                                 categories: json!(item.categories()),
+                                tv_categories: json!([]),
                                 priority: item.priority.clamp(1, 50),
                                 use_proxy: false,
                                 enabled: true,

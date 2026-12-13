@@ -923,6 +923,7 @@ async fn homepage_radarr_widget_numbers_come_from_unseenarr() {
     db::downloads::create_for_show(
         &app.state.db,
         db::downloads::NewShowDownload {
+            show_profile_id: None,
             show_id: show,
             episode_ids: vec![episode],
             indexer_id: None,
@@ -1193,6 +1194,7 @@ async fn sonarr_queue_and_history_read_downloads() {
     let download = db::downloads::create_for_show(
         &app.state.db,
         db::downloads::NewShowDownload {
+            show_profile_id: None,
             show_id: show,
             episode_ids: vec![ep1],
             indexer_id: None,
@@ -1590,6 +1592,7 @@ async fn scoped_history_paging_totals_and_filters_do_not_leak_other_libraries() 
     let kids_dl = db::downloads::create_for_show(
         &app.state.db,
         db::downloads::NewShowDownload {
+            show_profile_id: None,
             show_id: kids_show,
             episode_ids: vec![kids_ep1],
             indexer_id: None,
@@ -1607,6 +1610,7 @@ async fn scoped_history_paging_totals_and_filters_do_not_leak_other_libraries() 
     let adult_dl = db::downloads::create_for_show(
         &app.state.db,
         db::downloads::NewShowDownload {
+            show_profile_id: None,
             show_id: adult_show,
             episode_ids: vec![adult_ep1],
             indexer_id: None,

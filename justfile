@@ -16,8 +16,13 @@ web-dev:
 check:
     cargo fmt --all --check
     cargo clippy --workspace --all-targets -- -D warnings
+    cargo audit
     bun run --cwd web check
     bun run --cwd web lint
+
+# Audit Cargo.lock against the RustSec database; the allowlist is in .cargo/audit.toml
+audit:
+    cargo audit
 
 # Run all tests
 test:

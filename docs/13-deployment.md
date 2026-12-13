@@ -274,7 +274,16 @@ Published to two registries with the same tags (`latest`, `x.y.z`, `x.y`):
 The image must contain the OpenSSL 3 and ICU 78 shared libraries: the
 binary links both (ADR 0006).
 
-The `Dockerfile` has three stages: frontend build (Node), binary build and
+A release tag builds the image once. The build attaches an SBOM and a
+provenance attestation to the image index, and both registries receive the
+same digest. The release workflow then scans that digest with Trivy and
+fails the release on a fixable HIGH or CRITICAL advisory, before signing
+the digest with cosign in both registries. Signing is keyless, so no
+signing key sits in repository secrets. A release that fails the scan has
+already pushed the bad tags, so delete those tags by hand after a failed
+scan before tagging again.
+
+The `Dockerfile` has three stages: frontend build (Bun), binary build and
 runtime (both Ubuntu 26.04, which ships these libraries). The image is about
 180 MB. The entrypoint gives `/config` to `PUID:PGID`, applies `UMASK` and
 starts `unseenarr` as that user. `docker-compose.example.yml` in the repository
@@ -314,11 +323,20 @@ no systemd unit yet.
 Structured logs on stdout (`UNSEENARR_LOG_FORMAT`). Secrets are never logged.
 Unimplemented compat endpoints log at `warn` with method and path.
 Logs are also written to daily files in `/config/logs`, kept for
-`logs.retention_days` (default 14). `system:logs` gives access to them in the
-UI: `GET /api/v1/logs` returns the most recent lines with a level filter and
-a text filter, and the page can download a file for a bug report. Files are
-used instead of a memory buffer so that the lines before a crash or restart
-are still there.
+`logs.retention_days` (default 14). Expired files are pruned at startup
+and once a day after that in the `logs.prune` task, so a long-running
+instance does not need a restart to prune. `system:logs` gives access to
+them in the UI: `GET /api/v1/logs` returns the most recent lines with a
+level filter and a text filter, and the page can download a file for a
+bug report. Files are used instead of a memory buffer so that the lines
+before a crash or restart are still there.
+
+`logs.retention_days` is editable at `GET` and `PUT
+/api/v1/settings/logs` (`settings:read` and `settings:manage`). Saving
+it prunes with the new window at once. Audit log and history retention
+work the same way at `/api/v1/settings/retention`: both default to `0`,
+which keeps every row, and a value above zero prunes rows older than
+that many days daily and on change.
 
 ## Health
 
@@ -380,6 +398,9 @@ Map the published port to the bind port when `UNSEENARR_BIND` changes.
 ## Decisions (2026-11-15)
 
 - Port 7979 ([10-configuration.md](10-configuration.md)).
+- Release signing: cosign keyless signatures on the image digest in both
+  registries, with SBOM and provenance attestations from the build. The
+  scan runs before signing and can stop a release.
 - Registries: Docker Hub and GitHub Container Registry.
 - Non-Docker installs: not for now.
 - Log access through `system:logs`: yes, in V1.

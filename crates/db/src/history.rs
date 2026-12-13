@@ -94,6 +94,17 @@ pub async fn imported(
         .await
 }
 
+/// Deletes rows created before `cutoff`, in the stored timestamp format
+/// (`crate::now`). Returns the number of rows deleted. The daily retention
+/// task calls it, and only when `history.retention_days` is above zero.
+pub async fn prune_older_than(db: &DatabaseConnection, cutoff: &str) -> Result<u64, DbErr> {
+    let result = history::Entity::delete_many()
+        .filter(history::Column::CreatedAt.lt(cutoff))
+        .exec(db)
+        .await?;
+    Ok(result.rows_affected)
+}
+
 /// Which library a history listing is about. Movie rows carry a
 /// `movie_id`; show rows never do (a deleted movie's rows lose theirs to
 /// the foreign key and then read as show rows here, which the compat
@@ -476,6 +487,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prune_deletes_only_rows_before_the_cutoff() {
+        let (db, _dir) = temp_db().await;
+        for stamp in [
+            "2026-01-01T00:00:00.000Z",
+            "2026-06-01T00:00:00.000Z",
+            "2026-12-01T00:00:00.000Z",
+        ] {
+            history::ActiveModel {
+                event: Set("grabbed".into()),
+                data: Set("{}".into()),
+                created_at: Set(stamp.into()),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+        }
+
+        let removed = prune_older_than(&db, "2026-06-01T00:00:00.000Z")
+            .await
+            .unwrap();
+        assert_eq!(removed, 1);
+
+        let (_, total) = list_page(&db, &Filter::default(), None, 1, 50)
+            .await
+            .unwrap();
+        assert_eq!(total, 2);
+    }
+
+    #[tokio::test]
     async fn rows_are_listed_newest_first_filtered_and_paged() {
         let (db, _dir) = temp_db().await;
         let (first, _) = seed_movie(&db, 603, "/movies", "The Matrix").await;
@@ -647,6 +688,7 @@ mod tests {
             &db,
             NewShowDownload {
                 show_id: show_a,
+                show_profile_id: None,
                 episode_ids: vec![ep_a2, ep_a1],
                 indexer_id: None,
                 download_client_id: None,
@@ -664,6 +706,7 @@ mod tests {
             &db,
             NewShowDownload {
                 show_id: show_b,
+                show_profile_id: None,
                 episode_ids: vec![ep_b1],
                 indexer_id: None,
                 download_client_id: None,

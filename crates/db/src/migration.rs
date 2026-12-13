@@ -39,6 +39,8 @@ impl MigratorTrait for Migrator {
             Box::new(M0028RateLimitCounters),
             Box::new(M0029TrashGuideUrl),
             Box::new(M0030ImportExclusions),
+            Box::new(M0031Requests),
+            Box::new(M0032ShowProfilesAndMediaKind),
         ]
     }
 }
@@ -1548,6 +1550,82 @@ CREATE UNIQUE INDEX import_exclusions_show_tvdb
     ON import_exclusions (tvdb_id) WHERE kind = 'show' AND tvdb_id IS NOT NULL;
 "#;
 
+struct M0031Requests;
+
+impl MigrationName for M0031Requests {
+    fn name(&self) -> &str {
+        "m0031_requests"
+    }
+}
+
+/// Native requests and their per-library limits (docs/04-database.md,
+/// "Request tables", ADR 0013, issue #395). A movie request sets a TMDB id
+/// only. A show request sets a TVDB id, a TMDB id, or both, as the lookup
+/// knew them. The partial unique indexes keep one open request per title
+/// and library across all requesters; open is `pending`, `approved` or
+/// `failed`. Deleting a user sets `requester_id` and `decided_by` null and
+/// keeps the copied names, like `audit_log.actor_name`.
+const M0031_UP: &str = r#"
+CREATE TABLE media_requests (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    target_kind text NOT NULL CHECK (target_kind IN ('movie', 'show')),
+    tmdb_id integer,
+    tvdb_id integer,
+    title text NOT NULL,
+    year integer,
+    library_id integer NOT NULL REFERENCES libraries (id) ON DELETE RESTRICT,
+    root_folder_id integer REFERENCES root_folders (id) ON DELETE SET NULL,
+    quality_profile_id integer REFERENCES quality_profiles (id) ON DELETE SET NULL,
+    quality_profile_name text,
+    message text,
+    requester_id text REFERENCES "user" (id) ON DELETE SET NULL,
+    requester_name text NOT NULL,
+    state text NOT NULL CHECK (state IN ('pending', 'approved', 'denied', 'cancelled', 'expired', 'fulfilled', 'failed')),
+    deny_reason text,
+    failure_reason text,
+    movie_id integer REFERENCES movies (id) ON DELETE SET NULL,
+    show_id integer REFERENCES shows (id) ON DELETE SET NULL,
+    decided_by text REFERENCES "user" (id) ON DELETE SET NULL,
+    decided_by_name text,
+    decided_at text,
+    expires_at text,
+    created_at text NOT NULL,
+    updated_at text NOT NULL,
+    CHECK (target_kind = 'show' OR (tmdb_id IS NOT NULL AND tvdb_id IS NULL)),
+    CHECK (target_kind = 'movie' OR tmdb_id IS NOT NULL OR tvdb_id IS NOT NULL),
+    CHECK (movie_id IS NULL OR show_id IS NULL)
+);
+CREATE INDEX media_requests_state_idx ON media_requests (state);
+CREATE INDEX media_requests_requester_state_idx ON media_requests (requester_id, state);
+CREATE INDEX media_requests_library_state_idx ON media_requests (library_id, state);
+CREATE UNIQUE INDEX media_requests_open_movie_idx
+    ON media_requests (tmdb_id, library_id)
+    WHERE target_kind = 'movie' AND state IN ('pending', 'approved', 'failed');
+CREATE UNIQUE INDEX media_requests_open_show_tvdb_idx
+    ON media_requests (tvdb_id, library_id)
+    WHERE target_kind = 'show' AND tvdb_id IS NOT NULL AND state IN ('pending', 'approved', 'failed');
+CREATE UNIQUE INDEX media_requests_open_show_tmdb_idx
+    ON media_requests (tmdb_id, library_id)
+    WHERE target_kind = 'show' AND tmdb_id IS NOT NULL AND state IN ('pending', 'approved', 'failed');
+
+CREATE TABLE request_limits (
+    library_id integer PRIMARY KEY REFERENCES libraries (id) ON DELETE CASCADE,
+    max_open_per_user integer CHECK (max_open_per_user IS NULL OR max_open_per_user >= 0),
+    expiry_days integer CHECK (expiry_days IS NULL OR expiry_days >= 0)
+);
+"#;
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0031Requests {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .get_connection()
+            .execute_unprepared(M0031_UP)
+            .await?;
+        Ok(())
+    }
+}
+
 #[async_trait::async_trait]
 impl MigrationTrait for M0030ImportExclusions {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
@@ -1555,6 +1633,225 @@ impl MigrationTrait for M0030ImportExclusions {
             .get_connection()
             .execute_unprepared(M0030_UP)
             .await?;
+        Ok(())
+    }
+}
+
+struct M0032ShowProfilesAndMediaKind;
+
+impl MigrationName for M0032ShowProfilesAndMediaKind {
+    fn name(&self) -> &str {
+        "m0032_show_profiles_and_media_kind"
+    }
+}
+
+/// Show profiles, tags and aliases (docs/04-database.md, "TV tables (M7)")
+/// and the `media_kind` separation of the shared tables (docs/04-database.md,
+/// "Changes to existing tables"). Existing rows keep their meaning: each new
+/// `media_kind` defaults to `movie`. A Sonarr and a Radarr quality profile
+/// may then share a name, and `quality_definitions` gains a `show` row per TV
+/// quality, seeded with Sonarr's defaults (`Quality.DefaultQualityDefinitions`
+/// in Sonarr's source, with Radarr ids for the four qualities whose Sonarr
+/// ids differ). Indexers gain the TV categories that `categories` lacks.
+///
+/// Every existing show gets the seeded default show profile (`Any`, every TV
+/// quality allowed in Sonarr's order, cutoff `Bluray-1080p`) as its primary
+/// profile, so a show upgraded from before this migration holds one or more
+/// show profiles as docs/03 requires. Deleting a show profile sets
+/// `episode_files.show_profile_id` and `downloads.show_profile_id` to null:
+/// the files become unmanaged, as with movies.
+///
+/// SQLite cannot change a uniqueness rule or a primary key in place, so
+/// `quality_profiles`, `custom_formats`, `quality_definitions` and
+/// `trash_guide_items` are rebuilt around the new columns. The rebuild runs
+/// with foreign keys off and ends with a foreign key check.
+/// `media_requests` (migration `m0031_requests`) references
+/// `quality_profiles`, so the rebuild keeps each profile id. With foreign
+/// keys off the drop does not null or delete the request links, and the
+/// renamed table takes the name those foreign keys point at.
+const M0032_UP: &str = r#"
+PRAGMA foreign_keys = OFF;
+BEGIN;
+
+CREATE TABLE show_profiles (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    show_id integer NOT NULL REFERENCES shows (id) ON DELETE CASCADE,
+    quality_profile_id integer NOT NULL REFERENCES quality_profiles (id),
+    is_primary boolean NOT NULL,
+    created_at text NOT NULL,
+    UNIQUE (show_id, quality_profile_id)
+);
+CREATE UNIQUE INDEX show_profiles_single_primary ON show_profiles (show_id) WHERE is_primary = 1;
+CREATE INDEX show_profiles_quality_profile_id_idx ON show_profiles (quality_profile_id);
+
+CREATE TABLE show_aliases (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    show_id integer NOT NULL REFERENCES shows (id) ON DELETE CASCADE,
+    title text NOT NULL,
+    UNIQUE (show_id, title)
+);
+
+CREATE TABLE show_tags (
+    show_id integer NOT NULL REFERENCES shows (id) ON DELETE CASCADE,
+    tag_id integer NOT NULL REFERENCES tags (id) ON DELETE CASCADE,
+    PRIMARY KEY (show_id, tag_id)
+);
+CREATE INDEX show_tags_tag_id_idx ON show_tags (tag_id);
+
+ALTER TABLE episode_files ADD COLUMN show_profile_id integer
+    REFERENCES show_profiles (id) ON DELETE SET NULL;
+CREATE INDEX episode_files_show_profile_id_idx ON episode_files (show_profile_id);
+
+ALTER TABLE downloads ADD COLUMN show_profile_id integer
+    REFERENCES show_profiles (id) ON DELETE SET NULL;
+CREATE INDEX downloads_show_profile_id_idx ON downloads (show_profile_id);
+
+ALTER TABLE root_folders ADD COLUMN media_kind text NOT NULL DEFAULT 'movie'
+    CHECK (media_kind IN ('movie', 'show'));
+
+ALTER TABLE indexers ADD COLUMN tv_categories json NOT NULL DEFAULT '[]';
+
+CREATE TABLE quality_profiles_new (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    name text NOT NULL,
+    media_kind text NOT NULL DEFAULT 'movie' CHECK (media_kind IN ('movie', 'show')),
+    upgrade_allowed boolean NOT NULL,
+    cutoff_quality_id integer NOT NULL,
+    items json NOT NULL,
+    language text NOT NULL DEFAULT 'any',
+    min_format_score integer NOT NULL DEFAULT 0,
+    cutoff_format_score integer NOT NULL DEFAULT 0,
+    min_upgrade_format_score integer NOT NULL DEFAULT 1,
+    trash_id text,
+    created_at text NOT NULL,
+    updated_at text NOT NULL,
+    UNIQUE (media_kind, name)
+);
+INSERT INTO quality_profiles_new (id, name, media_kind, upgrade_allowed, cutoff_quality_id, items, language, min_format_score, cutoff_format_score, min_upgrade_format_score, trash_id, created_at, updated_at)
+SELECT id, name, 'movie', upgrade_allowed, cutoff_quality_id, items, language, min_format_score, cutoff_format_score, min_upgrade_format_score, trash_id, created_at, updated_at FROM quality_profiles;
+DROP TABLE quality_profiles;
+ALTER TABLE quality_profiles_new RENAME TO quality_profiles;
+
+-- Sonarr's default show profile: every TV quality allowed, in TV order.
+INSERT INTO quality_profiles (name, media_kind, upgrade_allowed, cutoff_quality_id, items, language, min_format_score, cutoff_format_score, min_upgrade_format_score, trash_id, created_at, updated_at)
+VALUES ('Any', 'show', TRUE, 7,
+    '[{"type":"quality","qualityId":0,"allowed":true},{"type":"quality","qualityId":1,"allowed":true},{"type":"quality","qualityId":12,"allowed":true},{"type":"quality","qualityId":8,"allowed":true},{"type":"quality","qualityId":2,"allowed":true},{"type":"quality","qualityId":20,"allowed":true},{"type":"quality","qualityId":21,"allowed":true},{"type":"quality","qualityId":4,"allowed":true},{"type":"quality","qualityId":9,"allowed":true},{"type":"quality","qualityId":10,"allowed":true},{"type":"quality","qualityId":14,"allowed":true},{"type":"quality","qualityId":5,"allowed":true},{"type":"quality","qualityId":6,"allowed":true},{"type":"quality","qualityId":15,"allowed":true},{"type":"quality","qualityId":3,"allowed":true},{"type":"quality","qualityId":7,"allowed":true},{"type":"quality","qualityId":30,"allowed":true},{"type":"quality","qualityId":16,"allowed":true},{"type":"quality","qualityId":17,"allowed":true},{"type":"quality","qualityId":18,"allowed":true},{"type":"quality","qualityId":19,"allowed":true},{"type":"quality","qualityId":31,"allowed":true}]',
+    'any', 0, 0, 1, NULL,
+    strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+
+INSERT INTO show_profiles (show_id, quality_profile_id, is_primary, created_at)
+SELECT s.id, p.id, TRUE, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+FROM shows s
+CROSS JOIN quality_profiles p
+WHERE p.media_kind = 'show' AND p.name = 'Any';
+
+-- A Trash Guide id is unique within one media kind, so the movie and
+-- show guides may carry the same id. Rows with no trash id still repeat:
+-- SQLite treats nulls as distinct in a unique constraint.
+CREATE TABLE custom_formats_new (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    name text NOT NULL,
+    media_kind text NOT NULL DEFAULT 'movie' CHECK (media_kind IN ('movie', 'show')),
+    include_when_renaming boolean NOT NULL DEFAULT FALSE,
+    specifications json NOT NULL,
+    trash_id text,
+    trash_synced boolean NOT NULL DEFAULT FALSE,
+    created_at text NOT NULL,
+    updated_at text NOT NULL,
+    UNIQUE (media_kind, name),
+    UNIQUE (media_kind, trash_id)
+);
+INSERT INTO custom_formats_new (id, name, media_kind, include_when_renaming, specifications, trash_id, trash_synced, created_at, updated_at)
+SELECT id, name, 'movie', include_when_renaming, specifications, trash_id, trash_synced, created_at, updated_at FROM custom_formats;
+DROP TABLE custom_formats;
+ALTER TABLE custom_formats_new RENAME TO custom_formats;
+
+CREATE TABLE quality_definitions_new (
+    media_kind text NOT NULL DEFAULT 'movie' CHECK (media_kind IN ('movie', 'show')),
+    quality_id integer NOT NULL,
+    title text NOT NULL,
+    min_size real NOT NULL,
+    preferred_size real,
+    max_size real,
+    PRIMARY KEY (media_kind, quality_id)
+);
+INSERT INTO quality_definitions_new (media_kind, quality_id, title, min_size, preferred_size, max_size)
+SELECT 'movie', quality_id, title, min_size, preferred_size, max_size FROM quality_definitions;
+DROP TABLE quality_definitions;
+ALTER TABLE quality_definitions_new RENAME TO quality_definitions;
+
+-- Sonarr's default size limits (megabytes per minute), with Radarr ids.
+INSERT INTO quality_definitions (media_kind, quality_id, title, min_size, preferred_size, max_size) VALUES
+    ('show', 0, 'Unknown', 1, 95, 199.9),
+    ('show', 1, 'SDTV', 2, 95, 100),
+    ('show', 12, 'WEBRip-480p', 2, 95, 100),
+    ('show', 8, 'WEBDL-480p', 2, 95, 100),
+    ('show', 2, 'DVD', 2, 95, 100),
+    ('show', 20, 'Bluray-480p', 2, 95, 100),
+    ('show', 21, 'Bluray-576p', 2, 95, 100),
+    ('show', 4, 'HDTV-720p', 3, 95, 125),
+    ('show', 9, 'HDTV-1080p', 4, 95, 125),
+    ('show', 10, 'Raw-HD', 4, 95, NULL),
+    ('show', 14, 'WEBRip-720p', 3, 95, 130),
+    ('show', 5, 'WEBDL-720p', 3, 95, 130),
+    ('show', 6, 'Bluray-720p', 4, 95, 130),
+    ('show', 15, 'WEBRip-1080p', 4, 95, 130),
+    ('show', 3, 'WEBDL-1080p', 4, 95, 130),
+    ('show', 7, 'Bluray-1080p', 4, 95, 155),
+    ('show', 30, 'Remux-1080p', 35, 95, NULL),
+    ('show', 16, 'HDTV-2160p', 35, 95, 199.9),
+    ('show', 17, 'WEBRip-2160p', 35, 95, NULL),
+    ('show', 18, 'WEBDL-2160p', 35, 95, NULL),
+    ('show', 19, 'Bluray-2160p', 35, 95, NULL),
+    ('show', 31, 'Remux-2160p', 35, 95, NULL);
+
+CREATE TABLE trash_guide_items_new (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    kind text NOT NULL,
+    media_kind text NOT NULL DEFAULT 'movie' CHECK (media_kind IN ('movie', 'show')),
+    trash_id text NOT NULL,
+    name text NOT NULL,
+    description text,
+    trash_url text,
+    data json NOT NULL,
+    guide_commit text NOT NULL,
+    keep_in_sync boolean NOT NULL DEFAULT FALSE,
+    applied_at text,
+    applied_data_hash text,
+    applied_local json,
+    updated_at text NOT NULL
+);
+INSERT INTO trash_guide_items_new (id, kind, media_kind, trash_id, name, description, trash_url, data, guide_commit, keep_in_sync, applied_at, applied_data_hash, applied_local, updated_at)
+SELECT id, kind, 'movie', trash_id, name, description, trash_url, data, guide_commit, keep_in_sync, applied_at, applied_data_hash, applied_local, updated_at FROM trash_guide_items;
+DROP TABLE trash_guide_items;
+ALTER TABLE trash_guide_items_new RENAME TO trash_guide_items;
+CREATE UNIQUE INDEX trash_guide_items_kind_trash_id ON trash_guide_items (media_kind, kind, trash_id);
+
+COMMIT;
+PRAGMA foreign_keys = ON;
+"#;
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0032ShowProfilesAndMediaKind {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let db = manager.get_connection();
+        if let Err(error) = db.execute_unprepared(M0032_UP).await {
+            let _ = db.execute_unprepared("ROLLBACK").await;
+            let _ = db.execute_unprepared("PRAGMA foreign_keys = ON").await;
+            return Err(error);
+        }
+        let violations = db
+            .query_all_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "PRAGMA foreign_key_check",
+            ))
+            .await?;
+        if !violations.is_empty() {
+            return Err(DbErr::Migration(format!(
+                "m0032_show_profiles_and_media_kind left {} foreign key violations",
+                violations.len()
+            )));
+        }
         Ok(())
     }
 }

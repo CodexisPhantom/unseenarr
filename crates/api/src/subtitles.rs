@@ -1092,7 +1092,7 @@ pub async fn delete_movie_subtitle(
     if tokio::fs::try_exists(&path).await.map_err(failed)? {
         crate::recycle_bin::discard(&state, path, &row.relative_path)
             .await
-            .map_err(failed)?;
+            .map_err(crate::recycle_bin::discard_failed)?;
     }
     let data = json!({
         "movieId": id,

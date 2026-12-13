@@ -95,6 +95,9 @@ pub struct TvReleases {
     /// The quality profile the releases were scored against (`0` for the
     /// built-in default TV profile).
     pub quality_profile_id: i32,
+    /// The show profile attachment the releases were scored for, when the
+    /// search named one.
+    pub show_profile_id: Option<i32>,
     /// Accepted releases first, then rejected releases, sorted best-first.
     pub releases: Vec<TvRelease>,
     /// Per-indexer failures; a failing indexer does not fail the search.
@@ -119,30 +122,60 @@ fn release_type_name(kind: TvReleaseType) -> &'static str {
 /// The quality profile facts a TV search scores against.
 pub(crate) struct TvScoringInput {
     pub quality_profile_id: i32,
+    /// The show profile attachment the search targets, when the show has
+    /// one for `quality_profile_id`.
+    pub show_profile_id: Option<i32>,
     pub profile: Profile,
     pub upgrade_allowed: bool,
     pub size_limits: HashMap<Quality, SizeLimits>,
 }
 
-/// Resolves the profile for a TV search: the given quality profile, else
-/// the stored `Any` profile, else the first stored profile, else Sonarr's
-/// default TV profile.
+/// Resolves the profile for a TV search of one show: the given quality
+/// profile (which must be a show profile of this show when the show has
+/// profiles), else the show's primary profile, else the stored `Any` show
+/// profile, else the first stored show profile, else Sonarr's default TV
+/// profile.
 pub(crate) async fn tv_scoring_input(
     state: &AppState,
+    show_id: i32,
     profile_id: Option<i32>,
 ) -> Result<TvScoringInput, Problem> {
-    let models = db::profiles::list(&state.db).await.map_err(failed)?;
+    let models = db::profiles::list_for_kind(&state.db, db::profiles::SHOW)
+        .await
+        .map_err(failed)?;
+    let links = db::shows::profiles_of(&state.db, show_id)
+        .await
+        .map_err(failed)?;
+    let link_for = |quality_profile_id: i32| {
+        links
+            .iter()
+            .find(|link| link.quality_profile_id == quality_profile_id)
+            .map(|link| link.id)
+    };
     let chosen = match profile_id {
-        Some(id) => Some(
-            models
+        Some(id) => {
+            let model = models
                 .iter()
                 .find(|model| model.id == id)
-                .ok_or_else(|| Problem::validation("profileId", "no such quality profile"))?,
-        ),
-        None => models
-            .iter()
-            .find(|model| model.name == "Any")
-            .or_else(|| models.first()),
+                .ok_or_else(|| Problem::validation("profileId", "no such show quality profile"))?;
+            if link_for(id).is_none() && !links.is_empty() {
+                return Err(Problem::validation(
+                    "profileId",
+                    "must be a quality profile of this show",
+                ));
+            }
+            Some(model)
+        }
+        None => {
+            let primary = links.iter().find(|link| link.is_primary).and_then(|link| {
+                models
+                    .iter()
+                    .find(|model| model.id == link.quality_profile_id)
+            });
+            primary
+                .or_else(|| models.iter().find(|model| model.name == "Any"))
+                .or_else(|| models.first())
+        }
     };
     let (quality_profile_id, profile, upgrade_allowed) = match chosen {
         Some(model) => {
@@ -163,25 +196,30 @@ pub(crate) async fn tv_scoring_input(
         }
         None => (0, default_tv_profile(), true),
     };
-    let size_limits: HashMap<Quality, SizeLimits> = db::quality_definitions::list(&state.db)
-        .await
-        .map_err(failed)?
-        .into_iter()
-        .filter_map(|row| {
-            Quality::from_id(row.quality_id).map(|quality| {
-                (
-                    quality,
-                    SizeLimits {
-                        min: row.min_size,
-                        preferred: row.preferred_size,
-                        max: row.max_size,
-                    },
-                )
+    let show_profile_id = (quality_profile_id != 0)
+        .then(|| link_for(quality_profile_id))
+        .flatten();
+    let size_limits: HashMap<Quality, SizeLimits> =
+        db::quality_definitions::list_for_kind(&state.db, db::quality_definitions::SHOW)
+            .await
+            .map_err(failed)?
+            .into_iter()
+            .filter_map(|row| {
+                Quality::from_id(row.quality_id).map(|quality| {
+                    (
+                        quality,
+                        SizeLimits {
+                            min: row.min_size,
+                            preferred: row.preferred_size,
+                            max: row.max_size,
+                        },
+                    )
+                })
             })
-        })
-        .collect();
+            .collect();
     Ok(TvScoringInput {
         quality_profile_id,
+        show_profile_id,
         profile,
         upgrade_allowed,
         size_limits,
@@ -207,17 +245,23 @@ pub(crate) fn tv_episode_refs(episodes: &[db::entities::episodes::Model]) -> Vec
         .collect()
 }
 
-/// The managed file of each episode that has one: the highest-quality file
-/// covering it, with how many episodes that file covers.
+/// The managed file of each episode that has one for `show_profile_id`:
+/// the highest-quality file of that profile covering it, with how many
+/// episodes that file covers. With no profile named, every file counts, as
+/// before show profiles existed.
 pub(crate) async fn existing_episode_files(
     state: &AppState,
     show_id: i32,
+    show_profile_id: Option<i32>,
 ) -> Result<HashMap<i32, TvExisting>, Problem> {
     let files = db::shows::files_of(&state.db, show_id)
         .await
         .map_err(failed)?;
     let mut by_episode: HashMap<i32, TvExisting> = HashMap::new();
     for file in &files {
+        if show_profile_id.is_some_and(|link| file.show_profile_id != Some(link)) {
+            continue;
+        }
         let linked = db::shows::episodes_of_file(&state.db, file.id)
             .await
             .map_err(failed)?;
@@ -274,13 +318,18 @@ pub(crate) async fn search_tv(
     profile_id: Option<i32>,
     manual_override: bool,
 ) -> Result<TvReleases, Problem> {
-    let input = tv_scoring_input(&state, profile_id).await?;
-    let existing = existing_episode_files(&state, show.id).await?;
+    let input = tv_scoring_input(&state, show.id, profile_id).await?;
+    let existing = existing_episode_files(&state, show.id, input.show_profile_id).await?;
     let active: Vec<i32> = db::downloads::list_active(&state.db)
         .await
         .map_err(failed)?
         .into_iter()
-        .filter(|row| row.show_id == Some(show.id))
+        .filter(|row| {
+            row.show_id == Some(show.id)
+                && input
+                    .show_profile_id
+                    .is_none_or(|link| row.download.show_profile_id == Some(link))
+        })
         .flat_map(|row| row.episode_ids)
         .collect();
 
@@ -346,7 +395,14 @@ pub(crate) async fn search_tv(
                 continue;
             }
         };
-        let categories: Vec<i32> = match serde_json::from_value(model.categories.clone()) {
+        // The TV categories when the indexer sets any, else the movie
+        // categories, as before `tv_categories` existed.
+        let category_json = if model.tv_categories == serde_json::json!([]) {
+            model.categories.clone()
+        } else {
+            model.tv_categories.clone()
+        };
+        let categories: Vec<i32> = match serde_json::from_value(category_json) {
             Ok(categories) => categories,
             Err(_) => {
                 ordered_errors.push((
@@ -546,6 +602,7 @@ pub(crate) async fn search_tv(
                     show_id: show.id,
                     episode_ids: decision.covered_episode_ids.clone(),
                     quality_profile_id: input.quality_profile_id,
+                    show_profile_id: input.show_profile_id,
                 },
                 indexer_id: fetched_item.indexer_id,
                 indexer_name: fetched_item.indexer_name.clone(),
@@ -597,6 +654,7 @@ pub(crate) async fn search_tv(
         episode_id,
         season_number,
         quality_profile_id: input.quality_profile_id,
+        show_profile_id: input.show_profile_id,
         releases,
         indexer_errors,
     })

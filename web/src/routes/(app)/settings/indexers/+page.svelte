@@ -98,6 +98,7 @@
 					<Table.Head>Kind</Table.Head>
 					<Table.Head>URL</Table.Head>
 					<Table.Head>Categories</Table.Head>
+					<Table.Head>TV categories</Table.Head>
 					<Table.Head>Priority</Table.Head>
 					{#if manage}<Table.Head class="text-end">Actions</Table.Head>{/if}
 				</Table.Row>
@@ -127,6 +128,7 @@
 						</Table.Cell>
 						<Table.Cell class="font-mono text-xs">{indexer.url}</Table.Cell>
 						<Table.Cell class="font-mono text-xs">{indexer.categories.join(', ')}</Table.Cell>
+						<Table.Cell class="font-mono text-xs">{indexer.tvCategories.join(', ')}</Table.Cell>
 						<Table.Cell>{indexer.priority}</Table.Cell>
 						{#if manage}
 							<Table.Cell class="space-x-2 text-end">

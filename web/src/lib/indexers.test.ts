@@ -22,6 +22,7 @@ const indexer: Indexer = {
   hasApiKey: true,
   apiKeyMustBeReentered: false,
   categories: [2000, 2040],
+  tvCategories: [5000],
   priority: 10,
   useProxy: true,
   enabled: false,
@@ -74,6 +75,7 @@ describe('draftOf', () => {
       url: 'http://prowlarr:9696/1/api',
       apiKey: '',
       categories: '2000, 2040',
+      tvCategories: '5000',
       priority: '10',
       enabled: false
     });
@@ -83,6 +85,7 @@ describe('draftOf', () => {
       url: 'https://api.nzbgeek.info/api',
       apiKey: '',
       categories: '2000, 2040',
+      tvCategories: '5000',
       priority: '15',
       enabled: true
     });
@@ -139,6 +142,7 @@ describe('requestBody and createRequestBody', () => {
       url: 'https://api.nzbgeek.info/api',
       apiKey: 'nzb-token',
       categories: [2000, 2040],
+      tvCategories: [5000],
       priority: 15,
       enabled: true
     });
@@ -158,5 +162,16 @@ describe('testSummary', () => {
     expect(testSummary({ ...result, movieSearch: false, imdbId: false, categories: [] })).toBe(
       'Connected. No search mode; 0 categories.'
     );
+  });
+});
+
+describe('tv categories', () => {
+  it('validates and sends the TV categories of a draft', () => {
+    const draft = draftOf(indexer);
+    expect(draftProblem({ ...draft, tvCategories: '5000, x' }, true)).toBe(
+      'TV categories are whole numbers separated by commas, for example 5000.'
+    );
+    expect(requestBody(draft).tvCategories).toEqual([5000]);
+    expect(requestBody({ ...draft, tvCategories: '' }).tvCategories).toEqual([]);
   });
 });

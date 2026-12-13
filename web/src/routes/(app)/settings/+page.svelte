@@ -5,6 +5,7 @@
 	import NamingSection from '#lib/components/naming-section.svelte';
 	import ProxySection from '#lib/components/proxy-section.svelte';
 	import RecycleBinSection from '#lib/components/recycle-bin-section.svelte';
+	import RetentionSection from '#lib/components/retention-section.svelte';
 	import RootFoldersSection from '#lib/components/root-folders-section.svelte';
 	import SecuritySection from '#lib/components/security-section.svelte';
 	import TmdbSection from '#lib/components/tmdb-section.svelte';
@@ -39,6 +40,9 @@
 	{/if}
 	{#if session.can('settings:read')}
 		<RecycleBinSection />
+	{/if}
+	{#if session.can('settings:read')}
+		<RetentionSection />
 	{/if}
 	<SecuritySection />
 </div>

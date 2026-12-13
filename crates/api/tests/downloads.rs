@@ -201,6 +201,7 @@ impl App {
         db::indexers::create(
             &self.state.db,
             db::indexers::Values {
+                tv_categories: serde_json::json!([]),
                 name: "Alpha".into(),
                 kind: "torznab".into(),
                 url: server_uri.into(),

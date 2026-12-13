@@ -69,6 +69,16 @@ export function itemDetail(item: ProfileItem): string {
 	return item.type === 'group' ? item.qualityIds.map(qualityName).join(', ') : '';
 }
 
+/** The TV qualities in Sonarr's default order, lowest first (docs/07-release-scoring.md). */
+export const tvQualityIds: readonly number[] = [
+	0, 1, 12, 8, 2, 20, 21, 4, 9, 10, 14, 5, 6, 15, 3, 7, 30, 16, 17, 18, 19, 31
+];
+
+/** Every TV quality allowed. The start of a new show profile. */
+export function defaultTvItems(): ProfileItem[] {
+	return tvQualityIds.map((qualityId) => ({ type: 'quality', qualityId, allowed: true }));
+}
+
 /** Every quality, nothing allowed except Bluray-1080p. The start of a new profile. */
 export function defaultItems(): ProfileItem[] {
 	const inGroup = new Set(webGroups.flatMap((group) => group.qualityIds));
@@ -123,6 +133,8 @@ export function resolveCutoff(items: readonly ProfileItem[], cutoff: number | nu
 
 export interface Draft {
 	name: string;
+	/** `movie` or `show`. Fixed once the profile exists. */
+	mediaKind: string;
 	upgradeAllowed: boolean;
 	cutoff: number | null;
 	items: ProfileItem[];
@@ -132,8 +144,20 @@ export interface Draft {
 	formatScores: ProfileFormatScore[];
 }
 
+const tvQualityIdSet = new Set(tvQualityIds);
+
 /** The first rule the draft breaks, as the server words it, or an empty string. */
 export function draftProblem(draft: Draft): string {
+	if (draft.mediaKind !== 'movie' && draft.mediaKind !== 'show')
+		return 'Choose whether this profile is for movies or TV shows.';
+	if (draft.mediaKind === 'show') {
+		const movieOnly = draft.items.some((item) =>
+			item.type === 'quality'
+				? !tvQualityIdSet.has(item.qualityId)
+				: item.qualityIds.some((id) => !tvQualityIdSet.has(id))
+		);
+		if (movieOnly) return 'A show profile may allow only TV qualities.';
+	}
 	if (!draft.name.trim()) return 'The name must not be empty.';
 	if (!draft.items.some((item) => item.allowed)) return 'Allow at least one quality.';
 	if (draft.cutoff === null) return 'Choose a cutoff.';
@@ -155,6 +179,7 @@ export function draftOf(
 		const items = defaultItems();
 		return {
 			name: '',
+			mediaKind: 'movie',
 			upgradeAllowed: true,
 			cutoff: resolveCutoff(items, BLURAY_1080P),
 			items,
@@ -170,6 +195,7 @@ export function draftOf(
 	}
 	return {
 		name: profile.name,
+		mediaKind: profile.mediaKind ?? 'movie',
 		upgradeAllowed: profile.upgradeAllowed,
 		cutoff: resolveCutoff(profile.items, profile.cutoff),
 		items: structuredClone(profile.items),

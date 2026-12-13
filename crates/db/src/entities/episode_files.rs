@@ -13,6 +13,8 @@ pub struct Model {
     pub scene_name: Option<String>,
     pub media_info: Option<Json>,
     pub languages: Option<Json>,
+    /// The show profile this file is the managed file of. Null is unmanaged.
+    pub show_profile_id: Option<i32>,
     pub added_at: String,
 }
 

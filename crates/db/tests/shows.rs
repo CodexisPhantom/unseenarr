@@ -74,6 +74,8 @@ async fn create_show(db: &DatabaseConnection, client: &TmdbClient) -> shows::Mod
             monitored: true,
             monitor_new_items: "all".into(),
             monitor_option: "all".into(),
+            quality_profile_ids: Vec::new(),
+            tag_ids: Vec::new(),
         },
     )
     .await
@@ -124,6 +126,8 @@ async fn create_with_future_monitors_only_unaired_episodes() {
             monitored: true,
             monitor_new_items: "all".into(),
             monitor_option: "future".into(),
+            quality_profile_ids: Vec::new(),
+            tag_ids: Vec::new(),
         },
     )
     .await
@@ -241,6 +245,8 @@ async fn create_show_from_tvdb_stores_both_ids() {
             monitored: true,
             monitor_new_items: "all".into(),
             monitor_option: "all".into(),
+            quality_profile_ids: Vec::new(),
+            tag_ids: Vec::new(),
         },
     )
     .await
@@ -274,6 +280,8 @@ async fn update_with_seasons_rolls_back_everything_on_an_unknown_season() {
         db::shows::Patch {
             monitored: Some(false),
             monitor_new_items: Some("none".to_owned()),
+            tags: None,
+            primary_profile_id: None,
         },
         &[(1, false), (99, true)],
     )
@@ -294,6 +302,8 @@ async fn update_with_seasons_rolls_back_everything_on_an_unknown_season() {
         db::shows::Patch {
             monitored: Some(false),
             monitor_new_items: Some("none".to_owned()),
+            tags: None,
+            primary_profile_id: None,
         },
         &[(1, false)],
     )
@@ -348,6 +358,8 @@ async fn create_with_episode_files_stores_the_show_and_its_files_together() {
             monitored: true,
             monitor_new_items: "all".into(),
             monitor_option: "all".into(),
+            quality_profile_ids: Vec::new(),
+            tag_ids: Vec::new(),
         },
         false,
         &[
@@ -386,6 +398,8 @@ async fn create_with_episode_files_rolls_back_for_an_unknown_episode() {
             monitored: true,
             monitor_new_items: "all".into(),
             monitor_option: "all".into(),
+            quality_profile_ids: Vec::new(),
+            tag_ids: Vec::new(),
         },
         true,
         &[db::shows::AdoptedEpisodeFile {
@@ -428,6 +442,8 @@ async fn create_with_episode_files_rolls_back_when_unmonitoring_covered_episodes
             monitored: true,
             monitor_new_items: "all".into(),
             monitor_option: "missing".into(),
+            quality_profile_ids: Vec::new(),
+            tag_ids: Vec::new(),
         },
         false,
         &[db::shows::AdoptedEpisodeFile {
@@ -442,4 +458,154 @@ async fn create_with_episode_files_rolls_back_when_unmonitoring_covered_episodes
     .await;
     assert!(created.is_err());
     assert!(db::shows::list(&db).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn show_profiles_and_tags_follow_the_movie_rules() {
+    let server = MockServer::start().await;
+    mount_show(&server).await;
+    let (db, _dir) = temp_db().await;
+    let metadata = Metadata::fetch(&tmdb(&server), 1001).await.unwrap();
+
+    // A second show-kind profile beside the seeded default.
+    let second = db::profiles::create(
+        &db,
+        db::profiles::Values {
+            name: "Mine".into(),
+            media_kind: "show".into(),
+            upgrade_allowed: true,
+            cutoff_quality_id: 7,
+            items: serde_json::json!([
+                { "type": "quality", "qualityId": 7, "allowed": true }
+            ]),
+            language: "any".into(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_format_score: 1,
+            format_scores: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let show = db::shows::create(
+        &db,
+        NewShow {
+            metadata,
+            metadata_provider: "tmdb".into(),
+            root_folder_id: root_folder(&db).await,
+            folder_name: "Test Show (2020)".into(),
+            monitored: true,
+            monitor_new_items: "all".into(),
+            monitor_option: "all".into(),
+            quality_profile_ids: vec![second.id, second.id],
+            tag_ids: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+
+    // The first named profile is primary; repeats collapse to one link.
+    let profiles = db::shows::profiles_of(&db, show.id).await.unwrap();
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0].quality_profile_id, second.id);
+    assert!(profiles[0].is_primary);
+    assert_eq!(
+        db::shows::primary_profile(&db, show.id)
+            .await
+            .unwrap()
+            .unwrap(),
+        profiles[0]
+    );
+
+    // The last (here only) profile cannot be removed.
+    assert!(matches!(
+        db::shows::remove_profile(&db, show.id, profiles[0].id).await,
+        Err(db::shows::ShowError::LastProfile)
+    ));
+
+    // Attaching the seeded default as a second, non-primary profile, then
+    // making it primary, frees the first one for removal.
+    let default_id = db::profiles::list_for_kind(&db, "show")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|profile| profile.name == "Any")
+        .unwrap()
+        .id;
+    db::shows::add_profile(&db, show.id, default_id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        db::shows::add_profile(&db, show.id, default_id).await,
+        Err(db::shows::ShowError::ProfileTaken)
+    ));
+    assert!(matches!(
+        db::shows::remove_profile(&db, show.id, profiles[0].id).await,
+        Err(db::shows::ShowError::PrimaryProfile)
+    ));
+    let links = db::shows::profiles_of(&db, show.id).await.unwrap();
+    let default_link = links
+        .iter()
+        .find(|link| link.quality_profile_id == default_id)
+        .unwrap()
+        .id;
+    db::shows::update(
+        &db,
+        show.id,
+        db::shows::Patch {
+            monitored: None,
+            monitor_new_items: None,
+            tags: None,
+            primary_profile_id: Some(default_link),
+        },
+    )
+    .await
+    .unwrap();
+    let primary = db::shows::primary_profile(&db, show.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(primary.id, default_link);
+    db::shows::remove_profile(&db, show.id, profiles[0].id)
+        .await
+        .unwrap();
+    assert_eq!(db::shows::profiles_of(&db, show.id).await.unwrap().len(), 1);
+
+    // Tags replace as a set, and an unknown tag id stores nothing.
+    let tag = db::entities::tags::ActiveModel {
+        label: Set("kids".into()),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+    db::shows::update(
+        &db,
+        show.id,
+        db::shows::Patch {
+            monitored: None,
+            monitor_new_items: None,
+            tags: Some(vec![tag.id]),
+            primary_profile_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(db::shows::tag_ids_of(&db, show.id).await.unwrap(), [tag.id]);
+    assert!(matches!(
+        db::shows::update(
+            &db,
+            show.id,
+            db::shows::Patch {
+                monitored: None,
+                monitor_new_items: None,
+                tags: Some(vec![999_999]),
+                primary_profile_id: None,
+            },
+        )
+        .await,
+        Err(db::shows::ShowError::UnknownReference)
+    ));
+    assert_eq!(db::shows::tag_ids_of(&db, show.id).await.unwrap(), [tag.id]);
 }

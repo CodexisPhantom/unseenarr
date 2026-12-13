@@ -44,6 +44,8 @@ mod radarr_movies;
 mod radarr_recyclarr;
 mod recycle_bin;
 mod releases;
+mod requests;
+pub mod retention;
 mod roles;
 mod root_folders;
 pub mod rss;
@@ -598,6 +600,11 @@ pub fn routes() -> ApiRouter {
             routes!(shows::set_episode_monitored),
         )
         .require(Permission::LibraryDelete, routes!(shows::delete_show))
+        .require(Permission::LibraryAdd, routes!(shows::add_show_profile))
+        .require(
+            Permission::LibraryDelete,
+            routes!(shows::remove_show_profile),
+        )
         .require(Permission::SearchRun, routes!(releases::search_movie))
         .require(
             Permission::SearchRun,
@@ -681,6 +688,10 @@ pub fn routes() -> ApiRouter {
             Permission::ProfilesManage,
             routes!(quality_definitions::update_definition),
         )
+        .require(
+            Permission::ProfilesManage,
+            routes!(quality_definitions::update_definition_for_kind),
+        )
         .require(Permission::ProfilesRead, routes!(trash_guides::list))
         .require(Permission::ProfilesManage, routes!(trash_guides::apply))
         .require(Permission::SystemTasks, routes!(trash_guides::sync_now))
@@ -716,6 +727,13 @@ pub fn routes() -> ApiRouter {
         .require(
             Permission::SettingsManage,
             routes!(backups::update_settings),
+        )
+        .require(Permission::SettingsRead, routes!(logs::get_settings))
+        .require(Permission::SettingsManage, routes!(logs::update_settings))
+        .require(Permission::SettingsRead, routes!(retention::get_settings))
+        .require(
+            Permission::SettingsManage,
+            routes!(retention::update_settings),
         )
         .require(
             Permission::SettingsRead,

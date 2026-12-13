@@ -462,6 +462,7 @@ async fn customformat_with_legacy_fields_map_is_read_back_as_radarr_fields() {
     db::custom_formats::create(
         &app.state.db,
         db::custom_formats::Values {
+            media_kind: "movie".to_owned(),
             name: "legacy".to_owned(),
             include_when_renaming: false,
             specifications: json!([{

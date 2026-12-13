@@ -53,14 +53,37 @@ pub async fn create_in_library(
     path: String,
     library_id: i32,
 ) -> Result<root_folders::Model, RootFolderError> {
+    create_with_kind(db, path, library_id, "movie").await
+}
+
+/// Creates a root folder for `media_kind` (`movie` or `show`) in a library.
+pub async fn create_with_kind(
+    db: &DatabaseConnection,
+    path: String,
+    library_id: i32,
+    media_kind: &str,
+) -> Result<root_folders::Model, RootFolderError> {
     Ok(root_folders::ActiveModel {
         path: Set(path),
+        media_kind: Set(media_kind.to_owned()),
         library_id: Set(library_id),
         created_at: Set(crate::now()),
         ..Default::default()
     }
     .insert(db)
     .await?)
+}
+
+/// The folders of one `media_kind`, by path.
+pub async fn list_for_kind(
+    db: &DatabaseConnection,
+    media_kind: &str,
+) -> Result<Vec<root_folders::Model>, DbErr> {
+    root_folders::Entity::find()
+        .filter(root_folders::Column::MediaKind.eq(media_kind))
+        .order_by_asc(root_folders::Column::Path)
+        .all(db)
+        .await
 }
 
 /// Moves a root folder to another library.

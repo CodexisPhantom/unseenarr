@@ -15,11 +15,11 @@ This document explains the conventions. The compat APIs are in
 | Audit log | `/audit-log` | M1 |
 | Permission catalog | `/permissions` | M1 |
 | Movies | `/movies`, `/movies/lookup`, `/movies/{id}/profiles`, `/movies/{id}/files`, `/movies/{id}/search` | M2, M5 |
-| Shows | `/shows`, `/shows/lookup`, `/shows/{id}/seasons/{season_number}`, `/shows/{id}/episodes/{episode_id}`, `/shows/{id}/search` | M7 |
+| Shows | `/shows`, `/shows/lookup`, `/shows/{id}/profiles`, `/shows/{id}/seasons/{season_number}`, `/shows/{id}/episodes/{episode_id}`, `/shows/{id}/search` | M7 |
 | Collections | `/collections` | M2 |
 | Root folders, tags | `/root-folders`, `/tags` | M2 |
 | Quality profiles, qualities | `/quality-profiles`, `/qualities` | M2 |
-| Quality definitions | `/quality-definitions` | M3 |
+| Quality definitions | `/quality-definitions` (`?mediaKind=movie` by default, or `?mediaKind=show`), `PATCH /quality-definitions/{mediaKind}/{qualityId}` | M3, #359 |
 | Custom formats | `/custom-formats`, `/custom-formats/import`, `/custom-formats/test` | M3 |
 | TRaSH guides | `/trash-guides`, `/trash-guides/apply`, `/trash-guides/sync` | M5 |
 | Logs | `/logs` | M5 |

@@ -1467,6 +1467,7 @@ pub(crate) async fn import_tv_with(
             context.db,
             &db::shows::NewEpisodeFile {
                 show_id,
+                show_profile_id: download.show_profile_id,
                 relative_path: relative.clone(),
                 size: i64::try_from(size).unwrap_or(i64::MAX),
                 quality_id: download.quality_id,
@@ -1494,7 +1495,9 @@ pub(crate) async fn import_tv_with(
                 .await
                 .map_err(failed)?;
             for old in covering {
-                if old.id == file.id {
+                if old.id == file.id || old.show_profile_id != file.show_profile_id {
+                    // A file of another profile (or an unmanaged file) stays:
+                    // each profile holds its own file per episode.
                     continue;
                 }
                 db::shows::unlink_episodes(context.db, old.id, &[*episode_id])

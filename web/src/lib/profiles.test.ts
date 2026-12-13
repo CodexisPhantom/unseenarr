@@ -3,6 +3,7 @@ import {
 	allowedSummary,
 	cutoffName,
 	defaultItems,
+	defaultTvItems,
 	draftOf,
 	draftProblem,
 	dropIndex,
@@ -125,6 +126,7 @@ describe('setAllowed', () => {
 describe('draftProblem', () => {
 	const ok = {
 		name: 'HD',
+		mediaKind: 'movie',
 		upgradeAllowed: true,
 		cutoff: 7,
 		items: [quality(7, true)],
@@ -159,6 +161,7 @@ describe('draftOf', () => {
 		const available: ProfileFormatScore[] = [{ customFormatId: 2, name: 'HDR', score: 500 }];
 		const draft = draftOf(null, available);
 		expect(draft.name).toBe('');
+		expect(draft.mediaKind).toBe('movie');
 		expect(draft.cutoff).toBe(7);
 		expect(draft.minFormatScore).toBe(0);
 		expect(draft.cutoffFormatScore).toBe(0);
@@ -239,5 +242,37 @@ describe('table text', () => {
 		expect(cutoffName(profile)).toBe('WEB 1080p');
 		expect(cutoffName({ ...profile, cutoff: 7 })).toBe('Bluray-1080p');
 		expect(cutoffName({ ...profile, cutoff: 31 })).toBe('Remux-2160p');
+	});
+});
+
+describe('show profile drafts', () => {
+	it('starts from every TV quality allowed, in TV order', () => {
+		const items = defaultTvItems();
+		expect(items.map(itemId)).toEqual([
+			0, 1, 12, 8, 2, 20, 21, 4, 9, 10, 14, 5, 6, 15, 3, 7, 30, 16, 17, 18, 19, 31
+		]);
+		expect(items.every((item) => item.type === 'quality' && item.allowed)).toBe(true);
+	});
+
+	it('refuses movie-only qualities and unknown kinds', () => {
+		const draft = draftOf(null);
+		const show = {
+			...draft,
+			mediaKind: 'show',
+			name: 'TV',
+			items: defaultTvItems(),
+			cutoff: 7
+		};
+		expect(draftProblem(show)).toBe('');
+		expect(
+			draftProblem({
+				...show,
+				items: [{ type: 'quality', qualityId: 25, allowed: true }],
+				cutoff: 25
+			})
+		).toBe('A show profile may allow only TV qualities.');
+		expect(draftProblem({ ...show, mediaKind: 'book' })).toBe(
+			'Choose whether this profile is for movies or TV shows.'
+		);
 	});
 });

@@ -29,6 +29,7 @@ pub mod movies;
 pub mod notifications;
 pub mod profiles;
 pub mod quality_definitions;
+pub mod requests;
 pub mod roles;
 pub mod root_folders;
 pub mod secret;
@@ -493,6 +494,7 @@ mod tests {
             "indexers",
             "language_profiles",
             "libraries",
+            "media_requests",
             "movie_files",
             "movie_profiles",
             "movie_tags",
@@ -500,11 +502,15 @@ mod tests {
             "passkey",
             "quality_profiles",
             "quality_profile_custom_formats",
+            "request_limits",
             "role_permissions",
             "roles",
             "root_folders",
             "seasons",
             "session",
+            "show_aliases",
+            "show_profiles",
+            "show_tags",
             "shows",
             "subtitles",
             "tags",
@@ -637,10 +643,37 @@ mod tests {
                 .is_err()
         );
 
+        // The trash id above is taken for movies. A show format may carry
+        // the same id, once.
+        exec(
+            "INSERT INTO custom_formats (name, media_kind, specifications, trash_id, created_at, updated_at) \
+             VALUES ('CF4', 'show', '[]', 't1', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+        )
+        .await
+        .unwrap();
+        assert!(
+            exec(
+                "INSERT INTO custom_formats (name, media_kind, specifications, trash_id, created_at, updated_at) \
+                 VALUES ('CF5', 'show', '[]', 't1', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            )
+            .await
+            .is_err()
+        );
+        // Rows with no trash id repeat in either kind.
+        for (name, kind) in [("CF6", "show"), ("CF7", "show"), ("CF8", "movie")] {
+            exec(&format!(
+                "INSERT INTO custom_formats (name, media_kind, specifications, created_at, updated_at) \
+                 VALUES ('{name}', '{kind}', '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            ))
+            .await
+            .unwrap();
+        }
+
         let profile = crate::profiles::create(
             &db,
             crate::profiles::Values {
                 name: "CF profile".into(),
+                media_kind: "movie".into(),
                 upgrade_allowed: false,
                 cutoff_quality_id: 7,
                 items: serde_json::json!([
@@ -702,6 +735,161 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(left.try_get::<i64>("", "n").unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn migrates_movie_custom_formats_with_trash_ids_into_m0032() {
+        // A database as m0030 left it, holding movie custom formats: one
+        // with a Trash Guide id and one without.
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        migration::Migrator::up(&db, Some(30)).await.unwrap();
+        let backend = db.get_database_backend();
+        db.execute_raw(Statement::from_string(
+            backend,
+            "INSERT INTO custom_formats (name, specifications, trash_id, created_at, updated_at) \
+             VALUES ('Existing', '[]', 't-keep', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'); \
+             INSERT INTO custom_formats (name, specifications, created_at, updated_at) \
+             VALUES ('Plain', '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+        ))
+        .await
+        .unwrap();
+        db.close().await.unwrap();
+
+        let db = connect(dir.path()).await.unwrap();
+        let backend = db.get_database_backend();
+        let one = |sql: &str| db.query_one_raw(Statement::from_string(backend, sql.to_owned()));
+        let existing = one(
+            "SELECT media_kind AS k, trash_id AS t FROM custom_formats WHERE name = 'Existing'",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(existing.try_get::<String>("", "k").unwrap(), "movie");
+        assert_eq!(
+            existing
+                .try_get::<Option<String>>("", "t")
+                .unwrap()
+                .as_deref(),
+            Some("t-keep")
+        );
+
+        let exec = |sql: &str| db.execute_raw(Statement::from_string(backend, sql.to_owned()));
+        // The id is still taken for movies and free for shows.
+        assert!(
+            exec(
+                "INSERT INTO custom_formats (name, specifications, trash_id, created_at, updated_at) \
+                 VALUES ('Movie copy', '[]', 't-keep', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            )
+            .await
+            .is_err()
+        );
+        exec(
+            "INSERT INTO custom_formats (name, media_kind, specifications, trash_id, created_at, updated_at) \
+             VALUES ('Show copy', 'show', '[]', 't-keep', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+        )
+        .await
+        .unwrap();
+        // Null trash ids still repeat.
+        exec(
+            "INSERT INTO custom_formats (name, specifications, created_at, updated_at) \
+             VALUES ('Another plain', '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn migrates_m0031_requests_into_m0032_without_losing_rows() {
+        // A database as m0031 left it, holding a show request that names a
+        // quality profile, a root folder and a show, plus a per-library
+        // limit row. m0032 rebuilds `quality_profiles`, which
+        // `media_requests` references, so the rows and their links must
+        // survive the rebuild.
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        migration::Migrator::up(&db, Some(31)).await.unwrap();
+        assert_eq!(applied_schema_version(&db).await.unwrap(), 31);
+        let backend = db.get_database_backend();
+        db.execute_raw(Statement::from_string(
+            backend,
+            "INSERT INTO root_folders (path, library_id, created_at) \
+             VALUES ('/shows', 1, '2026-01-01T00:00:00.000Z'); \
+             INSERT INTO quality_profiles (name, upgrade_allowed, cutoff_quality_id, items, created_at, updated_at) \
+             VALUES ('Requested profile', 1, 0, '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'); \
+             INSERT INTO shows (tmdb_id, metadata_provider, title, sort_title, year, status, series_type, root_folder_id, folder_name, monitored, added_at, updated_at) \
+             VALUES (3001, 'tmdb', 'A Show', 'a show', 2020, 'continuing', 'standard', 1, 'A Show', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'); \
+             INSERT INTO media_requests (target_kind, tmdb_id, tvdb_id, title, year, library_id, root_folder_id, quality_profile_id, quality_profile_name, requester_name, state, show_id, expires_at, created_at, updated_at) \
+             VALUES ('show', 3001, 2001, 'A Show', 2020, 1, 1, 1, 'Requested profile', 'Rita Requester', 'pending', 1, '2026-02-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'); \
+             INSERT INTO request_limits (library_id, max_open_per_user, expiry_days) VALUES (1, 3, 30)",
+        ))
+        .await
+        .unwrap();
+        db.close().await.unwrap();
+
+        let db = connect(dir.path()).await.unwrap();
+        assert_eq!(
+            applied_schema_version(&db).await.unwrap(),
+            current_schema_version()
+        );
+        let backend = db.get_database_backend();
+        let one = |sql: &str| db.query_one_raw(Statement::from_string(backend, sql.to_owned()));
+        let request = one(
+            "SELECT quality_profile_id AS p, root_folder_id AS r, show_id AS s, state AS st, \
+             quality_profile_name AS pn, requester_name AS rn \
+             FROM media_requests WHERE tvdb_id = 2001",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(request.try_get::<i64>("", "p").unwrap(), 1);
+        assert_eq!(request.try_get::<i64>("", "r").unwrap(), 1);
+        assert_eq!(request.try_get::<i64>("", "s").unwrap(), 1);
+        assert_eq!(request.try_get::<String>("", "st").unwrap(), "pending");
+        assert_eq!(
+            request.try_get::<String>("", "pn").unwrap(),
+            "Requested profile"
+        );
+        assert_eq!(
+            request.try_get::<String>("", "rn").unwrap(),
+            "Rita Requester"
+        );
+
+        let profile = one("SELECT name AS n, media_kind AS k FROM quality_profiles WHERE id = 1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            profile.try_get::<String>("", "n").unwrap(),
+            "Requested profile"
+        );
+        assert_eq!(profile.try_get::<String>("", "k").unwrap(), "movie");
+
+        let limit = one(
+            "SELECT max_open_per_user AS m, expiry_days AS e FROM request_limits WHERE library_id = 1",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(limit.try_get::<i64>("", "m").unwrap(), 3);
+        assert_eq!(limit.try_get::<i64>("", "e").unwrap(), 30);
+
+        // The existing show gained the seeded default show profile.
+        let primary = one(
+            "SELECT count(*) AS n FROM show_profiles sp \
+             JOIN quality_profiles qp ON qp.id = sp.quality_profile_id \
+             WHERE sp.show_id = 1 AND sp.is_primary = 1 AND qp.media_kind = 'show' AND qp.name = 'Any'",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(primary.try_get::<i64>("", "n").unwrap(), 1);
+
+        let violations = db
+            .query_all_raw(Statement::from_string(backend, "PRAGMA foreign_key_check"))
+            .await
+            .unwrap();
+        assert!(violations.is_empty());
     }
 
     #[tokio::test]

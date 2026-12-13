@@ -100,6 +100,8 @@ impl From<&CustomFormatSpecification> for CoreSpecification {
 pub struct CustomFormat {
     id: i32,
     name: String,
+    /// `movie` or `show`. A name is unique within one kind.
+    media_kind: String,
     include_custom_format_when_renaming: bool,
     specifications: Vec<CustomFormatSpecification>,
     trash_id: Option<String>,
@@ -117,6 +119,7 @@ impl TryFrom<custom_formats::Model> for CustomFormat {
         Ok(Self {
             id: model.id,
             name: model.name,
+            media_kind: model.media_kind,
             include_custom_format_when_renaming: model.include_when_renaming,
             specifications,
             trash_id: model.trash_id,
@@ -152,6 +155,9 @@ impl From<CustomFormat> for RadarrCustomFormat {
 #[serde(rename_all = "camelCase")]
 pub struct NewCustomFormat {
     name: String,
+    /// `movie` or `show`. Defaults to `movie`.
+    #[serde(default)]
+    media_kind: String,
     #[serde(default)]
     include_custom_format_when_renaming: bool,
     #[serde(default)]
@@ -262,12 +268,22 @@ async fn load(state: &AppState, id: i32) -> Result<custom_formats::Model, Proble
 }
 
 pub(crate) fn validate_and_prepare(
+    media_kind: String,
     name: String,
     include_when_renaming: bool,
     mut specifications: Vec<CustomFormatSpecification>,
     trash_id: Option<String>,
     trash_synced: bool,
 ) -> Result<Values, Problem> {
+    if !matches!(
+        media_kind.as_str(),
+        db::custom_formats::MOVIE | db::profiles::SHOW
+    ) {
+        return Err(Problem::validation(
+            "mediaKind",
+            "must be `movie` or `show`",
+        ));
+    }
     let name = name.trim().to_owned();
     for spec in &mut specifications {
         spec.extra.remove("id");
@@ -282,6 +298,7 @@ pub(crate) fn validate_and_prepare(
         .map_err(|err| Problem::validation(&err.field, &err.message))?;
     Ok(Values {
         name,
+        media_kind,
         include_when_renaming,
         specifications: serde_json::to_value(specifications).map_err(failed)?,
         trash_id,
@@ -303,7 +320,13 @@ pub async fn list_custom_formats(
     _: Require<ProfilesRead>,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<CustomFormat>>, Problem> {
-    let rows = db::custom_formats::list(&state.db).await.map_err(failed)?;
+    let mut rows = db::custom_formats::list(&state.db).await.map_err(failed)?;
+    rows.extend(
+        db::custom_formats::list_for_kind(&state.db, db::profiles::SHOW)
+            .await
+            .map_err(failed)?,
+    );
+    rows.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
     rows.into_iter()
         .map(response)
         .collect::<Result<_, _>>()
@@ -350,6 +373,11 @@ pub async fn create_custom_format(
     Json(body): Json<NewCustomFormat>,
 ) -> Result<(StatusCode, Json<CustomFormat>), Problem> {
     let values = validate_and_prepare(
+        if body.media_kind.is_empty() {
+            db::custom_formats::MOVIE.to_owned()
+        } else {
+            body.media_kind
+        },
         body.name,
         body.include_custom_format_when_renaming,
         body.specifications,
@@ -390,6 +418,7 @@ pub async fn update_custom_format(
 ) -> Result<Json<CustomFormat>, Problem> {
     let before = response(load(&state, id).await?)?;
     let values = validate_and_prepare(
+        before.media_kind.clone(),
         body.name.unwrap_or_else(|| before.name.clone()),
         body.include_custom_format_when_renaming
             .unwrap_or(before.include_custom_format_when_renaming),
@@ -496,6 +525,7 @@ pub async fn import_custom_formats(
             Problem::validation(&format!("items[{idx}]"), &format!("invalid format: {err}"))
         })?;
         let values = validate_and_prepare(
+            db::custom_formats::MOVIE.to_owned(),
             parsed.name,
             parsed.include_custom_format_when_renaming,
             parsed.specifications,

@@ -596,6 +596,16 @@ fn app_router_passes_route_coverage() {
                 Permission::LibraryDelete
             ),
             profiles(
+                Method::POST,
+                "/api/v1/shows/{id}/profiles",
+                Permission::LibraryAdd
+            ),
+            profiles(
+                Method::DELETE,
+                "/api/v1/shows/{id}/profiles/{pid}",
+                Permission::LibraryDelete
+            ),
+            profiles(
                 Method::GET,
                 "/api/v1/movies/{id}/releases",
                 Permission::SearchRun
@@ -711,6 +721,11 @@ fn app_router_passes_route_coverage() {
                 Permission::ProfilesManage
             ),
             profiles(
+                Method::PATCH,
+                "/api/v1/quality-definitions/{mediaKind}/{qualityId}",
+                Permission::ProfilesManage
+            ),
+            profiles(
                 Method::GET,
                 "/api/v1/trash-guides",
                 Permission::ProfilesRead
@@ -788,6 +803,26 @@ fn app_router_passes_route_coverage() {
             profiles(
                 Method::PUT,
                 "/api/v1/settings/backup",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::GET,
+                "/api/v1/settings/logs",
+                Permission::SettingsRead
+            ),
+            profiles(
+                Method::PUT,
+                "/api/v1/settings/logs",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::GET,
+                "/api/v1/settings/retention",
+                Permission::SettingsRead
+            ),
+            profiles(
+                Method::PUT,
+                "/api/v1/settings/retention",
                 Permission::SettingsManage
             ),
             profiles(

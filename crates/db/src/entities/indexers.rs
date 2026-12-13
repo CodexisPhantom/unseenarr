@@ -15,6 +15,9 @@ pub struct Model {
     /// Encrypted (`v1:...`), never plain text. Empty while no key is set.
     pub api_key: String,
     pub categories: Json,
+    /// Torznab categories for shows (for example `[5000]`). TV search uses
+    /// these when set and falls back to `categories` when empty.
+    pub tv_categories: Json,
     pub priority: i32,
     pub use_proxy: bool,
     pub enabled: bool,
@@ -35,6 +38,7 @@ impl fmt::Debug for Model {
             .field("url", &self.url)
             .field("api_key", &REDACTED)
             .field("categories", &self.categories)
+            .field("tv_categories", &self.tv_categories)
             .field("priority", &self.priority)
             .field("use_proxy", &self.use_proxy)
             .field("enabled", &self.enabled)

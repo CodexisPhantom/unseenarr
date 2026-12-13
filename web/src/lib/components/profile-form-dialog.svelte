@@ -10,6 +10,8 @@
 	import { Switch } from '#lib/components/ui/switch/index.js';
 	import {
 		cutoffChoices,
+		defaultItems,
+		defaultTvItems,
 		draftOf,
 		draftProblem,
 		formatScorePayload,
@@ -60,6 +62,14 @@
 		return draft.formatScores.filter((entry) => entry.name.toLowerCase().includes(query));
 	});
 
+	function setKind(kind: string) {
+		draft.mediaKind = kind;
+		draft.items = kind === 'show' ? defaultTvItems() : defaultItems();
+		draft.cutoff = kind === 'show' ? 7 : resolveCutoff(draft.items, draft.cutoff);
+		// Scores name custom formats of the other kind, which the server refuses.
+		draft.formatScores = [];
+	}
+
 	function setItems(items: ProfileItem[]) {
 		draft.items = items;
 		draft.cutoff = resolveCutoff(items, draft.cutoff);
@@ -85,6 +95,7 @@
 			if (cutoff === null) throw new Error(problem);
 			const body = {
 				name: name.trim(),
+				...(profile ? {} : { mediaKind: draft.mediaKind }),
 				upgradeAllowed,
 				cutoff,
 				items,
@@ -128,6 +139,26 @@
 			<div class="grid gap-2">
 				<Label for="profile-name">Name</Label>
 				<Input id="profile-name" required maxlength={64} bind:value={draft.name} />
+			</div>
+			<div class="grid gap-2">
+				<Label for="profile-kind">For</Label>
+				<Select.Root
+					type="single"
+					value={draft.mediaKind}
+					onValueChange={(value) => setKind(value)}
+					disabled={profile !== null}
+				>
+					<Select.Trigger id="profile-kind" class="w-full">
+						{draft.mediaKind === 'show' ? 'TV shows' : 'Movies'}
+					</Select.Trigger>
+					<Select.Content>
+						<Select.Item value="movie" label="Movies" />
+						<Select.Item value="show" label="TV shows" />
+					</Select.Content>
+				</Select.Root>
+				{#if profile}
+					<p class="text-xs text-muted-foreground">The kind of an existing profile does not change.</p>
+				{/if}
 			</div>
 			<div class="flex items-center justify-between gap-4">
 				<Label for="profile-upgrade">Upgrade files until the cutoff</Label>
