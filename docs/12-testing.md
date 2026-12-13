@@ -10,6 +10,7 @@ Status: reviewed (2026-11-16).
 | Database | Queries and migrations against a temp SQLite file per test. Migrations run from zero on every run. | `crates/db` |
 | Integration | The Axum app in-process, real SQLite, external services mocked with `wiremock`. | `crates/api/tests` |
 | Route permission coverage | Walks the router: every route declares one permission or is public, and matches `x-permission` in OpenAPI. | `crates/api/tests` |
+| OpenAPI document | The committed `openapi.json` matches the generated document by value, with object keys sorted. Run `just gen` after changing a route. | `crates/api/tests/openapi_document.rs` |
 | Permission behaviour | For each route: 401 without credentials, 403 without the permission, success with it. Generated from the OpenAPI document. | `crates/api/tests` |
 | Compat contract | Our responses validate against the upstream Radarr and Sonarr OpenAPI schemas; recorded request/response pairs from a real Radarr or Sonarr are the fixtures. | `crates/arr-compat/tests` |
 | Frontend unit | Stores and helpers with Vitest. | `web` |
@@ -97,7 +98,7 @@ push to `main`:
 
 | Job | Steps |
 |---|---|
-| Rust | `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo audit` (fails on any advisory outside the allowlist in `.cargo/audit.toml`); `just coverage` (all Rust tests under `cargo llvm-cov nextest`, with the minimums below); `bun install --frozen-lockfile` in `web`, then `just gen` and `git diff --exit-code`, so a stale `openapi.json` or `schema.d.ts` fails the PR |
+| Rust | `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo audit` (fails on any advisory outside the allowlist in `.cargo/audit.toml`); `just coverage` (all Rust tests under `cargo llvm-cov nextest`, with the minimums below); `bun install --frozen-lockfile` in `web`, then `just gen` and `git diff --exit-code` on `web/src/lib/api/schema.d.ts`. The Rust tests also compare the generated OpenAPI document with the committed `openapi.json` by value (`crates/api/tests/openapi_document.rs`), with object keys sorted, because utoipa extension key order changes between runs and a byte comparison would flake. A content change in either file fails the PR |
 | Web | `bun run check` (static-SPA check and `svelte-check`), `bun run lint` (ESLint), `bun run test` (Vitest with coverage), `bun run build` |
 | Core tests on Windows | `cargo nextest run -p core` |
 | Docker image | Builds the image with no push on every PR and push to `main`, then scans it with Trivy. A fixable HIGH or CRITICAL advisory fails the job. No path filter: the `Dockerfile` reads `crates/`, `Cargo.lock` and `web/`, so most changes can break the build. |

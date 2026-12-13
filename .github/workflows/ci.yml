@@ -64,14 +64,16 @@ jobs:
       - name: Tests with coverage minimums
         run: just coverage
       # just gen rewrites openapi.json and web/src/lib/api/schema.d.ts.
-      # A diff after it means the committed files are stale (#9).
+      # The Rust tests above compare openapi.json by value, with keys sorted,
+      # because utoipa extension key order flips between runs and a byte diff
+      # would flake. This step diffs only the TypeScript client (#9).
       - name: Install web dependencies for the OpenAPI check
         working-directory: web
         run: bun install --frozen-lockfile
       - name: Check for OpenAPI drift
         run: |
           just gen
-          git diff --exit-code
+          git diff --exit-code -- web/src/lib/api/schema.d.ts
 
   web:
     name: Web

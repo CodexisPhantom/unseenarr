@@ -28,7 +28,9 @@ done.
 | `just gen-auth` | Regenerates `crates/db/src/auth_schema.rs` with the Better Auth CLI |
 | `just build` | Builds the frontend, then the release binary with the UI embedded |
 
-CI fails when `just gen` changes a committed file. CI also runs `cargo audit`
+CI fails when the committed `openapi.json` differs by value from the
+generated document, and when `just gen` changes the committed TypeScript
+client. CI also runs `cargo audit`
 and fails on any advisory outside the allowlist in `.cargo/audit.toml`. Each
 allowlist entry names the upstream release that unblocks the fix. Remove the
 entry when that upstream moves.
