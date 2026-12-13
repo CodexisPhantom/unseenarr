@@ -99,10 +99,10 @@ permission shape (ADR 0006, check 5).
 | Table | Columns | Keys and constraints |
 |---|---|---|
 | `libraries` | `id` int PK, `name` text, `created_at`, `updated_at` | unique(`name`); seeded with `Default` by `m0015_libraries` |
-| `root_folders` | `id` int PK, `path` text, `library_id` int FK libraries restrict, `created_at` | unique(`path`); index(`library_id`) |
-| `quality_profiles` | `id` int PK, `name`, `upgrade_allowed` bool, `cutoff_quality_id` int, `items` json (ordered qualities and groups, allowed flag), `language` text default `any`, `min_format_score` int default 0, `cutoff_format_score` int default 0, `min_upgrade_format_score` int default 1, `trash_id` text null, `created_at`, `updated_at` | unique(`name`) |
-| `quality_definitions` | `quality_id` int PK, `title` text, `min_size` real, `preferred_size` real null, `max_size` real null (megabytes per minute) | seeded with Radarr's defaults |
-| `custom_formats` | `id` int PK, `name`, `include_when_renaming` bool default false, `specifications` json (conditions, Radarr's format), `trash_id` text null, `trash_synced` bool default false, `created_at`, `updated_at` | unique(`name`); unique(`trash_id`) |
+| `root_folders` | `id` int PK, `path` text, `media_kind` text (`movie`, `show`) default `movie`, `library_id` int FK libraries restrict, `created_at` | unique(`path`); index(`library_id`) |
+| `quality_profiles` | `id` int PK, `name`, `media_kind` text (`movie`, `show`) default `movie`, `upgrade_allowed` bool, `cutoff_quality_id` int, `items` json (ordered qualities and groups, allowed flag), `language` text default `any`, `min_format_score` int default 0, `cutoff_format_score` int default 0, `min_upgrade_format_score` int default 1, `trash_id` text null, `created_at`, `updated_at` | unique(`media_kind`, `name`) |
+| `quality_definitions` | `media_kind` text (`movie`, `show`) default `movie`, `quality_id` int, `title` text, `min_size` real, `preferred_size` real null, `max_size` real null (megabytes per minute) | PK(`media_kind`, `quality_id`); seeded with Radarr's defaults for `movie` and Sonarr's for `show` |
+| `custom_formats` | `id` int PK, `name`, `media_kind` text (`movie`, `show`) default `movie`, `include_when_renaming` bool default false, `specifications` json (conditions, Radarr's format), `trash_id` text null, `trash_synced` bool default false, `created_at`, `updated_at` | unique(`media_kind`, `name`); unique(`trash_id`) |
 | `quality_profile_custom_formats` | `quality_profile_id` int FK cascade, `custom_format_id` int FK cascade, `score` int | PK(`quality_profile_id`, `custom_format_id`) |
 | `collections` | `id` int PK, `tmdb_id` int, `title`, `sort_title`, `overview` null, `poster_path` null, `monitored` bool default false, `root_folder_id` int null FK set null, `quality_profile_id` int null FK set null, `minimum_availability` text, `added_at`, `updated_at` | unique(`tmdb_id`) |
 | `tags` | `id` int PK, `label` text | unique(`label`) |
@@ -127,7 +127,7 @@ folder, quality profile, minimum availability) for movies added from it.
 
 | Table | Columns | Keys and constraints |
 |---|---|---|
-| `indexers` | `id` int PK, `name`, `kind` text (`torznab`), `url`, `api_key` text (secret), `categories` json, `priority` int default 25, `use_proxy` bool default true, `enabled` bool, `created_at` | unique(`name`) |
+| `indexers` | `id` int PK, `name`, `kind` text (`torznab`), `url`, `api_key` text (secret), `categories` json, `tv_categories` json default `[]`, `priority` int default 25, `use_proxy` bool default true, `enabled` bool, `created_at` | unique(`name`) |
 | `indexer_tags` | `indexer_id` FK cascade, `tag_id` FK cascade | PK(`indexer_id`, `tag_id`); index(`tag_id`) |
 | `download_clients` | `id` int PK, `name`, `kind` text (`qbittorrent`, `sabnzbd`), `url`, `username` null, `password` null (secret), `api_key` null (secret; required for sabnzbd), `category` text, `remote_path` text null, `local_path` text null, `remove_completed` bool default false, `enabled` bool, `created_at` | unique(`name`) |
 | `download_client_tags` | `download_client_id` FK cascade, `tag_id` FK cascade | PK(`download_client_id`, `tag_id`); index(`tag_id`) |
@@ -310,7 +310,7 @@ their meaning: each new column defaults to the movie value.
 | `quality_definitions` | Add `media_kind` default `movie`. The key becomes PK(`media_kind`, `quality_id`). The `show` rows are seeded from Sonarr's defaults |
 | `custom_formats` | Add `media_kind` default `movie`. Replace unique(`name`) with unique(`media_kind`, `name`). A profile scores only formats of its own kind |
 | `trash_guide_items` | Add `media_kind` default `movie`. The TRaSH data for Sonarr loads as `show` |
-| `indexers` | Add `tv_categories` json default `[]`: the Torznab categories for shows, for example 5000. An empty list means the indexer is not searched for shows |
+| `indexers` | Add `tv_categories` json default `[]`: the Torznab categories for shows, for example 5000. TV search uses `tv_categories` when it is set and falls back to `categories` when it is empty |
 | `downloads` | `movie_id` becomes nullable. Add `show_id` int null FK cascade and `show_profile_id` int null FK set null. Check: exactly one of `movie_id` and `show_id` is set. Add index(`show_id`). The episodes of a download are in `download_episodes`: one row for an episode release, many for a multi-episode release or a season pack |
 | `blocklist` | `movie_id` becomes nullable. Add `show_id` int null FK cascade. Check: exactly one of the two is set. Add index(`show_id`) |
 | `history` | Add `show_id` int null FK set null and `episode_id` int null FK set null. Add index(`show_id`, `created_at`) |
@@ -332,7 +332,7 @@ whatever episodes the release covers.
 | `settings` | `key` text PK, `value` json, `updated_at` | |
 | `scheduled_tasks` | `name` text PK, `interval_seconds` int, `last_run_at` null, `last_status` null, `last_error` null | |
 | `import_sources` | `id` int PK, `kind` text (`radarr` or `prowlarr`), `name`, `url`, `api_key` (secret), `target_quality_profile_id` int null FK set null, `remote_path` null, `local_path` null, `last_import_at` null, `created_at`, `updated_at` | unique(`url`), both path columns set or both null |
-| `trash_guide_items` | `id` int PK, `kind` text (`custom_format`, `cf_group`, `quality_profile`, `quality_size`), `trash_id` text, `name`, `description` text null, `trash_url` text null (valid HTTPS `trash-guides.info` URL from the guide JSON), `data` json, `guide_commit` text, `keep_in_sync` bool default false, `applied_at` text null, `applied_data_hash` text null, `applied_local` json null, `updated_at` | unique(`kind`, `trash_id`) |
+| `trash_guide_items` | `id` int PK, `kind` text (`custom_format`, `cf_group`, `quality_profile`, `quality_size`), `media_kind` text (`movie`, `show`) default `movie`, `trash_id` text, `name`, `description` text null, `trash_url` text null (valid HTTPS `trash-guides.info` URL from the guide JSON), `data` json, `guide_commit` text, `keep_in_sync` bool default false, `applied_at` text null, `applied_data_hash` text null, `applied_local` json null, `updated_at` | unique(`media_kind`, `kind`, `trash_id`) |
 | `import_map` | `source_id` int FK cascade, `resource` text, `source_resource_id` int, `local_id` int | PK(`source_id`, `resource`, `source_resource_id`) |
 | `import_exclusions` | `id` int PK, `kind` text (`movie` or `show`), `tmdb_id` int null, `tvdb_id` int null, `title`, `created_at` | one row per provider id per kind (partial unique indexes); at least one id set; `tvdb_id` only for shows |
 
