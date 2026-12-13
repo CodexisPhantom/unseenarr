@@ -158,6 +158,10 @@ pub enum Observation {
         queued: bool,
         paused: bool,
         complete: bool,
+        /// The client reports post-processing work, such as SABnzbd repair
+        /// or unpacking, whose byte progress does not move. The stall
+        /// clock does not run while this is set.
+        post_processing: bool,
         speed: i64,
         eta: Option<i64>,
         error: Option<String>,
@@ -224,14 +228,16 @@ pub struct Decision {
 /// 4. Present and complete: the target is `Completed`.
 /// 5. Present and paused: the target is `Paused`.
 /// 6. Present otherwise: the target is `Downloading`. The stall check runs
-///    only when the current state is `Downloading` and the target is
-///    `Downloading`: when `stalled_after_seconds` is positive and the
+///    only when the current state is `Downloading`, the target is
+///    `Downloading` and the observation is not post-processing: when
+///    `stalled_after_seconds` is positive and the
 ///    progress did not move since `tracking` and more than the limit passed,
 ///    the target is `Failed` with `"no progress for {minutes} minutes"`.
 ///    Time while paused does not count, because a paused item targets
 ///    `Paused`, not `Downloading`.
 /// 7. `last_progress_at` becomes `now` when the progress moved or the
-///    observation is paused, complete, or an error; otherwise it is kept.
+///    observation is paused, post-processing, complete, or an error;
+///    otherwise it is kept.
 /// 8. The target is guarded with [`transition`]: one poll writes one step, so
 ///    a target that needs two steps stores the first one (a `Queued` row the
 ///    client reports complete goes to `Downloading` now and `Completed` on
@@ -291,6 +297,7 @@ pub fn poll(
             queued,
             paused,
             complete,
+            post_processing,
             speed,
             eta,
             error,
@@ -309,6 +316,7 @@ pub fn poll(
             };
             let target = if target == DownloadState::Downloading
                 && state == DownloadState::Downloading
+                && !post_processing
                 && settings.stalled_after_seconds > 0
                 && progress == tracking.progress
                 && now - tracking.last_progress_at > settings.stalled_after_seconds
@@ -333,12 +341,16 @@ pub fn poll(
                 Ok(route) => route.first().copied().unwrap_or(state),
                 Err(_) => state,
             };
-            let last_progress_at =
-                if progress != tracking.progress || *paused || *complete || error.is_some() {
-                    now
-                } else {
-                    tracking.last_progress_at
-                };
+            let last_progress_at = if progress != tracking.progress
+                || *paused
+                || *post_processing
+                || *complete
+                || error.is_some()
+            {
+                now
+            } else {
+                tracking.last_progress_at
+            };
             Decision {
                 state,
                 tracking: Tracking {
@@ -380,6 +392,7 @@ mod tests {
             queued: false,
             paused: false,
             complete: false,
+            post_processing: false,
             speed: 100,
             eta: Some(60),
             error: None,
@@ -477,6 +490,7 @@ mod tests {
             queued: true,
             paused: false,
             complete: false,
+            post_processing: false,
             speed: 0,
             eta: None,
             error: None,
@@ -499,6 +513,7 @@ mod tests {
             queued: false,
             paused: false,
             complete: true,
+            post_processing: false,
             speed: 0,
             eta: None,
             error: None,
@@ -601,6 +616,7 @@ mod tests {
             queued: false,
             paused: true,
             complete: false,
+            post_processing: false,
             speed: 0,
             eta: None,
             error: None,
@@ -628,12 +644,64 @@ mod tests {
     }
 
     #[test]
+    fn post_processing_stays_downloading_and_resets_the_stall_clock() {
+        // SABnzbd leaves the percentage at 100 while it repairs or unpacks.
+        // That frozen progress is not a stall.
+        let stalled = Tracking {
+            progress: 1.0,
+            last_progress_at: 0,
+            missing_polls: 0,
+        };
+        let unpacking = Observation::Present {
+            progress: 1.0,
+            queued: false,
+            paused: false,
+            complete: false,
+            post_processing: true,
+            speed: 0,
+            eta: None,
+            error: None,
+        };
+        let kept = poll(
+            DownloadState::Downloading,
+            &stalled,
+            &unpacking,
+            settings(),
+            10 * 360 * 60,
+        );
+        assert_eq!(kept.state, DownloadState::Downloading);
+        assert_eq!(kept.error, None);
+        assert_eq!(kept.tracking.last_progress_at, 10 * 360 * 60);
+
+        // The same frozen progress without post-processing still stalls.
+        let frozen = Observation::Present {
+            progress: 1.0,
+            queued: false,
+            paused: false,
+            complete: false,
+            post_processing: false,
+            speed: 0,
+            eta: None,
+            error: None,
+        };
+        let failed = poll(
+            DownloadState::Downloading,
+            &stalled,
+            &frozen,
+            settings(),
+            10 * 360 * 60,
+        );
+        assert_eq!(failed.state, DownloadState::Failed);
+    }
+
+    #[test]
     fn complete_reports_completed_and_client_error_fails() {
         let done = Observation::Present {
             progress: 1.0,
             queued: false,
             paused: false,
             complete: true,
+            post_processing: false,
             speed: 0,
             eta: None,
             error: None,
@@ -652,6 +720,7 @@ mod tests {
             queued: false,
             paused: false,
             complete: false,
+            post_processing: false,
             speed: 0,
             eta: None,
             error: Some("boom".to_owned()),

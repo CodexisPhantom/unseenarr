@@ -13,7 +13,7 @@ use unseenarr_core::download::{DownloadState, Observation, PollSettings, Trackin
 
 use crate::AppState;
 use crate::download_clients::{ConnectedClient, connect};
-use crate::queue::{status_from_sab, status_from_torrent};
+use crate::queue::{sab_post_processing, status_from_sab, status_from_torrent};
 
 /// Database setting for the stall limit, in minutes.
 const STALLED_KEY: &str = "downloads.stalled_timeout_minutes";
@@ -489,6 +489,7 @@ async fn observe(
                                 queued: false,
                                 paused: true,
                                 complete: false,
+                                post_processing: false,
                                 speed: 0,
                                 eta: live.eta,
                                 error: None,
@@ -498,6 +499,7 @@ async fn observe(
                                 queued: false,
                                 paused: false,
                                 complete: true,
+                                post_processing: false,
                                 speed: 0,
                                 eta: None,
                                 error: None,
@@ -507,6 +509,7 @@ async fn observe(
                                 queued: true,
                                 paused: false,
                                 complete: false,
+                                post_processing: false,
                                 speed: 0,
                                 eta: live.eta,
                                 error: None,
@@ -516,6 +519,7 @@ async fn observe(
                                 queued: false,
                                 paused: false,
                                 complete: false,
+                                post_processing: false,
                                 speed: live.speed,
                                 eta: live.eta,
                                 error: None,
@@ -525,6 +529,7 @@ async fn observe(
                                 queued: false,
                                 paused: false,
                                 complete: false,
+                                post_processing: false,
                                 speed: live.speed,
                                 eta: live.eta,
                                 error: matches!(torrent.state.as_str(), "error" | "missingFiles")
@@ -562,6 +567,7 @@ async fn observe(
                             queued: false,
                             paused: true,
                             complete: false,
+                            post_processing: false,
                             speed: 0,
                             eta: None,
                             error: None,
@@ -571,6 +577,7 @@ async fn observe(
                             queued: live.state == Some("queued"),
                             paused: false,
                             complete: false,
+                            post_processing: sab_post_processing(&slot.status),
                             speed: 0,
                             eta: None,
                             error: None,
@@ -608,6 +615,7 @@ async fn observe(
                             queued: false,
                             paused: false,
                             complete: true,
+                            post_processing: false,
                             speed: 0,
                             eta: None,
                             error: None,
@@ -619,6 +627,7 @@ async fn observe(
                                 queued: false,
                                 paused: false,
                                 complete: false,
+                                post_processing: false,
                                 speed: 0,
                                 eta: None,
                                 error: Some(if reason.is_empty() {
@@ -635,6 +644,7 @@ async fn observe(
                             queued: false,
                             paused: false,
                             complete: false,
+                            post_processing: sab_post_processing(&item.status),
                             speed: 0,
                             eta: None,
                             error: None,

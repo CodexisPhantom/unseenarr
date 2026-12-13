@@ -735,6 +735,121 @@ async fn sabnzbd_history_resolves_finished_jobs() {
     assert_eq!(blocked[0].reason, "Unpacking failed");
 }
 
+#[tokio::test]
+async fn sabnzbd_history_post_processing_statuses_stay_downloading() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("mode", "queue"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "queue": { "slots": [] } })))
+        .mount(&server)
+        .await;
+    // Every post-processing status named in docs/06-state-machines.md.
+    let statuses = [
+        "Repairing",
+        "Extracting",
+        "Verifying",
+        "Unpacking",
+        "Moving",
+    ];
+    let slots: Vec<_> = statuses
+        .iter()
+        .enumerate()
+        .map(|(index, status)| {
+            json!({
+                "nzo_id": format!("SABnzbd_nzo_pp{index}"),
+                "name": format!("Movie.{status}"),
+                "category": CATEGORY,
+                "status": status,
+                "bytes": 1000,
+                "storage": format!("/downloads/pp{index}"),
+                "path": format!("/downloads/pp{index}"),
+                "fail_message": "",
+            })
+        })
+        .collect();
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("mode", "history"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "history": { "noofslots": slots.len(), "slots": slots },
+        })))
+        .mount(&server)
+        .await;
+
+    let (movie_id, _) = app.seed_movie().await;
+    let client_id = app.sab_client(&server.uri()).await;
+    let mut ids = Vec::new();
+    for index in 0..statuses.len() {
+        ids.push(
+            app.download(
+                movie_id,
+                Some(client_id),
+                &format!("SABnzbd_nzo_pp{index}"),
+                "downloading",
+            )
+            .await,
+        );
+    }
+
+    let mut poller = Poller::new();
+    poller.poll(&app.state, 1000, 2).await.unwrap();
+    for (id, status) in ids.iter().zip(statuses) {
+        let (state, error, _) = app.state_of(*id).await;
+        assert_eq!(state, "downloading", "{status}");
+        assert_eq!(error, None, "{status}");
+    }
+    let blocked = db::downloads::list_blocklist_for_movie(&app.state.db, movie_id)
+        .await
+        .unwrap();
+    assert!(blocked.is_empty());
+}
+
+#[tokio::test]
+async fn sabnzbd_post_processing_in_queue_does_not_stall() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("mode", "queue"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "queue": { "slots": [{
+                "nzo_id": "SABnzbd_nzo_extract",
+                "filename": "Movie.2024",
+                "cat": CATEGORY,
+                "status": "Extracting",
+                "percentage": "100",
+                "mb": "1024.00",
+                "mbleft": "0.00",
+            }] },
+        })))
+        .mount(&server)
+        .await;
+
+    let (movie_id, _) = app.seed_movie().await;
+    let client_id = app.sab_client(&server.uri()).await;
+    let id = app
+        .download(
+            movie_id,
+            Some(client_id),
+            "SABnzbd_nzo_extract",
+            "downloading",
+        )
+        .await;
+
+    let mut poller = Poller::new();
+    poller.poll(&app.state, 1000, 2).await.unwrap();
+    assert_eq!(app.state_of(id).await.0, "downloading");
+    // Seven hours later with the percentage still at 100 the job is still
+    // unpacking, not stalled. Without the post-processing exemption this
+    // poll would fail the download past the six hour stall limit.
+    poller.poll(&app.state, 1000 + 7 * 3600, 2).await.unwrap();
+    let (state, error, _) = app.state_of(id).await;
+    assert_eq!(state, "downloading");
+    assert_eq!(error, None);
+}
+
 impl App {
     async fn qb_client_remove_completed(&self, server_uri: &str) -> i32 {
         db::download_clients::create(
