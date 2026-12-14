@@ -47,6 +47,7 @@ export function draftProblem(draft: Draft, editing: boolean): string {
   if (!Number.isInteger(priority) || priority < 1 || priority > 50) {
     return 'Priority is a whole number from 1 to 50.';
   }
+  if (draft.category.trim() === '') return 'Category must not be empty.';
   const remote = draft.remotePath.trim() !== '';
   const local = draft.localPath.trim() !== '';
   if (remote !== local) return 'Set both paths of the remote path mapping, or neither.';
