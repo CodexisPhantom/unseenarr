@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, Set, SqlErr, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr,
+    EntityTrait, QueryFilter, QueryOrder, Set, SqlErr, Statement, TransactionTrait,
 };
 
 use crate::entities::{blocklist, download_clients, download_episodes, downloads, movies, shows};
@@ -74,13 +74,24 @@ pub async fn state_counts(db: &DatabaseConnection) -> Result<BTreeMap<String, u6
         S::Failed,
         S::Removed,
     ];
-    let mut counts = BTreeMap::new();
-    for state in STATES {
-        let count = downloads::Entity::find()
-            .filter(downloads::Column::State.eq(state.as_str()))
-            .count(db)
-            .await?;
-        counts.insert(state.as_str().to_owned(), count);
+    let mut counts: BTreeMap<String, u64> = STATES
+        .into_iter()
+        .map(|state| (state.as_str().to_owned(), 0))
+        .collect();
+    // One grouped query instead of one COUNT per state keeps a scrape to a
+    // single read and gives a consistent snapshot.
+    let rows = db
+        .query_all_raw(Statement::from_string(
+            db.get_database_backend(),
+            "SELECT state, COUNT(*) AS count FROM downloads GROUP BY state".to_owned(),
+        ))
+        .await?;
+    for row in rows {
+        let state: String = row.try_get("", "state")?;
+        let count: i64 = row.try_get("", "count")?;
+        if let Some(slot) = counts.get_mut(&state) {
+            *slot = u64::try_from(count).unwrap_or(0);
+        }
     }
     Ok(counts)
 }
@@ -1520,6 +1531,7 @@ mod tests {
             ("counts-1", "queued"),
             ("counts-2", "queued"),
             ("counts-3", "imported"),
+            ("counts-4", "bogus"),
         ] {
             create(
                 &db,
@@ -1545,5 +1557,7 @@ mod tests {
         assert_eq!(counts["imported"], 1);
         assert_eq!(counts["downloading"], 0);
         assert_eq!(counts["failed"], 0);
+        // An unknown stored string cannot add an unbounded metric label.
+        assert!(!counts.contains_key("bogus"), "{counts:?}");
     }
 }
