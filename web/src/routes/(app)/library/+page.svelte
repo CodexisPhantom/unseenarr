@@ -2,12 +2,16 @@
 	import { resolve } from '$app/paths';
 	import { createQuery } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import { toggleId } from '#lib/bulk-edit.js';
 	import LibrarySwitch from '#lib/components/library-switch.svelte';
 	import MonitoredSwitch from '#lib/components/monitored-switch.svelte';
+	import MovieBulkEditDialog from '#lib/components/movie-bulk-edit-dialog.svelte';
 	import NoAccess from '#lib/components/no-access.svelte';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
+	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
+	import { Label } from '#lib/components/ui/label/index.js';
 	import * as Select from '#lib/components/ui/select/index.js';
 	import * as Table from '#lib/components/ui/table/index.js';
 	import {
@@ -71,9 +75,30 @@
 	let failure = $state('');
 	let shown = $state(CHUNK);
 	let end = $state<HTMLElement | null>(null);
+	let selecting = $state(false);
+	let selected = $state<number[]>([]);
+	let bulkOpen = $state(false);
 
 	const rows = $derived(visibleMovies(movies.data ?? [], filters, sort, direction));
 	const page = $derived(rows.slice(0, shown));
+	const canEdit = $derived(session.can('library:edit'));
+	const movieProfiles = $derived(
+		(profiles.data ?? [])
+			.filter((profile) => profile.mediaKind === 'movie')
+			.map((profile) => ({ id: profile.id, name: profile.name }))
+	);
+	const allFilteredSelected = $derived(
+		rows.length > 0 && rows.every((movie) => selected.includes(movie.id))
+	);
+
+	function setSelecting(next: boolean) {
+		selecting = next;
+		if (!next) selected = [];
+	}
+
+	function setAllFiltered(checked: boolean) {
+		selected = checked ? rows.map((movie) => movie.id) : [];
+	}
 
 	// A new filter or sort starts at the top again.
 	$effect(() => {
@@ -145,6 +170,16 @@
 		</h1>
 		<div class="flex flex-wrap items-center gap-2">
 			<LibrarySwitch current="movies" />
+			{#if canEdit}
+				<Button
+					size="sm"
+					variant={selecting ? 'default' : 'outline'}
+					aria-pressed={selecting}
+					onclick={() => setSelecting(!selecting)}
+				>
+					Bulk edit
+				</Button>
+			{/if}
 			<div class="flex gap-1" role="group" aria-label="View">
 			<Button
 				size="sm"
@@ -237,6 +272,23 @@
 		</Button>
 	</div>
 
+	{#if selecting}
+		<div class="mt-4 flex flex-wrap items-center gap-2">
+			<Label class="gap-2 font-normal">
+				<Checkbox
+					checked={allFilteredSelected}
+					onCheckedChange={(on) => setAllFiltered(on === true)}
+				/>
+				Select all filtered
+			</Label>
+			<span class="text-sm text-muted-foreground">{selected.length} selected</span>
+			<Button size="sm" disabled={selected.length === 0} onclick={() => (bulkOpen = true)}>
+				Edit selected
+			</Button>
+			<Button size="sm" variant="outline" onclick={() => setSelecting(false)}>Done</Button>
+		</div>
+	{/if}
+
 	{#if failure}
 		<p role="alert" class="mt-4 text-sm text-destructive">{failure}</p>
 	{/if}
@@ -258,7 +310,15 @@
 		<ul class="mt-4 grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
 			{#each page as movie (movie.id)}
 				{@const poster = posterUrl(movie.posterPath)}
-				<li class="card flex flex-col gap-2">
+				<li class="card relative flex flex-col gap-2">
+					{#if selecting}
+						<Checkbox
+							class="absolute left-2 top-2 z-10 bg-background"
+							checked={selected.includes(movie.id)}
+							onCheckedChange={() => (selected = toggleId(selected, movie.id))}
+							aria-label={`Select ${movie.title}`}
+						/>
+					{/if}
 					<a href={resolve('/(app)/library/[id]', { id: String(movie.id) })} class="block overflow-hidden rounded-lg border bg-muted">
 						{#if poster}
 							<img
@@ -294,6 +354,7 @@
 		<Table.Root class="mt-4">
 			<Table.Header>
 				<Table.Row>
+					{#if selecting}<Table.Head><span class="sr-only">Select</span></Table.Head>{/if}
 					<Table.Head>Title</Table.Head>
 					<Table.Head>Year</Table.Head>
 					<Table.Head>Profiles</Table.Head>
@@ -304,6 +365,15 @@
 			<Table.Body>
 				{#each page as movie (movie.id)}
 					<Table.Row>
+						{#if selecting}
+							<Table.Cell>
+								<Checkbox
+									checked={selected.includes(movie.id)}
+									onCheckedChange={() => (selected = toggleId(selected, movie.id))}
+									aria-label={`Select ${movie.title}`}
+								/>
+							</Table.Cell>
+						{/if}
 						<Table.Cell class="font-medium">
 							<a class="underline-offset-4 hover:underline" href={resolve('/(app)/library/[id]', { id: String(movie.id) })}>{movie.title}</a>
 						</Table.Cell>
@@ -326,6 +396,17 @@
 	{#if page.length < rows.length}
 		<div bind:this={end} class="h-8" aria-hidden="true"></div>
 	{/if}
+
+	<MovieBulkEditDialog
+		bind:open={bulkOpen}
+		ids={selected}
+		onsaved={() => {
+			selected = [];
+			selecting = false;
+		}}
+		tags={tags.data ?? []}
+		profiles={movieProfiles}
+	/>
 {/if}
 
 <style>
