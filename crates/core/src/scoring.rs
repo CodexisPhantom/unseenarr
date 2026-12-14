@@ -168,6 +168,17 @@ impl<'a> ReleaseRef<'a> {
         }
     }
 
+    /// Radarr indexer flags the indexer reported for this release
+    /// (`G_Freeleech` is 1), for `IndexerFlagSpecification` matching.
+    /// Empty when the indexer reported none.
+    #[must_use]
+    pub fn indexer_flags(self) -> &'a [i32] {
+        match self {
+            Self::Torrent(r) => &r.indexer_flags,
+            Self::Usenet(r) => &r.indexer_flags,
+        }
+    }
+
     /// Posting date on Usenet (`usenetdate` falling back to `pubDate`) for
     /// NZBs, or `pubDate` for torrents.
     #[must_use]
@@ -681,7 +692,7 @@ pub fn evaluate<'a>(ctx: &Context<'a>, candidate: Candidate<'a>) -> Decision<'a>
         &parsed,
         &language_ids,
         size_bytes,
-        &[],
+        release.indexer_flags(),
         ctx.movie.year.map(i32::from),
     );
     let matched_formats: Vec<(String, i32)> =
@@ -1253,8 +1264,13 @@ pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecis
         .size()
         .and_then(|size| i64::try_from(size).ok())
         .unwrap_or(0);
-    let release_info =
-        release_info_from_parsed_tv(release.title(), &parsed, &language_ids, size_bytes, &[]);
+    let release_info = release_info_from_parsed_tv(
+        release.title(),
+        &parsed,
+        &language_ids,
+        size_bytes,
+        release.indexer_flags(),
+    );
     let matched_formats: Vec<(String, i32)> =
         custom_format::matching_formats(ctx.custom_formats, &release_info)
             .map(|entry| (entry.format.name.clone(), entry.score))

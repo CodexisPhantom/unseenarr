@@ -116,6 +116,9 @@ pub struct NzbRelease {
     pub group: Option<String>,
     /// Parsed from `newznab:attr name="password"`: `true` when non-zero.
     pub password_protected: Option<bool>,
+    /// Radarr indexer flags (`G_Scene` is 128, `Nuked` is 2048), derived
+    /// from the feed attributes. See the flag derivation at `release`.
+    pub indexer_flags: Vec<i32>,
 }
 
 impl NzbRelease {
@@ -333,6 +336,30 @@ fn nzb_enclosure<'a>(item: Node<'a, 'a>) -> Option<Node<'a, 'a>> {
     fallback
 }
 
+/// Radarr `IndexerFlags` values this parser can produce. A custom
+/// format's `IndexerFlagSpecification` carries one of these numbers.
+const FLAG_SCENE: i32 = 128;
+const FLAG_NUKED: i32 = 2048;
+
+/// The indexer flags of one feed item, as Radarr derives them: a
+/// `prematch` or `haspretime` attribute of 1 names `G_Scene`, and a
+/// `nuked` attribute of 1 names `Nuked`.
+fn indexer_flags(item: Node) -> Vec<i32> {
+    let is_one = |name: &str| {
+        attrs(item, name)
+            .next()
+            .is_some_and(|value| value.trim() == "1")
+    };
+    let mut flags = Vec::new();
+    if is_one("prematch") || is_one("haspretime") {
+        flags.push(FLAG_SCENE);
+    }
+    if is_one("nuked") {
+        flags.push(FLAG_NUKED);
+    }
+    flags
+}
+
 fn release(item: Node) -> Option<NzbRelease> {
     let title = text(item, "title")?;
     let enclosure = nzb_enclosure(item);
@@ -382,6 +409,7 @@ fn release(item: Node) -> Option<NzbRelease> {
         password_protected: attrs(item, "password")
             .next()
             .and_then(parse_protected_flag),
+        indexer_flags: indexer_flags(item),
         categories,
         download_url,
         title,

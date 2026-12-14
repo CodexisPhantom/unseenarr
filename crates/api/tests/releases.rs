@@ -1678,6 +1678,117 @@ async fn custom_format_scores_rank_reject_and_enforce_cutoff_in_release_search()
 }
 
 #[tokio::test]
+async fn a_freeleech_flag_from_the_feed_scores_in_release_search() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+
+    let now = db::now();
+    let freeleech = custom_formats::ActiveModel {
+        name: Set("FreeLeech".into()),
+        include_when_renaming: Set(false),
+        specifications: Set(json!([{
+            "name": "FreeLeech",
+            "implementation": "IndexerFlagSpecification",
+            "negate": false,
+            "required": false,
+            "fields": [{ "name": "value", "value": 1 }]
+        }])),
+        trash_id: Set(None),
+        trash_synced: Set(false),
+        created_at: Set(now.clone()),
+        updated_at: Set(now.clone()),
+        ..Default::default()
+    }
+    .insert(&fx.app.state.db)
+    .await
+    .unwrap();
+
+    let (status, profile) = fx
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/quality-profiles",
+            Some(json!({
+                "name": "Freeleech HD",
+                "upgradeAllowed": true,
+                "cutoff": 7,
+                "minFormatScore": 100,
+                "cutoffFormatScore": 0,
+                "minUpgradeFormatScore": 100,
+                "formatScores": [
+                    { "customFormatId": freeleech.id, "score": 100 }
+                ],
+                "items": [
+                    { "type": "quality", "qualityId": 3, "allowed": true },
+                    { "type": "quality", "qualityId": 7, "allowed": true }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{profile}");
+    let profile_id = profile["id"].as_i64().unwrap();
+    let movie = fx.add_matrix(&[profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+
+    let feed = r##"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>The.Matrix.1999.1080p.BluRay.x264-FREE</title>
+      <guid>flag-free</guid>
+      <size>8388608000</size>
+      <enclosure url="http://cf.test/free" length="8388608000" type="application/x-bittorrent" />
+      <torznab:attr name="seeders" value="100" />
+      <torznab:attr name="downloadvolumefactor" value="0" />
+      <torznab:attr name="uploadvolumefactor" value="1" />
+    </item>
+    <item>
+      <title>The.Matrix.1999.1080p.BluRay.x264-PLAIN</title>
+      <guid>flag-plain</guid>
+      <size>8388608000</size>
+      <enclosure url="http://cf.test/plain" length="8388608000" type="application/x-bittorrent" />
+      <torznab:attr name="seeders" value="100" />
+      <torznab:attr name="downloadvolumefactor" value="1" />
+      <torznab:attr name="uploadvolumefactor" value="1" />
+    </item>
+  </channel>
+</rss>
+"##;
+    let server = MockServer::start().await;
+    mount_torznab(&server, "flag-key", feed.to_owned()).await;
+    fx.add_indexer(json!({
+        "name": "FlagIdx",
+        "url": server.uri(),
+        "apiKey": "flag-key",
+    }))
+    .await;
+
+    let (status, reply) = fx
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{movie_id}/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let releases = reply["releases"].as_array().unwrap();
+    assert_eq!(releases.len(), 2);
+    let free = releases.iter().find(|r| r["guid"] == "flag-free").unwrap();
+    assert_eq!(free["accepted"], true, "{free}");
+    assert_eq!(free["score"]["customFormatScore"], 100);
+    assert_eq!(
+        free["customFormats"],
+        json!([{ "name": "FreeLeech", "score": 100 }])
+    );
+    let plain = releases.iter().find(|r| r["guid"] == "flag-plain").unwrap();
+    assert_eq!(plain["accepted"], false, "{plain}");
+    assert_eq!(plain["score"]["customFormatScore"], 0);
+    assert_eq!(plain["customFormats"], json!([]));
+    assert_eq!(plain["rejections"][0]["code"], "min_format_score");
+}
+
+#[tokio::test]
 async fn manual_search_rejects_torrents_below_the_minimum_seeders() {
     let tmdb = MockServer::start().await;
     let fx = Fixture::new(&tmdb).await;

@@ -364,6 +364,32 @@ fn untyped_enclosures_boolean_flags_and_missing_dates_parse_cleanly() {
 }
 
 #[test]
+fn prematch_haspetime_and_nuked_become_indexer_flags() {
+    let item = |attrs: &str| {
+        parse_feed(&format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+              <channel><item><title>Release</title><link>https://indexer.example/get/1.nzb</link>
+              {attrs}</item></channel></rss>"#
+        ))
+        .unwrap()[0]
+            .indexer_flags
+            .clone()
+    };
+    let attr =
+        |name: &str, value: &str| format!(r#"<newznab:attr name="{name}" value="{value}" />"#);
+    // Scene is flag 128 and Nuked is flag 2048.
+    assert_eq!(item(&attr("prematch", "1")), [128]);
+    assert_eq!(
+        item(&[attr("haspretime", "1"), attr("nuked", "1")].concat()),
+        [128, 2048]
+    );
+    // Zero values and missing attributes name no flag.
+    assert!(item(&[attr("prematch", "0"), attr("nuked", "0")].concat()).is_empty());
+    assert!(item("").is_empty());
+}
+
+#[test]
 fn error_elements_map_credentials_rate_limits_and_indexer_errors() {
     assert_eq!(parse_feed(ERROR_CREDENTIALS), Err(NewznabError::ApiKey));
     assert_eq!(parse_caps(ERROR_CREDENTIALS), Err(NewznabError::ApiKey));

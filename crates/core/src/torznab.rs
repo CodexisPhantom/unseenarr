@@ -106,6 +106,9 @@ pub struct Release {
     pub peers: Option<u32>,
     pub published: Option<DateTime<Utc>>,
     pub categories: Vec<u32>,
+    /// Radarr indexer flags (`G_Freeleech` is 1, `G_Internal` is 32),
+    /// derived from the volume factors and tags in the feed.
+    pub indexer_flags: Vec<i32>,
 }
 
 /// What to look for in a TV search: one episode (`season` and `episode`), or
@@ -255,6 +258,54 @@ fn attrs<'a>(item: Node<'a, 'a>, name: &'a str) -> impl Iterator<Item = &'a str>
         .filter_map(|n| n.attribute("value"))
 }
 
+/// Radarr `IndexerFlags` values this parser can produce. A custom
+/// format's `IndexerFlagSpecification` carries one of these numbers.
+const FLAG_FREELEECH: i32 = 1;
+const FLAG_HALFLEECH: i32 = 2;
+const FLAG_DOUBLE_UPLOAD: i32 = 4;
+const FLAG_INTERNAL: i32 = 32;
+const FLAG_SCENE: i32 = 128;
+const FLAG_FREELEECH_75: i32 = 256;
+const FLAG_FREELEECH_25: i32 = 512;
+
+/// One volume factor attribute as a float. A missing or unreadable factor
+/// counts as 1, which names no flag.
+fn volume_factor(item: Node, name: &str) -> f64 {
+    attrs(item, name)
+        .next()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(1.0)
+}
+
+/// The indexer flags of one feed item, from its `downloadvolumefactor`,
+/// `uploadvolumefactor` and `tag` attributes, as Radarr derives them: a
+/// download factor of 0 is freeleech, 0.25 is 75 percent free, 0.5 is
+/// halfleech and 0.75 is 25 percent free; an upload factor of 2 is double
+/// upload; the tags `internal` and `scene` name those flags.
+fn indexer_flags(item: Node) -> Vec<i32> {
+    let mut flags = Vec::new();
+    let download = volume_factor(item, "downloadvolumefactor");
+    if download == 0.0 {
+        flags.push(FLAG_FREELEECH);
+    } else if download == 0.25 {
+        flags.push(FLAG_FREELEECH_75);
+    } else if download == 0.5 {
+        flags.push(FLAG_HALFLEECH);
+    } else if download == 0.75 {
+        flags.push(FLAG_FREELEECH_25);
+    }
+    if volume_factor(item, "uploadvolumefactor") == 2.0 {
+        flags.push(FLAG_DOUBLE_UPLOAD);
+    }
+    if attrs(item, "tag").any(|tag| tag.trim().eq_ignore_ascii_case("internal")) {
+        flags.push(FLAG_INTERNAL);
+    }
+    if attrs(item, "tag").any(|tag| tag.trim().eq_ignore_ascii_case("scene")) {
+        flags.push(FLAG_SCENE);
+    }
+    flags
+}
+
 fn release(item: Node) -> Option<Release> {
     let title = text(item, "title")?;
     let enclosure = item
@@ -309,6 +360,7 @@ fn release(item: Node) -> Option<Release> {
         categories,
         download_url,
         magnet_url,
+        indexer_flags: indexer_flags(item),
         title,
     })
 }
