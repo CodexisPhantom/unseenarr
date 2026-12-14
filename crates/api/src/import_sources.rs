@@ -2711,17 +2711,16 @@ fn validate(body: &NewSource) -> Result<(), Problem> {
             "and localPath must be given together",
         ));
     }
-    if body.kind == "radarr" {
-        if let Some(unknown) = body
+    if body.kind == "radarr"
+        && let Some(unknown) = body
             .resources
             .iter()
             .find(|group| !GROUPS.contains(&group.as_str()))
-        {
-            return Err(Problem::validation(
-                "resources",
-                &format!("`{unknown}` is not an import resource"),
-            ));
-        }
+    {
+        return Err(Problem::validation(
+            "resources",
+            &format!("`{unknown}` is not an import resource"),
+        ));
     }
     if body.kind == "sonarr" && body.resources.iter().any(|group| group == "series") {
         if !body.resources.iter().any(|group| group == "rootFolders") {

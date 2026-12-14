@@ -14049,7 +14049,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "The kind of source: `radarr` or `prowlarr`."
+            "description": "The kind of source: `radarr`, `prowlarr` or `sonarr`."
           },
           "localPath": {
             "type": [
@@ -15236,10 +15236,12 @@
           "tags",
           "collections",
           "movies",
+          "series",
           "indexers",
           "downloadClients",
           "qualityDefinitions",
           "mergedMovies",
+          "mergedShows",
           "notes"
         ],
         "properties": {
@@ -15262,6 +15264,13 @@
             },
             "description": "Titles of movies that already existed and were merged into. Empty when\nthe run created every movie."
           },
+          "mergedShows": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Titles of shows that already existed and were merged into. Empty when\nthe run created every show."
+          },
           "movies": {
             "$ref": "#/components/schemas/Counts"
           },
@@ -15279,6 +15288,9 @@
             "$ref": "#/components/schemas/Counts"
           },
           "rootFolders": {
+            "$ref": "#/components/schemas/Counts"
+          },
+          "series": {
             "$ref": "#/components/schemas/Counts"
           },
           "tags": {
@@ -16982,6 +16994,13 @@
             "type": "string",
             "format": "password",
             "description": "The source's API key. It is not stored."
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The kind of source: `radarr` (the default) or `sonarr`."
           },
           "url": {
             "type": "string"
