@@ -82,7 +82,18 @@ fn failed(error: impl std::fmt::Display) -> Problem {
     Problem::internal()
 }
 
-/// The keys of the signed-in user.
+/// Refuses API-key callers. Listing, creating and revoking own keys need a session.
+fn require_session(caller: &Caller, action: &str) -> Result<(), Problem> {
+    if caller.api_key().is_some() {
+        return Err(Problem::refused(
+            "session_required",
+            &format!("{action} API keys signed in, not with an API key"),
+        ));
+    }
+    Ok(())
+}
+
+/// The keys of the signed-in user. A request made with an API key cannot list them.
 #[utoipa::path(
     get,
     path = "/api/v1/me/api-keys",
@@ -90,12 +101,14 @@ fn failed(error: impl std::fmt::Display) -> Problem {
     responses(
         (status = 200, description = "The keys of the caller", body = Vec<ApiKey>),
         (status = 401, description = "Not signed in", body = Problem),
+        (status = 403, description = "The request used an API key", body = Problem),
     )
 )]
 pub async fn list_own(
     caller: Caller,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<ApiKey>>, Problem> {
+    require_session(&caller, "List")?;
     let keys = db::api_keys::list(&state.db, Some(caller.user_id()))
         .await
         .map_err(failed)?;
@@ -122,12 +135,7 @@ pub async fn create_own(
     ip: ClientIp,
     Json(body): Json<NewApiKey>,
 ) -> Result<(StatusCode, Json<CreatedApiKey>), Problem> {
-    if caller.api_key().is_some() {
-        return Err(Problem::refused(
-            "session_required",
-            "Create API keys signed in, not with an API key",
-        ));
-    }
+    require_session(&caller, "Create")?;
     let name = valid_name(&body.name)?;
     let permissions = parse_permissions(&body.permissions)?;
     // Unlike role content, a key inherits its owner's library scope for each
@@ -195,7 +203,8 @@ async fn revoke(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Revokes a key of the signed-in user. A key of another user is not found.
+/// Revokes a key of the signed-in user. A request made with an API key cannot revoke one.
+/// A key of another user is not found.
 #[utoipa::path(
     delete,
     path = "/api/v1/me/api-keys/{id}",
@@ -204,6 +213,7 @@ async fn revoke(
     responses(
         (status = 204, description = "Revoked"),
         (status = 401, description = "Not signed in", body = Problem),
+        (status = 403, description = "The request used an API key", body = Problem),
         (status = 404, description = "No such key", body = Problem),
     )
 )]
@@ -213,6 +223,7 @@ pub async fn revoke_own(
     ip: ClientIp,
     Path(id): Path<i32>,
 ) -> Result<StatusCode, Problem> {
+    require_session(&caller, "Revoke")?;
     revoke(&state, &caller, &ip, id, Some(caller.user_id())).await
 }
 

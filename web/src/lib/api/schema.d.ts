@@ -945,7 +945,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** The keys of the signed-in user. */
+        /** The keys of the signed-in user. A request made with an API key cannot list them. */
         get: operations["list_own"];
         put?: never;
         /**
@@ -969,7 +969,10 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** Revokes a key of the signed-in user. A key of another user is not found. */
+        /**
+         * Revokes a key of the signed-in user. A request made with an API key cannot revoke one.
+         *     A key of another user is not found.
+         */
         delete: operations["revoke_own"];
         options?: never;
         head?: never;
@@ -7899,6 +7902,15 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            /** @description The request used an API key */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
         };
     };
     create_own: {
@@ -7973,6 +7985,15 @@ export interface operations {
             };
             /** @description Not signed in */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The request used an API key */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -323,9 +323,31 @@ async fn a_bad_revoked_or_disabled_key_is_refused_and_never_falls_back_to_the_co
     );
 
     let path = format!("/api/v1/me/api-keys/{id}");
-    // A key can revoke itself, and then it is gone.
+    // A key cannot revoke any key, itself included. The signed-in owner revokes it.
+    let (status, _, reply) = app
+        .send(Method::DELETE, &path, As::Header(&key), None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    assert_eq!(reply["code"], "session_required");
     assert_eq!(
-        app.status(Method::DELETE, &path, As::Header(&key)).await,
+        app.status(Method::GET, "/api/v1/test/read", As::Header(&key))
+            .await,
+        StatusCode::OK
+    );
+    // Disabling the user ended the old session, so the member signs in again.
+    let sign_in = json!({ "email": "m@example.com", "password": PASSWORD });
+    let (status, cookie, reply) = app
+        .send(
+            Method::POST,
+            "/api/auth/sign-in/email",
+            As::Nobody,
+            Some(sign_in),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let cookie = cookie.unwrap();
+    assert_eq!(
+        app.status(Method::DELETE, &path, As::Cookie(&cookie)).await,
         StatusCode::NO_CONTENT
     );
     assert_eq!(
@@ -338,7 +360,7 @@ async fn a_bad_revoked_or_disabled_key_is_refused_and_never_falls_back_to_the_co
 #[tokio::test]
 async fn a_key_never_holds_the_owner_role_or_creates_keys() {
     let app = App::new().await;
-    let (key, _) = app.key(&app.owner, &["library:read"]).await;
+    let (key, id) = app.key(&app.owner, &["library:read"]).await;
     let (_, _, me) = app
         .send(Method::GET, "/api/v1/me", As::Header(&key), None)
         .await;
@@ -355,6 +377,52 @@ async fn a_key_never_holds_the_owner_role_or_creates_keys() {
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // A key cannot list own keys or revoke any key.
+    let (status, _, reply) = app
+        .send(Method::GET, "/api/v1/me/api-keys", As::Header(&key), None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    assert_eq!(reply["code"], "session_required");
+    let path = format!("/api/v1/me/api-keys/{id}");
+    let (status, _, reply) = app
+        .send(Method::DELETE, &path, As::Header(&key), None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    assert_eq!(reply["code"], "session_required");
+
+    // The other users routes need apikeys:manage, which this key does not hold.
+    assert_eq!(
+        app.status(Method::GET, "/api/v1/api-keys", As::Header(&key))
+            .await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.status(
+            Method::DELETE,
+            &format!("/api/v1/api-keys/{id}"),
+            As::Header(&key)
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+
+    // The refused calls changed nothing. The key still works and the session still lists it.
+    assert_eq!(
+        app.status(Method::GET, "/api/v1/test/read", As::Header(&key))
+            .await,
+        StatusCode::OK
+    );
+    let (status, _, listed) = app
+        .send(
+            Method::GET,
+            "/api/v1/me/api-keys",
+            As::Cookie(&app.owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed.as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]
