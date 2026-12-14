@@ -118,23 +118,56 @@ jobs:
               esac
             done
           done
-      # Scan the pushed digest. A fixable HIGH or CRITICAL stops the
-      # release before signing. The image is already pushed at this point,
-      # so a failed scan still needs a manual cleanup of the bad tags.
-      - name: Scan image
+      # Resolve the per-platform manifest digests inside the index. The
+      # scan and the signatures below address each platform image by its
+      # own digest. The digest equality check above has already shown
+      # that both registries hold this index.
+      - name: Resolve the platform digests
+        id: platform-digests
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          for arch in amd64 arm64; do
+            child=$(docker buildx imagetools inspect "$GHCR_IMAGE@$DIGEST" --format "{{range .Manifest.Manifests}}{{if and (eq .Platform.OS \"linux\") (eq .Platform.Architecture \"$arch\")}}{{.Digest}}{{end}}{{end}}")
+            if ! [[ $child =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::Expected exactly one linux/$arch digest in $GHCR_IMAGE@$DIGEST, found '$child'."
+              exit 1
+            fi
+            echo "linux/$arch: $child"
+            echo "${arch}_digest=$child" >> "$GITHUB_OUTPUT"
+          done
+      # Scan each platform image by its own digest. Scanning the index
+      # digest alone would cover only the scanner's default platform
+      # (linux/amd64), so a fixable HIGH or CRITICAL that only the arm64
+      # variant carries would pass. A failed scan stops the release
+      # before signing. The images are already pushed at this point, so
+      # a failed scan still needs a manual cleanup of the bad tags.
+      - name: Scan amd64 image
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: ${{ env.GHCR_IMAGE }}@${{ steps.build.outputs.digest }}
+          image-ref: ${{ env.GHCR_IMAGE }}@${{ steps.platform-digests.outputs.amd64_digest }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: "true"
+          exit-code: "1"
+      - name: Scan arm64 image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.GHCR_IMAGE }}@${{ steps.platform-digests.outputs.arm64_digest }}
           severity: HIGH,CRITICAL
           ignore-unfixed: "true"
           exit-code: "1"
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       # Keyless signing. The signature for a digest lives in the registry
-      # repository it was signed against, so sign both registries. The
-      # digest is the same in each.
+      # repository it was signed against, so sign both registries. Sign
+      # the index digest and each platform image digest in both: a
+      # runtime pulls one platform image out of the index, so the
+      # platform images need signatures of their own, not only the index
+      # that lists them.
       - name: Sign image
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
+          AMD64_DIGEST: ${{ steps.platform-digests.outputs.amd64_digest }}
+          ARM64_DIGEST: ${{ steps.platform-digests.outputs.arm64_digest }}
         run: |
-          cosign sign --yes "$GHCR_IMAGE@$DIGEST"
-          cosign sign --yes "$DOCKERHUB_IMAGE@$DIGEST"
+          cosign sign --yes "$GHCR_IMAGE@$DIGEST" "$GHCR_IMAGE@$AMD64_DIGEST" "$GHCR_IMAGE@$ARM64_DIGEST"
+          cosign sign --yes "$DOCKERHUB_IMAGE@$DIGEST" "$DOCKERHUB_IMAGE@$AMD64_DIGEST" "$DOCKERHUB_IMAGE@$ARM64_DIGEST"
