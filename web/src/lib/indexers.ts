@@ -34,7 +34,7 @@ export interface Draft {
   /** Torznab category ids for shows. Empty: TV search uses `categories`. */
   tvCategories: string;
   priority: string;
-  /** Floor on the back-off wait, in seconds. */
+  /** Minimum seconds between requests to this indexer (and floor on the back-off wait). */
   minimumDelaySeconds: string;
   enabled: boolean;
 }
@@ -76,9 +76,10 @@ export function draftProblem(draft: Draft, editing: boolean): string {
   if (!Number.isInteger(priority) || priority < 1 || priority > 50) {
     return 'Priority is a whole number from 1 to 50.';
   }
-  const minimumDelay = Number(draft.minimumDelaySeconds);
+  const minimumDelayText = String(draft.minimumDelaySeconds ?? '').trim();
+  const minimumDelay = Number(minimumDelayText);
   if (
-    draft.minimumDelaySeconds.trim() === '' ||
+    minimumDelayText === '' ||
     !Number.isInteger(minimumDelay) ||
     minimumDelay < 0 ||
     minimumDelay > 86400

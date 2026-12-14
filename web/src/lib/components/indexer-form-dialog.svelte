@@ -62,7 +62,7 @@
 		},
 		onError: (error) => {
 			const applied = applyError(error, {
-				fields: ['name', 'kind', 'url', 'apiKey', 'categories', 'tvCategories', 'priority']
+				fields: ['name', 'kind', 'url', 'apiKey', 'categories', 'tvCategories', 'priority', 'minimumDelaySeconds']
 			});
 			fieldErrors = applied.fields;
 			failure = applied.formError;
@@ -199,8 +199,10 @@
 						required
 						bind:value={draft.minimumDelaySeconds}
 					/>
+					<FieldError message={fieldErrors.minimumDelaySeconds} />
 					<p class="text-xs text-muted-foreground">
-						Floor on the wait after a failure. 0 to 86400; 0 uses the computed back-off.
+						Seconds between requests to this indexer, 0 to 86400. Also floors the wait after a
+						failure; 0 adds no delay.
 					</p>
 				</div>
 			</div>

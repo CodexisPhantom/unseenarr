@@ -127,6 +127,11 @@ describe('draftProblem', () => {
       expect(draftProblem({ ...draft, minimumDelaySeconds }, true)).not.toBe('');
     }
     expect(draftProblem({ ...draft, minimumDelaySeconds: '86400' }, true)).toBe('');
+    // A number input binding hands the draft a number (or null when empty).
+    expect(draftProblem({ ...draft, minimumDelaySeconds: 0 as unknown as string }, true)).toBe('');
+    expect(
+      draftProblem({ ...draft, minimumDelaySeconds: null as unknown as string }, true)
+    ).not.toBe('');
   });
 });
 

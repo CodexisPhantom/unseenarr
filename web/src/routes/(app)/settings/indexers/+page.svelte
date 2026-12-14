@@ -112,7 +112,9 @@
 							{#if indexer.backoffUntil && new Date(indexer.backoffUntil).getTime() > Date.now()}
 								<Badge variant="secondary" class="ms-2">
 									Backed off after {indexer.consecutiveFailures}
-									{indexer.consecutiveFailures === 1 ? 'failure' : 'failures'}
+									{indexer.consecutiveFailures === 1 ? 'failure' : 'failures'} until {new Date(
+										indexer.backoffUntil
+									).toLocaleString()}
 								</Badge>
 							{/if}
 							{#if indexer.apiKeyMustBeReentered}
