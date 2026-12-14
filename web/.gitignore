@@ -24,3 +24,7 @@ vite.config.ts.timestamp-*
 
 # Vitest
 /coverage
+
+# Playwright
+/test-results/
+/playwright-report/

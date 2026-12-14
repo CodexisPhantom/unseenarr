@@ -10,9 +10,9 @@ use arr_compat::radarr::RADARR_VERSION;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
-use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
+use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, PaginatorTrait, Set};
 use db::entities::{
-    collections, movie_files, movie_profiles, movie_tags, movies, quality_profiles,
+    collections, media_requests, movie_files, movie_profiles, movie_tags, movies, quality_profiles,
     role_permissions, roles, root_folders, tags, user_role_libraries, user_roles,
 };
 use serde_json::{Value, json};
@@ -1075,6 +1075,13 @@ async fn write_lib(permissions: &[&str]) -> (WriteLib, MockServer) {
     )
 }
 
+async fn media_request_count(app: &App) -> u64 {
+    media_requests::Entity::find()
+        .count(&app.state.db)
+        .await
+        .unwrap()
+}
+
 fn seerr_add_body(lib: &WriteLib, monitored: bool, search: bool) -> Value {
     json!({
         "tmdbId": 603,
@@ -1348,6 +1355,70 @@ async fn post_movie_rejects_bad_input_and_wrong_keys() {
         .await;
     assert_eq!(unauth.status, StatusCode::UNAUTHORIZED, "{unauth:?}");
     assert_eq!(unauth.body, json!({ "error": "Unauthorized" }));
+}
+
+// Pin for issue #398 (ADR 0013). Seerr approves in Seerr and then posts the
+// movie. The compat add must stay a direct add under `library:add` and must
+// never create a native request row, or Seerr gets a request where it
+// expects a movie resource.
+#[tokio::test]
+async fn post_movie_with_library_add_adds_the_movie_and_creates_no_native_request() {
+    let (lib, _server) = write_lib(&["library:add"]).await;
+    assert_eq!(media_request_count(&lib.app).await, 0);
+
+    let created = lib
+        .app
+        .send(post_json(
+            "/radarr/api/v3/movie",
+            &lib.key,
+            seerr_add_body(&lib, true, false),
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["tmdbId"], 603);
+    assert!(created.body["id"].as_i64().is_some_and(|id| id > 0));
+
+    let stored = db::movies::find_movie_by_tmdb_id(&lib.app.state.db, 603)
+        .await
+        .unwrap();
+    assert!(stored.is_some(), "the compat add must store the movie");
+    assert_eq!(
+        media_request_count(&lib.app).await,
+        0,
+        "a compat add must not create a native request"
+    );
+}
+
+// The other half of the pin. A key that may create native requests but may
+// not add to the library gets 403 from the compat add. The compat API never
+// turns such a call into a native request either.
+#[tokio::test]
+async fn post_movie_with_requests_create_only_is_forbidden_and_creates_nothing() {
+    let (lib, _server) = write_lib(&["requests:create"]).await;
+
+    let forbidden = lib
+        .app
+        .send(post_json(
+            "/radarr/api/v3/movie",
+            &lib.key,
+            seerr_add_body(&lib, true, false),
+        ))
+        .await;
+    assert_eq!(forbidden.status, StatusCode::FORBIDDEN, "{forbidden:?}");
+    assert_eq!(forbidden.body["requiredPermission"], "library:add");
+
+    let stored = db::movies::find_movie_by_tmdb_id(&lib.app.state.db, 603)
+        .await
+        .unwrap();
+    assert!(
+        stored.is_none(),
+        "a forbidden compat add must not store a movie"
+    );
+    assert_eq!(
+        media_request_count(&lib.app).await,
+        0,
+        "a forbidden compat add must not create a native request"
+    );
 }
 
 #[tokio::test]
@@ -1978,6 +2049,7 @@ async fn compat_movie_writes_respect_library_scope() {
                 imdb_id: None,
                 title: "Scoped B".to_owned(),
                 original_title: None,
+                original_language: None,
                 sort_title: "scoped b".to_owned(),
                 year: 2024,
                 overview: None,

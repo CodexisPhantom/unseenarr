@@ -30,6 +30,7 @@ fn release(title: &str, size_mb: u64, seeders: Option<u32>) -> Release {
         peers: None,
         published: None,
         categories: Vec::new(),
+        indexer_flags: Vec::new(),
     }
 }
 
@@ -50,6 +51,7 @@ fn nzb(title: &str, size_mb: u64, age_hours: Option<i64>) -> NzbRelease {
         poster: None,
         group: None,
         password_protected: None,
+        indexer_flags: Vec::new(),
     }
 }
 
@@ -428,6 +430,44 @@ fn each_rejection_reason() {
             FRENCH,
             5000,
             |f| f.profile.language = "original".into(),
+            &[],
+            vec![R::Language],
+        ),
+        (
+            "tagged in the movie original language, profile original",
+            FRENCH,
+            5000,
+            |f| {
+                f.profile.language = "original".into();
+                f.original_language = Some("fr");
+            },
+            &[],
+            vec![],
+        ),
+        (
+            "untagged counts as a non-English original language",
+            GOOD,
+            5000,
+            |f| {
+                f.profile.language = "original".into();
+                f.original_language = Some("fr");
+            },
+            &[],
+            vec![],
+        ),
+        (
+            "tagged greek satisfies a greek profile",
+            "The.Matrix.1999.GREEK.1080p.BluRay.x264-A",
+            5000,
+            |f| f.profile.language = "el".into(),
+            &[],
+            vec![],
+        ),
+        (
+            "tagged greek does not satisfy a french profile",
+            "The.Matrix.1999.GREEK.1080p.BluRay.x264-A",
+            5000,
+            |f| f.profile.language = "fr".into(),
             &[],
             vec![R::Language],
         ),
@@ -1456,6 +1496,67 @@ fn title_format(name: &str, pattern: &str, score: i32) -> ScoredFormat {
     }
 }
 
+fn flag_format(name: &str, kind: MediaKind, value: i32, score: i32) -> ScoredFormat {
+    ScoredFormat {
+        format: CustomFormat {
+            include_custom_format_when_renaming: false,
+            name: name.to_owned(),
+            kind,
+            specifications: vec![Specification {
+                name: name.to_owned(),
+                implementation: "IndexerFlagSpecification".to_owned(),
+                negate: false,
+                required: true,
+                fields: vec![Field {
+                    name: "value".to_owned(),
+                    value: serde_json::Value::from(value),
+                }],
+            }],
+        },
+        score,
+    }
+}
+
+#[test]
+fn an_indexer_flag_format_scores_only_flagged_releases() {
+    // TRaSH's FreeLeech format asks for flag 1 and scores it 100 here, so
+    // the flag alone decides the minimum format score.
+    let mut fixture = Fixture::new();
+    fixture.profile.min_format_score = 100;
+    fixture.custom_formats = vec![
+        flag_format("FreeLeech", MediaKind::Movie, 1, 100),
+        flag_format("Scene", MediaKind::Movie, 128, 50),
+    ];
+    let ctx = fixture.ctx();
+    fn candidate<'a>(release: ReleaseRef<'a>) -> Candidate<'a> {
+        Candidate {
+            release,
+            indexer_priority: 25,
+            indexer_tags: &[],
+            indexer_retention_days: None,
+        }
+    }
+
+    let mut flagged = release(GOOD, 5000, Some(10));
+    flagged.indexer_flags = vec![1];
+    let decision = evaluate(&ctx, candidate((&flagged).into()));
+    assert_eq!(decision.custom_format_score(), 100);
+    assert_eq!(decision.matched_formats(), [("FreeLeech".to_owned(), 100)]);
+    assert!(decision.accepted(), "{:?}", decision.rejections);
+
+    let plain = release(GOOD, 5000, Some(10));
+    let decision = evaluate(&ctx, candidate((&plain).into()));
+    assert_eq!(decision.custom_format_score(), 0);
+    assert!(decision.matched_formats().is_empty());
+    assert_eq!(decision.rejections, vec![R::MinFormatScore]);
+
+    let mut scene = nzb(GOOD, 5000, Some(10));
+    scene.indexer_flags = vec![128];
+    let decision = evaluate(&ctx, candidate((&scene).into()));
+    assert_eq!(decision.custom_format_score(), 50);
+    assert_eq!(decision.matched_formats(), [("Scene".to_owned(), 50)]);
+}
+
 #[test]
 fn higher_custom_format_score_wins_for_same_quality_but_not_over_higher_quality() {
     let mut fixture = Fixture::new();
@@ -2275,6 +2376,25 @@ fn a_tv_release_scores_its_show_custom_formats() {
     assert_eq!(d.custom_format_score(), 10);
     assert_eq!(d.matched_formats(), [("GRP".to_owned(), 10)]);
     let d = fixture.decide("Example.Show.S01E02.1080p.WEBDL.x264-OTH", 3000);
+    assert_eq!(d.custom_format_score(), 0);
+    assert!(d.matched_formats().is_empty());
+}
+
+#[test]
+fn a_tv_release_scores_a_flagged_show_format() {
+    let mut fixture = TvFixture::new();
+    fixture.custom_formats = vec![flag_format("Internal", MediaKind::Show, 32, 25)];
+    let title = "Example.Show.S01E02.1080p.WEBDL.x264-GRP";
+    let mut flagged = release(title, 3000, Some(10));
+    flagged.indexer_flags = vec![32];
+    let d = fixture.decide_release(
+        ReleaseRef::Torrent(Box::leak(Box::new(flagged))),
+        TvTarget::Episode(2),
+    );
+    assert!(d.accepted(), "{:?}", d.rejections);
+    assert_eq!(d.custom_format_score(), 25);
+    assert_eq!(d.matched_formats(), [("Internal".to_owned(), 25)]);
+    let d = fixture.decide(title, 3000);
     assert_eq!(d.custom_format_score(), 0);
     assert!(d.matched_formats().is_empty());
 }

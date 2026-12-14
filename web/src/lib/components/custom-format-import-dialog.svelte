@@ -2,16 +2,23 @@
 	import UploadIcon from '@lucide/svelte/icons/upload';
 	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import FieldError from '#lib/components/field-error.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Dialog from '#lib/components/ui/dialog/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
 	import { Textarea } from '#lib/components/ui/textarea/index.js';
-	import { problemMessage, type RadarrCustomFormat } from '#lib/custom-formats.js';
+	import { type RadarrCustomFormat } from '#lib/custom-formats.js';
+	import { applyError, problemError } from '#lib/problem-errors.js';
 
 	let { open = $bindable(false) }: { open: boolean } = $props();
 
 	let jsonText = $derived(open ? '' : '');
 	let failure = $derived(open ? '' : '');
+	let fieldErrors = $state<Record<string, string>>({});
+
+	$effect(() => {
+		if (open) fieldErrors = {};
+	});
 
 	const queryClient = useQueryClient();
 
@@ -21,6 +28,7 @@
 		if (!file) return;
 		jsonText = await file.text();
 		failure = '';
+		fieldErrors = {};
 		input.value = '';
 	}
 
@@ -38,14 +46,16 @@
 			const { error } = await api.POST('/api/v1/custom-formats/import', {
 				body: parsed as RadarrCustomFormat | RadarrCustomFormat[]
 			});
-			if (error) throw new Error(problemMessage(error));
+			if (error) throw problemError(error);
 		},
 		onSuccess: async () => {
 			await queryClient.invalidateQueries({ queryKey: ['custom-formats'] });
 			open = false;
 		},
 		onError: (error) => {
-			failure = error.message;
+			const applied = applyError(error, { fields: ['body'], prefixes: { 'items[': 'body' } });
+			fieldErrors = applied.fields;
+			failure = applied.formError;
 		}
 	}));
 </script>
@@ -90,6 +100,7 @@
 					placeholder={'{"name": "x265", "includeCustomFormatWhenRenaming": false, "specifications": [...]}'}
 					bind:value={jsonText}
 				/>
+				<FieldError message={fieldErrors.body} />
 			</div>
 
 			{#if failure}

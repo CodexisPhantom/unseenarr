@@ -362,6 +362,22 @@ fn language_and_flag_tags() {
     );
     assert!(parsed.three_d && parsed.hardcoded_subs);
 
+    // The wider tag list covers the rest of Radarr's languages.
+    for (tag, language) in [
+        ("GREEK", Language::Greek),
+        ("TURKISH", Language::Turkish),
+        ("UKRAINIAN", Language::Ukrainian),
+        ("ARABIC", Language::Arabic),
+        ("HEBREW", Language::Hebrew),
+        ("CZECH", Language::Czech),
+        ("VIETNAMESE", Language::Vietnamese),
+        ("INDONESIAN", Language::Indonesian),
+        ("IRISH", Language::Irish),
+    ] {
+        let parsed = parse(&format!("Some.Movie.2020.{tag}.1080p.BluRay.x264-GROUP"));
+        assert_eq!(parsed.languages, [language], "{tag}");
+    }
+
     // A language word in the title is not a tag.
     let parsed = parse("The.French.Dispatch.2021.1080p.BluRay.x264-GROUP");
     assert_eq!(parsed.title, "The French Dispatch");
@@ -519,25 +535,70 @@ fn every_language_has_a_unique_code() {
     let all = [
         (Language::English, "en"),
         (Language::French, "fr"),
-        (Language::German, "de"),
         (Language::Spanish, "es"),
+        (Language::German, "de"),
         (Language::Italian, "it"),
+        (Language::Danish, "da"),
         (Language::Dutch, "nl"),
-        (Language::Portuguese, "pt"),
-        (Language::Russian, "ru"),
         (Language::Japanese, "ja"),
-        (Language::Korean, "ko"),
+        (Language::Icelandic, "is"),
         (Language::Chinese, "zh"),
+        (Language::Russian, "ru"),
+        (Language::Polish, "pl"),
+        (Language::Vietnamese, "vi"),
         (Language::Swedish, "sv"),
         (Language::Norwegian, "no"),
-        (Language::Danish, "da"),
         (Language::Finnish, "fi"),
-        (Language::Polish, "pl"),
+        (Language::Turkish, "tr"),
+        (Language::Portuguese, "pt"),
+        (Language::Greek, "el"),
+        (Language::Korean, "ko"),
+        (Language::Hungarian, "hu"),
+        (Language::Hebrew, "he"),
+        (Language::Lithuanian, "lt"),
+        (Language::Czech, "cs"),
         (Language::Hindi, "hi"),
+        (Language::Romanian, "ro"),
+        (Language::Thai, "th"),
+        (Language::Bulgarian, "bg"),
+        (Language::Arabic, "ar"),
+        (Language::Ukrainian, "uk"),
+        (Language::Persian, "fa"),
+        (Language::Bengali, "bn"),
+        (Language::Slovak, "sk"),
+        (Language::Latvian, "lv"),
+        (Language::Catalan, "ca"),
+        (Language::Croatian, "hr"),
+        (Language::Serbian, "sr"),
+        (Language::Bosnian, "bs"),
+        (Language::Estonian, "et"),
+        (Language::Tamil, "ta"),
+        (Language::Indonesian, "id"),
+        (Language::Telugu, "te"),
+        (Language::Macedonian, "mk"),
+        (Language::Slovenian, "sl"),
+        (Language::Malayalam, "ml"),
+        (Language::Kannada, "kn"),
+        (Language::Albanian, "sq"),
+        (Language::Afrikaans, "af"),
+        (Language::Marathi, "mr"),
+        (Language::Tagalog, "tl"),
+        (Language::Urdu, "ur"),
+        (Language::Romansh, "rm"),
+        (Language::Mongolian, "mn"),
+        (Language::Georgian, "ka"),
+        (Language::Irish, "ga"),
         (Language::Multi, "multi"),
     ];
     for (lang, expected) in all {
         assert_eq!(lang.code(), expected);
+        if lang != Language::Multi {
+            assert_eq!(Language::from_code(expected), Some(lang), "{expected}");
+        }
+    }
+    assert_eq!(Language::from_code("nb"), Some(Language::Norwegian));
+    for unknown in ["multi", "any", "original", "xyz", "fra", ""] {
+        assert_eq!(Language::from_code(unknown), None, "{unknown}");
     }
     let unique: std::collections::HashSet<_> = all.iter().map(|(lang, _)| lang.code()).collect();
     assert_eq!(unique.len(), all.len(), "two languages share a code");

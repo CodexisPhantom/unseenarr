@@ -722,6 +722,106 @@ async fn deleting_with_files_removes_the_folder_and_only_that_folder() {
 }
 
 #[tokio::test]
+async fn a_movie_from_a_slash_folder_template_imports_and_deletes() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/naming",
+            Some(json!({ "movieFolder": "{Movie Collection}/{Movie Title} ({Release Year})" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let movie = add(&lib).await;
+    assert_eq!(
+        movie["folderName"],
+        "The Matrix Collection/The Matrix (1999)"
+    );
+    let folder = lib
+        .dir
+        .path()
+        .join("The Matrix Collection/The Matrix (1999)");
+
+    let source = lib.dir.path().join("The.Matrix.1999.1080p.BluRay.mkv");
+    std::fs::write(&source, b"movie").unwrap();
+    let download = db::downloads::create(
+        &lib.app.state.db,
+        db::downloads::NewDownload {
+            movie_id: movie["id"].as_i64().unwrap() as i32,
+            movie_profile_id: Some(movie["profiles"][0]["id"].as_i64().unwrap() as i32),
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "slash-template".into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 5,
+            state: "completed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::downloads::set_content_path(&lib.app.state.db, download.id, &source.to_string_lossy())
+        .await
+        .unwrap();
+    let summary = api::importer::run_pending(&lib.app.state).await;
+    assert_eq!((summary.imported, summary.failed), (1, 0));
+    let imported = folder.join("The.Matrix.1999.1080p.BluRay.mkv");
+    assert!(imported.exists(), "imported file at {}", imported.display());
+
+    let (status, files) = lib
+        .app
+        .owner(
+            Method::GET,
+            &format!("{MOVIES}/{}/files", movie["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{files}");
+    let file_id = files.as_array().unwrap()[0]["id"].as_i64().unwrap();
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{MOVIES}/{}/files/{file_id}", movie["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(!imported.exists());
+    assert!(folder.exists(), "the leaf folder stays after a file delete");
+
+    // A new file on disk, as another import would place it, so the movie
+    // delete with files has a folder to discard.
+    with_file(&lib, &movie, "second.mkv", false).await;
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{MOVIES}/{}?deleteFiles=true", movie["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(!folder.exists(), "the leaf folder is discarded");
+    assert!(
+        folder.parent().unwrap().exists(),
+        "the collection folder stays"
+    );
+    assert!(lib.dir.path().exists(), "the root folder stays");
+    let (status, _) = lib
+        .app
+        .owner(Method::GET, &format!("{MOVIES}/{}", movie["id"]), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn deleting_with_files_works_when_the_folder_is_already_gone() {
     let server = MockServer::start().await;
     tmdb_movie(&server).await;

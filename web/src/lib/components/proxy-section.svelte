@@ -1,12 +1,14 @@
 <script lang="ts">
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import FieldError from '#lib/components/field-error.svelte';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
 	import { Switch } from '#lib/components/ui/switch/index.js';
 	import { changes, draftOf, summary, type Draft } from '#lib/proxy.js';
+	import { applyError, problemError } from '#lib/problem-errors.js';
 	import { session } from '#lib/session.svelte.js';
 
 	const manage = $derived(session.can('settings:manage'));
@@ -22,6 +24,7 @@
 
 	let draft = $state<Draft>({ url: '', bypassLocal: true });
 	let failure = $state('');
+	let fieldErrors = $state<Record<string, string>>({});
 	let result = $state('');
 
 	// Fill the form once the settings arrive, and again after each save.
@@ -33,22 +36,30 @@
 	const dirty = $derived(Object.keys(body).length > 0);
 
 	const queryClient = useQueryClient();
+
+	function showError(error: Error) {
+		const applied = applyError(error, { fields: ['url'] });
+		fieldErrors = applied.fields;
+		failure = applied.formError;
+	}
+
 	const save = createMutation(() => ({
 		mutationFn: async (patch: { url?: string; bypassLocal?: boolean }) => {
 			const { error } = await api.PUT('/api/v1/settings/proxy', { body: patch });
-			if (error) throw new Error(error.detail ?? error.title);
+			if (error) throw problemError(error);
 		},
 		onSuccess: () => {
 			failure = '';
+			fieldErrors = {};
 			result = '';
 		},
-		onError: (error) => (failure = error.message),
+		onError: showError,
 		onSettled: () => queryClient.invalidateQueries({ queryKey: ['proxy-settings'] })
 	}));
 	const test = createMutation(() => ({
 		mutationFn: async () => {
 			const { data, error } = await api.POST('/api/v1/settings/proxy/test', { body: {} });
-			if (!data) throw new Error(error?.detail ?? error?.title ?? 'The test failed.');
+			if (!data) throw problemError(error, 'The test failed.');
 			return data;
 		},
 		onSuccess: (data) => {
@@ -57,7 +68,7 @@
 		},
 		onError: (error) => {
 			result = '';
-			failure = error.message;
+			showError(error);
 		}
 	}));
 </script>
@@ -95,6 +106,7 @@
 					disabled={!manage || current.overridden.includes('url')}
 					bind:value={draft.url}
 				/>
+				<FieldError message={fieldErrors.url} />
 				{#if note}
 					<p class="text-xs text-muted-foreground">
 						Set: <code>{note}</code>. Leave the field empty to keep it.

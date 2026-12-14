@@ -2,6 +2,7 @@
 	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
 	import PermissionPicker from '#lib/components/permission-picker.svelte';
+	import { applyError, problemError } from '#lib/problem-errors.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
@@ -124,8 +125,7 @@
 	}
 
 	type Problem = components['schemas']['Problem'];
-	const saveError = (problem: Problem) =>
-		new Error(problem.detail ?? problem.title, { cause: problem });
+	const saveError = (problem: Problem) => problemError(problem);
 
 	const save = createMutation(() => ({
 		mutationFn: async () => {
@@ -161,9 +161,11 @@
 		},
 		onError: (error) => {
 			// An error that names a field shows next to it; the rest shows above the buttons.
-			const problem = (error.cause as Problem | undefined) ?? null;
-			fieldErrors = Object.fromEntries((problem?.errors ?? []).map((e) => [e.field, e.message]));
-			failure = problem?.errors?.length ? '' : error.message;
+			const applied = applyError(error, {
+				fields: ['name', 'email', 'password', 'roleIds', 'roleAssignments', 'permissions']
+			});
+			fieldErrors = applied.fields;
+			failure = applied.formError;
 		}
 	}));
 </script>

@@ -1,11 +1,14 @@
 <script lang="ts">
 	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
+	import { z } from 'zod';
 	import { api } from '#lib/api/client.js';
+	import FieldError from '#lib/components/field-error.svelte';
 	import PermissionPicker from '#lib/components/permission-picker.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Dialog from '#lib/components/ui/dialog/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
+	import { applyError, fieldErrorsFromIssues, problemError } from '#lib/problem-errors.js';
 	import type { Permission } from '#lib/session.svelte.js';
 
 	let {
@@ -16,6 +19,7 @@
 	let name = $state('');
 	let selected = $state<Permission[]>([]);
 	let failure = $state('');
+	let fieldErrors = $state<Record<string, string>>({});
 	/** The new key. It is in the create response only. */
 	let created = $state('');
 	let copied = $state(false);
@@ -27,8 +31,15 @@
 		name = '';
 		selected = [];
 		failure = '';
+		fieldErrors = {};
 		created = '';
 		copied = false;
+	});
+
+	// The server checks the same name rule (`valid_name` in the API).
+	const schema = z.object({
+		name: z.string().trim().min(1, 'Enter a name').max(64, 'Use at most 64 characters'),
+		permissions: z.array(z.string())
 	});
 
 	const save = createMutation(() => ({
@@ -36,15 +47,26 @@
 			const { data, error } = await api.POST('/api/v1/me/api-keys', {
 				body: { name, permissions: selected }
 			});
-			if (!data) throw new Error(error?.detail ?? error?.title ?? 'The key was not created.');
+			if (!data) throw problemError(error, 'The key was not created.');
 			return data;
 		},
 		onSuccess: async (data) => {
 			created = data.key;
 			await queryClient.invalidateQueries({ queryKey: ['api-keys'] });
 		},
-		onError: (error) => (failure = error.message)
+		onError: (error) => {
+			const applied = applyError(error, { fields: ['name', 'permissions'] });
+			fieldErrors = applied.fields;
+			failure = applied.formError;
+		}
 	}));
+
+	function create() {
+		const checked = schema.safeParse({ name, permissions: selected });
+		fieldErrors = checked.success ? {} : fieldErrorsFromIssues(checked.error.issues);
+		failure = '';
+		if (checked.success) save.mutate();
+	}
 
 	async function copy() {
 		try {
@@ -91,7 +113,7 @@
 				class="grid gap-4"
 				onsubmit={(event) => {
 					event.preventDefault();
-					save.mutate();
+					create();
 				}}
 			>
 				<div class="grid gap-2">
@@ -103,10 +125,12 @@
 						placeholder="Seerr"
 						bind:value={name}
 					/>
+					<FieldError message={fieldErrors.name} />
 				</div>
 				<fieldset class="grid gap-3">
 					<legend class="mb-1 text-sm font-medium">Permissions</legend>
 					<PermissionPicker {catalog} bind:selected />
+					<FieldError message={fieldErrors.permissions} />
 				</fieldset>
 				{#if failure}
 					<p role="alert" class="text-sm text-destructive">{failure}</p>

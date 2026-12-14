@@ -59,8 +59,11 @@ the preferred size lies between them.
 - `cutoff`: the quality at which upgrades stop.
 - `upgradeAllowed`: whether a better release replaces an existing file.
 - `language`: `any`, `original`, or one language, as in Radarr. Default
-  `any`. Finer language preferences are expressed with language conditions
-  in custom formats, which is how the TRaSH guides do it.
+  `any`. Validation accepts only the ISO 639-1 codes Radarr lists, plus
+  `nb` for Norwegian. A code outside that list could never be satisfied
+  by a tagged release. Finer language preferences are expressed with
+  language conditions in custom formats, which is how the TRaSH guides
+  do it.
 - Custom format scores: one score per custom format, default 0.
 - `minFormatScore`: releases with a lower total score are rejected.
 - `cutoffFormatScore`: upgrades for score stop when the file reaches it.
@@ -98,6 +101,12 @@ guide map form (`{"value": 1080}`), and serialize in the list form.
   guide data uses look-ahead and look-behind. A pattern matches
   case-insensitively and unanchored; an empty pattern matches nothing, and a
   pattern that does not compile does not match and does not panic.
+- The flags of a release come from its indexer response
+  ([08-integrations.md](08-integrations.md)). A release whose indexer sends
+  no flag attributes carries no flags. Unseenarr has no per-indexer flag
+  setting, so a flag is never attributed to a release that its indexer did
+  not flag. The custom format test endpoint is the exception: it takes
+  caller supplied flags.
 - Validation rejects a condition whose type is not in the list for the kind
   of the format (the 422 field names the specification index), because the
   matcher would silently never match it, negated or not. A release type
@@ -230,9 +239,13 @@ same quality and score. Choices the doc left open:
   A bracket group may contain spaces, dots, underscores and hyphens
   (`[YTS.MX]`, `[My Group]`); a bracket tag is no group.
 - A release with no language tag counts as the original language of the
-  movie. A `MULTI` release satisfies any language. A profile language code
-  without a matching release tag in the parser cannot be satisfied by a
-  tagged release.
+  movie. A `MULTI` release satisfies any language.
+- A movie stores its original language (`movies.original_language`, from
+  TMDB at add and refresh time, migration m0037). Rows added before the
+  migration hold null until a refresh fills the column, and scoring then
+  gives an untagged release the benefit of the doubt. The parser reads
+  the English name tag of every language Radarr lists, so every code
+  profile validation accepts can be satisfied by a tagged release.
 - A quality without size limits, a release without a size and a movie without
   a runtime skip the size check.
 - `search.minimum_seeders` (default 1 in [10-configuration.md](10-configuration.md),

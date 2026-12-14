@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import FieldError from '#lib/components/field-error.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
 	import * as Dialog from '#lib/components/ui/dialog/index.js';
@@ -22,6 +23,7 @@
 		type NotificationEvent,
 		type NotificationTarget
 	} from '#lib/notifications.js';
+	import { applyError, problemError } from '#lib/problem-errors.js';
 
 	let {
 		open = $bindable(false),
@@ -30,6 +32,7 @@
 
 	let draft = $state<Draft>(draftOf(null));
 	let failure = $state('');
+	let fieldErrors = $state<Record<string, string>>({});
 
 	const queryClient = useQueryClient();
 
@@ -38,6 +41,7 @@
 		if (!open) return;
 		draft = draftOf(target);
 		failure = '';
+		fieldErrors = {};
 	});
 
 	const problem = $derived(draftProblem(draft, target !== null));
@@ -59,13 +63,17 @@
 						// `draftProblem` guarantees a URL for a new target.
 						body: createRequestBody(draft)
 					});
-			if (error) throw new Error(error.detail ?? error.title);
+			if (error) throw problemError(error);
 		},
 		onSuccess: async () => {
 			await queryClient.invalidateQueries({ queryKey: ['notifications'] });
 			open = false;
 		},
-		onError: (error) => (failure = error.message)
+		onError: (error) => {
+			const applied = applyError(error, { fields: ['name', 'kind', 'url', 'events'] });
+			fieldErrors = applied.fields;
+			failure = applied.formError;
+		}
 	}));
 </script>
 
@@ -88,6 +96,7 @@
 				<div class="grid gap-2">
 					<Label for="notification-name">Name</Label>
 					<Input id="notification-name" required maxlength={64} bind:value={draft.name} />
+					<FieldError message={fieldErrors.name} />
 				</div>
 				<div class="grid gap-2">
 					<Label for="notification-kind">Type</Label>
@@ -111,6 +120,7 @@
 							</Select.Content>
 						</Select.Root>
 					{/if}
+					<FieldError message={fieldErrors.kind} />
 					{#if draft.kind === 'radarr_webhook' || draft.kind === 'sonarr_webhook'}
 						<p class="text-xs text-muted-foreground sm:col-span-2">
 							Arr-format targets only receive Grabbed and Imported events.
@@ -129,6 +139,7 @@
 					class="font-mono"
 					bind:value={draft.url}
 				/>
+				<FieldError message={fieldErrors.url} />
 				{#if target?.hasUrl}
 					<p class="text-xs text-muted-foreground">
 						The stored URL is unchanged. Type a new URL to replace it.
@@ -152,6 +163,7 @@
 						</span>
 					</Label>
 				{/each}
+				<FieldError message={fieldErrors.events} />
 			</div>
 			<div class="flex items-center justify-between gap-4">
 				<Label for="notification-enabled">Enabled</Label>

@@ -177,6 +177,7 @@ impl App {
                     imdb_id: None,
                     title: title.into(),
                     original_title: None,
+                    original_language: None,
                     sort_title: title.to_lowercase(),
                     year: 2024,
                     overview: None,

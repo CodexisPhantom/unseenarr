@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import FieldError from '#lib/components/field-error.svelte';
 	import {
 		movieBulkBody,
 		movieEditHasChanges,
@@ -12,6 +13,7 @@
 	import { Label } from '#lib/components/ui/label/index.js';
 	import * as Select from '#lib/components/ui/select/index.js';
 	import { availabilityNames } from '#lib/library.js';
+	import { applyError, problemError } from '#lib/problem-errors.js';
 
 	type Tag = { id: number; label: string };
 	type Choice = { id: number; name: string };
@@ -37,6 +39,7 @@
 	let addTagIds = $state<number[]>([]);
 	let removeTagIds = $state<number[]>([]);
 	let failure = $state('');
+	let fieldErrors = $state<Record<string, string>>({});
 
 	// Start from no changes each time the dialog opens.
 	$effect(() => {
@@ -47,6 +50,7 @@
 		addTagIds = [];
 		removeTagIds = [];
 		failure = '';
+		fieldErrors = {};
 	});
 
 	const edit = $derived<BulkMovieEdit>({
@@ -64,14 +68,20 @@
 			const { error } = await api.POST('/api/v1/movies/bulk-edit', {
 				body: movieBulkBody(ids, edit)
 			});
-			if (error) throw new Error(error.detail ?? error.title);
+			if (error) throw problemError(error);
 		},
 		onSuccess: async () => {
 			await queryClient.invalidateQueries({ queryKey: ['movies'] });
 			onsaved?.();
 			open = false;
 		},
-		onError: (error) => (failure = error.message)
+		onError: (error) => {
+			const applied = applyError(error, {
+				fields: ['monitored', 'minimumAvailability', 'qualityProfileId', 'addTags', 'removeTags']
+			});
+			fieldErrors = applied.fields;
+			failure = applied.formError;
+		}
 	}));
 
 	function toggle(list: number[], id: number, on: boolean): number[] {
@@ -111,6 +121,7 @@
 						<Select.Item value="false" label="Not monitored" />
 					</Select.Content>
 				</Select.Root>
+				<FieldError message={fieldErrors.monitored} />
 			</div>
 			<div class="grid gap-2">
 				<Label for="bulk-movie-availability">Minimum availability</Label>
@@ -127,6 +138,7 @@
 						{/each}
 					</Select.Content>
 				</Select.Root>
+				<FieldError message={fieldErrors.minimumAvailability} />
 			</div>
 			{#if profiles.length > 0}
 				<div class="grid gap-2">
@@ -145,6 +157,7 @@
 							{/each}
 						</Select.Content>
 					</Select.Root>
+					<FieldError message={fieldErrors.qualityProfileId} />
 					<p class="text-xs text-muted-foreground">
 						A profile a movie does not have yet is attached and made primary.
 					</p>
@@ -162,6 +175,7 @@
 							{tag.label}
 						</Label>
 					{/each}
+					<FieldError message={fieldErrors.addTags} />
 				</fieldset>
 				<fieldset class="grid gap-2">
 					<legend class="mb-1 text-sm font-medium">Remove tags</legend>
@@ -175,6 +189,7 @@
 							{tag.label}
 						</Label>
 					{/each}
+					<FieldError message={fieldErrors.removeTags} />
 				</fieldset>
 			{/if}
 			{#if failure}

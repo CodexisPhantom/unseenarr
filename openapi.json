@@ -3693,7 +3693,7 @@
         "tags": [
           "api-keys"
         ],
-        "summary": "The keys of the signed-in user.",
+        "summary": "The keys of the signed-in user. A request made with an API key cannot list them.",
         "operationId": "list_own",
         "responses": {
           "200": {
@@ -3711,6 +3711,16 @@
           },
           "401": {
             "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The request used an API key",
             "content": {
               "application/json": {
                 "schema": {
@@ -3788,7 +3798,7 @@
         "tags": [
           "api-keys"
         ],
-        "summary": "Revokes a key of the signed-in user. A key of another user is not found.",
+        "summary": "Revokes a key of the signed-in user. A request made with an API key cannot revoke one.\nA key of another user is not found.",
         "operationId": "revoke_own",
         "parameters": [
           {
@@ -3808,6 +3818,16 @@
           },
           "401": {
             "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The request used an API key",
             "content": {
               "application/json": {
                 "schema": {
@@ -5261,8 +5281,8 @@
             }
           }
         },
-        "x-permission": "authenticated",
-        "x-owner-only": true
+        "x-owner-only": true,
+        "x-permission": "authenticated"
       }
     },
     "/api/v1/permissions": {
@@ -8183,7 +8203,7 @@
         "tags": [
           "shows"
         ],
-        "summary": "Adds a show by TMDB id or TVDB id (at least one is required; when both\nare given the TMDB path is used). Both ids are stored when the provider\nthat answered knows them. Unseenarr fetches the metadata and names the\nshow folder `{Show Title} ({Year})`.",
+        "summary": "Adds a show by TMDB id or TVDB id (at least one is required; when both\nare given the TMDB path is used). Both ids are stored when the provider\nthat answered knows them. Unseenarr fetches the metadata and names the\nshow folder with the show folder naming template (the Sonarr default\n`{Series Title}`).",
         "operationId": "create_show",
         "requestBody": {
           "content": {
@@ -10529,7 +10549,8 @@
           "trashId",
           "name",
           "action",
-          "scoreChanges"
+          "scoreChanges",
+          "sizeChanges"
         ],
         "properties": {
           "action": {
@@ -10559,6 +10580,13 @@
             },
             "description": "Every score this change sets that differs from the current one."
           },
+          "sizeChanges": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SizeChange"
+            },
+            "description": "Every quality size this change sets that differs from the current\none (only on quality-size changes)."
+          },
           "trashId": {
             "type": "string"
           }
@@ -10571,6 +10599,10 @@
           "trashId"
         ],
         "properties": {
+          "force": {
+            "type": "boolean",
+            "description": "Overwrite local edits instead of skipping a `changed_locally` item\nwith the guide version. Only an explicit apply sets this; the sync\nre-apply never does, so a sync still never overwrites local edits."
+          },
           "keepInSync": {
             "type": "boolean"
           },
@@ -13259,9 +13291,27 @@
         "type": "object",
         "required": [
           "movieFolderExample",
-          "movieFileExample"
+          "movieFileExample",
+          "showFolderExample",
+          "seasonFolderExample",
+          "specialsFolderExample",
+          "episodeStandardExample",
+          "episodeDailyExample",
+          "episodeAnimeExample"
         ],
         "properties": {
+          "episodeAnimeExample": {
+            "type": "string",
+            "description": "The file name of the example anime episode, without the extension."
+          },
+          "episodeDailyExample": {
+            "type": "string",
+            "description": "The file name of the example daily episode, without the extension."
+          },
+          "episodeStandardExample": {
+            "type": "string",
+            "description": "The file name of the example standard episode, without the extension."
+          },
           "movieFileExample": {
             "type": "string",
             "description": "The file name of the example movie, without the extension."
@@ -13269,6 +13319,18 @@
           "movieFolderExample": {
             "type": "string",
             "description": "The folder of Radarr's example movie, `The Movie: Title` (2010)."
+          },
+          "seasonFolderExample": {
+            "type": "string",
+            "description": "The season 1 folder of the example show."
+          },
+          "showFolderExample": {
+            "type": "string",
+            "description": "The folder of the example show, `The Series: Title` (2024)."
+          },
+          "specialsFolderExample": {
+            "type": "string",
+            "description": "The specials folder of the example show."
           }
         }
       },
@@ -13283,6 +13345,24 @@
             ],
             "description": "`delete`, `dash`, `spaceDash`, `spaceDashSpace` or `smart`."
           },
+          "episodeAnime": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "episodeDaily": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "episodeStandard": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "movieFile": {
             "type": [
               "string",
@@ -13295,9 +13375,34 @@
               "null"
             ]
           },
+          "multiEpisodeStyle": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`extend`, `duplicate`, `repeat`, `scene`, `range` or\n`prefixed_range`."
+          },
           "replaceIllegalCharacters": {
             "type": [
               "boolean",
+              "null"
+            ]
+          },
+          "seasonFolder": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "showFolder": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "specialsFolder": {
+            "type": [
+              "string",
               "null"
             ]
           }
@@ -13309,6 +13414,14 @@
           "movieFolder",
           "movieFile",
           "renameMovies",
+          "showFolder",
+          "seasonFolder",
+          "specialsFolder",
+          "episodeStandard",
+          "episodeDaily",
+          "episodeAnime",
+          "multiEpisodeStyle",
+          "renameEpisodes",
           "replaceIllegalCharacters",
           "colonReplacement",
           "overridden"
@@ -13318,6 +13431,18 @@
             "type": "string",
             "description": "How a colon is written: `delete`, `dash`, `spaceDash`,\n`spaceDashSpace` or `smart`."
           },
+          "episodeAnime": {
+            "type": "string",
+            "description": "Template of an anime episode file name, without the extension."
+          },
+          "episodeDaily": {
+            "type": "string",
+            "description": "Template of a daily episode file name, without the extension."
+          },
+          "episodeStandard": {
+            "type": "string",
+            "description": "Template of a standard episode file name, without the extension."
+          },
           "movieFile": {
             "type": "string",
             "description": "Template of the movie file name, without the extension."
@@ -13326,12 +13451,20 @@
             "type": "string",
             "description": "Template of the movie folder, for example\n`{Movie Title} ({Release Year})`."
           },
+          "multiEpisodeStyle": {
+            "type": "string",
+            "description": "How a file covering several episodes writes their numbers:\n`extend`, `duplicate`, `repeat`, `scene`, `range` or\n`prefixed_range` (the default)."
+          },
           "overridden": {
             "type": "array",
             "items": {
               "type": "string"
             },
             "description": "Fields set by an environment variable (`UNSEENARR_SETTING_...`). They are\nread-only: a change is refused with 409 `setting_overridden`."
+          },
+          "renameEpisodes": {
+            "type": "boolean",
+            "description": "Off: an imported episode file keeps its original name."
           },
           "renameMovies": {
             "type": "boolean",
@@ -13340,6 +13473,18 @@
           "replaceIllegalCharacters": {
             "type": "boolean",
             "description": "Off: illegal characters are removed instead of replaced."
+          },
+          "seasonFolder": {
+            "type": "string",
+            "description": "Template of a season folder, for example `Season {season}`."
+          },
+          "showFolder": {
+            "type": "string",
+            "description": "Template of the show folder. The Sonarr default is `{Series Title}`."
+          },
+          "specialsFolder": {
+            "type": "string",
+            "description": "Template of the specials folder (season 0)."
           }
         }
       },
@@ -13354,6 +13499,24 @@
             ],
             "description": "`delete`, `dash`, `spaceDash`, `spaceDashSpace` or `smart`."
           },
+          "episodeAnime": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "episodeDaily": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "episodeStandard": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "movieFile": {
             "type": [
               "string",
@@ -13366,6 +13529,19 @@
               "null"
             ]
           },
+          "multiEpisodeStyle": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`extend`, `duplicate`, `repeat`, `scene`, `range` or\n`prefixed_range`."
+          },
+          "renameEpisodes": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "renameMovies": {
             "type": [
               "boolean",
@@ -13375,6 +13551,24 @@
           "replaceIllegalCharacters": {
             "type": [
               "boolean",
+              "null"
+            ]
+          },
+          "seasonFolder": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "showFolder": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "specialsFolder": {
+            "type": [
+              "string",
               "null"
             ]
           }
@@ -13792,6 +13986,10 @@
           "rootFolderId": {
             "type": "integer",
             "format": "int32"
+          },
+          "seasonFolder": {
+            "type": "boolean",
+            "description": "Episode files sit in season folders. Default `true`."
           },
           "tags": {
             "type": "array",
@@ -15725,6 +15923,7 @@
           "seriesType",
           "rootFolderId",
           "folderName",
+          "seasonFolder",
           "monitored",
           "monitorNewItems",
           "tags",
@@ -15804,6 +16003,10 @@
               "null"
             ],
             "format": "int32"
+          },
+          "seasonFolder": {
+            "type": "boolean",
+            "description": "Whether episode files sit in season folders. Off puts them in the\nshow folder itself."
           },
           "seasons": {
             "type": "array",
@@ -15989,6 +16192,12 @@
             },
             "description": "Tag ids removed from every show's tag set. An id in both lists is\nremoved."
           },
+          "seasonFolder": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "seasons": {
             "type": [
               "array",
@@ -16114,6 +16323,12 @@
             ],
             "format": "int32",
             "description": "Makes this profile attachment (`profiles[].id`) the primary one."
+          },
+          "seasonFolder": {
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "tags": {
             "type": [
@@ -16309,6 +16524,61 @@
             "items": {
               "$ref": "#/components/schemas/Subtitle"
             }
+          }
+        }
+      },
+      "SizeChange": {
+        "type": "object",
+        "description": "One quality size a quality-size change sets.",
+        "required": [
+          "qualityId",
+          "name",
+          "oldMin",
+          "newMin"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "newMax": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "newMin": {
+            "type": "number",
+            "format": "double"
+          },
+          "newPreferred": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "oldMax": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "oldMin": {
+            "type": "number",
+            "format": "double"
+          },
+          "oldPreferred": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "qualityId": {
+            "type": "integer",
+            "format": "int32"
           }
         }
       },

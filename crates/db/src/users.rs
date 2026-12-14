@@ -73,6 +73,23 @@ pub async fn disabled_ids(db: &DatabaseConnection) -> Result<BTreeSet<String>, D
     rows.iter().map(|row| row.try_get("", "id")).collect()
 }
 
+/// Whether one user is disabled. The session extractor checks this on every
+/// request, so a session that survived the flag being set still stops here.
+/// A user with no row reports false, as the role and grant queries do.
+pub async fn is_disabled(db: &DatabaseConnection, id: &str) -> Result<bool, DbErr> {
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            r#"SELECT disabled FROM "user" WHERE id = ?"#,
+            [id.into()],
+        ))
+        .await?;
+    Ok(match row {
+        Some(row) => row.try_get::<bool>("", "disabled")?,
+        None => false,
+    })
+}
+
 pub async fn set_disabled(
     db: &impl ConnectionTrait,
     id: &str,

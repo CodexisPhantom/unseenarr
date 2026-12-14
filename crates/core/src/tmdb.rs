@@ -139,6 +139,8 @@ struct RawMovie {
     #[serde(default)]
     original_title: String,
     #[serde(default)]
+    original_language: Option<String>,
+    #[serde(default)]
     overview: Option<String>,
     #[serde(default)]
     release_date: Option<String>,
@@ -152,6 +154,8 @@ impl From<RawMovie> for MovieSummary {
             tmdb_id: raw.id,
             title: raw.title,
             original_title: raw.original_title,
+            // TMDB sends "" for an unknown language.
+            original_language: raw.original_language.filter(|code| !code.is_empty()),
             overview: raw.overview.unwrap_or_default(),
             // TMDB sends "" for an unknown date.
             release_date: raw.release_date.filter(|date| !date.is_empty()),
@@ -674,6 +678,7 @@ mod tests {
         assert_eq!(found.len(), 3);
         assert_eq!(found[0].tmdb_id, 603);
         assert_eq!(found[0].title, "The Matrix");
+        assert_eq!(found[0].original_language.as_deref(), Some("en"));
         assert_eq!(found[0].year(), Some(1999));
         assert_eq!(
             found[0].poster_path.as_deref(),
@@ -700,6 +705,7 @@ mod tests {
 
         let details = client(&server).details(603).await.unwrap();
         assert_eq!(details.summary.tmdb_id, 603);
+        assert_eq!(details.summary.original_language.as_deref(), Some("en"));
         assert_eq!(details.imdb_id.as_deref(), Some("tt0133093"));
         assert_eq!(details.runtime_minutes, Some(136));
         assert_eq!(details.status, "Released");

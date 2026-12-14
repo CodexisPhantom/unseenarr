@@ -16,10 +16,10 @@ use arr_compat::sonarr::dto::{
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
-use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
+use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, PaginatorTrait, Set};
 use db::entities::{
-    episode_file_episodes, episode_files, episodes, role_permissions, roles, seasons, shows,
-    user_role_libraries, user_roles,
+    episode_file_episodes, episode_files, episodes, media_requests, role_permissions, roles,
+    seasons, shows, user_role_libraries, user_roles,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -2247,7 +2247,7 @@ async fn post_series_adds_show_from_tvdb_and_rejects_duplicate_and_bad_input() {
     assert_eq!(show.title, "Test Show");
     assert!(show.monitored);
     assert_eq!(show.root_folder_path, root_path);
-    assert_eq!(show.folder, "Test Show (2020)");
+    assert_eq!(show.folder, "Test Show");
     // The request profile id names a show quality profile, so it is the
     // show's primary profile.
     assert_eq!(show.quality_profile_id, profile);
@@ -2338,8 +2338,143 @@ async fn post_series_adds_show_from_tvdb_and_rejects_duplicate_and_bad_input() {
     assert_eq!(reply.body[0]["propertyName"], "tvdbId");
 }
 
+/// A seeded library for the compat series add tests: TMDB mock, root
+/// folder on a temp dir, one show profile, and a key with the given
+/// permissions.
+struct SeriesWriteLib {
+    app: App,
+    key: String,
+    root_path: String,
+    profile: i32,
+    _dir: TempDir,
+}
+
+async fn series_write_lib(permissions: &[&str]) -> (SeriesWriteLib, MockServer) {
+    let server = MockServer::start().await;
+    mount_tmdb_show(&server).await;
+    let app = App::with_tmdb_url(server.uri()).await;
+    app.configure_tmdb_key().await;
+    let tv_dir = tempfile::tempdir().unwrap();
+    let root_path = tv_dir.path().to_string_lossy().into_owned();
+    db::root_folders::create(&app.state.db, root_path.clone())
+        .await
+        .unwrap();
+    let profile = db::profiles::list_for_kind(&app.state.db, "show")
+        .await
+        .unwrap()
+        .first()
+        .expect("seeded profile")
+        .id;
+    let key = app.create_key(&app.owner, permissions).await;
+    (
+        SeriesWriteLib {
+            app,
+            key,
+            root_path,
+            profile,
+            _dir: tv_dir,
+        },
+        server,
+    )
+}
+
+fn seerr_series_add_body(lib: &SeriesWriteLib) -> Value {
+    json!({
+        "tvdbId": 2001,
+        "title": "Test Show",
+        "qualityProfileId": lib.profile,
+        "languageProfileId": 1,
+        "seasons": [{ "seasonNumber": 1, "monitored": true }],
+        "tags": [],
+        "seasonFolder": true,
+        "monitored": true,
+        "monitorNewItems": "all",
+        "rootFolderPath": lib.root_path,
+        "seriesType": "standard",
+        "addOptions": { "ignoreEpisodesWithFiles": true, "searchForMissingEpisodes": false },
+    })
+}
+
+async fn media_request_count(app: &App) -> u64 {
+    media_requests::Entity::find()
+        .count(&app.state.db)
+        .await
+        .unwrap()
+}
+
+// Pin for issue #398 (ADR 0013), the Sonarr half. Seerr approves in Seerr
+// and then posts the series. The compat add must stay a direct add under
+// `library:add` and must never create a native request row, or Seerr gets a
+// request where it expects a series resource.
 #[tokio::test]
-async fn put_series_applies_monitored_and_seasons_and_ignores_the_rest() {
+async fn post_series_with_library_add_adds_the_show_and_creates_no_native_request() {
+    let (lib, _server) = series_write_lib(&["library:add"]).await;
+    assert_eq!(media_request_count(&lib.app).await, 0);
+
+    let created = lib
+        .app
+        .send(json_req(
+            Method::POST,
+            "/sonarr/api/v3/series",
+            &lib.key,
+            seerr_series_add_body(&lib),
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["tvdbId"], 2001);
+    assert!(created.body["id"].as_i64().is_some_and(|id| id > 0));
+
+    let stored = db::shows::find_by_tvdb_id(&lib.app.state.db, 2001)
+        .await
+        .unwrap();
+    assert!(stored.is_some(), "the compat add must store the show");
+    assert_eq!(
+        media_request_count(&lib.app).await,
+        0,
+        "a compat add must not create a native request"
+    );
+}
+
+// The other half of the pin. A key that may create native requests but may
+// not add to the library gets 403 from the compat add. The compat API never
+// turns such a call into a native request either.
+#[tokio::test]
+async fn post_series_with_requests_create_only_is_forbidden_and_creates_nothing() {
+    let (lib, _server) = series_write_lib(&["requests:create"]).await;
+
+    let forbidden = lib
+        .app
+        .send(json_req(
+            Method::POST,
+            "/sonarr/api/v3/series",
+            &lib.key,
+            seerr_series_add_body(&lib),
+        ))
+        .await;
+    assert_eq!(
+        forbidden.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        forbidden.body
+    );
+    assert_eq!(forbidden.body["requiredPermission"], "library:add");
+
+    let stored = db::shows::find_by_tvdb_id(&lib.app.state.db, 2001)
+        .await
+        .unwrap();
+    assert!(
+        stored.is_none(),
+        "a forbidden compat add must not store a show"
+    );
+    assert_eq!(
+        media_request_count(&lib.app).await,
+        0,
+        "a forbidden compat add must not create a native request"
+    );
+}
+
+#[tokio::test]
+async fn put_series_applies_monitored_seasons_and_season_folder() {
     let app = App::new().await;
     let key = app
         .create_key(&app.owner, &["library:edit", "library:read"])
@@ -2355,9 +2490,8 @@ async fn put_series_applies_monitored_and_seasons_and_ignores_the_rest() {
     add_episode(&app, show_id, 1, 1, "2008-01-20T02:00:00Z").await;
     add_episode(&app, show_id, 2, 1, "2009-03-08T02:00:00Z").await;
 
-    // Seerr-shaped whole-resource body: only monitored, tags and seasons
-    // change on its side; profile, series type and season folder are sent
-    // along and ignored here.
+    // Seerr-shaped whole-resource body: monitored, seasons and the season
+    // folder change; profile and series type are sent along and ignored.
     let updated = app
         .send(json_req(
             Method::PUT,
@@ -2393,12 +2527,13 @@ async fn put_series_applies_monitored_and_seasons_and_ignores_the_rest() {
         show.series_type,
         arr_compat::sonarr::dto::SeriesTypes::Standard
     );
-    assert!(show.season_folder);
+    assert!(!show.season_folder);
     let stored = db::shows::find(&app.state.db, show_id)
         .await
         .unwrap()
         .unwrap();
     assert!(!stored.monitored);
+    assert!(!stored.season_folder);
     assert_eq!(stored.monitor_new_items, "none");
     let episodes = db::shows::episodes_of(&app.state.db, show_id)
         .await

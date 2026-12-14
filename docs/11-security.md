@@ -28,6 +28,10 @@ Handled by Better Auth RS (ADR 0006). Required settings:
 - Cookie: `HttpOnly`, `SameSite=Lax`, `Secure` when `UNSEENARR_BASE_URL` is https. The session cookie uses `Path=/` so it is sent under any sub-path.
 - Session lifetime 30 days, sliding. Configurable.
 - Sessions of a disabled user are deleted at once.
+- Every `/api/v1` request also reads the disabled flag from the database.
+  A session that still exists after the flag is set gets 401, the same
+  answer as a missing session. An open SSE stream ends at its next
+  revocation check after the flag is set.
 - Permissions are loaded per request, never stored in the session.
 
 Measured on the spike server (library defaults, http base URL, 2026-11-16):
@@ -291,8 +295,11 @@ proxy".
 - Set `UNSEENARR_BASE_URL` to the public https URL. It drives secure
   cookies and the CSRF origin check. The server refuses to start when the
   value is set and is not an absolute `http` or `https` URL with a host.
-- `UNSEENARR_TRUSTED_PROXIES` is not read yet, so the audit log and the
-  per-IP login rate limit see the proxy's address, not the client's.
+- `UNSEENARR_TRUSTED_PROXIES` lists trusted proxies as comma-separated
+  CIDRs. When the peer is in the list, the audit log and the per-IP login
+  rate limit use the rightmost untrusted entry of `X-Forwarded-For`. When
+  the peer is not in the list, they record the peer address. See
+  [10-configuration.md](10-configuration.md).
 - The proxy must not buffer `/api/v1/events` (SSE).
 - Use a subdomain. Sub-path hosting (`/unseenarr`) works through the base
   URL path; the proxy must then forward the full prefix without stripping

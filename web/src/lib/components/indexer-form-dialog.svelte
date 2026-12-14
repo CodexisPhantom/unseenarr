@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import FieldError from '#lib/components/field-error.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Dialog from '#lib/components/ui/dialog/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
@@ -19,6 +20,7 @@
 		type Draft,
 		type Indexer
 	} from '#lib/indexers.js';
+	import { applyError, problemError } from '#lib/problem-errors.js';
 
 	let {
 		open = $bindable(false),
@@ -27,6 +29,7 @@
 
 	let draft = $state<Draft>(draftOf(null));
 	let failure = $state('');
+	let fieldErrors = $state<Record<string, string>>({});
 
 	const queryClient = useQueryClient();
 
@@ -35,6 +38,7 @@
 		if (!open) return;
 		draft = draftOf(indexer);
 		failure = '';
+		fieldErrors = {};
 	});
 
 	const problem = $derived(draftProblem(draft, indexer !== null));
@@ -50,13 +54,19 @@
 						// `draftProblem` guarantees a key for a new indexer.
 						body: createRequestBody(draft)
 					});
-			if (error) throw new Error(error.detail ?? error.title);
+			if (error) throw problemError(error);
 		},
 		onSuccess: async () => {
 			await queryClient.invalidateQueries({ queryKey: ['indexers'] });
 			open = false;
 		},
-		onError: (error) => (failure = error.message)
+		onError: (error) => {
+			const applied = applyError(error, {
+				fields: ['name', 'kind', 'url', 'apiKey', 'categories', 'tvCategories', 'priority']
+			});
+			fieldErrors = applied.fields;
+			failure = applied.formError;
+		}
 	}));
 </script>
 
@@ -80,6 +90,7 @@
 				<div class="grid gap-2">
 					<Label for="indexer-name">Name</Label>
 					<Input id="indexer-name" required maxlength={64} bind:value={draft.name} />
+					<FieldError message={fieldErrors.name} />
 				</div>
 				<div class="grid gap-2">
 					<Label for="indexer-kind">Kind</Label>
@@ -103,6 +114,7 @@
 							</Select.Content>
 						</Select.Root>
 					{/if}
+					<FieldError message={fieldErrors.kind} />
 				</div>
 			</div>
 			<div class="grid gap-2">
@@ -114,6 +126,7 @@
 					placeholder={indexerUrlPlaceholder(draft.kind)}
 					bind:value={draft.url}
 				/>
+				<FieldError message={fieldErrors.url} />
 			</div>
 			<div class="grid gap-2">
 				<Label for="indexer-api-key">API key</Label>
@@ -126,6 +139,7 @@
 					class="font-mono"
 					bind:value={draft.apiKey}
 				/>
+				<FieldError message={fieldErrors.apiKey} />
 				{#if indexer?.hasApiKey}
 					<p class="text-xs text-muted-foreground">
 						The stored key is unchanged. Type a new key to replace it.
@@ -144,6 +158,7 @@
 						class="font-mono"
 						bind:value={draft.categories}
 					/>
+					<FieldError message={fieldErrors.categories} />
 					<p class="text-xs text-muted-foreground">
 						{indexerKindLabel(draft.kind)} ids. 2000 is movies.
 					</p>
@@ -156,6 +171,7 @@
 						class="font-mono"
 						bind:value={draft.tvCategories}
 					/>
+					<FieldError message={fieldErrors.tvCategories} />
 					<p class="text-xs text-muted-foreground">
 						{indexerKindLabel(draft.kind)} ids for shows. Empty uses the categories above.
 					</p>
@@ -170,6 +186,7 @@
 						required
 						bind:value={draft.priority}
 					/>
+					<FieldError message={fieldErrors.priority} />
 					<p class="text-xs text-muted-foreground">1 to 50. The lower number wins a tie.</p>
 				</div>
 			</div>

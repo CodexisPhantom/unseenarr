@@ -63,6 +63,7 @@ fn movie_view() -> MovieView {
         imdb_id: Some("tt0133093".to_owned()),
         title: "The Matrix".to_owned(),
         original_title: Some("The Matrix".to_owned()),
+        original_language: Some("en".to_owned()),
         sort_title: "matrix".to_owned(),
         year: 1999,
         overview: Some("A computer hacker learns the truth.".to_owned()),

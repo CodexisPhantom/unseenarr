@@ -1343,6 +1343,8 @@ fn metadata(movie: &MovieResource) -> Metadata {
         imdb_id: non_empty(&movie.imdb_id),
         title: movie.title.clone(),
         original_title: non_empty(&movie.original_title),
+        original_language: map::language_code(&movie.original_language)
+            .filter(|code| code != profile::LANGUAGE_ANY && code != profile::LANGUAGE_ORIGINAL),
         sort_title: unseenarr_core::naming::sort_title(&movie.title),
         year: movie.year,
         overview: non_empty(&movie.overview),

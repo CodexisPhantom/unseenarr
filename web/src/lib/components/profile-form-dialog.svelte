@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import FieldError from '#lib/components/field-error.svelte';
 	import ProfileItems from '#lib/components/profile-items.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Dialog from '#lib/components/ui/dialog/index.js';
@@ -25,6 +26,7 @@
 		type ProfileItem,
 		type QualityProfile
 	} from '#lib/profiles.js';
+	import { applyError, problemError } from '#lib/problem-errors.js';
 
 	let {
 		open = $bindable(false),
@@ -39,6 +41,7 @@
 	let draft = $state<Draft>(draftOf(null));
 	let formatFilter = $state('');
 	let failure = $state('');
+	let fieldErrors = $state<Record<string, string>>({});
 
 	const queryClient = useQueryClient();
 
@@ -48,6 +51,7 @@
 		draft = draftOf(profile, availableFormats);
 		formatFilter = '';
 		failure = '';
+		fieldErrors = {};
 	});
 
 	const languageChoice = $derived(
@@ -130,13 +134,30 @@
 						body
 					})
 				: await api.POST('/api/v1/quality-profiles', { body });
-			if (error) throw new Error(error.detail ?? error.title);
+			if (error) throw problemError(error);
 		},
 		onSuccess: async () => {
 			await queryClient.invalidateQueries({ queryKey: ['quality-profiles'] });
 			open = false;
 		},
-		onError: (error) => (failure = error.message)
+		onError: (error) => {
+			const applied = applyError(error, {
+				fields: [
+					'name',
+					'mediaKind',
+					'protocolPreference',
+					'language',
+					'cutoff',
+					'items',
+					'minFormatScore',
+					'cutoffFormatScore',
+					'minUpgradeFormatScore',
+					'formatScores'
+				]
+			});
+			fieldErrors = applied.fields;
+			failure = applied.formError;
+		}
 	}));
 </script>
 
@@ -159,6 +180,7 @@
 			<div class="grid gap-2">
 				<Label for="profile-name">Name</Label>
 				<Input id="profile-name" required maxlength={64} bind:value={draft.name} />
+				<FieldError message={fieldErrors.name} />
 			</div>
 			<div class="grid gap-2">
 				<Label for="profile-kind">For</Label>
@@ -176,6 +198,7 @@
 						<Select.Item value="show" label="TV shows" />
 					</Select.Content>
 				</Select.Root>
+				<FieldError message={fieldErrors.mediaKind} />
 				{#if profile}
 					<p class="text-xs text-muted-foreground">The kind of an existing profile does not change.</p>
 				{/if}
@@ -203,6 +226,7 @@
 						{/each}
 					</Select.Content>
 				</Select.Root>
+				<FieldError message={fieldErrors.protocolPreference} />
 				<p class="text-xs text-muted-foreground">
 					Which download protocol this profile accepts and prefers. The global setting in Settings
 					applies when this profile uses it.
@@ -228,6 +252,7 @@
 						bind:value={draft.language}
 					/>
 				{/if}
+				<FieldError message={fieldErrors.language} />
 				<p class="text-xs text-muted-foreground">
 					Releases in other languages are rejected. A release with no language tag counts as the
 					original language.
@@ -248,6 +273,7 @@
 						{/each}
 					</Select.Content>
 				</Select.Root>
+				<FieldError message={fieldErrors.cutoff} />
 			</div>
 			<fieldset class="grid gap-2">
 				<legend class="mb-1 text-sm font-medium">Qualities, lowest first</legend>
@@ -256,6 +282,7 @@
 					qualities to group them as equal, and rename or split a group in its row.
 				</p>
 				<ProfileItems items={draft.items} cutoff={draft.cutoff} onchange={setItems} />
+				<FieldError message={fieldErrors.items} />
 			</fieldset>
 			<fieldset class="grid gap-3 rounded-md border p-3">
 				<div class="flex items-center justify-between gap-2">
@@ -285,6 +312,7 @@
 								draft.minFormatScore = parseIntegerInput(event.currentTarget.value);
 							}}
 						/>
+						<FieldError message={fieldErrors.minFormatScore} />
 						<p class="text-xs text-muted-foreground">Reject releases below this.</p>
 					</div>
 					<div class="grid gap-1.5">
@@ -298,6 +326,7 @@
 								draft.cutoffFormatScore = parseIntegerInput(event.currentTarget.value);
 							}}
 						/>
+						<FieldError message={fieldErrors.cutoffFormatScore} />
 						<p class="text-xs text-muted-foreground">Stop score upgrades here.</p>
 					</div>
 					<div class="grid gap-1.5">
@@ -312,6 +341,7 @@
 								draft.minUpgradeFormatScore = parseIntegerInput(event.currentTarget.value);
 							}}
 						/>
+						<FieldError message={fieldErrors.minUpgradeFormatScore} />
 						<p class="text-xs text-muted-foreground">Smallest gain to upgrade.</p>
 					</div>
 				</div>
@@ -359,6 +389,7 @@
 						</div>
 					{/if}
 				{/if}
+				<FieldError message={fieldErrors.formatScores} />
 			</fieldset>
 			{#if failure || problem}
 				<p role="alert" class="text-sm text-destructive">{failure || problem}</p>

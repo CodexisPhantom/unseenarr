@@ -86,6 +86,11 @@ pub struct ApplyItem {
     /// `movie` (the default) or `show`.
     #[serde(default)]
     media_kind: Option<String>,
+    /// Overwrite local edits instead of skipping a `changed_locally` item
+    /// with the guide version. Only an explicit apply sets this; the sync
+    /// re-apply never does, so a sync still never overwrites local edits.
+    #[serde(default)]
+    force: bool,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -94,6 +99,20 @@ pub struct ApplyRequest {
     items: Vec<ApplyItem>,
     #[serde(default)]
     dry_run: bool,
+}
+
+/// One quality size a quality-size change sets.
+#[derive(Serialize, Clone, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SizeChange {
+    quality_id: i32,
+    name: String,
+    old_min: f64,
+    old_preferred: Option<f64>,
+    old_max: Option<f64>,
+    new_min: f64,
+    new_preferred: Option<f64>,
+    new_max: Option<f64>,
 }
 
 /// One custom format score a profile change sets.
@@ -122,6 +141,9 @@ pub struct AppliedChange {
     reason: Option<String>,
     /// Every score this change sets that differs from the current one.
     score_changes: Vec<ScoreChange>,
+    /// Every quality size this change sets that differs from the current
+    /// one (only on quality-size changes).
+    size_changes: Vec<SizeChange>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -388,9 +410,16 @@ async fn current_local(
     state: &AppState,
     row: &trash_guide_items::Model,
 ) -> Result<Option<Value>, Problem> {
+    current_local_in(&state.db, row).await
+}
+
+async fn current_local_in(
+    db_conn: &impl ConnectionTrait,
+    row: &trash_guide_items::Model,
+) -> Result<Option<Value>, Problem> {
     match Kind::parse(&row.kind) {
         Some(Kind::CustomFormat) => Ok(db::custom_formats::find_by_trash_id_for_kind(
-            &state.db,
+            db_conn,
             &row.media_kind,
             &row.trash_id,
         )
@@ -399,22 +428,21 @@ async fn current_local(
         .map(|local| cf_snapshot(&local))),
         Some(Kind::QualityProfile) => {
             let Some(local) =
-                db::profiles::find_by_trash_id_for_kind(&state.db, &row.media_kind, &row.trash_id)
+                db::profiles::find_by_trash_id_for_kind(db_conn, &row.media_kind, &row.trash_id)
                     .await
                     .map_err(failed)?
             else {
                 return Ok(None);
             };
             let guide_keys = guide_score_keys(row);
-            let snapshot =
-                local_profile(&state.db, &local, &applied_keys(row, &guide_keys)).await?;
+            let snapshot = local_profile(db_conn, &local, &applied_keys(row, &guide_keys)).await?;
             Ok(Some(json!(snapshot)))
         }
         Some(Kind::QualitySize) => {
             let Ok(guide) = serde_json::from_value::<QualitySize>(row.data.clone()) else {
                 return Ok(None);
             };
-            let defs = db::quality_definitions::list_for_kind(&state.db, &row.media_kind)
+            let defs = db::quality_definitions::list_for_kind(db_conn, &row.media_kind)
                 .await
                 .map_err(failed)?;
             let ids = applied_size_ids(row, &size_ids(&guide, &row.media_kind));
@@ -583,6 +611,9 @@ struct Planned {
     /// The stored item row.
     item_id: i32,
     data_hash: String,
+    /// Local snapshot the plan checked before preparing an update.
+    local_snapshot: Option<Value>,
+    force: bool,
     /// Set for an `unchanged` skip: the item is only marked applied with this
     /// snapshot of the local object.
     unchanged: Option<Value>,
@@ -606,12 +637,19 @@ fn plan(
             action: action.to_owned(),
             reason: reason.map(str::to_owned),
             score_changes,
+            // Only a quality-size plan fills this in (see `plan_quality_size`).
+            size_changes: Vec::new(),
         },
         operation,
         media_kind: row.media_kind.clone(),
         keep_in_sync,
         item_id: row.id,
         data_hash: trash::hash(&row.data),
+        local_snapshot: row
+            .applied_local
+            .clone()
+            .filter(|_| row.applied_at.is_some()),
+        force: false,
         unchanged,
     }
 }
@@ -637,6 +675,7 @@ async fn plan_custom_format(
     state: &AppState,
     row: &trash_guide_items::Model,
     keep: bool,
+    force: bool,
 ) -> Result<Planned, Problem> {
     let Ok(mut guide) = serde_json::from_value::<GuideCustomFormat>(row.data.clone()) else {
         return Ok(skip(row, keep, "invalid_guide_item"));
@@ -674,7 +713,7 @@ async fn plan_custom_format(
         ));
     };
     let current = cf_snapshot(&local);
-    if edited(row, &current) {
+    if !force && edited(row, &current) {
         return Ok(skip(row, keep, "changed_locally"));
     }
     if current == serde_json::to_value(&guide.format).map_err(failed)? {
@@ -720,6 +759,7 @@ async fn plan_profile(
     state: &AppState,
     row: &trash_guide_items::Model,
     keep: bool,
+    force: bool,
     target_profile_id: Option<i32>,
     cf_rows: &CfRows<'_>,
     planned: &mut Vec<Planned>,
@@ -819,7 +859,7 @@ async fn plan_profile(
             let Some(item) = cf_rows.get(&(row.media_kind.clone(), trash_id.clone())) else {
                 continue;
             };
-            planned.push(plan_custom_format(state, item, keep).await?);
+            planned.push(plan_custom_format(state, item, keep, force).await?);
         }
         let creates = planned.iter().any(|p| {
             p.change.kind == trash::CUSTOM_FORMAT
@@ -837,7 +877,7 @@ async fn plan_profile(
     let score_changes = if let Some(local) = &existing {
         if row.applied_at.is_some() {
             let current = local_profile(&state.db, local, &applied_keys(row, &keys)).await?;
-            if edited(row, &json!(current)) {
+            if !force && edited(row, &json!(current)) {
                 planned.push(skip(row, keep, "changed_locally"));
                 return Ok(());
             }
@@ -929,6 +969,7 @@ async fn plan_quality_size(
     state: &AppState,
     row: &trash_guide_items::Model,
     keep: bool,
+    force: bool,
 ) -> Result<Planned, Problem> {
     let Ok(guide) = serde_json::from_value::<QualitySize>(row.data.clone()) else {
         return Ok(skip(row, keep, "invalid_guide_item"));
@@ -938,6 +979,7 @@ async fn plan_quality_size(
         .map_err(failed)?;
     let mut rows = Vec::new();
     let mut wanted = Vec::new();
+    let mut size_changes = Vec::new();
     for entry in &guide.qualities {
         let Some(quality) = quality_by_name(&entry.quality, &row.media_kind) else {
             continue;
@@ -959,6 +1001,21 @@ async fn plan_quality_size(
             preferred: entry.preferred,
             max: entry.max,
         });
+        if def.min_size != entry.min
+            || def.preferred_size != entry.preferred
+            || def.max_size != entry.max
+        {
+            size_changes.push(SizeChange {
+                quality_id: def.quality_id,
+                name: def.title.clone(),
+                old_min: def.min_size,
+                old_preferred: def.preferred_size,
+                old_max: def.max_size,
+                new_min: entry.min,
+                new_preferred: entry.preferred,
+                new_max: entry.max,
+            });
+        }
         rows.push((
             def.quality_id,
             db::quality_definitions::Values {
@@ -973,7 +1030,7 @@ async fn plan_quality_size(
     let ids: Vec<i32> = wanted.iter().map(|row| row.quality_id).collect();
     if row.applied_at.is_some() {
         let applied_ids = applied_size_ids(row, &ids);
-        if edited(row, &local_sizes(&defs, &applied_ids)) {
+        if !force && edited(row, &local_sizes(&defs, &applied_ids)) {
             return Ok(skip(row, keep, "changed_locally"));
         }
     }
@@ -989,7 +1046,8 @@ async fn plan_quality_size(
             Vec::new(),
         ));
     }
-    Ok(plan(
+    size_changes.sort_by_key(|change| change.quality_id);
+    let mut update = plan(
         row,
         keep,
         "update",
@@ -997,7 +1055,9 @@ async fn plan_quality_size(
         Operation::QualitySize { rows },
         None,
         Vec::new(),
-    ))
+    );
+    update.change.size_changes = size_changes;
+    Ok(update)
 }
 
 fn rank(kind: Kind) -> u8 {
@@ -1044,12 +1104,19 @@ async fn plan_items(state: &AppState, items: &[ApplyItem]) -> Result<Vec<Planned
                     && row.media_kind == media_kind
             })
             .ok_or_else(Problem::not_found)?;
-        requested.push((kind, row, item.keep_in_sync, item.target_profile_id));
+        requested.push((
+            kind,
+            row,
+            item.keep_in_sync,
+            item.target_profile_id,
+            item.force,
+        ));
     }
-    requested.sort_by_key(|(kind, _, _, _)| rank(*kind));
+    requested.sort_by_key(|(kind, _, _, _, _)| rank(*kind));
 
     let mut planned: Vec<Planned> = Vec::new();
-    for (kind, row, keep, target_profile_id) in requested {
+    for (kind, row, keep, target_profile_id, force) in requested {
+        let planned_start = planned.len();
         match kind {
             Kind::CustomFormat => {
                 let seen = planned.iter().any(|p| {
@@ -1058,14 +1125,26 @@ async fn plan_items(state: &AppState, items: &[ApplyItem]) -> Result<Vec<Planned
                         && p.media_kind == row.media_kind
                 });
                 if !seen {
-                    planned.push(plan_custom_format(state, row, keep).await?);
+                    planned.push(plan_custom_format(state, row, keep, force).await?);
                 }
             }
             Kind::QualityProfile => {
-                plan_profile(state, row, keep, target_profile_id, &cf_rows, &mut planned).await?
+                plan_profile(
+                    state,
+                    row,
+                    keep,
+                    force,
+                    target_profile_id,
+                    &cf_rows,
+                    &mut planned,
+                )
+                .await?
             }
-            Kind::QualitySize => planned.push(plan_quality_size(state, row, keep).await?),
+            Kind::QualitySize => planned.push(plan_quality_size(state, row, keep, force).await?),
             Kind::CfGroup => planned.push(skip(row, keep, "browse_only")),
+        }
+        for item in &mut planned[planned_start..] {
+            item.force = force;
         }
     }
     Ok(planned)
@@ -1098,26 +1177,49 @@ fn profile_error(error: ProfileError) -> Problem {
     }
 }
 
-async fn execute(state: &AppState, planned: Vec<Planned>) -> Result<(), Problem> {
+async fn execute(state: &AppState, planned: Vec<Planned>) -> Result<Vec<AppliedChange>, Problem> {
     execute_transaction(&state.db, planned).await
 }
 
 async fn execute_transaction(
     db_conn: &db::DatabaseConnection,
     planned: Vec<Planned>,
-) -> Result<(), Problem> {
+) -> Result<Vec<AppliedChange>, Problem> {
     let txn = db_conn.begin().await.map_err(failed)?;
-    execute_in(&txn, planned).await?;
-    txn.commit().await.map_err(failed)
+    let changes = execute_in(&txn, planned).await?;
+    txn.commit().await.map_err(failed)?;
+    Ok(changes)
 }
 
-async fn execute_in(db_conn: &impl ConnectionTrait, planned: Vec<Planned>) -> Result<(), Problem> {
-    for item in planned {
+async fn execute_in(
+    db_conn: &impl ConnectionTrait,
+    planned: Vec<Planned>,
+) -> Result<Vec<AppliedChange>, Problem> {
+    let mut changes = Vec::with_capacity(planned.len());
+    for mut item in planned {
         let media_kind = item.media_kind.clone();
+        if !item.force
+            && let Some(expected) = &item.local_snapshot
+            && let Some(row) = trash_guide_items::Entity::find_by_id(item.item_id)
+                .one(db_conn)
+                .await
+                .map_err(failed)?
+        {
+            let current = current_local_in(db_conn, &row).await?;
+            if current.as_ref() != Some(expected) {
+                item.change.action = "skip".to_owned();
+                item.change.reason = Some("changed_locally".to_owned());
+                changes.push(item.change);
+                continue;
+            }
+        }
         let snapshot = match item.operation {
             Operation::None => match item.unchanged {
                 Some(snapshot) => snapshot,
-                None => continue,
+                None => {
+                    changes.push(item.change);
+                    continue;
+                }
             },
             Operation::CustomFormat { id, values } => {
                 let trash_id = item.change.trash_id.clone();
@@ -1216,14 +1318,108 @@ async fn execute_in(db_conn: &impl ConnectionTrait, planned: Vec<Planned>) -> Re
         )
         .await
         .map_err(failed)?;
+        changes.push(item.change);
     }
-    Ok(())
+    Ok(changes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use db::testing::temp_db;
+
+    #[tokio::test]
+    async fn execution_skips_a_local_edit_made_after_planning() {
+        let (db_conn, _dir) = temp_db().await;
+        let local = db::custom_formats::create(
+            &db_conn,
+            db::custom_formats::Values {
+                name: "Format".to_owned(),
+                media_kind: db::profiles::MOVIE.to_owned(),
+                include_when_renaming: false,
+                specifications: json!([]),
+                trash_id: Some("cf".to_owned()),
+                trash_synced: true,
+            },
+        )
+        .await
+        .unwrap();
+        db::trash_guides::sync(
+            &db_conn,
+            vec![db::trash_guides::Values {
+                kind: Kind::CustomFormat,
+                media_kind: db::profiles::MOVIE.to_owned(),
+                trash_id: "cf".to_owned(),
+                name: "Format".to_owned(),
+                description: None,
+                trash_url: None,
+                data: json!({}),
+                guide_commit: "c".to_owned(),
+            }],
+        )
+        .await
+        .unwrap();
+        let row = db::trash_guides::find(&db_conn, "custom_format", "cf")
+            .await
+            .unwrap()
+            .unwrap();
+        db::trash_guides::mark_applied(
+            &db_conn,
+            row.id,
+            true,
+            &trash::hash(&row.data),
+            cf_snapshot(&local),
+        )
+        .await
+        .unwrap();
+        let row = db::trash_guides::find(&db_conn, "custom_format", "cf")
+            .await
+            .unwrap()
+            .unwrap();
+        let planned = plan(
+            &row,
+            true,
+            "update",
+            None,
+            Operation::CustomFormat {
+                id: Some(local.id),
+                values: db::custom_formats::Values {
+                    name: "Guide version".to_owned(),
+                    media_kind: db::profiles::MOVIE.to_owned(),
+                    include_when_renaming: false,
+                    specifications: json!([]),
+                    trash_id: Some("cf".to_owned()),
+                    trash_synced: true,
+                },
+            },
+            None,
+            Vec::new(),
+        );
+
+        db::custom_formats::update(
+            &db_conn,
+            local.id,
+            db::custom_formats::Values {
+                name: "My edit".to_owned(),
+                media_kind: db::profiles::MOVIE.to_owned(),
+                include_when_renaming: false,
+                specifications: json!([]),
+                trash_id: Some("cf".to_owned()),
+                trash_synced: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        let changes = execute_transaction(&db_conn, vec![planned]).await.unwrap();
+        assert_eq!(changes[0].action, "skip");
+        assert_eq!(changes[0].reason.as_deref(), Some("changed_locally"));
+        let saved = db::custom_formats::find_by_trash_id(&db_conn, "cf")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.name, "My edit");
+    }
 
     #[tokio::test]
     async fn apply_rolls_back_earlier_changes_when_a_later_change_fails() {
@@ -1428,13 +1624,16 @@ pub async fn apply(
         return Err(Problem::validation("items", "must not be empty"));
     }
     let planned = plan_items(&state, &body.items).await?;
-    let changes: Vec<AppliedChange> = planned.iter().map(|p| p.change.clone()).collect();
+    let mut changes: Vec<AppliedChange> = planned.iter().map(|p| p.change.clone()).collect();
     if !body.dry_run {
-        if let Err(problem) = execute(&state, planned).await {
-            let event = Event::new("trash_guide.apply_failed")
-                .data(json!({ "items": body.items, "changes": changes, "code": problem.code }));
-            record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
-            return Err(problem);
+        match execute(&state, planned).await {
+            Ok(executed) => changes = executed,
+            Err(problem) => {
+                let event = Event::new("trash_guide.apply_failed")
+                    .data(json!({ "items": body.items, "changes": changes, "code": problem.code }));
+                record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+                return Err(problem);
+            }
         }
         let event = Event::new("trash_guide.applied")
             .data(json!({ "items": body.items, "changes": changes }));
@@ -1613,15 +1812,17 @@ pub(crate) async fn run_sync(state: &AppState) -> Result<SyncResult, Problem> {
             keep_in_sync: true,
             target_profile_id: None,
             media_kind: Some(row.media_kind.clone()),
+            // A sync never overwrites local edits; only a manual apply may
+            // resolve a `changed_locally` item with `force`.
+            force: false,
         };
         let planned = plan_items(state, std::slice::from_ref(&item)).await?;
         applied.extend(
-            planned
-                .iter()
-                .filter(|p| p.change.action != "skip")
-                .map(|p| p.change.clone()),
+            execute(state, planned)
+                .await?
+                .into_iter()
+                .filter(|change| change.action != "skip"),
         );
-        execute(state, planned).await?;
     }
     Ok(SyncResult {
         commit,

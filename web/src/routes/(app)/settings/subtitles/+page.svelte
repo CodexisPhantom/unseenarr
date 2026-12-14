@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import FieldError from '#lib/components/field-error.svelte';
 	import NoAccess from '#lib/components/no-access.svelte';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
@@ -8,6 +9,7 @@
 	import { Label } from '#lib/components/ui/label/index.js';
 	import * as Select from '#lib/components/ui/select/index.js';
 	import { Switch } from '#lib/components/ui/switch/index.js';
+	import { applyError, problemError } from '#lib/problem-errors.js';
 	import { session } from '#lib/session.svelte.js';
 	import {
 		credentialsRemovalPatch,
@@ -53,6 +55,7 @@
 		password: ''
 	});
 	let failure = $state('');
+	let fieldErrors = $state<Record<string, string>>({});
 	let saved = $state('');
 
 	// Fill the form once the settings arrive, and again after each save.
@@ -72,16 +75,28 @@
 	const save = createMutation(() => ({
 		mutationFn: async (patch: SubtitleSettingsPatch) => {
 			const { data, error } = await api.PUT('/api/v1/settings/subtitles', { body: patch });
-			if (!data) throw new Error(problemMessage(error ?? {}));
+			if (!data) throw problemError(error, 'Subtitle settings could not be saved.');
 			return data;
 		},
 		onSuccess: () => {
 			failure = '';
+			fieldErrors = {};
 			saved = 'Subtitle settings saved.';
 		},
 		onError: (error) => {
 			saved = '';
-			failure = error.message;
+			const applied = applyError(error, {
+				fields: [
+					'defaultProfileId',
+					'minimumScore',
+					'excludeMachineTranslated',
+					'apiKey',
+					'username',
+					'password'
+				]
+			});
+			fieldErrors = applied.fields;
+			failure = applied.formError;
 		},
 		onSettled: () => queryClient.invalidateQueries({ queryKey: ['subtitle-settings'] })
 	}));
@@ -133,6 +148,7 @@
 						{/each}
 					</Select.Content>
 				</Select.Root>
+				<FieldError message={fieldErrors.defaultProfileId} />
 				{#if profiles.isError}
 					<p class="text-xs text-destructive">{profiles.error.message}</p>
 				{/if}
@@ -150,6 +166,7 @@
 					value={draft.minimumScore}
 					oninput={(event) => (draft.minimumScore = parseScore(event.currentTarget.value))}
 				/>
+				<FieldError message={fieldErrors.minimumScore} />
 				<p class="text-xs text-muted-foreground">From 0 to 100.</p>
 			</div>
 			<div class="flex items-center gap-2">
@@ -159,6 +176,7 @@
 					bind:checked={draft.excludeMachineTranslated}
 				/>
 				<Label for="subtitles-exclude-machine">Do not download machine translated subtitles</Label>
+				<FieldError message={fieldErrors.excludeMachineTranslated} />
 			</div>
 
 			<fieldset class="grid gap-4 rounded-md border p-3">
@@ -173,6 +191,7 @@
 						disabled={!manage}
 						bind:value={draft.apiKey}
 					/>
+					<FieldError message={fieldErrors.apiKey} />
 					{#if current.apiKeyMustBeReentered}
 						<p class="text-xs text-destructive">
 							The stored API key cannot be read. Enter it again.
@@ -192,6 +211,7 @@
 						disabled={!manage}
 						bind:value={draft.username}
 					/>
+					<FieldError message={fieldErrors.username} />
 				</div>
 				<div class="grid gap-2">
 					<Label for="subtitles-password">Password</Label>
@@ -202,6 +222,7 @@
 						disabled={!manage}
 						bind:value={draft.password}
 					/>
+					<FieldError message={fieldErrors.password} />
 					{#if current.hasCredentials}
 						<p class="text-xs text-muted-foreground">
 							A username and password are stored. Enter new ones to replace them, or leave the

@@ -65,7 +65,7 @@ RFC 9457 problem details, `Content-Type: application/problem+json`:
 | Status | When |
 |---|---|
 | 400 | Malformed request |
-| 401 | No valid session or API key |
+| 401 | No valid session or API key, or the session user is disabled |
 | 403 | Authenticated, permission missing. Body names the required permission. |
 | 403 | Cookie-authenticated mutation with a foreign `Origin` (`code: "invalid_origin"`, docs/11-security.md) |
 | 404 | Resource does not exist |

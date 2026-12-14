@@ -661,6 +661,9 @@ pub struct NewShow {
     pub metadata_provider: String,
     pub root_folder_id: i32,
     pub folder_name: String,
+    /// Whether episode files sit in season folders (docs/09): the caller's
+    /// choice on an add, the value read from disk on adoption.
+    pub season_folder: bool,
     pub monitored: bool,
     pub monitor_new_items: String,
     /// `all`, `future`, `missing` or `none`: the monitored flags of the
@@ -916,7 +919,7 @@ pub async fn create_with_season_flags(
 ) -> Result<shows::Model, ShowError> {
     check_can_create(db, &new.metadata).await?;
     let txn = db.begin().await?;
-    let (show, _) = insert_show(&txn, new, season_flags, true).await?;
+    let (show, _) = insert_show(&txn, new, season_flags).await?;
     txn.commit().await?;
     Ok(show)
 }
@@ -924,7 +927,7 @@ pub async fn create_with_season_flags(
 /// Adds a show with its existing episode files in one transaction, as
 /// library adoption does: the show row, its seasons and episodes, the
 /// files and their episode links are stored together or not at all.
-/// `season_folder` is the value read from disk (docs/09-filesystem.md).
+/// `new.season_folder` is the value read from disk (docs/09-filesystem.md).
 /// A file that covers an episode the metadata does not list fails the
 /// whole create. With `monitor_option` `missing`, the episodes a file
 /// covers are unmonitored in the same transaction (they are not missing
@@ -932,13 +935,12 @@ pub async fn create_with_season_flags(
 pub async fn create_with_episode_files(
     db: &DatabaseConnection,
     new: NewShow,
-    season_folder: bool,
     files: &[AdoptedEpisodeFile],
 ) -> Result<shows::Model, ShowError> {
     check_can_create(db, &new.metadata).await?;
     let unmonitor_covered = new.monitor_option == "missing";
     let txn = db.begin().await?;
-    let (show, episode_ids) = insert_show(&txn, new, &[], season_folder).await?;
+    let (show, episode_ids) = insert_show(&txn, new, &[]).await?;
     for file in files {
         let stored = episode_files::ActiveModel {
             show_id: Set(show.id),
@@ -1016,7 +1018,6 @@ async fn insert_show<C: ConnectionTrait>(
     db: &C,
     new: NewShow,
     season_flags: &[(i32, bool)],
-    season_folder: bool,
 ) -> Result<(shows::Model, HashMap<(i32, i32), i32>), ShowError> {
     let flag_overrides: HashMap<i32, bool> = season_flags.iter().copied().collect();
     let now = crate::now();
@@ -1044,7 +1045,7 @@ async fn insert_show<C: ConnectionTrait>(
         series_type: Set("standard".into()),
         network: Set(meta.network),
         poster_path: Set(meta.poster_path),
-        season_folder: Set(season_folder),
+        season_folder: Set(new.season_folder),
         root_folder_id: Set(new.root_folder_id),
         folder_name: Set(new.folder_name),
         monitored: Set(new.monitored),
@@ -1226,6 +1227,7 @@ pub async fn remove_profile(
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Patch {
     pub monitored: Option<bool>,
+    pub season_folder: Option<bool>,
     pub monitor_new_items: Option<String>,
     /// Replaces the whole tag set.
     pub tags: Option<Vec<i32>>,
@@ -1275,6 +1277,9 @@ async fn update_with_seasons_in(
     let mut show: shows::ActiveModel = current.into();
     if let Some(monitored) = patch.monitored {
         show.monitored = Set(monitored);
+    }
+    if let Some(season_folder) = patch.season_folder {
+        show.season_folder = Set(season_folder);
     }
     if let Some(monitor_new_items) = &patch.monitor_new_items {
         show.monitor_new_items = Set(monitor_new_items.clone());
@@ -1327,6 +1332,7 @@ async fn make_primary(
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BulkPatch {
     pub monitored: Option<bool>,
+    pub season_folder: Option<bool>,
     pub monitor_new_items: Option<String>,
     /// Replaces the whole tag set when set, as [`Patch::tags`] does.
     pub tags: Option<Vec<i32>>,
@@ -1372,6 +1378,9 @@ pub async fn bulk_update(
         let mut show: shows::ActiveModel = current.into();
         if let Some(monitored) = patch.monitored {
             show.monitored = Set(monitored);
+        }
+        if let Some(season_folder) = patch.season_folder {
+            show.season_folder = Set(season_folder);
         }
         if let Some(monitor_new_items) = &patch.monitor_new_items {
             show.monitor_new_items = Set(monitor_new_items.clone());

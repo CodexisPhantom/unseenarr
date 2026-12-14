@@ -918,6 +918,7 @@ fn a_rendered_name_never_leaves_its_root_folder() {
             rename_movies: true,
             replace_illegal_characters: rng.next().is_multiple_of(2),
             colon_replacement: *rng.pick(&ColonReplacement::ALL),
+            ..NamingConfig::default()
         };
         let folder = config.movie_folder(&facts);
         let name = config.movie_file(&facts, &file);
@@ -980,6 +981,12 @@ fn episode_names_follow_the_sonarr_defaults() {
         episode_titles: titles.iter().map(|t| t.to_string()).collect(),
         air_date: None,
         quality_title: Some("WEBDL-1080p".to_owned()),
+        series_year: 2024,
+        imdb_id: Some("tt1234567".to_owned()),
+        tvdb_id: 456_789,
+        tmdb_id: 123_456,
+        absolute_numbers: episodes.iter().map(|_| None).collect(),
+        file: FileFacts::default(),
     };
     assert_eq!(
         episode_file_name(&config, &facts("standard", &[(1, 2)], &["The Episode"])),
@@ -1022,4 +1029,204 @@ fn season_folders_follow_the_sonarr_defaults() {
     assert_eq!(season_folder_name(&config, true, 0), "Specials");
     assert_eq!(season_folder_name(&config, false, 1), "");
     assert_eq!(season_folder_name(&config, false, 0), "");
+}
+
+fn tv_facts(series_type: &str, episodes: &[(i32, i32)], titles: &[&str]) -> EpisodeFacts {
+    EpisodeFacts {
+        series_title: "Example Show".to_owned(),
+        series_type: series_type.to_owned(),
+        episodes: episodes.to_vec(),
+        episode_titles: titles.iter().map(|t| t.to_string()).collect(),
+        air_date: Some("2024-05-17".to_owned()),
+        quality_title: Some("WEBDL-1080p".to_owned()),
+        series_year: 2024,
+        imdb_id: Some("tt1234567".to_owned()),
+        tvdb_id: 456_789,
+        tmdb_id: 123_456,
+        absolute_numbers: episodes.iter().map(|_| None).collect(),
+        file: FileFacts::default(),
+    }
+}
+
+#[test]
+fn tv_templates_validate_against_the_tv_token_set() {
+    for template in [
+        DEFAULT_SHOW_FOLDER,
+        DEFAULT_SEASON_FOLDER,
+        DEFAULT_SPECIALS_FOLDER,
+        DEFAULT_EPISODE_STANDARD,
+        DEFAULT_EPISODE_DAILY,
+        DEFAULT_EPISODE_ANIME,
+        "{season:00} {episode:000} {absolute:000} {Air-Date} {air date}",
+        "{Series.TitleYear} {Episode CleanTitle} {TvdbId} {Quality Full}",
+    ] {
+        assert_eq!(validate_tv_template(template), Ok(()), "{template}");
+    }
+    // Movie templates still refuse the TV tokens, number formats included.
+    assert_eq!(
+        validate_template("{season:00}"),
+        Err(TemplateError::UnknownToken("{season:00}".to_owned()))
+    );
+    assert_eq!(
+        validate_tv_template("{Movie Title}"),
+        Err(TemplateError::UnknownToken("{Movie Title}".to_owned()))
+    );
+    for template in ["{season:abc}", "{episode:2}", "{absolute:30}"] {
+        assert_eq!(
+            validate_tv_template(template),
+            Err(TemplateError::UnsupportedModifier(template.to_owned())),
+            "{template}"
+        );
+    }
+}
+
+#[test]
+fn multi_episode_styles_match_the_docs_table() {
+    let facts = tv_facts(
+        "standard",
+        &[(1, 1), (1, 2), (1, 3)],
+        &["One", "Two", "Three"],
+    );
+    for (style, numbering) in [
+        (MultiEpisodeStyle::Extend, "S01E01-02-03"),
+        (MultiEpisodeStyle::Duplicate, "S01E01S01E02S01E03"),
+        (MultiEpisodeStyle::Repeat, "S01E01E02E03"),
+        (MultiEpisodeStyle::Scene, "S01E01-E02-E03"),
+        (MultiEpisodeStyle::Range, "S01E01-03"),
+        (MultiEpisodeStyle::PrefixedRange, "S01E01-E03"),
+    ] {
+        let config = NamingConfig {
+            multi_episode_style: style,
+            ..NamingConfig::default()
+        };
+        assert_eq!(
+            episode_file_name(&config, &facts),
+            format!("Example Show - {numbering} - One + Two + Three WEBDL-1080p"),
+            "{}",
+            style.as_str()
+        );
+        assert_eq!(MultiEpisodeStyle::parse(style.as_str()), Some(style));
+    }
+    assert_eq!(MultiEpisodeStyle::parse("prefixed-range"), None);
+}
+
+#[test]
+fn show_and_season_folders_follow_their_templates() {
+    let series = SeriesFacts {
+        title: "Example Show".to_owned(),
+        year: 2024,
+        ..SeriesFacts::default()
+    };
+    let config = NamingConfig::default();
+    assert_eq!(config.show_folder(&series), "Example Show");
+    let config = NamingConfig {
+        show_folder: "{Series TitleYear}".to_owned(),
+        season_folder: "Season {season:00}".to_owned(),
+        specials_folder: "Specials {Series Year}".to_owned(),
+        ..NamingConfig::default()
+    };
+    assert_eq!(config.show_folder(&series), "Example Show (2024)");
+    assert_eq!(config.season_folder(&series, true, 1), "Season 01");
+    assert_eq!(config.season_folder(&series, true, 0), "Specials 2024");
+    assert_eq!(config.season_folder(&series, false, 1), "");
+}
+
+#[test]
+fn series_and_episode_tokens_render_their_values() {
+    let mut facts = tv_facts("standard", &[(1, 2)], &["The Episode"]);
+    facts.series_title = "The Example Show".to_owned();
+    let config = NamingConfig {
+        episode_standard: concat!(
+            "{Series TitleYear} {Series CleanTitleYear} {Series TitleWithoutYear} ",
+            "{Series TitleThe} {Series TitleTheYear} {Series TitleFirstCharacter} ",
+            "{Series Year} {Series CleanTitle} {TvdbId} {ImdbId}"
+        )
+        .to_owned(),
+        ..NamingConfig::default()
+    };
+    assert_eq!(
+        episode_file_name(&config, &facts),
+        concat!(
+            "The Example Show (2024) The Example Show (2024) The Example Show ",
+            "Example Show, The Example Show, The (2024) E 2024 The Example Show 456789 tt1234567"
+        )
+    );
+    let with_year = SeriesFacts {
+        title: "Example Show (2024)".to_owned(),
+        ..SeriesFacts::default()
+    };
+    let config = NamingConfig {
+        show_folder: "{Series TitleWithoutYear}".to_owned(),
+        ..NamingConfig::default()
+    };
+    assert_eq!(config.show_folder(&with_year), "Example Show");
+}
+
+#[test]
+fn number_formats_pad_and_custom_templates_win_over_the_defaults() {
+    let facts = tv_facts("standard", &[(1, 2)], &["The Episode"]);
+    let config = NamingConfig {
+        episode_standard: "{season} {season:00} {episode} {episode:000}".to_owned(),
+        ..NamingConfig::default()
+    };
+    assert_eq!(episode_file_name(&config, &facts), "1 01 2 002");
+    let config = NamingConfig {
+        episode_standard: "{Series.Title} - {episode} - {Episode CleanTitle}".to_owned(),
+        ..NamingConfig::default()
+    };
+    assert_eq!(
+        episode_file_name(&config, &facts),
+        "Example.Show - 2 - The Episode"
+    );
+}
+
+#[test]
+fn clean_episode_titles_join_with_and() {
+    let facts = tv_facts("standard", &[(1, 1), (1, 2)], &["One: Two", "Three"]);
+    let config = NamingConfig {
+        episode_standard: "{Episode CleanTitle}".to_owned(),
+        ..NamingConfig::default()
+    };
+    assert_eq!(episode_file_name(&config, &facts), "One Two and Three");
+}
+
+#[test]
+fn absolute_renders_only_for_anime_with_every_number_present() {
+    let template = "{Series Title} - {absolute:000} - {Episode Title}";
+    let config = NamingConfig {
+        episode_standard: template.to_owned(),
+        episode_anime: template.to_owned(),
+        ..NamingConfig::default()
+    };
+    let mut anime = tv_facts("anime", &[(1, 2)], &["The Episode"]);
+    anime.absolute_numbers = vec![Some(14)];
+    assert_eq!(
+        episode_file_name(&config, &anime),
+        "Example Show - 014 - The Episode"
+    );
+    let mut standard = anime.clone();
+    standard.series_type = "standard".to_owned();
+    assert_eq!(
+        episode_file_name(&config, &standard),
+        "Example Show - The Episode"
+    );
+    let mut missing = anime;
+    missing.absolute_numbers = vec![None];
+    assert_eq!(
+        episode_file_name(&config, &missing),
+        "Example Show - The Episode"
+    );
+}
+
+#[test]
+fn a_long_episode_title_is_shortened_to_the_byte_limit_with_an_ellipsis() {
+    let facts = tv_facts("standard", &[(1, 2)], &[&"A".repeat(300)]);
+    let name = episode_file_name(&NamingConfig::default(), &facts);
+    assert!(
+        name.len() <= MAX_EPISODE_FILE_BYTES,
+        "{} bytes: {name}",
+        name.len()
+    );
+    assert!(name.contains("... WEBDL-1080p"), "{name}");
+    assert!(name.ends_with("WEBDL-1080p"), "{name}");
 }

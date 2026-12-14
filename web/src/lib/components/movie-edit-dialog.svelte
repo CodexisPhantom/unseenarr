@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import FieldError from '#lib/components/field-error.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
 	import * as Dialog from '#lib/components/ui/dialog/index.js';
@@ -8,6 +9,7 @@
 	import * as Select from '#lib/components/ui/select/index.js';
 	import { Switch } from '#lib/components/ui/switch/index.js';
 	import { availabilityNames, type Movie } from '#lib/library.js';
+	import { applyError, problemError } from '#lib/problem-errors.js';
 
 	type Tag = { id: number; label: string };
 	type Choice = { id: number; name: string };
@@ -30,6 +32,7 @@
 	let tagIds = $state<number[]>([]);
 	let primaryId = $state(0);
 	let failure = $state('');
+	let fieldErrors = $state<Record<string, string>>({});
 
 	// Start from the movie each time the dialog opens.
 	$effect(() => {
@@ -39,6 +42,7 @@
 		tagIds = [...movie.tags];
 		primaryId = movie.profiles.find((profile) => profile.isPrimary)?.id ?? 0;
 		failure = '';
+		fieldErrors = {};
 	});
 
 	const queryClient = useQueryClient();
@@ -54,7 +58,7 @@
 					primaryProfileId: primaryId !== currentPrimary ? primaryId : null
 				}
 			});
-			if (error) throw new Error(error.detail ?? error.title);
+			if (error) throw problemError(error);
 		},
 		onSuccess: async () => {
 			await Promise.all([
@@ -63,7 +67,13 @@
 			]);
 			open = false;
 		},
-		onError: (error) => (failure = error.message)
+		onError: (error) => {
+			const applied = applyError(error, {
+				fields: ['minimumAvailability', 'tags', 'primaryProfileId']
+			});
+			fieldErrors = applied.fields;
+			failure = applied.formError;
+		}
 	}));
 
 	function toggleTag(id: number, on: boolean) {
@@ -102,6 +112,7 @@
 						{/each}
 					</Select.Content>
 				</Select.Root>
+				<FieldError message={fieldErrors.minimumAvailability} />
 			</div>
 			{#if profileNames.length > 1}
 				<div class="grid gap-2">
@@ -120,6 +131,7 @@
 							{/each}
 						</Select.Content>
 					</Select.Root>
+					<FieldError message={fieldErrors.primaryProfileId} />
 				</div>
 			{/if}
 			{#if tags.length > 0}
@@ -134,6 +146,7 @@
 							{tag.label}
 						</Label>
 					{/each}
+					<FieldError message={fieldErrors.tags} />
 				</fieldset>
 			{/if}
 			{#if failure}

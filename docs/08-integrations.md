@@ -59,6 +59,16 @@ Season episodes follow `links.next` page by page, at most 21 pages.
 
 Use only the search modes and parameters that `caps` advertises.
 
+Implementation notes (`torznab.rs`):
+
+- Derives indexer flags as Radarr does. A `downloadvolumefactor` of 0 names
+  `G_Freeleech` (1), 0.25 names `G_Freeleech75` (256), 0.5 names
+  `G_Halfleech` (2) and 0.75 names `G_Freeleech25` (512). An
+  `uploadvolumefactor` of 2 names `G_DoubleUpload` (4). A `tag` attribute of
+  `internal` names `G_Internal` (32) and `scene` names `G_Scene` (128), case
+  aside. A missing or unreadable factor counts as 1 and names no flag.
+  Scoring passes these flags to indexer flag conditions (see
+  [07-release-scoring.md](07-release-scoring.md)).
 
 The API key travels in the `apikey` query parameter, as the protocol
 requires, so no error text may carry the request URL. Indexer error
@@ -134,7 +144,8 @@ name in the item's tree is an invalid guide item, never a guess at the
 other tree. An applied
 item can be kept in sync: the task re-applies it when the guide changed, and an
 item whose local copy no longer equals the snapshot taken at apply time is
-reported as `changed_locally` and never overwritten.
+reported as `changed_locally` and never overwritten by a sync; only an
+explicit apply that chooses to overwrite (below) replaces it.
 
 The browser-facing shapes carry the fields the preview and difference views
 need (issue #131):
@@ -151,6 +162,13 @@ need (issue #131):
   (`scoreChanges`: format trash id and name, old score or `null` for a new
   profile/format, new score), so a dry run previews each created format and
   each changed score before anything is written.
+- A quality-size change in the apply plan lists every size it sets that
+differs (`sizeChanges`: quality id and name, old and new min/preferred/max,
+with `null` for an absent limit). Non-size changes carry an empty list.
+- An apply item may carry `force`: a `changed_locally` item is replaced
+with the guide version instead of skipped. Only an explicit apply sets it;
+the scheduled and manual sync re-apply never does, so a sync never
+overwrites local edits.
 - A `quality_profile` apply item may carry `targetProfileId`: the guide
   profile is written onto that existing local profile, which keeps its name
   and gains the guide's trash id linkage. Without it the profile is created
@@ -193,6 +211,9 @@ Implementation notes (`newznab.rs`):
   sent one and no password parameter is passed on add. A protected NZB
   therefore never reaches the unpack step, where it would fail and take
   the blocklist path.
+- Derives indexer flags as Radarr does. A `prematch` or `haspretime`
+  attribute of 1 names `G_Scene` (128). A `nuked` attribute of 1 names
+  `Nuked` (2048). Scoring passes these flags to indexer flag conditions.
 - Indexer rows accept `kind = "newznab"` alongside `"torznab"`, share the same
   write-only encrypted `api_key` and outbound proxy rules, and validate via
   `t=caps` followed by an RSS fetch with `limit=1`.

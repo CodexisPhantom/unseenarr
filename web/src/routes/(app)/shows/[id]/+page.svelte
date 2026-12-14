@@ -198,6 +198,29 @@
 		onError: (error) => (failure = error.message)
 	}));
 
+	const seasonFolder = createMutation(() => ({
+		mutationFn: async (value: boolean) => {
+			const { data, error } = await api.PATCH('/api/v1/shows/{id}', {
+				params: { path: { id } },
+				body: { seasonFolder: value }
+			});
+			if (!data) throw new Error(error?.detail ?? error?.title ?? 'The show could not be updated.');
+			return data;
+		},
+		onMutate: async (value: boolean) => {
+			await queryClient.cancelQueries({ queryKey: ['show', id] });
+			const previous = queryClient.getQueryData<Show>(['show', id]);
+			if (previous) patchShow({ ...previous, seasonFolder: value });
+			return { previous };
+		},
+		onSuccess: (data) => patchShow(data),
+		onError: (error, _value, context) => {
+			if (context?.previous) patchShow(context.previous);
+			failure = error.message;
+		},
+		onSettled: invalidateShow
+	}));
+
 	const newItems = createMutation(() => ({
 		mutationFn: async (monitorNewItems: string) => {
 			const { data, error } = await api.PATCH('/api/v1/shows/{id}', {
@@ -295,6 +318,18 @@
 					</dd>
 					<dt class="text-muted-foreground">Folder</dt>
 					<dd class="break-all"><code>{s.folderName}</code></dd>
+					<dt class="text-muted-foreground">Season folders</dt>
+					<dd>
+						{#if edit}
+							<Switch
+								aria-label="Season folders"
+								checked={s.seasonFolder}
+								onCheckedChange={(on) => seasonFolder.mutate(on)}
+							/>
+						{:else}
+							{s.seasonFolder ? 'On' : 'Off'}
+						{/if}
+					</dd>
 					<dt class="text-muted-foreground">Tags</dt>
 					<dd class="flex flex-wrap gap-1">
 						{#each s.tags as tagId (tagId)}

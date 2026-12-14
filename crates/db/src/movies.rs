@@ -65,6 +65,8 @@ pub struct Metadata {
     pub imdb_id: Option<String>,
     pub title: String,
     pub original_title: Option<String>,
+    /// ISO 639-1 code of the original language, such as `en`.
+    pub original_language: Option<String>,
     pub sort_title: String,
     pub year: i32,
     pub overview: Option<String>,
@@ -88,6 +90,10 @@ impl Metadata {
             imdb_id: details.imdb_id.clone(),
             title: summary.title.clone(),
             original_title: some(&summary.original_title),
+            original_language: summary
+                .original_language
+                .clone()
+                .filter(|code| !code.is_empty()),
             sort_title: naming::sort_title(&summary.title),
             year: summary.year()?,
             overview: some(&summary.overview),
@@ -466,6 +472,7 @@ pub async fn create_with_files(
         imdb_id: Set(meta.imdb_id),
         title: Set(meta.title),
         original_title: Set(meta.original_title),
+        original_language: Set(meta.original_language),
         sort_title: Set(meta.sort_title),
         year: Set(meta.year),
         overview: Set(meta.overview),
@@ -937,6 +944,7 @@ pub async fn refresh(
     movie.imdb_id = Set(meta.imdb_id);
     movie.title = Set(meta.title);
     movie.original_title = Set(meta.original_title);
+    movie.original_language = Set(meta.original_language);
     movie.sort_title = Set(meta.sort_title);
     movie.year = Set(meta.year);
     movie.overview = Set(meta.overview);
@@ -1321,6 +1329,7 @@ mod lifecycle_tests {
             imdb_id: Some(format!("tt{tmdb_id}")),
             title: title.into(),
             original_title: None,
+            original_language: Some("fr".into()),
             sort_title: naming::sort_title(title),
             year: 1999,
             overview: None,
@@ -1397,6 +1406,7 @@ mod lifecycle_tests {
         .await
         .unwrap();
         assert_eq!(movie.model.sort_title, "matrix");
+        assert_eq!(movie.model.original_language.as_deref(), Some("fr"));
         assert_eq!(movie.model.folder_name, "The Matrix (1999)");
         assert_eq!(movie.tags, [t]);
         let found: Vec<_> = movie
@@ -1775,6 +1785,7 @@ mod lifecycle_tests {
                 tmdb_id: 1,
                 title: title.into(),
                 original_title: String::new(),
+                original_language: Some("fr".into()),
                 overview: "New overview".into(),
                 release_date: date.map(Into::into),
                 poster_path: Some("/p.jpg".into()),
@@ -1807,6 +1818,7 @@ mod lifecycle_tests {
         let provider = Fixed(Some(details("New Title", Some("2001-05-05"))));
         let refreshed = refresh(&db, &provider, id).await.unwrap();
         assert_eq!(refreshed.title, "New Title");
+        assert_eq!(refreshed.original_language.as_deref(), Some("fr"));
         assert_eq!(refreshed.year, 2001);
         assert_eq!(refreshed.overview.as_deref(), Some("New overview"));
         assert_eq!(

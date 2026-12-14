@@ -531,6 +531,8 @@ pub struct MovieView {
     pub imdb_id: Option<String>,
     pub title: String,
     pub original_title: Option<String>,
+    /// ISO 639-1 code of the original language, such as `fr`.
+    pub original_language: Option<String>,
     pub sort_title: String,
     pub year: i32,
     pub overview: Option<String>,
@@ -659,6 +661,11 @@ pub fn movie_resource(movie: &MovieView, now: &str) -> MovieResource {
         id: movie.id,
         title: movie.title.clone(),
         original_title: movie.original_title.clone().unwrap_or_default(),
+        original_language: movie
+            .original_language
+            .as_deref()
+            .map(language)
+            .unwrap_or_default(),
         sort_title: movie.sort_title.clone(),
         status: status_of(&movie.status),
         overview: movie.overview.clone().unwrap_or_default(),
@@ -1507,6 +1514,7 @@ mod tests {
             tmdb_id: 603,
             imdb_id: Some("tt0133093".to_owned()),
             title: "The Matrix: Reloaded".to_owned(),
+            original_language: Some("fr".to_owned()),
             sort_title: "matrix: reloaded".to_owned(),
             year: 1999,
             runtime: Some(136),
@@ -1549,6 +1557,8 @@ mod tests {
         assert_eq!(resource.release_date, None);
         assert_eq!(resource.tags, [2, 5]);
         assert_eq!(resource.runtime, 136);
+        assert_eq!(resource.original_language.id, 2);
+        assert_eq!(resource.original_language.name, "French");
     }
 
     #[test]

@@ -207,10 +207,13 @@ and [11-security.md](11-security.md)). Use a subdomain. A sub-path such as
 the base URL path, so the proxy must forward the full prefix without
 stripping it.
 
-Current behaviour: the binary does not read `UNSEENARR_TRUSTED_PROXIES`
-yet, so `X-Forwarded-For` does not change the client address the app sees —
-the audit log and the per-IP login rate limit record the proxy's address.
-Forward `Host` unchanged either way.
+`UNSEENARR_TRUSTED_PROXIES` lists the proxies whose `X-Forwarded-For`
+header the app trusts, as comma-separated CIDRs. When the connecting peer
+is in the list, the client address is the rightmost untrusted entry of the
+header. The audit log and the per-IP login rate limit use that address.
+When the peer is not in the list, the header is ignored and the peer
+address stands. Forward `Host` unchanged either way. See
+[10-configuration.md](10-configuration.md).
 
 ### Caddy
 

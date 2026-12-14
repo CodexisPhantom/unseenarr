@@ -152,6 +152,7 @@ impl App {
                     imdb_id: Some("0133093".into()),
                     title: "The Matrix".into(),
                     original_title: None,
+                    original_language: None,
                     sort_title: "matrix".into(),
                     year: 1999,
                     overview: None,
