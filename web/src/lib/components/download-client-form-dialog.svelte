@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import FieldError from '#lib/components/field-error.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Dialog from '#lib/components/ui/dialog/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
@@ -15,6 +16,7 @@
 		type Draft,
 		type DownloadClient
 	} from '#lib/download-clients.js';
+	import { applyError, problemError } from '#lib/problem-errors.js';
 
 	let {
 		open = $bindable(false),
@@ -23,6 +25,7 @@
 
 	let draft = $state<Draft>(draftOf(null));
 	let failure = $state('');
+	let fieldErrors = $state<Record<string, string>>({});
 
 	const queryClient = useQueryClient();
 
@@ -31,6 +34,7 @@
 		if (!open) return;
 		draft = draftOf(client);
 		failure = '';
+		fieldErrors = {};
 	});
 
 	const problem = $derived(draftProblem(draft, client !== null));
@@ -43,13 +47,30 @@
 						body: requestBody(draft, true)
 					})
 				: await api.POST('/api/v1/download-clients', { body: requestBody(draft, false) });
-			if (error) throw new Error(error.detail ?? error.title);
+			if (error) throw problemError(error);
 		},
 		onSuccess: async () => {
 			await queryClient.invalidateQueries({ queryKey: ['download-clients'] });
 			open = false;
 		},
-		onError: (error) => (failure = error.message)
+		onError: (error) => {
+			const applied = applyError(error, {
+				fields: [
+					'name',
+					'kind',
+					'url',
+					'username',
+					'password',
+					'apiKey',
+					'category',
+					'priority',
+					'remotePath',
+					'localPath'
+				]
+			});
+			fieldErrors = applied.fields;
+			failure = applied.formError;
+		}
 	}));
 </script>
 
@@ -72,6 +93,7 @@
 			<div class="grid gap-2">
 				<Label for="client-name">Name</Label>
 				<Input id="client-name" required maxlength={64} bind:value={draft.name} />
+				<FieldError message={fieldErrors.name} />
 			</div>
 			<div class="grid gap-2">
 				<Label for="client-kind">Client</Label>
@@ -88,6 +110,7 @@
 				{:else}
 					<Input id="client-kind" value={kindName(draft.kind)} disabled />
 				{/if}
+				<FieldError message={fieldErrors.kind} />
 			</div>
 			<div class="grid gap-2">
 				<Label for="client-url">Address</Label>
@@ -98,12 +121,14 @@
 					placeholder={draft.kind === 'sabnzbd' ? 'http://sabnzbd:8080' : 'http://qbittorrent:8080'}
 					bind:value={draft.url}
 				/>
+				<FieldError message={fieldErrors.url} />
 			</div>
 			{#if draft.kind !== 'sabnzbd'}
 				<div class="grid gap-4 sm:grid-cols-2">
 					<div class="grid gap-2">
 						<Label for="client-username">Username</Label>
 						<Input id="client-username" autocomplete="off" bind:value={draft.username} />
+						<FieldError message={fieldErrors.username} />
 					</div>
 					<div class="grid gap-2">
 						<Label for="client-password">Password</Label>
@@ -114,6 +139,7 @@
 							placeholder={client?.hasPassword ? 'Leave empty to keep it' : ''}
 							bind:value={draft.password}
 						/>
+						<FieldError message={fieldErrors.password} />
 					</div>
 				</div>
 				{#if client?.passwordMustBeReentered}
@@ -137,6 +163,7 @@
 					class="font-mono"
 					bind:value={draft.apiKey}
 				/>
+				<FieldError message={fieldErrors.apiKey} />
 				<p class="text-xs text-muted-foreground">
 					{#if draft.kind === 'sabnzbd'}
 						SABnzbd: Config, General, API key. Unseenarr needs the key; SABnzbd has no username or
@@ -153,6 +180,7 @@
 			<div class="grid gap-2">
 				<Label for="client-category">Category</Label>
 				<Input id="client-category" required bind:value={draft.category} />
+				<FieldError message={fieldErrors.category} />
 				<p class="text-xs text-muted-foreground">
 					Unseenarr finds its own downloads by this category. Radarr uses <code>radarr</code>.
 				</p>
@@ -167,6 +195,7 @@
 					required
 					bind:value={draft.priority}
 				/>
+				<FieldError message={fieldErrors.priority} />
 				<p class="text-xs text-muted-foreground">
 					1 to 50. The lower number wins when several clients can serve a movie or show.
 				</p>
@@ -190,6 +219,8 @@
 						bind:value={draft.localPath}
 					/>
 				</div>
+				<FieldError message={fieldErrors.remotePath} />
+				<FieldError message={fieldErrors.localPath} />
 			</fieldset>
 			<div class="flex items-center justify-between gap-4">
 				<Label for="client-enabled">Enabled</Label>

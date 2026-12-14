@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import FieldError from '#lib/components/field-error.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
 	import * as Table from '#lib/components/ui/table/index.js';
@@ -11,12 +12,14 @@
 		type Draft,
 		type QualityDefinition
 	} from '#lib/quality-definitions.js';
+	import { applyError, problemError } from '#lib/problem-errors.js';
 
 	let { definition, manage }: { definition: QualityDefinition; manage: boolean } = $props();
 
 	// Starts from the stored values, and again after each save.
 	let draft = $derived<Draft>(draftOf(definition));
 	let failure = $state('');
+	let fieldErrors = $state<Record<string, string>>({});
 
 	const body = $derived(changes(draft, definition));
 	const dirty = $derived(Object.keys(body).length > 0);
@@ -37,10 +40,19 @@
 							params: { path: { qualityId: definition.qualityId } },
 							body
 						});
-			if (error) throw new Error(error.detail ?? error.title);
+			if (error) throw problemError(error);
 		},
-		onSuccess: () => (failure = ''),
-		onError: (error) => (failure = error.message),
+		onSuccess: () => {
+			failure = '';
+			fieldErrors = {};
+		},
+		onError: (error) => {
+			const applied = applyError(error, {
+				fields: ['minSize', 'preferredSize', 'maxSize']
+			});
+			fieldErrors = applied.fields;
+			failure = applied.formError;
+		},
 		onSettled: () =>
 			Promise.all([
 				queryClient.invalidateQueries({ queryKey: ['quality-definitions'] }),
@@ -68,6 +80,7 @@
 			disabled={!manage}
 			bind:value={draft.minSize}
 		/>
+		<FieldError class="text-xs text-destructive" message={fieldErrors.minSize} />
 	</Table.Cell>
 	<Table.Cell>
 		<Input
@@ -80,6 +93,7 @@
 			disabled={!manage}
 			bind:value={draft.preferredSize}
 		/>
+		<FieldError class="text-xs text-destructive" message={fieldErrors.preferredSize} />
 	</Table.Cell>
 	<Table.Cell>
 		<Input
@@ -92,6 +106,7 @@
 			disabled={!manage}
 			bind:value={draft.maxSize}
 		/>
+		<FieldError class="text-xs text-destructive" message={fieldErrors.maxSize} />
 	</Table.Cell>
 	{#if manage}
 		<Table.Cell class="text-end">

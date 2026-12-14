@@ -129,9 +129,17 @@ progress, tooltip, form, field, separator, avatar, breadcrumb.
 
 - Tables: the shadcn-svelte data table with `@tanstack/svelte-table`
   (TanStack Table v9).
-- Forms: the shadcn-svelte form components (formsnap, sveltekit-superforms,
-  zod) in client-only mode: `superForm(defaults(zod4(schema)), { SPA: true })`,
-  submit through the API client in `onUpdate`.
+- Forms: flat forms (login, setup) use the shadcn-svelte form components
+  (formsnap, sveltekit-superforms, zod) in client-only mode:
+  `superForm(defaults(zod4(schema)), { SPA: true })`, submit through the API
+  client in `onUpdate`. Dialogs and settings forms with nested or
+  conditional drafts (TanStack Query mutations whose bodies a helper module
+  builds) validate on the server and map the problem-details `errors[]`
+  onto fields with `applyError` from `src/lib/problem-errors.ts`, shown by
+  `src/lib/components/field-error.svelte`; an error for a field the form
+  does not render stays visible as one form line. Simple drafts (role and
+  library names, root-folder paths) also run a small zod schema before the
+  request. See the amendment in ADR 0009.
 - `Field` is used for the layout of controls that are not part of a
   validated form (filters, single switches that save at once).
 
@@ -142,9 +150,13 @@ progress, tooltip, form, field, separator, avatar, breadcrumb.
 | `bun run check` | `scripts/check-static.mjs`, then `svelte-check` |
 | `bun run lint` | ESLint with `typescript-eslint` and `eslint-plugin-svelte` |
 | `bun run test` | Vitest with coverage; the minimum is in [12-testing.md](12-testing.md) |
+| `bun run test:e2e` | Playwright against the Vite dev server, API stubbed at the network layer |
 
-Unit tests are `*.test.ts` files next to the module they test. Vendored
-shadcn-svelte code is linted but not counted for coverage.
+Unit tests are `*.test.ts` files next to the module they test; component
+tests mount `.svelte` components in jsdom the same way. Vendored
+shadcn-svelte code is linted but not counted for coverage; the coverage
+minimum is measured on the `.ts` helpers under `src/lib` (see
+[12-testing.md](12-testing.md)).
 
 ## Theming
 
@@ -162,9 +174,11 @@ are in use since the health page.
 
 - `openapi-fetch`. It is a few kilobytes, fully typed from the generated
   schema, and a hand-written wrapper would repeat it.
-- Forms: the Form components (formsnap and superforms in SPA mode) for every
-  validated form, because they give validation, server error mapping and
-  dirty state without own code. `Field` for layout outside validated forms.
+- Forms: the Form components (formsnap and superforms in SPA mode) for flat
+  validated forms, because they give validation, server error mapping and
+  dirty state without own code. Complex dialogs keep TanStack drafts and
+  map problem-details `errors[]` through `problem-errors.ts` (#394, ADR
+  0009 amendment). `Field` for layout outside validated forms.
 - Data fetching: TanStack Query. Caching, request deduplication and
   invalidation from SSE events would otherwise be written by hand.
 - Sub-path hosting: supported. The runtime base path is read from the injected `<meta name="unseenarr-base">`; the server rewrites index.html asset URLs and the SvelteKit base literal at serve time; the API client, the auth client and the events client prefix their requests; OpenAPI paths stay unprefixed.

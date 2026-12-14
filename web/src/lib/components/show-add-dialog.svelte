@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import FieldError from '#lib/components/field-error.svelte';
 	import { loadChoices, pickId, saveChoices } from '#lib/add.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
@@ -15,6 +16,7 @@
 		type Show,
 		type ShowLookup
 	} from '#lib/shows.js';
+	import { applyError, problemError } from '#lib/problem-errors.js';
 
 	type RootFolder = { id: number; path: string; accessible: boolean };
 	type Profile = { id: number; name: string };
@@ -44,6 +46,7 @@
 	let monitorOption = $state('all');
 	let monitorNewItems = $state('all');
 	let failure = $state('');
+	let fieldErrors = $state<Record<string, string>>({});
 
 	// Start from the remembered folder each time the dialog opens.
 	$effect(() => {
@@ -62,6 +65,7 @@
 		monitorOption = 'all';
 		monitorNewItems = 'all';
 		failure = '';
+		fieldErrors = {};
 	});
 
 	const queryClient = useQueryClient();
@@ -82,7 +86,7 @@
 					monitorNewItems
 				}
 			});
-			if (!data) throw new Error(error?.detail ?? error?.title ?? 'The show could not be added.');
+			if (!data) throw problemError(error, 'The show could not be added.');
 			return data;
 		},
 		onSuccess: async (show) => {
@@ -92,7 +96,14 @@
 			open = false;
 			onadded(show);
 		},
-		onError: (error) => (failure = error.message)
+		onError: (error) => {
+			const applied = applyError(error, {
+				fields: ['rootFolderId', 'monitorOption', 'monitorNewItems', 'tags'],
+				aliases: { qualityProfileIds: 'profileId' }
+			});
+			fieldErrors = applied.fields;
+			failure = applied.formError;
+		}
 	}));
 
 	function toggleTag(id: number, on: boolean) {
@@ -134,6 +145,7 @@
 						{/each}
 					</Select.Content>
 				</Select.Root>
+				<FieldError message={fieldErrors.rootFolderId} />
 			</div>
 			{#if profiles.length > 0}
 				<div class="grid gap-2">
@@ -152,6 +164,7 @@
 							{/each}
 						</Select.Content>
 					</Select.Root>
+					<FieldError message={fieldErrors.profileId} />
 				</div>
 			{/if}
 			{#if tags.length > 0}
@@ -166,6 +179,7 @@
 							{tag.label}
 						</Label>
 					{/each}
+					<FieldError message={fieldErrors.tags} />
 				</fieldset>
 			{/if}
 			<div class="flex items-center justify-between gap-4">
@@ -188,6 +202,7 @@
 						{/each}
 					</Select.Content>
 				</Select.Root>
+				<FieldError message={fieldErrors.monitorOption} />
 			</div>
 			<div class="grid gap-2">
 				<Label for="add-show-monitor-new-items">New items</Label>
@@ -201,6 +216,7 @@
 						{/each}
 					</Select.Content>
 				</Select.Root>
+				<FieldError message={fieldErrors.monitorNewItems} />
 			</div>
 			{#if failure}
 				<p role="alert" class="text-sm text-destructive">{failure}</p>

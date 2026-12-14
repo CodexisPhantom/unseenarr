@@ -1,10 +1,12 @@
 <script lang="ts">
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import FieldError from '#lib/components/field-error.svelte';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
+	import { applyError, problemError } from '#lib/problem-errors.js';
 	import { session } from '#lib/session.svelte.js';
 
 	const manage = $derived(session.can('settings:manage'));
@@ -20,6 +22,7 @@
 
 	let draft = $state({ path: '', retentionDays: 7, cleanupIntervalHours: 24 });
 	let failure = $state('');
+	let fieldErrors = $state<Record<string, string>>({});
 
 	$effect(() => {
 		if (settings.data) {
@@ -47,10 +50,19 @@
 			cleanupIntervalHours?: number;
 		}) => {
 			const { error } = await api.PUT('/api/v1/settings/recycle-bin', { body: patch });
-			if (error) throw new Error(error.detail ?? error.title);
+			if (error) throw problemError(error);
 		},
-		onSuccess: () => (failure = ''),
-		onError: (error) => (failure = error.message),
+		onSuccess: () => {
+			failure = '';
+			fieldErrors = {};
+		},
+		onError: (error) => {
+			const applied = applyError(error, {
+				fields: ['path', 'retentionDays', 'cleanupIntervalHours']
+			});
+			fieldErrors = applied.fields;
+			failure = applied.formError;
+		},
 		onSettled: () => queryClient.invalidateQueries({ queryKey: ['recycle-bin-settings'] })
 	}));
 </script>
@@ -83,6 +95,7 @@
 					disabled={!manage || current.overridden.includes('path')}
 					bind:value={draft.path}
 				/>
+				<FieldError message={fieldErrors.path} />
 				{#if current.overridden.includes('path')}
 					<Badge variant="secondary">Set by an environment variable</Badge>
 				{/if}
@@ -97,6 +110,7 @@
 					disabled={!manage || current.overridden.includes('retentionDays')}
 					bind:value={draft.retentionDays}
 				/>
+				<FieldError message={fieldErrors.retentionDays} />
 				<p class="text-sm text-muted-foreground">Files in the bin are permanently deleted after this many days</p>
 				{#if current.overridden.includes('retentionDays')}
 					<Badge variant="secondary">Set by an environment variable</Badge>
@@ -112,6 +126,7 @@
 					disabled={!manage || current.overridden.includes('cleanupIntervalHours')}
 					bind:value={draft.cleanupIntervalHours}
 				/>
+				<FieldError message={fieldErrors.cleanupIntervalHours} />
 				{#if current.overridden.includes('cleanupIntervalHours')}
 					<Badge variant="secondary">Set by an environment variable</Badge>
 				{/if}

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import FieldError from '#lib/components/field-error.svelte';
 	import { authClient } from '#lib/auth-client.js';
 	import { formatBackupCodes, totpSecretFromUri } from '#lib/auth-security.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
@@ -8,6 +9,7 @@
 	import { Input } from '#lib/components/ui/input/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
 	import * as Select from '#lib/components/ui/select/index.js';
+	import { applyError, problemError } from '#lib/problem-errors.js';
 	import { session } from '#lib/session.svelte.js';
 
 	let password = $state('');
@@ -45,6 +47,7 @@
 
 	let requireTwoFactor = $state('off');
 	let settingsFailure = $state('');
+	let settingsFieldErrors = $state<Record<string, string>>({});
 	$effect(() => {
 		if (authSettings.data) requireTwoFactor = authSettings.data.requireTwoFactor;
 	});
@@ -59,14 +62,19 @@
 			const { error } = await api.PUT('/api/v1/settings/auth', {
 				body: { requireTwoFactor }
 			});
-			if (error) throw new Error(error.detail ?? error.title);
+			if (error) throw problemError(error);
 		},
 		onSuccess: async () => {
 			settingsFailure = '';
+			settingsFieldErrors = {};
 			await queryClient.invalidateQueries({ queryKey: ['auth-settings'] });
 			await session.load();
 		},
-		onError: (error) => (settingsFailure = error.message)
+		onError: (error) => {
+			const applied = applyError(error, { fields: ['requireTwoFactor'] });
+			settingsFieldErrors = applied.fields;
+			settingsFailure = applied.formError;
+		}
 	}));
 
 	const enableTwoFactor = createMutation(() => ({
@@ -374,6 +382,7 @@
 							<Select.Item value="all" label="Everyone" />
 						</Select.Content>
 					</Select.Root>
+					<FieldError message={settingsFieldErrors.requireTwoFactor} />
 					{#if current.overridden.includes('requireTwoFactor')}
 						<p class="text-xs text-muted-foreground">
 							Set by <code>UNSEENARR_SETTING_AUTH_REQUIRE_TWO_FACTOR</code>. Change it there.

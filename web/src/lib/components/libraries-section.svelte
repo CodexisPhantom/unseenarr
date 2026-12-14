@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
+	import { z } from 'zod';
 	import { api } from '#lib/api/client.js';
+	import FieldError from '#lib/components/field-error.svelte';
 	import type { components } from '#lib/api/schema.js';
 	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
@@ -8,6 +10,7 @@
 	import * as Dialog from '#lib/components/ui/dialog/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
+	import { applyError, fieldErrorsFromIssues, problemError } from '#lib/problem-errors.js';
 	import * as Table from '#lib/components/ui/table/index.js';
 	import { session } from '#lib/session.svelte.js';
 
@@ -36,6 +39,25 @@
 	let renameValue = $state('');
 	let removing = $state<Library | null>(null);
 	let failure = $state('');
+	let fieldErrors = $state<Record<string, string>>({});
+
+	// The server checks the same name rule (`valid_name` for libraries).
+	const nameSchema = z.object({
+		name: z.string().trim().min(1, 'Enter a name').max(64, 'Use at most 64 characters')
+	});
+
+	function checkedName(value: string): boolean {
+		const checked = nameSchema.safeParse({ name: value });
+		fieldErrors = checked.success ? {} : fieldErrorsFromIssues(checked.error.issues);
+		failure = '';
+		return checked.success;
+	}
+
+	function showError(error: Error) {
+		const applied = applyError(error, { fields: ['name'] });
+		fieldErrors = applied.fields;
+		failure = applied.formError;
+	}
 
 	const queryClient = useQueryClient();
 	const invalidate = () =>
@@ -48,13 +70,14 @@
 	const create = createMutation(() => ({
 		mutationFn: async () => {
 			const { error } = await api.POST('/api/v1/libraries', { body: { name: newName } });
-			if (error) throw new Error(error.detail ?? error.title);
+			if (error) throw problemError(error);
 		},
 		onSuccess: () => {
 			failure = '';
+			fieldErrors = {};
 			newName = '';
 		},
-		onError: (error) => (failure = error.message),
+		onError: showError,
 		onSettled: () => invalidate()
 	}));
 
@@ -64,13 +87,14 @@
 				params: { path: { id } },
 				body: { name }
 			});
-			if (error) throw new Error(error.detail ?? error.title);
+			if (error) throw problemError(error);
 		},
 		onSuccess: () => {
 			failure = '';
+			fieldErrors = {};
 			renaming = null;
 		},
-		onError: (error) => (failure = error.message),
+		onError: showError,
 		onSettled: () => invalidate()
 	}));
 
@@ -79,10 +103,16 @@
 			const { error } = await api.DELETE('/api/v1/libraries/{id}', {
 				params: { path: { id: library.id } }
 			});
-			if (error) throw new Error(error.detail ?? error.title);
+			if (error) throw problemError(error);
 		},
-		onSuccess: () => (failure = ''),
-		onError: (error) => (failure = error.message),
+		onSuccess: () => {
+			failure = '';
+			fieldErrors = {};
+		},
+		onError: (error) => {
+			fieldErrors = {};
+			failure = applyError(error).formError;
+		},
 		onSettled: () => invalidate()
 	}));
 </script>
@@ -129,6 +159,7 @@
 										onclick={() => {
 											renaming = library;
 											renameValue = library.name;
+										fieldErrors = {};
 											failure = '';
 										}}
 									>
@@ -159,7 +190,7 @@
 			class="mt-4 grid max-w-xl gap-2"
 			onsubmit={(event) => {
 				event.preventDefault();
-				create.mutate();
+				if (checkedName(newName)) create.mutate();
 			}}
 		>
 			<Label for="new-library-name">Create a library</Label>
@@ -169,6 +200,7 @@
 					{create.isPending ? 'Creating…' : 'Create'}
 				</Button>
 			</div>
+			<FieldError message={fieldErrors.name} />
 		</form>
 	{/if}
 </section>
@@ -190,13 +222,17 @@
 			class="grid gap-4"
 			onsubmit={(event) => {
 				event.preventDefault();
-				if (renaming) rename.mutate({ id: renaming.id, name: renameValue });
+				if (renaming && checkedName(renameValue)) rename.mutate({ id: renaming.id, name: renameValue });
 			}}
 		>
 			<div class="grid gap-2">
 				<Label for="rename-library-name">Name</Label>
 				<Input id="rename-library-name" required bind:value={renameValue} />
+				<FieldError message={fieldErrors.name} />
 			</div>
+			{#if failure}
+				<p role="alert" class="text-sm text-destructive">{failure}</p>
+			{/if}
 			<Dialog.Footer>
 				<Button type="button" variant="outline" onclick={() => (renaming = null)}>Cancel</Button>
 				<Button type="submit" disabled={rename.isPending}>

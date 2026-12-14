@@ -2,11 +2,13 @@
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
 	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
+	import FieldError from '#lib/components/field-error.svelte';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
 	import * as Table from '#lib/components/ui/table/index.js';
 	import { formatBytes, formatTimestamp } from '#lib/logs.js';
+	import { applyError, problemError } from '#lib/problem-errors.js';
 	import { session } from '#lib/session.svelte.js';
 	import type { components } from '#lib/api/schema.js';
 
@@ -104,6 +106,7 @@
 
 	let draft = $state({ intervalHours: 24, retention: 7 });
 	let settingsFailure = $state('');
+	let settingsFieldErrors = $state<Record<string, string>>({});
 
 	$effect(() => {
 		if (settings.data) {
@@ -129,10 +132,17 @@
 	const save = createMutation(() => ({
 		mutationFn: async (patch: { intervalHours?: number; retention?: number }) => {
 			const { error } = await api.PUT('/api/v1/settings/backup', { body: patch });
-			if (error) throw new Error(error.detail ?? error.title);
+			if (error) throw problemError(error);
 		},
-		onSuccess: () => (settingsFailure = ''),
-		onError: (error) => (settingsFailure = error.message),
+		onSuccess: () => {
+			settingsFailure = '';
+			settingsFieldErrors = {};
+		},
+		onError: (error) => {
+			const applied = applyError(error, { fields: ['intervalHours', 'retention'] });
+			settingsFieldErrors = applied.fields;
+			settingsFailure = applied.formError;
+		},
 		onSettled: () => queryClient.invalidateQueries({ queryKey: ['backup-settings'] })
 	}));
 
@@ -265,6 +275,7 @@
 							<Badge variant="secondary">Set by an environment variable</Badge>
 						{/if}
 					</span>
+					<FieldError message={settingsFieldErrors.intervalHours} />
 				</label>
 				<label class="text-sm">
 					<span class="block text-muted-foreground">Backups to keep</span>
@@ -282,6 +293,7 @@
 							<Badge variant="secondary">Set by an environment variable</Badge>
 						{/if}
 					</span>
+					<FieldError message={settingsFieldErrors.retention} />
 				</label>
 				{#if settingsFailure}
 					<p role="alert" class="text-sm text-destructive">{settingsFailure}</p>

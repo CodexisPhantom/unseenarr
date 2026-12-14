@@ -27,6 +27,15 @@ Writing and maintaining them by hand is not the goal of this project.
 - Components are our code: we can change them, and we carry their updates.
 - A consistent look with little design work.
 - sveltekit-superforms is designed around server actions; SPA mode is the
-  supported way without a server, and all forms must use it.
+  supported way without a server, and all forms must use it. Amended
+  2026-12-14 (#394): flat forms (login, setup) use superforms in SPA mode.
+  Dialogs with nested or conditional drafts, which tested helper modules
+  already transform into request bodies, keep their TanStack Query state
+  and map problem-details `errors[]` onto fields through
+  `web/src/lib/problem-errors.ts` instead; forcing those drafts into a
+  superforms schema would duplicate the helpers without adding validation
+  the server does not already do. The mapping contract is unchanged:
+  every server field error is shown next to its field or as a form line,
+  never dropped.
 - The stack moves fast. Re-check the install steps when adding components
   ([16-frontend.md](../16-frontend.md)).

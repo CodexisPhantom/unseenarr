@@ -2,6 +2,7 @@
 	import { tick } from 'svelte';
 	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import FieldError from '#lib/components/field-error.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Dialog from '#lib/components/ui/dialog/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
@@ -14,13 +15,13 @@
 		itemLabel,
 		moveDraftItem,
 		newDraftItem,
-		problemMessage,
 		removeDraftItem,
 		subtitleKinds,
 		type Draft,
 		type LanguageProfile,
 		type SubtitleKind
 	} from '#lib/subtitles.js';
+	import { applyError, problemError } from '#lib/problem-errors.js';
 
 	let {
 		open = $bindable(false),
@@ -32,6 +33,7 @@
 
 	let draft = $state<Draft>(draftOf(null));
 	let failure = $state('');
+	let fieldErrors = $state<Record<string, string>>({});
 
 	const queryClient = useQueryClient();
 
@@ -40,6 +42,7 @@
 		if (!open) return;
 		draft = draftOf(profile);
 		failure = '';
+		fieldErrors = {};
 	});
 
 	const problem = $derived(draftProblem(draft));
@@ -72,13 +75,17 @@
 						body
 					})
 				: await api.POST('/api/v1/language-profiles', { body });
-			if (error) throw new Error(problemMessage(error));
+			if (error) throw problemError(error);
 		},
 		onSuccess: async () => {
 			await queryClient.invalidateQueries({ queryKey: ['language-profiles'] });
 			open = false;
 		},
-		onError: (error) => (failure = error.message)
+		onError: (error) => {
+			const applied = applyError(error, { fields: ['name', 'items', 'cutoff'] });
+			fieldErrors = applied.fields;
+			failure = applied.formError;
+		}
 	}));
 </script>
 
@@ -101,6 +108,7 @@
 			<div class="grid gap-2">
 				<Label for="language-profile-name">Name</Label>
 				<Input id="language-profile-name" required bind:value={draft.name} />
+				<FieldError message={fieldErrors.name} />
 			</div>
 			<fieldset class="grid gap-2">
 				<legend class="mb-1 text-sm font-medium">Wanted subtitles, most preferred first</legend>
@@ -181,6 +189,7 @@
 						Add a subtitle
 					</Button>
 				</div>
+				<FieldError message={fieldErrors.items} />
 			</fieldset>
 			<div class="grid gap-2">
 				<Label for="language-profile-cutoff">Cutoff</Label>
@@ -203,6 +212,7 @@
 						{/each}
 					</Select.Content>
 				</Select.Root>
+				<FieldError message={fieldErrors.cutoff} />
 			</div>
 			{#if failure || problem}
 				<p role="alert" class="text-sm text-destructive">{failure || problem}</p>

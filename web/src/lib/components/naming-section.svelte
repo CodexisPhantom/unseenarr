@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import FieldError from '#lib/components/field-error.svelte';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
@@ -16,6 +17,7 @@
 		type NamingDraft,
 		type NamingPreview
 	} from '#lib/naming.js';
+	import { applyError, problemError } from '#lib/problem-errors.js';
 	import { session } from '#lib/session.svelte.js';
 
 	const manage = $derived(session.can('settings:manage'));
@@ -45,6 +47,7 @@
 		colonReplacement: 'smart'
 	});
 	let failure = $state('');
+	let fieldErrors = $state<Record<string, string>>({});
 	let preview = $state<NamingPreview | null>(null);
 	let previewFailure = $state('');
 	let previewSequence = 0;
@@ -88,10 +91,19 @@
 	const save = createMutation(() => ({
 		mutationFn: async (patch: Partial<NamingDraft>) => {
 			const { error } = await api.PUT('/api/v1/settings/naming', { body: patch });
-			if (error) throw new Error(error.detail ?? error.title);
+			if (error) throw problemError(error);
 		},
-		onSuccess: () => (failure = ''),
-		onError: (error) => (failure = error.message),
+		onSuccess: () => {
+			failure = '';
+			fieldErrors = {};
+		},
+		onError: (error) => {
+			const applied = applyError(error, {
+				fields: ['movieFolder', 'movieFile', 'colonReplacement']
+			});
+			fieldErrors = applied.fields;
+			failure = applied.formError;
+		},
 		onSettled: () => queryClient.invalidateQueries({ queryKey: ['naming-settings'] })
 	}));
 </script>
@@ -128,6 +140,7 @@
 					disabled={!manage || current.overridden.includes('movieFolder')}
 					bind:value={draft.movieFolder}
 				/>
+				<FieldError message={fieldErrors.movieFolder} />
 				{#if preview}
 					<p class="text-xs text-muted-foreground">
 						Example folder: <code>{preview.movieFolderExample}</code>
@@ -147,6 +160,7 @@
 					disabled={!manage || current.overridden.includes('movieFile')}
 					bind:value={draft.movieFile}
 				/>
+				<FieldError message={fieldErrors.movieFile} />
 				{#if preview}
 					<p class="text-xs text-muted-foreground">
 						Example file: <code>{preview.movieFileExample}</code>
@@ -195,6 +209,7 @@
 						{/each}
 					</Select.Content>
 				</Select.Root>
+				<FieldError message={fieldErrors.colonReplacement} />
 				{#if current.overridden.includes('colonReplacement')}
 					<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
 				{/if}
