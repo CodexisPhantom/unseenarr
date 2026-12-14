@@ -1,0 +1,9 @@
+{
+  "trash_id": "bef99584217af744e404ed44a33af589",
+  "type": "series",
+  "qualities": [
+    { "quality": "SDTV", "min": 2, "preferred": 95, "max": 100 },
+    { "quality": "WEBDL-1080p", "min": 15, "preferred": 995, "max": 1000 },
+    { "quality": "Bluray-2160p Remux", "min": 187.4, "preferred": 995, "max": 1000 }
+  ]
+}
