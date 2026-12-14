@@ -53,7 +53,7 @@ Season episodes follow `links.next` page by page, at most 21 pages.
 |---|---|
 | Endpoints | `?t=caps`, `?t=movie&imdbid=&tmdbid=&q=`, `?t=search&q=`, RSS: `?t=movie` without query |
 | Auth | `apikey` query parameter |
-| Rate limits | Per indexer; `minimum_delay_seconds` (default 0, at most 86400 with the indexer) floors every back-off wait; back off on 429 and 5xx |
+| Rate limits | Per indexer; `minimum_delay_seconds` (default 0, at most 86400 with the indexer) spaces requests to that indexer and floors the back-off wait; back off on 429 and 5xx |
 | Failure | Skip the indexer for this search, record the error, and back it off (see below); a failing indexer never fails the whole search |
 | Mock | XML fixtures: caps, results with `torznab:attr`, error response |
 
@@ -74,21 +74,23 @@ Back-off after failures (issue #336), shared with Newznab: a retryable
 failure (HTTP 429 or a `<error code="429">` element, a 5xx answer or an
 `<error>` code of 500 or more, or no answer at all) increments the
 indexer's `consecutive_failures` and sets `backoff_until` (migration
-`m0038_indexer_backoff`). The wait is the indexer's `Retry-After` when it
+`m0039_indexer_backoff`). The wait is the indexer's `Retry-After` when it
 gave one, else 60 s doubling per consecutive failure; either way the
 indexer's `minimum_delay_seconds` floors the wait and no wait is longer
-than 86400 s. While `backoff_until` is in the future, manual movie and TV
-search, the missing search and RSS sync skip the indexer without a
-request and say so in that indexer's `indexerErrors` entry (with
-`backoffUntil` and `consecutiveFailures` alongside); a skip is not a new
-failure and does not extend the wait. A success resets both fields. Failures
-that waiting cannot fix (a refused API key, an unreadable stored key or
-categories, a proxy that cannot be built, a request the indexer's caps
-cannot serve) never count. Editing the
+than 86400 s. The minimum delay also spaces every request to the indexer:
+caps, search, RSS and test calls wait until `minimum_delay_seconds` have
+passed since the previous request to that indexer, across concurrent
+manual searches, missing-search runs and RSS sync. While `backoff_until`
+is in the future, manual movie and TV search, the missing search and RSS
+sync skip the indexer without a request; a manual search reports the skip
+in that indexer's `indexerErrors` entry (with `backoffUntil` and
+`consecutiveFailures` alongside) and an RSS run includes it in its failure
+list. A skip is not a new failure and does not extend the wait. A success
+resets both fields. Failures that waiting cannot fix (a refused API key,
+an unreadable stored key or categories, a proxy that cannot be built, a
+request the indexer's caps cannot serve) never count. Editing the
 indexer's URL, kind or API key clears the back-off, and the indexer test
 endpoint runs even while backed off and records its outcome like a search.
-The minimum delay is a floor on the wait after a failure, not a spacing
-between successful calls: healthy calls are never artificially delayed.
 
 The API key travels in the `apikey` query parameter, as the protocol
 requires, so no error text may carry the request URL. Indexer error
@@ -208,7 +210,7 @@ overwrites local edits.
 |---|---|
 | Endpoints | `?t=caps`, `?t=movie&imdbid=&tmdbid=&q=&extended=1`, `?t=search&q=&extended=1`, RSS: `?t=movie&extended=1` without query |
 | Auth | `apikey` query parameter |
-| Rate limits | Per indexer; back off on HTTP 429 and XML error codes 429, 500 and 501 (honoring `Retry-After` when present), through the same per-indexer back-off as Torznab above, including the `minimum_delay_seconds` floor |
+| Rate limits | Per indexer; back off on HTTP 429 and XML error codes 429, 500 and 501 (honoring `Retry-After` when present), through the same per-indexer back-off and `minimum_delay_seconds` spacing as Torznab above |
 | Failure | Skip the indexer for this search and back it off on retryable failures; XML codes 100–109 or HTTP 401/403 map to `ApiKey` and do not back the indexer off |
 | Mock | XML fixtures from two indexers (NZBgeek and DrunkenSlug): caps, movie results with NZB enclosures and `newznab:attr`, credential and rate-limit errors |
 

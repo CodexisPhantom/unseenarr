@@ -108,10 +108,11 @@ profiles, quality definitions, custom formats, indexers, download clients
 (including "remove completed downloads"), import sources, import lists
 (design, ADR 0014), users, roles, API keys. One indexer field belongs here
 in spirit: `minimumDelaySeconds` on the indexer (0 to 86400, default 0)
-floors how long the indexer is backed off after a failure before it is
-used again (issue #336, see [08-integrations.md](08-integrations.md)); it
-is set on the indexer itself, not as a global setting. Per-library request
-limits (`request_limits`, design ADR 0013) override
+is the minimum spacing between requests to that indexer and floors how
+long the indexer is backed off after a failure before it is used again
+(issue #336, see [08-integrations.md](08-integrations.md)); it is set on
+the indexer itself, not as a global setting. Per-library request limits
+(`request_limits`, design ADR 0013) override
 `requests.max_open_per_user` and `requests.expiry_days` for one library when
 their column is set; they are managed with the library, under
 `settings:manage`.

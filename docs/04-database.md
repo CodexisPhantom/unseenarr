@@ -157,11 +157,12 @@ its download rows as history, with `download_client_id` null; the API refuses
 the delete while one of its downloads is still active.
 
 `consecutive_failures`, `backoff_until` and `minimum_delay_seconds` are
-the per-indexer back-off of issue #336 (migration `m0038_indexer_backoff`;
+the per-indexer back-off of issue #336 (migration `m0039_indexer_backoff`;
 the `rss_last_seen_*` columns came with `m0023_indexer_rss_last_seen`):
 a retryable failure increments the count and sets `backoff_until`,
 search and RSS skip the indexer while it is in the future, a success
-resets both, and `minimum_delay_seconds` floors every wait. See
+resets both, and `minimum_delay_seconds` spaces requests to the indexer
+and floors every wait. See
 [08-integrations.md](08-integrations.md), "Back-off after failures".
 
 Tag rule, as in Radarr: an indexer or download client without tags is used
