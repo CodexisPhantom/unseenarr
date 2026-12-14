@@ -11,6 +11,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::body::{Body, to_bytes};
 use axum::extract::{ConnectInfo, FromRequestParts, Query, Request, State};
+use axum::http::header::SET_COOKIE;
 use axum::http::request::Parts;
 use axum::middleware::Next;
 use axum::response::Response;
@@ -267,6 +268,47 @@ pub async fn record(state: &AppState, actor: &Actor, ip: &ClientIp, event: Event
     }
 }
 
+/// How a sign-in attempt reached the auth library.
+///
+/// The two-factor methods can finish a sign-in started with a password,
+/// and `verify-totp` also confirms TOTP enrolment for a user who is
+/// already signed in. That second use is not a sign-in, so the audit hook
+/// resolves the caller before those requests and records nothing when one
+/// was already signed in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SignInMethod {
+    Password,
+    Passkey,
+    Totp,
+    BackupCode,
+    Otp,
+}
+
+impl SignInMethod {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Password => "password",
+            Self::Passkey => "passkey",
+            Self::Totp => "totp",
+            Self::BackupCode => "backup_code",
+            Self::Otp => "otp",
+        }
+    }
+
+    fn completes_two_factor_challenge(self) -> bool {
+        matches!(self, Self::Totp | Self::BackupCode | Self::Otp)
+    }
+
+    /// The actor name on a failed attempt whose user is not known.
+    fn unknown_actor(self) -> &'static str {
+        match self {
+            Self::Passkey => "passkey",
+            Self::Totp | Self::BackupCode | Self::Otp => "two-factor",
+            Self::Password => "",
+        }
+    }
+}
+
 /// Records what the library's own routes do: sign-in, failed sign-in and
 /// sign-out. Layered on the auth router only.
 pub async fn auth_events(
@@ -277,7 +319,15 @@ pub async fn auth_events(
 ) -> Response {
     let path = request.uri().path().trim_end_matches('/').to_owned();
     if path.ends_with("/sign-in/email") {
-        sign_in(&state, &ip, request, next).await
+        sign_in_attempt(&state, &ip, request, next, SignInMethod::Password).await
+    } else if path.ends_with("/passkey/verify-authentication") {
+        sign_in_attempt(&state, &ip, request, next, SignInMethod::Passkey).await
+    } else if path.ends_with("/two-factor/verify-totp") {
+        sign_in_attempt(&state, &ip, request, next, SignInMethod::Totp).await
+    } else if path.ends_with("/two-factor/verify-backup-code") {
+        sign_in_attempt(&state, &ip, request, next, SignInMethod::BackupCode).await
+    } else if path.ends_with("/two-factor/verify-otp") {
+        sign_in_attempt(&state, &ip, request, next, SignInMethod::Otp).await
     } else if path.ends_with("/sign-out") {
         sign_out(&state, &ip, request, next).await
     } else {
@@ -285,36 +335,116 @@ pub async fn auth_events(
     }
 }
 
-async fn sign_in(state: &AppState, ip: &ClientIp, request: Request, next: Next) -> Response {
-    let (parts, body) = request.into_parts();
-    let Ok(bytes) = to_bytes(body, BODY_LIMIT).await else {
-        return next.run(Request::from_parts(parts, Body::empty())).await;
+/// Records one sign-in attempt: `auth.sign_in` only when the attempt
+/// established a session, and `auth.sign_in_failed` on a client error.
+///
+/// A password sign-in that stops at the two-factor challenge returns 200
+/// with `twoFactorRedirect` and no session. Nothing is recorded for it:
+/// the later verify request records the sign-in when it establishes the
+/// session, or a failed sign-in when the code is wrong. Only the password
+/// request body is read, for the email a failure names. Verification
+/// codes and passkey assertions are never read here, so they cannot reach
+/// the log.
+async fn sign_in_attempt(
+    state: &AppState,
+    ip: &ClientIp,
+    request: Request,
+    next: Next,
+    method: SignInMethod,
+) -> Response {
+    let (mut parts, body) = request.into_parts();
+    // A two-factor verify for an already signed-in user confirms enrolment
+    // instead of finishing a sign-in. Resolved before the handler runs,
+    // like sign-out resolves its actor.
+    let already_signed_in = method.completes_two_factor_challenge()
+        && Caller::from_request_parts(&mut parts, state).await.is_ok();
+    let (email, body) = if method == SignInMethod::Password {
+        let Ok(bytes) = to_bytes(body, BODY_LIMIT).await else {
+            return next.run(Request::from_parts(parts, Body::empty())).await;
+        };
+        let email = serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|body| body["email"].as_str().map(str::to_owned))
+            .unwrap_or_default();
+        (email, Body::from(bytes))
+    } else {
+        (String::new(), body)
     };
-    let email = serde_json::from_slice::<Value>(&bytes)
-        .ok()
-        .and_then(|body| body["email"].as_str().map(str::to_owned))
-        .unwrap_or_default();
-    let response = next
-        .run(Request::from_parts(parts, Body::from(bytes)))
-        .await;
+    let response = next.run(Request::from_parts(parts, body)).await;
 
     let status = response.status();
     if status.is_success() {
         let (parts, body) = response.into_parts();
+        let set_cookies: Vec<String> = parts
+            .headers
+            .get_all(SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok().map(str::to_owned))
+            .collect();
         let bytes = to_bytes(body, BODY_LIMIT).await.unwrap_or_default();
         let reply: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        if let Some(id) = reply["user"]["id"].as_str() {
-            let name = reply["user"]["name"].as_str().unwrap_or(id);
-            let event = Event::new("auth.sign_in").target("user", id);
-            record(state, &Actor::user(id, name), ip, event).await;
+        if !already_signed_in && let Some((id, name)) = established_sign_in(&reply, &set_cookies) {
+            let event = Event::new("auth.sign_in")
+                .target("user", &id)
+                .data(json!({ "method": method.as_str() }));
+            record(state, &Actor::user(&id, &name), ip, event).await;
         }
         return Response::from_parts(parts, Body::from(bytes));
     }
-    if status.is_client_error() {
-        let event = Event::new("auth.sign_in_failed").data(json!({ "email": email }));
-        record(state, &Actor::unknown(&email), ip, event).await;
+    if status.is_client_error() && !already_signed_in {
+        let (actor, data) = if method == SignInMethod::Password {
+            (
+                Actor::unknown(&email),
+                json!({ "email": email, "method": method.as_str() }),
+            )
+        } else {
+            (
+                Actor::unknown(method.unknown_actor()),
+                json!({ "method": method.as_str() }),
+            )
+        };
+        let event = Event::new("auth.sign_in_failed").data(data);
+        record(state, &actor, ip, event).await;
     }
     response
+}
+
+/// The user a successful reply signed in, when the reply actually
+/// established a session.
+///
+/// A reply that stops at the two-factor challenge names no user and sets
+/// only a clearing session cookie, so both checks reject it. A session
+/// behind the `__Secure-` prefix counts, as the library sets that name on
+/// https origins.
+fn established_sign_in(reply: &Value, set_cookies: &[String]) -> Option<(String, String)> {
+    if reply["twoFactorRedirect"].as_bool() == Some(true) {
+        return None;
+    }
+    let id = reply["user"]["id"].as_str().filter(|id| !id.is_empty())?;
+    if !set_cookies
+        .iter()
+        .any(|cookie| is_live_session_cookie(cookie))
+    {
+        return None;
+    }
+    let name = reply["user"]["name"].as_str().unwrap_or(id);
+    Some((id.to_owned(), name.to_owned()))
+}
+
+/// A `Set-Cookie` value that sets a session token, as opposed to the
+/// clearing cookie a stopped sign-in sends back.
+fn is_live_session_cookie(set_cookie: &str) -> bool {
+    let mut attributes = set_cookie.split(';');
+    let Some(pair) = attributes.next() else {
+        return false;
+    };
+    let Some((name, value)) = pair.split_once('=') else {
+        return false;
+    };
+    if !name.trim().ends_with("session_token") || value.trim().is_empty() {
+        return false;
+    }
+    !attributes.any(|attribute| attribute.trim().eq_ignore_ascii_case("Max-Age=0"))
 }
 
 async fn sign_out(state: &AppState, ip: &ClientIp, request: Request, next: Next) -> Response {
@@ -584,5 +714,88 @@ mod tests {
             ),
             Some(addr("203.0.113.7"))
         );
+    }
+
+    fn cookies(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    const LIVE_COOKIE: &str =
+        "better-auth.session_token=token.signature; Max-Age=2592000; Path=/; HttpOnly";
+
+    #[test]
+    fn a_reply_with_a_user_and_a_live_session_cookie_established_a_sign_in() {
+        // The password, two-factor verify and passkey replies all carry
+        // the user this way. The passkey reply also carries its session.
+        for reply in [
+            json!({ "token": "t", "user": { "id": "u1", "name": "Owner" } }),
+            json!({ "session": { "userId": "u1" }, "user": { "id": "u1", "name": "Owner" } }),
+        ] {
+            assert_eq!(
+                established_sign_in(&reply, &cookies(&[LIVE_COOKIE])),
+                Some(("u1".to_owned(), "Owner".to_owned()))
+            );
+        }
+    }
+
+    #[test]
+    fn a_reply_without_a_name_falls_back_to_the_user_id() {
+        let reply = json!({ "user": { "id": "u1" } });
+        assert_eq!(
+            established_sign_in(&reply, &cookies(&[LIVE_COOKIE])),
+            Some(("u1".to_owned(), "u1".to_owned()))
+        );
+    }
+
+    #[test]
+    fn the_two_factor_challenge_reply_established_no_sign_in() {
+        // What a password sign-in with TOTP enrolled returns: no user,
+        // a clearing session cookie and the two-factor cookie.
+        let reply = json!({ "twoFactorRedirect": true, "twoFactorMethods": ["totp"] });
+        let clearing = cookies(&[
+            "better-auth.session_token=; Max-Age=0; Path=/; HttpOnly",
+            "better-auth.two_factor=2fa-id.signature; Max-Age=600; Path=/; HttpOnly",
+        ]);
+        assert_eq!(established_sign_in(&reply, &clearing), None);
+        // The redirect flag alone rejects a reply, even a synthetic one
+        // that also names a user and sets a live cookie.
+        let reply = json!({
+            "twoFactorRedirect": true,
+            "user": { "id": "u1", "name": "Owner" },
+        });
+        assert_eq!(established_sign_in(&reply, &cookies(&[LIVE_COOKIE])), None);
+    }
+
+    #[test]
+    fn a_user_without_a_live_session_cookie_established_no_sign_in() {
+        let reply = json!({ "user": { "id": "u1", "name": "Owner" } });
+        // No cookie at all, and only the clearing cookie the challenge
+        // reply sends, both fall short of a session.
+        assert_eq!(established_sign_in(&reply, &[]), None);
+        assert_eq!(
+            established_sign_in(
+                &reply,
+                &cookies(&["better-auth.session_token=; Max-Age=0; Path=/"]),
+            ),
+            None
+        );
+        // An empty user id names nobody.
+        let reply = json!({ "user": { "id": "", "name": "Owner" } });
+        assert_eq!(established_sign_in(&reply, &cookies(&[LIVE_COOKIE])), None);
+    }
+
+    #[test]
+    fn a_secure_prefixed_session_cookie_is_live() {
+        let reply = json!({ "user": { "id": "u1", "name": "Owner" } });
+        let secure = "__Secure-better-auth.session_token=token.signature; Max-Age=2592000";
+        assert!(established_sign_in(&reply, &cookies(&[secure])).is_some());
+        // Session data and the two-factor cookie are not the session.
+        for other in [
+            "better-auth.session_data=data; Max-Age=2592000",
+            "better-auth.two_factor=2fa-id.signature; Max-Age=600",
+        ] {
+            assert!(!is_live_session_cookie(other), "{other}");
+            assert_eq!(established_sign_in(&reply, &cookies(&[other])), None);
+        }
     }
 }

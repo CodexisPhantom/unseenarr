@@ -118,6 +118,12 @@ pub const COMPAT_ENDPOINTS: &[CompatEndpoint] = &[
         status: 202,
     },
     CompatEndpoint {
+        method: "PUT",
+        path: "/radarr/api/v3/movie/{id}",
+        fixture: "movie.json",
+        status: 202,
+    },
+    CompatEndpoint {
         method: "DELETE",
         path: "/radarr/api/v3/movie/{id}",
         fixture: "",

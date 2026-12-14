@@ -20,7 +20,7 @@
 		optionLabel,
 		problemMessage,
 		setFieldValue,
-		SPECIFICATION_TYPES,
+		specificationTypesForKind,
 		specTypeInfo,
 		type CustomFormat,
 		type CustomFormatDraft
@@ -37,6 +37,14 @@
 	const queryClient = useQueryClient();
 
 	const problem = $derived(draftProblem(draft));
+
+	function setKind(kind: string) {
+		draft.mediaKind = kind;
+		const supported = specificationTypesForKind(kind);
+		draft.specifications = draft.specifications.filter((spec) =>
+			supported.some((item) => item.implementation === spec.implementation)
+		);
+	}
 
 	function addCondition() {
 		draft.specifications = [...draft.specifications, createDraftSpec()];
@@ -62,13 +70,17 @@
 
 	const save = createMutation(() => ({
 		mutationFn: async () => {
-			const body = draftToPayload(draft);
+			const payload = draftToPayload(draft);
 			const { error } = format
 				? await api.PATCH('/api/v1/custom-formats/{id}', {
 						params: { path: { id: format.id } },
-						body
+						body: {
+							name: payload.name,
+							includeCustomFormatWhenRenaming: payload.includeCustomFormatWhenRenaming,
+							specifications: payload.specifications
+						}
 					})
-				: await api.POST('/api/v1/custom-formats', { body });
+				: await api.POST('/api/v1/custom-formats', { body: payload });
 			if (error) throw new Error(problemMessage(error));
 		},
 		onSuccess: async () => {
@@ -101,6 +113,27 @@
 			<div class="grid gap-2">
 				<Label for="cf-name">Name</Label>
 				<Input id="cf-name" required maxlength={120} bind:value={draft.name} />
+			</div>
+
+			<div class="grid gap-2">
+				<Label for="cf-kind">Kind</Label>
+				<Select.Root
+					type="single"
+					value={draft.mediaKind}
+					onValueChange={(value) => setKind(value)}
+					disabled={format !== null}
+				>
+					<Select.Trigger id="cf-kind" class="w-full">
+						{draft.mediaKind === 'show' ? 'TV shows' : 'Movies'}
+					</Select.Trigger>
+					<Select.Content>
+						<Select.Item value="movie" label="Movies" />
+						<Select.Item value="show" label="TV shows" />
+					</Select.Content>
+				</Select.Root>
+				{#if format}
+					<p class="text-xs text-muted-foreground">The kind of an existing format does not change.</p>
+				{/if}
 			</div>
 
 			<div class="flex items-center justify-between gap-4">
@@ -147,7 +180,7 @@
 													{info.label}
 												</Select.Trigger>
 												<Select.Content>
-													{#each SPECIFICATION_TYPES as typeOption (typeOption.implementation)}
+													{#each specificationTypesForKind(draft.mediaKind) as typeOption (typeOption.implementation)}
 														<Select.Item
 															value={typeOption.implementation}
 															label={typeOption.label}

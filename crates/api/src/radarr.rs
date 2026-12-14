@@ -15,7 +15,7 @@ use arr_compat::radarr::map::{
     QueueStatusView, QueueView, RootFolderView, SystemView,
 };
 use axum::Json;
-use axum::extract::rejection::{JsonRejection, PathRejection};
+use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::{Method, StatusCode};
 use db::tags::TagError;
@@ -98,6 +98,12 @@ pub fn routes() -> CompatRouter {
             Method::PUT,
             "/movie",
             radarr_movies::update_movie,
+        )
+        .require(
+            Permission::LibraryEdit,
+            Method::PUT,
+            "/movie/{id}",
+            radarr_movies::update_movie_by_id,
         )
         .require(
             Permission::LibraryDelete,
@@ -303,7 +309,7 @@ async fn update_tag(
     path: Result<Path<i32>, PathRejection>,
     body: Result<CompatJson<TagResource>, CompatError>,
 ) -> Result<(StatusCode, Json<TagResource>), CompatError> {
-    let Path(id) = path.map_err(|_| CompatError::bad_request("invalid tag id"))?;
+    let Path(id) = path.map_err(|_| CompatError::invalid_id())?;
     let CompatJson(body) = body?;
     let label = validate_tag_label(&body.label)?;
     let before = db::tags::find(&state.db, id)
@@ -333,9 +339,9 @@ async fn update_tag(
 async fn run_command(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
-    body: Result<Json<CommandRequest>, JsonRejection>,
+    body: Result<CompatJson<CommandRequest>, CompatError>,
 ) -> Result<(StatusCode, Json<CommandResource>), CompatError> {
-    let Json(request) = body.map_err(|error| CompatError::bad_request(error.body_text()))?;
+    let CompatJson(request) = body?;
     let name = match request.kind() {
         CommandKind::MoviesSearch { movie_ids } => {
             if !caller.has(Permission::SearchRun) {
