@@ -591,7 +591,8 @@ are written with their M6 issues.
   and of each listed season, cascading to episodes. `monitoringOptions`
   is accepted and ignored: Unseenarr has no episode-level monitoring
   rule to apply from it. Every listed season must exist on its series;
-  validation runs before any write.
+  validation runs before any write and every entry is applied in one
+  transaction, so a failed entry changes nothing.
 - A duplicate `POST /movie` (TMDB id already in the library) returns a `400`
   Radarr validation array (`MovieExistsValidator`), not a `409`.
 - Compat adds bypass the native request flow (ADR 0013): a key holding

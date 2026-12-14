@@ -1125,7 +1125,8 @@ pub async fn bulk_update_series(
 /// episodes). `monitoringOptions` is accepted and ignored: Unseenarr has
 /// no episode-level monitoring rule to apply from it (docs/14). Every
 /// series must be in scope and own every listed season; validation runs
-/// before any write, so a bad entry changes nothing.
+/// before any write and the change is one transaction, so a bad entry
+/// or a failed write changes nothing.
 pub async fn season_pass(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
@@ -1175,23 +1176,22 @@ pub async fn season_pass(
             }
         }
     }
-    let actor = Actor::of(&state, &caller).await;
-    let mut resources = Vec::with_capacity(deduped.len());
-    for (index, entry) in deduped.iter().enumerate() {
-        let season_flags: Vec<(i32, bool)> = entry
-            .seasons
-            .iter()
-            .map(|season| (season.season_number, season.monitored))
-            .collect();
-        let updated = db::shows::update_with_seasons(
-            &state.db,
-            entry.id,
-            db::shows::Patch {
+    let patches: Vec<db::shows::SeasonPassPatch> = deduped
+        .iter()
+        .map(|entry| db::shows::SeasonPassPatch {
+            id: entry.id,
+            patch: db::shows::Patch {
                 monitored: entry.monitored,
                 ..db::shows::Patch::default()
             },
-            &season_flags,
-        )
+            seasons: entry
+                .seasons
+                .iter()
+                .map(|season| (season.season_number, season.monitored))
+                .collect(),
+        })
+        .collect();
+    let updated = db::shows::bulk_update_with_seasons(&state.db, &patches)
         .await
         .map_err(|error| match error {
             db::shows::ShowError::NotFound => {
@@ -1203,6 +1203,10 @@ pub async fn season_pass(
                 CompatError::internal()
             }
         })?;
+    let actor = Actor::of(&state, &caller).await;
+    let mut resources = Vec::with_capacity(deduped.len());
+    for (index, entry) in deduped.iter().enumerate() {
+        let updated = &updated[index];
         let mut data = serde_json::Map::new();
         if let Some(monitored) = entry.monitored {
             data.insert("monitored".into(), json!(monitored));
@@ -1227,7 +1231,7 @@ pub async fn season_pass(
             .data(serde_json::Value::Object(data));
         record(&state, &actor, &ip, event).await;
         state.publish_show_changed_in_library(entry.id, library_ids[index]);
-        resources.push(series_resource_of(&state, &updated).await?);
+        resources.push(series_resource_of(&state, updated).await?);
     }
     Ok(Json(resources))
 }

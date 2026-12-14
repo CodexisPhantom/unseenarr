@@ -790,3 +790,88 @@ async fn compat_series_editor_and_seasonpass_apply_bulk_changes() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(one["monitored"], true);
 }
+
+#[tokio::test]
+async fn compat_seasonpass_refuses_the_whole_request_atomically() {
+    let lib = library().await;
+    let first = seed_show(&lib, 1001, "Alpha Show", &[1, 2]).await;
+    let second = seed_show(&lib, 1002, "Beta Show", &[1]).await;
+    let key = lib
+        .app
+        .create_key(&["library:read", "library:edit", "library:add"])
+        .await;
+
+    // The valid first entry must not change when a later entry fails:
+    // a missing series answers 404 and changes nothing.
+    let (status, _) = lib
+        .app
+        .compat(
+            Method::POST,
+            "/sonarr/api/v3/seasonpass",
+            &key,
+            Some(json!({
+                "series": [
+                    {
+                        "id": first,
+                        "monitored": false,
+                        "seasons": [{ "seasonNumber": 1, "monitored": false }],
+                    },
+                    { "id": 9999, "monitored": false },
+                ],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, one) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/shows/{first}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(one["monitored"], true);
+    let season_one = one["seasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|season| season["seasonNumber"] == 1)
+        .unwrap();
+    assert_eq!(season_one["monitored"], true);
+    assert_eq!(season_one["episodes"][0]["monitored"], true);
+
+    // The same holds when the later entry names a season the second
+    // series does not have.
+    let (status, _) = lib
+        .app
+        .compat(
+            Method::POST,
+            "/sonarr/api/v3/seasonpass",
+            &key,
+            Some(json!({
+                "series": [
+                    {
+                        "id": first,
+                        "monitored": false,
+                        "seasons": [{ "seasonNumber": 1, "monitored": false }],
+                    },
+                    {
+                        "id": second,
+                        "monitored": false,
+                        "seasons": [{ "seasonNumber": 99, "monitored": false }],
+                    },
+                ],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, one) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/shows/{first}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(one["monitored"], true);
+    let (status, two) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/shows/{second}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(two["monitored"], true);
+}
