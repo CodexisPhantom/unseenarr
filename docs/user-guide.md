@@ -152,9 +152,10 @@ Under Settings, Download clients, add qBittorrent:
 
 1. Finish the qBittorrent web interface setup first, at
    `http://localhost:8080` on the Docker host.
-2. In Unseenarr, set Address to `http://qbittorrent:8080`. This is the
-   address inside the compose network. From another host, use the host
-   name or LAN address the client answers on.
+2. In Unseenarr, set Address to `http://gluetun:8080`. qBittorrent shares
+   the Gluetun container's network in the example stack, so no `qbittorrent`
+   host name exists on the compose network. With your own stack, use the
+   host name your client answers on.
 3. Enter the qBittorrent username and password, or an API key on
    qBittorrent 5.2 or later. An API key wins when both are set.
 4. Set Category. Unseenarr finds its own torrents by this category and
