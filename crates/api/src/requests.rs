@@ -883,6 +883,46 @@ async fn resolve_profile(
     Ok((chosen.id, fallback))
 }
 
+fn existing_check_failed(error: impl std::fmt::Display) -> String {
+    tracing::error!(%error, "requests fulfilment: existing title check");
+    "could not check whether the title is already in the library".to_owned()
+}
+
+/// The id of the library row holding the requested title, matched on
+/// either id a show carries. A database error is a failed fulfilment,
+/// never silently treated as "not in the library".
+async fn existing_title(
+    state: &AppState,
+    row: &media_requests::Model,
+    kind: TargetKind,
+) -> Result<Option<i32>, String> {
+    match kind {
+        TargetKind::Movie => match row.tmdb_id {
+            Some(id) => db::movies::find_by_tmdb_id(&state.db, id)
+                .await
+                .map(|movie| movie.map(|movie| movie.id))
+                .map_err(existing_check_failed),
+            None => Ok(None),
+        },
+        TargetKind::Show => {
+            if let Some(id) = row.tmdb_id
+                && let Some(show) = db::shows::find_by_tmdb_id(&state.db, id)
+                    .await
+                    .map_err(existing_check_failed)?
+            {
+                return Ok(Some(show.id));
+            }
+            match row.tvdb_id {
+                Some(id) => db::shows::find_by_tvdb_id(&state.db, id)
+                    .await
+                    .map(|show| show.map(|show| show.id))
+                    .map_err(existing_check_failed),
+                None => Ok(None),
+            }
+        }
+    }
+}
+
 /// Adds the requested movie exactly as `POST /movies` does, minus the
 /// caller's own checks, which fulfilment has already run.
 async fn add_movie(
@@ -893,9 +933,18 @@ async fn add_movie(
     root_folder_id: i32,
     profile_id: i32,
 ) -> AddResult {
-    let tmdb_id = row.tmdb_id.expect("a movie request carries a TMDB id");
-    if let Ok(true) = db::import_exclusions::is_movie_excluded(&state.db, tmdb_id).await {
-        return AddResult::Failed("the movie is on the import exclusion list".to_owned());
+    let Some(tmdb_id) = row.tmdb_id else {
+        return AddResult::Failed("the movie request carries no TMDB id".to_owned());
+    };
+    match db::import_exclusions::is_movie_excluded(&state.db, tmdb_id).await {
+        Ok(true) => {
+            return AddResult::Failed("the movie is on the import exclusion list".to_owned());
+        }
+        Ok(false) => {}
+        Err(error) => {
+            tracing::error!(%error, "requests fulfilment: movie exclusion check");
+            return AddResult::Failed("could not check the import exclusion list".to_owned());
+        }
     }
     let provider = match client(state).await {
         Ok(provider) => provider,
@@ -956,9 +1005,10 @@ async fn add_movie(
             AddResult::Created(created.model.id)
         }
         Err(db::movies::MovieError::TmdbTaken) => {
-            match db::movies::find_by_tmdb_id(&state.db, tmdb_id).await {
-                Ok(Some(existing)) => AddResult::AlreadyInLibrary(existing.id),
-                _ => AddResult::Failed("the movie already exists".to_owned()),
+            match existing_title(state, row, TargetKind::Movie).await {
+                Ok(Some(existing_id)) => AddResult::AlreadyInLibrary(existing_id),
+                Ok(None) => AddResult::Failed("the movie already exists".to_owned()),
+                Err(reason) => AddResult::Failed(reason),
             }
         }
         Err(db::movies::MovieError::Excluded) => {
@@ -984,10 +1034,15 @@ async fn add_show(
     root_folder_id: i32,
     profile_id: i32,
 ) -> AddResult {
-    if let Ok(true) =
-        db::import_exclusions::is_show_excluded(&state.db, row.tmdb_id, row.tvdb_id).await
-    {
-        return AddResult::Failed("the show is on the import exclusion list".to_owned());
+    match db::import_exclusions::is_show_excluded(&state.db, row.tmdb_id, row.tvdb_id).await {
+        Ok(true) => {
+            return AddResult::Failed("the show is on the import exclusion list".to_owned());
+        }
+        Ok(false) => {}
+        Err(error) => {
+            tracing::error!(%error, "requests fulfilment: show exclusion check");
+            return AddResult::Failed("could not check the import exclusion list".to_owned());
+        }
     }
     let provider = match tv_client(state).await {
         Ok(provider) => provider,
@@ -995,13 +1050,12 @@ async fn add_show(
     };
     let fetched = match row.tmdb_id {
         Some(id) => db::shows::Metadata::fetch(provider.as_ref(), id).await,
-        None => {
-            db::shows::Metadata::fetch_by_tvdb_id(
-                provider.as_ref(),
-                row.tvdb_id.expect("a show request carries an id"),
-            )
-            .await
-        }
+        None => match row.tvdb_id {
+            Some(id) => db::shows::Metadata::fetch_by_tvdb_id(provider.as_ref(), id).await,
+            None => {
+                return AddResult::Failed("the show request carries no provider id".to_owned());
+            }
+        },
     };
     let metadata = match fetched {
         Ok(metadata) => metadata,
@@ -1065,26 +1119,10 @@ async fn add_show(
             AddResult::Created(created.id)
         }
         Err(db::shows::ShowError::TmdbTaken | db::shows::ShowError::TvdbTaken) => {
-            let by_tmdb = match row.tmdb_id {
-                Some(id) => db::shows::find_by_tmdb_id(&state.db, id)
-                    .await
-                    .ok()
-                    .flatten(),
-                None => None,
-            };
-            let existing = match by_tmdb {
-                Some(existing) => Some(existing),
-                None => match row.tvdb_id {
-                    Some(id) => db::shows::find_by_tvdb_id(&state.db, id)
-                        .await
-                        .ok()
-                        .flatten(),
-                    None => None,
-                },
-            };
-            match existing {
-                Some(existing) => AddResult::AlreadyInLibrary(existing.id),
-                None => AddResult::Failed("the show already exists".to_owned()),
+            match existing_title(state, row, TargetKind::Show).await {
+                Ok(Some(existing_id)) => AddResult::AlreadyInLibrary(existing_id),
+                Ok(None) => AddResult::Failed("the show already exists".to_owned()),
+                Err(reason) => AddResult::Failed(reason),
             }
         }
         Err(db::shows::ShowError::Excluded) => {
@@ -1107,38 +1145,15 @@ async fn fulfil(
     ip: &ClientIp,
     row: &media_requests::Model,
 ) -> Fulfilment {
-    let kind = TargetKind::parse(&row.target_kind).unwrap_or(TargetKind::Movie);
+    let Some(kind) = TargetKind::parse(&row.target_kind) else {
+        tracing::error!(kind = %row.target_kind, "requests fulfilment: unknown target kind");
+        return Fulfilment::failed("the request has an unknown target kind".to_owned());
+    };
     // A title that entered the library meanwhile fulfils the request as it
     // stands, without an add (and so without `library:add`).
-    let existing = match kind {
-        TargetKind::Movie => match row.tmdb_id {
-            Some(id) => db::movies::find_by_tmdb_id(&state.db, id)
-                .await
-                .ok()
-                .flatten()
-                .map(|movie| movie.id),
-            None => None,
-        },
-        TargetKind::Show => {
-            let by_tmdb = match row.tmdb_id {
-                Some(id) => db::shows::find_by_tmdb_id(&state.db, id)
-                    .await
-                    .ok()
-                    .flatten(),
-                None => None,
-            };
-            let show = match by_tmdb {
-                Some(show) => Some(show),
-                None => match row.tvdb_id {
-                    Some(id) => db::shows::find_by_tvdb_id(&state.db, id)
-                        .await
-                        .ok()
-                        .flatten(),
-                    None => None,
-                },
-            };
-            show.map(|show| show.id)
-        }
+    let existing = match existing_title(state, row, kind).await {
+        Ok(existing) => existing,
+        Err(reason) => return Fulfilment::failed(reason),
     };
     if let Some(existing_id) = existing {
         return Fulfilment {
