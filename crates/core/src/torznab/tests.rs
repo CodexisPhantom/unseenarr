@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wiremock::matchers::{method, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -294,7 +294,8 @@ fn error_elements_are_named() {
         parse_feed(ERROR_FUNCTION),
         Err(TorznabError::Indexer {
             code: 203,
-            description: "Function Not Available: movie search not supported".to_owned()
+            description: "Function Not Available: movie search not supported".to_owned(),
+            retry_after: None,
         })
     );
     // A 429 error element is rate limiting with no stated wait when parsed
@@ -472,6 +473,48 @@ async fn a_429_reports_the_wait_to_back_off() {
             retry_after: Some(Duration::from_secs(45))
         }
     );
+
+    // HTTP-date is the other standard Retry-After form.
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let now = chrono::DateTime::from_timestamp(i64::try_from(now_secs).unwrap_or(0), 0).unwrap();
+    let retry_at = (now + chrono::Duration::seconds(60)).to_rfc2822();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", retry_at))
+        .mount(&server)
+        .await;
+    let error = client(&server, "k").caps().await.unwrap_err();
+    let TorznabError::RateLimited {
+        retry_after: Some(wait),
+    } = error
+    else {
+        panic!("expected rate limit with an HTTP-date wait, got {error:?}");
+    };
+    assert!((50..=60).contains(&wait.as_secs()), "{wait:?}");
+}
+
+#[tokio::test]
+async fn generic_http_4xx_keeps_its_status_and_retry_after() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(404).insert_header("retry-after", "30"))
+        .mount(&server)
+        .await;
+    let error = client(&server, "k").caps().await.unwrap_err();
+    match error {
+        TorznabError::HttpStatus {
+            status,
+            retry_after,
+            ..
+        } => {
+            assert_eq!(status, 404);
+            assert_eq!(retry_after, Some(Duration::from_secs(30)));
+        }
+        other => panic!("expected an HTTP status error, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -722,7 +765,9 @@ async fn caps_error_text_redacts_the_configured_key() {
 
     let error = client(&server, fixture_key).caps().await.unwrap_err();
     match &error {
-        TorznabError::Indexer { code, description } => {
+        TorznabError::Indexer {
+            code, description, ..
+        } => {
             assert_eq!(*code, 202);
             assert!(description.contains("[redacted]"), "{description}");
             assert!(!description.contains(fixture_key));
@@ -748,12 +793,37 @@ async fn http_error_body_redacts_the_configured_key() {
 
     let error = client(&server, fixture_key).caps().await.unwrap_err();
     match &error {
-        TorznabError::Unavailable(reason) => {
-            assert!(reason.contains("[redacted]"), "{reason}");
-            assert!(!reason.contains(fixture_key));
+        TorznabError::HttpStatus {
+            status,
+            description,
+            retry_after,
+        } => {
+            assert_eq!(*status, 500);
+            assert!(retry_after.is_none());
+            assert!(description.contains("[redacted]"), "{description}");
+            assert!(!description.contains(fixture_key));
         }
-        other => panic!("expected an unavailable error, got {other:?}"),
+        other => panic!("expected an HTTP status error, got {other:?}"),
     }
     assert!(!format!("{error:?}").contains(fixture_key));
     assert!(!error.to_string().contains(fixture_key));
+}
+
+#[tokio::test]
+async fn the_minimum_delay_is_shared_across_clients_for_one_indexer() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .respond_with(xml(JACKETT_CAPS))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let pacer = RequestPacer::default();
+    let first = client(&server, "k").with_min_delay(Duration::from_millis(100), pacer.clone());
+    let second = client(&server, "k").with_min_delay(Duration::from_millis(100), pacer);
+    let started = Instant::now();
+    first.caps().await.unwrap();
+    second.caps().await.unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(90));
 }

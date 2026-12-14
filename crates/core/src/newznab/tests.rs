@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{TimeZone, Utc};
 use wiremock::matchers::{method, query_param, query_param_is_missing};
@@ -418,6 +418,7 @@ fn error_elements_map_credentials_rate_limits_and_indexer_errors() {
         Err(NewznabError::Indexer {
             code: 203,
             description: "Function not available".to_owned(),
+            retry_after: None,
         })
     );
 }
@@ -451,6 +452,7 @@ fn error_display_messages_are_clear() {
         NewznabError::Indexer {
             code: 202,
             description: "No such function".to_owned(),
+            retry_after: None,
         }
         .to_string(),
         "the indexer answered error 202: No such function"
@@ -712,7 +714,9 @@ async fn caps_error_text_redacts_the_configured_key() {
 
     let error = client(&server, fixture_key).caps().await.unwrap_err();
     match &error {
-        NewznabError::Indexer { code, description } => {
+        NewznabError::Indexer {
+            code, description, ..
+        } => {
             assert_eq!(*code, 202);
             assert!(description.contains("[redacted]"), "{description}");
             assert!(!description.contains(fixture_key));
@@ -738,12 +742,37 @@ async fn http_error_body_redacts_the_configured_key() {
 
     let error = client(&server, fixture_key).caps().await.unwrap_err();
     match &error {
-        NewznabError::Unavailable(reason) => {
-            assert!(reason.contains("[redacted]"), "{reason}");
-            assert!(!reason.contains(fixture_key));
+        NewznabError::HttpStatus {
+            status,
+            description,
+            retry_after,
+        } => {
+            assert_eq!(*status, 500);
+            assert!(retry_after.is_none());
+            assert!(description.contains("[redacted]"), "{description}");
+            assert!(!description.contains(fixture_key));
         }
-        other => panic!("expected an unavailable error, got {other:?}"),
+        other => panic!("expected an HTTP status error, got {other:?}"),
     }
     assert!(!format!("{error:?}").contains(fixture_key));
     assert!(!error.to_string().contains(fixture_key));
+}
+
+#[tokio::test]
+async fn the_minimum_delay_is_shared_across_clients_for_one_indexer() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .respond_with(xml(NZBGEEK_CAPS))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let pacer = RequestPacer::default();
+    let first = client(&server, "k").with_min_delay(Duration::from_millis(100), pacer.clone());
+    let second = client(&server, "k").with_min_delay(Duration::from_millis(100), pacer);
+    let started = Instant::now();
+    first.caps().await.unwrap();
+    second.caps().await.unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(90));
 }
