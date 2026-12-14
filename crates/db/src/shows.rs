@@ -525,6 +525,127 @@ pub async fn create_episode_file(
     Ok(file)
 }
 
+/// Stores `files` of an existing show as unmanaged files with their
+/// episode links and returns the ids it inserted. A file whose path the
+/// show already has, or that covers an unknown episode, is skipped, so a
+/// second call with the same files adds nothing (instance import merge).
+pub async fn adopt_episode_files(
+    db: &DatabaseConnection,
+    show_id: i32,
+    files: &[AdoptedEpisodeFile],
+) -> Result<Vec<i32>, ShowError> {
+    let txn = db.begin().await?;
+    if shows::Entity::find_by_id(show_id).one(&txn).await?.is_none() {
+        return Err(ShowError::NotFound);
+    }
+    let episode_ids: HashMap<(i32, i32), i32> = episodes::Entity::find()
+        .filter(episodes::Column::ShowId.eq(show_id))
+        .all(&txn)
+        .await?
+        .into_iter()
+        .map(|episode| {
+            (
+                (episode.season_number, episode.episode_number),
+                episode.id,
+            )
+        })
+        .collect();
+    let mut known: Vec<String> = episode_files::Entity::find()
+        .filter(episode_files::Column::ShowId.eq(show_id))
+        .all(&txn)
+        .await?
+        .into_iter()
+        .map(|file| file.relative_path)
+        .collect();
+    let mut inserted = Vec::new();
+    for file in files {
+        if known.iter().any(|path| path == &file.relative_path) {
+            continue;
+        }
+        let mut links: Vec<i32> = Vec::new();
+        let mut unknown = false;
+        for key in &file.episodes {
+            match episode_ids.get(key) {
+                Some(id) if !links.contains(id) => links.push(*id),
+                Some(_) => {}
+                None => unknown = true,
+            }
+        }
+        if unknown || links.is_empty() {
+            continue;
+        }
+        let stored = episode_files::ActiveModel {
+            show_id: Set(show_id),
+            relative_path: Set(file.relative_path.clone()),
+            size: Set(file.size),
+            quality_id: Set(file.quality_id),
+            release_group: Set(file.release_group.clone()),
+            scene_name: Set(file.scene_name.clone()),
+            show_profile_id: Set(None),
+            added_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(&txn)
+        .await?;
+        for episode_id in links {
+            episode_file_episodes::ActiveModel {
+                episode_file_id: Set(stored.id),
+                episode_id: Set(episode_id),
+            }
+            .insert(&txn)
+            .await?;
+        }
+        known.push(file.relative_path.clone());
+        inserted.push(stored.id);
+    }
+    txn.commit().await?;
+    Ok(inserted)
+}
+
+/// Makes `file_id` the managed file of the show profile `profile_id` and
+/// clears the previous one; `None` only clears. The file must belong to
+/// the profile's show.
+pub async fn set_managed_file(
+    db: &DatabaseConnection,
+    show_profile_id: i32,
+    file_id: Option<i32>,
+) -> Result<(), ShowError> {
+    let txn = db.begin().await?;
+    let link = show_profiles::Entity::find_by_id(show_profile_id)
+        .one(&txn)
+        .await?
+        .ok_or(ShowError::NotFound)?;
+    if let Some(id) = file_id
+        && episode_files::Entity::find_by_id(id)
+            .filter(episode_files::Column::ShowId.eq(link.show_id))
+            .one(&txn)
+            .await?
+            .is_none()
+    {
+        return Err(ShowError::UnknownReference);
+    }
+    for old in episode_files::Entity::find()
+        .filter(episode_files::Column::ShowProfileId.eq(show_profile_id))
+        .all(&txn)
+        .await?
+    {
+        let mut old: episode_files::ActiveModel = old.into();
+        old.show_profile_id = Set(None);
+        old.update(&txn).await?;
+    }
+    if let Some(id) = file_id {
+        let current = episode_files::Entity::find_by_id(id)
+            .one(&txn)
+            .await?
+            .ok_or(ShowError::NotFound)?;
+        let mut target: episode_files::ActiveModel = current.into();
+        target.show_profile_id = Set(Some(show_profile_id));
+        target.update(&txn).await?;
+    }
+    txn.commit().await?;
+    Ok(())
+}
+
 /// Forgets one episode file; its episode links go with it.
 pub async fn delete_episode_file(db: &DatabaseConnection, file_id: i32) -> Result<(), DbErr> {
     episode_files::Entity::delete_by_id(file_id)
@@ -999,10 +1120,23 @@ pub async fn create_with_episode_files(
     new: NewShow,
     files: &[AdoptedEpisodeFile],
 ) -> Result<shows::Model, ShowError> {
+    create_with_episode_files_and_flags(db, new, &[], files).await
+}
+
+/// [`create_with_episode_files`] with explicit monitored flags for the
+/// given seasons, as an instance import carries them from the source: a
+/// listed season and all its episodes start out with that flag, overriding
+/// the `monitor_option` rule for that season.
+pub async fn create_with_episode_files_and_flags(
+    db: &DatabaseConnection,
+    new: NewShow,
+    season_flags: &[(i32, bool)],
+    files: &[AdoptedEpisodeFile],
+) -> Result<shows::Model, ShowError> {
     check_can_create(db, &new.metadata).await?;
     let unmonitor_covered = new.monitor_option == "missing";
     let txn = db.begin().await?;
-    let (show, episode_ids) = insert_show(&txn, new, &[]).await?;
+    let (show, episode_ids) = insert_show(&txn, new, season_flags).await?;
     for file in files {
         let stored = episode_files::ActiveModel {
             show_id: Set(show.id),

@@ -21,6 +21,10 @@ pub const MOVIE_PROFILE: &str = "movie_profile";
 pub const MOVIE_FILE: &str = "movie_file";
 pub const INDEXER: &str = "indexer";
 pub const DOWNLOAD_CLIENT: &str = "download_client";
+/// A Sonarr series import source resource became this show.
+pub const SHOW: &str = "show";
+/// A Sonarr episode file became this episode file.
+pub const EPISODE_FILE: &str = "episode_file";
 
 /// What a caller sets on a new import source.
 #[derive(Clone, PartialEq, Eq)]
