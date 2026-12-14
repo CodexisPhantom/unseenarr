@@ -1,0 +1,12 @@
+{
+  "name": "[HDR Formats] HDR",
+  "trash_id": "7e1724c5da59e7474803ad25be98f6a3",
+  "trash_description": "All users with HDR-capable equipment should add the HDR custom format.",
+  "default": "true",
+  "custom_formats": [
+    { "name": "HDR", "trash_id": "505d871304820ba7106b693be6fe4a9e", "required": true }
+  ],
+  "quality_profiles": {
+    "include": { "Remux + WEB 2160p": "76a5053bdb2d1e4a8f16a69a37d46c12" }
+  }
+}

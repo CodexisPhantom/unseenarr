@@ -2404,6 +2404,11 @@ export interface components {
             /** @description `create`, `update` or `skip`. */
             action: string;
             kind: string;
+            /**
+             * @description `movie` or `show`: which guide the item belongs to. The same trash
+             *     id may exist once per kind, so a change is identified by all three.
+             */
+            mediaKind: string;
             name: string;
             reason?: string | null;
             /** @description Every score this change sets that differs from the current one. */

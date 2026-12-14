@@ -426,6 +426,59 @@ async fn monitoring_adds_the_missing_released_movies_with_the_collection_default
 }
 
 #[tokio::test]
+async fn monitoring_uses_the_movie_folder_template_for_the_added_movies() {
+    let server = MockServer::start().await;
+    tmdb_collection(&server).await;
+    let lib = library(&server).await;
+    let movie = add_movie(&lib, 603).await;
+    let url = format!("{COLLECTIONS}/{}", movie["collectionId"]);
+    lib.app
+        .owner(Method::DELETE, &format!("{MOVIES}/{}", movie["id"]), None)
+        .await;
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/naming",
+            Some(json!({
+                "movieFolder": "{Movie Collection} - {Movie Title} ({Release Year})"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let (status, patched) = lib
+        .app
+        .owner(
+            Method::PATCH,
+            &url,
+            Some(json!({
+                "monitored": true,
+                "rootFolderId": lib.root,
+                "qualityProfileId": lib.hd,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+
+    let (_, movies) = lib.app.owner(Method::GET, MOVIES, None).await;
+    let mut folders: Vec<&str> = movies
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|movie| movie["folderName"].as_str().unwrap())
+        .collect();
+    folders.sort_unstable();
+    assert_eq!(
+        folders,
+        [
+            "The Matrix Collection - The Matrix (1999)",
+            "The Matrix Collection - The Matrix Reloaded (2003)"
+        ]
+    );
+}
+
+#[tokio::test]
 async fn monitoring_needs_a_root_folder_and_a_profile_and_valid_values() {
     let server = MockServer::start().await;
     tmdb_collection(&server).await;

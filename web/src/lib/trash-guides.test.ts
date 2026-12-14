@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
 	applyItems,
+	effectiveTargetProfileId,
+	selectedProfileMediaKinds,
 	changeActionLabel,
 	changeActionVariant,
 	changeSummary,
@@ -47,6 +49,7 @@ const item = (over: Partial<GuideItem> = {}): GuideItem => ({
 const change = (over: Partial<AppliedChange> = {}): AppliedChange => ({
 	action: 'create',
 	kind: 'custom_format',
+	mediaKind: 'movie',
 	name: 'HDR10',
 	reason: null,
 	scoreChanges: [],
@@ -68,6 +71,12 @@ describe('guideKey', () => {
 	it('keeps kinds apart even with the same trash id', () => {
 		expect(guideKey(item({ kind: 'quality_profile', trashId: 'same' }))).not.toBe(
 			guideKey(item({ kind: 'custom_format', trashId: 'same' }))
+		);
+	});
+
+	it('keeps media kinds apart even with the same kind and trash id', () => {
+		expect(guideKey(item({ trashId: 'same', mediaKind: 'movie' }))).not.toBe(
+			guideKey(item({ trashId: 'same', mediaKind: 'show' }))
 		);
 	});
 });
@@ -185,13 +194,13 @@ describe('applyItems', () => {
 		const changed = item({ trashId: 'two', keepInSync: false });
 
 		expect(applyItems([stored, changed], {})).toEqual([
-			{ kind: 'quality_profile', trashId: 'one', keepInSync: true },
-			{ kind: 'quality_profile', trashId: 'two', keepInSync: false }
+			{ kind: 'quality_profile', mediaKind: 'movie', trashId: 'one', keepInSync: true },
+			{ kind: 'quality_profile', mediaKind: 'movie', trashId: 'two', keepInSync: false }
 		]);
 
-		expect(applyItems([stored, changed], { 'quality_profile:two': true })[1].keepInSync).toBe(
-			true
-		);
+		expect(
+			applyItems([stored, changed], { 'movie:quality_profile:two': true })[1].keepInSync
+		).toBe(true);
 	});
 });
 
@@ -201,12 +210,52 @@ describe('applyItems with a target profile', () => {
 		const format = item({ kind: 'custom_format', trashId: 'format' });
 
 		expect(applyItems([profile, format], {}, 42)).toEqual([
-			{ kind: 'quality_profile', trashId: 'profile', keepInSync: false, targetProfileId: 42 },
-			{ kind: 'custom_format', trashId: 'format', keepInSync: false }
+			{
+				kind: 'quality_profile',
+				mediaKind: 'movie',
+				trashId: 'profile',
+				keepInSync: false,
+				targetProfileId: 42
+			},
+			{ kind: 'custom_format', mediaKind: 'movie', trashId: 'format', keepInSync: false }
 		]);
 		expect(applyItems([profile], {}, null)).toEqual([
-			{ kind: 'quality_profile', trashId: 'profile', keepInSync: false }
+			{ kind: 'quality_profile', mediaKind: 'movie', trashId: 'profile', keepInSync: false }
 		]);
+	});
+
+	it('sends the media kind of a show item', () => {
+		const show = item({ kind: 'custom_format', mediaKind: 'show', trashId: 'show-format' });
+		expect(applyItems([show], {})).toEqual([
+			{ kind: 'custom_format', mediaKind: 'show', trashId: 'show-format', keepInSync: false }
+		]);
+	});
+});
+
+describe('effectiveTargetProfileId', () => {
+	const profiles = [
+		{ id: 42, mediaKind: 'movie' },
+		{ id: 43, mediaKind: 'show' }
+	];
+
+	it('lists the media kinds of the selected guide profiles', () => {
+		const movie = item({ trashId: 'movie-profile' });
+		const show = item({ trashId: 'show-profile', mediaKind: 'show' });
+		const format = item({ kind: 'custom_format', mediaKind: 'show' });
+		expect(selectedProfileMediaKinds([movie, show, format])).toEqual(['movie', 'show']);
+		expect(selectedProfileMediaKinds([format])).toEqual([]);
+	});
+
+	it('keeps a target of the selected media kind only', () => {
+		const movie = item({ trashId: 'movie-profile' });
+		const show = item({ trashId: 'show-profile', mediaKind: 'show' });
+		expect(effectiveTargetProfileId([movie], profiles, 42)).toBe(42);
+		expect(effectiveTargetProfileId([show], profiles, 43)).toBe(43);
+		expect(effectiveTargetProfileId([movie], profiles, 43)).toBeNull();
+		expect(effectiveTargetProfileId([show], profiles, 42)).toBeNull();
+		expect(effectiveTargetProfileId([movie, show], profiles, 42)).toBeNull();
+		expect(effectiveTargetProfileId([movie], profiles, null)).toBeNull();
+		expect(effectiveTargetProfileId([movie], profiles, 999)).toBeNull();
 	});
 });
 

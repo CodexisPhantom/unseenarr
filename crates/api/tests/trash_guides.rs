@@ -21,6 +21,10 @@ const HDR: &str = "493b6d1dbec3c3364c59d7607f7e3405";
 const PROFILE: &str = "d1d67249d3890e49bc12e275d989a7e9";
 const SIZE: &str = "aed34b9f60ee115dfa7918b742336277";
 const GROUP: &str = "ef20e67b95a381fb3bc6d1f06ea24f46";
+const HDR_SHOW: &str = "505d871304820ba7106b693be6fe4a9e";
+const PROFILE_SHOW: &str = "76a5053bdb2d1e4a8f16a69a37d46c12";
+const SIZE_SHOW: &str = "bef99584217af744e404ed44a33af589";
+const GROUP_SHOW: &str = "7e1724c5da59e7474803ad25be98f6a3";
 
 struct App {
     router: Router,
@@ -284,7 +288,7 @@ async fn sync_stores_every_item_and_a_second_sync_changes_nothing() {
 
     let first = sync(&app).await;
     assert_eq!(first["changed"], true);
-    assert_eq!(first["added"], 6);
+    assert_eq!(first["added"], 10);
 
     let items = get(&app, "/api/v1/trash-guides").await;
     // The profile fixture carries a trash_url; the sync that just ran stamps
@@ -298,12 +302,30 @@ async fn sync_stores_every_item_and_a_second_sync_changes_nothing() {
     assert!(!items["lastSyncAt"].is_null(), "{items}");
     let items = items["items"].clone();
     let items = items.as_array().unwrap();
-    assert_eq!(items.len(), 6);
+    assert_eq!(items.len(), 10);
     let count = |kind: &str| items.iter().filter(|item| item["kind"] == kind).count();
-    assert_eq!(count("custom_format"), 3);
-    assert_eq!(count("cf_group"), 1);
-    assert_eq!(count("quality_profile"), 1);
-    assert_eq!(count("quality_size"), 1);
+    assert_eq!(count("custom_format"), 4);
+    assert_eq!(count("cf_group"), 2);
+    assert_eq!(count("quality_profile"), 2);
+    assert_eq!(count("quality_size"), 2);
+    // The Radarr tree loads as `movie`, the Sonarr tree as `show` (#364).
+    let media_count = |media_kind: &str| {
+        items
+            .iter()
+            .filter(|item| item["mediaKind"] == media_kind)
+            .count()
+    };
+    assert_eq!(media_count("movie"), 6);
+    assert_eq!(media_count("show"), 4);
+    let show_profile = items
+        .iter()
+        .find(|item| item["trashId"] == PROFILE_SHOW)
+        .unwrap();
+    assert_eq!(show_profile["mediaKind"], "show");
+    assert_eq!(
+        show_profile["trashUrl"],
+        "https://trash-guides.info/Sonarr/sonarr-setup-quality-profiles/#remux-web-2160p"
+    );
     assert!(items.iter().all(|item| item["state"] == "not_applied"));
     for kind in ["cf_group", "quality_profile"] {
         let item = items.iter().find(|item| item["kind"] == kind).unwrap();
@@ -776,6 +798,128 @@ async fn a_target_profile_id_is_validated() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    // A target of the other media kind is a validation error (#364): the
+    // movie guide profile cannot be written onto a show profile.
+    let show_target = db::profiles::create(
+        &app.state.db,
+        db::profiles::Values {
+            media_kind: "show".to_owned(),
+            name: "Show only".to_owned(),
+            upgrade_allowed: false,
+            cutoff_quality_id: 1,
+            items: json!([]),
+            language: "any".to_owned(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_format_score: 1,
+            protocol_preference: None,
+            format_scores: Vec::new(),
+        },
+    )
+    .await
+    .unwrap()
+    .id;
+    let (status, reply) = apply(
+        &app,
+        json!({ "items": [{ "kind": "quality_profile", "trashId": PROFILE, "targetProfileId": show_target }] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+}
+
+#[tokio::test]
+async fn applying_a_sonarr_profile_creates_a_show_profile_with_sonarr_quality_names() {
+    let (app, _server) = synced_app().await;
+    // The Sonarr fixture names its cutoff `Bluray-2160p Remux` (#364). It
+    // must resolve to the stored Radarr id of Remux-2160p, create the show
+    // HDR format, and leave the movie profiles untouched.
+    let (status, reply) = apply(
+        &app,
+        json!({ "items": [{ "kind": "quality_profile", "trashId": PROFILE_SHOW, "mediaKind": "show" }] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let changes = reply["changes"].as_array().unwrap();
+    assert!(
+        changes.iter().all(|change| change["mediaKind"] == "show"),
+        "{reply}"
+    );
+    let creates = |kind: &str| {
+        changes
+            .iter()
+            .filter(|c| c["kind"] == kind && c["action"] == "create")
+            .count()
+    };
+    assert_eq!(creates("custom_format"), 1, "{reply}");
+    assert_eq!(creates("quality_profile"), 1, "{reply}");
+
+    let profile = db::profiles::find_by_trash_id_for_kind(&app.state.db, "show", PROFILE_SHOW)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(profile.name, "Remux + WEB 2160p");
+    assert_eq!(
+        profile.cutoff_quality_id,
+        unseenarr_core::quality::Quality::Remux2160p.id()
+    );
+    assert_eq!(profile.items.as_array().unwrap().len(), 6);
+    assert!(
+        db::profiles::find_by_trash_id_for_kind(&app.state.db, "movie", PROFILE_SHOW)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let format = db::custom_formats::find_by_trash_id_for_kind(&app.state.db, "show", HDR_SHOW)
+        .await
+        .unwrap()
+        .unwrap();
+    let scores = db::profiles::format_scores(&app.state.db, profile.id)
+        .await
+        .unwrap();
+    assert_eq!(scores.len(), 1);
+    assert_eq!(scores[0].custom_format_id, format.id);
+    assert_eq!(scores[0].score, 500);
+}
+
+#[tokio::test]
+async fn applying_a_sonarr_quality_size_updates_only_the_show_definitions() {
+    let (app, _server) = synced_app().await;
+    let movie_before = db::quality_definitions::list_for_kind(&app.state.db, "movie")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.quality_id == unseenarr_core::quality::Quality::Remux2160p.id())
+        .unwrap();
+    let (status, reply) = apply(
+        &app,
+        json!({ "items": [{ "kind": "quality_size", "trashId": SIZE_SHOW, "mediaKind": "show" }] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let show = db::quality_definitions::list_for_kind(&app.state.db, "show")
+        .await
+        .unwrap();
+    // `Bluray-2160p Remux` in the Sonarr file is Remux-2160p stored.
+    let remux = show
+        .iter()
+        .find(|row| row.quality_id == unseenarr_core::quality::Quality::Remux2160p.id())
+        .unwrap();
+    assert_eq!(remux.min_size, 187.4);
+    assert_eq!(remux.preferred_size, Some(995.0));
+    assert_eq!(remux.max_size, Some(1000.0));
+    let webdl = show
+        .iter()
+        .find(|row| row.quality_id == unseenarr_core::quality::Quality::WebDl1080p.id())
+        .unwrap();
+    assert_eq!(webdl.min_size, 15.0);
+    let movie_after = db::quality_definitions::list_for_kind(&app.state.db, "movie")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.quality_id == movie_before.quality_id)
+        .unwrap();
+    assert_eq!(movie_after.min_size, movie_before.min_size);
+    assert_eq!(movie_after.max_size, movie_before.max_size);
 }
 
 #[tokio::test]
@@ -844,6 +988,18 @@ async fn a_group_is_browse_only() {
     assert_eq!(status, StatusCode::OK, "{reply}");
     let changes = reply["changes"].as_array().unwrap();
     assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0]["action"], "skip");
+    assert_eq!(changes[0]["reason"], "browse_only");
+    // The Sonarr group is browse-only too (#364).
+    let (status, reply) = apply(
+        &app,
+        json!({ "items": [{ "kind": "cf_group", "trashId": GROUP_SHOW, "mediaKind": "show" }] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let changes = reply["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0]["mediaKind"], "show");
     assert_eq!(changes[0]["action"], "skip");
     assert_eq!(changes[0]["reason"], "browse_only");
 }

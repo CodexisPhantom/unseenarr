@@ -15,8 +15,11 @@
 	import { Switch } from '#lib/components/ui/switch/index.js';
 	import * as Table from '#lib/components/ui/table/index.js';
 	import { session } from '#lib/session.svelte.js';
+	import { mediaKindLabel } from '#lib/root-folders.js';
 	import {
 		applyItems,
+		effectiveTargetProfileId,
+		selectedProfileMediaKinds,
 		changeActionLabel,
 		changeActionVariant,
 		changeSummary,
@@ -93,6 +96,16 @@
 	const selectedHasProfile = $derived(
 		selectedItems.some((entry) => entry.kind === 'quality_profile')
 	);
+	const selectedProfileKinds = $derived(selectedProfileMediaKinds(selectedItems));
+	const targetKind = $derived(
+		selectedProfileKinds.length === 1 ? selectedProfileKinds[0] : null
+	);
+	const targetProfiles = $derived(
+		targetKind ? (profiles.data ?? []).filter((profile) => profile.mediaKind === targetKind) : []
+	);
+	const effectiveTarget = $derived(
+		effectiveTargetProfileId(selectedItems, profiles.data ?? [], targetProfileId)
+	);
 	const diffRows = $derived(
 		diffItem
 			? diffLines(
@@ -124,7 +137,14 @@
 	const plan = createMutation(() => ({
 		mutationFn: async (chosen: GuideItem[]) => {
 			const { data, error } = await api.POST('/api/v1/trash-guides/apply', {
-				body: { dryRun: true, items: applyItems(chosen, keepInSync, targetProfileId) }
+				body: {
+					dryRun: true,
+					items: applyItems(
+						chosen,
+						keepInSync,
+						effectiveTargetProfileId(chosen, profiles.data ?? [], targetProfileId)
+					)
+				}
 			});
 			if (!data) throw new Error(error?.detail ?? 'The preview could not be built.');
 			return data;
@@ -138,7 +158,10 @@
 	const applyNow = createMutation(() => ({
 		mutationFn: async () => {
 			const { data, error } = await api.POST('/api/v1/trash-guides/apply', {
-				body: { dryRun: false, items: applyItems(selectedItems, keepInSync, targetProfileId) }
+				body: {
+					dryRun: false,
+					items: applyItems(selectedItems, keepInSync, effectiveTarget)
+				}
 			});
 			if (!data) throw new Error(error?.detail ?? 'The guides could not be applied.');
 			return data;
@@ -290,34 +313,41 @@
 		</div>
 
 		{#if manage && selectedHasProfile}
-			<div class="mt-4 flex max-w-xl flex-wrap items-end gap-3">
-				<div class="grid flex-1 gap-1.5">
-					<Label for="trash-guide-target">Target quality profile</Label>
-					<Select.Root
-						type="single"
-						value={targetProfileId === null ? 'new' : String(targetProfileId)}
-						onValueChange={(value) =>
-							(targetProfileId = value === 'new' ? null : Number(value))}
-					>
-						<Select.Trigger id="trash-guide-target" class="w-full">
-							{profiles.data?.find((profile) => profile.id === targetProfileId)?.name ??
-								'Create new profile'}
-						</Select.Trigger>
-						<Select.Content>
-							<Select.Item value="new" label="Create new profile" />
-							{#each profiles.data ?? [] as profile (profile.id)}
-								<Select.Item value={String(profile.id)} label={profile.name} />
-							{/each}
-						</Select.Content>
-					</Select.Root>
-					{#if profiles.isError}
-						<p class="text-xs text-destructive">{profiles.error.message}</p>
-					{/if}
+			{#if targetKind}
+				<div class="mt-4 flex max-w-xl flex-wrap items-end gap-3">
+					<div class="grid flex-1 gap-1.5">
+						<Label for="trash-guide-target">Target quality profile</Label>
+						<Select.Root
+							type="single"
+							value={effectiveTarget === null ? 'new' : String(effectiveTarget)}
+							onValueChange={(value) =>
+								(targetProfileId = value === 'new' ? null : Number(value))}
+						>
+							<Select.Trigger id="trash-guide-target" class="w-full">
+								{targetProfiles.find((profile) => profile.id === effectiveTarget)?.name ??
+									'Create new profile'}
+							</Select.Trigger>
+							<Select.Content>
+								<Select.Item value="new" label="Create new profile" />
+								{#each targetProfiles as profile (profile.id)}
+									<Select.Item value={String(profile.id)} label={profile.name} />
+								{/each}
+							</Select.Content>
+						</Select.Root>
+						{#if profiles.isError}
+							<p class="text-xs text-destructive">{profiles.error.message}</p>
+						{/if}
+					</div>
+					<p class="pb-1 text-sm text-muted-foreground">
+						A chosen profile keeps its name and takes the guide settings and scores.
+					</p>
 				</div>
-				<p class="pb-1 text-sm text-muted-foreground">
-					A chosen profile keeps its name and takes the guide settings and scores.
+			{:else}
+				<p class="mt-4 max-w-xl text-sm text-muted-foreground">
+					The selected guide profiles cover movies and TV shows. Apply them without a target
+					profile to create each one.
 				</p>
-			</div>
+			{/if}
 		{/if}
 
 		{#if filtered.length === 0}
@@ -372,6 +402,9 @@
 									{/if}
 									<Table.Cell>
 										<span class="font-medium">{entry.name}</span>
+										<span class="ms-2 text-sm text-muted-foreground">
+											{mediaKindLabel(entry.mediaKind)}
+										</span>
 										{#if entry.trashUrl}
 											<!-- External guide page; the API only serves validated https://trash-guides.info URLs. -->
 											<!-- eslint-disable svelte/no-navigation-without-resolve -->
@@ -454,7 +487,9 @@
 							<div class="min-w-0">
 								<p class="font-medium">{entry.name}</p>
 								<p class="text-sm text-muted-foreground">
-									{kindLabel(entry.kind)}{entry.reason ? ` · ${entry.reason}` : ''}
+									{kindLabel(entry.kind)} · {mediaKindLabel(
+										entry.mediaKind
+									)}{entry.reason ? ` · ${entry.reason}` : ''}
 								</p>
 								{#if entry.scoreChanges.length > 0}
 									<ul class="mt-1 space-y-0.5 text-sm tabular-nums">

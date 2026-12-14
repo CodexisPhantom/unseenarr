@@ -351,6 +351,9 @@ impl AppState {
         secret: &str,
         base_url: Option<&str>,
     ) -> AuthResult<Self> {
+        // An invalid base URL must stop startup. `from_url` would
+        // otherwise mount the app at the root.
+        base_path::validate(base_url).map_err(AuthError::internal)?;
         let base_path = base_path::from_url(base_url);
         let trusted_proxies = audit::parse_trusted_proxies(
             std::env::var("UNSEENARR_TRUSTED_PROXIES").ok().as_deref(),

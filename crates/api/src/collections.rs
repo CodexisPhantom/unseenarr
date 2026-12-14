@@ -11,7 +11,6 @@ use db::movies::{Metadata, MovieError, NewMovie};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use unseenarr_core::metadata::{MetadataError, MetadataProvider, MovieSummary};
-use unseenarr_core::naming;
 use unseenarr_core::permission::Permission;
 use utoipa::ToSchema;
 
@@ -306,7 +305,8 @@ pub(crate) async fn add_missing(
         let Some(metadata) = Metadata::from_details(&details) else {
             continue;
         };
-        let folder_name = naming::movie_folder_name(&metadata.title, metadata.year);
+        let folder_name =
+            crate::naming_settings::movie_folder(state, &metadata, Some(&row.title)).await?;
         let created = db::movies::create(
             &state.db,
             NewMovie {

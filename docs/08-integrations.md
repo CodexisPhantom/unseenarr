@@ -89,14 +89,18 @@ does not apply to it; the check on the URL itself still does.
 
 | | |
 |---|---|
-| Source | The JSON files in the public TRaSH-Guides GitHub repository (Radarr custom formats, custom format groups, quality profiles, quality sizes) |
+| Source | The JSON files in the public TRaSH-Guides GitHub repository (Radarr and Sonarr custom formats, custom format groups, quality profiles, quality sizes) |
 | Auth | None |
 | Rate limits | One download of the repository archive per sync; default once a day; conditional request so an unchanged guide costs nothing |
 | Failure | Keep the stored copy; report the error on the task |
 | Mock | A small copy of the guide folder as fixtures |
 
 The guide repository publishes one JSON file per item below
-`docs/json/radarr/`:
+`docs/json/radarr/` and `docs/json/sonarr/`, in the same folder layout.
+The Radarr tree stores as media kind `movie` and the Sonarr tree as `show`
+(issue #364). The two trees publish separate files, so the same trash id
+may exist once per media kind, and uniqueness is per media kind, kind and
+trash id:
 
 | Folder | Kind | Fields used |
 |---|---|---|
@@ -105,23 +109,29 @@ The guide repository publishes one JSON file per item below
 | `quality-profiles/` | `quality_profile` | `trash_id`, `name`, `trash_description`, `upgradeAllowed`, `cutoff` (quality or group name), `minFormatScore`, `cutoffFormatScore`, `minUpgradeFormatScore`, `language`, `items` (quality name, `allowed`, optional nested `items` for a group), `formatItems` (format name to custom format trash id) |
 | `quality-size/` | `quality_size` | `trash_id`, `type`, `qualities` (quality name, `min`, `preferred`, `max` in megabytes per minute). The file has no `name`; the file stem is the stored name |
 
-Groups are browse-only in this version: applying one would write scores into
-profiles, and those scores belong to the profile apply.
+Groups are browse-only in both trees: applying one would write scores into
+profiles, and those scores belong to the profile apply in the same tree.
+Applying a group returns a `skip` change with reason `browse_only`.
 
 Sync sends one conditional request to
 `https://api.github.com/repos/TRaSH-Guides/Guides/commits/master` with the
 stored ETag; `304 Not Modified` ends the sync. A new commit downloads
 `https://codeload.github.com/TRaSH-Guides/Guides/zip/{sha}` once. The codeload
 archive does not answer `If-None-Match`, so the conditional request is on the
-commits endpoint. Every item is stored in `trash_guide_items` with its kind,
-trash id, name, description, raw JSON and the guide commit.
+commits endpoint. Every item is stored in `trash_guide_items` with its media
+kind, kind, trash id, name, description, raw JSON and the guide commit.
 
 Applying is a plan followed by an execution: the plan lists `create`,
 `update` and `skip` changes and is returned unchanged for a dry run. Applying a
 custom format creates or updates it; applying a quality profile creates the
 custom formats it references when they are missing and sets their scores;
 applying a quality size overwrites the listed quality definitions. The custom formats a profile apply creates inherit the
-profile's keep-in-sync flag. An applied
+profile's keep-in-sync flag. Quality names resolve in the naming of the
+item's own tree: a Sonarr item names `Bluray-2160p Remux` where a Radarr
+item names `Remux-2160p`, and both resolve to the stored quality id. The
+Sonarr compat layer maps that id back to Sonarr's on output. An unknown
+name in the item's tree is an invalid guide item, never a guess at the
+other tree. An applied
 item can be kept in sync: the task re-applies it when the guide changed, and an
 item whose local copy no longer equals the snapshot taken at apply time is
 reported as `changed_locally` and never overwritten.
@@ -131,9 +141,12 @@ need (issue #131):
 
 - `GET /api/v1/trash-guides` returns `{ items, lastSyncAt }`. `lastSyncAt` is
   the last completed sync (scheduled or manual), recorded on every successful
-  sync and never on a failed download. Each item also carries `trashUrl` when
-  its guide JSON has one: the parser keeps it only for HTTPS URLs on
-  `trash-guides.info`, and the API re-checks it before serving it.
+  sync and never on a failed download. Each item carries `mediaKind`
+  (`movie` or `show`) and `trashUrl` when its guide JSON has one: the parser
+  keeps it only for HTTPS URLs on `trash-guides.info`, and the API re-checks
+  it before serving it. An apply item carries `mediaKind` too (default
+  `movie`), and an apply change is identified by media kind, kind and trash
+  id.
 - A profile change in the apply plan lists every score it sets that differs
   (`scoreChanges`: format trash id and name, old score or `null` for a new
   profile/format, new score), so a dry run previews each created format and
@@ -142,8 +155,9 @@ need (issue #131):
   profile is written onto that existing local profile, which keeps its name
   and gains the guide's trash id linkage. Without it the profile is created
   (or updated through its existing trash id link). A target on any other kind
-  is a validation error; an unknown target is `404`; a guide item already
-  linked to a different profile reports `target_taken`.
+  is a validation error; an unknown target is `404`; a target whose media
+  kind differs from the guide item's is a validation error; a guide item
+  already linked to a different profile reports `target_taken`.
 - Items in `changed_locally` or `update_available` state carry `appliedLocal`
   (the snapshot from the last apply), `currentLocal` (the local object now)
   and, for `update_available`, `guideData` (the new guide content). All three
