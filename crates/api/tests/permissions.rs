@@ -552,6 +552,11 @@ fn app_router_passes_route_coverage() {
                 Permission::LibraryEdit
             ),
             profiles(
+                Method::POST,
+                "/api/v1/movies/bulk-edit",
+                Permission::LibraryEdit
+            ),
+            profiles(
                 Method::DELETE,
                 "/api/v1/movies/{id}",
                 Permission::LibraryDelete
@@ -585,6 +590,11 @@ fn app_router_passes_route_coverage() {
             profiles(Method::POST, "/api/v1/shows", Permission::LibraryAdd),
             profiles(Method::GET, "/api/v1/shows/{id}", Permission::LibraryRead),
             profiles(Method::PATCH, "/api/v1/shows/{id}", Permission::LibraryEdit),
+            profiles(
+                Method::POST,
+                "/api/v1/shows/bulk-edit",
+                Permission::LibraryEdit
+            ),
             profiles(
                 Method::PATCH,
                 "/api/v1/shows/{id}/seasons/{season_number}",

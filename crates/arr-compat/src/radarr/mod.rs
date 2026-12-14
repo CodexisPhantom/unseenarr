@@ -117,6 +117,13 @@ pub const COMPAT_ENDPOINTS: &[CompatEndpoint] = &[
         fixture: "movie.json",
         status: 202,
     },
+    // The bulk editor answers with the changed movies, like upstream.
+    CompatEndpoint {
+        method: "PUT",
+        path: "/radarr/api/v3/movie/editor",
+        fixture: "movie.json",
+        status: 200,
+    },
     CompatEndpoint {
         method: "PUT",
         path: "/radarr/api/v3/movie/{id}",
