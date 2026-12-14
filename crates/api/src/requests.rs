@@ -1238,7 +1238,19 @@ async fn decide_and_fulfil(
     {
         return Err(state_conflict(row));
     }
-    let approved = load(state, row.id).await?;
+    let approved = match load(state, row.id).await {
+        Ok(approved) => approved,
+        Err(error) => {
+            tracing::error!(title = %error.title, "requests fulfilment: reload after approval");
+            // The approval transition already landed; fulfil from the row
+            // as decided rather than stranding it in `approved`.
+            let mut approved = row.clone();
+            approved.state = RequestState::Approved.as_str().to_owned();
+            approved.decided_by = Some(caller.user_id().to_owned());
+            approved.decided_by_name = Some(name.clone());
+            approved
+        }
+    };
     let mut approved_data = json!({
         "libraryId": approved.library_id,
         "state": "approved",
@@ -1255,73 +1267,96 @@ async fn decide_and_fulfil(
     publish_updated(state, &approved);
 
     let outcome = fulfil(state, caller, &actor, ip, &approved).await;
+    // Recording a fulfilled outcome can fail after the add already ran
+    // (a transient database error). Downgrade to `failed` then, which an
+    // approver can retry (linking the title that was added), rather than
+    // stranding the row in `approved`, a state no route can act on.
+    let mut recording_failed_reason: Option<String> = None;
     if outcome.fulfilled {
-        if !db::requests::mark_fulfilled(&state.db, row.id, outcome.movie_id, outcome.show_id)
+        match db::requests::mark_fulfilled(&state.db, row.id, outcome.movie_id, outcome.show_id)
             .await
-            .map_err(failed)?
         {
-            return Err(state_conflict(&approved));
-        }
-        let updated = load(state, row.id).await?;
-        let mut data = json!({
-            "libraryId": updated.library_id,
-            "state": "fulfilled",
-            "selfApproval": self_approval,
-            "alreadyInLibrary": outcome.already_in_library,
-        });
-        if let Some(movie_id) = updated.movie_id {
-            data["movieId"] = json!(movie_id);
-        }
-        if let Some(show_id) = updated.show_id {
-            data["showId"] = json!(show_id);
-        }
-        if let Some(profile_id) = outcome.quality_profile_id {
-            data["qualityProfileId"] = json!(profile_id);
-        }
-        if outcome.profile_fallback {
-            data["profileFallback"] = json!(true);
-            if let Some(chosen) = &row.quality_profile_name {
-                data["chosenQualityProfileName"] = json!(chosen);
+            Ok(true) => {
+                let updated = load(state, row.id).await?;
+                let mut data = json!({
+                    "libraryId": updated.library_id,
+                    "state": "fulfilled",
+                    "selfApproval": self_approval,
+                    "alreadyInLibrary": outcome.already_in_library,
+                });
+                if let Some(movie_id) = updated.movie_id {
+                    data["movieId"] = json!(movie_id);
+                }
+                if let Some(show_id) = updated.show_id {
+                    data["showId"] = json!(show_id);
+                }
+                if let Some(profile_id) = outcome.quality_profile_id {
+                    data["qualityProfileId"] = json!(profile_id);
+                }
+                if outcome.profile_fallback {
+                    data["profileFallback"] = json!(true);
+                    if let Some(chosen) = &row.quality_profile_name {
+                        data["chosenQualityProfileName"] = json!(chosen);
+                    }
+                }
+                let event = Event::new("request.fulfilled")
+                    .target("request", row.id)
+                    .data(data);
+                record(state, &actor, ip, event).await;
+                notify(state, "request_fulfilled", notification_payload(&updated)).await;
+                publish_updated(state, &updated);
+                return Ok(updated);
+            }
+            Ok(false) => {
+                if let Ok(current) = load(state, row.id).await
+                    && current.state == RequestState::Fulfilled.as_str()
+                {
+                    return Ok(current);
+                }
+                recording_failed_reason = Some("fulfilment could not be recorded".to_owned());
+            }
+            Err(error) => {
+                tracing::error!(%error, "requests fulfilment: recording fulfilled");
+                recording_failed_reason = Some("fulfilment could not be recorded".to_owned());
             }
         }
-        let event = Event::new("request.fulfilled")
-            .target("request", row.id)
-            .data(data);
-        record(state, &actor, ip, event).await;
-        notify(state, "request_fulfilled", notification_payload(&updated)).await;
-        publish_updated(state, &updated);
-        Ok(updated)
-    } else {
-        let reason = outcome.reason.as_deref().unwrap_or("fulfilment failed");
-        if !db::requests::mark_failed(&state.db, row.id, reason)
-            .await
-            .map_err(failed)?
-        {
-            return Err(state_conflict(&approved));
-        }
-        let updated = load(state, row.id).await?;
-        let mut data = json!({
-            "libraryId": updated.library_id,
-            "state": "failed",
-            "reason": reason,
-            "selfApproval": self_approval,
-        });
-        if let Some(profile_id) = outcome.quality_profile_id {
-            data["qualityProfileId"] = json!(profile_id);
-        }
-        if outcome.profile_fallback {
-            data["profileFallback"] = json!(true);
-            if let Some(chosen) = &row.quality_profile_name {
-                data["chosenQualityProfileName"] = json!(chosen);
-            }
-        }
-        let event = Event::new("request.failed")
-            .target("request", row.id)
-            .data(data);
-        record(state, &actor, ip, event).await;
-        publish_updated(state, &updated);
-        Ok(updated)
     }
+    let reason = recording_failed_reason
+        .as_deref()
+        .or(outcome.reason.as_deref())
+        .unwrap_or("fulfilment failed");
+    let recorded = db::requests::mark_failed(&state.db, row.id, reason)
+        .await
+        .map_err(failed)?;
+    if !recorded {
+        let current = load(state, row.id).await?;
+        if current.state == RequestState::Fulfilled.as_str() {
+            return Ok(current);
+        }
+        return Err(state_conflict(&approved));
+    }
+    let updated = load(state, row.id).await?;
+    let mut data = json!({
+        "libraryId": updated.library_id,
+        "state": "failed",
+        "reason": reason,
+        "selfApproval": self_approval,
+    });
+    if let Some(profile_id) = outcome.quality_profile_id {
+        data["qualityProfileId"] = json!(profile_id);
+    }
+    if outcome.profile_fallback {
+        data["profileFallback"] = json!(true);
+        if let Some(chosen) = &row.quality_profile_name {
+            data["chosenQualityProfileName"] = json!(chosen);
+        }
+    }
+    let event = Event::new("request.failed")
+        .target("request", row.id)
+        .data(data);
+    record(state, &actor, ip, event).await;
+    publish_updated(state, &updated);
+    Ok(updated)
 }
 
 fn self_approval_refused(row: &media_requests::Model, caller: &Caller) -> Option<Problem> {
