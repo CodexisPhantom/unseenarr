@@ -24,7 +24,7 @@ use serde::Deserialize;
 use tokio::sync::Mutex;
 use url::Url;
 
-use crate::http::{OutboundClient, UrlError};
+use crate::http::{OutboundClient, UrlError, check_forwarded_url};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum QbError {
@@ -389,10 +389,18 @@ impl QbClient {
     pub async fn add(&self, category: &str, url: &str) -> Result<Option<String>, QbError> {
         check_category(category)?;
         let scheme = Url::parse(url).map(|url| url.scheme().to_owned());
-        if !matches!(scheme.as_deref(), Ok("magnet" | "http" | "https")) {
-            return Err(QbError::Unavailable(
-                "only a magnet link or an http(s) torrent URL can be added".to_owned(),
-            ));
+        match scheme.as_deref() {
+            Ok("magnet") => {}
+            // qBittorrent fetches a torrent URL itself, so an http(s) URL
+            // passes the forwarded URL check (docs/11) before it is sent on.
+            Ok("http" | "https") => {
+                check_forwarded_url(url).await?;
+            }
+            _ => {
+                return Err(QbError::Unavailable(
+                    "only a magnet link or an http(s) torrent URL can be added".to_owned(),
+                ));
+            }
         }
         self.ensure_category(category).await?;
         let response = self
@@ -982,6 +990,22 @@ Found",
         // A file path is never passed on to the client.
         assert!(client.add("unseenarr", "file:///etc/passwd").await.is_err());
         assert!(client.add("unseenarr", "not a url").await.is_err());
+        // qBittorrent fetches a torrent URL itself, so a URL in a blocked
+        // address class never reaches it (docs/11).
+        for url in [
+            "http://169.254.169.254/1.torrent",
+            "http://[fe80::1]/1.torrent",
+            "http://0.0.0.0/1.torrent",
+            "http://255.255.255.255/1.torrent",
+            "http://224.0.0.1/1.torrent",
+            "http://[ff02::1]/1.torrent",
+        ] {
+            assert_eq!(
+                client.add("unseenarr", url).await,
+                Err(QbError::Url(UrlError::Address)),
+                "{url}"
+            );
+        }
         assert_eq!(requests_to(&server, "/api/v2/torrents/add").await.len(), 1);
     }
 

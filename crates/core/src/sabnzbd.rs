@@ -11,9 +11,8 @@ use std::fmt;
 
 use reqwest::StatusCode;
 use serde::Deserialize;
-use url::Url;
 
-use crate::http::{OutboundClient, UrlError};
+use crate::http::{OutboundClient, UrlError, check_forwarded_url};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SabError {
@@ -205,11 +204,16 @@ impl SabClient {
     }
 
     /// Authenticates with the key and returns the version, e.g. "4.3.2".
-    pub async fn test(&self) -> Result<String, SabError> {
+    /// An empty category is refused first: it can never hold our slots.
+    pub async fn test(&self, category: &str) -> Result<String, SabError> {
+        check_category(category)?;
         // The version call does not require the key, so the queue call runs
         // first: it rejects a wrong key.
-        self.api("the queue call", &[("mode", "queue"), ("limit", "1")])
-            .await?;
+        self.api(
+            "the queue call",
+            &[("mode", "queue"), ("cat", category), ("limit", "1")],
+        )
+        .await?;
         let json = self.api("the version call", &[("mode", "version")]).await?;
         let answer: VersionAnswer = serde_json::from_value(json).map_err(|_| {
             SabError::Unavailable("the version call did not return a version".to_owned())
@@ -231,12 +235,10 @@ impl SabClient {
         name: Option<&str>,
     ) -> Result<Option<String>, SabError> {
         check_category(category)?;
-        let scheme = Url::parse(url).map(|url| url.scheme().to_owned());
-        if !matches!(scheme.as_deref(), Ok("http" | "https")) {
-            return Err(SabError::Unavailable(
-                "only an http(s) link to an NZB can be added".to_owned(),
-            ));
-        }
+        // SABnzbd fetches this URL itself, so it passes the forwarded URL
+        // check (docs/11): http(s) only, and no blocked address class,
+        // literal or resolved.
+        check_forwarded_url(url).await?;
         let nzbname = name.filter(|n| !n.trim().is_empty());
         let mut params = vec![("mode", "addurl"), ("name", url), ("cat", category)];
         if let Some(nzbname) = nzbname {
@@ -414,7 +416,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        assert_eq!(client(&server).test().await.as_deref(), Ok("4.3.2"));
+        assert_eq!(client(&server).test("radarr").await.as_deref(), Ok("4.3.2"));
     }
 
     #[tokio::test]
@@ -425,7 +427,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(401).set_body_string("error: API Key Incorrect"))
             .mount(&server)
             .await;
-        assert_eq!(client(&server).test().await, Err(SabError::ApiKey));
+        assert_eq!(client(&server).test("radarr").await, Err(SabError::ApiKey));
 
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -434,7 +436,7 @@ mod tests {
             .mount(&server)
             .await;
         assert!(matches!(
-            client(&server).test().await,
+            client(&server).test("radarr").await,
             Err(SabError::Unavailable(_))
         ));
     }
@@ -512,6 +514,58 @@ mod tests {
                 .is_err()
         );
         assert!(client.add("radarr", "not a url", None).await.is_err());
+        // One URL of every blocked address class: SABnzbd would fetch the
+        // NZB itself, so none of these may reach it (docs/11).
+        for url in [
+            "http://169.254.169.254/file.nzb",
+            "http://[fe80::1]/file.nzb",
+            "http://0.0.0.0/file.nzb",
+            "http://[::]/file.nzb",
+            "http://255.255.255.255/file.nzb",
+            "http://224.0.0.1/file.nzb",
+            "http://[ff02::1]/file.nzb",
+            "http://[::ffff:169.254.169.254]/file.nzb",
+            "http://2852039166/file.nzb",
+        ] {
+            assert_eq!(
+                client.add("radarr", url, None).await,
+                Err(SabError::Url(UrlError::Address)),
+                "{url}"
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn add_forwards_a_local_name_that_resolves_to_an_allowed_address() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api"))
+            .and(query_param("mode", "addurl"))
+            .and(query_param("name", "http://localhost/file.nzb"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(ADDURL))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client(&server)
+                .add("radarr", "http://localhost/file.nzb", None)
+                .await,
+            Ok(Some("SABnzbd_nzo_kyt1f0".to_owned()))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_refuses_an_empty_category_before_any_call() {
+        let server = MockServer::start().await;
+        let client = client(&server);
+        for category in ["", " "] {
+            assert_eq!(
+                client.test(category).await,
+                Err(SabError::Unavailable("the category is empty".to_owned())),
+                "{category:?}"
+            );
+        }
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
@@ -649,7 +703,7 @@ mod tests {
                 .await;
 
             assert_eq!(
-                client(&server).test().await,
+                client(&server).test("radarr").await,
                 Err(SabError::Unavailable(
                     "the version call did not return a version".to_owned()
                 ))
@@ -794,6 +848,9 @@ mod tests {
             "http://169.254.169.254",
             "secret",
         );
-        assert_eq!(client.test().await, Err(SabError::Url(UrlError::Address)));
+        assert_eq!(
+            client.test("radarr").await,
+            Err(SabError::Url(UrlError::Address))
+        );
     }
 }

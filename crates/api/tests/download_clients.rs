@@ -278,6 +278,14 @@ async fn rejects_bad_input_and_duplicate_names() {
         ("name", json!({ "name": " " })),
         ("url", json!({ "url": "ftp://x.test/" })),
         ("url", json!({ "url": "http://169.254.169.254/" })),
+        // Every blocked address class, not only the metadata address.
+        ("url", json!({ "url": "http://[fe80::1]/" })),
+        ("url", json!({ "url": "http://0.0.0.0/" })),
+        ("url", json!({ "url": "http://[::]/" })),
+        ("url", json!({ "url": "http://255.255.255.255/" })),
+        ("url", json!({ "url": "http://224.0.0.1/" })),
+        ("url", json!({ "url": "http://[ff02::1]/" })),
+        ("url", json!({ "url": "http://[::ffff:169.254.169.254]/" })),
         ("category", json!({ "category": " " })),
         ("kind", json!({ "kind": "transmission" })),
         ("priority", json!({ "priority": 0 })),
@@ -295,6 +303,124 @@ async fn rejects_bad_input_and_duplicate_names() {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{field}: {reply}");
         assert_eq!(reply["errors"][0]["field"], field);
     }
+
+    // A SABnzbd client with an apiKey still needs a category: SABnzbd
+    // filtering is by cat, and an empty one matches slots that are not ours.
+    let mut request = body("NewSab");
+    request.as_object_mut().unwrap().extend(
+        json!({ "kind": "sabnzbd", "apiKey": "k", "category": " " })
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    let (status, reply) = app.owner(Method::POST, PATH, Some(request)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "category");
+}
+
+#[tokio::test]
+async fn an_empty_stored_category_is_refused_at_test_time() {
+    let app = App::new().await;
+
+    async fn empty_category(app: &App, id: i64) {
+        let stored = db::download_clients::find(&app.state.db, id as i32)
+            .await
+            .unwrap()
+            .unwrap();
+        let model = stored.model;
+        db::download_clients::update(
+            &app.state.db,
+            id as i32,
+            db::download_clients::Values {
+                name: model.name,
+                kind: model.kind,
+                url: model.url,
+                username: model.username,
+                password: model.password,
+                api_key: model.api_key,
+                category: String::new(),
+                remote_path: model.remote_path,
+                local_path: model.local_path,
+                enabled: model.enabled,
+                remove_completed: model.remove_completed,
+                priority: model.priority,
+                tags: stored.tags,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    // SABnzbd: the row predates the save-time rule, so it is emptied in the
+    // database directly.
+    let sab_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"queue":{"slots":[]}}"#))
+        .expect(0)
+        .mount(&sab_server)
+        .await;
+    let (status, created) = app
+        .owner(
+            Method::POST,
+            PATH,
+            Some(json!({
+                "name": "Sab",
+                "kind": "sabnzbd",
+                "url": sab_server.uri(),
+                "apiKey": SAB_KEY,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let sab_id = created["id"].as_i64().unwrap();
+    empty_category(&app, sab_id).await;
+    let (status, reply) = app
+        .owner(Method::POST, &format!("{PATH}/{sab_id}/test"), None)
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "category");
+    sab_server.verify().await;
+
+    // qBittorrent: same rule, same answer.
+    let qb_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .expect(0)
+        .mount(&qb_server)
+        .await;
+    // No password is stored: the guard fires before any login, so this
+    // test needs no credential at all.
+    let qb_id = db::download_clients::create(
+        &app.state.db,
+        db::download_clients::Values {
+            name: "Local".into(),
+            kind: "qbittorrent".into(),
+            url: qb_server.uri(),
+            username: Some("admin".into()),
+            password: None,
+            api_key: None,
+            category: "radarr".into(),
+            remote_path: None,
+            local_path: None,
+            enabled: true,
+            remove_completed: false,
+            priority: 25,
+            tags: Vec::new(),
+        },
+    )
+    .await
+    .unwrap()
+    .model
+    .id;
+    empty_category(&app, i64::from(qb_id)).await;
+    let (status, reply) = app
+        .owner(Method::POST, &format!("{PATH}/{qb_id}/test"), None)
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "category");
+    qb_server.verify().await;
 }
 
 async fn client_at(app: &App, server: &MockServer, password: &str) -> i64 {

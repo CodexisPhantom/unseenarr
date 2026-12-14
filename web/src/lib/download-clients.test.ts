@@ -125,6 +125,18 @@ describe('draftProblem', () => {
     expect(draftProblem({ ...draftOf(null), apiKey: '' }, false)).toBe('');
   });
 
+  it('needs a category for both kinds', () => {
+    expect(draftProblem({ ...draftOf(null), category: ' ' }, false)).toBe(
+      'Category must not be empty.'
+    );
+    expect(
+      draftProblem({ ...draftOf(null), kind: 'sabnzbd', apiKey: 'k', category: '' }, false)
+    ).toBe('Category must not be empty.');
+    expect(draftProblem({ ...draftOf(client), category: '' }, true)).toBe(
+      'Category must not be empty.'
+    );
+  });
+
   it('still enforces the mapping rule', () => {
     expect(
       draftProblem({ ...draftOf(null), kind: 'sabnzbd', apiKey: 'k', remotePath: '/a' }, false)
