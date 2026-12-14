@@ -70,6 +70,13 @@ export const LANGUAGE_OPTIONS: readonly OptionItem[] = [
 	{ value: 26, label: 'Hindi' }
 ];
 
+export const RELEASE_TYPE_OPTIONS: readonly OptionItem[] = [
+	{ value: 1, label: 'Episode' },
+	{ value: 2, label: 'Multi-episode' },
+	{ value: 3, label: 'Season pack' },
+	{ value: 4, label: 'Multi-season pack' }
+];
+
 export const INDEXER_FLAG_OPTIONS: readonly OptionItem[] = [
 	{ value: 1, label: 'G_Freeleech' },
 	{ value: 2, label: 'G_Halfleech' },
@@ -141,8 +148,28 @@ export const SPECIFICATION_TYPES: readonly SpecificationTypeInfo[] = [
 		implementation: 'YearSpecification',
 		label: 'Year',
 		kind: 'range-int'
+	},
+	{
+		implementation: 'ReleaseTypeSpecification',
+		label: 'Release Type',
+		kind: 'select',
+		options: RELEASE_TYPE_OPTIONS
 	}
 ];
+
+const MOVIE_ONLY_IMPLEMENTATIONS: readonly string[] = [
+	'EditionSpecification',
+	'QualityModifierSpecification',
+	'YearSpecification'
+];
+
+export function specificationTypesForKind(mediaKind: string): readonly SpecificationTypeInfo[] {
+	return mediaKind === 'show'
+		? SPECIFICATION_TYPES.filter(
+				(item) => !MOVIE_ONLY_IMPLEMENTATIONS.includes(item.implementation)
+			)
+		: SPECIFICATION_TYPES.filter((item) => item.implementation !== 'ReleaseTypeSpecification');
+}
 
 export function specTypeInfo(implementation: string): SpecificationTypeInfo {
 	return (
@@ -177,6 +204,8 @@ export function defaultFieldsFor(implementation: string): SpecificationField[] {
 				{ name: 'max', value: 50 as unknown as Record<string, never> }
 			];
 		case 'IndexerFlagSpecification':
+			return [{ name: 'value', value: 1 as unknown as Record<string, never> }];
+		case 'ReleaseTypeSpecification':
 			return [{ name: 'value', value: 1 as unknown as Record<string, never> }];
 		case 'YearSpecification':
 			return [
@@ -220,6 +249,7 @@ export interface DraftSpecification {
 
 export interface CustomFormatDraft {
 	name: string;
+	mediaKind: string;
 	includeCustomFormatWhenRenaming: boolean;
 	specifications: DraftSpecification[];
 }
@@ -243,12 +273,14 @@ export function draftOf(format: CustomFormat | null): CustomFormatDraft {
 	if (!format) {
 		return {
 			name: '',
+			mediaKind: 'movie',
 			includeCustomFormatWhenRenaming: false,
 			specifications: [createDraftSpec()]
 		};
 	}
 	return {
 		name: format.name,
+		mediaKind: format.mediaKind === 'show' ? 'show' : 'movie',
 		includeCustomFormatWhenRenaming: format.includeCustomFormatWhenRenaming,
 		specifications: format.specifications.map((spec) => ({
 			...structuredClone(spec),
@@ -263,11 +295,13 @@ export function draftOf(format: CustomFormat | null): CustomFormatDraft {
 
 export function draftToPayload(draft: CustomFormatDraft): {
 	name: string;
+	mediaKind: string;
 	includeCustomFormatWhenRenaming: boolean;
 	specifications: CustomFormatSpecification[];
 } {
 	return {
 		name: draft.name.trim(),
+		mediaKind: draft.mediaKind === 'show' ? 'show' : 'movie',
 		includeCustomFormatWhenRenaming: draft.includeCustomFormatWhenRenaming,
 		specifications: draft.specifications.map((spec) => {
 			const rest = { ...spec } as Record<string, unknown>;
@@ -279,6 +313,16 @@ export function draftToPayload(draft: CustomFormatDraft): {
 
 export function draftProblem(draft: CustomFormatDraft): string {
 	if (!draft.name.trim()) return 'The name must not be empty.';
+	const supported = specificationTypesForKind(draft.mediaKind);
+	if (
+		draft.specifications.some(
+			(spec) => !supported.some((item) => item.implementation === spec.implementation)
+		)
+	) {
+		return draft.mediaKind === 'show'
+			? 'A condition type does not apply to a TV show format.'
+			: 'A condition type does not apply to a movie format.';
+	}
 	return '';
 }
 
