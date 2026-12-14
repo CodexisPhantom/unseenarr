@@ -761,7 +761,19 @@ pub async fn create_series(
         None if apply_seasons => "none".to_owned(),
         None => "all".to_owned(),
     };
-    let folder_name = unseenarr_core::naming::movie_folder_name(&metadata.title, metadata.year);
+    let series_facts = unseenarr_core::naming::SeriesFacts {
+        title: metadata.title.clone(),
+        imdb_id: metadata.imdb_id.clone(),
+        tvdb_id: metadata.tvdb_id.unwrap_or(0),
+        tmdb_id: metadata.tmdb_id,
+        year: metadata.year,
+    };
+    let folder_name = crate::naming_settings::show_folder(&state, &series_facts)
+        .await
+        .map_err(|problem| {
+            tracing::error!(?problem, "sonarr compat series add: naming settings");
+            CompatError::internal()
+        })?;
     // The season overrides ride in the create transaction: the show, its
     // seasons and its episodes are stored together or not at all.
     let season_flags: Vec<(i32, bool)> = if apply_seasons {
@@ -792,6 +804,7 @@ pub async fn create_series(
             metadata_provider: "tvdb".to_owned(),
             root_folder_id: folder.id,
             folder_name,
+            season_folder: add.season_folder,
             monitored: add.monitored,
             monitor_new_items: add.monitor_new_items.wire().to_owned(),
             monitor_option,
@@ -846,8 +859,8 @@ pub async fn create_series(
 ///
 /// The body carries the whole series resource. Applied here: `monitored`,
 /// `monitorNewItems` and the season list (each season flag cascades to its
-/// episodes). `qualityProfileId`, `tags`, `seriesType` and `seasonFolder`
-/// are accepted and ignored (see the module note).
+/// episodes). `qualityProfileId`, `tags` and `seriesType` are accepted
+/// and ignored (see the module note); `seasonFolder` is applied.
 pub async fn update_series(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
@@ -902,6 +915,7 @@ pub async fn update_series(
         update.id,
         db::shows::Patch {
             monitored: update.monitored,
+            season_folder: update.season_folder,
             monitor_new_items: update
                 .monitor_new_items
                 .map(|value| value.wire().to_owned()),
@@ -952,8 +966,9 @@ pub async fn update_series(
 /// (an attach needs `library:add` in the series' library, as in the native
 /// profile routes). `tags` follows `applyTags` (`add`, `remove` or
 /// `replace`, default `replace`) instead of the single update's
-/// accepted-and-ignored tags. `rootFolderPath`, `language`, `seriesType`,
-/// `seasonFolder`, `moveFiles`, `deleteFiles` and `addImportListExclusion`
+/// accepted-and-ignored tags. `seasonFolder` is applied, as on
+/// `PUT /series`. `rootFolderPath`, `language`, `seriesType`,
+/// `moveFiles`, `deleteFiles` and `addImportListExclusion`
 /// are accepted and ignored, as on `PUT /series`; the root folder is set
 /// at add time (docs/14). Every id must name a series in scope; one
 /// missing or out-of-scope id refuses the whole request and changes
@@ -1055,6 +1070,7 @@ pub async fn bulk_update_series(
         &ids,
         &db::shows::BulkPatch {
             monitored: update.monitored,
+            season_folder: update.season_folder,
             monitor_new_items: update
                 .monitor_new_items
                 .map(|value| value.wire().to_owned()),

@@ -1247,13 +1247,13 @@ pub async fn adopt_shows(
                 metadata_provider: metadata_provider.to_owned(),
                 root_folder_id: body.root_folder_id,
                 folder_name: item.folder_name.clone(),
+                season_folder,
                 monitored: body.monitored,
                 monitor_new_items: body.monitor_new_items.clone(),
                 monitor_option: body.monitor_option.clone(),
                 quality_profile_ids: Vec::new(),
                 tag_ids: Vec::new(),
             },
-            season_folder,
             &stored,
         )
         .await;

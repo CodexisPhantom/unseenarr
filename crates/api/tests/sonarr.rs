@@ -2247,7 +2247,7 @@ async fn post_series_adds_show_from_tvdb_and_rejects_duplicate_and_bad_input() {
     assert_eq!(show.title, "Test Show");
     assert!(show.monitored);
     assert_eq!(show.root_folder_path, root_path);
-    assert_eq!(show.folder, "Test Show (2020)");
+    assert_eq!(show.folder, "Test Show");
     // The request profile id names a show quality profile, so it is the
     // show's primary profile.
     assert_eq!(show.quality_profile_id, profile);
@@ -2339,7 +2339,7 @@ async fn post_series_adds_show_from_tvdb_and_rejects_duplicate_and_bad_input() {
 }
 
 #[tokio::test]
-async fn put_series_applies_monitored_and_seasons_and_ignores_the_rest() {
+async fn put_series_applies_monitored_seasons_and_season_folder() {
     let app = App::new().await;
     let key = app
         .create_key(&app.owner, &["library:edit", "library:read"])
@@ -2355,9 +2355,8 @@ async fn put_series_applies_monitored_and_seasons_and_ignores_the_rest() {
     add_episode(&app, show_id, 1, 1, "2008-01-20T02:00:00Z").await;
     add_episode(&app, show_id, 2, 1, "2009-03-08T02:00:00Z").await;
 
-    // Seerr-shaped whole-resource body: only monitored, tags and seasons
-    // change on its side; profile, series type and season folder are sent
-    // along and ignored here.
+    // Seerr-shaped whole-resource body: monitored, seasons and the season
+    // folder change; profile and series type are sent along and ignored.
     let updated = app
         .send(json_req(
             Method::PUT,
@@ -2393,12 +2392,13 @@ async fn put_series_applies_monitored_and_seasons_and_ignores_the_rest() {
         show.series_type,
         arr_compat::sonarr::dto::SeriesTypes::Standard
     );
-    assert!(show.season_folder);
+    assert!(!show.season_folder);
     let stored = db::shows::find(&app.state.db, show_id)
         .await
         .unwrap()
         .unwrap();
     assert!(!stored.monitored);
+    assert!(!stored.season_folder);
     assert_eq!(stored.monitor_new_items, "none");
     let episodes = db::shows::episodes_of(&app.state.db, show_id)
         .await

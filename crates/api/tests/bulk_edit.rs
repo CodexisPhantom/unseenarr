@@ -338,6 +338,7 @@ async fn seed_show(lib: &Library, tmdb_id: i32, title: &str, seasons: &[i32]) ->
             metadata_provider: "tmdb".into(),
             root_folder_id: lib.root,
             folder_name: format!("{title} (2020)"),
+            season_folder: true,
             monitored: true,
             monitor_new_items: "all".into(),
             monitor_option: "all".into(),

@@ -317,8 +317,13 @@ subtitles are the same for episode files.
 ### Naming templates for TV
 
 Defaults equal the defaults of Sonarr's `NamingConfig` (read in its source on
-2026-11-25). Recheck them against `GET /api/v3/config/naming` of a new Sonarr
-when #91 is implemented.
+2026-11-25). They are stored in the settings table as `naming.show_folder`,
+`naming.season_folder`, `naming.specials_folder`, `naming.episode_standard`,
+`naming.episode_daily`, `naming.episode_anime`, `naming.multi_episode_style`
+and `naming.rename_episodes` (docs/10-configuration.md). A show folder comes
+from the show folder template, and a show is added with its season folders
+on unless the add asks for them off (`seasonFolder` on the show create and
+patch routes).
 
 | Setting | Default |
 |---|---|

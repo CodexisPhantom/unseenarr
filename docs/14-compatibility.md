@@ -302,14 +302,14 @@ Notes:
 - Sonarr v4 has no language profiles and Seerr tolerates the failure of
   `GET /languageprofile`. Draft answer: return an empty list.
 - Seerr sends `monitorNewItems` and `seriesType` (`standard`, `daily`,
-  `anime`) on `POST /series`. `monitorNewItems` is stored on the show;
-  `seriesType` and `seasonFolder` are accepted and ignored, so a series
-  added through the compat API keeps the stored defaults (`standard`,
-  season folder on) until the shows layer learns to set them.
+  `anime`) on `POST /series`. `monitorNewItems` and `seasonFolder` are
+  stored on the show; `seriesType` is accepted and ignored, so a series
+  added through the compat API keeps the stored series type (`standard`)
+  until the shows layer learns to set it.
 - `/series` with a `PUT` body carries the whole resource. Seerr changes only
   `monitored`, `tags` and the season list; Unseenarr applies `monitored`,
-  `monitorNewItems` and the season list (each season flag cascades to its
-  episodes). `qualityProfileId`, `tags`, `seriesType` and `seasonFolder`
+  `monitorNewItems`, `seasonFolder` and the season list (each season flag
+  cascades to its episodes). `qualityProfileId`, `tags` and `seriesType`
   are accepted and ignored: a show has no quality profile or tags in
   Unseenarr, so series resources read back `qualityProfileId: 0` and
   `tags: []`. The show change and the season list are stored in one
@@ -583,8 +583,9 @@ are written with their M6 issues.
   follows `applyTags` (`add`, `remove` or `replace`; absent means
   `replace`). `rootFolderPath`, `moveFiles`, `deleteFiles` and
   `addImportExclusion` on the editor resource are accepted and ignored,
-  as are `language`, `seriesType`, `seasonFolder` and
-  `addImportListExclusion` on the series editor. The upstream bulk
+  as are `language`, `seriesType` and
+  `addImportListExclusion` on the series editor. `seasonFolder` is
+  applied on the editor too, as on `PUT /series`. The upstream bulk
   deletes (`DELETE /movie/editor`, `DELETE /series/editor`) are not
   implemented.
 - `POST /seasonpass` (#354) sets the monitored flag of each listed series

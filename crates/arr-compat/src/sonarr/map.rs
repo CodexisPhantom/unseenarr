@@ -764,7 +764,7 @@ impl SeriesRequest {
 
 /// The body of `PUT /series/editor`. A client sends the fields it knows, so
 /// everything is optional and anything else is ignored. `language`,
-/// `seriesType`, `seasonFolder`, `rootFolderPath`, `moveFiles`,
+/// `seriesType`, `rootFolderPath`, `moveFiles`,
 /// `deleteFiles` and `addImportListExclusion` ride along in the upstream
 /// resource; the API layer accepts and ignores them (docs/14).
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
@@ -772,6 +772,7 @@ impl SeriesRequest {
 pub struct SeriesEditorRequest {
     pub series_ids: Option<Vec<i32>>,
     pub monitored: Option<bool>,
+    pub season_folder: Option<bool>,
     pub monitor_new_items: Option<NewItemMonitorTypes>,
     pub quality_profile_id: Option<i32>,
     pub tags: Option<Vec<i32>>,
@@ -786,6 +787,7 @@ pub struct UpdateSeriesEditor {
     pub series_ids: Vec<i32>,
     pub quality_profile_id: Option<i32>,
     pub monitored: Option<bool>,
+    pub season_folder: Option<bool>,
     pub monitor_new_items: Option<NewItemMonitorTypes>,
     /// Replaces the whole tag set.
     pub tags: Option<Vec<i32>>,
@@ -816,6 +818,7 @@ impl SeriesEditorRequest {
             series_ids,
             quality_profile_id: self.quality_profile_id.filter(|id| *id > 0),
             monitored: self.monitored,
+            season_folder: self.season_folder,
             monitor_new_items: self.monitor_new_items,
             tags,
             add_tags,

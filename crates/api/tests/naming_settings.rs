@@ -143,6 +143,14 @@ async fn defaults_are_radarrs_and_the_preview_uses_radarrs_example_movie() {
             "movieFolder": "{Movie Title} ({Release Year})",
             "movieFile": "{Movie Title} ({Release Year}) {Quality Full}",
             "renameMovies": false,
+            "showFolder": "{Series Title}",
+            "seasonFolder": "Season {season}",
+            "specialsFolder": "Specials",
+            "episodeStandard": "{Series Title} - S{season:00}E{episode:00} - {Episode Title} {Quality Full}",
+            "episodeDaily": "{Series Title} - {Air-Date} - {Episode Title} {Quality Full}",
+            "episodeAnime": "{Series Title} - S{season:00}E{episode:00} - {Episode Title} {Quality Full}",
+            "multiEpisodeStyle": "prefixed_range",
+            "renameEpisodes": false,
             "replaceIllegalCharacters": true,
             "colonReplacement": "smart",
             "overridden": []
@@ -155,6 +163,21 @@ async fn defaults_are_radarrs_and_the_preview_uses_radarrs_example_movie() {
     assert_eq!(
         reply["movieFileExample"],
         "The Movie - Title (2010) Bluray-1080p Proper"
+    );
+    assert_eq!(reply["showFolderExample"], "The Series - Title");
+    assert_eq!(reply["seasonFolderExample"], "Season 1");
+    assert_eq!(reply["specialsFolderExample"], "Specials");
+    assert_eq!(
+        reply["episodeStandardExample"],
+        "The Series - Title - S01E02 - The Episode Title WEBDL-1080p"
+    );
+    assert_eq!(
+        reply["episodeDailyExample"],
+        "The Series - Title - 2024-05-17 - The Episode Title WEBDL-1080p"
+    );
+    assert_eq!(
+        reply["episodeAnimeExample"],
+        "The Series - Title - S01E02 - The Episode Title WEBDL-1080p"
     );
 }
 
@@ -303,4 +326,83 @@ async fn read_and_preview_need_settings_read_and_save_needs_settings_manage() {
         let (status, _, _) = app.send(method, path, Some(&nobody), body).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
     }
+}
+
+#[tokio::test]
+async fn tv_fields_are_stored_partial_and_previewed_unsaved() {
+    let app = App::new().await;
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            PATH,
+            Some(json!({
+                "showFolder": "{Series TitleYear}",
+                "seasonFolder": "Season {season:00}",
+                "episodeAnime": "{Series Title} - {absolute:000} - {Episode Title}",
+                "multiEpisodeStyle": "scene",
+                "renameEpisodes": true
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["showFolder"], "{Series TitleYear}");
+    assert_eq!(reply["multiEpisodeStyle"], "scene");
+    assert_eq!(reply["renameEpisodes"], true);
+    // Untouched fields keep their defaults.
+    assert_eq!(reply["specialsFolder"], "Specials");
+    assert_eq!(reply["renameMovies"], false);
+
+    let (status, reply) = app.owner(Method::POST, PREVIEW, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["showFolderExample"], "The Series - Title (2024)");
+    assert_eq!(reply["seasonFolderExample"], "Season 01");
+    assert_eq!(
+        reply["episodeAnimeExample"],
+        "The Series - Title - 014 - The Episode Title"
+    );
+
+    // An unsaved template previews without being stored.
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            PREVIEW,
+            Some(json!({ "episodeStandard": "{Series Title} S{season}E{episode}" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["episodeStandardExample"], "The Series - Title S1E2");
+    let (_, reply) = app.owner(Method::GET, PATH, None).await;
+    assert!(
+        reply["episodeStandard"]
+            .as_str()
+            .unwrap()
+            .contains("{season:00}")
+    );
+}
+
+#[tokio::test]
+async fn saving_a_bad_tv_template_is_a_422_and_stores_nothing() {
+    let app = App::new().await;
+    for (field, body) in [
+        ("showFolder", json!({ "showFolder": "{Movie Title}" })),
+        (
+            "episodeStandard",
+            json!({ "episodeStandard": "{Series Title} {Nope}" }),
+        ),
+        (
+            "seasonFolder",
+            json!({ "seasonFolder": "Season {season:abc}" }),
+        ),
+        (
+            "multiEpisodeStyle",
+            json!({ "multiEpisodeStyle": "sideways" }),
+        ),
+    ] {
+        let (status, reply) = app.owner(Method::PUT, PATH, Some(body)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+        assert_eq!(reply["errors"][0]["field"], field, "{reply}");
+    }
+    let (_, reply) = app.owner(Method::GET, PATH, None).await;
+    assert_eq!(reply["showFolder"], "{Series Title}");
+    assert_eq!(reply["multiEpisodeStyle"], "prefixed_range");
 }
