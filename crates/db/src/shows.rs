@@ -487,6 +487,7 @@ pub struct AdoptedEpisodeFile {
     pub quality_id: i32,
     pub release_group: Option<String>,
     pub scene_name: Option<String>,
+    pub languages: Vec<String>,
     pub episodes: Vec<(i32, i32)>,
 }
 
@@ -574,6 +575,7 @@ pub async fn adopt_episode_files(
         if unknown || links.is_empty() {
             continue;
         }
+        let languages = (!file.languages.is_empty()).then(|| serde_json::json!(file.languages));
         let stored = episode_files::ActiveModel {
             show_id: Set(show_id),
             relative_path: Set(file.relative_path.clone()),
@@ -581,6 +583,7 @@ pub async fn adopt_episode_files(
             quality_id: Set(file.quality_id),
             release_group: Set(file.release_group.clone()),
             scene_name: Set(file.scene_name.clone()),
+            languages: Set(languages),
             show_profile_id: Set(None),
             added_at: Set(crate::now()),
             ..Default::default()
@@ -1138,6 +1141,7 @@ pub async fn create_with_episode_files_and_flags(
     let txn = db.begin().await?;
     let (show, episode_ids) = insert_show(&txn, new, season_flags).await?;
     for file in files {
+        let languages = (!file.languages.is_empty()).then(|| serde_json::json!(file.languages));
         let stored = episode_files::ActiveModel {
             show_id: Set(show.id),
             relative_path: Set(file.relative_path.clone()),
@@ -1145,6 +1149,7 @@ pub async fn create_with_episode_files_and_flags(
             quality_id: Set(file.quality_id),
             release_group: Set(file.release_group.clone()),
             scene_name: Set(file.scene_name.clone()),
+            languages: Set(languages),
             // Adopted files belong to no profile yet: unmanaged, as on
             // disk (docs/03, "Several profiles per show").
             show_profile_id: Set(None),

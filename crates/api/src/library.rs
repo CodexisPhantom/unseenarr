@@ -1233,6 +1233,7 @@ pub async fn adopt_shows(
                 quality_id: quality.id(),
                 release_group: parsed.release_group.clone(),
                 scene_name: None,
+                languages: file_languages(&file.relative_path, &item.folder_name),
                 episodes,
             });
         }
