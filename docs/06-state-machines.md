@@ -84,8 +84,12 @@ Which failures blocklist a release is the table above, and nothing else:
 and a manual remove blocklists only when requested. A blocklisted release is
 removed from the download client, the movie is searched again, and scoring
 rejects the release with reason `blocklisted` until the entry is deleted.
+The same rejection applies to a TV release against its show's blocklist,
+including the grab-time recheck of a cached search result.
 
-The blocklist key is (`movie_id`, normalized `release_title`). Normalization
+The blocklist key is (the row's target, normalized `release_title`):
+`movie_id` for a movie row, `show_id` for a show row. A blocked TV release
+is skipped for that show, whatever episodes it covers. Normalization
 lower-cases the title, replaces every run of non-alphanumeric characters with
 one space, and drops leading and trailing separators, so
 `The.Matrix.1999.1080p.BluRay.x264-ALPHA`, `the matrix 1999 1080p bluray x264

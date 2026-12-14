@@ -120,12 +120,14 @@ newest first: `{ items, page, pageSize, total }` with the same paging as
 the audit log (`page` from 1, `pageSize` 1 to 500, default 50).
 `?movieId=` narrows to one movie and `?event=` to one event (`grabbed`,
 `imported`, `failed`, `blocklisted`). Each item carries the row id, the
-movie (or show, when the payload recorded one) it belongs to with its
-title and year, the event, the JSON payload as written, and `createdAt`.
-The activity page shows this list under the queue. Rows are scoped per
-library like the queue: a caller limited to some libraries only sees
-rows of movies in those libraries. There is no show filter yet, because
-TV events carry no movie id.
+movie (or show) it belongs to with its title and year, the episode id for
+an episode event, the event, the JSON payload as written, and `createdAt`.
+`?showId=` narrows to one show and `?episodeId=` to one episode; TV rows
+carry both columns, and rows written before the columns existed still
+resolve their show and episode from the payload. The activity page shows
+this list under the queue. Rows are scoped per library like the queue: a
+caller limited to some libraries only sees rows of movies and shows in
+those libraries.
 
 ## Permissions per route
 

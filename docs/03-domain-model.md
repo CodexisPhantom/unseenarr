@@ -31,7 +31,7 @@ Status: reviewed (2026-11-16). Terms match Sonarr/Radarr unless the "Differs" co
 | Instance import | One-way copy of settings and items from a running Radarr/Sonarr. | New |
 | Download client | qBittorrent or SABnzbd. | No |
 | Subtitle | A subtitle file next to a media file, with a language and a kind (normal, hearing impaired or forced). Imported with the video, or downloaded from a subtitle provider (M10). | Bazarr, not Radarr or Sonarr |
-| Language profile | A named, ordered list of wanted subtitles (language and kind) with an optional cutoff. A movie has at most one. | Bazarr: "language profile" |
+| Language profile | A named, ordered list of wanted subtitles (language and kind) with an optional cutoff. A movie or a show has at most one. | Bazarr: "language profile" |
 | Subtitle provider | A source of subtitles. OpenSubtitles in V1. | Bazarr: "provider" |
 | Blocklist | Releases that failed and must not be grabbed again. | No |
 | Request | A native account's ask to add one movie or show that is not in the library yet. Approved requests are fulfilled through the normal add; the request itself adds nothing. Design: ADR 0013. | New. Seerr holds its own requests |
@@ -113,7 +113,9 @@ for the provider and [09-filesystem.md](09-filesystem.md) for the names.
   Embedded subtitle tracks are not read or listed in V1.
 - A subtitle is **wanted** when the movie is monitored, has a language
   profile and a file, and an item of the profile up to the cutoff has no
-  subtitle yet.
+  subtitle yet. For a show the same rule applies per episode file: the
+  show is monitored, has a language profile, and at least one episode the
+  file covers is monitored (a file with no episode link is still wanted).
 - Subtitle files found next to a video are subtitles too: they are
   recorded at import, by a library scan and by a disk rescan, with no
   provider. A downloaded subtitle never replaces one that was imported or
