@@ -21,6 +21,28 @@ pub fn from_url(base_url: Option<&str>) -> String {
     out
 }
 
+/// Checks a `UNSEENARR_BASE_URL` value before it shapes the mount prefix,
+/// the auth base URL and the secure-cookie decision.
+///
+/// Unset is valid and mounts at the root. A set value must parse as an
+/// absolute `http` or `https` URL with a host. A relative path such as
+/// `/unseenarr` fails here instead of mounting at the root.
+pub fn validate(base_url: Option<&str>) -> Result<(), String> {
+    let Some(base_url) = base_url else {
+        return Ok(());
+    };
+    let url = url::Url::parse(base_url)
+        .map_err(|error| format!("invalid UNSEENARR_BASE_URL {base_url:?}: {error}"))?;
+    let scheme_ok = matches!(url.scheme(), "http" | "https");
+    let host_ok = url.host_str().is_some_and(|host| !host.is_empty());
+    if !scheme_ok || !host_ok {
+        return Err(format!(
+            "invalid UNSEENARR_BASE_URL {base_url:?}: scheme must be http or https and a host is required"
+        ));
+    }
+    Ok(())
+}
+
 /// Origin of a base URL: scheme, host and port. Drops path, query, fragment.
 pub fn origin(base_url: &str) -> Option<String> {
     let url = url::Url::parse(base_url).ok()?;
@@ -54,6 +76,37 @@ mod tests {
         );
         assert_eq!(from_url(Some("not a url")), "");
         assert_eq!(from_url(Some("/unseenarr")), "");
+    }
+
+    #[test]
+    fn validate_accepts_unset_and_absolute_http_urls() {
+        for value in [
+            None,
+            Some("http://unseenarr.example.com"),
+            Some("https://unseenarr.example.com"),
+            Some("https://unseenarr.example.com/unseenarr/"),
+            Some("HTTPS://unseenarr.example.com/unseenarr"),
+            Some("http://host:8080/apps/unseenarr"),
+        ] {
+            assert!(validate(value).is_ok(), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_relative_and_non_http_base_urls() {
+        for value in [
+            Some(""),
+            Some("/unseenarr"),
+            Some("unseenarr.example.com/unseenarr"),
+            Some("//unseenarr.example.com/unseenarr"),
+            Some("not a url"),
+            Some("ftp://unseenarr.example.com/unseenarr"),
+            Some("mailto:owner@unseenarr.example.com"),
+            Some("https://"),
+        ] {
+            let error = validate(value).unwrap_err();
+            assert!(error.contains("UNSEENARR_BASE_URL"), "{error}");
+        }
     }
 
     #[test]
