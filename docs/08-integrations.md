@@ -233,7 +233,9 @@ Rules of the client in `core` (`qbittorrent.rs`):
 - Add takes a magnet link or an http(s) torrent URL, sets the category and
   nothing else. An http(s) torrent URL passes the forwarded URL check in
   [11-security.md](11-security.md) before qBittorrent is sent it, because
-  qBittorrent fetches the file itself. The save path is left to qBittorrent, and Unseenarr reads
+  qBittorrent fetches the file itself. qBittorrent follows redirects
+  itself after that check, so a redirect to a blocked address cannot be
+  stopped here (see [11-security.md](11-security.md)). The save path is left to qBittorrent, and Unseenarr reads
   `content_path` from the torrent list. The category is created when
   `torrents/categories` does not have it, without a save path. A magnet link
   gives its info hash at once. A torrent URL does not, because qBittorrent
@@ -270,7 +272,9 @@ Rules of the client in `core` (`qbittorrent.rs`):
   `nzo_ids`. Unseenarr checks the NZB URL before it sends it, with the
   forwarded URL check in [11-security.md](11-security.md), because SABnzbd
   fetches the file itself and a hostile indexer could point it at an
-  internal address. An empty category is refused at save time, at test
+  internal address. SABnzbd follows redirects itself after that check,
+  so a redirect to a blocked address cannot be stopped here (see
+  [11-security.md](11-security.md)). An empty category is refused at save time, at test
   time and on every call. No password is sent: password protected NZBs are rejected at
   scoring and never grabbed (see the Newznab notes above).
 - A queue slot in a post-processing status (`Verifying`, `QuickCheck`,

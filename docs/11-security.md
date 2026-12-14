@@ -226,7 +226,12 @@ network, so private addresses cannot be blocked. The check is:
   way, as with a proxied target. A name that rebinds between this check
   and that fetch can still reach a blocked address through the other
   service. Unseenarr cannot pin the other service's resolution, so that
-  case cannot be prevented from here. The blocked classes are link-local
+  case cannot be prevented from here. Only the first URL is checked. The
+  fetching service follows redirects itself, so a public host can
+  redirect it to a blocked address after this check has passed, and
+  Unseenarr never sees the redirect target. Running the download client
+  on a network that cannot reach internal addresses removes that risk.
+  The blocked classes are link-local
   (`169.254.0.0/16`, `fe80::/10`), unspecified, broadcast and multicast,
   literal and resolved, for our own requests and for forwarded URLs.
 - Redirects are followed only to the same host, at most 5.
