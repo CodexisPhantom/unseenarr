@@ -60,7 +60,7 @@ V1 is the result of milestones M0 to M6. It contains:
 Leaves out: TV, Usenet, subtitles, notifications, backup UI, 2FA and
 passkeys, Prowlarr import, Recyclarr support, a request and approval flow,
 per-library access scoping, a recycle bin, sub-path hosting, delay
-profiles and import lists (#462).
+profiles and import lists (design: ADR 0014, #462).
 
 ## Features by milestone
 
@@ -91,6 +91,16 @@ profiles and import lists (#462).
   later; its design is ADR 0013 (#139, 2026-12-10), with implementation issues
   #395 (tables and permissions), #396 (endpoints), #397 (pages) and #398
   (compat bypass tests). The compat API stays a direct add under `library:add`.
+- Import lists are designed post-V1 (ADR 0014, #462): Trakt public lists
+  come first, read through the Trakt API with the Owner's client id; IMDb
+  and Letterboxd are not read against any sync until they meet the bars in
+  the ADR. A sync only adds: items that left the remote list and items
+  already in the library are left alone. Each item gets its kind's stored
+  root folder, quality profile, tags and monitored choices; a mixed list
+  splits by the item's type; an item resolves through the provider ids it
+  gives, else the strict one-candidate title search. Implementation issues
+  are to be filed when scheduled; no import list entity, client, sync
+  task, settings or UI exist until then.
 - Metadata comes from pluggable providers, not from one fixed source. V1 ships
   the TMDB provider behind a provider trait. TVDB is added with TV in M7.
   TMDB, IMDb and TVDB ids keep their own columns because the compat API
@@ -111,18 +121,3 @@ profiles and import lists (#462).
   automatic grabs or also rejects releases in manual search. #100 deferred
   the question, and #352 records that deferral here. No delay-profile code
   or settings exist until that design is agreed.
-- Import lists, as in Radarr and Sonarr, are out of V1, are not
-  scheduled, and have no milestone. A user moving from Radarr or Sonarr
-  has to add the movies and shows on lists such as Trakt, IMDb and
-  Letterboxd by hand, one by one. Building lists needs a design first.
-  The design has to settle
-  which services come first and how the lists of each service are read:
-  Trakt lists come from its API and need a client id, while IMDb
-  watchlists and Letterboxd lists have no official API to read them
-  through. A list can also mix movies and shows. The design has to
-  settle what a sync does with items that left the remote list, which
-  quality profile, root folder, tags and monitored state a list
-  assigns, and how an item resolves when the list gives no id that the
-  TMDB, TVDB or IMDb lookup can use. #353 records that deferral here,
-  and #462 tracks the post-V1 design. No import list entity, client,
-  sync task, settings or UI exist until that design is agreed.

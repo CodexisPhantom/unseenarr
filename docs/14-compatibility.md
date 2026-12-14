@@ -52,6 +52,11 @@ Imported entries arrive enabled and are safe to re-run.
 A Prowlarr source has no quality definitions and imports the `indexers`
 group only; it is ordered and listed with the Radarr sources.
 
+Import lists are not imported from a running Radarr or Sonarr: a migrating
+user recreates each list in Unseenarr (the items themselves already came
+over with the library), and import exclusions keep a sync from re-adding
+what the user deleted on purpose (design, ADR 0014).
+
 Several instances: each import source has a target quality profile. All
 movies from that source get that profile, or keep their mapped profile if no
 target is set.
@@ -621,6 +626,11 @@ are written with their M6 issues.
   managed natively (`GET`/`DELETE /api/v1/import-exclusions`); the compat
   `/importexclusion` management endpoints are not implemented, and a
   source instance's own exclusions are not imported.
+- Import lists are a post-V1 design (ADR 0014) and not scheduled: there is
+  no import list entity, client, sync task, settings or UI yet. The Radarr
+  and Sonarr compat import list routes are not implemented and keep the
+  `501` fallback; instance import does not import list definitions from a
+  source instance.
 
 ## Decisions (2026-11-15)
 

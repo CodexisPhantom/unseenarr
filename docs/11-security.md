@@ -170,7 +170,7 @@ In order:
 |---|---|
 | User passwords | Argon2id hash (auth library, see Passwords) |
 | Unseenarr API keys | SHA-256 hash; shown once at creation; a short prefix is stored for display |
-| Indexer keys, download client passwords, TMDB key, proxy credentials, import source keys | In SQLite, encrypted (ADR 0011) |
+| Indexer keys, download client passwords, TMDB key, proxy credentials, import source keys, Trakt client id (design, ADR 0014) | In SQLite, encrypted (ADR 0011) |
 
 Encryption of integration secrets:
 
@@ -248,7 +248,11 @@ create, change, disable and delete of users, and every two-factor reset of a
 user; role and direct-grant changes;
 API key creation and revocation; settings changes; create, change and delete
 of indexers, download clients, import sources, root folders, quality
-profiles and custom formats; movie deletion with files; backup and restore;
+profiles and custom formats; create, change, delete and sync of import
+lists and the adds a sync makes (design, ADR 0014: the adds are the normal
+`movie.created` / `show.created` rows with the list id in `data`, and the
+Trakt client id is never in a row); movie deletion with files; backup and
+restore;
 and every request transition (design, ADR 0013): created, approved, denied,
 cancelled, fulfilled, failed and expired, with the target ids, library and
 deny or failure reason where there is one. An Owner approving their own
@@ -267,7 +271,10 @@ Action names are `area.verb`: `auth.sign_in`, `auth.sign_in_failed`,
 `notification.created`, `notification.updated`, `notification.deleted`,
 `request.created`, `request.approved`, `request.denied`, `request.cancelled`,
 `request.fulfilled`, `request.failed`, `request.expired` (design, ADR 0013;
-the expiry task's actor is the system). A sign-in row carries the method
+the expiry task's actor is the system), `import_list.created`,
+`import_list.updated`, `import_list.deleted`, `import_list.synced` (design,
+ADR 0014; a scheduled sync's actor is the system and its data carries
+counts only). A sign-in row carries the method
 in `data`: `password`, `passkey`, `totp`, `backup_code` or `otp`. A
 password sign-in that stops at the two-factor challenge records nothing.
 The verify request that finishes it records the sign-in, and a wrong code

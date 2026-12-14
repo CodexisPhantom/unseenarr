@@ -69,6 +69,40 @@ Rules that come with them:
 - Escalation and library scoping follow the existing rules with no additions:
   an editor can only grant `requests:*` they hold for the target libraries.
 
+## Import lists (design, ADR 0014)
+
+Decided in the import list design (#462, ADR 0014); the permissions join
+the catalog above with their implementation, so this section is not part
+of the catalog yet:
+
+| Planned permission | Meaning |
+|---|---|
+| `lists:read` | See import lists and their last sync snapshot; scoped per library, held in every library a list targets |
+| `lists:manage` | Create, change, delete, test and manually sync import lists; scoped per library, held in every library a list targets |
+
+Rules that come with them:
+
+- A sync adds movies and shows, so creating or changing a list and running
+  one by hand additionally need `library:add` in every library the saved
+  root-folder pairs target; create and change check it at save time and a
+  manual sync checks it when run. Delete and test need only `lists:manage`.
+  When a pair moves, `lists:manage` is needed in the old and the new target
+  libraries. The scheduled sync runs as the system (like the
+  monitored-collection refresh) and re-checks only that the stored pairs
+  still exist and match their kind; it never widens a saved list.
+- Visibility follows the same all-targets rule: a caller without
+  `lists:read` in one of a list's target libraries does not see the list
+  at all, and gets 404 for it, as for a movie outside their scope.
+  `lists:manage` follows the same all-targets rule; a caller without the
+  route's permission in one target library gets 404.
+- The Member and Read-only templates do not gain either permission. The
+  Admin template pre-fills every permission in the catalog, so it includes
+  these permissions for roles created after they join the catalog; existing
+  roles and grants do not change. The Owner holds both automatically once
+  they exist.
+- Escalation follows the existing rules with no additions: an editor can
+  only grant `lists:*` they hold for the target libraries.
+
 ## Owner role
 
 - Built in. Has every permission, including ones added in later versions.
@@ -202,6 +236,9 @@ The generated OpenAPI document is authoritative. This table is the plan.
 | `POST /requests`, `GET /requests/lookup`, `POST /requests/{id}/cancel`, `GET /me/requests` | `requests:create` (planned, ADR 0013) |
 | `GET /requests`, `POST /requests/{id}/approve`, `/deny`, `/retry-fulfilment` | `requests:approve` (planned, ADR 0013) |
 | `GET /requests/{id}` | `requests:approve`, or the requester; the handler checks visibility and returns 404 outside it (planned, ADR 0013) |
+| `GET /import-lists`, `GET /import-lists/{id}` | `lists:read` (planned, ADR 0014) |
+| `POST /import-lists`, `PATCH /import-lists/{id}`, `POST /import-lists/{id}/sync` | `lists:manage`, plus `library:add` in every target library (planned, ADR 0014) |
+| `DELETE /import-lists/{id}`, `POST /import-lists/{id}/test` | `lists:manage` (planned, ADR 0014) |
 
 `GET /roles` for the user form: a user with `users:manage` but not
 `roles:manage` must still list roles. Decided (2026-11-24): a second read
@@ -247,6 +284,10 @@ Access is scoped per library, not per root folder or per movie.
   design is ADR 0013 (#139, 2026-12-10): new permissions `requests:create` and
   `requests:approve`, per-library limits and expiry, compat API stays a
   direct add. Implementation issues: #395, #396, #397, #398.
+- Import lists: wanted after V1, designed in ADR 0014 (#462, 2026-12-14):
+  planned `lists:read` and `lists:manage`, scoped per library like the
+  request permissions, plus `library:add` in the target libraries to save
+  or manually run a list. No template gains them.
 - Admin template: every permission in the catalog when the role is created.
   It is only a form pre-fill; the Owner can untick anything.
 
