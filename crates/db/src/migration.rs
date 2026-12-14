@@ -42,6 +42,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0031Requests),
             Box::new(M0032ShowProfilesAndMediaKind),
             Box::new(M0033ProfileProtocolPreference),
+            Box::new(M0034MovieGenres),
         ]
     }
 }
@@ -1880,6 +1881,33 @@ impl MigrationTrait for M0033ProfileProtocolPreference {
         manager
             .get_connection()
             .execute_unprepared(M0033_UP)
+            .await?;
+        Ok(())
+    }
+}
+
+struct M0034MovieGenres;
+
+impl MigrationName for M0034MovieGenres {
+    fn name(&self) -> &str {
+        "m0034_movie_genres"
+    }
+}
+
+/// Genre labels for a movie (issue #365), stored as a JSON array of
+/// strings. Movies added before this migration read back with no genres
+/// until a metadata refresh fills the column; the compat API already
+/// reported `genres: []` for every library movie, so nothing regresses.
+const M0034_UP: &str = r#"
+ALTER TABLE movies ADD COLUMN genres json NOT NULL DEFAULT '[]';
+"#;
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0034MovieGenres {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .get_connection()
+            .execute_unprepared(M0034_UP)
             .await?;
         Ok(())
     }

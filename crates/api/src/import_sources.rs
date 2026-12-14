@@ -24,7 +24,7 @@ use db::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use unseenarr_core::custom_format::{
-    CustomFormat as CoreCustomFormat, Specification as CoreSpecification,
+    CustomFormat as CoreCustomFormat, MediaKind, Specification as CoreSpecification,
 };
 use unseenarr_core::metadata::{CollectionRef, MetadataProvider};
 use unseenarr_core::profile::{self, Item};
@@ -257,6 +257,7 @@ fn custom_format_problem(name: &str, signature: &Value) -> Option<String> {
     let format = CoreCustomFormat {
         include_custom_format_when_renaming: false,
         name: name.to_owned(),
+        kind: MediaKind::Movie,
         specifications,
     };
     format
@@ -1350,6 +1351,7 @@ fn metadata(movie: &MovieResource) -> Metadata {
         digital_release: date(movie.digital_release.as_ref()),
         physical_release: date(movie.physical_release.as_ref()),
         poster_path: None,
+        genres: movie.genres.clone(),
     }
 }
 
