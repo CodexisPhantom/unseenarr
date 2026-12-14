@@ -85,6 +85,7 @@
 					<Table.Head>Name</Table.Head>
 					<Table.Head>Address</Table.Head>
 					<Table.Head>Category</Table.Head>
+					<Table.Head>Priority</Table.Head>
 					{#if manage}<Table.Head class="text-end">Actions</Table.Head>{/if}
 				</Table.Row>
 			</Table.Header>
@@ -110,6 +111,7 @@
 						</Table.Cell>
 						<Table.Cell class="font-mono text-xs">{client.url}</Table.Cell>
 						<Table.Cell class="font-mono text-xs">{client.category}</Table.Cell>
+						<Table.Cell>{client.priority}</Table.Cell>
 						{#if manage}
 							<Table.Cell class="space-x-2 text-end">
 								<Button

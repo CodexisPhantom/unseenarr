@@ -212,6 +212,7 @@ async fn add_client(state: &AppState, server: &MockServer) {
             local_path: None,
             enabled: true,
             remove_completed: false,
+            priority: 25,
             tags: Vec::new(),
         },
     )
@@ -811,6 +812,7 @@ async fn sab_pack_download(
             local_path: None,
             enabled: true,
             remove_completed: false,
+            priority: 25,
             tags: Vec::new(),
         },
     )

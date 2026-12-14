@@ -37,6 +37,8 @@ pub struct Values {
     /// Delete an imported torrent and its data once its seeding limits are
     /// reached (qBittorrent only; SABnzbd has no seeding).
     pub remove_completed: bool,
+    /// 1 to 50. The lower number wins when several clients serve a movie.
+    pub priority: i32,
     pub tags: Vec<i32>,
 }
 
@@ -62,6 +64,7 @@ impl fmt::Debug for Values {
             .field("local_path", &self.local_path)
             .field("enabled", &self.enabled)
             .field("remove_completed", &self.remove_completed)
+            .field("priority", &self.priority)
             .field("tags", &self.tags)
             .finish()
     }
@@ -181,6 +184,7 @@ pub async fn create(db: &DatabaseConnection, values: Values) -> Result<Client, C
         local_path: Set(values.local_path),
         enabled: Set(values.enabled),
         remove_completed: Set(values.remove_completed),
+        priority: Set(values.priority),
         created_at: Set(crate::now()),
         ..Default::default()
     }
@@ -215,6 +219,7 @@ pub async fn update(
     client.local_path = Set(values.local_path);
     client.enabled = Set(values.enabled);
     client.remove_completed = Set(values.remove_completed);
+    client.priority = Set(values.priority);
     client.update(&txn).await?;
     set_tags(&txn, id, &values.tags).await?;
     txn.commit().await?;
@@ -252,6 +257,7 @@ mod tests {
             local_path: None,
             enabled: true,
             remove_completed: false,
+            priority: 25,
             tags: vec![],
         }
     }
@@ -304,6 +310,7 @@ mod tests {
         let mut changed = values("Beta");
         changed.category = "movies".into();
         changed.remove_completed = true;
+        changed.priority = 10;
         changed.tags = vec![a];
         let updated = update(&db, beta.model.id, changed).await.unwrap();
         assert_eq!(
@@ -311,6 +318,8 @@ mod tests {
             ("movies", vec![a])
         );
         assert!(updated.model.remove_completed);
+        assert_eq!(updated.model.priority, 10);
+        assert_eq!(beta.model.priority, 25);
         assert!(matches!(
             update(&db, 999, values("x")).await,
             Err(ClientError::NotFound)

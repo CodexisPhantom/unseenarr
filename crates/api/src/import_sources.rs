@@ -1292,6 +1292,7 @@ impl Run<'_> {
                         local_path: None,
                         enabled: false,
                         remove_completed: false,
+                        priority: item.priority.clamp(1, 50),
                         tags: self.local_tags(&item.tags),
                     },
                 )

@@ -44,6 +44,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0033ProfileProtocolPreference),
             Box::new(M0034MovieGenres),
             Box::new(M0035ShowTargets),
+            Box::new(M0036DownloadClientPriority),
         ]
     }
 }
@@ -2018,6 +2019,32 @@ impl MigrationTrait for M0035ShowTargets {
                 violations.len()
             )));
         }
+        Ok(())
+    }
+}
+
+struct M0036DownloadClientPriority;
+
+impl MigrationName for M0036DownloadClientPriority {
+    fn name(&self) -> &str {
+        "m0036_download_client_priority"
+    }
+}
+
+/// Download client priority (issue #341), as indexers already have: 1 to 50,
+/// the lower number wins when several clients serve one movie or show.
+/// Existing clients keep the old first-by-name choice at the default 25.
+const M0036_UP: &str = r#"
+ALTER TABLE download_clients ADD COLUMN priority integer NOT NULL DEFAULT 25;
+"#;
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0036DownloadClientPriority {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .get_connection()
+            .execute_unprepared(M0036_UP)
+            .await?;
         Ok(())
     }
 }

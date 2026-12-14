@@ -16,6 +16,7 @@ const client: DownloadClient = {
   localPath: null,
   enabled: false,
   removeCompleted: false,
+  priority: 10,
   tags: [],
   createdAt: '2026-11-25T00:00:00.000Z'
 };
@@ -24,7 +25,7 @@ const sabnzbd: DownloadClient = { ...client, id: 2, name: 'SAB', kind: 'sabnzbd'
 
 describe('draftOf', () => {
   it('starts a new client with the Radarr category and enabled', () => {
-    expect(draftOf(null)).toMatchObject({ kind: 'qbittorrent', category: 'radarr', enabled: true, password: '', removeCompleted: false });
+    expect(draftOf(null)).toMatchObject({ kind: 'qbittorrent', category: 'radarr', enabled: true, password: '', removeCompleted: false, priority: '25' });
   });
 
   it('copies an existing client and never the password', () => {
@@ -39,12 +40,18 @@ describe('draftOf', () => {
       remotePath: '',
       localPath: '',
       enabled: false,
-      removeCompleted: false
+      removeCompleted: false,
+      priority: '10'
     });
   });
 
   it('round-trips removeCompleted', () => {
     expect(draftOf({ ...client, removeCompleted: true }).removeCompleted).toBe(true);
+  });
+
+  it('round-trips priority', () => {
+    expect(draftOf(client).priority).toBe('10');
+    expect(requestBody({ ...draftOf(client), priority: '5' }, true).priority).toBe(5);
   });
 
   it('copies a sabnzbd kind', () => {
@@ -92,6 +99,14 @@ describe('requestBody', () => {
 });
 
 describe('draftProblem', () => {
+  it('refuses a priority outside 1 to 50', () => {
+    for (const priority of ['0', '51', '2.5', '']) {
+      expect(draftProblem({ ...draftOf(null), priority }, false)).not.toBe('');
+    }
+    expect(draftProblem({ ...draftOf(null), priority: '1' }, false)).toBe('');
+    expect(draftProblem({ ...draftOf(null), priority: '50' }, false)).toBe('');
+  });
+
   it('wants both mapping paths or neither', () => {
     expect(draftProblem({ ...draftOf(null), remotePath: '/a' }, false)).not.toBe('');
     expect(draftProblem({ ...draftOf(null), localPath: '/b' }, false)).not.toBe('');

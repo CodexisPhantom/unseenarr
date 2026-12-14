@@ -259,22 +259,20 @@ pub(crate) async fn send_to_client(
         .map_err(failed)?
         .map(|indexer| indexer.model.id);
     let usenet = release.protocol == USENET;
-    let client = db::download_clients::list(&state.db)
+    let clients = db::download_clients::list(&state.db)
         .await
-        .map_err(failed)?
-        .into_iter()
-        .filter(|client| match &resolved {
-            Resolved::Movie(movie) => serves_movie(client, &movie.tags),
-            Resolved::Tv(_) => serves_movie(client, &show_tag_ids),
-        })
-        .find(|client| (client.model.kind == SABNZBD) == usenet)
-        .ok_or_else(|| {
-            let message = match &resolved {
-                Resolved::Movie(_) => "No enabled download client serves this movie",
-                Resolved::Tv(_) => "No enabled download client serves this show",
-            };
-            Problem::conflict("no_download_client", message)
-        })?;
+        .map_err(failed)?;
+    let target_tag_ids = match &resolved {
+        Resolved::Movie(movie) => &movie.tags,
+        Resolved::Tv(_) => &show_tag_ids,
+    };
+    let client = choose_client(&clients, usenet, target_tag_ids).ok_or_else(|| {
+        let message = match &resolved {
+            Resolved::Movie(_) => "No enabled download client serves this movie",
+            Resolved::Tv(_) => "No enabled download client serves this show",
+        };
+        Problem::conflict("no_download_client", message)
+    })?;
     let url = release
         .magnet_url
         .clone()
@@ -514,10 +512,34 @@ async fn find_added_torrent(
 }
 
 /// The tag rule (docs/04-database.md): a client without tags serves every
-/// movie, one with tags only the movies that share a tag with it.
-fn serves_movie(client: &db::download_clients::Client, movie_tags: &[i32]) -> bool {
+/// movie or show, one with tags only those that share a tag with it.
+fn serves(client: &db::download_clients::Client, target_tags: &[i32]) -> bool {
     client.model.enabled
-        && (client.tags.is_empty() || client.tags.iter().any(|tag| movie_tags.contains(tag)))
+        && (client.tags.is_empty() || client.tags.iter().any(|tag| target_tags.contains(tag)))
+}
+
+/// The client a grab sends to, among the enabled clients that serve the
+/// movie or show for the release protocol. Tags only filter: a tagged
+/// client has no precedence over an untagged one. The lowest priority
+/// number wins; equal priorities fall back to name order, which is the
+/// order `list` returns and the choice before priority existed. No match
+/// is `None`, and the caller refuses the grab.
+fn choose_client<'a>(
+    clients: &'a [db::download_clients::Client],
+    usenet: bool,
+    target_tags: &[i32],
+) -> Option<&'a db::download_clients::Client> {
+    clients
+        .iter()
+        .filter(|client| serves(client, target_tags))
+        .filter(|client| (client.model.kind == SABNZBD) == usenet)
+        .min_by(|a, b| {
+            a.model
+                .priority
+                .cmp(&b.model.priority)
+                .then_with(|| a.model.name.cmp(&b.model.name))
+                .then_with(|| a.model.id.cmp(&b.model.id))
+        })
 }
 
 fn failed(error: impl std::fmt::Display) -> Problem {
@@ -535,7 +557,111 @@ mod tests {
     use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    use super::find_added_torrent;
+    use super::{choose_client, find_added_torrent};
+
+    fn stored_client(
+        id: i32,
+        name: &str,
+        kind: &str,
+        priority: i32,
+        enabled: bool,
+        tags: Vec<i32>,
+    ) -> db::download_clients::Client {
+        db::download_clients::Client {
+            model: db::entities::download_clients::Model {
+                id,
+                name: name.into(),
+                kind: kind.into(),
+                url: "http://client.test:8080".into(),
+                username: None,
+                password: None,
+                api_key: None,
+                category: "unseenarr".into(),
+                remote_path: None,
+                local_path: None,
+                remove_completed: false,
+                priority,
+                enabled,
+                created_at: "2026-01-01T00:00:00Z".into(),
+            },
+            tags,
+        }
+    }
+
+    #[test]
+    fn the_lowest_priority_number_wins_over_name_order() {
+        let clients = vec![
+            stored_client(1, "Alpha", "qbittorrent", 40, true, vec![]),
+            stored_client(2, "Beta", "qbittorrent", 10, true, vec![]),
+        ];
+        let chosen = choose_client(&clients, false, &[]).unwrap();
+        assert_eq!(chosen.model.name, "Beta");
+    }
+
+    #[test]
+    fn equal_priority_falls_back_to_name_order_not_list_position() {
+        let clients = vec![
+            stored_client(2, "Beta", "qbittorrent", 25, true, vec![]),
+            stored_client(1, "Alpha", "qbittorrent", 25, true, vec![]),
+        ];
+        let chosen = choose_client(&clients, false, &[]).unwrap();
+        assert_eq!(chosen.model.name, "Alpha");
+    }
+
+    #[test]
+    fn tags_filter_first_and_priority_decides_among_the_matches() {
+        let clients = vec![
+            stored_client(1, "Alpha", "qbittorrent", 50, true, vec![]),
+            stored_client(2, "Beta", "qbittorrent", 10, true, vec![7]),
+        ];
+        // Both serve a movie with tag 7: untagged clients serve everything.
+        assert_eq!(
+            choose_client(&clients, false, &[7]).unwrap().model.name,
+            "Beta"
+        );
+        // Only the untagged client serves a movie without the shared tag.
+        assert_eq!(
+            choose_client(&clients, false, &[8]).unwrap().model.name,
+            "Alpha"
+        );
+        assert_eq!(
+            choose_client(&clients, false, &[]).unwrap().model.name,
+            "Alpha"
+        );
+    }
+
+    #[test]
+    fn a_tagged_client_has_no_precedence_over_an_untagged_one() {
+        let clients = vec![
+            stored_client(1, "Alpha", "qbittorrent", 1, true, vec![]),
+            stored_client(2, "Beta", "qbittorrent", 50, true, vec![7]),
+        ];
+        assert_eq!(
+            choose_client(&clients, false, &[7]).unwrap().model.name,
+            "Alpha"
+        );
+    }
+
+    #[test]
+    fn disabled_clients_and_the_wrong_protocol_never_match() {
+        let clients = vec![
+            stored_client(1, "Alpha", "qbittorrent", 1, false, vec![]),
+            stored_client(2, "Sab", "sabnzbd", 1, true, vec![]),
+        ];
+        assert!(choose_client(&clients, false, &[]).is_none());
+        assert_eq!(
+            choose_client(&clients, true, &[]).unwrap().model.name,
+            "Sab"
+        );
+    }
+
+    #[test]
+    fn no_serving_client_is_none() {
+        let clients = vec![stored_client(1, "Alpha", "qbittorrent", 25, true, vec![7])];
+        assert!(choose_client(&clients, false, &[]).is_none());
+        assert!(choose_client(&clients, false, &[8]).is_none());
+        assert!(choose_client(&[], false, &[]).is_none());
+    }
 
     const CATEGORY: &str = "unseenarr";
     const HASH: &str = "aaaabbbbccccddddeeeeffff0000111122223333";
