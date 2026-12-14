@@ -596,10 +596,16 @@ are written with their M6 issues.
   transaction, so a failed entry changes nothing.
 - A duplicate `POST /movie` (TMDB id already in the library) returns a `400`
   Radarr validation array (`MovieExistsValidator`), not a `409`.
-- Compat adds bypass the native request flow (ADR 0013): a key holding
-  `library:add` adds directly, as Seerr needs. Native requests live only on
-  `/api/v1/requests`; a title added through the compat API fulfils a pending
-  native request for it instead of duplicating the title.
+- Compat adds bypass the native request flow (ADR 0013): `POST /movie` on
+  the Radarr mount and `POST /series` on the Sonarr mount add directly
+  under a key holding `library:add`, as Seerr needs, and they never create
+  a native request. A key with `requests:create` but without `library:add`
+  gets 403 on both adds and creates nothing. Give Seerr a dedicated key
+  with only the permission subset it needs, and revoke the key when Seerr
+  no longer uses it. Whoever holds that key can add without approval
+  inside Unseenarr. Native requests live only on `/api/v1/requests`; a
+  title added through the compat API fulfils a pending native request for
+  it instead of duplicating the title.
 - Seerr sends its API key as `?apikey=` on every compat request. Unseenarr's
   own logs never record it (the 501 `warn` line carries method and path
   only), but a reverse proxy that logs full URLs does; keep Seerr-to-Unseenarr
