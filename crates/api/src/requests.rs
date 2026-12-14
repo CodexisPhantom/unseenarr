@@ -30,7 +30,8 @@ pub const DEFAULT_EXPIRE_HOURS: u64 = 24;
 
 /// Expires every due `pending` request and writes one `request.expired`
 /// audit row per request, with the system as the actor
-/// (docs/11-security.md, "Audit log").
+/// (docs/11-security.md, "Audit log"), publishing `request.updated` like
+/// every other transition.
 pub(crate) async fn expire_requests(state: &AppState) -> Result<Option<u64>, String> {
     let expired = db::requests::expire_due(&state.db, &db::now())
         .await
@@ -45,6 +46,7 @@ pub(crate) async fn expire_requests(state: &AppState) -> Result<Option<u64>, Str
             .target("request", row.id)
             .data(json!({ "libraryId": row.library_id, "state": "expired" }));
         record(state, &actor, &ip, event).await;
+        publish_updated(state, row);
     }
     tracing::info!(count = expired.len(), "requests expired");
     Ok(None)

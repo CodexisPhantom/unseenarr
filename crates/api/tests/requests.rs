@@ -85,6 +85,8 @@ async fn the_expiry_task_expires_due_pending_requests_and_audits_them() {
         .unwrap();
     assert_eq!(row.interval_seconds, 7200);
 
+    let mut rx = state.events.subscribe();
+
     // No spawn: the loop would run every task. Trigger this one by hand.
     scheduler.trigger("requests.expire").await.unwrap();
     wait_for_task_ok(&state, "requests.expire").await;
@@ -137,6 +139,15 @@ async fn the_expiry_task_expires_due_pending_requests_and_audits_them() {
         rows[0].data,
         Some(serde_json::json!({ "libraryId": library_id, "state": "expired" }))
     );
+
+    // The expiry publishes `request.updated`, like every other transition.
+    let mut updated = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if event.kind == "request.updated" {
+            updated.push(event.data);
+        }
+    }
+    assert_eq!(updated, [json!({ "id": due, "state": "expired" })]);
 }
 
 // --- The request endpoints (issue #396) ---
