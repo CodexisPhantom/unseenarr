@@ -283,7 +283,8 @@ nginx examples are in [13-deployment.md](13-deployment.md), "Reverse
 proxy".
 
 - Set `UNSEENARR_BASE_URL` to the public https URL. It drives secure
-  cookies and the CSRF origin check.
+  cookies and the CSRF origin check. The server refuses to start when the
+  value is set and is not an absolute `http` or `https` URL with a host.
 - `UNSEENARR_TRUSTED_PROXIES` is not read yet, so the audit log and the
   per-IP login rate limit see the proxy's address, not the client's.
 - The proxy must not buffer `/api/v1/events` (SSE).
