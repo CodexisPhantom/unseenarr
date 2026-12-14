@@ -94,7 +94,7 @@ the Seerr commits the endpoint tables were taken from are recorded in
 
 ## CI
 
-`.github/workflows/ci.yml` runs four jobs on every pull request and on every
+`.github/workflows/ci.yml` runs five jobs on every pull request and on every
 push to `main`:
 
 | Job | Steps |
@@ -102,6 +102,7 @@ push to `main`:
 | Rust | `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo audit` (fails on any advisory outside the allowlist in `.cargo/audit.toml`); `just coverage` (all Rust tests under `cargo llvm-cov nextest`, with the minimums below); `bun install --frozen-lockfile` in `web`, then `just gen` and `git diff --exit-code` on `web/src/lib/api/schema.d.ts`. The Rust tests also compare the generated OpenAPI document with the committed `openapi.json` by value (`crates/api/tests/openapi_document.rs`), with object keys sorted, because utoipa extension key order changes between runs and a byte comparison would flake. A content change in either file fails the PR |
 | Web | `bun run check` (static-SPA check and `svelte-check`), `bun run lint` (ESLint), `bun run test` (Vitest with coverage), `bunx playwright install --with-deps chromium` then `bun run test:e2e` (Playwright, API stubbed), `bun run build` |
 | Core tests on Windows | `cargo nextest run -p core` |
+| Workflows | `actionlint` over both workflow files, then `python3 scripts/test_release_workflow.py`: structural checks on `release.yml` (both platforms requested, QEMU set up before buildx, the `$BUILDPLATFORM` frontend pin, scans and signing addressed by platform digest) and its digest-check shell blocks run against a stubbed `docker`. The release workflow itself only runs on a version tag, so this job is what exercises it on a pull request |
 | Docker image | Builds the image with no push on every PR and push to `main`, then scans it with Trivy. A fixable HIGH or CRITICAL advisory fails the job. No path filter: the `Dockerfile` reads `crates/`, `Cargo.lock` and `web/`, so most changes can break the build. |
 
 The Rust job runs in an `ubuntu:26.04` container, because the auth library
@@ -113,9 +114,10 @@ Supply chain gates. The Rust job runs `cargo audit` with no
 better-auth or sea-orm has not taken. Each entry names the upstream that
 unblocks it. Remove the entry when that upstream moves. Any other advisory,
 including a new one in a pinned crate, fails the job. The release workflow
-scans the pushed image digest with Trivy, attaches SBOM and provenance
-attestations at build time, and signs the digest with cosign in both
-registries. [13-deployment.md](13-deployment.md) has the release side.
+scans both pushed platform images with Trivy, attaches SBOM and provenance
+attestations at build time, and signs the index digest and both platform
+digests with cosign in both registries.
+[13-deployment.md](13-deployment.md) has the release side.
 
 Planned, not in the workflow yet:
 
