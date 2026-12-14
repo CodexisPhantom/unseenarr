@@ -300,10 +300,14 @@ Notes:
   on the link table. The import writes both in one transaction, and a
   database test checks the rule.
 - `episodes.air_date` is the date the provider gives; daily shows are matched
-  on it. `air_date_utc` is the moment, when the provider has one. The domain
-  model defines when an episode counts as aired.
-- `absolute_number` is nullable and not unique: providers repeat numbers for
-  specials. Numbering rules for anime beyond this column come with #90.
+  on it. Neither provider sends a moment, so `air_date_utc` stores that date
+  at midnight UTC, and stays null without a date. The domain model defines
+  when an episode counts as aired.
+- `absolute_number` holds the TVDB value as given. TMDB gives none, so the
+  fetch path derives the running count over the regular seasons in season
+  order and stores that. It is nullable and not unique: specials stay null
+  unless the provider numbers them, and providers repeat numbers for
+  specials (#356).
 - `seasons` has no integer id: Sonarr's API addresses a season by its number
   inside the series, and nothing else points at a season row.
 - A show has no `quality_profile_id`: its profiles are in `show_profiles`.
