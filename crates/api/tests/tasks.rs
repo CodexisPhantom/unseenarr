@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use api::scheduler::{Interval, Scheduler, Task, TaskHandler};
+use api::scheduler::{Interval, Scheduler, Task, TaskHandler, TriggerError};
 use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -436,4 +436,135 @@ async fn the_notification_delivery_interval_is_capped_at_one_day() {
         .unwrap()
         .unwrap();
     assert_eq!(row.interval_seconds, 86_400);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_interrupts_a_loop_run_in_flight_and_records_it_failed() {
+    let (state, _dir) = temp_state().await;
+    let runs = Arc::new(AtomicUsize::new(0));
+    let task = Task::new(
+        "test.shutdown_loop",
+        Interval::Fixed(3600),
+        handler({
+            let runs = runs.clone();
+            move || {
+                let runs = runs.clone();
+                async move {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    // Far longer than the test: only shutdown ends this run.
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    Ok(None)
+                }
+            }
+        }),
+    );
+    let scheduler = Scheduler::with_tasks(state.clone(), vec![task])
+        .await
+        .unwrap();
+    let state = state.with_scheduler(scheduler.clone());
+    scheduler.spawn();
+    wait_for_status(&state, "test.shutdown_loop", "running").await;
+
+    tokio::time::timeout(Duration::from_secs(5), scheduler.shutdown())
+        .await
+        .expect("shutdown drains the interrupted run promptly");
+
+    let row = db::tasks::find(&state.db, "test.shutdown_loop")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.last_status.as_deref(), Some("failed"));
+    assert_eq!(row.last_error.as_deref(), Some("Interrupted by shutdown."));
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "the loop ran again");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_interrupts_a_triggered_run_and_rejects_new_triggers() {
+    let (state, _dir) = temp_state().await;
+    let task = Task::new(
+        "test.shutdown_trigger",
+        Interval::Fixed(3600),
+        handler(|| async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok(None)
+        }),
+    );
+    // No spawn: the test triggers the run itself.
+    let scheduler = Scheduler::with_tasks(state.clone(), vec![task])
+        .await
+        .unwrap();
+    let state = state.with_scheduler(scheduler.clone());
+    scheduler.trigger("test.shutdown_trigger").await.unwrap();
+    wait_for_status(&state, "test.shutdown_trigger", "running").await;
+
+    tokio::time::timeout(Duration::from_secs(5), scheduler.shutdown())
+        .await
+        .expect("shutdown drains the interrupted run promptly");
+
+    let row = db::tasks::find(&state.db, "test.shutdown_trigger")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.last_status.as_deref(), Some("failed"));
+    assert_eq!(row.last_error.as_deref(), Some("Interrupted by shutdown."));
+    assert_eq!(
+        scheduler.trigger("test.shutdown_trigger").await,
+        Err(TriggerError::ShuttingDown)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_now_during_shutdown_returns_503() {
+    let (state, _dir) = temp_state().await;
+    let task = Task::new(
+        "test.shutdown_http",
+        Interval::Fixed(3600),
+        handler(|| async { Ok(None) }),
+    );
+    let scheduler = Scheduler::with_tasks(state.clone(), vec![task])
+        .await
+        .unwrap();
+    let state = state.with_scheduler(scheduler);
+    let router = router(state.clone());
+    let cookie = owner_cookie(&router).await;
+
+    state.shutdown.cancel();
+    let (status, body) = send(
+        &router,
+        Method::POST,
+        "/api/v1/tasks/test.shutdown_http/run",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "shutting_down");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_wakes_a_sleeping_loop_without_failing_its_last_run() {
+    let (state, _dir) = temp_state().await;
+    let task = Task::new(
+        "test.shutdown_sleep",
+        Interval::Fixed(3600),
+        handler(|| async { Ok(None) }),
+    );
+    let scheduler = Scheduler::with_tasks(state.clone(), vec![task])
+        .await
+        .unwrap();
+    let state = state.with_scheduler(scheduler.clone());
+    scheduler.spawn();
+    wait_for_status(&state, "test.shutdown_sleep", "ok").await;
+
+    // The loop is sleeping for an hour; shutdown must wake it, not wait.
+    tokio::time::timeout(Duration::from_secs(5), scheduler.shutdown())
+        .await
+        .expect("shutdown wakes the sleeping loop promptly");
+
+    let row = db::tasks::find(&state.db, "test.shutdown_sleep")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.last_status.as_deref(), Some("ok"));
+    assert_eq!(row.last_error, None);
 }
