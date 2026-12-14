@@ -82,6 +82,10 @@ impl FilterState {
     /// receive events at all.
     async fn refresh(&mut self) -> bool {
         match db::access::grants_of_user(&self.db, &self.user_id).await {
+            Ok(grants) if grants.disabled => {
+                self.permissions = None;
+                false
+            }
             Ok(grants) => {
                 self.permissions = Some(EffectivePermissions::from_scoped(
                     grants.is_owner,
@@ -110,6 +114,17 @@ impl FilterState {
             return false;
         }
         self.next_revocation_check = Instant::now() + Duration::from_secs(15);
+        // The in-memory set above covers a disable through the users API.
+        // The database flag also covers one set directly, which that set
+        // never sees (#319).
+        match db::users::is_disabled(&self.db, &self.user_id).await {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::error!(%error, user = %self.user_id, "failed to load SSE disabled flag");
+                return true;
+            }
+        }
         if let Some(id) = &self.session_id {
             use better_auth::seaorm::sea_orm::EntityTrait;
 

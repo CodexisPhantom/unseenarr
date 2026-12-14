@@ -229,6 +229,11 @@ pub(crate) async fn caller_from_api_key(
     let grants = db::access::grants_of_user(&state.db, &owner.user_id)
         .await
         .map_err(failed)?;
+    // `authenticate` already filters disabled owners in SQL. This load is a
+    // second query, so a disable landing between the two still stops the key.
+    if grants.disabled || state.policy.is_disabled(&owner.user_id) {
+        return Err(ApiKeyRejection::Unauthorized);
+    }
     let user = EffectivePermissions::from_scoped(grants.is_owner, grants.scoped_permissions);
     let narrowed = owner
         .permissions
@@ -284,6 +289,14 @@ async fn from_session(parts: &mut Parts, state: &AppState) -> Result<Caller, Pro
             tracing::error!(%error, "failed to load user permissions");
             Problem::internal()
         })?;
+    // The flag in the database decides, not only the session row. Disabling
+    // through the users API deletes the sessions in the same transaction,
+    // but a session that survived that deletion, or a flag set directly in
+    // the database, must still stop here. The answer is the same 401 as a
+    // missing session (#319, #36).
+    if grants.disabled || state.policy.is_disabled(user_id) {
+        return Err(Problem::unauthorized());
+    }
 
     Ok(Caller {
         user_id: user_id.to_owned(),

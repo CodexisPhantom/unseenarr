@@ -23,6 +23,9 @@ pub struct AssignedRole {
 /// `core` turns them into the catalog and ignores the ones it does not know.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Grants {
+    /// The account is disabled. Callers that authenticate a request refuse
+    /// it, whatever role or grant rows remain.
+    pub disabled: bool,
     /// The user holds the Owner role, which means every permission across all
     /// libraries.
     pub is_owner: bool,
@@ -107,6 +110,7 @@ pub async fn users_of_role(db: &DatabaseConnection, role_id: i32) -> Result<Vec<
 /// The effective grants of a user: all roles plus the direct grants, each with
 /// its library scope.
 pub async fn grants_of_user(db: &DatabaseConnection, user_id: &str) -> Result<Grants, DbErr> {
+    let disabled = crate::users::is_disabled(db, user_id).await?;
     let assigned = assigned_roles_of_user(db, user_id).await?;
     let is_owner = assigned.iter().any(|entry| entry.role.is_owner);
     let role_scopes: BTreeMap<i32, LibraryScope> = assigned
@@ -164,6 +168,7 @@ pub async fn grants_of_user(db: &DatabaseConnection, user_id: &str) -> Result<Gr
     }
 
     Ok(Grants {
+        disabled,
         is_owner,
         permissions,
         scoped_permissions,
@@ -247,6 +252,30 @@ mod tests {
 
         // Another user gets nothing from u1's roles and grants.
         assert_eq!(grants_of_user(&db, "u2").await.unwrap(), Grants::default());
+    }
+
+    #[tokio::test]
+    async fn grants_report_the_disabled_flag() {
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "u1").await;
+        let role = insert_role(&db, "Adder", &["library:add"]).await;
+        assign(&db, "u1", role).await;
+
+        assert!(!grants_of_user(&db, "u1").await.unwrap().disabled);
+        crate::users::set_disabled(&db, "u1", true).await.unwrap();
+        let grants = grants_of_user(&db, "u1").await.unwrap();
+        assert!(grants.disabled);
+        assert_eq!(
+            grants.permissions,
+            set(&["library:add"]),
+            "the flag does not erase the stored grants; the caller refuses them"
+        );
+        crate::users::set_disabled(&db, "u1", false).await.unwrap();
+        assert!(!grants_of_user(&db, "u1").await.unwrap().disabled);
+        assert_eq!(
+            grants_of_user(&db, "nope").await.unwrap(),
+            Grants::default()
+        );
     }
 
     #[tokio::test]
