@@ -251,6 +251,9 @@
 		counts everything a run would do without writing. <a
 			class="underline underline-offset-4"
 			href={resolve('import')}>Adopt a library instead</a
+		>, or <a
+			class="underline underline-offset-4"
+			href={resolve('import/sonarr')}>import from Sonarr</a
 		>.
 	</p>
 

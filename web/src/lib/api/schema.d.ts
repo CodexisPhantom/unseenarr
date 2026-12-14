@@ -3810,7 +3810,7 @@ export interface components {
             apiKey: string;
             /** @description Apply the source's quality definitions to the global size limits. */
             importQualityDefinitions?: boolean;
-            /** @description The kind of source: `radarr` or `prowlarr`. */
+            /** @description The kind of source: `radarr`, `prowlarr` or `sonarr`. */
             kind: string;
             /** @description The same prefix on this machine. Needs `remotePath`. */
             localPath?: string | null;
@@ -4266,12 +4266,18 @@ export interface components {
              *     the run created every movie.
              */
             mergedMovies: string[];
+            /**
+             * @description Titles of shows that already existed and were merged into. Empty when
+             *     the run created every show.
+             */
+            mergedShows: string[];
             movies: components["schemas"]["Counts"];
             /** @description Short lines about what was renamed, left out or needs the user. */
             notes: string[];
             qualityDefinitions: components["schemas"]["Counts"];
             qualityProfiles: components["schemas"]["Counts"];
             rootFolders: components["schemas"]["Counts"];
+            series: components["schemas"]["Counts"];
             tags: components["schemas"]["Counts"];
         };
         /** @description What one disk rescan did. */
@@ -4899,6 +4905,8 @@ export interface components {
              * @description The source's API key. It is not stored.
              */
             apiKey: string;
+            /** @description The kind of source: `radarr` (the default) or `sonarr`. */
+            kind?: string | null;
             url: string;
         };
         TmdbSettings: {

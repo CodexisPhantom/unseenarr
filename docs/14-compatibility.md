@@ -52,6 +52,30 @@ Imported entries arrive enabled and are safe to re-run.
 A Prowlarr source has no quality definitions and imports the `indexers`
 group only; it is ordered and listed with the Radarr sources.
 
+Sonarr (`kind` `sonarr`, #97) reads the same way, with shows in place of
+movies:
+
+| Sonarr resource | Endpoint | Becomes in Unseenarr |
+|---|---|---|
+| Root folders | `GET /rootfolder` | Root folder with the same path (path mapping if mounts differ) |
+| Quality profiles | `GET /qualityprofile` | Show quality profile; Sonarr quality ids are translated to Unseenarr's, and custom format scores are not imported |
+| Tags | `GET /tag` | Tag, matched by label |
+| Series | `GET /series` plus `GET /episode?seriesId=` with its episode files | Show matched by TMDB id, else TVDB id, with seasons, episodes and episode files adopted in place; the source's monitored flags are kept |
+| Indexers | `GET /indexer` | Torznab indexers only; secrets are masked upstream, so entries arrive disabled; TV categories are kept |
+| Download clients | `GET /downloadclient` | qBittorrent only (`tvCategory`); password must be re-entered |
+
+The page is `/import/sonarr`, with the same shape as the Radarr page: saved
+sources with preview and re-run, the ↑/↓ order, a per-source list of
+resource groups and the report. `POST /import-sources/test` takes a `kind`
+of `sonarr` for these sources. A show present in two instances is merged
+like a movie in two instances: one show profile per instance with that
+instance's files adopted, the first source provides the monitored state,
+root folder and folder name, and tags are the union. A show on the import
+exclusion list that is not already in the library is skipped instead of
+imported, in a preview and a run alike, and the report names it. Merging a
+show that is already in the library is not an add and is unaffected.
+Custom formats and quality definitions are not imported from Sonarr.
+
 Import lists are not imported from a running Radarr or Sonarr: a migrating
 user recreates each list in Unseenarr (the items themselves already came
 over with the library), and import exclusions keep a sync from re-adding
@@ -82,16 +106,16 @@ A movie present in two instances is merged by `tmdbId`, and nothing is lost:
   second one stays where it is and is recorded with its real path. The
   report lists these movies.
 
-A movie on the import exclusion list is skipped instead of imported, in a
-preview and a run alike, and the report names it. Merging a movie that is
-already in the library is not an add and is unaffected.
+A movie on the import exclusion list that is not already in the library is
+skipped instead of imported, in a preview and a run alike, and the report
+names it. Merging a movie that is already in the library is not an add and
+is unaffected.
 
 Custom formats with the same name and different conditions in two instances:
 the first source wins, the second is imported as `<name> (<source name>)`
 and reported.
 
-Later: Sonarr (M8). Bazarr
-settings: not in V1, decided in the subtitles design (M10).
+Bazarr settings: not in V1, decided in the subtitles design (M10).
 
 ## D. API for companion tools
 
@@ -621,8 +645,9 @@ are written with their M6 issues.
   TMDB id (movies; shows by TMDB or TVDB id). Every add path consults the
   list: native adds return `409` (`movie_excluded`/`show_excluded`), compat
   adds return a `400` validation array (`ImportExclusionValidator` on
-  `tmdbId`/`tvdbId`), an instance import or library adoption reports the
-  title as skipped, and a monitored collection leaves it out. The list is
+  `tmdbId`/`tvdbId`), an instance import or library adoption reports a
+  title that is not already in the library as skipped, and a monitored
+  collection leaves it out. The list is
   managed natively (`GET`/`DELETE /api/v1/import-exclusions`); the compat
   `/importexclusion` management endpoints are not implemented, and a
   source instance's own exclusions are not imported.

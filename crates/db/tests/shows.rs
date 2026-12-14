@@ -443,6 +443,7 @@ async fn create_with_episode_files_stores_the_show_and_its_files_together() {
         quality_id: 3,
         release_group: None,
         scene_name: None,
+        languages: Vec::new(),
         episodes,
     };
     let show = db::shows::create_with_episode_files(
@@ -505,6 +506,7 @@ async fn create_with_episode_files_rolls_back_for_an_unknown_episode() {
             quality_id: 3,
             release_group: None,
             scene_name: None,
+            languages: Vec::new(),
             episodes: vec![(9, 9)],
         }],
     )
@@ -549,6 +551,7 @@ async fn create_with_episode_files_rolls_back_when_unmonitoring_covered_episodes
             quality_id: 3,
             release_group: None,
             scene_name: None,
+            languages: Vec::new(),
             episodes: vec![(1, 1)],
         }],
     )

@@ -321,6 +321,15 @@ pub fn language(code: &str) -> Language {
     }
 }
 
+/// The Unseenarr language code of a Sonarr language. `None` for `any`,
+/// `original` and unknown ids, which file languages never carry.
+pub fn language_code(language: &Language) -> Option<String> {
+    LANGUAGES
+        .iter()
+        .find(|(_, id, _)| *id == language.id)
+        .map(|(code, ..)| (*code).to_owned())
+}
+
 // ------------------------------------------------------------------ helpers
 
 fn clean_title(title: &str) -> String {
@@ -1078,6 +1087,80 @@ pub fn quality_profile(view: &ProfileView) -> QualityProfileResource {
         min_upgrade_format_score: view.min_upgrade_format_score,
         format_items: Vec::new(),
     }
+}
+
+/// The items of a Sonarr profile as Unseenarr items. Sonarr quality ids are
+/// translated to Unseenarr's; a quality with no translation is dropped. A
+/// group left with one quality becomes that quality, so the result still
+/// passes profile validation when the cutoff survives translation.
+///
+/// A quality listed both on its own and inside a group keeps its first
+/// listing: Unseenarr profiles hold each quality once, and Sonarr profiles
+/// in the wild repeat the group members as standalone items.
+pub fn profile_items(profile: &QualityProfileResource) -> Vec<Item> {
+    let mut seen: Vec<i32> = Vec::new();
+    let mut items = Vec::new();
+    for item in &profile.items {
+        match &item.quality {
+            Some(quality) => {
+                if let Some(translated) = from_sonarr_quality_id(quality.id)
+                    && !seen.contains(&translated)
+                {
+                    seen.push(translated);
+                    items.push(Item::Quality {
+                        quality_id: translated,
+                        allowed: item.allowed,
+                    });
+                }
+            }
+            None => {
+                let mut members: Vec<i32> = Vec::new();
+                for member in &item.items {
+                    if let Some(translated) = member
+                        .quality
+                        .as_ref()
+                        .and_then(|quality| from_sonarr_quality_id(quality.id))
+                        && !seen.contains(&translated)
+                    {
+                        seen.push(translated);
+                        members.push(translated);
+                    }
+                }
+                match members.as_slice() {
+                    [] => {}
+                    [single] => items.push(Item::Quality {
+                        quality_id: *single,
+                        allowed: item.allowed,
+                    }),
+                    _ => items.push(Item::Group {
+                        id: item.id,
+                        name: item.name.clone(),
+                        quality_ids: members,
+                        allowed: item.allowed,
+                    }),
+                }
+            }
+        }
+    }
+    items
+}
+
+/// The cutoff of a Sonarr profile as Unseenarr stores it. Group ids (from
+/// [`profile::GROUP_ID_MIN`]) pass through; a quality id with no translation
+/// is `None`, so the caller can skip the profile instead of storing a cutoff
+/// no item allows.
+pub fn profile_cutoff(profile: &QualityProfileResource) -> Option<i32> {
+    if profile.cutoff >= profile::GROUP_ID_MIN {
+        Some(profile.cutoff)
+    } else {
+        from_sonarr_quality_id(profile.cutoff)
+    }
+}
+
+/// The quality id of a Sonarr episode file; `0` (`Unknown`) when it has no
+/// translation, so the file is still stored.
+pub fn episode_quality_id(file: &EpisodeFileResource) -> i32 {
+    from_sonarr_quality_id(file.quality.quality.id).unwrap_or(0)
 }
 
 // -------------------------------------------------------- language profiles
