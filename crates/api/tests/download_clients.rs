@@ -390,8 +390,31 @@ async fn an_empty_stored_category_is_refused_at_test_time() {
         .expect(0)
         .mount(&qb_server)
         .await;
-    let qb_id = client_at(&app, &qb_server, PASSWORD).await;
-    empty_category(&app, qb_id).await;
+    // No password is stored: the guard fires before any login, so this
+    // test needs no credential at all.
+    let qb_id = db::download_clients::create(
+        &app.state.db,
+        db::download_clients::Values {
+            name: "Local".into(),
+            kind: "qbittorrent".into(),
+            url: qb_server.uri(),
+            username: Some("admin".into()),
+            password: None,
+            api_key: None,
+            category: "radarr".into(),
+            remote_path: None,
+            local_path: None,
+            enabled: true,
+            remove_completed: false,
+            priority: 25,
+            tags: Vec::new(),
+        },
+    )
+    .await
+    .unwrap()
+    .model
+    .id;
+    empty_category(&app, i64::from(qb_id)).await;
     let (status, reply) = app
         .owner(Method::POST, &format!("{PATH}/{qb_id}/test"), None)
         .await;
