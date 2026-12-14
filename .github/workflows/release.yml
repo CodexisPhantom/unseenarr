@@ -1,7 +1,7 @@
 name: Release
 
-# A version tag builds the image once and pushes the same image to GHCR and
-# Docker Hub (docs/13-deployment.md).
+# A version tag builds the multi-arch image once and pushes the same image
+# index to GHCR and Docker Hub (docs/13-deployment.md).
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
@@ -18,7 +18,10 @@ jobs:
   image:
     name: Publish image
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # The arm64 variant builds under QEMU emulation on this amd64 runner,
+    # and its Rust build alone takes far longer than a native one. The cap
+    # covers both platforms; it is not a target duration.
+    timeout-minutes: 180
     permissions:
       contents: read
       packages: write
@@ -39,6 +42,12 @@ jobs:
           done
           exit $missing
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # QEMU registers the arm64 emulator buildx needs to build the arm64
+      # variant on this amd64 runner. It must come before buildx setup.
+      # Only arm64 is missing natively; amd64 runs on the host.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -61,12 +70,15 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
-      # One build, one push with every tag: both registries get the same digest.
+      # One build, one push with every tag: both registries get the same
+      # multi-arch index digest. Hosts pull the variant matching their
+      # platform (linux/amd64 or linux/arm64) from the same tag.
       - name: Build and push
         id: build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -76,7 +88,7 @@ jobs:
           provenance: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - name: Check that both registries hold the same digest
+      - name: Check that both registries hold the same multi-arch digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
           VERSION: ${{ steps.meta.outputs.version }}
@@ -88,6 +100,23 @@ jobs:
               echo "::error::$image:$VERSION has digest $found, expected $DIGEST."
               exit 1
             fi
+            # For a multi-arch image that digest is the index digest (the
+            # build step's digest output is the index too). Index equality
+            # alone would also pass for a single-platform image, so check
+            # that the index actually lists both platforms. The SBOM and
+            # provenance attestations ride along as manifests with platform
+            # unknown/unknown and never match either name.
+            platforms=$(docker buildx imagetools inspect "$image:$VERSION" --format '{{range .Manifest.Manifests}}{{.Platform.OS}}/{{.Platform.Architecture}} {{end}}')
+            echo "$image:$VERSION platforms: $platforms"
+            for platform in linux/amd64 linux/arm64; do
+              case " $platforms " in
+                *" $platform "*) ;;
+                *)
+                  echo "::error::$image:$VERSION does not list $platform (found: $platforms)."
+                  exit 1
+                  ;;
+              esac
+            done
           done
       # Scan the pushed digest. A fixable HIGH or CRITICAL stops the
       # release before signing. The image is already pushed at this point,
