@@ -5,8 +5,8 @@
 
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, Set, SqlErr,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, Set, SqlErr, Statement,
 };
 use unseenarr_core::request::State;
 
@@ -178,6 +178,9 @@ pub enum RequestError {
     /// An open request for the same title in the same library exists (the
     /// partial unique indexes refused the insert).
     AlreadyOpen,
+    /// The requester already holds `max_open_per_user` open requests in
+    /// this library (the insert's own count refused the row).
+    LimitReached,
     Db(DbErr),
 }
 
@@ -190,33 +193,62 @@ impl From<DbErr> for RequestError {
     }
 }
 
-/// Inserts a `pending` request.
+/// Inserts a `pending` request, refusing it when the requester already
+/// holds `max_open_per_user` open requests in the library (`0` is
+/// unlimited). The count and the insert are one statement, so two
+/// creations racing for the last open slot cannot both pass a
+/// check-then-insert sequence.
 pub async fn create(
     db: &DatabaseConnection,
     new: NewRequest,
+    max_open_per_user: i64,
 ) -> Result<media_requests::Model, RequestError> {
     let now = crate::now();
-    Ok(media_requests::ActiveModel {
-        target_kind: Set(new.target_kind),
-        tmdb_id: Set(new.tmdb_id),
-        tvdb_id: Set(new.tvdb_id),
-        title: Set(new.title),
-        year: Set(new.year),
-        library_id: Set(new.library_id),
-        root_folder_id: Set(new.root_folder_id),
-        quality_profile_id: Set(new.quality_profile_id),
-        quality_profile_name: Set(new.quality_profile_name),
-        message: Set(new.message),
-        requester_id: Set(new.requester_id),
-        requester_name: Set(new.requester_name),
-        state: Set(State::Pending.as_str().to_owned()),
-        expires_at: Set(new.expires_at),
-        created_at: Set(now.clone()),
-        updated_at: Set(now),
-        ..Default::default()
-    }
-    .insert(db)
-    .await?)
+    let values: Vec<sea_orm::Value> = vec![
+        new.target_kind.into(),
+        new.tmdb_id.into(),
+        new.tvdb_id.into(),
+        new.title.into(),
+        new.year.into(),
+        new.library_id.into(),
+        new.root_folder_id.into(),
+        new.quality_profile_id.into(),
+        new.quality_profile_name.into(),
+        new.message.into(),
+        new.requester_id.clone().into(),
+        new.requester_name.into(),
+        new.expires_at.into(),
+        now.clone().into(),
+        now.into(),
+        max_open_per_user.into(),
+        new.requester_id.into(),
+        new.library_id.into(),
+        max_open_per_user.into(),
+    ];
+    let inserted = db
+        .query_one_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "INSERT INTO media_requests (\
+                target_kind, tmdb_id, tvdb_id, title, year, library_id, \
+                root_folder_id, quality_profile_id, quality_profile_name, \
+                message, requester_id, requester_name, state, expires_at, \
+                created_at, updated_at) \
+             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ? \
+             WHERE ? <= 0 OR (\
+                SELECT COUNT(*) FROM media_requests \
+                WHERE requester_id = ? AND library_id = ? \
+                  AND state IN ('pending', 'approved', 'failed')) < ? \
+             RETURNING id",
+            values,
+        ))
+        .await?;
+    let Some(inserted) = inserted else {
+        return Err(RequestError::LimitReached);
+    };
+    let id: i32 = inserted.try_get("", "id")?;
+    find(db, id)
+        .await?
+        .ok_or_else(|| RequestError::Db(DbErr::Custom("request insert returned no row".into())))
 }
 
 /// An open request for the same title in `library_id`, if one exists. A
@@ -842,6 +874,43 @@ mod tests {
             count_open(&db, "someone-else", library_id).await.unwrap(),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn create_refuses_past_the_open_limit_inside_the_insert_itself() {
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "fan").await;
+        let library_id = crate::libraries::default_id(&db).await.unwrap().unwrap();
+        let new = |tmdb_id: i32| NewRequest {
+            target_kind: "movie".to_owned(),
+            tmdb_id: Some(tmdb_id),
+            tvdb_id: None,
+            title: format!("Movie {tmdb_id}"),
+            year: None,
+            library_id,
+            root_folder_id: None,
+            quality_profile_id: None,
+            quality_profile_name: None,
+            message: None,
+            requester_id: Some("fan".to_owned()),
+            requester_name: "Fan".to_owned(),
+            expires_at: None,
+        };
+
+        let first = create(&db, new(61), 1).await.unwrap();
+        assert_eq!(first.state, State::Pending.as_str());
+        assert!(matches!(
+            create(&db, new(62), 1).await.unwrap_err(),
+            RequestError::LimitReached
+        ));
+        // Zero is unlimited, as everywhere the limit is read.
+        create(&db, new(62), 0).await.unwrap();
+        assert_eq!(count_open(&db, "fan", library_id).await.unwrap(), 2);
+        // The one-open-per-title indexes still refuse a duplicate.
+        assert!(matches!(
+            create(&db, new(61), 0).await.unwrap_err(),
+            RequestError::AlreadyOpen
+        ));
     }
 
     #[tokio::test]

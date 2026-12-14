@@ -610,12 +610,19 @@ pub async fn create_request(
             requester_name: user_name(&state, &caller).await,
             expires_at,
         },
+        max_open,
     )
     .await
     .map_err(|error| match error {
         db::requests::RequestError::AlreadyOpen => Problem::conflict(
             "request_already_open",
             "An open request for this title already exists",
+        ),
+        // The count the endpoint checked above can be overtaken by a
+        // concurrent creation; the insert rechecks it atomically.
+        db::requests::RequestError::LimitReached => Problem::conflict(
+            "request_limit_reached",
+            "The open request limit for this library is reached",
         ),
         db::requests::RequestError::Db(error) => failed(error),
     })?;
