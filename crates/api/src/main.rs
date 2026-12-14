@@ -43,10 +43,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     api::logs::init_tracing(logs_dir.clone(), log_level, log_format);
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "unseenarr starting");
 
-    let base_url = std::env::var("UNSEENARR_BASE_URL").ok();
-    // Reject a bad base URL before the database is touched.
-    // `AppState::new` checks again for other callers.
-    api::base_path::validate(base_url.as_deref())?;
+    // Reject a bad base URL before the database is touched, including a
+    // set value that is not valid UTF-8. `AppState::new` checks again for
+    // other callers.
+    let base_url = api::base_path::from_env_value(std::env::var_os("UNSEENARR_BASE_URL"))?;
 
     let backups_dir = data_dir.join("backups");
     std::fs::create_dir_all(&backups_dir)?;
