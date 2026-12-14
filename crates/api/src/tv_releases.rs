@@ -15,6 +15,10 @@ use chrono::Utc;
 use db::secret::decrypt;
 use serde::Serialize;
 use tokio::task::JoinSet;
+use unseenarr_core::custom_format::{
+    ScoredFormat, code_language_ids, release_info_from_parsed_tv, release_language_ids,
+    score_release,
+};
 use unseenarr_core::permission::Permission;
 use unseenarr_core::profile::{Item, Profile, default_tv_profile};
 use unseenarr_core::quality::{Quality, SizeLimits};
@@ -32,7 +36,9 @@ use crate::access::{Require, SearchRun, ensure_root_folder_access};
 use crate::auth::hex;
 use crate::error::Problem;
 use crate::proxy::indexer_client;
-use crate::releases::{IndexerSearchError, ReleaseRejection, ReleaseScore};
+use crate::releases::{
+    IndexerSearchError, ReleaseRejection, ReleaseScore, scored_formats_for_profile,
+};
 
 /// Query of the TV release searches.
 #[derive(Debug, Default, serde::Deserialize, IntoParams)]
@@ -128,6 +134,9 @@ pub(crate) struct TvScoringInput {
     pub show_profile_id: Option<i32>,
     pub profile: Profile,
     pub upgrade_allowed: bool,
+    /// The scored show custom formats of the profile. Empty for the
+    /// built-in default profile, which has none.
+    pub scored_formats: Vec<ScoredFormat>,
     pub size_limits: HashMap<Quality, SizeLimits>,
     /// Minimum reported seeders for a torrent (`search.minimum_seeders`).
     pub minimum_seeders: u32,
@@ -245,12 +254,18 @@ pub(crate) async fn tv_scoring_input(
                 })
             })
             .collect();
+    let scored_formats = if quality_profile_id != 0 {
+        scored_formats_for_profile(state, quality_profile_id).await?
+    } else {
+        Vec::new()
+    };
     let minimum_seeders = crate::releases::minimum_seeders(state).await;
     Ok(TvScoringInput {
         quality_profile_id,
         show_profile_id,
         profile,
         upgrade_allowed,
+        scored_formats,
         size_limits,
         minimum_seeders,
         protocol_preference,
@@ -285,6 +300,7 @@ pub(crate) async fn existing_episode_files(
     state: &AppState,
     show_id: i32,
     show_profile_id: Option<i32>,
+    scored_formats: &[ScoredFormat],
 ) -> Result<HashMap<i32, TvExisting>, Problem> {
     let files = db::shows::files_of(&state.db, show_id)
         .await
@@ -297,16 +313,33 @@ pub(crate) async fn existing_episode_files(
         let linked = db::shows::episodes_of_file(&state.db, file.id)
             .await
             .map_err(failed)?;
-        let name = file
-            .scene_name
-            .clone()
-            .unwrap_or_else(|| file.relative_path.clone());
+        let name = file.scene_name.clone().unwrap_or_else(|| {
+            file.relative_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&file.relative_path)
+                .to_owned()
+        });
         let parsed = unseenarr_core::tv_release::parse(&name);
+        let stored_languages: Vec<String> = file
+            .languages
+            .as_ref()
+            .and_then(|value| serde_json::from_value::<Vec<String>>(value.clone()).ok())
+            .unwrap_or_default();
+        let language_ids = if stored_languages.is_empty() {
+            release_language_ids(&parsed.languages, None)
+        } else {
+            code_language_ids(&stored_languages, None)
+        };
+        let mut info = release_info_from_parsed_tv(&name, &parsed, &language_ids, file.size, &[]);
+        if let Some(group) = file.release_group.as_deref() {
+            info.release_group = Some(group);
+        }
         let candidate = TvExisting {
             existing: Existing {
                 quality: Quality::from_id(file.quality_id).unwrap_or(Quality::Unknown),
                 version: parsed.version,
-                custom_format_score: 0,
+                custom_format_score: score_release(scored_formats, &info),
             },
             covers: linked.len(),
         };
@@ -351,7 +384,13 @@ pub(crate) async fn search_tv(
     manual_override: bool,
 ) -> Result<TvReleases, Problem> {
     let input = tv_scoring_input(&state, show.id, profile_id).await?;
-    let existing = existing_episode_files(&state, show.id, input.show_profile_id).await?;
+    let existing = existing_episode_files(
+        &state,
+        show.id,
+        input.show_profile_id,
+        &input.scored_formats,
+    )
+    .await?;
     let active: Vec<i32> = db::downloads::list_active(&state.db)
         .await
         .map_err(failed)?
@@ -551,18 +590,24 @@ pub(crate) async fn search_tv(
     let indexer_errors: Vec<IndexerSearchError> =
         ordered_errors.into_iter().map(|(_, error)| error).collect();
 
+    let aliases = db::shows::aliases_of(&state.db, show.id)
+        .await
+        .map_err(failed)?;
+    let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
     let now = Utc::now();
     let today = now.format("%Y-%m-%d").to_string();
     let context = TvContext {
         show: TvShow {
             title: &show.title,
             original_title: show.original_title.as_deref(),
+            aliases: &alias_refs,
             year: u16::try_from(show.year).ok(),
             runtime_minutes: show.runtime.and_then(|minutes| u32::try_from(minutes).ok()),
         },
         episodes: &tv_episodes,
         target,
         profile: &input.profile,
+        custom_formats: &input.scored_formats,
         upgrade_allowed: input.upgrade_allowed,
         size_limits: &input.size_limits,
         existing: &existing,
@@ -651,7 +696,7 @@ pub(crate) async fn search_tv(
                 info_hash: raw.info_hash.clone(),
                 size: raw.size,
                 quality_id: decision.quality.id(),
-                custom_format_score: 0,
+                custom_format_score: decision.custom_format_score(),
                 protocol: "torrent".to_owned(),
                 accepted,
             },

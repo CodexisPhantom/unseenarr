@@ -415,16 +415,21 @@ async fn grab_movie(
     Ok((grabbed, retry_indexer))
 }
 
-/// The title and year a parsed TV release name says, against the show.
+/// The title and year a parsed TV release name says, against the show and
+/// its aliases.
 fn matches_show(
     show: &db::entities::shows::Model,
+    aliases: &[String],
     parsed: &unseenarr_core::tv_release::ParsedTvRelease,
 ) -> bool {
     (normalize(&parsed.title) == normalize(&show.title)
         || show
             .original_title
             .as_deref()
-            .is_some_and(|title| normalize(&parsed.title) == normalize(title)))
+            .is_some_and(|title| normalize(&parsed.title) == normalize(title))
+        || aliases
+            .iter()
+            .any(|title| normalize(&parsed.title) == normalize(title)))
         && parsed.year.is_none_or(|year| i32::from(year) == show.year)
 }
 
@@ -442,9 +447,10 @@ async fn grab_show_season(
     let input = tv_scoring_input(state, show.id, None)
         .await
         .map_err(|problem| problem.detail.unwrap_or(problem.title))?;
-    let existing = existing_episode_files(state, show.id, input.show_profile_id)
-        .await
-        .map_err(|problem| problem.detail.unwrap_or(problem.title))?;
+    let existing =
+        existing_episode_files(state, show.id, input.show_profile_id, &input.scored_formats)
+            .await
+            .map_err(|problem| problem.detail.unwrap_or(problem.title))?;
     let active: Vec<i32> = db::downloads::list_active(&state.db)
         .await
         .map_err(|error| error.to_string())?
@@ -457,18 +463,24 @@ async fn grab_show_season(
         })
         .flat_map(|row| row.episode_ids)
         .collect();
+    let aliases = db::shows::aliases_of(&state.db, show.id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
     let refs = tv_episode_refs(episodes);
     let today = now.format("%Y-%m-%d").to_string();
     let context = TvContext {
         show: TvShow {
             title: &show.title,
             original_title: show.original_title.as_deref(),
+            aliases: &alias_refs,
             year: u16::try_from(show.year).ok(),
             runtime_minutes: show.runtime.and_then(|minutes| u32::try_from(minutes).ok()),
         },
         episodes: &refs,
         target: TvTarget::Season(season),
         profile: &input.profile,
+        custom_formats: &input.scored_formats,
         upgrade_allowed: input.upgrade_allowed,
         size_limits: &input.size_limits,
         existing: &existing,
@@ -644,12 +656,24 @@ pub async fn run(state: &AppState) -> Result<(), String> {
                 .map_err(|error| error.to_string())?;
             episodes_by_show.insert(show.id, episodes);
         }
+        let show_ids: Vec<i32> = monitored_shows.iter().map(|show| show.id).collect();
+        let alias_rows = db::shows::aliases_of_shows(&state.db, &show_ids)
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut aliases_by_show: HashMap<i32, Vec<String>> = HashMap::new();
+        for row in alias_rows {
+            aliases_by_show
+                .entry(row.show_id)
+                .or_default()
+                .push(row.title);
+        }
         let mut by_season: HashMap<(i32, i32), Vec<Candidate>> = HashMap::new();
         for feed in &fetched {
             for payload in &feed.payloads {
                 let parsed = unseenarr_core::tv_release::parse(payload.title());
                 for show in &monitored_shows {
-                    if !matches_show(show, &parsed) {
+                    let aliases = aliases_by_show.get(&show.id).map_or(&[][..], Vec::as_slice);
+                    if !matches_show(show, aliases, &parsed) {
                         continue;
                     }
                     let Some(episodes) = episodes_by_show.get(&show.id) else {
