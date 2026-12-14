@@ -193,6 +193,8 @@ fn a_jackett_feed_parses_every_field() {
             .starts_with("magnet:?xt=urn:btih:")
     );
     assert_eq!(first.categories, [2000, 2040]);
+    // A download volume factor of 0 is freeleech (flag 1).
+    assert_eq!(first.indexer_flags, [1]);
     assert_eq!(
         first.published.unwrap().to_rfc3339(),
         "2026-11-22T18:30:00+00:00"
@@ -211,6 +213,7 @@ fn a_magnet_in_the_link_element_becomes_the_magnet_url() {
             .starts_with("magnet:?xt=urn:btih:0123")
     );
     assert_eq!(second.seeders, Some(0));
+    assert!(second.indexer_flags.is_empty());
     assert_eq!(second.size, Some(21_474_836_480));
     assert_eq!(second.categories, [2045]);
     assert_eq!(second.info_hash, None);
@@ -234,6 +237,53 @@ fn a_prowlarr_feed_parses_with_gmt_dates_and_size_attributes() {
         release.published.unwrap().to_rfc3339(),
         "2026-11-17T12:00:00+00:00"
     );
+}
+
+#[test]
+fn volume_factors_and_tags_become_indexer_flags() {
+    let item = |attrs: &str| {
+        parse_feed(&format!(
+            r#"<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+              <channel><item><title>Release</title><link>magnet:?xt=urn:btih:abc</link>
+              {attrs}</item></channel></rss>"#
+        ))
+        .unwrap()[0]
+            .indexer_flags
+            .clone()
+    };
+    let attr =
+        |name: &str, value: &str| format!(r#"<torznab:attr name="{name}" value="{value}" />"#);
+    // Freeleech with double upload and both tags.
+    assert_eq!(
+        item(
+            &[
+                attr("downloadvolumefactor", "0"),
+                attr("uploadvolumefactor", "2"),
+                attr("tag", "INTERNAL"),
+                attr("tag", "Scene"),
+            ]
+            .concat()
+        ),
+        [1, 4, 32, 128]
+    );
+    assert_eq!(item(&attr("downloadvolumefactor", "0.5")), [2]);
+    assert_eq!(item(&attr("downloadvolumefactor", "0.25")), [256]);
+    assert_eq!(item(&attr("downloadvolumefactor", "0.75")), [512]);
+    // Ordinary factors, an unreadable factor and missing attributes name
+    // no flag.
+    assert!(
+        item(
+            &[
+                attr("downloadvolumefactor", "1"),
+                attr("uploadvolumefactor", "1"),
+                attr("tag", "other"),
+            ]
+            .concat()
+        )
+        .is_empty()
+    );
+    assert!(item(&attr("downloadvolumefactor", "soon")).is_empty());
+    assert!(item("").is_empty());
 }
 
 #[test]

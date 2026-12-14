@@ -98,6 +98,12 @@ guide map form (`{"value": 1080}`), and serialize in the list form.
   guide data uses look-ahead and look-behind. A pattern matches
   case-insensitively and unanchored; an empty pattern matches nothing, and a
   pattern that does not compile does not match and does not panic.
+- The flags of a release come from its indexer response
+  ([08-integrations.md](08-integrations.md)). A release whose indexer sends
+  no flag attributes carries no flags. Unseenarr has no per-indexer flag
+  setting, so a flag is never attributed to a release that its indexer did
+  not flag. The custom format test endpoint is the exception: it takes
+  caller supplied flags.
 - Validation rejects a condition whose type is not in the list for the kind
   of the format (the 422 field names the specification index), because the
   matcher would silently never match it, negated or not. A release type
