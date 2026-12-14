@@ -3,10 +3,10 @@
 //! expiry transition the scheduled task runs. Creating and deciding
 //! requests belongs to the endpoints of #396.
 
-use sea_orm::sea_query::OnConflict;
+use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
-    ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, Set, SqlErr,
 };
 use unseenarr_core::request::State;
 
@@ -151,6 +151,280 @@ pub async fn find(
     id: i32,
 ) -> Result<Option<media_requests::Model>, DbErr> {
     media_requests::Entity::find_by_id(id).one(db).await
+}
+
+/// What a caller creates a request with. Title, year and ids are the
+/// snapshot the endpoint copied from the provider lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewRequest {
+    pub target_kind: String,
+    pub tmdb_id: Option<i32>,
+    pub tvdb_id: Option<i32>,
+    pub title: String,
+    pub year: Option<i32>,
+    pub library_id: i32,
+    pub root_folder_id: Option<i32>,
+    pub quality_profile_id: Option<i32>,
+    pub quality_profile_name: Option<String>,
+    pub message: Option<String>,
+    pub requester_id: Option<String>,
+    pub requester_name: String,
+    pub expires_at: Option<String>,
+}
+
+/// Why creating a request failed.
+#[derive(Debug)]
+pub enum RequestError {
+    /// An open request for the same title in the same library exists (the
+    /// partial unique indexes refused the insert).
+    AlreadyOpen,
+    Db(DbErr),
+}
+
+impl From<DbErr> for RequestError {
+    fn from(error: DbErr) -> Self {
+        match error.sql_err() {
+            Some(SqlErr::UniqueConstraintViolation(_)) => Self::AlreadyOpen,
+            _ => Self::Db(error),
+        }
+    }
+}
+
+/// Inserts a `pending` request.
+pub async fn create(
+    db: &DatabaseConnection,
+    new: NewRequest,
+) -> Result<media_requests::Model, RequestError> {
+    let now = crate::now();
+    Ok(media_requests::ActiveModel {
+        target_kind: Set(new.target_kind),
+        tmdb_id: Set(new.tmdb_id),
+        tvdb_id: Set(new.tvdb_id),
+        title: Set(new.title),
+        year: Set(new.year),
+        library_id: Set(new.library_id),
+        root_folder_id: Set(new.root_folder_id),
+        quality_profile_id: Set(new.quality_profile_id),
+        quality_profile_name: Set(new.quality_profile_name),
+        message: Set(new.message),
+        requester_id: Set(new.requester_id),
+        requester_name: Set(new.requester_name),
+        state: Set(State::Pending.as_str().to_owned()),
+        expires_at: Set(new.expires_at),
+        created_at: Set(now.clone()),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db)
+    .await?)
+}
+
+/// An open request for the same title in `library_id`, if one exists. A
+/// show matches on either id it carries, so a request by TMDB id blocks a
+/// later one by the TVDB id the lookup revealed, and the other way round.
+pub async fn open_for_target(
+    db: &DatabaseConnection,
+    target_kind: &str,
+    tmdb_id: Option<i32>,
+    tvdb_id: Option<i32>,
+    library_id: i32,
+) -> Result<Option<media_requests::Model>, DbErr> {
+    let mut open: Option<Condition> = None;
+    for state in State::OPEN {
+        let condition = media_requests::Column::State.eq(state.as_str());
+        open = Some(match open {
+            Some(existing) => existing.add(condition),
+            None => Condition::any().add(condition),
+        });
+    }
+    let mut title: Option<Condition> = None;
+    if let Some(tmdb_id) = tmdb_id {
+        title = Some(match title {
+            Some(existing) => existing.add(media_requests::Column::TmdbId.eq(tmdb_id)),
+            None => Condition::any().add(media_requests::Column::TmdbId.eq(tmdb_id)),
+        });
+    }
+    if let Some(tvdb_id) = tvdb_id {
+        title = Some(match title {
+            Some(existing) => existing.add(media_requests::Column::TvdbId.eq(tvdb_id)),
+            None => Condition::any().add(media_requests::Column::TvdbId.eq(tvdb_id)),
+        });
+    }
+    let Some(title) = title else {
+        return Ok(None);
+    };
+    media_requests::Entity::find()
+        .filter(media_requests::Column::TargetKind.eq(target_kind))
+        .filter(media_requests::Column::LibraryId.eq(library_id))
+        .filter(open.expect("there is always an open state"))
+        .filter(title)
+        .one(db)
+        .await
+}
+
+/// The caller's own requests, newest first.
+pub async fn list_for_user(
+    db: &DatabaseConnection,
+    user_id: &str,
+) -> Result<Vec<media_requests::Model>, DbErr> {
+    media_requests::Entity::find()
+        .filter(media_requests::Column::RequesterId.eq(user_id))
+        .order_by_desc(media_requests::Column::CreatedAt)
+        .order_by_desc(media_requests::Column::Id)
+        .all(db)
+        .await
+}
+
+fn inbox_rank(state: &str) -> u8 {
+    match State::parse(state) {
+        Some(State::Pending) => 0,
+        Some(State::Approved) => 1,
+        Some(State::Failed) => 2,
+        _ => 3,
+    }
+}
+
+/// The approver inbox: requests of `library_ids` (`None` means every
+/// library), `pending` first, then by state rank, newest first within a
+/// rank.
+pub async fn list_for_libraries(
+    db: &DatabaseConnection,
+    library_ids: Option<&[i32]>,
+) -> Result<Vec<media_requests::Model>, DbErr> {
+    if let Some(ids) = library_ids
+        && ids.is_empty()
+    {
+        return Ok(Vec::new());
+    }
+    let mut query = media_requests::Entity::find();
+    if let Some(ids) = library_ids {
+        query = query.filter(media_requests::Column::LibraryId.is_in(ids.iter().copied()));
+    }
+    let mut rows = query.all(db).await?;
+    rows.sort_by(|left, right| {
+        inbox_rank(&left.state)
+            .cmp(&inbox_rank(&right.state))
+            .then_with(|| right.created_at.cmp(&left.created_at))
+            .then_with(|| right.id.cmp(&left.id))
+    });
+    Ok(rows)
+}
+
+/// One conditional state change: the update repeats the expected state, so
+/// a request decided between the read and the update is left alone.
+/// Returns whether the row changed.
+async fn transition(
+    db: &DatabaseConnection,
+    id: i32,
+    from: State,
+    to: State,
+    extra: &[(media_requests::Column, sea_orm::sea_query::Value)],
+) -> Result<bool, DbErr> {
+    let mut update = media_requests::Entity::update_many()
+        .col_expr(media_requests::Column::State, Expr::value(to.as_str()))
+        .col_expr(media_requests::Column::UpdatedAt, Expr::value(crate::now()));
+    for (column, value) in extra {
+        update = update.col_expr(*column, Expr::value(value.clone()));
+    }
+    let changed = update
+        .filter(media_requests::Column::Id.eq(id))
+        .filter(media_requests::Column::State.eq(from.as_str()))
+        .exec(db)
+        .await?;
+    Ok(changed.rows_affected == 1)
+}
+
+fn decided(by: &str, by_name: &str) -> [(media_requests::Column, sea_orm::sea_query::Value); 3] {
+    let now = crate::now();
+    [
+        (media_requests::Column::DecidedBy, by.to_owned().into()),
+        (
+            media_requests::Column::DecidedByName,
+            by_name.to_owned().into(),
+        ),
+        (media_requests::Column::DecidedAt, now.into()),
+    ]
+}
+
+/// Moves a request out of `from` into `approved`, recording who decided.
+pub async fn mark_approved(
+    db: &DatabaseConnection,
+    id: i32,
+    from: State,
+    decided_by: &str,
+    decided_by_name: &str,
+) -> Result<bool, DbErr> {
+    transition(
+        db,
+        id,
+        from,
+        State::Approved,
+        &decided(decided_by, decided_by_name),
+    )
+    .await
+}
+
+/// Moves a `pending` request to `denied`, recording who decided and the
+/// optional reason.
+pub async fn mark_denied(
+    db: &DatabaseConnection,
+    id: i32,
+    decided_by: &str,
+    decided_by_name: &str,
+    reason: Option<&str>,
+) -> Result<bool, DbErr> {
+    let mut extra = decided(decided_by, decided_by_name).to_vec();
+    extra.push((
+        media_requests::Column::DenyReason,
+        reason.map(str::to_owned).into(),
+    ));
+    transition(db, id, State::Pending, State::Denied, &extra).await
+}
+
+/// Moves a `pending` request to `cancelled`.
+pub async fn mark_cancelled(db: &DatabaseConnection, id: i32) -> Result<bool, DbErr> {
+    transition(db, id, State::Pending, State::Cancelled, &[]).await
+}
+
+/// Moves an `approved` request to `fulfilled`, linked to the movie or show
+/// the add produced (or that already held the title). Clears any earlier
+/// failure reason.
+pub async fn mark_fulfilled(
+    db: &DatabaseConnection,
+    id: i32,
+    movie_id: Option<i32>,
+    show_id: Option<i32>,
+) -> Result<bool, DbErr> {
+    transition(
+        db,
+        id,
+        State::Approved,
+        State::Fulfilled,
+        &[
+            (media_requests::Column::MovieId, movie_id.into()),
+            (media_requests::Column::ShowId, show_id.into()),
+            (
+                media_requests::Column::FailureReason,
+                Option::<String>::None.into(),
+            ),
+        ],
+    )
+    .await
+}
+
+/// Moves an `approved` request to `failed` with the reason named.
+pub async fn mark_failed(db: &DatabaseConnection, id: i32, reason: &str) -> Result<bool, DbErr> {
+    transition(
+        db,
+        id,
+        State::Approved,
+        State::Failed,
+        &[(
+            media_requests::Column::FailureReason,
+            Some(reason.to_owned()).into(),
+        )],
+    )
+    .await
 }
 
 /// Moves every due `pending` request to `expired` and returns the rows

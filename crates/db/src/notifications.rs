@@ -12,7 +12,15 @@ use sea_orm::{
 use crate::entities::{notification_deliveries, notification_targets};
 
 /// The events a target can select.
-pub const EVENTS: [&str; 3] = ["grabbed", "imported", "failed"];
+pub const EVENTS: [&str; 7] = [
+    "grabbed",
+    "imported",
+    "failed",
+    "request_created",
+    "request_approved",
+    "request_denied",
+    "request_fulfilled",
+];
 
 #[derive(Debug)]
 pub enum NotificationError {
