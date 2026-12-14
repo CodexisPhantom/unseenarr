@@ -2,7 +2,7 @@ use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
-use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
+use better_auth::seaorm::sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use db::entities::{role_permissions, roles, user_roles};
 use db::users;
 use serde_json::{Value, json};
@@ -152,6 +152,46 @@ impl App {
     async fn owner_id(&self) -> String {
         let (_, users) = self.owner(Method::GET, "/api/v1/users", None).await;
         users[0]["id"].as_str().unwrap().to_owned()
+    }
+
+    /// Sends a raw body, for bodies the JSON helper cannot express.
+    async fn send_raw(
+        &self,
+        method: Method,
+        path: &str,
+        cookie: Option<&str>,
+        content_type: Option<&str>,
+        body: &str,
+    ) -> (StatusCode, String, Value) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, HOST)
+            .header(header::ORIGIN, ORIGIN);
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        if let Some(content_type) = content_type {
+            request = request.header(header::CONTENT_TYPE, content_type);
+        }
+        let response = self
+            .router
+            .clone()
+            .oneshot(request.body(Body::from(body.to_owned())).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .map(|value| value.to_str().unwrap().to_owned())
+            .unwrap_or_default();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (
+            status,
+            content_type,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
     }
 }
 
@@ -592,4 +632,140 @@ async fn a_disabled_target_is_refused() {
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
     assert_eq!(reply["code"], "target_disabled");
     assert_eq!(users::enabled_owners(&app.state.db).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn malformed_json_bodies_return_problem_details() {
+    let app = App::new().await;
+
+    let (status, content_type, reply) = app
+        .send_raw(
+            Method::POST,
+            "/api/v1/users",
+            Some(&app.owner),
+            Some("application/json"),
+            "{",
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    assert_eq!(content_type, "application/problem+json");
+    assert_eq!(reply["code"], "bad_request");
+    assert_eq!(reply["status"], 400);
+
+    let (status, content_type, reply) = app
+        .send_raw(
+            Method::POST,
+            "/api/v1/users",
+            Some(&app.owner),
+            Some("application/json"),
+            "{}",
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(content_type, "application/problem+json");
+    assert_eq!(reply["code"], "validation");
+    assert_eq!(reply["status"], 422);
+
+    let (status, content_type, reply) = app
+        .send_raw(
+            Method::POST,
+            "/api/v1/users",
+            Some(&app.owner),
+            None,
+            "{\"name\":\"A\"}",
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{reply}");
+    assert_eq!(content_type, "application/problem+json");
+    assert_eq!(reply["code"], "unsupported_media_type");
+}
+
+#[tokio::test]
+async fn bad_query_and_path_params_return_problem_details() {
+    let app = App::new().await;
+    for path in ["/api/v1/history?page=abc", "/api/v1/movies/abc"] {
+        let (status, content_type, reply) = app
+            .send_raw(Method::GET, path, Some(&app.owner), None, "")
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {reply}");
+        assert_eq!(content_type, "application/problem+json", "{path}");
+        assert_eq!(reply["code"], "bad_request", "{path}: {reply}");
+    }
+}
+
+#[tokio::test]
+async fn patch_rejects_the_malformed_email_and_name_create_rejects() {
+    let app = App::new().await;
+    let (id, _, _) = app.member("m@example.com", &["library:read"]).await;
+    let path = format!("/api/v1/users/{id}");
+    for email in ["a@b.c", "a@@b.co", "a@b..co", "a b@c.co", ".a@b.co"] {
+        let (status, reply) = app
+            .owner(Method::PATCH, &path, Some(json!({ "email": email })))
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{email}: {reply}");
+        assert_eq!(reply["code"], "validation", "{email}");
+        assert_eq!(reply["errors"][0]["field"], "email", "{email}");
+    }
+    let (status, reply) = app
+        .owner(Method::PATCH, &path, Some(json!({ "name": " " })))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "name");
+
+    let (_, users) = app.owner(Method::GET, "/api/v1/users", None).await;
+    let found = users
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|user| user["id"] == id)
+        .unwrap();
+    assert_eq!(found["email"], "m@example.com");
+    assert_eq!(found["name"], "Member");
+
+    let (status, user) = app
+        .owner(
+            Method::PATCH,
+            &path,
+            Some(json!({ "email": "New@Example.COM" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{user}");
+    assert_eq!(user["email"], "new@example.com");
+}
+
+#[tokio::test]
+async fn a_password_change_for_a_user_without_a_password_changes_nothing() {
+    let app = App::new().await;
+    let (id, _, _) = app.member("m@example.com", &["library:read"]).await;
+    db::auth_schema::account::Entity::delete_many()
+        .filter(db::auth_schema::account::Column::UserId.eq(id.clone()))
+        .exec(&app.state.db)
+        .await
+        .unwrap();
+
+    let path = format!("/api/v1/users/{id}");
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &path,
+            Some(json!({
+                "name": "Renamed",
+                "disabled": true,
+                "password": "another long one"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["code"], "validation");
+    assert_eq!(reply["errors"][0]["field"], "password");
+
+    let (_, users) = app.owner(Method::GET, "/api/v1/users", None).await;
+    let found = users
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|user| user["id"] == id)
+        .unwrap();
+    assert_eq!(found["name"], "Member");
+    assert_eq!(found["disabled"], false);
 }

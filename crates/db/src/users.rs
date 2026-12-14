@@ -48,6 +48,7 @@ pub struct UserDetail {
 pub enum UserError {
     NotFound,
     EmailTaken,
+    NoPasswordAccount,
     Db(DbErr),
 }
 
@@ -236,16 +237,14 @@ pub async fn set_roles(
     set_role_assignments(db, id, &assignments).await
 }
 
-/// Replaces the roles of a user with their per-library scopes.
-pub async fn set_role_assignments(
-    db: &DatabaseConnection,
+async fn replace_role_assignments(
+    conn: &impl ConnectionTrait,
     id: &str,
     assignments: &[RoleAssignment],
 ) -> Result<(), DbErr> {
-    let txn = db.begin().await?;
     user_roles::Entity::delete_many()
         .filter(user_roles::Column::UserId.eq(id))
-        .exec(&txn)
+        .exec(conn)
         .await?;
     if !assignments.is_empty() {
         user_roles::Entity::insert_many(assignments.iter().map(|entry| user_roles::ActiveModel {
@@ -253,7 +252,7 @@ pub async fn set_role_assignments(
             role_id: Set(entry.role_id),
             all_libraries: Set(entry.library_ids.is_none()),
         }))
-        .exec(&txn)
+        .exec(conn)
         .await?;
         let mut library_rows = Vec::new();
         for entry in assignments {
@@ -269,10 +268,91 @@ pub async fn set_role_assignments(
         }
         if !library_rows.is_empty() {
             user_role_libraries::Entity::insert_many(library_rows)
-                .exec(&txn)
+                .exec(conn)
                 .await?;
         }
     }
+    Ok(())
+}
+
+/// Replaces the roles of a user with their per-library scopes.
+pub async fn set_role_assignments(
+    db: &DatabaseConnection,
+    id: &str,
+    assignments: &[RoleAssignment],
+) -> Result<(), DbErr> {
+    let txn = db.begin().await?;
+    replace_role_assignments(&txn, id, assignments).await?;
+    txn.commit().await
+}
+
+/// One user edit. Every field present is applied or none of them is.
+#[derive(Debug, Default)]
+pub struct UserUpdate {
+    pub name: Option<String>,
+    pub email: Option<String>,
+    pub role_assignments: Option<Vec<RoleAssignment>>,
+    pub password_hash: Option<String>,
+    pub disabled: Option<bool>,
+    pub delete_sessions: bool,
+}
+
+/// Applies a [`UserUpdate`] in one transaction: profile, roles, password,
+/// the disabled flag and session deletion land together or not at all.
+/// Fails with `NoPasswordAccount` when a new password hash is given but the
+/// user has no credential account to store it on.
+pub async fn update(
+    db: &DatabaseConnection,
+    id: &str,
+    update: &UserUpdate,
+) -> Result<(), UserError> {
+    let txn = db.begin().await?;
+    if update.name.is_some() || update.email.is_some() {
+        let mut model: user::ActiveModel = user::Entity::find_by_id(id)
+            .one(&txn)
+            .await?
+            .ok_or(UserError::NotFound)?
+            .into();
+        if let Some(name) = &update.name {
+            model.name = Set(name.clone());
+        }
+        if let Some(email) = &update.email {
+            model.email = Set(Some(email.clone()));
+        }
+        model.updated_at = Set(sea_orm::prelude::ChronoUtc::now());
+        model.update(&txn).await?;
+    } else if user::Entity::find_by_id(id).one(&txn).await?.is_none() {
+        return Err(UserError::NotFound);
+    }
+    if let Some(assignments) = &update.role_assignments {
+        replace_role_assignments(&txn, id, assignments).await?;
+    }
+    if let Some(hash) = &update.password_hash
+        && !set_password_in(&txn, id, hash).await?
+    {
+        return Err(UserError::NoPasswordAccount);
+    }
+    if let Some(disabled) = update.disabled {
+        set_disabled(&txn, id, disabled).await?;
+    }
+    if update.delete_sessions {
+        delete_sessions_in(&txn, id).await?;
+    }
+    txn.commit().await?;
+    Ok(())
+}
+
+/// Ends the sessions a sign-up opened and assigns the first roles, in one
+/// transaction. Used when an admin creates a user: either both land or the
+/// caller removes the new account and can retry.
+pub async fn finish_created_user(
+    db: &DatabaseConnection,
+    id: &str,
+    assignments: &[RoleAssignment],
+) -> Result<(), DbErr> {
+    let txn = db.begin().await?;
+    delete_sessions_in(&txn, id).await?;
+    replace_role_assignments(&txn, id, assignments).await?;
     txn.commit().await
 }
 
@@ -393,9 +473,7 @@ pub async fn set_scoped_permissions(
     txn.commit().await
 }
 
-/// Stores a new password hash on the credential account. Returns false when
-/// the user has none.
-pub async fn set_password(db: &DatabaseConnection, id: &str, hash: &str) -> Result<bool, DbErr> {
+async fn set_password_in(conn: &impl ConnectionTrait, id: &str, hash: &str) -> Result<bool, DbErr> {
     let updated = account::Entity::update_many()
         .col_expr(account::Column::Password, hash.into())
         .col_expr(
@@ -404,9 +482,15 @@ pub async fn set_password(db: &DatabaseConnection, id: &str, hash: &str) -> Resu
         )
         .filter(account::Column::UserId.eq(id))
         .filter(account::Column::ProviderId.eq("credential"))
-        .exec(db)
+        .exec(conn)
         .await?;
     Ok(updated.rows_affected > 0)
+}
+
+/// Stores a new password hash on the credential account. Returns false when
+/// the user has none.
+pub async fn set_password(db: &DatabaseConnection, id: &str, hash: &str) -> Result<bool, DbErr> {
+    set_password_in(db, id, hash).await
 }
 
 /// Whether the user has a second factor: an enrolled authenticator app or at
@@ -428,29 +512,41 @@ pub async fn has_second_factor(db: &DatabaseConnection, id: &str) -> Result<bool
     Ok(passkeys > 0)
 }
 
-/// Clears the authenticator enrolment (the secret and every recovery code)
-/// and the enabled flag. The Owner-assisted reset (#325) then lets the user
-/// sign in with the password alone and enrol again. Passkeys stay.
-pub async fn reset_two_factor(db: &DatabaseConnection, id: &str) -> Result<(), DbErr> {
+async fn reset_two_factor_in(conn: &impl ConnectionTrait, id: &str) -> Result<(), DbErr> {
     two_factor::Entity::delete_many()
         .filter(two_factor::Column::UserId.eq(id))
-        .exec(db)
+        .exec(conn)
         .await?;
     user::Entity::update_many()
         .col_expr(user::Column::TwoFactorEnabled, false.into())
         .filter(user::Column::Id.eq(id))
-        .exec(db)
+        .exec(conn)
+        .await?;
+    Ok(())
+}
+
+/// Clears the authenticator enrolment (the secret and every recovery code),
+/// the enabled flag and every session, in one transaction. The
+/// Owner-assisted reset (#325) then lets the user sign in with the password
+/// alone and enrol again. Passkeys stay.
+pub async fn reset_two_factor(db: &DatabaseConnection, id: &str) -> Result<(), DbErr> {
+    let txn = db.begin().await?;
+    reset_two_factor_in(&txn, id).await?;
+    delete_sessions_in(&txn, id).await?;
+    txn.commit().await
+}
+
+async fn delete_sessions_in(conn: &impl ConnectionTrait, id: &str) -> Result<(), DbErr> {
+    session::Entity::delete_many()
+        .filter(session::Column::UserId.eq(id))
+        .exec(conn)
         .await?;
     Ok(())
 }
 
 /// Signs the user out everywhere.
 pub async fn delete_sessions(db: &DatabaseConnection, id: &str) -> Result<(), DbErr> {
-    session::Entity::delete_many()
-        .filter(session::Column::UserId.eq(id))
-        .exec(db)
-        .await?;
-    Ok(())
+    delete_sessions_in(db, id).await
 }
 
 /// Deletes the user. Sessions, accounts, roles and grants go with it.
@@ -583,8 +679,13 @@ mod tests {
         .await
         .unwrap();
         assert!(has_second_factor(&db, "u1").await.unwrap());
+        insert_session(&db, "u1").await;
 
         reset_two_factor(&db, "u1").await.unwrap();
+        assert!(
+            session::Entity::find().all(&db).await.unwrap().is_empty(),
+            "the reset ends the sessions too"
+        );
         assert!(!has_second_factor(&db, "u1").await.unwrap());
         assert!(
             two_factor::Entity::find()
@@ -612,5 +713,225 @@ mod tests {
         .await
         .unwrap();
         assert!(has_second_factor(&db, "u1").await.unwrap());
+    }
+
+    async fn insert_credential_account(db: &DatabaseConnection, id: &str) {
+        let now = sea_orm::prelude::ChronoUtc::now();
+        account::ActiveModel {
+            id: Set(format!("{id}-account")),
+            account_id: Set(id.to_owned()),
+            provider_id: Set("credential".to_owned()),
+            user_id: Set(id.to_owned()),
+            // The stored value only marks the credential account; the
+            // update under test replaces it, so the id stands in for it.
+            password: Set(Some(id.to_owned())),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+    }
+
+    async fn insert_session(db: &DatabaseConnection, id: &str) {
+        let now = sea_orm::prelude::ChronoUtc::now();
+        session::ActiveModel {
+            id: Set(format!("{id}-session")),
+            expires_at: Set(now),
+            token: Set(format!("{id}-token")),
+            created_at: Set(now),
+            updated_at: Set(now),
+            user_id: Set(id.to_owned()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn update_applies_every_field_together() {
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "u1").await;
+        insert_credential_account(&db, "u1").await;
+        insert_session(&db, "u1").await;
+        let member = create(&db, "Member", None, &set(&[]))
+            .await
+            .unwrap()
+            .role
+            .id;
+        let viewer = create(&db, "Viewer", None, &set(&[]))
+            .await
+            .unwrap()
+            .role
+            .id;
+        set_roles(&db, "u1", &[member].into()).await.unwrap();
+
+        update(
+            &db,
+            "u1",
+            &UserUpdate {
+                name: Some("One New".into()),
+                email: Some("new@example.com".into()),
+                role_assignments: Some(vec![RoleAssignment {
+                    role_id: viewer,
+                    library_ids: None,
+                }]),
+                password_hash: Some("new-hash".into()),
+                disabled: Some(true),
+                delete_sessions: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        let found = find(&db, "u1").await.unwrap().unwrap();
+        assert_eq!(found.user.name, "One New");
+        assert_eq!(found.user.email.as_deref(), Some("new@example.com"));
+        assert_eq!(
+            found.roles.iter().map(|r| r.id).collect::<Vec<_>>(),
+            [viewer]
+        );
+        assert!(found.disabled);
+        assert_eq!(
+            password_hash(&db, "u1").await.unwrap().as_deref(),
+            Some("new-hash")
+        );
+        assert!(session::Entity::find().all(&db).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn update_with_a_password_for_a_user_without_one_changes_nothing() {
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "u1").await;
+        let member = create(&db, "Member", None, &set(&[]))
+            .await
+            .unwrap()
+            .role
+            .id;
+        let viewer = create(&db, "Viewer", None, &set(&[]))
+            .await
+            .unwrap()
+            .role
+            .id;
+        set_roles(&db, "u1", &[member].into()).await.unwrap();
+
+        let result = update(
+            &db,
+            "u1",
+            &UserUpdate {
+                name: Some("Changed".into()),
+                role_assignments: Some(vec![RoleAssignment {
+                    role_id: viewer,
+                    library_ids: None,
+                }]),
+                password_hash: Some("new-hash".into()),
+                disabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            matches!(result, Err(UserError::NoPasswordAccount)),
+            "{result:?}"
+        );
+
+        let found = find(&db, "u1").await.unwrap().unwrap();
+        assert_eq!(found.user.name, "u1");
+        assert_eq!(
+            found.roles.iter().map(|r| r.id).collect::<Vec<_>>(),
+            [member]
+        );
+        assert!(!found.disabled);
+    }
+
+    #[tokio::test]
+    async fn update_with_a_taken_email_changes_nothing() {
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "u1").await;
+        insert_user(&db, "u2").await;
+        let member = create(&db, "Member", None, &set(&[]))
+            .await
+            .unwrap()
+            .role
+            .id;
+        let viewer = create(&db, "Viewer", None, &set(&[]))
+            .await
+            .unwrap()
+            .role
+            .id;
+        set_roles(&db, "u2", &[member].into()).await.unwrap();
+
+        let result = update(
+            &db,
+            "u2",
+            &UserUpdate {
+                name: Some("Two New".into()),
+                email: Some("u1@example.com".into()),
+                role_assignments: Some(vec![RoleAssignment {
+                    role_id: viewer,
+                    library_ids: None,
+                }]),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(UserError::EmailTaken)), "{result:?}");
+
+        let found = find(&db, "u2").await.unwrap().unwrap();
+        assert_eq!(found.user.name, "u2");
+        assert_eq!(
+            found.roles.iter().map(|r| r.id).collect::<Vec<_>>(),
+            [member]
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_created_user_rolls_back_the_session_deletion_on_failure() {
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "u1").await;
+        insert_session(&db, "u1").await;
+        let member = create(&db, "Member", None, &set(&[]))
+            .await
+            .unwrap()
+            .role
+            .id;
+
+        let failed = finish_created_user(
+            &db,
+            "u1",
+            &[RoleAssignment {
+                role_id: 999_999,
+                library_ids: None,
+            }],
+        )
+        .await;
+        assert!(failed.is_err(), "{failed:?}");
+        assert_eq!(session::Entity::find().all(&db).await.unwrap().len(), 1);
+        assert!(find(&db, "u1").await.unwrap().unwrap().roles.is_empty());
+
+        finish_created_user(
+            &db,
+            "u1",
+            &[RoleAssignment {
+                role_id: member,
+                library_ids: None,
+            }],
+        )
+        .await
+        .unwrap();
+        assert!(session::Entity::find().all(&db).await.unwrap().is_empty());
+        assert_eq!(
+            find(&db, "u1")
+                .await
+                .unwrap()
+                .unwrap()
+                .roles
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>(),
+            [member]
+        );
     }
 }

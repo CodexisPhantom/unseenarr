@@ -610,7 +610,9 @@ impl ApiRouter {
             };
             router = router.route(&route.path, method_router);
         }
-        router
+        // Extractor rejections answer as problem details, like every
+        // handler error (docs/05-api.md).
+        router.layer(middleware::from_fn(crate::error::rejection_to_problem))
     }
 
     /// Checks that every registered route declares an access rule, has no duplicates,
