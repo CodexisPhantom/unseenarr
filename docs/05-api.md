@@ -250,10 +250,11 @@ runs a search only when the caller also holds `search:run` in the new
 movie's library. Without it the movie is still added and no search
 runs.
 
-## Requests (design, ADR 0013)
+## Requests (ADR 0013)
 
-Routes land with #396. The permission catalog entries land with #395; until
-then this table is the plan (see [15-permissions.md](15-permissions.md)).
+Native requests and their approval flow. The tables, limits and permissions
+landed with #395; these routes with #396 (see
+[15-permissions.md](15-permissions.md) for the permission table).
 
 | Route | Permission | Behaviour |
 |---|---|---|
@@ -316,7 +317,7 @@ caller's permissions at send time.
 | `download.progress` | id, progress, speed, eta, state | `queue:read` |
 | `download.state` | id, old state, new state | `queue:read` |
 | `movie.updated` | movie id | `library:read` |
-| `request.updated` | request id, new state | the requester, and holders of `requests:approve` in the request's library (design, ADR 0013) |
+| `request.updated` | request id, new state | the requester, and holders of `requests:approve` in the request's library (ADR 0013) |
 | `task.status` | task name, status | `system:tasks` |
 | `permissions.changed` | user id; the client reloads `/me` | the affected user only |
 
