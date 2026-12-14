@@ -762,6 +762,117 @@ impl SeriesRequest {
     }
 }
 
+/// The body of `PUT /series/editor`. A client sends the fields it knows, so
+/// everything is optional and anything else is ignored. `language`,
+/// `seriesType`, `seasonFolder`, `rootFolderPath`, `moveFiles`,
+/// `deleteFiles` and `addImportListExclusion` ride along in the upstream
+/// resource; the API layer accepts and ignores them (docs/14).
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SeriesEditorRequest {
+    pub series_ids: Option<Vec<i32>>,
+    pub monitored: Option<bool>,
+    pub monitor_new_items: Option<NewItemMonitorTypes>,
+    pub quality_profile_id: Option<i32>,
+    pub tags: Option<Vec<i32>>,
+    pub apply_tags: Option<ApplyTags>,
+}
+
+/// What `PUT /series/editor` asks Unseenarr to change. `None` and empty tag
+/// lists keep the stored value. Exactly one of `tags`, `add_tags` and
+/// `remove_tags` is set when the body carried tags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateSeriesEditor {
+    pub series_ids: Vec<i32>,
+    pub quality_profile_id: Option<i32>,
+    pub monitored: Option<bool>,
+    pub monitor_new_items: Option<NewItemMonitorTypes>,
+    /// Replaces the whole tag set.
+    pub tags: Option<Vec<i32>>,
+    pub add_tags: Vec<i32>,
+    pub remove_tags: Vec<i32>,
+}
+
+impl SeriesEditorRequest {
+    /// A bulk change: it needs at least one positive series id. `applyTags`
+    /// defaults to `replace` when the body carries tags without it.
+    pub fn into_editor(self) -> Result<UpdateSeriesEditor, MapError> {
+        let series_ids: Vec<i32> = self
+            .series_ids
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|id| *id > 0)
+            .collect();
+        if series_ids.is_empty() {
+            return Err(MapError::Missing("seriesIds"));
+        }
+        let (tags, add_tags, remove_tags) = match (self.tags, self.apply_tags) {
+            (None, _) => (None, Vec::new(), Vec::new()),
+            (Some(tags), Some(ApplyTags::Add)) => (None, tags, Vec::new()),
+            (Some(tags), Some(ApplyTags::Remove)) => (None, Vec::new(), tags),
+            (Some(tags), _) => (Some(tags), Vec::new(), Vec::new()),
+        };
+        Ok(UpdateSeriesEditor {
+            series_ids,
+            quality_profile_id: self.quality_profile_id.filter(|id| *id > 0),
+            monitored: self.monitored,
+            monitor_new_items: self.monitor_new_items,
+            tags,
+            add_tags,
+            remove_tags,
+        })
+    }
+}
+
+/// The body of `POST /seasonpass`. `monitoringOptions` is read no further
+/// than being present; the API layer accepts and ignores it (docs/14).
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SeasonPassRequest {
+    pub series: Option<Vec<SeasonPassSeriesRequest>>,
+    pub monitoring_options: Option<serde_json::Value>,
+}
+
+/// One series entry of `POST /seasonpass`.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SeasonPassSeriesRequest {
+    pub id: Option<i32>,
+    pub monitored: Option<bool>,
+    pub seasons: Option<Vec<SeasonRequest>>,
+}
+
+/// What `POST /seasonpass` asks Unseenarr to change, per series.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeasonPassSeries {
+    pub id: i32,
+    pub monitored: Option<bool>,
+    pub seasons: Vec<SeasonRequest>,
+}
+
+impl SeasonPassRequest {
+    /// It needs at least one series with a positive id.
+    pub fn into_season_pass(self) -> Result<Vec<SeasonPassSeries>, MapError> {
+        let entries = self.series.unwrap_or_default();
+        if entries.is_empty() {
+            return Err(MapError::Missing("series"));
+        }
+        let mut series = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let id = entry
+                .id
+                .filter(|id| *id > 0)
+                .ok_or(MapError::Missing("id"))?;
+            series.push(SeasonPassSeries {
+                id,
+                monitored: entry.monitored,
+                seasons: entry.seasons.unwrap_or_default(),
+            });
+        }
+        Ok(series)
+    }
+}
+
 // ----------------------------------------------------------------- episodes
 
 /// One episode file, as `episode_files` stores it.
@@ -1807,6 +1918,42 @@ mod tests {
                 "addOptions.monitor",
                 "`unknown` is not supported".to_owned()
             ))
+        );
+    }
+
+    #[test]
+    fn a_series_editor_and_seasonpass_body_are_read() {
+        let editor = serde_json::from_str::<SeriesEditorRequest>(
+            r#"{"seriesIds": [1, 0, 2], "monitored": true, "monitorNewItems": "none", "tags": [3], "applyTags": "add", "rootFolderPath": "/elsewhere"}"#,
+        )
+        .unwrap()
+        .into_editor()
+        .unwrap();
+        assert_eq!(editor.series_ids, [1, 2]);
+        assert_eq!(editor.monitored, Some(true));
+        assert_eq!(editor.monitor_new_items, Some(NewItemMonitorTypes::None));
+        assert_eq!(editor.tags, None);
+        assert_eq!(editor.add_tags, [3]);
+        assert_eq!(
+            SeriesEditorRequest::default().into_editor(),
+            Err(MapError::Missing("seriesIds"))
+        );
+
+        let pass = serde_json::from_str::<SeasonPassRequest>(
+            r#"{"series": [{"id": 1, "monitored": false, "seasons": [{"seasonNumber": 2, "monitored": true}]}], "monitoringOptions": {"monitor": "future"}}"#,
+        )
+        .unwrap()
+        .into_season_pass()
+        .unwrap();
+        assert_eq!(pass.len(), 1);
+        assert_eq!(pass[0].id, 1);
+        assert_eq!(pass[0].monitored, Some(false));
+        assert_eq!(pass[0].seasons.len(), 1);
+        assert_eq!(pass[0].seasons[0].season_number, 2);
+        assert!(pass[0].seasons[0].monitored);
+        assert_eq!(
+            SeasonPassRequest::default().into_season_pass(),
+            Err(MapError::Missing("series"))
         );
     }
 

@@ -50,6 +50,11 @@ wire_enum!(NewItemMonitorTypes {
     All = "all",
     None = "none",
 });
+wire_enum!(ApplyTags {
+    Add = "add",
+    Remove = "remove",
+    Replace = "replace",
+});
 wire_enum!(MediaCoverTypes {
     Unknown = "unknown",
     Poster = "poster",
