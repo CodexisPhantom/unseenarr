@@ -1,11 +1,11 @@
 //! Tags (docs/04-database.md, "Library tables").
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, Set, SqlErr,
+    ActiveModelTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, QueryOrder, Set,
+    SqlErr, Statement,
 };
 
-use crate::entities::{download_client_tags, indexer_tags, movie_tags, show_tags, tags};
+use crate::entities::tags;
 
 #[derive(Debug)]
 pub enum TagError {
@@ -65,27 +65,22 @@ pub async fn find(db: &DatabaseConnection, id: i32) -> Result<Option<tags::Model
 /// download client carries blocks the delete instead of losing the link
 /// (and, for an indexer or client, silently widening what it serves).
 pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<(), TagError> {
-    let used_by_movie = movie_tags::Entity::find()
-        .filter(movie_tags::Column::TagId.eq(id))
-        .count(db)
+    let result = db
+        .execute_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            r#"DELETE FROM tags WHERE id = ?
+               AND NOT EXISTS (SELECT 1 FROM movie_tags WHERE tag_id = ?)
+               AND NOT EXISTS (SELECT 1 FROM show_tags WHERE tag_id = ?)
+               AND NOT EXISTS (SELECT 1 FROM indexer_tags WHERE tag_id = ?)
+               AND NOT EXISTS (SELECT 1 FROM download_client_tags WHERE tag_id = ?)"#,
+            [id.into(), id.into(), id.into(), id.into(), id.into()],
+        ))
         .await?;
-    let used_by_show = show_tags::Entity::find()
-        .filter(show_tags::Column::TagId.eq(id))
-        .count(db)
-        .await?;
-    let used_by_indexer = indexer_tags::Entity::find()
-        .filter(indexer_tags::Column::TagId.eq(id))
-        .count(db)
-        .await?;
-    let used_by_client = download_client_tags::Entity::find()
-        .filter(download_client_tags::Column::TagId.eq(id))
-        .count(db)
-        .await?;
-    if used_by_movie > 0 || used_by_show > 0 || used_by_indexer > 0 || used_by_client > 0 {
+    if result.rows_affected() == 0 {
+        if tags::Entity::find_by_id(id).one(db).await?.is_none() {
+            return Err(TagError::NotFound);
+        }
         return Err(TagError::InUse);
-    }
-    if tags::Entity::delete_by_id(id).exec(db).await?.rows_affected == 0 {
-        return Err(TagError::NotFound);
     }
     Ok(())
 }
@@ -93,8 +88,12 @@ pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<(), TagError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entities::{download_clients, indexers, movies, root_folders, shows};
+    use crate::entities::{
+        download_client_tags, download_clients, indexer_tags, indexers, movie_tags, movies,
+        root_folders, show_tags, shows,
+    };
     use crate::testing::temp_db;
+    use sea_orm::{ColumnTrait, QueryFilter};
 
     #[tokio::test]
     async fn create_rename_list_and_delete() {
@@ -163,6 +162,14 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(delete(&db, tag.id).await, Err(TagError::InUse)));
+        assert!(
+            movie_tags::Entity::find()
+                .filter(movie_tags::Column::TagId.eq(tag.id))
+                .one(&db)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test]

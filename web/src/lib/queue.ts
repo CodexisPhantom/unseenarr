@@ -1,6 +1,7 @@
 import type { components } from './api/schema.js';
 import type { DownloadProgressEvent } from './events.svelte.js';
 import type { Movie } from './library.js';
+import type { Permission } from './session.svelte.js';
 import { formatBytes } from './root-folders.js';
 
 export type QueueItem = components['schemas']['QueueItem'];
@@ -122,6 +123,11 @@ export function failureReasonLabel(reason: string | null | undefined): string | 
  */
 export function canMatchToMovie(item: QueueItem): boolean {
 	return item.state === 'importFailed' && item.movieId !== null;
+}
+
+/** The match action needs queue management and library access for its picker. */
+export function canShowMatchAction(permissions: readonly Permission[]): boolean {
+	return permissions.includes('queue:manage') && permissions.includes('library:read');
 }
 
 /**

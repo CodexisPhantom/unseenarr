@@ -181,7 +181,8 @@ The generated OpenAPI document is authoritative. This table is the plan.
 | `GET /download-clients` | `clients:read` |
 | `POST/PATCH/DELETE /download-clients` | `clients:manage` |
 | `GET /queue`, `/history` | `queue:read` |
-| `DELETE /queue/{id}`, `POST /queue/{id}/retry`, `POST /queue/{id}/match`, `/blocklist` | `queue:manage` |
+| `DELETE /queue/{id}`, `POST /queue/{id}/retry`, `/blocklist` | `queue:manage` |
+| `POST /queue/{id}/match` | `queue:manage`; the Activity UI also requires `library:read` to load the movie picker |
 | `GET /events` | authenticated; events filtered per permission |
 | `GET /tasks`, `POST /tasks/{name}/run` | `system:tasks` |
 | `GET /logs` | `system:logs` |

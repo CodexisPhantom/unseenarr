@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { Movie } from './library.js';
 import {
 	canMatchToMovie,
+	canShowMatchAction,
 	downloadBadgeLabel,
 	downloadsForMovie,
 	failureReasonLabel,
@@ -174,6 +175,15 @@ function sampleMovie(overrides: Partial<Movie> = {}): Movie {
 		...overrides
 	};
 }
+
+describe('canShowMatchAction', () => {
+	it('requires both queue management and library read access', () => {
+		expect(canShowMatchAction(['queue:manage', 'library:read'])).toBe(true);
+		expect(canShowMatchAction(['queue:manage'])).toBe(false);
+		expect(canShowMatchAction(['library:read'])).toBe(false);
+		expect(canShowMatchAction([])).toBe(false);
+	});
+});
 
 describe('matchableMovies', () => {
 	const matrix = sampleMovie({ id: 42, title: 'The Matrix', year: 1999 });

@@ -35,6 +35,7 @@
 	import { qualityName } from '#lib/profiles.js';
 	import {
 		canMatchToMovie,
+		canShowMatchAction,
 		formatEta,
 		formatSpeed,
 		failureReasonLabel,
@@ -48,6 +49,7 @@
 
 	const read = $derived(session.can('queue:read'));
 	const manage = $derived(canManageBlocklist(session.me?.permissions ?? []));
+	const canMatch = $derived(canShowMatchAction(session.me?.permissions ?? []));
 
 	const queue = createQuery(() => ({
 		queryKey: ['queue'],
@@ -266,7 +268,7 @@
 											Retry
 										</Button>
 									{/if}
-									{#if canMatchToMovie(item)}
+									{#if canMatch && canMatchToMovie(item)}
 										<Button variant="outline" size="sm" onclick={() => openMatch(item)}>
 											Match to movie
 										</Button>
@@ -490,7 +492,9 @@
 
 	{#if manage}
 		<QueueRemoveDialog bind:open={removeOpen} item={removing} />
-		<QueueMatchDialog bind:open={matchOpen} item={matching} />
+		{#if canMatch}
+			<QueueMatchDialog bind:open={matchOpen} item={matching} />
+		{/if}
 		<AlertDialog.Root
 			open={unblocking !== null}
 			onOpenChange={(open) => !open && (unblocking = null)}
