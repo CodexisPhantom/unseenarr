@@ -140,7 +140,7 @@ unless this section says otherwise.
 | Series type | `standard`, `daily` or `anime`. Decides how a release name is matched to episodes and which naming template is used. | No |
 | Season | A numbered group of episodes of one show, with a monitored flag. Season 0 holds the specials. | No |
 | Episode | One instalment, identified by show, season number and episode number. Has an air date, a title, a runtime, a monitored flag and an optional absolute number. | No |
-| Absolute number | The running count of regular episodes across seasons. Anime release names use it. Null when the provider gives none. | No |
+| Absolute number | The running count of regular episodes across seasons. Anime release names use it. TVDB gives it. For a TMDB show it is derived by counting the regular episodes in season order, so the column is empty only for specials the provider does not number. | No |
 | Show profile | One quality profile attached to a show. Holds at most one file per episode. One of them is the primary profile. | New. Same idea as a movie profile |
 | Episode file | A media file in the library. It covers one episode, or several when the file is a multi-episode release. | Same |
 | Multi-episode release | One release and one file that cover two or more consecutive episodes of a season (`S01E01E02`). | Same |
@@ -187,9 +187,11 @@ section settles what that means for the model.
   number its episodes in TVDB's aired order. Seerr calls Sonarr with
   `tvdbId` (`GET /series?tvdbId=`, `GET /series/lookup?term=tvdb:{id}`), see
   [14-compatibility.md](14-compatibility.md).
-- Release names follow the same numbering. For anime, TVDB also gives the
-  absolute number. TMDB has none, and its season split differs from TVDB for
-  many shows.
+- Release names follow the same numbering. TVDB gives the absolute number
+  and the stored value is the provider one. TMDB has none and its season
+  split differs from TVDB for many shows, so a TMDB show stores the running
+  count over its own regular seasons as the absolute number, in season and
+  episode order, with the specials (season 0) left out (#356).
 - TMDB stays: it is the provider of V1, it needs no extra key and it knows
   shows that TVDB lacks.
 
@@ -223,11 +225,15 @@ Rules:
 | `daily` | Air date | `Show.2024.05.17.720p.HDTV-GRP` |
 | `anime` | Absolute number, or season and episode number when the name has them | `[Group] Show - 12 [1080p]` |
 
-- Matching uses the numbering of the show's provider. Scene numbering (groups
-  that number differently from TVDB) is an open question.
-- An anime release that has only an absolute number cannot be matched while
-  the episodes have no `absolute_number` (a TMDB show). It is rejected with
-  that reason.
+- Matching uses the numbering of the show's provider. Scene numbering is
+  not implemented and stays out of scope (#356): groups that number a show
+  differently from its provider produce names that match no episode and are
+  rejected. A future scene numbering needs its own design for the stored
+  mappings, the matching switch and where the mappings come from.
+- An anime release that has only an absolute number matches the episode with
+  that `absolute_number`, for TVDB and TMDB shows alike, because TMDB shows
+  store a derived count. An absolute number no episode carries, for example
+  a special with no number, matches nothing and the release is rejected.
 - Season 0 is the specials. They are never monitored by the monitoring
   options of the add form; the user monitors them by hand.
 
@@ -282,7 +288,8 @@ come with the subtitle migration, see
 - TVDB as well as TMDB. A show has one numbering provider, kept for life.
 - Shows get several profiles and files, as movies do (ADR 0010).
 - Series types `standard`, `daily` and `anime`, as Sonarr. Absolute numbers
-  are stored when the provider gives them and used for matching anime names.
+  are stored, from the provider when it gives them and derived for TMDB
+  shows (#356), and are used for matching anime names.
 - The monitoring options of the add form are `all`, `future`, `missing` and
   `none`.
 - An unaired episode is never wanted. There is no minimum availability for TV.
@@ -293,11 +300,10 @@ come with the subtitle migration, see
 ### TV open questions
 
 - Scene numbering and scene name mappings (releases numbered differently from
-  the provider). Not before the parser exists (#90).
+  the provider). Ruled out for #356, which shipped stored absolute numbers
+  without it. Needs a design of its own before any code.
 - Multi-season packs. Sonarr grabs them only by hand; so does the draft in
   [07-release-scoring.md](07-release-scoring.md).
-- Absolute numbers for TMDB shows: derive them from the aired order, or leave
-  anime on TMDB without them.
 
 ## Requests and approvals (M11 design)
 

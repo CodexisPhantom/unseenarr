@@ -303,9 +303,11 @@ fn episode(tmdb_id: i32, number: i32) -> db::shows::EpisodeMetadata {
         tmdb_id,
         tvdb_id: None,
         episode_number: number,
+        absolute_number: None,
         title: format!("Episode {number}"),
         overview: None,
         air_date: Some("2020-01-01".into()),
+        air_date_utc: None,
         runtime: Some(45),
     }
 }

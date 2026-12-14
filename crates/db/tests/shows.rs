@@ -106,6 +106,18 @@ async fn fixture_creates_the_right_seasons_and_episodes() {
     assert_eq!(episodes[2].season_number, 2);
     assert_eq!(episodes[2].title, "Return");
     assert!(episodes.iter().all(|episode| episode.monitored));
+    // TMDB sends no absolute number, so the stored one is the running
+    // count across seasons. The UTC moment is the air date at midnight.
+    let absolute: Vec<Option<i32>> = episodes.iter().map(|e| e.absolute_number).collect();
+    assert_eq!(absolute, [Some(1), Some(2), Some(3)]);
+    assert_eq!(
+        episodes[0].air_date_utc.as_deref(),
+        Some("2020-01-01T00:00:00Z")
+    );
+    assert_eq!(
+        episodes[2].air_date_utc.as_deref(),
+        Some("2021-01-05T00:00:00Z")
+    );
 }
 
 #[tokio::test]
@@ -169,7 +181,15 @@ async fn refresh_adds_a_newly_aired_episode() {
         .unwrap();
     assert_eq!(third.title, "Third");
     assert_eq!(third.air_date.as_deref(), Some("2020-01-15"));
+    assert_eq!(third.absolute_number, Some(3));
+    assert_eq!(third.air_date_utc.as_deref(), Some("2020-01-15T00:00:00Z"));
     assert!(third.monitored);
+    // The new episode pushes the season 2 count out by one on refresh.
+    let returned = episodes
+        .iter()
+        .find(|episode| episode.season_number == 2)
+        .unwrap();
+    assert_eq!(returned.absolute_number, Some(4));
 }
 
 #[tokio::test]
@@ -264,6 +284,78 @@ async fn create_show_from_tvdb_stores_both_ids() {
     assert_eq!(row.id, show.id);
     let eps = db::shows::episodes_of(&db, row.id).await.unwrap();
     assert_eq!(eps[0].tvdb_id, Some(9101));
+    // TVDB numbers here are 1 and 3 in the fixture. The stored values are
+    // the provider ones, not the derived running count of 1 and 2.
+    let absolute: Vec<Option<i32>> = eps.iter().map(|e| e.absolute_number).collect();
+    assert_eq!(absolute, [Some(1), Some(3)]);
+    assert_eq!(eps[1].air_date_utc.as_deref(), Some("2020-03-22T00:00:00Z"));
+}
+
+#[tokio::test]
+async fn tvdb_episodes_without_absolute_numbers_stay_unnumbered() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/login"))
+        .respond_with(json(TVDB_LOGIN))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/series/9001/extended"))
+        .respond_with(json(TVDB_EXTENDED))
+        .mount(&server)
+        .await;
+    // No absoluteNumber field at all, as TVDB sends for some episodes.
+    let episodes = r#"{"status":"success","data":{"episodes":[{"id":9101,"seriesId":9001,"seasonNumber":1,"number":1,"name":"Pilot","overview":"The pilot.","aired":"2020-03-15","runtime":45},{"id":9102,"seriesId":9001,"seasonNumber":1,"number":2,"name":"Tide Turn","overview":"The tide turns.","aired":"2020-03-22","runtime":44}]}}"#;
+    Mock::given(method("GET"))
+        .and(path("/series/9001/episodes/default"))
+        .and(query_param("season", "1"))
+        .respond_with(json(episodes))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/series/9001/episodes/default"))
+        .and(query_param("season", "2"))
+        .respond_with(json(r#"{"status":"success","data":{"episodes":[]}}"#))
+        .mount(&server)
+        .await;
+    let client = unseenarr_core::tvdb::TvdbClient::new(
+        OutboundClient::new().unwrap(),
+        &server.uri(),
+        "test-key",
+    );
+    let (db, _dir) = temp_db().await;
+    let metadata = Metadata::fetch_by_tvdb_id(&client, 9001).await.unwrap();
+    // TVDB is the numbering provider here, so a missing absolute number
+    // stays missing. Deriving one could match the wrong episode.
+    let fetched: Vec<Option<i32>> = metadata
+        .seasons
+        .iter()
+        .flat_map(|season| &season.episodes)
+        .map(|episode| episode.absolute_number)
+        .collect();
+    assert_eq!(fetched, [None, None]);
+    let show = db::shows::create(
+        &db,
+        NewShow {
+            metadata,
+            metadata_provider: "tvdb".into(),
+            root_folder_id: root_folder(&db).await,
+            folder_name: "Harbour Lights".into(),
+            season_folder: true,
+            monitored: true,
+            monitor_new_items: "all".into(),
+            monitor_option: "all".into(),
+            quality_profile_ids: Vec::new(),
+            tag_ids: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let eps = db::shows::episodes_of(&db, show.id).await.unwrap();
+    let stored: Vec<Option<i32>> = eps.iter().map(|e| e.absolute_number).collect();
+    assert_eq!(stored, [None, None]);
+    // The UTC fill still runs for TVDB episodes.
+    assert_eq!(eps[0].air_date_utc.as_deref(), Some("2020-03-15T00:00:00Z"));
 }
 
 #[tokio::test]

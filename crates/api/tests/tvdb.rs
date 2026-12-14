@@ -195,6 +195,8 @@ async fn tvdb_season_by_tvdb_id_maps_episode_ids() {
     assert_eq!(season.episodes[0].tvdb_id, Some(9101));
     assert_eq!(season.episodes[0].tmdb_id, 0);
     assert_eq!(season.episodes[0].episode_number, 1);
+    assert_eq!(season.episodes[0].absolute_number, Some(1));
+    assert_eq!(season.episodes[1].absolute_number, Some(3));
     assert_eq!(season.episodes[0].air_date.as_deref(), Some("2020-03-15"));
 }
 
@@ -380,6 +382,7 @@ impl TvMetadataProvider for Good {
                 tmdb_id: 0,
                 tvdb_id: Some(9101),
                 episode_number: 1,
+                absolute_number: Some(1),
                 title: "Pilot".into(),
                 overview: String::new(),
                 air_date: None,
