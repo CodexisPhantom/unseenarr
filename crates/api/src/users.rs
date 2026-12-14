@@ -173,6 +173,9 @@ fn user_error(error: UserError) -> Problem {
     match error {
         UserError::NotFound => Problem::not_found(),
         UserError::EmailTaken => Problem::conflict("email_taken", "A user has this email"),
+        UserError::NoPasswordAccount => {
+            Problem::validation("password", "this user has no password")
+        }
         UserError::Db(error) => failed(error),
     }
 }
@@ -375,10 +378,48 @@ fn valid_name(name: &str) -> Result<String, Problem> {
 
 fn valid_email(email: &str) -> Result<String, Problem> {
     let email = email.trim().to_lowercase();
-    match email.split_once('@') {
-        Some((local, domain)) if !local.is_empty() && domain.contains('.') => Ok(email),
-        _ => Err(Problem::validation("email", "must be an email address")),
+    if is_valid_email(&email) {
+        Ok(email)
+    } else {
+        Err(Problem::validation("email", "must be an email address"))
     }
+}
+
+/// The shape the auth library accepts on sign-up, so create and patch agree:
+/// one `@`, a dot-atom local part, and a domain of labels ending in a TLD of
+/// at least two letters.
+fn is_valid_email(email: &str) -> bool {
+    let Some((local, domain)) = email.split_once('@') else {
+        return false;
+    };
+    if domain.contains('@') || local.is_empty() || domain.is_empty() {
+        return false;
+    }
+    let local_ok = local
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'\'' | b'+' | b'-'))
+        && !local.starts_with('.')
+        && !local.ends_with('.')
+        && !local.contains("..");
+    if !local_ok {
+        return false;
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    labels.iter().enumerate().all(|(index, label)| {
+        if label.is_empty() {
+            return false;
+        }
+        if index + 1 == labels.len() {
+            label.len() >= 2 && label.bytes().all(|b| b.is_ascii_alphabetic())
+        } else {
+            let mut bytes = label.bytes();
+            bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
+                && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        }
+    })
 }
 
 fn valid_password(password: &str) -> Result<(), Problem> {
@@ -508,12 +549,17 @@ pub async fn create_user(
         .as_str()
         .ok_or_else(|| failed("sign-up returned no user id"))?;
 
-    db::users::delete_sessions(&state.db, id)
-        .await
-        .map_err(failed)?;
-    db::users::set_role_assignments(&state.db, id, &to_stored_assignments(&wanted))
-        .await
-        .map_err(failed)?;
+    // The sign-up committed inside the auth library. If ending its session
+    // or assigning the roles fails, remove the new account so the caller
+    // can retry with the same email instead of finding a bare user.
+    if let Err(error) =
+        db::users::finish_created_user(&state.db, id, &to_stored_assignments(&wanted)).await
+    {
+        if let Err(delete_error) = db::users::delete(&state.db, id).await {
+            tracing::error!(user = id, %delete_error, %error, "created user left behind");
+        }
+        return Err(failed(error));
+    }
     tracing::info!(user = id, "user created");
     let created = load(&state, id).await?;
     let event = Event::new("user.created").target("user", id).data(json!({
@@ -578,40 +624,36 @@ pub async fn update_user(
     let enabled_after = !body.disabled.unwrap_or(target.disabled);
     keep_last_owner(&state, &target, keeps_owner_role && enabled_after).await?;
 
-    if name.is_some() || email.is_some() {
-        db::users::update_profile(&state.db, &id, name, email)
-            .await
-            .map_err(user_error)?;
-    }
-    if let Some((wanted, _)) = &wanted_with_field {
-        db::users::set_role_assignments(&state.db, &id, &to_stored_assignments(wanted))
-            .await
-            .map_err(failed)?;
-    }
-    if let Some(password) = &body.password {
-        let hash = Argon2PasswordHasher.hash(password).await.map_err(failed)?;
-        if !db::users::set_password(&state.db, &id, &hash)
-            .await
-            .map_err(failed)?
-        {
-            return Err(Problem::validation("password", "this user has no password"));
-        }
-    }
+    // Hash before the transaction opens. The profile, roles, password,
+    // disabled flag and session deletion then land in one transaction, so a
+    // failure partway leaves the user as it was.
+    let password_hash = match &body.password {
+        Some(password) => Some(Argon2PasswordHasher.hash(password).await.map_err(failed)?),
+        None => None,
+    };
+    db::users::update(
+        &state.db,
+        &id,
+        &db::users::UserUpdate {
+            name,
+            email,
+            role_assignments: wanted_with_field
+                .as_ref()
+                .map(|(wanted, _)| to_stored_assignments(wanted)),
+            password_hash,
+            disabled: body.disabled,
+            // A new password or a disabled account ends the sessions at once.
+            delete_sessions: body.password.is_some() || body.disabled == Some(true),
+        },
+    )
+    .await
+    .map_err(user_error)?;
     if let Some(disabled) = body.disabled {
-        db::users::set_disabled(&state.db, &id, disabled)
-            .await
-            .map_err(failed)?;
         if disabled {
             state.policy.disable(&id);
         } else {
             state.policy.enable(&id);
         }
-    }
-    // A new password or a disabled account ends the sessions at once.
-    if body.password.is_some() || body.disabled == Some(true) {
-        db::users::delete_sessions(&state.db, &id)
-            .await
-            .map_err(failed)?;
     }
     let updated = load(&state, &id).await?;
     if current != current_role_map(&updated) {
@@ -822,13 +864,45 @@ pub async fn reset_two_factor(
     db::users::reset_two_factor(&state.db, &id)
         .await
         .map_err(failed)?;
-    db::users::delete_sessions(&state.db, &id)
-        .await
-        .map_err(failed)?;
     let updated = load(&state, &id).await?;
     let event = Event::new("user.two_factor_reset")
         .target("user", &id)
         .data(json!({ "twoFactorEnabled": had_two_factor }));
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     Ok(Json(updated.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_email_accepts_plain_addresses() {
+        for email in ["a@b.co", "ann.o+tag@my-mail.example.com", "A@B.CO"] {
+            assert!(valid_email(email).is_ok(), "{email}");
+        }
+        assert_eq!(valid_email(" Ann@Example.com ").unwrap(), "ann@example.com");
+    }
+
+    #[test]
+    fn valid_email_rejects_malformed_addresses() {
+        for email in [
+            "nope",
+            "a@b",
+            "a@b.c",
+            "a@@b.co",
+            "a@b..co",
+            "a b@c.co",
+            "a@b_co.com",
+            ".a@b.co",
+            "a.@b.co",
+            "@b.co",
+            "a@.co",
+            "a@b.co.",
+        ] {
+            let problem = valid_email(email).unwrap_err();
+            assert_eq!(problem.code, "validation", "{email}");
+            assert_eq!(problem.errors[0].field, "email", "{email}");
+        }
+    }
 }
