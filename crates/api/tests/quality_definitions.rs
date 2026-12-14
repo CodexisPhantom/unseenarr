@@ -280,11 +280,16 @@ async fn a_single_field_patch_that_breaks_the_stored_limits_is_refused() {
 
     // Each body is valid on its own but invalid against the stored
     // counterparts it merges with: the minimum above the preferred size,
-    // the maximum below it, and a preferred size below the minimum.
+    // the maximum below it, a preferred size below the minimum, a maximum
+    // below the minimum, a minimum above the maximum, and a preferred
+    // size above the maximum.
     for (body, field) in [
         (json!({ "minSize": 70.0 }), "preferredSize"),
         (json!({ "maxSize": 50.0 }), "preferredSize"),
         (json!({ "preferredSize": 10.0 }), "preferredSize"),
+        (json!({ "maxSize": 10.0 }), "maxSize"),
+        (json!({ "minSize": 130.0 }), "maxSize"),
+        (json!({ "preferredSize": 130.0 }), "preferredSize"),
     ] {
         let (status, reply) = app.owner(Method::PATCH, &path, Some(body.clone())).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {reply}");
@@ -308,6 +313,20 @@ async fn a_single_field_patch_that_breaks_the_stored_limits_is_refused() {
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["minSize"], 60.0);
+
+    // Validation runs on the merged values after a `null` clears a size:
+    // a minimum above the former preferred size is accepted once the
+    // preferred size is cleared in the same request.
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &path,
+            Some(json!({ "minSize": 70.0, "preferredSize": null })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["minSize"], 70.0);
+    assert_eq!(reply["preferredSize"], Value::Null);
 }
 
 #[tokio::test]
