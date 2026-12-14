@@ -353,9 +353,11 @@ issue is filed yet.
   report names what left, and that is all that happens to it.
 - Each list stores its defaults per media kind -- a root folder and a
   quality profile for movies, one for shows -- plus shared tags, monitored
-  state, a movie minimum availability and a show monitoring option. Every
-  list needs at least one complete pair; a kind with no complete pair is
-  skipped and reported, never guessed.
+  state, a movie minimum availability and the show's initial and future
+  monitoring choices. The initial option sets episode flags at add time;
+  the future choice controls new episodes and seasons. Every list needs at
+  least one complete pair; a kind with no complete pair is skipped and
+  reported, never guessed.
 - A mixed list splits by the service item's type: movies go to the movie
   pair, shows to the show pair. Season and episode items are skipped and
   reported (`unsupported_type`).

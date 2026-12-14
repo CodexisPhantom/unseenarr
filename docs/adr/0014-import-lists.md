@@ -92,8 +92,11 @@ every add path refuses or skips it afterwards (docs/04-database.md).
 - Shared defaults: the list's tags (existing tag ids, applied at add time
   to either kind), `monitored` (default true), `minimum_availability` for
   movies (`announced`, `inCinemas` or `released`; default `released`), and
-  for shows the add form's monitoring option (`all`, `future`, `missing`
-  or `none`; default `all`).
+  for shows both the add form's monitoring option (`all`, `future`,
+  `missing` or `none`; default `all`) and `monitor_new_items` (`all` or
+  `none`; default `all`). The monitoring option sets the initial episode
+  flags at add time; `monitor_new_items` controls whether later episodes
+  and seasons are monitored.
 - An added item goes through the normal add logic with those defaults, so
   naming, collection linking, the exclusion check and folder conflicts
   behave exactly as for a manual add: one profile (the list's, as the
