@@ -439,6 +439,24 @@ async fn disabled_user_cannot_sign_in() {
 }
 
 #[tokio::test]
+async fn a_wrong_password_for_a_disabled_user_looks_like_any_wrong_password() {
+    let app = App::new(None).await;
+    let user_id = app.seed_user().await;
+    let enabled = app.sign_in("wrong password").await;
+    assert_eq!(enabled.status, StatusCode::UNAUTHORIZED);
+    assert!(enabled.cookies.is_empty());
+
+    // Without the correct password, a disabled account is indistinguishable
+    // from an enabled one or a missing one (#34). The disabled answer only
+    // appears after the password checks out, in the test above.
+    app.state.policy.disable(&user_id);
+    let disabled = app.sign_in("wrong password").await;
+    assert_eq!(disabled.status, enabled.status);
+    assert_eq!(disabled.body["code"], enabled.body["code"]);
+    assert!(disabled.cookies.is_empty());
+}
+
+#[tokio::test]
 async fn password_hash_is_argon2() {
     let app = App::new(None).await;
     app.seed_user().await;

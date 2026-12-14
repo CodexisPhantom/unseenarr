@@ -286,6 +286,53 @@ async fn disabling_ends_the_session_and_blocks_sign_in_until_enabled() {
 }
 
 #[tokio::test]
+async fn a_session_for_a_user_disabled_in_the_database_is_refused() {
+    let app = App::new().await;
+    let (id, cookie, _) = app.member("m@example.com", &["library:read"]).await;
+    assert_eq!(app.me(&cookie).await, StatusCode::OK);
+
+    // Set the flag alone, as a direct database write would. The session row
+    // stays, so only a check of the flag can refuse the next request (#319).
+    users::set_disabled(&app.state.db, &id, true).await.unwrap();
+    let sessions = db::auth_schema::session::Entity::find()
+        .filter(db::auth_schema::session::Column::UserId.eq(&id))
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(sessions.len(), 1, "the session row survived the flag");
+
+    let (status, _, reply) = app
+        .send(Method::GET, "/api/v1/me", Some(&cookie), None)
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{reply}");
+    assert_eq!(reply["code"], "unauthorized");
+
+    // The same surviving session works again once the flag clears. Session
+    // deletion cannot explain either answer.
+    users::set_disabled(&app.state.db, &id, false)
+        .await
+        .unwrap();
+    assert_eq!(app.me(&cookie).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_session_is_refused_while_the_policy_marks_the_user_disabled() {
+    let app = App::new().await;
+    let (id, cookie, _) = app.member("m@example.com", &["library:read"]).await;
+    assert_eq!(app.me(&cookie).await, StatusCode::OK);
+
+    app.state.policy.disable(&id);
+    let (status, _, reply) = app
+        .send(Method::GET, "/api/v1/me", Some(&cookie), None)
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{reply}");
+    assert_eq!(reply["code"], "unauthorized");
+
+    app.state.policy.enable(&id);
+    assert_eq!(app.me(&cookie).await, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn a_restart_keeps_users_disabled() {
     let app = App::new().await;
     let (id, _, _) = app.member("m@example.com", &[]).await;

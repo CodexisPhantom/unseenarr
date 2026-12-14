@@ -686,6 +686,40 @@ async fn api_key_narrowing_revocation_and_disabling_stop_events_on_open_stream()
 }
 
 #[tokio::test]
+async fn disabling_the_flag_in_the_database_stops_an_open_stream() {
+    let app = App::new().await;
+    let session = db::auth_schema::session::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|session| session.user_id == app.owner_id)
+        .expect("owner session row");
+    let mut stream = Box::pin(api::events::filtered(
+        &app.state.events,
+        app.state.db.clone(),
+        app.state.policy.clone(),
+        app.owner_id.clone(),
+        None,
+        Some(session.id),
+    ));
+
+    // The flag alone, with no policy update and no session deletion, as a
+    // direct database write would leave it (#319).
+    db::users::set_disabled(&app.state.db, &app.owner_id, true)
+        .await
+        .unwrap();
+    app.state.publish_movie_changed(1);
+    assert!(
+        timeout(EVENT_TIMEOUT, stream.next())
+            .await
+            .expect("timed out waiting for SSE stream to close")
+            .is_none(),
+        "the stream ended without delivering the event"
+    );
+}
+
+#[tokio::test]
 async fn changing_a_password_stops_events_on_the_revoked_session() {
     let app = App::new().await;
     let (user_id, cookie, _) = app
