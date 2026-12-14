@@ -1093,12 +1093,20 @@ pub fn quality_profile(view: &ProfileView) -> QualityProfileResource {
 /// translated to Unseenarr's; a quality with no translation is dropped. A
 /// group left with one quality becomes that quality, so the result still
 /// passes profile validation when the cutoff survives translation.
+///
+/// A quality listed both on its own and inside a group keeps its first
+/// listing: Unseenarr profiles hold each quality once, and Sonarr profiles
+/// in the wild repeat the group members as standalone items.
 pub fn profile_items(profile: &QualityProfileResource) -> Vec<Item> {
+    let mut seen: Vec<i32> = Vec::new();
     let mut items = Vec::new();
     for item in &profile.items {
         match &item.quality {
             Some(quality) => {
-                if let Some(translated) = from_sonarr_quality_id(quality.id) {
+                if let Some(translated) = from_sonarr_quality_id(quality.id)
+                    && !seen.contains(&translated)
+                {
+                    seen.push(translated);
                     items.push(Item::Quality {
                         quality_id: translated,
                         allowed: item.allowed,
@@ -1106,12 +1114,18 @@ pub fn profile_items(profile: &QualityProfileResource) -> Vec<Item> {
                 }
             }
             None => {
-                let members: Vec<i32> = item
-                    .items
-                    .iter()
-                    .filter_map(|member| member.quality.as_ref())
-                    .filter_map(|quality| from_sonarr_quality_id(quality.id))
-                    .collect();
+                let mut members: Vec<i32> = Vec::new();
+                for member in &item.items {
+                    if let Some(translated) = member
+                        .quality
+                        .as_ref()
+                        .and_then(|quality| from_sonarr_quality_id(quality.id))
+                        && !seen.contains(&translated)
+                    {
+                        seen.push(translated);
+                        members.push(translated);
+                    }
+                }
                 match members.as_slice() {
                     [] => {}
                     [single] => items.push(Item::Quality {

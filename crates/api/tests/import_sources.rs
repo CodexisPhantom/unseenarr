@@ -8,7 +8,7 @@ use db::import_sources as store;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const HOST: &str = "unseenarr.test";
@@ -311,7 +311,7 @@ fn all_created(report: &Value) -> Vec<(String, u64)> {
         .as_object()
         .unwrap()
         .iter()
-        .filter(|(name, _)| *name != "notes" && *name != "mergedMovies")
+        .filter(|(name, _)| *name != "notes" && *name != "mergedMovies" && *name != "mergedShows")
         .map(|(name, counts)| (name.clone(), counts["created"].as_u64().unwrap()))
         .collect()
 }
@@ -1013,4 +1013,355 @@ async fn a_connection_is_tested_without_being_saved() {
         )
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+}
+
+// -- Sonarr import (issue #97) ---------------------------------------------
+
+const SONARR_SERIES: &str = include_str!("../../../fixtures/sonarr/series.json");
+const SONARR_EPISODES: &str = include_str!("../../../fixtures/sonarr/episode.json");
+const SONARR_ROOT_FOLDERS: &str = include_str!("../../../fixtures/sonarr/rootfolder.json");
+const SONARR_TAGS: &str = include_str!("../../../fixtures/sonarr/tag.json");
+const SONARR_PROFILES: &str = include_str!("../../../fixtures/sonarr/qualityprofile.json");
+const SONARR_INDEXERS: &str = include_str!("../../../fixtures/sonarr/indexer.json");
+const SONARR_CLIENTS: &str = include_str!("../../../fixtures/sonarr/downloadclient.json");
+
+/// The bodies of a fake Sonarr, one per endpoint the import reads. The
+/// episode listing of the fixture series (id 7) serves the episode fixture.
+struct FakeSonarr(Vec<(&'static str, String)>, String);
+
+impl FakeSonarr {
+    fn new() -> Self {
+        Self(
+            vec![
+                ("rootfolder", SONARR_ROOT_FOLDERS.to_owned()),
+                ("tag", SONARR_TAGS.to_owned()),
+                ("qualityprofile", SONARR_PROFILES.to_owned()),
+                ("series", SONARR_SERIES.to_owned()),
+                ("indexer", SONARR_INDEXERS.to_owned()),
+                ("downloadclient", SONARR_CLIENTS.to_owned()),
+            ],
+            SONARR_EPISODES.to_owned(),
+        )
+    }
+
+    fn with(mut self, endpoint: &str, body: Value) -> Self {
+        let slot = self
+            .0
+            .iter_mut()
+            .find(|(name, _)| *name == endpoint)
+            .unwrap();
+        slot.1 = body.to_string();
+        self
+    }
+
+    fn with_episodes(mut self, body: Value) -> Self {
+        self.1 = body.to_string();
+        self
+    }
+
+    /// Serves the endpoints and expects each to be read `runs` times. Any
+    /// request that is not a GET fails the test: the import never writes to
+    /// Sonarr.
+    async fn mount(self, server: &MockServer, runs: u64) {
+        for (endpoint, body) in &self.0 {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/v3/{endpoint}")))
+                .respond_with(json_body(body, 200))
+                .expect(runs)
+                .mount(server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/api/v3/episode"))
+            .and(query_param("seriesId", "7"))
+            .and(query_param("includeEpisodeFile", "true"))
+            .respond_with(json_body(&self.1, 200))
+            .expect(runs)
+            .mount(server)
+            .await;
+        for verb in ["POST", "PUT", "PATCH", "DELETE"] {
+            Mock::given(method(verb))
+                .respond_with(ResponseTemplate::new(500))
+                .expect(0)
+                .mount(server)
+                .await;
+        }
+    }
+}
+
+async fn add_sonarr_source(app: &App, name: &str, sonarr: &MockServer, target: Option<i64>) -> i32 {
+    let mut body = json!({
+        "kind": "sonarr", "name": name, "url": sonarr.uri(), "apiKey": KEY,
+    });
+    if let Some(target) = target {
+        body["targetQualityProfileId"] = json!(target);
+    }
+    let (status, source) = app.owner(Method::POST, SOURCES, Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{source}");
+    i32::try_from(source["id"].as_i64().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn a_sonarr_run_imports_an_instance_and_a_second_run_creates_nothing() {
+    let (app, _tmdb) = app().await;
+    let sonarr = MockServer::start().await;
+    FakeSonarr::new().mount(&sonarr, 2).await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+
+    let first = import(&app, id, "run").await;
+    assert_eq!(created(&first, "series"), 1, "{first}");
+    assert!(created(&first, "rootFolders") > 0, "{first}");
+    assert!(created(&first, "qualityProfiles") > 0, "{first}");
+    assert_eq!(created(&first, "indexers"), 1, "{first}");
+    assert_eq!(first["indexers"]["skipped"], 1, "{first}");
+    assert_eq!(created(&first, "downloadClients"), 1, "{first}");
+    assert_eq!(first["downloadClients"]["skipped"], 1, "{first}");
+
+    let shows = db::shows::list(&app.state.db).await.unwrap();
+    assert_eq!(shows.len(), 1, "{first}");
+    assert_eq!(shows[0].tvdb_id, Some(280619));
+    assert_eq!(shows[0].tmdb_id, Some(63639));
+    assert_eq!(shows[0].folder_name, "The Expanse");
+    let episodes = db::shows::episodes_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(episodes.len(), 1);
+    assert!(episodes[0].monitored);
+    assert_eq!(episodes[0].absolute_number, Some(1));
+    assert_eq!(
+        episodes[0].air_date_utc.as_deref(),
+        Some("2015-12-15T03:00:00Z")
+    );
+    let files = db::shows::files_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1, "{first}");
+    assert_eq!(
+        files[0].relative_path,
+        "Season 1/The Expanse - S01E01 - Dulcinea Bluray-1080p.mkv"
+    );
+    // Sonarr quality 20 (Bluray-1080p Remux) is Unseenarr quality 30.
+    assert_eq!(files[0].quality_id, 30);
+    assert_eq!(files[0].languages, Some(json!(["en"])));
+    let links = db::shows::episodes_of_file(&app.state.db, files[0].id)
+        .await
+        .unwrap();
+    assert_eq!(links.len(), 1);
+    assert!(last_import_at(&app, id).await.is_some());
+
+    let second = import(&app, id, "run").await;
+    for (kind, count) in all_created(&second) {
+        assert_eq!(count, 0, "{kind} created again: {second}");
+    }
+    assert_eq!(db::shows::list(&app.state.db).await.unwrap().len(), 1);
+    assert_eq!(
+        db::shows::files_of(&app.state.db, shows[0].id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_sonarr_preview_writes_nothing() {
+    let (app, _tmdb) = app().await;
+    let sonarr = MockServer::start().await;
+    FakeSonarr::new().mount(&sonarr, 2).await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+
+    let preview = import(&app, id, "preview").await;
+    assert_eq!(created(&preview, "series"), 1, "{preview}");
+    assert!(db::shows::list(&app.state.db).await.unwrap().is_empty());
+    for resource in [store::SHOW, store::EPISODE_FILE] {
+        let mapped = store::map_for(&app.state.db, id, resource).await.unwrap();
+        assert!(mapped.is_empty(), "{resource} was mapped");
+    }
+    assert_eq!(last_import_at(&app, id).await, None);
+
+    let run = import(&app, id, "run").await;
+    assert_eq!(created(&run, "series"), created(&preview, "series"));
+    assert_eq!(db::shows::list(&app.state.db).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn the_target_show_profile_of_a_sonarr_source_is_used() {
+    let (app, _tmdb) = app().await;
+    let (status, profile) = app
+        .owner(
+            Method::POST,
+            "/api/v1/quality-profiles",
+            Some(json!({
+                "name": "Target Show Profile",
+                "mediaKind": "show",
+                "cutoff": 7,
+                "items": [
+                    { "type": "quality", "qualityId": 4, "allowed": true },
+                    { "type": "quality", "qualityId": 7, "allowed": true },
+                ],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{profile}");
+    let target = profile["id"].as_i64().unwrap();
+    let sonarr = MockServer::start().await;
+    FakeSonarr::new().mount(&sonarr, 1).await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, Some(target)).await;
+
+    let report = import(&app, id, "run").await;
+    assert_eq!(created(&report, "qualityProfiles"), 0, "{report}");
+    assert_eq!(created(&report, "series"), 1, "{report}");
+    let shows = db::shows::list(&app.state.db).await.unwrap();
+    assert_eq!(shows.len(), 1);
+    let links = db::shows::profiles_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(i64::from(links[0].quality_profile_id), target);
+}
+
+#[tokio::test]
+async fn a_movie_target_profile_is_refused_for_a_sonarr_source() {
+    let (app, _tmdb) = app().await;
+    let (status, profiles) = app
+        .owner(Method::GET, "/api/v1/quality-profiles", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{profiles}");
+    let movie_profile = profiles
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|profile| profile["mediaKind"] == "movie")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let body = json!({
+        "kind": "sonarr", "name": "Main", "url": "http://sonarr:8989",
+        "apiKey": KEY, "targetQualityProfileId": movie_profile,
+    });
+    let (status, reply) = app.owner(Method::POST, SOURCES, Some(body)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+}
+
+/// A minimal Sonarr quality profile with one allowed quality.
+fn sonarr_profile() -> Value {
+    json!([{
+        "id": 1,
+        "name": "UHD",
+        "upgradeAllowed": true,
+        "cutoff": 19,
+        "items": [{
+            "id": 19,
+            "name": "Bluray-2160p",
+            "quality": { "id": 19, "name": "Bluray-2160p", "source": "bluray", "resolution": 2160 },
+            "items": [],
+            "allowed": true,
+        }],
+        "minFormatScore": 0,
+        "cutoffFormatScore": 0,
+        "minUpgradeFormatScore": 1,
+        "formatItems": [],
+    }])
+}
+
+#[tokio::test]
+async fn two_sonarr_sources_merge_into_one_show_with_two_profiles_and_files() {
+    let (app, _tmdb) = app().await;
+    let (a, b) = (MockServer::start().await, MockServer::start().await);
+    FakeSonarr::new().mount(&a, 1).await;
+    let mut episodes_b: Vec<Value> = serde_json::from_str(SONARR_EPISODES).unwrap();
+    episodes_b[0]["episodeFile"]["relativePath"] = json!("Season 1/uhd.mkv");
+    episodes_b[0]["episodeFile"]["path"] = json!("/tv/The Expanse/Season 1/uhd.mkv");
+    episodes_b[0]["episodeFile"]["size"] = json!(9_000_000_000i64);
+    FakeSonarr::new()
+        .with("qualityprofile", sonarr_profile())
+        .with_episodes(json!(episodes_b))
+        .mount(&b, 2)
+        .await;
+    let source_a = add_sonarr_source(&app, "A", &a, None).await;
+    let source_b = add_sonarr_source(&app, "B", &b, None).await;
+
+    let first = import(&app, source_a, "run").await;
+    assert_eq!(created(&first, "series"), 1, "{first}");
+    let report = import(&app, source_b, "run").await;
+    assert_eq!(created(&report, "series"), 0, "{report}");
+    assert_eq!(report["series"]["matched"], 1, "{report}");
+    assert_eq!(report["mergedShows"], json!(["The Expanse"]), "{report}");
+
+    let shows = db::shows::list(&app.state.db).await.unwrap();
+    assert_eq!(shows.len(), 1);
+    let links = db::shows::profiles_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(links.len(), 2, "two profiles for two sources");
+    let files = db::shows::files_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 2);
+
+    let again = import(&app, source_b, "run").await;
+    for (kind, count) in all_created(&again) {
+        assert_eq!(count, 0, "{kind} created again: {again}");
+    }
+    assert_eq!(
+        db::shows::files_of(&app.state.db, shows[0].id)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn an_excluded_show_is_skipped_by_sonarr_import_and_preview() {
+    let (app, _tmdb) = app().await;
+    db::import_exclusions::exclude_show(&app.state.db, Some(63639), Some(280619), "The Expanse")
+        .await
+        .unwrap();
+    let sonarr = MockServer::start().await;
+    FakeSonarr::new().mount(&sonarr, 2).await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+
+    let preview = import(&app, id, "preview").await;
+    assert_eq!(created(&preview, "series"), 0, "{preview}");
+    assert_eq!(preview["series"]["skipped"], 1, "{preview}");
+
+    let run = import(&app, id, "run").await;
+    assert_eq!(created(&run, "series"), 0, "{run}");
+    assert_eq!(run["series"]["skipped"], 1, "{run}");
+    assert!(
+        run["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note.as_str().unwrap().contains("import exclusion list")),
+        "{run}"
+    );
+    assert!(db::shows::list(&app.state.db).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_sonarr_connection_is_tested_without_being_saved() {
+    let (app, _tmdb) = app().await;
+    let sonarr = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/system/status"))
+        .respond_with(json_body(
+            r#"{"appName":"Sonarr","instanceName":"Docker","version":"5.0.0.3041"}"#,
+            200,
+        ))
+        .expect(1)
+        .mount(&sonarr)
+        .await;
+
+    let (status, body) = app
+        .owner(
+            Method::POST,
+            &format!("{SOURCES}/test"),
+            Some(json!({ "kind": "sonarr", "url": sonarr.uri(), "apiKey": KEY })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["appName"], json!("Sonarr"));
+    assert!(store::list(&app.state.db).await.unwrap().is_empty());
 }

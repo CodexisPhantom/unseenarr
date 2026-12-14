@@ -1,6 +1,7 @@
-//! The Radarr import engine (docs/14-compatibility.md, section C). It reads a
-//! running Radarr and merges what it finds into this library. `apply == false`
-//! walks the same path without writing, so the preview counts match a run.
+//! The instance import engine (docs/14-compatibility.md, section C). It reads
+//! a running Radarr or Sonarr and merges what it finds into this library.
+//! `apply == false` walks the same path without writing, so the preview
+//! counts match a run.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -11,6 +12,9 @@ use arr_compat::radarr::dto::{
     Field, MovieFileResource, MovieResource, MovieStatusType, QualityDefinitionResource, Timestamp,
 };
 use arr_compat::radarr::{RadarrError, map};
+use arr_compat::sonarr::client::{SonarrClient, SonarrError};
+use arr_compat::sonarr::dto::{EpisodeFileResource, SeriesResource, SeriesStatusType};
+use arr_compat::sonarr::map as sonarr_map;
 use axum::Json;
 use axum::extract::{Path as UrlPath, State};
 use axum::http::StatusCode;
@@ -19,7 +23,7 @@ use db::import_sources as store;
 use db::movies::{Metadata, MovieError, NewFile, NewMovie, Patch};
 use db::{
     collections, custom_formats, download_clients, indexers, movies, profiles, quality_definitions,
-    root_folders, tags,
+    root_folders, shows, tags,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -53,12 +57,16 @@ pub struct Report {
     pub tags: Counts,
     pub collections: Counts,
     pub movies: Counts,
+    pub series: Counts,
     pub indexers: Counts,
     pub download_clients: Counts,
     pub quality_definitions: Counts,
     /// Titles of movies that already existed and were merged into. Empty when
     /// the run created every movie.
     pub merged_movies: Vec<String>,
+    /// Titles of shows that already existed and were merged into. Empty when
+    /// the run created every show.
+    pub merged_shows: Vec<String>,
     /// Short lines about what was renamed, left out or needs the user.
     pub notes: Vec<String>,
 }
@@ -66,6 +74,16 @@ pub struct Report {
 fn failed(error: impl std::fmt::Debug) -> Problem {
     tracing::error!(?error, "radarr import");
     Problem::internal()
+}
+
+fn sonarr_failed(error: SonarrError) -> Problem {
+    let mut problem = Problem::new(
+        StatusCode::BAD_GATEWAY,
+        "import_source_failed",
+        "The source did not answer",
+    );
+    problem.detail = Some(error.to_string());
+    problem
 }
 
 fn radarr_failed(error: RadarrError) -> Problem {
@@ -196,6 +214,20 @@ fn last_segment(path: &str) -> String {
         .next()
         .unwrap_or_default()
         .to_owned()
+}
+
+/// The text of a Sonarr indexer or client field, as [`field_text`] for Radarr.
+fn sonarr_field_text(fields: &[arr_compat::sonarr::dto::Field], name: &str) -> Option<String> {
+    let value = fields
+        .iter()
+        .find(|field| field.name == name)?
+        .value
+        .as_ref()?;
+    match value {
+        Value::String(text) => non_empty(text),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
 }
 
 fn field_text(fields: &[Field], name: &str) -> Option<String> {
@@ -1318,6 +1350,978 @@ impl Run<'_> {
     }
 }
 
+/// The status Unseenarr stores for a Sonarr series. `deleted` has no stored
+/// equivalent read back by the compat API, so it reads as ended.
+fn series_status_wire(status: SeriesStatusType) -> &'static str {
+    match status {
+        SeriesStatusType::Continuing => "continuing",
+        SeriesStatusType::Upcoming => "upcoming",
+        _ => "ended",
+    }
+}
+
+/// The year of a series: its year, or the year of its first airing.
+fn series_year(series: &SeriesResource) -> Option<i32> {
+    if series.year > 0 {
+        return Some(series.year);
+    }
+    let aired = series.first_aired.as_ref()?.0.clone();
+    aired.get(..4)?.parse().ok()
+}
+
+/// The stored poster path of a series: the TMDB path when the source gives
+/// a TMDB image URL, else the URL itself.
+fn series_poster(series: &SeriesResource) -> Option<String> {
+    let cover = series
+        .images
+        .iter()
+        .find(|cover| cover.cover_type == arr_compat::sonarr::dto::MediaCoverTypes::Poster)?;
+    let url = non_empty(&cover.remote_url).or_else(|| non_empty(&cover.url))?;
+    const TMDB: &str = "https://image.tmdb.org/t/p/original";
+    Some(url.strip_prefix(TMDB).unwrap_or(&url).to_owned())
+}
+
+/// The integer list of a Sonarr indexer field (`tvCategories`), if it holds one.
+fn field_ints(fields: &[arr_compat::sonarr::dto::Field], name: &str) -> Vec<i32> {
+    let Some(value) = fields
+        .iter()
+        .find(|field| field.name == name)
+        .and_then(|field| field.value.as_ref())
+    else {
+        return Vec::new();
+    };
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| item.as_i64().and_then(|number| i32::try_from(number).ok()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// One import run against a Sonarr source. Mirrors [`Run`] for Radarr; the
+/// two DTO sets differ enough (show profiles, episodes) to keep them apart.
+struct SonarrRun<'a> {
+    state: &'a AppState,
+    source: &'a Source,
+    apply: bool,
+    report: Report,
+    synthetic: i32,
+    groups: Option<HashSet<String>>,
+    roots: Vec<(i32, String)>,
+    tag_ids: HashMap<i32, i32>,
+    profile_ids: HashMap<i32, i32>,
+}
+
+impl SonarrRun<'_> {
+    fn path(&self, path: &str) -> String {
+        local_path(
+            self.source.remote_path.as_deref(),
+            self.source.local_path.as_deref(),
+            path,
+        )
+    }
+
+    fn wants(&self, group: &str) -> bool {
+        self.groups
+            .as_ref()
+            .is_none_or(|groups| groups.contains(group))
+    }
+
+    fn placeholder(&mut self) -> i32 {
+        self.synthetic -= 1;
+        self.synthetic
+    }
+
+    async fn mapped(&self, resource: &str, id: i32) -> Result<Option<i32>, Problem> {
+        store::map_get(&self.state.db, self.source.id, resource, id)
+            .await
+            .map_err(failed)
+    }
+
+    async fn remember(&self, resource: &str, id: i32, local: i32) -> Result<(), Problem> {
+        if !self.apply {
+            return Ok(());
+        }
+        store::map_put(&self.state.db, self.source.id, resource, id, local)
+            .await
+            .map_err(failed)
+    }
+
+    fn renamed_name(&self, name: &str) -> String {
+        format!("{name} ({})", self.source.name)
+    }
+
+    fn local_tags(&self, remote: &[i32]) -> Vec<i32> {
+        let mut tags: Vec<i32> = remote
+            .iter()
+            .filter_map(|id| self.tag_ids.get(id).copied())
+            .collect();
+        tags.sort_unstable();
+        tags
+    }
+
+    async fn root_folders(
+        &mut self,
+        remote: &[arr_compat::sonarr::dto::RootFolderResource],
+    ) -> Result<(), Problem> {
+        let db = &self.state.db;
+        self.roots = root_folders::list(db)
+            .await
+            .map_err(failed)?
+            .into_iter()
+            .map(|row| (row.id, trim_separators(&row.path).to_owned()))
+            .collect();
+        for folder in remote {
+            let path = self.path(&folder.path);
+            let key = trim_separators(&path).to_owned();
+            let mapped = self.mapped(store::ROOT_FOLDER, folder.id).await?;
+            if mapped.is_some_and(|id| self.roots.iter().any(|(known, _)| *known == id)) {
+                self.report.root_folders.matched += 1;
+                continue;
+            }
+            if let Some(id) = self
+                .roots
+                .iter()
+                .find(|(_, p)| *p == key)
+                .map(|(id, _)| *id)
+            {
+                self.report.root_folders.matched += 1;
+                self.remember(store::ROOT_FOLDER, folder.id, id).await?;
+                continue;
+            }
+            let id = if self.apply {
+                root_folders::create(&self.state.db, path)
+                    .await
+                    .map_err(failed)?
+                    .id
+            } else {
+                self.placeholder()
+            };
+            self.roots.push((id, key));
+            self.report.root_folders.created += 1;
+            self.remember(store::ROOT_FOLDER, folder.id, id).await?;
+        }
+        Ok(())
+    }
+
+    async fn tags(
+        &mut self,
+        remote: &[arr_compat::sonarr::dto::TagResource],
+    ) -> Result<(), Problem> {
+        let mut known: Vec<(i32, String)> = tags::list(&self.state.db)
+            .await
+            .map_err(failed)?
+            .into_iter()
+            .map(|row| (row.id, row.label))
+            .collect();
+        for tag in remote {
+            let Ok(label) = crate::tags::validate_label(&tag.label) else {
+                self.report.tags.skipped += 1;
+                self.report.notes.push(format!(
+                    "Tag \"{}\" has a label Unseenarr does not accept.",
+                    tag.label
+                ));
+                continue;
+            };
+            let mapped = self.mapped(store::TAG, tag.id).await?;
+            if let Some(id) = mapped.filter(|id| known.iter().any(|(k, _)| k == id)) {
+                self.tag_ids.insert(tag.id, id);
+                self.report.tags.matched += 1;
+                continue;
+            }
+            if let Some(id) = known.iter().find(|(_, l)| *l == label).map(|(id, _)| *id) {
+                self.tag_ids.insert(tag.id, id);
+                self.report.tags.matched += 1;
+                self.remember(store::TAG, tag.id, id).await?;
+                continue;
+            }
+            let id = if self.apply {
+                match tags::create(&self.state.db, label.clone()).await {
+                    Ok(row) => row.id,
+                    Err(tags::TagError::Db(error)) => return Err(failed(error)),
+                    Err(_) => {
+                        self.report.tags.skipped += 1;
+                        self.report.notes.push(format!(
+                            "Tag \"{}\" has a label Unseenarr does not accept.",
+                            tag.label
+                        ));
+                        continue;
+                    }
+                }
+            } else {
+                self.placeholder()
+            };
+            known.push((id, label));
+            self.tag_ids.insert(tag.id, id);
+            self.report.tags.created += 1;
+            self.remember(store::TAG, tag.id, id).await?;
+        }
+        Ok(())
+    }
+
+    async fn quality_profiles(
+        &mut self,
+        remote: &[arr_compat::sonarr::dto::QualityProfileResource],
+    ) -> Result<(), Problem> {
+        if self.source.target_quality_profile_id.is_some() {
+            if !remote.is_empty() {
+                self.report.quality_profiles.skipped += count(remote.len());
+                self.report.notes.push(
+                    "Quality profiles are not imported: every show gets the target profile."
+                        .to_owned(),
+                );
+            }
+            return Ok(());
+        }
+        if remote
+            .iter()
+            .any(|profile| profile.format_items.iter().any(|item| item.score != 0))
+        {
+            self.report.notes.push(
+                "Custom format scores are not imported from Sonarr; quality profiles carry no format scores."
+                    .to_owned(),
+            );
+        }
+        let mut known: Vec<Known> = Vec::new();
+        for row in profiles::list_for_kind(&self.state.db, profiles::SHOW)
+            .await
+            .map_err(failed)?
+        {
+            let scores = profiles::format_scores(&self.state.db, row.id)
+                .await
+                .map_err(failed)?
+                .into_iter()
+                .map(|entry| (entry.custom_format_id, entry.score))
+                .collect();
+            known.push(Known {
+                id: row.id,
+                name: row.name,
+                signature: ProfileRules {
+                    items: &row.items,
+                    cutoff: row.cutoff_quality_id,
+                    language: &row.language,
+                    upgrade_allowed: row.upgrade_allowed,
+                    min_format_score: row.min_format_score,
+                    cutoff_format_score: row.cutoff_format_score,
+                    min_upgrade_format_score: row.min_upgrade_format_score,
+                    scores,
+                }
+                .signature(),
+            });
+        }
+        for item in remote {
+            let mapped = self.mapped(store::QUALITY_PROFILE, item.id).await?;
+            if let Some(id) = mapped.filter(|id| known.iter().any(|k| k.id == *id)) {
+                self.profile_ids.insert(item.id, id);
+                self.report.quality_profiles.matched += 1;
+                continue;
+            }
+            let Some(cutoff) = sonarr_map::profile_cutoff(item) else {
+                self.report.quality_profiles.skipped += 1;
+                self.report.notes.push(format!(
+                    "Quality profile \"{}\" has a cutoff quality Unseenarr does not know; skipped.",
+                    item.name
+                ));
+                continue;
+            };
+            let items = sonarr_map::profile_items(item);
+            let language = profile::LANGUAGE_ANY.to_owned();
+            let min_upgrade = item.min_upgrade_format_score.max(1);
+            let rules = profile::Profile {
+                name: item.name.clone(),
+                items: items.clone(),
+                cutoff_quality_id: cutoff,
+                language: language.clone(),
+                min_format_score: item.min_format_score,
+                cutoff_format_score: item.cutoff_format_score,
+                min_upgrade_format_score: min_upgrade,
+            };
+            if let Err((field, message)) = profile::validate(&rules) {
+                self.report.quality_profiles.skipped += 1;
+                self.report.notes.push(format!(
+                    "Quality profile \"{}\" is invalid ({field} {message}); skipped.",
+                    item.name
+                ));
+                continue;
+            }
+            let items_value = serde_json::to_value(&items).map_err(failed)?;
+            let signature = ProfileRules {
+                items: &items_value,
+                cutoff,
+                language: &language,
+                upgrade_allowed: item.upgrade_allowed,
+                min_format_score: item.min_format_score,
+                cutoff_format_score: item.cutoff_format_score,
+                min_upgrade_format_score: min_upgrade,
+                scores: Vec::new(),
+            }
+            .signature();
+            let alt = self.renamed_name(&item.name);
+            match pick(&known, &item.name, &alt, &signature) {
+                Pick::Matched(id) => {
+                    self.profile_ids.insert(item.id, id);
+                    self.report.quality_profiles.matched += 1;
+                    self.remember(store::QUALITY_PROFILE, item.id, id).await?;
+                }
+                Pick::Skip => {
+                    self.report.quality_profiles.skipped += 1;
+                    self.report.notes.push(format!(
+                        "Quality profile \"{}\" differs from the stored one and \"{alt}\" is taken too; skipped.",
+                        item.name
+                    ));
+                }
+                Pick::Create { name, renamed } => {
+                    if renamed {
+                        self.report.notes.push(format!(
+                            "Quality profile \"{}\" differs from the stored one; imported as \"{name}\".",
+                            item.name
+                        ));
+                    }
+                    let id = if self.apply {
+                        profiles::create(
+                            &self.state.db,
+                            profiles::Values {
+                                name: name.clone(),
+                                media_kind: profiles::SHOW.to_owned(),
+                                upgrade_allowed: item.upgrade_allowed,
+                                cutoff_quality_id: cutoff,
+                                items: items_value.clone(),
+                                language,
+                                min_format_score: item.min_format_score,
+                                cutoff_format_score: item.cutoff_format_score,
+                                min_upgrade_format_score: min_upgrade,
+                                protocol_preference: None,
+                                format_scores: Vec::new(),
+                            },
+                        )
+                        .await
+                        .map_err(failed)?
+                        .id
+                    } else {
+                        self.placeholder()
+                    };
+                    known.push(Known {
+                        id,
+                        name,
+                        signature,
+                    });
+                    self.profile_ids.insert(item.id, id);
+                    self.report.quality_profiles.created += 1;
+                    self.remember(store::QUALITY_PROFILE, item.id, id).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn skip_series(&mut self, series: &SeriesResource, why: &str) {
+        self.report.series.skipped += 1;
+        self.report
+            .notes
+            .push(format!("Show \"{}\" skipped: {why}.", series.title));
+    }
+
+    /// The files of a series' episodes, deduplicated by source file id, as
+    /// `(source file id, file to store)` pairs.
+    fn episode_files(
+        &mut self,
+        series: &SeriesResource,
+        episodes: &[arr_compat::sonarr::dto::EpisodeResource],
+        folder: &str,
+    ) -> Vec<(i32, shows::AdoptedEpisodeFile)> {
+        let mut files: Vec<(i32, shows::AdoptedEpisodeFile)> = Vec::new();
+        for episode in episodes {
+            let Some(file) = &episode.episode_file else {
+                continue;
+            };
+            let key = (episode.season_number, episode.episode_number);
+            if let Some((_, known)) = files.iter_mut().find(|(id, _)| *id == file.id) {
+                if !known.episodes.contains(&key) {
+                    known.episodes.push(key);
+                }
+                continue;
+            }
+            files.push((file.id, self.adopted_file(series, file, folder)));
+            files.last_mut().unwrap().1.episodes.push(key);
+        }
+        files
+    }
+
+    fn adopted_file(
+        &mut self,
+        series: &SeriesResource,
+        file: &EpisodeFileResource,
+        folder: &str,
+    ) -> shows::AdoptedEpisodeFile {
+        let relative_path = match non_empty(&file.relative_path) {
+            Some(relative) => relative.replace('\\', "/"),
+            None => {
+                let mapped = self.path(&file.path);
+                match relative_to(folder, &mapped) {
+                    Some(relative) => relative,
+                    None => {
+                        if !mapped.is_empty() {
+                            self.report.notes.push(format!(
+                                "Show \"{}\": the file stays at {mapped}, outside the show folder.",
+                                series.title
+                            ));
+                        }
+                        mapped
+                    }
+                }
+            }
+        };
+        shows::AdoptedEpisodeFile {
+            relative_path,
+            size: file.size,
+            quality_id: sonarr_map::episode_quality_id(file),
+            release_group: non_empty(&file.release_group),
+            scene_name: non_empty(&file.scene_name),
+            languages: file
+                .languages
+                .iter()
+                .filter_map(sonarr_map::language_code)
+                .collect(),
+            episodes: Vec::new(),
+        }
+    }
+
+    /// Records the local id of each stored episode file in the import map.
+    async fn remember_episode_files(
+        &self,
+        show_id: i32,
+        files: &[(i32, shows::AdoptedEpisodeFile)],
+    ) -> Result<(), Problem> {
+        if !self.apply {
+            return Ok(());
+        }
+        let stored = shows::files_of(&self.state.db, show_id)
+            .await
+            .map_err(failed)?;
+        for (source_id, file) in files {
+            if let Some(row) = stored
+                .iter()
+                .find(|row| row.relative_path == file.relative_path)
+            {
+                self.remember(store::EPISODE_FILE, *source_id, row.id)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Sets the stored episodes' monitored flags to the source's.
+    async fn fix_episode_monitored(
+        &self,
+        show_id: i32,
+        episodes: &[arr_compat::sonarr::dto::EpisodeResource],
+    ) -> Result<(), Problem> {
+        if !self.apply {
+            return Ok(());
+        }
+        let stored = shows::episodes_of(&self.state.db, show_id)
+            .await
+            .map_err(failed)?;
+        let mut on: Vec<i32> = Vec::new();
+        let mut off: Vec<i32> = Vec::new();
+        for episode in episodes {
+            if let Some(row) = stored.iter().find(|row| {
+                row.season_number == episode.season_number
+                    && row.episode_number == episode.episode_number
+            }) && row.monitored != episode.monitored
+            {
+                if episode.monitored {
+                    on.push(row.id);
+                } else {
+                    off.push(row.id);
+                }
+            }
+        }
+        shows::set_episodes_monitored(&self.state.db, &on, true)
+            .await
+            .map_err(failed)?;
+        shows::set_episodes_monitored(&self.state.db, &off, false)
+            .await
+            .map_err(failed)?;
+        Ok(())
+    }
+
+    async fn series(
+        &mut self,
+        client: &SonarrClient,
+        remote: &[SeriesResource],
+    ) -> Result<(), Problem> {
+        for series in remote {
+            let episodes = client.episodes(series.id).await.map_err(sonarr_failed)?;
+            self.import_series(series, &episodes).await?;
+        }
+        Ok(())
+    }
+
+    async fn import_series(
+        &mut self,
+        series: &SeriesResource,
+        episodes: &[arr_compat::sonarr::dto::EpisodeResource],
+    ) -> Result<(), Problem> {
+        let profile_id = match self.source.target_quality_profile_id {
+            Some(id) => Some(id),
+            None => self.profile_ids.get(&series.quality_profile_id).copied(),
+        };
+        let Some(profile_id) = profile_id else {
+            self.skip_series(series, "its quality profile was not imported");
+            return Ok(());
+        };
+        let incoming_tags = self.local_tags(&series.tags);
+        let tvdb = (series.tvdb_id != 0).then_some(series.tvdb_id);
+        let existing = if series.tmdb_id != 0 {
+            shows::find_by_tmdb_id(&self.state.db, series.tmdb_id)
+                .await
+                .map_err(failed)?
+        } else {
+            None
+        };
+        let existing = match existing {
+            Some(found) => Some(found),
+            None => match tvdb {
+                Some(id) => shows::find_by_tvdb_id(&self.state.db, id)
+                    .await
+                    .map_err(failed)?,
+                None => None,
+            },
+        };
+        match existing {
+            Some(model) => {
+                self.report.series.matched += 1;
+                if self.mapped(store::SHOW, series.id).await?.is_some() {
+                    return Ok(());
+                }
+                if !series.title.trim().is_empty() {
+                    self.report.merged_shows.push(series.title.clone());
+                }
+                if self.apply {
+                    self.merge_show(series, episodes, &model, profile_id, &incoming_tags)
+                        .await?;
+                    self.remember(store::SHOW, series.id, model.id).await?;
+                }
+            }
+            None => {
+                let excluded = db::import_exclusions::is_show_excluded(
+                    &self.state.db,
+                    (series.tmdb_id != 0).then_some(series.tmdb_id),
+                    tvdb,
+                )
+                .await
+                .map_err(failed)?;
+                if excluded {
+                    self.skip_series(series, "it is on the import exclusion list");
+                    return Ok(());
+                }
+                self.create_show(series, episodes, profile_id, &incoming_tags)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The seasons and episodes a created show starts with: the source's
+    /// seasons (including empty ones) with their episodes.
+    fn season_metadata(
+        series: &SeriesResource,
+        episodes: &[arr_compat::sonarr::dto::EpisodeResource],
+    ) -> Vec<shows::SeasonMetadata> {
+        let mut numbers: Vec<i32> = series
+            .seasons
+            .iter()
+            .map(|season| season.season_number)
+            .collect();
+        for episode in episodes {
+            if !numbers.contains(&episode.season_number) {
+                numbers.push(episode.season_number);
+            }
+        }
+        numbers.sort_unstable();
+        numbers.dedup();
+        numbers
+            .into_iter()
+            .map(|number| {
+                let mut season_episodes: Vec<shows::EpisodeMetadata> = episodes
+                    .iter()
+                    .filter(|episode| episode.season_number == number)
+                    .map(|episode| shows::EpisodeMetadata {
+                        tmdb_id: 0,
+                        tvdb_id: (episode.tvdb_id != 0).then_some(episode.tvdb_id),
+                        episode_number: episode.episode_number,
+                        absolute_number: episode.absolute_episode_number.filter(|n| *n > 0),
+                        title: episode.title.clone(),
+                        overview: non_empty(&episode.overview),
+                        air_date: episode.air_date.clone().and_then(|date| non_empty(&date)),
+                        air_date_utc: episode
+                            .air_date_utc
+                            .as_ref()
+                            .map(|stamp| stamp.0.clone())
+                            .and_then(|utc| non_empty(&utc))
+                            .filter(|utc| !utc.starts_with("0001-")),
+                        runtime: (episode.runtime > 0).then_some(episode.runtime),
+                    })
+                    .collect();
+                season_episodes.sort_by_key(|episode| episode.episode_number);
+                season_episodes.dedup_by_key(|episode| episode.episode_number);
+                shows::SeasonMetadata {
+                    season_number: number,
+                    episodes: season_episodes,
+                }
+            })
+            .collect()
+    }
+
+    async fn create_show(
+        &mut self,
+        series: &SeriesResource,
+        episodes: &[arr_compat::sonarr::dto::EpisodeResource],
+        profile_id: i32,
+        tag_ids: &[i32],
+    ) -> Result<(), Problem> {
+        let root_path = non_empty(&series.root_folder_path).unwrap_or_else(|| {
+            let path = trim_separators(&series.path);
+            path.rsplit_once(['/', '\\'])
+                .map(|(parent, _)| parent.to_owned())
+                .unwrap_or_default()
+        });
+        let root = self.path(&root_path);
+        let Some(root_id) = self
+            .roots
+            .iter()
+            .find(|(_, path)| *path == trim_separators(&root))
+            .map(|(id, _)| *id)
+        else {
+            self.skip_series(series, "its root folder was not imported");
+            return Ok(());
+        };
+        let folder_name = non_empty(&series.folder)
+            .map(|name| last_segment(&name))
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| last_segment(&series.path));
+        if folder_name.is_empty() {
+            self.skip_series(series, "it has no folder name");
+            return Ok(());
+        }
+        let Some(year) = series_year(series) else {
+            self.skip_series(series, "it has no year");
+            return Ok(());
+        };
+        if !self.apply {
+            self.report.series.created += 1;
+            return Ok(());
+        }
+        let root_stored = self
+            .roots
+            .iter()
+            .find(|(id, _)| *id == root_id)
+            .map(|(_, path)| path.clone())
+            .unwrap_or_default();
+        let folder = format!("{root_stored}/{folder_name}");
+        let files = self.episode_files(series, episodes, &folder);
+        let stored_files: Vec<shows::AdoptedEpisodeFile> =
+            files.iter().map(|(_, file)| file.clone()).collect();
+        let flags: Vec<(i32, bool)> = if series.seasons.is_empty() {
+            let mut derived: Vec<(i32, bool)> = Vec::new();
+            for episode in episodes {
+                match derived
+                    .iter_mut()
+                    .find(|(number, _)| *number == episode.season_number)
+                {
+                    Some((_, monitored)) => *monitored = *monitored || episode.monitored,
+                    None => derived.push((episode.season_number, episode.monitored)),
+                }
+            }
+            derived
+        } else {
+            series
+                .seasons
+                .iter()
+                .map(|season| (season.season_number, season.monitored))
+                .collect()
+        };
+        let new_show = shows::NewShow {
+            metadata: shows::Metadata {
+                tmdb_id: series.tmdb_id,
+                tvdb_id: (series.tvdb_id != 0).then_some(series.tvdb_id),
+                imdb_id: non_empty(&series.imdb_id),
+                title: series.title.clone(),
+                original_title: non_empty(&series.original_title),
+                sort_title: unseenarr_core::naming::sort_title(&series.title),
+                year,
+                overview: non_empty(&series.overview),
+                runtime: (series.runtime > 0).then_some(series.runtime),
+                status: series_status_wire(series.status).to_owned(),
+                network: non_empty(&series.network),
+                poster_path: series_poster(series),
+                seasons: Self::season_metadata(series, episodes),
+            },
+            metadata_provider: if series.tmdb_id != 0 { "tmdb" } else { "tvdb" }.to_owned(),
+            root_folder_id: root_id,
+            folder_name: folder_name.clone(),
+            season_folder: series.season_folder,
+            monitored: series.monitored,
+            monitor_new_items: match series.monitor_new_items {
+                arr_compat::sonarr::dto::NewItemMonitorTypes::All => "all",
+                arr_compat::sonarr::dto::NewItemMonitorTypes::None => "none",
+            }
+            .to_owned(),
+            monitor_option: "none".to_owned(),
+            quality_profile_ids: vec![profile_id],
+            tag_ids: tag_ids.to_vec(),
+        };
+        match shows::create_with_episode_files_and_flags(
+            &self.state.db,
+            new_show,
+            &flags,
+            &stored_files,
+        )
+        .await
+        {
+            Ok(show) => {
+                self.report.series.created += 1;
+                self.remember(store::SHOW, series.id, show.id).await?;
+                self.remember_episode_files(show.id, &files).await?;
+                self.fix_episode_monitored(show.id, episodes).await?;
+            }
+            Err(shows::ShowError::Excluded) => {
+                self.skip_series(series, "it is on the import exclusion list");
+            }
+            Err(shows::ShowError::TmdbTaken | shows::ShowError::TvdbTaken) => {
+                self.skip_series(series, "it is already in the library");
+            }
+            Err(error) => return Err(failed(error)),
+        }
+        Ok(())
+    }
+
+    /// Merges a show the library has into the source's view of it. The first
+    /// source keeps monitoring, root folder and folder name.
+    async fn merge_show(
+        &mut self,
+        series: &SeriesResource,
+        episodes: &[arr_compat::sonarr::dto::EpisodeResource],
+        model: &db::entities::shows::Model,
+        profile_id: i32,
+        incoming_tags: &[i32],
+    ) -> Result<(), Problem> {
+        let db = &self.state.db;
+        let id = model.id;
+        let links = shows::profiles_of(db, id).await.map_err(failed)?;
+        if !links
+            .iter()
+            .any(|link| link.quality_profile_id == profile_id)
+        {
+            shows::add_profile(db, id, profile_id)
+                .await
+                .map_err(failed)?;
+        }
+        let root = self
+            .roots
+            .iter()
+            .find(|(root_id, _)| *root_id == model.root_folder_id)
+            .map(|(_, path)| path.clone())
+            .unwrap_or_default();
+        let folder = format!("{root}/{}", model.folder_name);
+        let files = self.episode_files(series, episodes, &folder);
+        let stored_files: Vec<shows::AdoptedEpisodeFile> =
+            files.iter().map(|(_, file)| file.clone()).collect();
+        if !stored_files.is_empty() {
+            shows::adopt_episode_files(db, id, &stored_files)
+                .await
+                .map_err(failed)?;
+            self.remember_episode_files(id, &files).await?;
+        }
+        let existing_tags = shows::tag_ids_of(db, id).await.map_err(failed)?;
+        let tags = tag_union(&existing_tags, incoming_tags);
+        if tags != existing_tags {
+            shows::update(
+                db,
+                id,
+                shows::Patch {
+                    tags: Some(tags),
+                    ..shows::Patch::default()
+                },
+            )
+            .await
+            .map_err(failed)?;
+        }
+        Ok(())
+    }
+
+    async fn indexers(
+        &mut self,
+        remote: &[arr_compat::sonarr::dto::IndexerResource],
+    ) -> Result<(), Problem> {
+        let mut known: Vec<(i32, String)> = indexers::list(&self.state.db)
+            .await
+            .map_err(failed)?
+            .into_iter()
+            .map(|row| (row.model.id, row.model.name))
+            .collect();
+        let mut arrived = false;
+        for item in remote {
+            let url = sonarr_field_text(&item.fields, "baseUrl");
+            let (true, Some(url)) = (item.implementation.eq_ignore_ascii_case("torznab"), url)
+            else {
+                self.report.indexers.skipped += 1;
+                continue;
+            };
+            let mapped = self.mapped(store::INDEXER, item.id).await?;
+            if mapped.is_some_and(|id| known.iter().any(|(k, _)| *k == id)) {
+                self.report.indexers.matched += 1;
+                continue;
+            }
+            if let Some(id) = known
+                .iter()
+                .find(|(_, n)| *n == item.name)
+                .map(|(id, _)| *id)
+            {
+                self.report.indexers.matched += 1;
+                self.remember(store::INDEXER, item.id, id).await?;
+                continue;
+            }
+            let mut tv_categories = field_ints(&item.fields, "tvCategories");
+            if tv_categories.is_empty() {
+                tv_categories = field_ints(&item.fields, "categories");
+            }
+            let id = if self.apply {
+                indexers::create(
+                    &self.state.db,
+                    indexers::Values {
+                        name: item.name.clone(),
+                        kind: "torznab".to_owned(),
+                        url,
+                        api_key: String::new(),
+                        categories: json!([]),
+                        tv_categories: json!(tv_categories),
+                        priority: item.priority.clamp(1, 50),
+                        use_proxy: false,
+                        enabled: false,
+                        tags: self.local_tags(&item.tags),
+                    },
+                )
+                .await
+                .map_err(failed)?
+                .model
+                .id
+            } else {
+                self.placeholder()
+            };
+            known.push((id, item.name.clone()));
+            arrived = true;
+            self.report.indexers.created += 1;
+            self.remember(store::INDEXER, item.id, id).await?;
+        }
+        if arrived {
+            self.report.notes.push(
+                "Indexers arrive disabled without an API key: enter the keys, then enable them."
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
+    async fn download_clients(
+        &mut self,
+        remote: &[arr_compat::sonarr::dto::DownloadClientResource],
+    ) -> Result<(), Problem> {
+        let mut known: Vec<(i32, String)> = download_clients::list(&self.state.db)
+            .await
+            .map_err(failed)?
+            .into_iter()
+            .map(|row| (row.model.id, row.model.name))
+            .collect();
+        let mut arrived = false;
+        for item in remote {
+            let host = sonarr_field_text(&item.fields, "host");
+            let (true, Some(host)) = (
+                item.implementation.eq_ignore_ascii_case("qbittorrent"),
+                host,
+            ) else {
+                self.report.download_clients.skipped += 1;
+                continue;
+            };
+            let mapped = self.mapped(store::DOWNLOAD_CLIENT, item.id).await?;
+            if mapped.is_some_and(|id| known.iter().any(|(k, _)| *k == id)) {
+                self.report.download_clients.matched += 1;
+                continue;
+            }
+            if let Some(id) = known
+                .iter()
+                .find(|(_, n)| *n == item.name)
+                .map(|(id, _)| *id)
+            {
+                self.report.download_clients.matched += 1;
+                self.remember(store::DOWNLOAD_CLIENT, item.id, id).await?;
+                continue;
+            }
+            let scheme = if matches!(
+                item.fields
+                    .iter()
+                    .find(|field| field.name == "useSsl")
+                    .and_then(|field| field.value.as_ref()),
+                Some(Value::Bool(true))
+            ) {
+                "https"
+            } else {
+                "http"
+            };
+            let port = sonarr_field_text(&item.fields, "port")
+                .map(|port| format!(":{port}"))
+                .unwrap_or_default();
+            let base = sonarr_field_text(&item.fields, "urlBase")
+                .map(|base| format!("/{}", base.trim_matches('/')))
+                .filter(|base| base != "/")
+                .unwrap_or_default();
+            let category = sonarr_field_text(&item.fields, "tvCategory")
+                .or_else(|| sonarr_field_text(&item.fields, "movieCategory"))
+                .unwrap_or_default();
+            let url = format!("{scheme}://{host}{port}{base}");
+            let id = if self.apply {
+                download_clients::create(
+                    &self.state.db,
+                    download_clients::Values {
+                        name: item.name.clone(),
+                        kind: "qbittorrent".to_owned(),
+                        url,
+                        username: sonarr_field_text(&item.fields, "username"),
+                        password: None,
+                        api_key: None,
+                        category,
+                        remote_path: None,
+                        local_path: None,
+                        enabled: false,
+                        remove_completed: false,
+                        priority: item.priority.clamp(1, 50),
+                        tags: self.local_tags(&item.tags),
+                    },
+                )
+                .await
+                .map_err(failed)?
+                .model
+                .id
+            } else {
+                self.placeholder()
+            };
+            known.push((id, item.name.clone()));
+            arrived = true;
+            self.report.download_clients.created += 1;
+            self.remember(store::DOWNLOAD_CLIENT, item.id, id).await?;
+        }
+        if arrived {
+            self.report.notes.push(
+                "Download clients arrive disabled without a password: enter it, then enable them."
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+}
+
 fn count(len: usize) -> u32 {
     u32::try_from(len).unwrap_or(u32::MAX)
 }
@@ -1358,6 +2362,18 @@ fn metadata(movie: &MovieResource) -> Metadata {
     }
 }
 
+/// The resource groups a Sonarr source can be told to import, in report
+/// order. Sonarr has no collections and its custom formats and quality
+/// sizes are not imported (issue #97 scope).
+const SONARR_GROUPS: [&str; 6] = [
+    "rootFolders",
+    "qualityProfiles",
+    "tags",
+    "series",
+    "indexers",
+    "downloadClients",
+];
+
 /// The resource groups a source can be told to import, in report order.
 const GROUPS: [&str; 8] = [
     "rootFolders",
@@ -1385,7 +2401,56 @@ pub async fn import(state: &AppState, source: &Source, apply: bool) -> Result<Re
     if source.kind == "prowlarr" {
         return import_prowlarr(state, source, apply).await;
     }
+    if source.kind == "sonarr" {
+        return import_sonarr(state, source, apply).await;
+    }
     import_radarr(state, source, apply).await
+}
+
+async fn import_sonarr(state: &AppState, source: &Source, apply: bool) -> Result<Report, Problem> {
+    let key = db::secret::decrypt(&state.secrets, &source.api_key).map_err(failed)?;
+    let client = SonarrClient::new(state.http.clone(), &source.url, key.expose());
+    let mut run = SonarrRun {
+        state,
+        source,
+        apply,
+        report: Report::default(),
+        synthetic: 0,
+        groups: groups_of(source),
+        roots: Vec::new(),
+        tag_ids: HashMap::new(),
+        profile_ids: HashMap::new(),
+    };
+    if run.wants("rootFolders") {
+        let remote = client.root_folders().await.map_err(sonarr_failed)?;
+        run.root_folders(&remote).await?;
+    }
+    if run.wants("tags") {
+        let remote = client.tags().await.map_err(sonarr_failed)?;
+        run.tags(&remote).await?;
+    }
+    if run.wants("qualityProfiles") {
+        let remote = client.quality_profiles().await.map_err(sonarr_failed)?;
+        run.quality_profiles(&remote).await?;
+    }
+    if run.wants("series") {
+        let remote = client.series().await.map_err(sonarr_failed)?;
+        run.series(&client, &remote).await?;
+    }
+    if run.wants("indexers") {
+        let remote = client.indexers().await.map_err(sonarr_failed)?;
+        run.indexers(&remote).await?;
+    }
+    if run.wants("downloadClients") {
+        let remote = client.download_clients().await.map_err(sonarr_failed)?;
+        run.download_clients(&remote).await?;
+    }
+    if apply {
+        store::mark_imported(&state.db, source.id)
+            .await
+            .map_err(failed)?;
+    }
+    Ok(run.report)
 }
 
 async fn import_prowlarr(
@@ -1514,6 +2579,7 @@ pub struct ImportSource {
 impl From<Source> for ImportSource {
     fn from(row: Source) -> Self {
         let prowlarr = row.kind == "prowlarr";
+        let sonarr = row.kind == "sonarr";
         Self {
             id: row.id,
             kind: row.kind,
@@ -1528,7 +2594,13 @@ impl From<Source> for ImportSource {
                 .as_deref()
                 .and_then(|text| serde_json::from_str(text).ok())
                 .unwrap_or_else(|| {
-                    let all: &[&str] = if prowlarr { &PROWLARR_GROUPS } else { &GROUPS };
+                    let all: &[&str] = if prowlarr {
+                        &PROWLARR_GROUPS
+                    } else if sonarr {
+                        &SONARR_GROUPS
+                    } else {
+                        &GROUPS
+                    };
                     all.iter().map(|group| (*group).to_owned()).collect()
                 }),
             import_quality_definitions: row.import_quality_definitions,
@@ -1542,7 +2614,7 @@ impl From<Source> for ImportSource {
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct NewSource {
-    /// The kind of source: `radarr` or `prowlarr`.
+    /// The kind of source: `radarr`, `prowlarr` or `sonarr`.
     kind: String,
     name: String,
     /// Base URL of the source, such as `http://radarr:7878`.
@@ -1567,11 +2639,29 @@ pub struct NewSource {
 
 /// Checks a request before it reaches the database.
 fn validate(body: &NewSource) -> Result<(), Problem> {
-    if body.kind != "radarr" && body.kind != "prowlarr" {
+    if body.kind != "radarr" && body.kind != "prowlarr" && body.kind != "sonarr" {
         return Err(Problem::validation(
             "kind",
-            "must be `radarr` or `prowlarr`",
+            "must be `radarr`, `prowlarr` or `sonarr`",
         ));
+    }
+    if body.kind == "sonarr" {
+        if body.import_quality_definitions {
+            return Err(Problem::validation(
+                "importQualityDefinitions",
+                "is only used by a Radarr source",
+            ));
+        }
+        if body
+            .resources
+            .iter()
+            .any(|group| !SONARR_GROUPS.contains(&group.as_str()))
+        {
+            return Err(Problem::validation(
+                "resources",
+                "a Sonarr source only imports root folders, quality profiles, tags, series, indexers and download clients",
+            ));
+        }
     }
     if body.kind == "prowlarr" {
         if body.target_quality_profile_id.is_some() {
@@ -1621,15 +2711,36 @@ fn validate(body: &NewSource) -> Result<(), Problem> {
             "and localPath must be given together",
         ));
     }
-    if let Some(unknown) = body
-        .resources
-        .iter()
-        .find(|group| !GROUPS.contains(&group.as_str()))
-    {
-        return Err(Problem::validation(
-            "resources",
-            &format!("`{unknown}` is not an import resource"),
-        ));
+    if body.kind == "radarr" {
+        if let Some(unknown) = body
+            .resources
+            .iter()
+            .find(|group| !GROUPS.contains(&group.as_str()))
+        {
+            return Err(Problem::validation(
+                "resources",
+                &format!("`{unknown}` is not an import resource"),
+            ));
+        }
+    }
+    if body.kind == "sonarr" && body.resources.iter().any(|group| group == "series") {
+        if !body.resources.iter().any(|group| group == "rootFolders") {
+            return Err(Problem::validation(
+                "resources",
+                "series require root folders",
+            ));
+        }
+        if body.target_quality_profile_id.is_none()
+            && !body
+                .resources
+                .iter()
+                .any(|group| group == "qualityProfiles")
+        {
+            return Err(Problem::validation(
+                "resources",
+                "series require quality profiles or a target quality profile",
+            ));
+        }
     }
     if body.resources.iter().any(|group| group == "movies") {
         if !body.resources.iter().any(|group| group == "rootFolders") {
@@ -1712,6 +2823,34 @@ pub async fn create_source(
     Json(body): Json<NewSource>,
 ) -> Result<(StatusCode, Json<ImportSource>), Problem> {
     validate(&body)?;
+    if let Some(target) = body.target_quality_profile_id
+        && body.kind != "prowlarr"
+    {
+        let wanted = if body.kind == "sonarr" {
+            profiles::SHOW
+        } else {
+            profiles::MOVIE
+        };
+        let profile = profiles::find(&state.db, target)
+            .await
+            .map_err(failed)?
+            .ok_or_else(|| {
+                Problem::validation(
+                    "targetQualityProfileId",
+                    "must be the id of a quality profile",
+                )
+            })?;
+        if profile.media_kind != wanted {
+            return Err(Problem::validation(
+                "targetQualityProfileId",
+                if wanted == profiles::SHOW {
+                    "must be the id of a show quality profile"
+                } else {
+                    "must be the id of a movie quality profile"
+                },
+            ));
+        }
+    }
     let values = store::Values {
         kind: body.kind,
         name: body.name.trim().to_owned(),
@@ -1745,6 +2884,9 @@ pub struct Connection {
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TestSource {
+    /// The kind of source: `radarr` (the default) or `sonarr`.
+    #[serde(default)]
+    pub kind: Option<String>,
     pub url: String,
     /// The source's API key. It is not stored.
     #[schema(format = Password)]
@@ -1775,14 +2917,31 @@ pub async fn test_source(
     if body.api_key.trim().is_empty() {
         return Err(Problem::validation("apiKey", "must not be blank"));
     }
-    let status = RadarrClient::new(state.http.clone(), body.url.trim(), body.api_key.trim())
-        .system_status()
-        .await
-        .map_err(radarr_failed)?;
+    let (app_name, instance_name, version) = match body.kind.as_deref() {
+        None | Some("radarr") => {
+            let status =
+                RadarrClient::new(state.http.clone(), body.url.trim(), body.api_key.trim())
+                    .system_status()
+                    .await
+                    .map_err(radarr_failed)?;
+            (status.app_name, status.instance_name, status.version)
+        }
+        Some("sonarr") => {
+            let status =
+                SonarrClient::new(state.http.clone(), body.url.trim(), body.api_key.trim())
+                    .system_status()
+                    .await
+                    .map_err(sonarr_failed)?;
+            (status.app_name, status.instance_name, status.version)
+        }
+        Some(_) => {
+            return Err(Problem::validation("kind", "must be `radarr` or `sonarr`"));
+        }
+    };
     Ok(Json(Connection {
-        app_name: status.app_name,
-        instance_name: status.instance_name,
-        version: status.version,
+        app_name,
+        instance_name,
+        version,
     }))
 }
 
@@ -1971,7 +3130,7 @@ mod tests {
     #[test]
     fn rejects_unknown_kind_and_blank_fields() {
         let mut b = body();
-        b.kind = "sonarr".to_owned();
+        b.kind = "lidarr".to_owned();
         assert_eq!(field(&b).as_deref(), Some("kind"));
         let mut b = body();
         b.name = "  ".to_owned();
@@ -1987,6 +3146,45 @@ mod tests {
         assert_eq!(prowlarr_kind("Torrent"), Some("torznab"));
         assert_eq!(prowlarr_kind("usenet"), Some("newznab"));
         assert_eq!(prowlarr_kind("other"), None);
+    }
+
+    fn sonarr_body() -> NewSource {
+        NewSource {
+            kind: "sonarr".to_owned(),
+            name: "Sonarr".to_owned(),
+            url: "http://sonarr:8989".to_owned(),
+            api_key: "key".to_owned(),
+            target_quality_profile_id: None,
+            remote_path: None,
+            local_path: None,
+            resources: Vec::new(),
+            import_quality_definitions: false,
+        }
+    }
+
+    #[test]
+    fn a_sonarr_source_imports_its_groups_only() {
+        assert!(validate(&sonarr_body()).is_ok());
+        let mut b = sonarr_body();
+        b.resources = vec!["series".to_owned(), "movies".to_owned()];
+        assert_eq!(field(&b).as_deref(), Some("resources"));
+        let mut b = sonarr_body();
+        b.import_quality_definitions = true;
+        assert_eq!(field(&b).as_deref(), Some("importQualityDefinitions"));
+    }
+
+    #[test]
+    fn sonarr_series_imports_require_their_dependencies() {
+        let mut b = sonarr_body();
+        b.resources = vec!["series".to_owned()];
+        assert_eq!(field(&b).as_deref(), Some("resources"));
+        b.resources = vec!["series".to_owned(), "rootFolders".to_owned()];
+        assert_eq!(field(&b).as_deref(), Some("resources"));
+        b.target_quality_profile_id = Some(1);
+        assert!(validate(&b).is_ok());
+        b.resources.push("qualityProfiles".to_owned());
+        b.target_quality_profile_id = None;
+        assert!(validate(&b).is_ok());
     }
 
     fn prowlarr_body() -> NewSource {

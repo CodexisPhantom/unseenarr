@@ -536,7 +536,11 @@ pub async fn adopt_episode_files(
     files: &[AdoptedEpisodeFile],
 ) -> Result<Vec<i32>, ShowError> {
     let txn = db.begin().await?;
-    if shows::Entity::find_by_id(show_id).one(&txn).await?.is_none() {
+    if shows::Entity::find_by_id(show_id)
+        .one(&txn)
+        .await?
+        .is_none()
+    {
         return Err(ShowError::NotFound);
     }
     let episode_ids: HashMap<(i32, i32), i32> = episodes::Entity::find()
@@ -544,12 +548,7 @@ pub async fn adopt_episode_files(
         .all(&txn)
         .await?
         .into_iter()
-        .map(|episode| {
-            (
-                (episode.season_number, episode.episode_number),
-                episode.id,
-            )
-        })
+        .map(|episode| ((episode.season_number, episode.episode_number), episode.id))
         .collect();
     let mut known: Vec<String> = episode_files::Entity::find()
         .filter(episode_files::Column::ShowId.eq(show_id))
