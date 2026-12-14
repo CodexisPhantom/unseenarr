@@ -1,5 +1,6 @@
 import type { components } from './api/schema.js';
 import type { DownloadProgressEvent } from './events.svelte.js';
+import type { Movie } from './library.js';
 import { formatBytes } from './root-folders.js';
 
 export type QueueItem = components['schemas']['QueueItem'];
@@ -112,6 +113,40 @@ const FAILURE_REASON_LABELS: Record<string, string> = {
 export function failureReasonLabel(reason: string | null | undefined): string | null {
 	if (!reason) return null;
 	return FAILURE_REASON_LABELS[reason] ?? FAILURE_REASON_LABELS.other;
+}
+
+/**
+ * True when the download can be matched to a different movie: a failed
+ * movie import. Show downloads have no movie to match to (the match
+ * endpoint only points movie downloads elsewhere), so they only get Retry.
+ */
+export function canMatchToMovie(item: QueueItem): boolean {
+	return item.state === 'importFailed' && item.movieId !== null;
+}
+
+/**
+ * Movies a failed download can be matched to: the ones matching the search
+ * text, without the movie it already points at (matching to the same movie
+ * is what Retry does). Order is kept; the library arrives by sort title.
+ */
+export function matchableMovies(
+	movies: readonly Movie[],
+	query: string,
+	currentMovieId: number | null
+): Movie[] {
+	const text = query.trim().toLowerCase();
+	return movies.filter((movie) => {
+		if (movie.id === currentMovieId) return false;
+		if (!text) return true;
+		return `${movie.title} ${movie.originalTitle ?? ''} ${movie.year}`
+			.toLowerCase()
+			.includes(text);
+	});
+}
+
+/** `Title (Year)` for a movie picker row. */
+export function movieOptionLabel(movie: Movie): string {
+	return `${movie.title} (${movie.year})`;
 }
 
 /** Active downloads belonging to a single movie. */

@@ -1,10 +1,14 @@
 import { describe, expect, it } from 'vitest';
+import type { Movie } from './library.js';
 import {
+	canMatchToMovie,
 	downloadBadgeLabel,
 	downloadsForMovie,
 	failureReasonLabel,
 	formatEta,
 	formatSpeed,
+	matchableMovies,
+	movieOptionLabel,
 	patchQueueProgress,
 	progressPercent,
 	stateBadgeVariant,
@@ -127,6 +131,19 @@ describe('queue helpers', () => {
 		expect(partial[0]?.state).toBe('downloading');
 	});
 
+	it('offers a match only for a failed movie import', () => {
+		expect(canMatchToMovie(sampleItem({ state: 'importFailed' }))).toBe(true);
+		// A show download has no movie to match to.
+		expect(
+			canMatchToMovie(
+				sampleItem({ state: 'importFailed', movieId: null, showId: 9, showTitle: 'A Show' })
+			)
+		).toBe(false);
+		expect(canMatchToMovie(sampleItem({ state: 'downloading' }))).toBe(false);
+		expect(canMatchToMovie(sampleItem({ state: 'importing' }))).toBe(false);
+		expect(canMatchToMovie(sampleItem({ state: 'completed' }))).toBe(false);
+	});
+
 	it('filters downloads for a movie and builds badge labels', () => {
 		const a = sampleItem({ id: 1, movieId: 42, progress: 0.64, state: 'downloading' });
 		const b = sampleItem({ id: 2, movieId: 99, state: 'importing' });
@@ -135,5 +152,57 @@ describe('queue helpers', () => {
 
 		expect(downloadBadgeLabel(a)).toBe('Downloading · 64%');
 		expect(downloadBadgeLabel(b)).toBe('Importing');
+	});
+});
+
+function sampleMovie(overrides: Partial<Movie> = {}): Movie {
+	return {
+		addedAt: '2026-01-01T00:00:00.000Z',
+		folderName: 'The Matrix (1999)',
+		id: 42,
+		minimumAvailability: 'released',
+		monitored: true,
+		profiles: [],
+		rootFolderId: 1,
+		sortTitle: 'matrix',
+		status: 'released',
+		tags: [],
+		title: 'The Matrix',
+		tmdbId: 603,
+		updatedAt: '2026-01-01T00:00:00.000Z',
+		year: 1999,
+		...overrides
+	};
+}
+
+describe('matchableMovies', () => {
+	const matrix = sampleMovie({ id: 42, title: 'The Matrix', year: 1999 });
+	const reloaded = sampleMovie({
+		id: 43,
+		title: 'The Matrix Reloaded',
+		year: 2003,
+		originalTitle: 'The Matrix Reloaded'
+	});
+	const other = sampleMovie({ id: 44, title: 'Spirited Away', year: 2001, sortTitle: 'spirited away' });
+	const movies = [matrix, reloaded, other];
+
+	it('lists every movie but the current one when nothing is searched', () => {
+		expect(matchableMovies(movies, '', 42)).toEqual([reloaded, other]);
+		expect(matchableMovies(movies, '  ', null)).toEqual(movies);
+	});
+
+	it('matches title, original title and year, case-insensitively', () => {
+		expect(matchableMovies(movies, 'matrix', null)).toEqual([matrix, reloaded]);
+		expect(matchableMovies(movies, 'MATRIX RELOADED', null)).toEqual([reloaded]);
+		expect(matchableMovies(movies, '2001', null)).toEqual([other]);
+		expect(matchableMovies(movies, 'spirited', 42)).toEqual([other]);
+	});
+
+	it('finds nothing for an unmatched search', () => {
+		expect(matchableMovies(movies, 'unknown', null)).toEqual([]);
+	});
+
+	it('labels a picker row with title and year', () => {
+		expect(movieOptionLabel(matrix)).toBe('The Matrix (1999)');
 	});
 });
