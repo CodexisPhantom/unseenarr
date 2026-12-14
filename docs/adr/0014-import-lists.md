@@ -186,8 +186,11 @@ One item's skip never blocks the others.
   scheduled sync runs as the system, like the monitored-collection
   refresh, and re-checks only that the stored pairs still exist and match
   their kind; running the task through the tasks API is that system run,
-  not a manual sync of one list. Role templates gain nothing: until a role
-  is granted `lists:*`, only the Owner manages lists.
+  not a manual sync of one list. The Member and Read-only role templates
+  remain unchanged. The Admin template pre-fills every permission in the
+  catalog, so it includes these permissions for roles created after they
+  join the catalog; existing roles are unchanged. Until another role is
+  actually granted `lists:*`, only the Owner manages lists.
 - Every add a sync makes writes the normal `movie.created` / `show.created`
   audit row with the import list id in its data, and publishes the usual
   changed events. List create, change, delete and sync write

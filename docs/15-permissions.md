@@ -95,8 +95,11 @@ Rules that come with them:
   at all, and gets 404 for it, as for a movie outside their scope.
   `lists:manage` follows the same all-targets rule; a caller without the
   route's permission in one target library gets 404.
-- No role template gains either permission. Existing roles and grants do
-  not change; the Owner holds both automatically once they exist.
+- The Member and Read-only templates do not gain either permission. The
+  Admin template pre-fills every permission in the catalog, so it includes
+  these permissions for roles created after they join the catalog; existing
+  roles and grants do not change. The Owner holds both automatically once
+  they exist.
 - Escalation follows the existing rules with no additions: an editor can
   only grant `lists:*` they hold for the target libraries.
 
