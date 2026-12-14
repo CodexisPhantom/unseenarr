@@ -1196,6 +1196,11 @@ async fn approval_fulfils_a_show_request_with_both_provider_ids() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(show["tvdbId"], 2001);
     assert_eq!(show["profiles"][0]["qualityProfileId"], lib.show_any);
+    // Fulfilment adds the show exactly as `POST /shows` does by default:
+    // the folder from the naming settings (the Sonarr default template is
+    // just the title) and episode files in season folders.
+    assert_eq!(show["folderName"], "Test Show");
+    assert_eq!(show["seasonFolder"], true);
 }
 
 #[tokio::test]

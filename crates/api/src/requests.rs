@@ -991,7 +991,18 @@ async fn add_show(
             return AddResult::Failed("could not fetch the show metadata".to_owned());
         }
     };
-    let folder_name = unseenarr_core::naming::movie_folder_name(&metadata.title, metadata.year);
+    // The show folder comes from the naming settings, as on `POST /shows`.
+    let series_facts = unseenarr_core::naming::SeriesFacts {
+        title: metadata.title.clone(),
+        imdb_id: metadata.imdb_id.clone(),
+        tvdb_id: metadata.tvdb_id.unwrap_or(0),
+        tmdb_id: metadata.tmdb_id,
+        year: metadata.year,
+    };
+    let folder_name = match crate::naming_settings::show_folder(state, &series_facts).await {
+        Ok(folder) => folder,
+        Err(problem) => return AddResult::Failed(problem_reason(&problem)),
+    };
     match db::shows::create(
         &state.db,
         db::shows::NewShow {
@@ -1004,6 +1015,8 @@ async fn add_show(
             .to_owned(),
             root_folder_id,
             folder_name,
+            // The `POST /shows` default: episode files sit in season folders.
+            season_folder: true,
             monitored: true,
             monitor_new_items: "all".to_owned(),
             monitor_option: "all".to_owned(),
