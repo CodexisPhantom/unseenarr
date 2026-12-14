@@ -35,6 +35,7 @@ This document explains the conventions. The compat APIs are in
 | Import exclusions | `/import-exclusions` | #355 |
 | Settings | `/settings` | M2 onward |
 | Requests | `/requests`, `/requests/lookup`, `/me/requests` | M11 design (ADR 0013), implementation #396 |
+| Import lists | `/import-lists`, `/import-lists/{id}/test`, `/import-lists/{id}/sync` | Post-V1 design (ADR 0014) |
 
 ## Conventions
 
@@ -245,6 +246,37 @@ other requester) and `already_in_library` (the title is in the library).
 An action on a request in the wrong state (approve a cancelled request,
 cancel a fulfilled one) is also 409. Out-of-scope titles, libraries and
 requests answer 404, as elsewhere.
+
+## Import lists (design, ADR 0014)
+
+Routes land with the import list implementation (not scheduled, no
+milestone). The permissions (`lists:read`, `lists:manage`) land with it
+too; until then this table is the plan (see [15-permissions.md](15-permissions.md)).
+Every route is scoped to the libraries a list's pairs target: a caller
+must hold the route's permission in every target library, a list outside
+the caller's scope answers 404, and lists outside the caller's scope are
+not listed.
+
+| Route | Permission | Behaviour |
+|---|---|---|
+| `GET /import-lists` | `lists:read` | Lists visible to the caller, with their defaults, `lastSyncAt` and `lastError` |
+| `POST /import-lists` | `lists:manage` + `library:add` | Creates a list. Body: `name`, `service` (`trakt`), `externalId` (Trakt list id, `user/slug` or trakt.tv URL; stored normalised), optional `movieRootFolderId` + `movieQualityProfileId`, optional `showRootFolderId` + `showQualityProfileId`, `tagIds` (default `[]`), `monitored` (default true), `minimumAvailability` (default `released`), `showMonitorOption` (default `all`), `enabled` (default true). Each pair is both ids or neither, of the right media kind; at least one pair is required. The caller must hold `lists:manage` and `library:add` in every library a pair targets |
+| `GET /import-lists/{id}` | `lists:read` | The list plus the items of its last successful sync (`import_list_items`: kind, title, year, ids, outcome, reason and movie or show id) |
+| `PATCH /import-lists/{id}` | `lists:manage` + `library:add` | Partial update, same pair and scope rules as create; when a pair moves, `lists:manage` in the old and new target libraries and `library:add` in the libraries the saved pairs target |
+| `DELETE /import-lists/{id}` | `lists:manage` | Deletes the list, its tags and snapshot. Library items are never touched |
+| `POST /import-lists/{id}/test` | `lists:manage` | Trakt answers and the list is readable, without adding anything; a status and a short message only. No Trakt client id: 409 `trakt_not_configured` |
+| `POST /import-lists/{id}/sync` | `lists:manage` + `library:add` | Runs one sync now and returns the report (below). A disabled list runs too: the manual run is the explicit act |
+
+The sync report is `{ added, present, excluded, noDefaults, unsupportedType,
+deferred, folderTaken, unresolved, items, leftList }`: counts by outcome,
+`items` with kind, title, year, outcome, reason and the movie or show id
+when one was added or found, and `leftList` with the kind, title and year
+of items that were in the previous snapshot and are no longer on the remote
+list. A sync that cannot finish fetching or resolving answers 502 and
+applies nothing; a missing Trakt client id answers 409 `trakt_not_configured`
+before any fetch. Items a sync adds publish the usual `movie.updated` /
+`show.updated` events and write the normal `movie.created` / `show.created`
+audit rows with the list id in `data`; there is no list-specific SSE event.
 
 ## SSE
 

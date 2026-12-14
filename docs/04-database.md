@@ -2,8 +2,9 @@
 
 Status: reviewed (2026-11-16). V1 tables, plus the TV tables designed below (M7),
 which their issue creates, the subtitle tables (M10), which migration `m0010`
-creates, and the request tables (M11 design, ADR 0013), which issue #395
-creates. Usenet tables come with their milestone.
+creates, the request tables (M11 design, ADR 0013), which issue #395
+creates, and the import list tables (post-V1 design, ADR 0014), which their
+implementation migration creates. Usenet tables come with their milestone.
 
 ## Rules
 
@@ -248,6 +249,40 @@ Notes:
 - Deleting a movie or show sets `movie_id` / `show_id` null; a fulfilled
   request keeps its history without the link.
 
+## Import list tables (post-V1 design)
+
+Designed in the import list design (#462, ADR 0014). Created by their
+implementation migration, which is not numbered yet.
+
+| Table | Columns | Keys and constraints |
+|---|---|---|
+| `import_lists` | `id` int PK, `name` text, `service` text (`trakt`), `external_id` text (the Trakt list reference, normalised from its id or URL: the list id or `user/slug`), `enabled` bool default true, `movie_root_folder_id` int null FK root_folders set null, `movie_quality_profile_id` int null FK quality_profiles set null, `show_root_folder_id` int null FK root_folders set null, `show_quality_profile_id` int null FK quality_profiles set null, `minimum_availability` text (`announced`, `inCinemas`, `released`) default `released`, `monitored` bool default true, `show_monitor_option` text (`all`, `future`, `missing`, `none`) default `all`, `last_sync_at` text null, `last_error` text null, `created_at`, `updated_at` | unique(`name`); pair completeness and the profile and folder kinds of a pair are checked by the API and the sync (a check constraint cannot look at another table) |
+| `import_list_tags` | `list_id` int FK import_lists cascade, `tag_id` int FK tags cascade | PK(`list_id`, `tag_id`); index(`tag_id`) |
+| `import_list_items` | `id` int PK, `list_id` int FK import_lists cascade, `kind` text (`movie`, `show`, `season`, `episode`, `other`), `external_id` text null (the service's item id, when the service gives one; snapshot identity only), `tmdb_id` int null, `tvdb_id` int null, `imdb_id` text null, `title`, `year` int null, `outcome` text (`added`, `present`, `excluded`, `no_defaults`, `unsupported_type`, `deferred`, `folder_taken`, `unresolved`), `reason` text null (`no_match`, `ambiguous` when `unresolved`), `movie_id` int null FK movies set null, `show_id` int null FK shows set null, `seen_at` text | check: `movie_id` and `show_id` are never both set; partial unique(`list_id`, `kind`, `external_id`) where `external_id` is not null; index(`list_id`); index(`movie_id`); index(`show_id`) |
+
+Notes:
+
+- `import_list_items` is the snapshot of the last successful sync, replaced
+  wholesale when a sync completes; a failed sync leaves it untouched.
+  `outcome` is the last sync's result for the item; `reason` is set only for
+  `unresolved`. Only `movie` and `show` rows are resolved and linked to a
+  library item; a `season`, `episode` or `other` row records a skipped
+  `unsupported_type` item. Items that left the remote list have no row:
+  they fall out of the snapshot, and the sync report names their kind,
+  title and year.
+- Deleting a movie or show sets `movie_id` / `show_id` null; the row stays
+  as the history of the last sync. Deleting a list cascades to its tags and
+  items and never touches library items.
+- The API stores each pair both set or both null, of the right media kind,
+  and every list needs at least one complete pair (`enabled` only gates the
+  scheduled run). Deleting a folder or profile nulls only its column: that
+  kind is then incomplete and skipped as `no_defaults` until the pair is
+  repaired or cleared, and the other kind carries on. Pair completeness is
+  an API and sync rule, not a `CHECK`: `set null` clears one column at a
+  time.
+- No Trakt client id column: it is the install-wide `trakt.client_id`
+  setting (docs/10-configuration.md), as the TMDB key is.
+
 ## TV tables (M7)
 
 Designed in the TV design. Created by #86, not before. The shape follows the
@@ -369,7 +404,8 @@ At startup, a row whose `last_status` is `running` belongs to a run the previous
 `import_map` makes instance import safe to re-run. `import_exclusions` is
 the exclusion list: deleting a movie or show with `addImportExclusion=true`
 records its provider ids here, and every add path (native, compat, instance
-import, library adoption, a monitored collection) refuses or skips a title
+import, library adoption, a monitored collection, an import list sync by
+design, ADR 0014) refuses or skips a title
 that matches, by TMDB id for movies and by TMDB or TVDB id for shows.
 `trash_guide_items` is a local copy of the published TRaSH guide data; it
 can be rebuilt at any time.
@@ -419,6 +455,13 @@ erDiagram
   libraries ||--o{ media_requests : scopes
   root_folders ||--o{ media_requests : "requested in"
   movies ||--o{ media_requests : "fulfils"
+  root_folders ||--o{ import_lists : ""
+  quality_profiles ||--o{ import_lists : ""
+  import_lists ||--o{ import_list_items : "last sync of"
+  import_lists ||--o{ import_list_tags : has
+  tags ||--o{ import_list_tags : ""
+  movies ||--o{ import_list_items : "added by"
+  shows ||--o{ import_list_items : "added by"
 ```
 
 Not in the diagram, because no foreign key touches them: `verification`,

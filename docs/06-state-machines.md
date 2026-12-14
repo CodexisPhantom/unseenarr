@@ -253,6 +253,44 @@ Rules:
 - Expiry reads the stored `expires_at` only. Setting changes do not move it,
   and `approved` or `failed` requests never expire.
 
+## Import list sync (post-V1 design)
+
+Decided in the import list design (#462, ADR 0014). A sync run stores no
+state of its own: the list row keeps `last_sync_at` and `last_error`, and
+`import_list_items` holds the last successful run's snapshot. The run is
+one pipeline:
+
+```mermaid
+stateDiagram-v2
+  [*] --> Fetching: scheduled task, or manual sync
+  Fetching --> Resolving: the whole remote list read
+  Fetching --> Failed: any page fails, or no Trakt client id
+  Resolving --> Applying: every movie and show resolved or marked unresolved
+  Resolving --> Failed: provider failure other than not found
+  Applying --> Done: adds applied, snapshot replaced, last_error cleared
+  Applying --> Failed: unexpected database error (added items stay)
+  Done --> [*]
+  Failed --> [*]
+```
+
+Rules:
+
+- Fetching reads every page before resolving; resolving finishes before
+  the first add. A `season`, `episode` or other unsupported item is skipped
+  as `unsupported_type` without a provider lookup. A failed run adds nothing
+  (unless the failure is in Applying, where adds already made stay and the
+  next run finds them `present`), keeps the previous snapshot and
+  `last_sync_at`, and records `last_error`. The Trakt client id is checked
+  before fetching.
+- Applying is add-only. An item already in the library is `present` and
+  untouched; an item that left the remote list is named in the report and
+  untouched. Skips (`excluded`, `no_defaults`, `unsupported_type`,
+  `deferred`, `folder_taken`, `unresolved`) never fail the run and never
+  block later items.
+- `Done` replaces `import_list_items` wholesale in the same step, sets
+  `last_sync_at` and clears `last_error`. The scheduled task runs each
+  enabled list in turn; one list's `Failed` does not stop the others.
+
 ## Decisions (2026-11-15)
 
 - Removal after import is a per-client option, default off.

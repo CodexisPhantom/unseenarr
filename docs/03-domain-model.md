@@ -29,6 +29,8 @@ Status: reviewed (2026-11-16). Terms match Sonarr/Radarr unless the "Differs" co
 | Import | Hardlink, copy or rename of a finished download into the library. | No |
 | Adopt | Register existing library files without moving them. | Upstream: "library import" |
 | Instance import | One-way copy of settings and items from a running Radarr/Sonarr. | New |
+| Import list | A watched list on an external service (Trakt first, ADR 0014) whose items a sync adds to the library. Add-only: the list never modifies or removes library items. Post-V1 design. | New |
+| Import list item | One item of the last successful sync of an import list: its service ids, resolved provider ids and outcome. The snapshot a sync replaces wholesale. | New |
 | Download client | qBittorrent or SABnzbd. | No |
 | Subtitle | A subtitle file next to a media file, with a language and a kind (normal, hearing impaired or forced). Imported with the video, or downloaded from a subtitle provider (M10). | Bazarr, not Radarr or Sonarr |
 | Language profile | A named, ordered list of wanted subtitles (language and kind) with an optional cutoff. A movie or a show has at most one. | Bazarr: "language profile" |
@@ -326,6 +328,41 @@ Implementation issues: #395, #396, #397, #398.
   request for it instead of duplicating it.
 - A fulfilled request links to the movie or show it added (or found already
   present). Denied, cancelled and expired requests link to nothing.
+
+## Import lists (post-V1 design)
+
+Decided in the import list design (#462, ADR 0014). Tables in
+[04-database.md](04-database.md), routes in [05-api.md](05-api.md), the sync
+run in [06-state-machines.md](06-state-machines.md), the Trakt client in
+[08-integrations.md](08-integrations.md), settings in
+[10-configuration.md](10-configuration.md), permissions in
+[15-permissions.md](15-permissions.md). No milestone and no implementation
+issue is filed yet.
+
+- An **import list** watches one list on one service. Trakt public lists
+  are the only service of the first implementation; IMDb and Letterboxd
+  are not read until a service meets the bars in ADR 0014 (no scraping, no
+  stored service password). The list reference is normalised from the
+  Trakt list id or URL the user enters; the Trakt client id is the
+  install-wide `trakt.client_id` setting.
+- A **sync** fetches the whole remote list, resolves every item, then adds
+  the missing ones through the normal add logic. It is add-only: an item
+  that left the remote list, and every item already in the library, is
+  left exactly as it is. The last successful sync's items stay in
+  `import_list_items` as the snapshot the next sync compares against; the
+  report names what left, and that is all that happens to it.
+- Each list stores its defaults per media kind -- a root folder and a
+  quality profile for movies, one for shows -- plus shared tags, monitored
+  state, a movie minimum availability and a show monitoring option. Every
+  list needs at least one complete pair; a kind with no complete pair is
+  skipped and reported, never guessed.
+- A mixed list splits by the service item's type: movies go to the movie
+  pair, shows to the show pair. Season and episode items are skipped and
+  reported (`unsupported_type`).
+- An item resolves through the provider ids it gives, in the order of ADR
+  0014, then through the strict one-candidate title search; an item that
+  cannot be resolved stays in the snapshot as `unresolved` with its reason.
+  The exclusion list applies, as on every add path.
 
 ## Decisions (2026-11-15)
 

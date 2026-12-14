@@ -61,7 +61,8 @@ src/routes/
     activity/               queue
     settings/               general, root folders, profiles, quality sizes,
                             custom formats, TRaSH guides, indexers, clients,
-                            notifications, language profiles, subtitles, tags
+                            notifications, language profiles, subtitles, tags,
+                            import lists (design, ADR 0014)
     users/  roles/  api-keys/
     import/                 adopt folder, import from Radarr
     system/                 status, tasks, logs, audit log

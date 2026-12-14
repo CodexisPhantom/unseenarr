@@ -447,6 +447,46 @@ for episode subtitles in the same way as for movies.
    the same flow after a show import and on the schedule, searched with
    the show's ids and the episode's season and episode number.
 
+## Trakt (import lists, post-V1 design)
+
+Designed in the import list design (#462, ADR 0014). Not built yet; verify
+the endpoints against Trakt's current API documentation when the Trakt
+client issue is implemented, as with every client here.
+
+| | |
+|---|---|
+| Endpoints | List items by list id (and by user and list slug for a user's public lists), paged; the list's own metadata for the test call |
+| Auth | The Owner's Trakt client id (`trakt.client_id`, stored encrypted, or the `UNSEENARR_SETTING_TRAKT_CLIENT_ID` override) in the `trakt-api-key` header, with `trakt-api-version: 2`. No shared client id is shipped. No OAuth user token: public lists only |
+| Rate limits | Back off on 429 with `Retry-After` (3 retries, waits capped at 10 s, as for TMDB) |
+| Failure | A missing client id fails before any fetch (409 `trakt_not_configured` natively). Any page failing fails the whole sync before anything is added (docs/06-state-machines.md). A refused client id is reported on the list and the task, never retried silently |
+| Mock | JSON fixtures (`fixtures/trakt/`): a paged list answer with movie, show and skipped season/episode items, an empty list, a rate-limit answer |
+
+Rules:
+
+- The host is fixed (`https://api.trakt.tv`). The user enters a Trakt list
+  id or a trakt.tv list URL (`/lists/{id}` or `/users/{user}/lists/{slug}`);
+  the client normalises it to the id or `user/slug` and never fetches the
+  entered URL. The shared outbound client's URL check applies to the API
+  requests, and the indexer proxy never applies (Trakt is not indexer
+  traffic).
+- An item carries its type (`movie`, `show`, `season`, `episode`) and,
+  for movies and shows, the external ids Trakt knows (TMDB, IMDb, TVDB
+  and Trakt's own). The type decides the library; the ids feed the
+  resolution order of ADR 0014. Trakt ids are snapshot identity only,
+  never a metadata lookup.
+- A user's public list is read by its user and slug (`user/slug` is the
+  stored reference). A Trakt account's watchlist needs that user's OAuth
+  token and is out of scope, as are private lists.
+
+### IMDb and Letterboxd lists
+
+Not read. Neither service offers an official API a self-hosted app may use
+to read other people's lists (IMDb's developer offer is commercial
+datasets; Letterboxd's API is issued to partners), so there is no client,
+no stored service credential and no scraping. The bars a later service
+must meet are in ADR 0014; a user-exported file from either service is the
+only path that meets them today, as a future one-off import, not a sync.
+
 ## Radarr as import source (M6)
 
 | | |
