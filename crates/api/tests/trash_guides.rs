@@ -1003,3 +1003,326 @@ async fn a_group_is_browse_only() {
     assert_eq!(changes[0]["action"], "skip");
     assert_eq!(changes[0]["reason"], "browse_only");
 }
+
+#[tokio::test]
+async fn force_overwrites_a_locally_edited_custom_format() {
+    let (app, _server) = synced_app().await;
+    let body = json!({
+        "items": [{ "kind": "custom_format", "trashId": HDR, "keepInSync": true }]
+    });
+    let (status, _) = apply(&app, body).await;
+    assert_eq!(status, StatusCode::OK);
+    let formats = get(&app, "/api/v1/custom-formats").await;
+    let id = formats[0]["id"].as_i64().unwrap();
+    let edit = json!({
+        "specifications": [{
+            "name": "HDR",
+            "implementation": "ReleaseTitleSpecification",
+            "negate": false,
+            "required": false,
+            "fields": [{ "name": "value", "value": "\\b(HDR10)\\b" }]
+        }]
+    });
+    let (status, _) = app
+        .owner(
+            Method::PATCH,
+            &format!("/api/v1/custom-formats/{id}"),
+            Some(edit),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Without force the edited format is skipped (#291 resolution needs the
+    // explicit flag); with it the plan updates it and the apply restores
+    // the guide specifications.
+    let forced = json!({
+        "items": [{ "kind": "custom_format", "trashId": HDR, "keepInSync": true, "force": true }],
+        "dryRun": true
+    });
+    let (status, dry) = apply(&app, forced.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{dry}");
+    assert_eq!(dry["changes"][0]["action"], "update");
+    assert!(dry["changes"][0]["reason"].is_null(), "{dry}");
+
+    let (status, reply) = apply(&app, json!({
+        "items": [{ "kind": "custom_format", "trashId": HDR, "keepInSync": true, "force": true }]
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let format = get(&app, &format!("/api/v1/custom-formats/{id}")).await;
+    assert_eq!(format["specifications"].as_array().unwrap().len(), 7);
+    let items = get(&app, "/api/v1/trash-guides").await;
+    assert_eq!(state_of(&items, HDR), "synced");
+}
+
+#[tokio::test]
+async fn force_overwrites_a_locally_edited_profile_score() {
+    let (app, _server) = synced_app().await;
+    let (status, _) = apply(
+        &app,
+        json!({ "items": [{ "kind": "quality_profile", "trashId": PROFILE }] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let profile = db::profiles::find_by_trash_id_for_kind(&app.state.db, "movie", PROFILE)
+        .await
+        .unwrap()
+        .unwrap();
+    let hdr = db::custom_formats::find_by_trash_id_for_kind(&app.state.db, "movie", HDR)
+        .await
+        .unwrap()
+        .unwrap();
+    let scores: Vec<_> = db::profiles::format_scores(&app.state.db, profile.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|score| db::profiles::FormatScore {
+            custom_format_id: score.custom_format_id,
+            score: if score.custom_format_id == hdr.id {
+                123
+            } else {
+                score.score
+            },
+        })
+        .collect();
+    db::profiles::update(
+        &app.state.db,
+        profile.id,
+        db::profiles::Values {
+            media_kind: profile.media_kind.clone(),
+            name: profile.name.clone(),
+            upgrade_allowed: profile.upgrade_allowed,
+            cutoff_quality_id: profile.cutoff_quality_id,
+            items: profile.items.clone(),
+            language: profile.language.clone(),
+            min_format_score: profile.min_format_score,
+            cutoff_format_score: profile.cutoff_format_score,
+            min_upgrade_format_score: profile.min_upgrade_format_score,
+            protocol_preference: profile.protocol_preference.clone(),
+            format_scores: scores,
+        },
+    )
+    .await
+    .unwrap();
+
+    // The edited score makes the item `changed_locally`: a normal apply
+    // skips it, a forced preview lists the score going back to the guide
+    // value, and a forced apply writes it.
+    let item = json!({ "kind": "quality_profile", "trashId": PROFILE });
+    let (status, dry) = apply(&app, json!({ "items": [item.clone()], "dryRun": true })).await;
+    assert_eq!(status, StatusCode::OK, "{dry}");
+    assert_eq!(dry["changes"][0]["action"], "skip");
+    assert_eq!(dry["changes"][0]["reason"], "changed_locally");
+
+    let forced = json!({
+        "items": [{ "kind": "quality_profile", "trashId": PROFILE, "force": true }],
+        "dryRun": true
+    });
+    let (status, dry) = apply(&app, forced).await;
+    assert_eq!(status, StatusCode::OK, "{dry}");
+    let change = &dry["changes"][0];
+    assert_eq!(change["action"], "update", "{dry}");
+    let score = change["scoreChanges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "HDR")
+        .expect("HDR score change");
+    assert_eq!(score["oldScore"], 123);
+    assert_eq!(score["newScore"], 500);
+
+    let (status, _) = apply(
+        &app,
+        json!({ "items": [{ "kind": "quality_profile", "trashId": PROFILE, "force": true }] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let profile = get(&app, &format!("/api/v1/quality-profiles/{}", profile.id)).await;
+    let hdr_score = profile["formatScores"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "HDR")
+        .unwrap();
+    assert_eq!(hdr_score["score"], 500);
+}
+
+#[tokio::test]
+async fn a_quality_size_preview_lists_every_size_change() {
+    let (app, _server) = synced_app().await;
+    let (status, reply) = apply(
+        &app,
+        json!({
+            "items": [
+                { "kind": "quality_size", "trashId": SIZE },
+                { "kind": "custom_format", "trashId": HDR }
+            ],
+            "dryRun": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let changes = reply["changes"].as_array().unwrap();
+    let size = changes
+        .iter()
+        .find(|change| change["kind"] == "quality_size")
+        .unwrap();
+    assert_eq!(size["action"], "update", "{reply}");
+    let size_changes = size["sizeChanges"].as_array().unwrap();
+    assert!(!size_changes.is_empty(), "{reply}");
+    // Every listed change really differs from the seeded definitions.
+    for entry in size_changes {
+        assert!(
+            entry["oldMin"] != entry["newMin"]
+                || entry["oldPreferred"] != entry["newPreferred"]
+                || entry["oldMax"] != entry["newMax"],
+            "unchanged entry {entry}"
+        );
+    }
+    let web = size_changes
+        .iter()
+        .find(|entry| entry["name"] == "WEBDL-1080p")
+        .expect("WEBDL-1080p size change");
+    assert_eq!(web["newMin"], 12.5);
+    assert_eq!(web["newPreferred"], 1999.0);
+    assert_eq!(web["newMax"], 2000.0);
+    // Non-size changes carry no size details.
+    let format = changes
+        .iter()
+        .find(|change| change["kind"] == "custom_format")
+        .unwrap();
+    assert_eq!(format["sizeChanges"], json!([]));
+}
+
+#[tokio::test]
+async fn force_overwrites_a_locally_edited_quality_size() {
+    let (app, _server) = synced_app().await;
+    let (status, _) = apply(
+        &app,
+        json!({ "items": [{ "kind": "quality_size", "trashId": SIZE }] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let web_id = unseenarr_core::quality::Quality::WebDl1080p.id();
+    let defs = db::quality_definitions::list_for_kind(&app.state.db, "movie")
+        .await
+        .unwrap();
+    let web = defs.iter().find(|def| def.quality_id == web_id).unwrap();
+    db::quality_definitions::update_for_kind(
+        &app.state.db,
+        "movie",
+        web_id,
+        db::quality_definitions::Values {
+            title: web.title.clone(),
+            min_size: 1.0,
+            preferred_size: Some(2.0),
+            max_size: Some(3.0),
+        },
+    )
+    .await
+    .unwrap();
+
+    let items = get(&app, "/api/v1/trash-guides").await;
+    assert_eq!(state_of(&items, SIZE), "changed_locally");
+    let item = json!({ "kind": "quality_size", "trashId": SIZE });
+    let (status, dry) = apply(&app, json!({ "items": [item], "dryRun": true })).await;
+    assert_eq!(status, StatusCode::OK, "{dry}");
+    assert_eq!(dry["changes"][0]["reason"], "changed_locally");
+    assert_eq!(dry["changes"][0]["sizeChanges"], json!([]));
+
+    let (status, reply) = apply(
+        &app,
+        json!({ "items": [{ "kind": "quality_size", "trashId": SIZE, "force": true }] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["changes"][0]["action"], "update");
+    let web_change = reply["changes"][0]["sizeChanges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "WEBDL-1080p")
+        .expect("edited WEBDL-1080p size change");
+    assert_eq!(web_change["oldMin"], 1.0);
+    assert_eq!(web_change["newMin"], 12.5);
+
+    let definitions = get(&app, "/api/v1/quality-definitions").await;
+    let web = definitions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "WEBDL-1080p")
+        .unwrap();
+    assert_eq!(web["minSize"], 12.5);
+    assert_eq!(web["preferredSize"], 1999.0);
+    assert_eq!(web["maxSize"], 2000.0);
+}
+
+#[tokio::test]
+async fn a_sync_never_overwrites_a_locally_edited_item() {
+    let (app, server) = synced_app().await;
+    let (status, _) = apply(
+        &app,
+        json!({ "items": [{ "kind": "custom_format", "trashId": HDR, "keepInSync": true }] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let formats = get(&app, "/api/v1/custom-formats").await;
+    let id = formats[0]["id"].as_i64().unwrap();
+    let edit = json!({
+        "specifications": [{
+            "name": "HDR",
+            "implementation": "ReleaseTitleSpecification",
+            "negate": false,
+            "required": false,
+            "fields": [{ "name": "value", "value": "\\b(MINE)\\b" }]
+        }]
+    });
+    let (status, _) = app
+        .owner(
+            Method::PATCH,
+            &format!("/api/v1/custom-formats/{id}"),
+            Some(edit),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // A new guide commit syncs, but the locally edited item keeps its edit:
+    // `force` is a manual-apply choice, never a sync behaviour.
+    server.reset().await;
+    let updated = json!({
+        "trash_id": HDR,
+        "name": "HDR",
+        "includeCustomFormatWhenRenaming": false,
+        "specifications": [{
+            "name": "HDR10",
+            "implementation": "ReleaseTitleSpecification",
+            "negate": false,
+            "required": false,
+            "fields": { "value": "\\b(HDR10)\\b" }
+        }]
+    })
+    .to_string();
+    let archive = zip_fixture(&[("docs/json/radarr/cf/hdr.json", updated.as_bytes())]);
+    mount_guide(
+        &server,
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "\"v2\"",
+        archive,
+    )
+    .await;
+    let result = sync(&app).await;
+    assert!(
+        result["applied"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|change| change["trashId"] != HDR),
+        "{result}"
+    );
+    let format = get(&app, &format!("/api/v1/custom-formats/{id}")).await;
+    let specs = format["specifications"].as_array().unwrap();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0]["fields"][0]["value"], "\\b(MINE)\\b");
+    let items = get(&app, "/api/v1/trash-guides").await;
+    assert_eq!(state_of(&items, HDR), "changed_locally");
+}

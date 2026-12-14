@@ -134,7 +134,8 @@ name in the item's tree is an invalid guide item, never a guess at the
 other tree. An applied
 item can be kept in sync: the task re-applies it when the guide changed, and an
 item whose local copy no longer equals the snapshot taken at apply time is
-reported as `changed_locally` and never overwritten.
+reported as `changed_locally` and never overwritten by a sync; only an
+explicit apply that chooses to overwrite (below) replaces it.
 
 The browser-facing shapes carry the fields the preview and difference views
 need (issue #131):
@@ -151,6 +152,13 @@ need (issue #131):
   (`scoreChanges`: format trash id and name, old score or `null` for a new
   profile/format, new score), so a dry run previews each created format and
   each changed score before anything is written.
+- A quality-size change in the apply plan lists every size it sets that
+differs (`sizeChanges`: quality id and name, old and new min/preferred/max,
+with `null` for an absent limit). Non-size changes carry an empty list.
+- An apply item may carry `force`: a `changed_locally` item is replaced
+with the guide version instead of skipped. Only an explicit apply sets it;
+the scheduled and manual sync re-apply never does, so a sync never
+overwrites local edits.
 - A `quality_profile` apply item may carry `targetProfileId`: the guide
   profile is written onto that existing local profile, which keeps its name
   and gains the guide's trash id linkage. Without it the profile is created

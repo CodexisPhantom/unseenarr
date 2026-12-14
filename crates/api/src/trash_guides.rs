@@ -86,6 +86,11 @@ pub struct ApplyItem {
     /// `movie` (the default) or `show`.
     #[serde(default)]
     media_kind: Option<String>,
+    /// Overwrite local edits instead of skipping a `changed_locally` item
+    /// with the guide version. Only an explicit apply sets this; the sync
+    /// re-apply never does, so a sync still never overwrites local edits.
+    #[serde(default)]
+    force: bool,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -94,6 +99,20 @@ pub struct ApplyRequest {
     items: Vec<ApplyItem>,
     #[serde(default)]
     dry_run: bool,
+}
+
+/// One quality size a quality-size change sets.
+#[derive(Serialize, Clone, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SizeChange {
+    quality_id: i32,
+    name: String,
+    old_min: f64,
+    old_preferred: Option<f64>,
+    old_max: Option<f64>,
+    new_min: f64,
+    new_preferred: Option<f64>,
+    new_max: Option<f64>,
 }
 
 /// One custom format score a profile change sets.
@@ -122,6 +141,9 @@ pub struct AppliedChange {
     reason: Option<String>,
     /// Every score this change sets that differs from the current one.
     score_changes: Vec<ScoreChange>,
+    /// Every quality size this change sets that differs from the current
+    /// one (only on quality-size changes).
+    size_changes: Vec<SizeChange>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -606,6 +628,8 @@ fn plan(
             action: action.to_owned(),
             reason: reason.map(str::to_owned),
             score_changes,
+            // Only a quality-size plan fills this in (see `plan_quality_size`).
+            size_changes: Vec::new(),
         },
         operation,
         media_kind: row.media_kind.clone(),
@@ -637,6 +661,7 @@ async fn plan_custom_format(
     state: &AppState,
     row: &trash_guide_items::Model,
     keep: bool,
+    force: bool,
 ) -> Result<Planned, Problem> {
     let Ok(mut guide) = serde_json::from_value::<GuideCustomFormat>(row.data.clone()) else {
         return Ok(skip(row, keep, "invalid_guide_item"));
@@ -674,7 +699,7 @@ async fn plan_custom_format(
         ));
     };
     let current = cf_snapshot(&local);
-    if edited(row, &current) {
+    if !force && edited(row, &current) {
         return Ok(skip(row, keep, "changed_locally"));
     }
     if current == serde_json::to_value(&guide.format).map_err(failed)? {
@@ -720,6 +745,7 @@ async fn plan_profile(
     state: &AppState,
     row: &trash_guide_items::Model,
     keep: bool,
+    force: bool,
     target_profile_id: Option<i32>,
     cf_rows: &CfRows<'_>,
     planned: &mut Vec<Planned>,
@@ -819,7 +845,7 @@ async fn plan_profile(
             let Some(item) = cf_rows.get(&(row.media_kind.clone(), trash_id.clone())) else {
                 continue;
             };
-            planned.push(plan_custom_format(state, item, keep).await?);
+            planned.push(plan_custom_format(state, item, keep, force).await?);
         }
         let creates = planned.iter().any(|p| {
             p.change.kind == trash::CUSTOM_FORMAT
@@ -837,7 +863,7 @@ async fn plan_profile(
     let score_changes = if let Some(local) = &existing {
         if row.applied_at.is_some() {
             let current = local_profile(&state.db, local, &applied_keys(row, &keys)).await?;
-            if edited(row, &json!(current)) {
+            if !force && edited(row, &json!(current)) {
                 planned.push(skip(row, keep, "changed_locally"));
                 return Ok(());
             }
@@ -929,6 +955,7 @@ async fn plan_quality_size(
     state: &AppState,
     row: &trash_guide_items::Model,
     keep: bool,
+    force: bool,
 ) -> Result<Planned, Problem> {
     let Ok(guide) = serde_json::from_value::<QualitySize>(row.data.clone()) else {
         return Ok(skip(row, keep, "invalid_guide_item"));
@@ -938,6 +965,7 @@ async fn plan_quality_size(
         .map_err(failed)?;
     let mut rows = Vec::new();
     let mut wanted = Vec::new();
+    let mut size_changes = Vec::new();
     for entry in &guide.qualities {
         let Some(quality) = quality_by_name(&entry.quality, &row.media_kind) else {
             continue;
@@ -959,6 +987,21 @@ async fn plan_quality_size(
             preferred: entry.preferred,
             max: entry.max,
         });
+        if def.min_size != entry.min
+            || def.preferred_size != entry.preferred
+            || def.max_size != entry.max
+        {
+            size_changes.push(SizeChange {
+                quality_id: def.quality_id,
+                name: def.title.clone(),
+                old_min: def.min_size,
+                old_preferred: def.preferred_size,
+                old_max: def.max_size,
+                new_min: entry.min,
+                new_preferred: entry.preferred,
+                new_max: entry.max,
+            });
+        }
         rows.push((
             def.quality_id,
             db::quality_definitions::Values {
@@ -973,7 +1016,7 @@ async fn plan_quality_size(
     let ids: Vec<i32> = wanted.iter().map(|row| row.quality_id).collect();
     if row.applied_at.is_some() {
         let applied_ids = applied_size_ids(row, &ids);
-        if edited(row, &local_sizes(&defs, &applied_ids)) {
+        if !force && edited(row, &local_sizes(&defs, &applied_ids)) {
             return Ok(skip(row, keep, "changed_locally"));
         }
     }
@@ -989,7 +1032,8 @@ async fn plan_quality_size(
             Vec::new(),
         ));
     }
-    Ok(plan(
+    size_changes.sort_by_key(|change| change.quality_id);
+    let mut update = plan(
         row,
         keep,
         "update",
@@ -997,7 +1041,9 @@ async fn plan_quality_size(
         Operation::QualitySize { rows },
         None,
         Vec::new(),
-    ))
+    );
+    update.change.size_changes = size_changes;
+    Ok(update)
 }
 
 fn rank(kind: Kind) -> u8 {
@@ -1044,12 +1090,18 @@ async fn plan_items(state: &AppState, items: &[ApplyItem]) -> Result<Vec<Planned
                     && row.media_kind == media_kind
             })
             .ok_or_else(Problem::not_found)?;
-        requested.push((kind, row, item.keep_in_sync, item.target_profile_id));
+        requested.push((
+            kind,
+            row,
+            item.keep_in_sync,
+            item.target_profile_id,
+            item.force,
+        ));
     }
-    requested.sort_by_key(|(kind, _, _, _)| rank(*kind));
+    requested.sort_by_key(|(kind, _, _, _, _)| rank(*kind));
 
     let mut planned: Vec<Planned> = Vec::new();
-    for (kind, row, keep, target_profile_id) in requested {
+    for (kind, row, keep, target_profile_id, force) in requested {
         match kind {
             Kind::CustomFormat => {
                 let seen = planned.iter().any(|p| {
@@ -1058,13 +1110,22 @@ async fn plan_items(state: &AppState, items: &[ApplyItem]) -> Result<Vec<Planned
                         && p.media_kind == row.media_kind
                 });
                 if !seen {
-                    planned.push(plan_custom_format(state, row, keep).await?);
+                    planned.push(plan_custom_format(state, row, keep, force).await?);
                 }
             }
             Kind::QualityProfile => {
-                plan_profile(state, row, keep, target_profile_id, &cf_rows, &mut planned).await?
+                plan_profile(
+                    state,
+                    row,
+                    keep,
+                    force,
+                    target_profile_id,
+                    &cf_rows,
+                    &mut planned,
+                )
+                .await?
             }
-            Kind::QualitySize => planned.push(plan_quality_size(state, row, keep).await?),
+            Kind::QualitySize => planned.push(plan_quality_size(state, row, keep, force).await?),
             Kind::CfGroup => planned.push(skip(row, keep, "browse_only")),
         }
     }
@@ -1613,6 +1674,9 @@ pub(crate) async fn run_sync(state: &AppState) -> Result<SyncResult, Problem> {
             keep_in_sync: true,
             target_profile_id: None,
             media_kind: Some(row.media_kind.clone()),
+            // A sync never overwrites local edits; only a manual apply may
+            // resolve a `changed_locally` item with `force`.
+            force: false,
         };
         let planned = plan_items(state, std::slice::from_ref(&item)).await?;
         applied.extend(
