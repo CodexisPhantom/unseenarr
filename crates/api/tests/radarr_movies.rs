@@ -268,7 +268,7 @@ async fn scoped_member(
     email: &str,
     permissions: &[&str],
     library_ids: &[i32],
-) -> String {
+) -> (String, String) {
     app.state.policy.admit_next_signup(email);
     let body = json!({ "name": "Member", "email": email, "password": PASSWORD });
     let response = app
@@ -337,7 +337,48 @@ async fn scoped_member(
         .await
         .unwrap();
     }
-    cookie
+    (user_id, cookie)
+}
+
+/// Adds a second scoped role to a user that already has a scoped role.
+async fn add_scoped_role(app: &App, user_id: &str, permissions: &[&str], library_ids: &[i32]) {
+    let role = roles::ActiveModel {
+        name: Set(format!("Additional scoped role of {user_id}")),
+        is_owner: Set(false),
+        created_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    for permission in permissions {
+        role_permissions::ActiveModel {
+            role_id: Set(role.id),
+            permission: Set((*permission).into()),
+        }
+        .insert(&app.state.db)
+        .await
+        .unwrap();
+    }
+    user_roles::ActiveModel {
+        user_id: Set(user_id.to_owned()),
+        role_id: Set(role.id),
+        all_libraries: Set(false),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    for library_id in library_ids {
+        user_role_libraries::ActiveModel {
+            user_id: Set(user_id.to_owned()),
+            role_id: Set(role.id),
+            library_id: Set(*library_id),
+        }
+        .insert(&app.state.db)
+        .await
+        .unwrap();
+    }
 }
 
 fn json_body(body: &str, status: u16) -> ResponseTemplate {
@@ -1545,6 +1586,57 @@ async fn post_movie_search_side_effect_needs_search_run_and_still_adds() {
 }
 
 #[tokio::test]
+async fn post_movie_skips_search_when_search_run_is_scoped_to_another_library() {
+    let (lib, _server) = write_lib(&["library:add"]).await;
+    let indexer = MockServer::start().await;
+    mount_empty_indexer(&indexer).await;
+    add_indexer(&lib.app, &indexer).await;
+
+    let default_library = db::libraries::default_id(&lib.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let other = lib
+        .app
+        .send(owner_post(
+            "/api/v1/libraries",
+            &lib.app.owner,
+            json!({ "name": "Other" }),
+        ))
+        .await;
+    assert_eq!(other.status, StatusCode::CREATED, "{:?}", other.body);
+    let other_library = other.body["id"].as_i64().unwrap() as i32;
+
+    let (user_id, cookie) = scoped_member(
+        &lib.app,
+        "scoped-search@example.com",
+        &["library:add"],
+        &[default_library],
+    )
+    .await;
+    add_scoped_role(&lib.app, &user_id, &["search:run"], &[other_library]).await;
+    let key = lib
+        .app
+        .create_key(&cookie, &["library:add", "search:run"])
+        .await;
+
+    let created = lib
+        .app
+        .send(post_json(
+            "/radarr/api/v3/movie",
+            &key,
+            seerr_add_body(&lib, true, true),
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !search_reached_indexer(&indexer).await,
+        "compat add ran a search with `search:run` scoped to another library"
+    );
+}
+
+#[tokio::test]
 async fn put_movie_updates_monitored_tags_and_second_profile() {
     let (lib, _server) = write_lib(&["library:add", "library:edit", "library:read"]).await;
 
@@ -2154,7 +2246,7 @@ async fn compat_movie_writes_respect_library_scope() {
     std::fs::create_dir_all(&folder_b).unwrap();
 
     // Key scoped to the default library only.
-    let cookie = scoped_member(
+    let (_, cookie) = scoped_member(
         &lib.app,
         "scoped@example.com",
         &[
