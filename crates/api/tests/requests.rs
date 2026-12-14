@@ -151,6 +151,7 @@ const TV_SEARCH: &str = include_str!("../../../fixtures/tmdb/tv_search.json");
 const TV: &str = include_str!("../../../fixtures/tmdb/tv_1001.json");
 const TV_S1: &str = include_str!("../../../fixtures/tmdb/tv_1001_season_1.json");
 const TV_S2: &str = include_str!("../../../fixtures/tmdb/tv_1001_season_2.json");
+const FIND_TV: &str = include_str!("../../../fixtures/tmdb/find_tv.json");
 const KEY: &str = "fixture-key-0123456789abcdef";
 
 struct App {
@@ -1201,6 +1202,60 @@ async fn approval_fulfils_a_show_request_with_both_provider_ids() {
     // just the title) and episode files in season folders.
     assert_eq!(show["folderName"], "Test Show");
     assert_eq!(show["seasonFolder"], true);
+}
+
+#[tokio::test]
+async fn a_show_request_by_tvdb_id_snapshots_both_ids_and_a_mismatched_pair_is_refused() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/3/find/2001"))
+        .respond_with(json_body(FIND_TV, 200))
+        .mount(&server)
+        .await;
+    let lib = library(&server).await;
+    let (_, requester) = lib
+        .app
+        .member("fan@example.com", &["requests:create"])
+        .await;
+
+    // Both ids supplied, but they name different shows: refused, and
+    // nothing is created under a mismatched pair.
+    let (status, reply) = lib
+        .app
+        .as_user(
+            &requester,
+            Method::POST,
+            REQUESTS,
+            Some(json!({
+                "targetKind": "show",
+                "tmdbId": 1001,
+                "tvdbId": 9999,
+                "rootFolderId": lib.root,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "tvdbId", "{reply}");
+
+    // By TVDB id alone, the snapshot still carries both provider ids.
+    let (status, created) = lib
+        .app
+        .as_user(
+            &requester,
+            Method::POST,
+            REQUESTS,
+            Some(json!({
+                "targetKind": "show",
+                "tvdbId": 2001,
+                "rootFolderId": lib.root,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["title"], "Test Show");
+    assert_eq!(created["tmdbId"], 1001);
+    assert_eq!(created["tvdbId"], 2001);
 }
 
 #[tokio::test]

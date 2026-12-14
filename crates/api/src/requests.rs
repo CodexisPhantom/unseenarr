@@ -346,7 +346,12 @@ async fn snapshot(
 ) -> Result<Snapshot, Problem> {
     match kind {
         TargetKind::Movie => {
-            let tmdb_id = tmdb_id.expect("a movie request carries a TMDB id");
+            let Some(tmdb_id) = tmdb_id else {
+                return Err(Problem::validation(
+                    "tmdbId",
+                    "is required for a movie request",
+                ));
+            };
             let provider = client(state).await?;
             let details = match provider.details(tmdb_id).await {
                 Ok(details) => details,
@@ -372,11 +377,15 @@ async fn snapshot(
             };
             let fetched = match tmdb_id {
                 Some(id) => provider.show_details(id).await,
-                None => {
-                    provider
-                        .show_details_by_tvdb_id(tvdb_id.expect("a show carries an id"))
-                        .await
-                }
+                None => match tvdb_id {
+                    Some(id) => provider.show_details_by_tvdb_id(id).await,
+                    None => {
+                        return Err(Problem::validation(
+                            "tvdbId",
+                            "one of `tmdbId` or `tvdbId` is required for a show request",
+                        ));
+                    }
+                },
             };
             let details = match fetched {
                 Ok(details) => details,
@@ -386,11 +395,32 @@ async fn snapshot(
                 Err(error) => return Err(tv_provider_error(error)),
             };
             let summary_tmdb = (details.summary.tmdb_id != 0).then_some(details.summary.tmdb_id);
+            let resolved_tvdb = details.tvdb_id.or(details.summary.tvdb_id);
+            // A caller supplying both ids must supply the pair of one show:
+            // storing a mismatched pair would block and link by the wrong
+            // title's ids. The provider's pair is authoritative; a supplied
+            // id is kept only where the provider does not know one.
+            if let (Some(wanted), Some(resolved)) = (tmdb_id, summary_tmdb)
+                && wanted != resolved
+            {
+                return Err(Problem::validation(
+                    "tmdbId",
+                    "does not name the show the metadata provider returned",
+                ));
+            }
+            if let (Some(wanted), Some(resolved)) = (tvdb_id, resolved_tvdb)
+                && wanted != resolved
+            {
+                return Err(Problem::validation(
+                    "tvdbId",
+                    "is not the TVDB id of this show",
+                ));
+            }
             Ok(Snapshot {
                 title: details.summary.title.clone(),
                 year: details.summary.year(),
                 tmdb_id: tmdb_id.or(summary_tmdb),
-                tvdb_id: tvdb_id.or(details.tvdb_id).or(details.summary.tvdb_id),
+                tvdb_id: resolved_tvdb.or(tvdb_id),
             })
         }
     }
