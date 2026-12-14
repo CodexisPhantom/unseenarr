@@ -497,6 +497,20 @@ fn each_rejection_reason() {
 }
 
 #[test]
+fn a_release_without_a_size_or_limits_skips_the_size_check() {
+    let fixture = Fixture::new();
+    let mut sized = release(GOOD, 1, None);
+    assert_eq!(fixture.rejections(&sized, &[]), vec![R::TooSmall]);
+    sized.size = None;
+    assert_eq!(fixture.rejections(&sized, &[]), vec![]);
+
+    // The quality has no entry in the size limits.
+    let mut fixture = Fixture::new();
+    fixture.limits.clear();
+    assert_eq!(fixture.rejections(&release(GOOD, 1, None), &[]), vec![]);
+}
+
+#[test]
 fn a_movie_without_a_runtime_skips_the_size_check() {
     let fixture = Fixture::new();
     let mut ctx = fixture.ctx();
@@ -1817,6 +1831,8 @@ struct TvFixture {
     min_format_score: i32,
     cutoff_format_score: i32,
     min_upgrade_format_score: i32,
+    limits: HashMap<Quality, SizeLimits>,
+    show_runtime_minutes: Option<u32>,
 }
 
 impl TvFixture {
@@ -1836,6 +1852,8 @@ impl TvFixture {
             min_format_score: 0,
             cutoff_format_score: 0,
             min_upgrade_format_score: 1,
+            limits: limits(),
+            show_runtime_minutes: Some(60),
         }
     }
 
@@ -1869,7 +1887,7 @@ impl TvFixture {
         let profile = Box::leak(Box::new(profile));
         let custom_formats: &'static [ScoredFormat] =
             Box::leak(Box::new(self.custom_formats.clone()));
-        let limits = Box::leak(Box::new(limits()));
+        let limits = Box::leak(Box::new(self.limits.clone()));
         // The decision borrows the context pieces, so leak clones for the
         // `'static` test helper.
         let episodes: &'static [TvEpisode<'static>] = Box::leak(Box::new(self.episodes.clone()));
@@ -1883,7 +1901,7 @@ impl TvFixture {
                 original_title: None,
                 aliases: &[],
                 year: Some(2026),
-                runtime_minutes: Some(60),
+                runtime_minutes: self.show_runtime_minutes,
             },
             episodes,
             target,
@@ -1918,6 +1936,34 @@ fn a_matching_episode_release_is_accepted() {
     let d = TvFixture::new().decide("Example.Show.S01E02.1080p.WEBDL.x264-GRP", 3000);
     assert_eq!(d.covered_episode_ids, [2]);
     assert_eq!(d.quality, Quality::WebDl1080p);
+    assert!(d.accepted(), "{:?}", d.rejections);
+}
+
+#[test]
+fn tv_size_check_skips_when_runtime_limits_or_size_are_missing() {
+    let title = "Example.Show.S01E02.1080p.WEBDL.x264-GRP";
+    // With limits and a runtime, 1 MB is below the 10 MB/min minimum.
+    let d = TvFixture::new().decide(title, 1);
+    assert_eq!(d.rejections, vec![R::TooSmall]);
+
+    // The covered episode and the show have no runtime.
+    let mut fixture = TvFixture::new();
+    fixture.episodes[1].runtime_minutes = None;
+    fixture.show_runtime_minutes = None;
+    assert!(fixture.decide(title, 1).accepted());
+
+    // The quality has no entry in the size limits.
+    let mut fixture = TvFixture::new();
+    fixture.limits.clear();
+    assert!(fixture.decide(title, 1).accepted());
+
+    // The release reports no size.
+    let mut rel = release(title, 1, Some(10));
+    rel.size = None;
+    let d = TvFixture::new().decide_release(
+        ReleaseRef::Torrent(Box::leak(Box::new(rel))),
+        TvTarget::Episode(2),
+    );
     assert!(d.accepted(), "{:?}", d.rejections);
 }
 
