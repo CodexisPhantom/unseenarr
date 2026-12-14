@@ -9834,6 +9834,7 @@
         "type": "object",
         "required": [
           "kind",
+          "mediaKind",
           "trashId",
           "name",
           "action",
@@ -9846,6 +9847,10 @@
           },
           "kind": {
             "type": "string"
+          },
+          "mediaKind": {
+            "type": "string",
+            "description": "`movie` or `show`: which guide the item belongs to. The same trash\nid may exist once per kind, so a change is identified by all three."
           },
           "name": {
             "type": "string"

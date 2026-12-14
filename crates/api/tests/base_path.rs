@@ -115,6 +115,28 @@ async fn setup_works_under_the_base_path() {
 }
 
 #[tokio::test]
+async fn app_state_rejects_an_invalid_base_url() {
+    let (db, _dir) = db::testing::temp_db().await;
+    for invalid in [
+        "",
+        "/unseenarr",
+        "not a url",
+        "ftp://unseenarr.test/unseenarr",
+    ] {
+        match AppState::new(db.clone(), "test secret", Some(invalid)).await {
+            Ok(_) => panic!("accepted invalid base URL {invalid:?}"),
+            Err(error) => {
+                let message = error.to_string();
+                assert!(
+                    message.contains("UNSEENARR_BASE_URL"),
+                    "error for {invalid:?} does not name the variable: {message}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn root_base_keeps_the_existing_paths() {
     let (db, _dir) = db::testing::temp_db().await;
     db::testing::insert_user(&db, "u1").await;

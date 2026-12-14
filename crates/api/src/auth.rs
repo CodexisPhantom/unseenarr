@@ -261,12 +261,18 @@ pub async fn build(
         .session_expires_in(chrono::Duration::days(SESSION_DAYS))
         .password_min_length(PASSWORD_MIN_LENGTH);
     // Set explicitly: the library otherwise decides from `NODE_ENV`.
-    config.advanced.use_secure_cookies =
-        Some(base_url.is_some_and(|url| url.starts_with("https://")));
+    // Parse the scheme instead of matching the raw string. A valid URL can
+    // use an uppercase scheme, and a caller can pass an invalid string.
+    let parsed_base_url = base_url.and_then(|url| url::Url::parse(url).ok());
+    config.advanced.use_secure_cookies = Some(
+        parsed_base_url
+            .as_ref()
+            .is_some_and(|url| url.scheme() == "https"),
+    );
     config.advanced.ip_address.trusted_proxies =
         trusted_proxies.iter().map(ToString::to_string).collect();
-    if let Some(url) = base_url {
-        config = config.base_url(base_path::origin(url).unwrap_or_else(|| url.to_owned()));
+    if let Some(origin) = base_url.and_then(base_path::origin) {
+        config = config.base_url(origin);
     }
 
     let policy = Policy::default();

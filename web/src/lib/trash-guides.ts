@@ -28,9 +28,12 @@ const KIND_LABELS: Record<string, string> = {
 /** The order guide kinds are listed in; unknown kinds follow alphabetically. */
 const KIND_ORDER = ['quality_profile', 'custom_format'];
 
-/** A stable selection key: the same trash id can exist in several kinds. */
-export function guideKey(item: Pick<GuideItem, 'kind' | 'trashId'>): string {
-	return `${item.kind}:${item.trashId}`;
+/**
+ * A stable selection key. The same trash id can exist once per kind and
+ * once per media kind, so all three parts identify an item.
+ */
+export function guideKey(item: Pick<GuideItem, 'kind' | 'trashId' | 'mediaKind'>): string {
+	return `${item.mediaKind}:${item.kind}:${item.trashId}`;
 }
 
 /** Human-readable name of a guide kind, falling back to the raw value. */
@@ -174,6 +177,7 @@ export function applyItems(
 	return items.map((item) => {
 		const base: ApplyItem = {
 			kind: item.kind,
+			mediaKind: item.mediaKind,
 			trashId: item.trashId,
 			keepInSync: keepInSync[guideKey(item)] ?? item.keepInSync
 		};
@@ -182,6 +186,36 @@ export function applyItems(
 		}
 		return base;
 	});
+}
+
+/** The media kinds of the selected quality profile items, in selection order. */
+export function selectedProfileMediaKinds(items: GuideItem[]): string[] {
+	return [
+		...new Set(
+			items.filter((item) => item.kind === 'quality_profile').map((item) => item.mediaKind)
+		)
+	];
+}
+
+/**
+ * The target profile an apply sends, or `null` to create new profiles. The
+ * target must be a profile of the one media kind the selected guide
+ * profiles belong to. A selection that covers both media kinds, or a target
+ * of the other kind, creates new profiles instead.
+ */
+export function effectiveTargetProfileId(
+	items: GuideItem[],
+	profiles: { id: number; mediaKind: string }[],
+	targetProfileId: number | null | undefined
+): number | null {
+	if (targetProfileId == null) return null;
+	const kinds = selectedProfileMediaKinds(items);
+	if (kinds.length !== 1) return null;
+	return profiles.some(
+		(profile) => profile.id === targetProfileId && profile.mediaKind === kinds[0]
+	)
+		? targetProfileId
+		: null;
 }
 
 /** The preview line for one changed custom-format score. */

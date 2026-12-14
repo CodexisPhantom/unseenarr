@@ -1,0 +1,28 @@
+{
+  "trash_id": "505d871304820ba7106b693be6fe4a9e",
+  "trash_scores": {
+    "default": 500
+  },
+  "name": "HDR",
+  "includeCustomFormatWhenRenaming": false,
+  "specifications": [
+    {
+      "name": "HDR",
+      "implementation": "ReleaseTitleSpecification",
+      "negate": false,
+      "required": false,
+      "fields": {
+        "value": "\\b(HDR)\\b"
+      }
+    },
+    {
+      "name": "HDR10",
+      "implementation": "ReleaseTitleSpecification",
+      "negate": false,
+      "required": false,
+      "fields": {
+        "value": "\\b(HDR10(?![+]|P(lus)?))"
+      }
+    }
+  ]
+}

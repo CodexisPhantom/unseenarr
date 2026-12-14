@@ -112,6 +112,9 @@ pub struct ScoreChange {
 #[serde(rename_all = "camelCase")]
 pub struct AppliedChange {
     kind: String,
+    /// `movie` or `show`: which guide the item belongs to. The same trash
+    /// id may exist once per kind, so a change is identified by all three.
+    media_kind: String,
     trash_id: String,
     name: String,
     /// `create`, `update` or `skip`.
@@ -181,11 +184,22 @@ struct SizeRow {
     max: Option<f64>,
 }
 
-fn quality_by_name(name: &str) -> Option<Quality> {
-    Quality::ALL
-        .iter()
-        .copied()
-        .find(|quality| quality.name().eq_ignore_ascii_case(name.trim()))
+/// The quality a guide item names, in the naming of its tree. The Sonarr
+/// tree says `Bluray-1080p Remux` where the Radarr tree says `Remux-1080p`;
+/// both resolve to the stored Radarr id, and the Sonarr compat layer maps
+/// that id back to Sonarr's on output. An unknown name in the tree's own
+/// naming is an error in the caller, never a guess at the other tree.
+fn quality_by_name(name: &str, media_kind: &str) -> Option<Quality> {
+    let wanted = name.trim();
+    Quality::ALL.iter().copied().find(|quality| {
+        if media_kind == db::profiles::SHOW {
+            quality
+                .sonarr_name()
+                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(wanted))
+        } else {
+            quality.name().eq_ignore_ascii_case(wanted)
+        }
+    })
 }
 
 fn cf_snapshot(row: &custom_formats::Model) -> Value {
@@ -206,6 +220,7 @@ fn cf_snapshot(row: &custom_formats::Model) -> Value {
 fn guide_profile(
     guide: &GuideProfile,
     formats: &HashMap<String, GuideCustomFormat>,
+    media_kind: &str,
 ) -> Result<ProfileSnapshot, String> {
     let mut items = Vec::new();
     let mut next_group = GROUP_ID_MIN;
@@ -216,7 +231,7 @@ fn guide_profile(
                 let quality_ids = members
                     .iter()
                     .map(|name| {
-                        quality_by_name(name)
+                        quality_by_name(name, media_kind)
                             .map(|quality| quality.id())
                             .ok_or_else(|| format!("unknown quality {name}"))
                     })
@@ -234,7 +249,7 @@ fn guide_profile(
                 });
             }
             None => {
-                let quality = quality_by_name(&entry.name)
+                let quality = quality_by_name(&entry.name, media_kind)
                     .ok_or_else(|| format!("unknown quality {}", entry.name))?;
                 if entry.name == guide.cutoff {
                     cutoff = Some(quality.id());
@@ -344,11 +359,11 @@ fn applied_size_ids(row: &trash_guide_items::Model, fallback: &[i32]) -> Vec<i32
         )
 }
 
-fn size_ids(guide: &QualitySize) -> Vec<i32> {
+fn size_ids(guide: &QualitySize, media_kind: &str) -> Vec<i32> {
     guide
         .qualities
         .iter()
-        .filter_map(|entry| quality_by_name(&entry.quality))
+        .filter_map(|entry| quality_by_name(&entry.quality, media_kind))
         .map(|quality| quality.id())
         .collect()
 }
@@ -402,7 +417,7 @@ async fn current_local(
             let defs = db::quality_definitions::list_for_kind(&state.db, &row.media_kind)
                 .await
                 .map_err(failed)?;
-            let ids = applied_size_ids(row, &size_ids(&guide));
+            let ids = applied_size_ids(row, &size_ids(&guide, &row.media_kind));
             Ok(Some(local_sizes(&defs, &ids)))
         }
         _ => Ok(None),
@@ -449,8 +464,11 @@ async fn guide_hash(state: &AppState, row: &trash_guide_items::Model) -> Result<
             .filter(|item| item.kind == trash::CUSTOM_FORMAT)
             .map(|item| ((item.media_kind.clone(), item.trash_id.clone()), item))
             .collect();
-        if let Ok(snapshot) = guide_profile(&guide, &format_map(&guide, &cf_rows, &row.media_kind))
-        {
+        if let Ok(snapshot) = guide_profile(
+            &guide,
+            &format_map(&guide, &cf_rows, &row.media_kind),
+            &row.media_kind,
+        ) {
             return Ok(trash::hash(&json!(snapshot)));
         }
     }
@@ -469,8 +487,12 @@ fn guide_snapshot(row: &trash_guide_items::Model, cf_rows: &CfRows<'_>) -> Optio
         }
         Kind::QualityProfile => {
             let guide = serde_json::from_value::<GuideProfile>(row.data.clone()).ok()?;
-            let mut snapshot =
-                guide_profile(&guide, &format_map(&guide, cf_rows, &row.media_kind)).ok()?;
+            let mut snapshot = guide_profile(
+                &guide,
+                &format_map(&guide, cf_rows, &row.media_kind),
+                &row.media_kind,
+            )
+            .ok()?;
             if let Some(name) = row
                 .applied_local
                 .as_ref()
@@ -487,7 +509,7 @@ fn guide_snapshot(row: &trash_guide_items::Model, cf_rows: &CfRows<'_>) -> Optio
                 .qualities
                 .iter()
                 .filter_map(|entry| {
-                    quality_by_name(&entry.quality).map(|quality| SizeRow {
+                    quality_by_name(&entry.quality, &row.media_kind).map(|quality| SizeRow {
                         quality_id: quality.id(),
                         min: entry.min,
                         preferred: entry.preferred,
@@ -578,6 +600,7 @@ fn plan(
     Planned {
         change: AppliedChange {
             kind: row.kind.clone(),
+            media_kind: row.media_kind.clone(),
             trash_id: row.trash_id.clone(),
             name: row.name.clone(),
             action: action.to_owned(),
@@ -707,7 +730,7 @@ async fn plan_profile(
         return Ok(());
     };
     let formats = format_map(&guide, cf_rows, &row.media_kind);
-    let Ok(mut snapshot) = guide_profile(&guide, &formats) else {
+    let Ok(mut snapshot) = guide_profile(&guide, &formats, &row.media_kind) else {
         invalid(planned);
         return Ok(());
     };
@@ -738,6 +761,12 @@ async fn plan_profile(
             .await
             .map_err(failed)?
             .ok_or_else(Problem::not_found)?;
+        if target.media_kind != row.media_kind {
+            return Err(Problem::validation(
+                "targetProfileId",
+                "must be a profile of the same media kind as the guide item",
+            ));
+        }
         if existing
             .as_ref()
             .is_some_and(|linked| linked.id != target.id)
@@ -910,7 +939,7 @@ async fn plan_quality_size(
     let mut rows = Vec::new();
     let mut wanted = Vec::new();
     for entry in &guide.qualities {
-        let Some(quality) = quality_by_name(&entry.quality) else {
+        let Some(quality) = quality_by_name(&entry.quality, &row.media_kind) else {
             continue;
         };
         let limits = SizeLimits {
@@ -1546,7 +1575,7 @@ pub(crate) async fn run_sync(state: &AppState) -> Result<SyncResult, Problem> {
         .into_iter()
         .map(|item| db::trash_guides::Values {
             kind: item.kind,
-            media_kind: db::trash_guides::MOVIE.to_owned(),
+            media_kind: item.media_kind.as_str().to_owned(),
             trash_id: item.trash_id,
             name: item.name,
             description: item.description,
