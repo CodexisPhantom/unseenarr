@@ -3756,7 +3756,12 @@ export interface components {
             qualityProfileIds: number[];
             /** Format: int32 */
             rootFolderId: number;
-            /** @description Search for the movie at once after adding it. Default `false`. */
+            /**
+             * @description Search for the movie at once after adding it. Default `false`.
+             *     Needs `search:run` in the root folder's library: without it the
+             *     movie is added without searching. The compat API's `searchForMovie`
+             *     behaves the same way.
+             */
             searchOnAdd?: boolean;
             tags?: number[];
             /** Format: int32 */

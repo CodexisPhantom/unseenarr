@@ -3,12 +3,13 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
-use db::entities::{movie_files, role_permissions, roles, user_roles};
+use db::entities::{movie_files, role_permissions, roles, user_role_libraries, user_roles};
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tower::ServiceExt;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const HOST: &str = "unseenarr.test";
@@ -131,16 +132,110 @@ impl App {
         .unwrap();
         (user_id, cookie.unwrap(), role.id)
     }
+
+    /// Attaches a role restricted to some libraries to an existing user.
+    async fn add_scoped_role(&self, user_id: &str, permissions: &[&str], library_ids: &[i32]) {
+        let role = roles::ActiveModel {
+            name: Set(format!("Scoped role of {user_id}")),
+            is_owner: Set(false),
+            created_at: Set(db::now()),
+            updated_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap();
+        for permission in permissions {
+            role_permissions::ActiveModel {
+                role_id: Set(role.id),
+                permission: Set((*permission).into()),
+            }
+            .insert(&self.state.db)
+            .await
+            .unwrap();
+        }
+        user_roles::ActiveModel {
+            user_id: Set(user_id.to_owned()),
+            role_id: Set(role.id),
+            all_libraries: Set(false),
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap();
+        for library_id in library_ids {
+            user_role_libraries::ActiveModel {
+                user_id: Set(user_id.to_owned()),
+                role_id: Set(role.id),
+                library_id: Set(*library_id),
+            }
+            .insert(&self.state.db)
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn add_indexer(&self, server: &MockServer) {
+        let (status, reply) = self
+            .owner(
+                Method::POST,
+                "/api/v1/indexers",
+                Some(json!({
+                    "name": "Alpha",
+                    "url": server.uri(),
+                    "apiKey": "indexer-key",
+                    "categories": [2000],
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+    }
 }
 
 const MOVIE: &str = include_str!("../../../fixtures/tmdb/movie_603.json");
 const NOT_FOUND: &str = include_str!("../../../fixtures/tmdb/error_not_found.json");
+const JACKETT_CAPS: &str = include_str!("../../../fixtures/torznab/jackett_caps.xml");
+const EMPTY_FEED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel></channel></rss>
+"#;
 
 const MOVIES: &str = "/api/v1/movies";
 const KEY: &str = "fixture-key-0123456789abcdef";
 
 fn json_body(body: &str, status: u16) -> ResponseTemplate {
     ResponseTemplate::new(status).set_body_raw(body.as_bytes().to_vec(), "application/json")
+}
+
+fn xml_body(body: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200)
+        .insert_header("content-type", "application/xml")
+        .set_body_string(body)
+}
+
+async fn mount_empty_indexer(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .respond_with(xml_body(JACKETT_CAPS))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "movie"))
+        .respond_with(xml_body(EMPTY_FEED))
+        .mount(server)
+        .await;
+}
+
+async fn search_reached_indexer(server: &MockServer) -> bool {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|request| {
+            request
+                .url
+                .query()
+                .is_some_and(|query| query.contains("t=movie"))
+        })
 }
 
 /// An app whose TMDB key is set, with a real root folder and two profiles.
@@ -311,6 +406,96 @@ async fn adding_takes_several_profiles_tags_and_options() {
     assert_eq!(movie["profiles"][0]["isPrimary"], true);
     assert_eq!(movie["profiles"][1]["qualityProfileId"], lib.hd);
     assert_eq!(movie["profiles"][1]["isPrimary"], false);
+}
+
+#[tokio::test]
+async fn search_on_add_needs_search_run_in_the_movie_library() {
+    for (email, scoped_elsewhere) in [
+        ("adder@example.com", false),
+        ("elsewhere@example.com", true),
+    ] {
+        let tmdb = MockServer::start().await;
+        tmdb_movie(&tmdb).await;
+        let lib = library(&tmdb).await;
+        let indexer = MockServer::start().await;
+        mount_empty_indexer(&indexer).await;
+        lib.app.add_indexer(&indexer).await;
+        let (user_id, cookie, _) = lib.app.member(email, &["library:add"]).await;
+        if scoped_elsewhere {
+            // The caller holds `search:run`, but only in another library.
+            let (status, other) = lib
+                .app
+                .owner(
+                    Method::POST,
+                    "/api/v1/libraries",
+                    Some(json!({ "name": "Other" })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{other}");
+            let other_id = other["id"].as_i64().unwrap() as i32;
+            lib.app
+                .add_scoped_role(&user_id, &["search:run"], &[other_id])
+                .await;
+        }
+        let (status, _, movie) = lib
+            .app
+            .send(
+                Method::POST,
+                MOVIES,
+                Some(&cookie),
+                Some(json!({
+                    "tmdbId": 603,
+                    "rootFolderId": lib.root,
+                    "qualityProfileIds": [lib.hd],
+                    "monitored": true,
+                    "searchOnAdd": true,
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{movie}");
+        assert_eq!(movie["monitored"], true);
+        // Give a wrongly ungated spawned search time to reach the indexer.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            !search_reached_indexer(&indexer).await,
+            "a search ran without `search:run` in the movie's library ({email})"
+        );
+    }
+
+    let tmdb = MockServer::start().await;
+    tmdb_movie(&tmdb).await;
+    let lib = library(&tmdb).await;
+    let indexer = MockServer::start().await;
+    mount_empty_indexer(&indexer).await;
+    lib.app.add_indexer(&indexer).await;
+    let (_, cookie, _) = lib
+        .app
+        .member("searcher@example.com", &["library:add", "search:run"])
+        .await;
+    let (status, _, movie) = lib
+        .app
+        .send(
+            Method::POST,
+            MOVIES,
+            Some(&cookie),
+            Some(json!({
+                "tmdbId": 603,
+                "rootFolderId": lib.root,
+                "qualityProfileIds": [lib.hd],
+                "monitored": true,
+                "searchOnAdd": true,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{movie}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !search_reached_indexer(&indexer).await {
+        assert!(
+            Instant::now() < deadline,
+            "search on add did not reach the indexer"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test]

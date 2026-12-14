@@ -1,7 +1,7 @@
 //! The collections resource (docs/03-domain-model.md, docs/05-api.md):
 //! read the collections of the library and monitor them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -129,6 +129,21 @@ async fn load(state: &AppState, id: i32) -> Result<collections::Model, Problem> 
         .ok_or_else(Problem::not_found)
 }
 
+/// Hides the collection defaults that point outside `allowed`: the root
+/// folder id and the quality profile paired with it. Returns whether the
+/// default root folder is visible to the caller.
+fn hide_invisible_defaults(row: &mut collections::Model, allowed: &BTreeSet<i32>) -> bool {
+    let Some(root_folder_id) = row.root_folder_id else {
+        return false;
+    };
+    if allowed.contains(&root_folder_id) {
+        return true;
+    }
+    row.root_folder_id = None;
+    row.quality_profile_id = None;
+    false
+}
+
 async fn movie_count(state: &AppState, id: i32) -> Result<i64, Problem> {
     Ok(db::collections::movie_counts(&state.db)
         .await
@@ -181,13 +196,9 @@ pub async fn list_collections(
                 rows.into_iter()
                     .filter_map(|mut row| {
                         let count = counts.get(&row.id).copied().unwrap_or(0);
-                        let folder_visible =
-                            row.root_folder_id.is_some_and(|rf| allowed.contains(&rf));
+                        let folder_visible = hide_invisible_defaults(&mut row, &allowed);
                         if count == 0 && !folder_visible {
                             return None;
-                        }
-                        if !folder_visible {
-                            row.root_folder_id = None;
                         }
                         Some(Collection::new(row, count))
                     })
@@ -222,35 +233,28 @@ pub async fn get_collection(
     let all_in_collection = db::movies::in_collection(&state.db, id)
         .await
         .map_err(failed)?;
-    let (in_library, taken): (_, HashSet<i32>) = match &allowed {
-        None => {
-            let taken = db::movies::tmdb_ids(&state.db)
-                .await
-                .map_err(failed)?
-                .into_iter()
-                .collect();
-            (all_in_collection, taken)
-        }
+    // The taken set is every movie in the library, in any library: a
+    // scoped caller must not see a movie of another library listed as
+    // missing (with its title and year), which would leak its existence
+    // outside the caller's scope (ADR 0012). Existence only, never which
+    // library holds it.
+    let taken: HashSet<i32> = db::movies::tmdb_ids(&state.db)
+        .await
+        .map_err(failed)?
+        .into_iter()
+        .collect();
+    let in_library = match &allowed {
+        None => all_in_collection,
         Some(allowed) => {
             let visible: Vec<_> = all_in_collection
                 .into_iter()
                 .filter(|movie| allowed.contains(&movie.model.root_folder_id))
                 .collect();
-            let folder_visible = row.root_folder_id.is_some_and(|rf| allowed.contains(&rf));
+            let folder_visible = hide_invisible_defaults(&mut row, allowed);
             if visible.is_empty() && !folder_visible {
                 return Err(Problem::not_found());
             }
-            if !folder_visible {
-                row.root_folder_id = None;
-            }
-            let taken = db::movies::list(&state.db)
-                .await
-                .map_err(failed)?
-                .into_iter()
-                .filter(|movie| allowed.contains(&movie.model.root_folder_id))
-                .map(|movie| movie.model.tmdb_id)
-                .collect();
-            (visible, taken)
+            visible
         }
     };
     let listed = match client(&state).await?.collection(row.tmdb_id).await {
@@ -356,6 +360,29 @@ pub(crate) async fn refresh_monitored(
     let mut failed = 0usize;
     let mut first_error = None;
     for row in monitored {
+        // A monitored collection whose defaults were deleted (the foreign
+        // keys set them null) cannot add movies. Fail loudly instead of
+        // silently skipping it on every refresh, so the missing defaults
+        // are visible in the task status until they are set again.
+        let missing_defaults: Vec<&str> = [
+            (row.root_folder_id.is_none(), "root folder"),
+            (row.quality_profile_id.is_none(), "quality profile"),
+        ]
+        .into_iter()
+        .filter_map(|(missing, name)| missing.then_some(name))
+        .collect();
+        if !missing_defaults.is_empty() {
+            failed += 1;
+            if first_error.is_none() {
+                first_error = Some(format!(
+                    "collection {} ({}) is monitored but has no {}: set the collection defaults before it can add movies",
+                    row.id,
+                    row.title,
+                    missing_defaults.join(" and ")
+                ));
+            }
+            continue;
+        }
         let listed = match provider.collection(row.tmdb_id).await {
             Ok(collection) => collection.movies,
             // TMDB dropped the collection: its movies stay as they are.
@@ -518,6 +545,26 @@ pub async fn update_collection(
     if let Some(provider) = provider {
         add_missing(&state, provider.as_ref(), &after, &listed, &actor, &ip).await?;
     }
-    let count = movie_count(&state, id).await?;
-    Ok(Json(Collection::new(after, count)))
+    // A scoped caller sees only its own movies counted and only the
+    // defaults that point into its libraries, as in the list and detail
+    // routes.
+    let (shown, count) = match &allowed {
+        None => {
+            let count = movie_count(&state, id).await?;
+            (after, count)
+        }
+        Some(allowed) => {
+            let visible = db::movies::in_collection(&state.db, id)
+                .await
+                .map_err(failed)?
+                .into_iter()
+                .filter(|movie| allowed.contains(&movie.model.root_folder_id))
+                .count();
+            let count = i64::try_from(visible).unwrap_or(i64::MAX);
+            let mut shown = after;
+            hide_invisible_defaults(&mut shown, allowed);
+            (shown, count)
+        }
+    };
+    Ok(Json(Collection::new(shown, count)))
 }

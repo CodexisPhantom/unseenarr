@@ -134,6 +134,9 @@ pub struct NewMovie {
     #[serde(default)]
     tags: Vec<i32>,
     /// Search for the movie at once after adding it. Default `false`.
+    /// Needs `search:run` in the root folder's library: without it the
+    /// movie is added without searching. The compat API's `searchForMovie`
+    /// behaves the same way.
     #[serde(default)]
     search_on_add: bool,
 }
@@ -471,18 +474,28 @@ pub async fn create_movie(
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     state.publish_movie_changed_in_library(created.model.id, root.library_id);
     if body.search_on_add && created.model.monitored {
-        // Indexers can be slow or down. The response must not wait for them.
-        let state = state.clone();
-        let created = created.clone();
-        tokio::spawn(async move {
-            if let Err(problem) = crate::missing_search::search_movie(&state, &created).await {
-                tracing::warn!(
-                    movie_id = created.model.id,
-                    detail = %problem.title,
-                    "search on add failed"
-                );
-            }
-        });
+        // Searching needs `search:run` for the movie's library, on top of
+        // the `library:add` this route already required. Without it the
+        // movie stays added and no search runs, as in the compat add.
+        if caller.allows_in_library(Permission::SearchRun, root.library_id) {
+            // Indexers can be slow or down. The response must not wait for them.
+            let state = state.clone();
+            let created = created.clone();
+            tokio::spawn(async move {
+                if let Err(problem) = crate::missing_search::search_movie(&state, &created).await {
+                    tracing::warn!(
+                        movie_id = created.model.id,
+                        detail = %problem.title,
+                        "search on add failed"
+                    );
+                }
+            });
+        } else {
+            tracing::warn!(
+                movie_id = created.model.id,
+                "search on add skipped, caller lacks `search:run` in the movie's library"
+            );
+        }
     }
     Ok((StatusCode::CREATED, Json(created.into())))
 }

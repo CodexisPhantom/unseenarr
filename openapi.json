@@ -13870,7 +13870,7 @@
           },
           "searchOnAdd": {
             "type": "boolean",
-            "description": "Search for the movie at once after adding it. Default `false`."
+            "description": "Search for the movie at once after adding it. Default `false`.\nNeeds `search:run` in the root folder's library: without it the\nmovie is added without searching. The compat API's `searchForMovie`\nbehaves the same way."
           },
           "tags": {
             "type": "array",

@@ -127,6 +127,13 @@ can have several unmanaged files.
 
 Collections created from a monitored collection carry the defaults (root
 folder, quality profile, minimum availability) for movies added from it.
+Deleting a collection's default root folder or quality profile sets the
+matching column null. A monitored collection with a null default adds
+nothing on refresh and fails that refresh with an error naming the
+collection (see [05-api.md](05-api.md#collections)). A movie deleted
+with `addImportExclusion=true` is never re-added by a monitored
+collection; one deleted without an exclusion is re-added like any other
+missing movie.
 
 ## Search and download tables
 

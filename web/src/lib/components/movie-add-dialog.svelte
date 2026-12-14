@@ -2,7 +2,15 @@
 	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
 	import FieldError from '#lib/components/field-error.svelte';
-	import { loadChoices, lookupYear, pickId, saveChoices, type MovieLookup } from '#lib/add.js';
+	import {
+		effectiveSearchOnAdd,
+		loadChoices,
+		lookupYear,
+		pickId,
+		saveChoices,
+		type MovieLookup
+	} from '#lib/add.js';
+	import { session } from '#lib/session.svelte.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
 	import * as Dialog from '#lib/components/ui/dialog/index.js';
@@ -13,7 +21,7 @@
 	import { applyError, problemError } from '#lib/problem-errors.js';
 
 	type Tag = { id: number; label: string };
-	type RootFolder = { id: number; path: string; accessible: boolean };
+	type RootFolder = { id: number; path: string; libraryId: number; accessible: boolean };
 	type Profile = { id: number; name: string };
 
 	let {
@@ -61,6 +69,14 @@
 		fieldErrors = {};
 	});
 
+	// Searching at once needs `search:run` in the selected folder's library;
+	// without it the switch is hidden and nothing is sent.
+	const selectedRootFolder = $derived(rootFolders.find((folder) => folder.id === rootFolderId));
+	const canSearch = $derived(
+		selectedRootFolder !== undefined &&
+			session.canInLibrary('search:run', selectedRootFolder.libraryId)
+	);
+
 	const queryClient = useQueryClient();
 	const add = createMutation(() => ({
 		mutationFn: async () => {
@@ -74,7 +90,7 @@
 					qualityProfileIds: [profileId],
 					minimumAvailability: availability,
 					monitored,
-					searchOnAdd: monitored && searchOnAdd,
+					searchOnAdd: effectiveSearchOnAdd(monitored, searchOnAdd, canSearch),
 					tags: tagIds
 				}
 			});
@@ -174,12 +190,14 @@
 				<Label for="add-monitored">Monitored</Label>
 				<Switch id="add-monitored" bind:checked={monitored} />
 			</div>
-			<div class="flex items-center justify-between gap-4">
-				<Label for="add-search-on-add">Search when added</Label>
-				<Switch id="add-search-on-add" bind:checked={searchOnAdd} disabled={!monitored} />
-			</div>
-			{#if !monitored}
-				<p class="text-sm text-muted-foreground">Search on add needs a monitored movie.</p>
+			{#if canSearch}
+				<div class="flex items-center justify-between gap-4">
+					<Label for="add-search-on-add">Search when added</Label>
+					<Switch id="add-search-on-add" bind:checked={searchOnAdd} disabled={!monitored} />
+				</div>
+				{#if !monitored}
+					<p class="text-sm text-muted-foreground">Search on add needs a monitored movie.</p>
+				{/if}
 			{/if}
 			{#if tags.length > 0}
 				<fieldset class="grid gap-2">
