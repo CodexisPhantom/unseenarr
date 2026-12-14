@@ -396,6 +396,11 @@ fn app_router_passes_route_coverage() {
                 path: "/api/v1/tasks/{name}/run".to_owned(),
                 access: Some(Access::Permission(Permission::SystemTasks)),
             },
+            RouteEntry {
+                method: Method::GET,
+                path: "/api/v1/metrics".to_owned(),
+                access: Some(Access::Permission(Permission::SystemMetrics)),
+            },
             profiles(Method::GET, "/api/v1/backups", Permission::SystemBackup),
             profiles(Method::POST, "/api/v1/backups", Permission::SystemBackup),
             profiles(
