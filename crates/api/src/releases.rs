@@ -33,6 +33,7 @@ use crate::AppState;
 use crate::access::{Require, SearchRun, ensure_root_folder_access};
 use crate::auth::hex;
 use crate::error::Problem;
+use crate::indexer_backoff::{IndexerFailure, record_failure, record_success, skipped_message};
 use crate::proxy::indexer_client;
 
 /// Supported indexer kinds.
@@ -161,6 +162,34 @@ pub struct IndexerSearchError {
     pub indexer_id: i32,
     pub indexer_name: String,
     pub message: String,
+    /// The instant until which the indexer is backed off, when this
+    /// failure backed it off or it was skipped for an active back-off
+    /// (issue #336). Absent for failures that carry no back-off.
+    pub backoff_until: Option<String>,
+    /// Consecutive failures behind the back-off, under the same rule.
+    pub consecutive_failures: Option<i32>,
+}
+
+impl IndexerSearchError {
+    pub(crate) fn plain(indexer_id: i32, indexer_name: String, message: String) -> Self {
+        Self {
+            indexer_id,
+            indexer_name,
+            message,
+            backoff_until: None,
+            consecutive_failures: None,
+        }
+    }
+
+    /// The skip of an indexer that is backed off (issue #336).
+    pub(crate) fn backed_off(model: &db::entities::indexers::Model, message: String) -> Self {
+        Self {
+            consecutive_failures: (model.consecutive_failures > 0)
+                .then_some(model.consecutive_failures),
+            backoff_until: model.backoff_until.clone(),
+            ..Self::plain(model.id, model.name.clone(), message)
+        }
+    }
 }
 
 /// Result of a manual release search for one movie and one movie profile.
@@ -206,7 +235,7 @@ struct IndexerOutcome {
     indexer_name: String,
     indexer_priority: i32,
     indexer_tags: Vec<i32>,
-    result: Result<(Vec<FetchedPayload>, Option<u32>), String>,
+    result: Result<(Vec<FetchedPayload>, Option<u32>), IndexerFailure>,
 }
 
 fn failed(error: impl std::fmt::Display) -> Problem {
@@ -511,6 +540,7 @@ pub(crate) async fn search_movie_profile(
 
     let mut ordered_errors: Vec<(usize, IndexerSearchError)> = Vec::new();
     let mut join_set: JoinSet<IndexerOutcome> = JoinSet::new();
+    let backoff_now = Utc::now();
 
     for (order, indexer) in enabled_indexers.into_iter().enumerate() {
         let model = indexer.model;
@@ -518,12 +548,18 @@ pub(crate) async fn search_movie_profile(
         if !matches!(kind.as_str(), TORZNAB | NEWZNAB) {
             ordered_errors.push((
                 order,
-                IndexerSearchError {
-                    indexer_id: model.id,
-                    indexer_name: model.name,
-                    message: format!("unsupported indexer kind `{kind}`"),
-                },
+                IndexerSearchError::plain(
+                    model.id,
+                    model.name,
+                    format!("unsupported indexer kind `{kind}`"),
+                ),
             ));
+            continue;
+        }
+        // A backed-off indexer is not hit at all (issue #336); the skip
+        // itself is not a failure and does not extend the back-off.
+        if let Some(message) = skipped_message(&model, backoff_now) {
+            ordered_errors.push((order, IndexerSearchError::backed_off(&model, message)));
             continue;
         }
         let api_key = match decrypt(&state.secrets, &model.api_key) {
@@ -531,11 +567,11 @@ pub(crate) async fn search_movie_profile(
             Err(_) => {
                 ordered_errors.push((
                     order,
-                    IndexerSearchError {
-                        indexer_id: model.id,
-                        indexer_name: model.name,
-                        message: "The stored API key cannot be read; enter it again".to_owned(),
-                    },
+                    IndexerSearchError::plain(
+                        model.id,
+                        model.name,
+                        "The stored API key cannot be read; enter it again".to_owned(),
+                    ),
                 ));
                 continue;
             }
@@ -545,11 +581,11 @@ pub(crate) async fn search_movie_profile(
             Err(_) => {
                 ordered_errors.push((
                     order,
-                    IndexerSearchError {
-                        indexer_id: model.id,
-                        indexer_name: model.name,
-                        message: "The stored categories could not be read".to_owned(),
-                    },
+                    IndexerSearchError::plain(
+                        model.id,
+                        model.name,
+                        "The stored categories could not be read".to_owned(),
+                    ),
                 ));
                 continue;
             }
@@ -564,14 +600,14 @@ pub(crate) async fn search_movie_profile(
             Err(problem) => {
                 ordered_errors.push((
                     order,
-                    IndexerSearchError {
-                        indexer_id: model.id,
-                        indexer_name: model.name,
-                        message: problem
+                    IndexerSearchError::plain(
+                        model.id,
+                        model.name,
+                        problem
                             .detail
                             .clone()
                             .unwrap_or_else(|| problem.title.clone()),
-                    },
+                    ),
                 ));
                 continue;
             }
@@ -611,7 +647,7 @@ pub(crate) async fn search_movie_profile(
                             retention_days,
                         )
                     })
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| IndexerFailure::from_newznab(&error))
                 }
                 _ => {
                     let query = MovieQuery {
@@ -633,7 +669,7 @@ pub(crate) async fn search_movie_profile(
                             None,
                         )
                     })
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| IndexerFailure::from_torznab(&error))
                 }
             };
             IndexerOutcome {
@@ -652,6 +688,7 @@ pub(crate) async fn search_movie_profile(
         match joined {
             Ok(outcome) => match outcome.result {
                 Ok((found, retention_days)) => {
+                    record_success(&state, outcome.indexer_id).await;
                     let batch = found
                         .into_iter()
                         .map(|payload| FetchedRelease {
@@ -665,21 +702,24 @@ pub(crate) async fn search_movie_profile(
                         .collect();
                     fetched_batches.push((outcome.order, batch));
                 }
-                Err(message) => {
+                Err(failure) => {
                     tracing::warn!(
                         indexer_id = outcome.indexer_id,
                         indexer = %outcome.indexer_name,
-                        error = %message,
+                        error = %failure.message,
                         "indexer search failed"
                     );
-                    ordered_errors.push((
-                        outcome.order,
-                        IndexerSearchError {
-                            indexer_id: outcome.indexer_id,
-                            indexer_name: outcome.indexer_name,
-                            message,
-                        },
-                    ));
+                    let recorded = record_failure(&state, outcome.indexer_id, &failure).await;
+                    let mut error = IndexerSearchError::plain(
+                        outcome.indexer_id,
+                        outcome.indexer_name,
+                        failure.message,
+                    );
+                    if let Some((failures, until)) = recorded {
+                        error.consecutive_failures = Some(failures);
+                        error.backoff_until = until;
+                    }
+                    ordered_errors.push((outcome.order, error));
                 }
             },
             Err(error) => {

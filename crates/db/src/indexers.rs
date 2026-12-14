@@ -3,6 +3,9 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::time::Duration;
+
+use chrono::{DateTime, TimeDelta, Utc};
 
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait,
@@ -33,6 +36,9 @@ pub struct Values {
     pub priority: i32,
     pub use_proxy: bool,
     pub enabled: bool,
+    /// Floor, in seconds, under every back-off wait for this indexer
+    /// (issue #336). The API validates the range; imports pass 0.
+    pub minimum_delay_seconds: i32,
     pub tags: Vec<i32>,
 }
 
@@ -49,6 +55,7 @@ impl fmt::Debug for Values {
             .field("priority", &self.priority)
             .field("use_proxy", &self.use_proxy)
             .field("enabled", &self.enabled)
+            .field("minimum_delay_seconds", &self.minimum_delay_seconds)
             .field("tags", &self.tags)
             .finish()
     }
@@ -158,6 +165,7 @@ pub async fn create(db: &DatabaseConnection, values: Values) -> Result<Indexer, 
         priority: Set(values.priority),
         use_proxy: Set(values.use_proxy),
         enabled: Set(values.enabled),
+        minimum_delay_seconds: Set(checked_minimum_delay(values.minimum_delay_seconds)),
         created_at: Set(crate::now()),
         ..Default::default()
     }
@@ -176,11 +184,16 @@ pub async fn update(
 ) -> Result<Indexer, IndexerError> {
     check_api_key(&values.api_key)?;
     let txn = db.begin().await?;
-    let mut indexer: indexers::ActiveModel = indexers::Entity::find_by_id(id)
+    let stored = indexers::Entity::find_by_id(id)
         .one(&txn)
         .await?
-        .ok_or(IndexerError::NotFound)?
-        .into();
+        .ok_or(IndexerError::NotFound)?;
+    // Pointing the indexer somewhere else (or at last giving it a usable
+    // key) makes an old back-off meaningless: the next search tries the
+    // new endpoint at once instead of waiting out the old one's failure.
+    let identity_changed =
+        stored.url != values.url || stored.kind != values.kind || stored.api_key != values.api_key;
+    let mut indexer: indexers::ActiveModel = stored.into();
     indexer.name = Set(values.name);
     indexer.kind = Set(values.kind);
     indexer.url = Set(values.url);
@@ -190,6 +203,11 @@ pub async fn update(
     indexer.priority = Set(values.priority);
     indexer.use_proxy = Set(values.use_proxy);
     indexer.enabled = Set(values.enabled);
+    indexer.minimum_delay_seconds = Set(checked_minimum_delay(values.minimum_delay_seconds));
+    if identity_changed {
+        indexer.consecutive_failures = Set(0);
+        indexer.backoff_until = Set(None);
+    }
     indexer.update(&txn).await?;
     set_tags(&txn, id, &values.tags).await?;
     txn.commit().await?;
@@ -225,6 +243,100 @@ pub async fn set_rss_last_seen(
     Ok(())
 }
 
+/// The longest back-off wait, in seconds (issue #336): even an indexer
+/// asking for longer (or failing for days) is tried again within a day.
+pub const MAX_BACKOFF_SECONDS: u64 = 86_400;
+/// The first back-off wait, in seconds, before it doubles per failure.
+pub const BACKOFF_BASE_SECONDS: u64 = 60;
+/// The largest configurable per-indexer minimum delay, in seconds (a day).
+pub const MAX_MINIMUM_DELAY_SECONDS: i32 = MAX_BACKOFF_SECONDS as i32;
+
+fn checked_minimum_delay(seconds: i32) -> i32 {
+    seconds.clamp(0, MAX_MINIMUM_DELAY_SECONDS)
+}
+
+/// How long to wait before using an indexer again after a retryable
+/// failure (issue #336, docs/08-integrations.md): the wait the indexer
+/// asked for (`Retry-After`), when it gave one, else an exponential wait
+/// from [`BACKOFF_BASE_SECONDS`] doubling per consecutive failure. The
+/// indexer's own `minimum_delay_seconds` floors the wait either way, and
+/// no wait is longer than [`MAX_BACKOFF_SECONDS`].
+pub fn backoff_wait(
+    consecutive_failures: i32,
+    retry_after: Option<Duration>,
+    minimum_delay_seconds: i32,
+) -> Duration {
+    let exponential = {
+        let doublings = consecutive_failures.saturating_sub(1).max(0) as u32;
+        BACKOFF_BASE_SECONDS
+            .saturating_mul(1u64 << doublings.min(63))
+            .min(MAX_BACKOFF_SECONDS)
+    };
+    let suggested = retry_after.map_or(exponential, |wait| {
+        wait.as_secs()
+            .saturating_add(u64::from(wait.subsec_nanos() > 0))
+            .min(MAX_BACKOFF_SECONDS)
+    });
+    let floor = u64::try_from(checked_minimum_delay(minimum_delay_seconds)).unwrap_or(0);
+    Duration::from_secs(suggested.max(floor).min(MAX_BACKOFF_SECONDS))
+}
+
+/// The instant until which `model` is backed off at `now`, when that
+/// instant is still in the future. An unreadable stored timestamp counts
+/// as not backed off, so a corrupt row cannot hide an indexer forever.
+pub fn backed_off_until(model: &indexers::Model, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let until = model.backoff_until.as_deref()?;
+    let until = DateTime::parse_from_rfc3339(until)
+        .ok()?
+        .with_timezone(&Utc);
+    (until > now).then_some(until)
+}
+
+fn format_timestamp(value: DateTime<Utc>) -> String {
+    value.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
+
+/// Records one retryable failure: bumps the consecutive count and backs
+/// the indexer off until `now + wait` (see [`backoff_wait`]). Returns the
+/// updated indexer, or `None` when it no longer exists.
+pub async fn record_failure(
+    db: &DatabaseConnection,
+    id: i32,
+    retry_after: Option<Duration>,
+    now: DateTime<Utc>,
+) -> Result<Option<Indexer>, DbErr> {
+    let Some(row) = find(db, id).await? else {
+        return Ok(None);
+    };
+    let failures = row.model.consecutive_failures.saturating_add(1).max(1);
+    let wait = backoff_wait(failures, retry_after, row.model.minimum_delay_seconds);
+    let until = now + TimeDelta::from_std(wait).unwrap_or_default();
+    let mut active: indexers::ActiveModel = row.model.into();
+    active.consecutive_failures = Set(failures);
+    active.backoff_until = Set(Some(format_timestamp(until)));
+    active.update(db).await?;
+    find(db, id).await
+}
+
+/// Clears the failure count and back-off after a success. A row that is
+/// already clean is left untouched, so healthy indexers are not rewritten
+/// on every search.
+pub async fn record_success(db: &DatabaseConnection, id: i32) -> Result<Indexer, DbErr> {
+    let row = find(db, id)
+        .await?
+        .ok_or(DbErr::Custom("indexer not found".into()))?;
+    if row.model.consecutive_failures == 0 && row.model.backoff_until.is_none() {
+        return Ok(row);
+    }
+    let mut active: indexers::ActiveModel = row.model.into();
+    active.consecutive_failures = Set(0);
+    active.backoff_until = Set(None);
+    active.update(db).await?;
+    find(db, id)
+        .await?
+        .ok_or(DbErr::Custom("indexer not found".into()))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -244,6 +356,7 @@ mod tests {
             priority: 25,
             use_proxy: true,
             enabled: true,
+            minimum_delay_seconds: 0,
             tags: vec![],
         }
     }
@@ -295,9 +408,13 @@ mod tests {
 
         let mut changed = values("Beta");
         changed.priority = 10;
+        changed.minimum_delay_seconds = 45;
         changed.tags = vec![a];
         let updated = update(&db, beta.model.id, changed).await.unwrap();
         assert_eq!((updated.model.priority, updated.tags), (10, vec![a]));
+        assert_eq!(updated.model.minimum_delay_seconds, 45);
+        assert_eq!(updated.model.consecutive_failures, 0);
+        assert_eq!(updated.model.backoff_until, None);
         assert!(matches!(
             update(&db, 999, values("x")).await,
             Err(IndexerError::NotFound)
@@ -360,5 +477,124 @@ mod tests {
         let mut unset = values("Unset");
         unset.api_key = String::new();
         create(&db, unset).await.unwrap();
+    }
+
+    #[test]
+    fn backoff_wait_doubles_retry_after_wins_and_the_floor_applies() {
+        // No guidance from the indexer: 60 s doubling per failure.
+        assert_eq!(backoff_wait(1, None, 0), Duration::from_secs(60));
+        assert_eq!(backoff_wait(2, None, 0), Duration::from_secs(120));
+        assert_eq!(backoff_wait(4, None, 0), Duration::from_secs(480));
+        assert_eq!(backoff_wait(0, None, 0), Duration::from_secs(60));
+        // The exponential wait is capped at a day however often it failed.
+        assert_eq!(
+            backoff_wait(40, None, 0),
+            Duration::from_secs(MAX_BACKOFF_SECONDS)
+        );
+        // A stated Retry-After replaces the exponential wait...
+        assert_eq!(
+            backoff_wait(3, Some(Duration::from_secs(30)), 0),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            backoff_wait(1, Some(Duration::from_secs(3600)), 0),
+            Duration::from_secs(3600)
+        );
+        // ...but is capped too, and never rounded below what was asked.
+        assert_eq!(
+            backoff_wait(1, Some(Duration::from_secs(u64::MAX)), 0),
+            Duration::from_secs(MAX_BACKOFF_SECONDS)
+        );
+        assert_eq!(
+            backoff_wait(1, Some(Duration::from_millis(1500)), 0),
+            Duration::from_secs(2)
+        );
+        // The configured minimum delay floors every wait.
+        assert_eq!(
+            backoff_wait(1, Some(Duration::from_secs(30)), 300),
+            Duration::from_secs(300)
+        );
+        assert_eq!(backoff_wait(1, None, 300), Duration::from_secs(300));
+        assert_eq!(backoff_wait(1, None, -5), Duration::from_secs(60));
+    }
+
+    fn at(second: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(second, 0).unwrap()
+    }
+
+    #[tokio::test]
+    async fn failures_back_off_until_the_wait_passes_and_success_resets() {
+        let (db, _dir) = temp_db().await;
+        let mut guarded = values("Guarded");
+        guarded.minimum_delay_seconds = 90;
+        let created = create(&db, guarded).await.unwrap();
+        let id = created.model.id;
+        assert_eq!(created.model.minimum_delay_seconds, 90);
+        assert!(backed_off_until(&created.model, at(1_700_000_000)).is_none());
+
+        // First failure with no guidance: the 90 s floor beats 60 s.
+        let failed = record_failure(&db, id, None, at(1_700_000_000))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(failed.model.consecutive_failures, 1);
+        assert_eq!(
+            backed_off_until(&failed.model, at(1_700_000_000)).unwrap(),
+            at(1_700_000_090)
+        );
+        assert!(backed_off_until(&failed.model, at(1_700_000_090)).is_none());
+        assert!(backed_off_until(&failed.model, at(1_700_000_091)).is_none());
+
+        // A stated Retry-After wins over both the exponential wait and,
+        // when it is longer, the floor.
+        let failed = record_failure(&db, id, Some(Duration::from_secs(600)), at(1_700_000_091))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(failed.model.consecutive_failures, 2);
+        assert_eq!(
+            backed_off_until(&failed.model, at(1_700_000_091)).unwrap(),
+            at(1_700_000_691)
+        );
+
+        // Success clears the count and the back-off.
+        let cleared = record_success(&db, id).await.unwrap();
+        assert_eq!(cleared.model.consecutive_failures, 0);
+        assert_eq!(cleared.model.backoff_until, None);
+        // A second success on a clean row is a no-op success.
+        record_success(&db, id).await.unwrap();
+        assert!(
+            record_failure(&db, 999, None, at(1_700_000_000))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn editing_the_url_or_key_clears_a_backoff_but_a_rename_does_not() {
+        let (db, _dir) = temp_db().await;
+        let created = create(&db, values("Moving")).await.unwrap();
+        let id = created.model.id;
+        record_failure(&db, id, None, at(1_700_000_000))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut renamed = values("Renamed");
+        renamed.url = created.model.url.clone();
+        renamed.api_key = created.model.api_key.clone();
+        let renamed = update(&db, id, renamed).await.unwrap();
+        assert_eq!(
+            renamed.model.consecutive_failures, 1,
+            "a rename keeps the back-off"
+        );
+
+        let mut moved = values("Renamed");
+        moved.url = "http://elsewhere.test/api".into();
+        moved.api_key = created.model.api_key.clone();
+        let moved = update(&db, id, moved).await.unwrap();
+        assert_eq!(moved.model.consecutive_failures, 0);
+        assert_eq!(moved.model.backoff_until, None);
     }
 }

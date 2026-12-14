@@ -23,6 +23,7 @@ mod import_exclusions;
 mod import_settings;
 pub mod import_sources;
 pub mod importer;
+mod indexer_backoff;
 mod indexers;
 mod libraries;
 mod library;

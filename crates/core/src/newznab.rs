@@ -28,6 +28,10 @@ pub enum NewznabError {
     /// HTTP 429, or Newznab error 429 / 500 / 501 (request or download limit).
     /// The caller backs off for `retry_after`, when the indexer said how long.
     RateLimited { retry_after: Option<Duration> },
+    /// The indexer's advertised capabilities cannot serve this request
+    /// (no search mode for it, or a missing required query field). This is
+    /// a configuration gap, not a failure of the indexer.
+    Unsupported(String),
     /// No answer, or an answer that is not Newznab.
     Unavailable(String),
 }
@@ -48,6 +52,7 @@ impl fmt::Display for NewznabError {
                 wait.as_secs()
             ),
             Self::RateLimited { retry_after: None } => f.write_str("the indexer is rate limiting"),
+            Self::Unsupported(reason) => f.write_str(reason),
             Self::Unavailable(reason) => write!(f, "the indexer is not available: {reason}"),
         }
     }
@@ -476,7 +481,7 @@ pub fn movie_params(caps: &Caps, query: &MovieQuery) -> Result<Params, NewznabEr
     if params.is_empty() {
         let supports_text = caps.search.as_ref().is_some_and(|mode| mode.supports("q"));
         if !supports_text || title.is_empty() {
-            return Err(NewznabError::Unavailable(
+            return Err(NewznabError::Unsupported(
                 "the indexer cannot search for this movie".to_owned(),
             ));
         }
@@ -496,13 +501,13 @@ pub fn movie_params(caps: &Caps, query: &MovieQuery) -> Result<Params, NewznabEr
 pub fn text_params(caps: &Caps, query: &str, category_ids: &[i32]) -> Result<Params, NewznabError> {
     let text = query.trim();
     if text.is_empty() {
-        return Err(NewznabError::Unavailable(
+        return Err(NewznabError::Unsupported(
             "the search text must not be empty".to_owned(),
         ));
     }
     let supports_text = caps.search.as_ref().is_some_and(|mode| mode.supports("q"));
     if !supports_text {
-        return Err(NewznabError::Unavailable(
+        return Err(NewznabError::Unsupported(
             "the indexer does not support text search".to_owned(),
         ));
     }
@@ -522,7 +527,7 @@ pub fn rss_params(caps: &Caps, category_ids: &[i32]) -> Result<Params, NewznabEr
         (Some(_), _) => "movie",
         (None, Some(_)) => "search",
         (None, None) => {
-            return Err(NewznabError::Unavailable(
+            return Err(NewznabError::Unsupported(
                 "the indexer advertises no search".to_owned(),
             ));
         }

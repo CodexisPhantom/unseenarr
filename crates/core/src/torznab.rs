@@ -26,9 +26,13 @@ pub enum TorznabError {
     ApiKey,
     /// The indexer answered with an `<error>` element.
     Indexer { code: u32, description: String },
-    /// HTTP 429. The caller backs off for `retry_after`, when the indexer
-    /// said how long.
+    /// HTTP 429, or an `<error>` element with code 429. The caller backs
+    /// off for `retry_after`, when the indexer said how long.
     RateLimited { retry_after: Option<Duration> },
+    /// The indexer's advertised capabilities cannot serve this request
+    /// (no search mode for it, or a missing required query field). This is
+    /// a configuration gap, not a failure of the indexer.
+    Unsupported(String),
     /// No answer, or an answer that is not Torznab.
     Unavailable(String),
 }
@@ -49,6 +53,7 @@ impl fmt::Display for TorznabError {
                 wait.as_secs()
             ),
             Self::RateLimited { retry_after: None } => f.write_str("the indexer is rate limiting"),
+            Self::Unsupported(reason) => f.write_str(reason),
             Self::Unavailable(reason) => write!(f, "the indexer is not available: {reason}"),
         }
     }
@@ -174,8 +179,9 @@ fn snippet(body: &str) -> String {
         .collect()
 }
 
-/// The error of an `<error code= description=/>` document.
-fn error_element(root: Node) -> Option<TorznabError> {
+/// The error of an `<error code= description=/>` document. `retry_after`
+/// is the response header, when the answer came over HTTP.
+fn error_element(root: Node, retry_after: Option<Duration>) -> Option<TorznabError> {
     if root.tag_name().name() != "error" {
         return None;
     }
@@ -183,13 +189,13 @@ fn error_element(root: Node) -> Option<TorznabError> {
         .attribute("code")
         .and_then(|code| code.parse().ok())
         .unwrap_or(900);
-    Some(if (100..110).contains(&code) {
-        TorznabError::ApiKey
-    } else {
-        TorznabError::Indexer {
+    Some(match code {
+        100..110 => TorznabError::ApiKey,
+        429 => TorznabError::RateLimited { retry_after },
+        _ => TorznabError::Indexer {
             code,
             description: root.attribute("description").unwrap_or_default().to_owned(),
-        }
+        },
     })
 }
 
@@ -217,7 +223,7 @@ fn mode(searching: Node, name: &str) -> Option<SearchMode> {
 pub fn parse_caps(xml: &str) -> Result<Caps, TorznabError> {
     let document = parse_document(xml)?;
     let root = document.root_element();
-    if let Some(error) = error_element(root) {
+    if let Some(error) = error_element(root, None) {
         return Err(error);
     }
     if root.tag_name().name() != "caps" {
@@ -370,7 +376,7 @@ fn release(item: Node) -> Option<Release> {
 pub fn parse_feed(xml: &str) -> Result<Vec<Release>, TorznabError> {
     let document = parse_document(xml)?;
     let root = document.root_element();
-    if let Some(error) = error_element(root) {
+    if let Some(error) = error_element(root, None) {
         return Err(error);
     }
     if root.tag_name().name() != "rss" {
@@ -425,7 +431,7 @@ pub fn movie_params(caps: &Caps, query: &MovieQuery) -> Result<Params, TorznabEr
     if params.is_empty() {
         let supports_text = caps.search.as_ref().is_some_and(|mode| mode.supports("q"));
         if !supports_text || title.is_empty() {
-            return Err(TorznabError::Unavailable(
+            return Err(TorznabError::Unsupported(
                 "the indexer cannot search for this movie".to_owned(),
             ));
         }
@@ -503,7 +509,7 @@ pub fn tv_params(caps: &Caps, query: &TvQuery) -> Result<Params, TorznabError> {
     if params.is_empty() {
         let supports_text = caps.search.as_ref().is_some_and(|mode| mode.supports("q"));
         if !supports_text || title.is_empty() {
-            return Err(TorznabError::Unavailable(
+            return Err(TorznabError::Unsupported(
                 "the indexer cannot search for this show".to_owned(),
             ));
         }
@@ -521,7 +527,7 @@ pub fn feed_params(caps: &Caps, category_ids: &[i32]) -> Result<Params, TorznabE
         (Some(_), _) => "movie",
         (None, Some(_)) => "search",
         (None, None) => {
-            return Err(TorznabError::Unavailable(
+            return Err(TorznabError::Unsupported(
                 "the indexer advertises no search".to_owned(),
             ));
         }
@@ -582,7 +588,7 @@ impl TorznabClient {
             .map_err(|error| self.scrub_key(unavailable(error)))?;
         // Indexers put the error element on 200 and on 4xx alike.
         if let Ok(document) = Document::parse(&body)
-            && let Some(error) = error_element(document.root_element())
+            && let Some(error) = error_element(document.root_element(), retry_after)
         {
             return Err(self.scrub_key(error));
         }

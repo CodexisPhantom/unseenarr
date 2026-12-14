@@ -17,6 +17,7 @@ use crate::AppState;
 use crate::access::{IndexersManage, IndexersRead, Require};
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
 use crate::error::Problem;
+use crate::indexer_backoff::{IndexerFailure, record_failure, record_success};
 use crate::proxy::indexer_client;
 
 /// Supported indexer protocols.
@@ -45,6 +46,13 @@ pub struct Indexer {
     priority: i32,
     /// Send the traffic through the configured proxy.
     use_proxy: bool,
+    /// Minimum seconds to wait after a failure before this indexer is
+    /// used again; a floor under every back-off wait (issue #336).
+    minimum_delay_seconds: i32,
+    /// Consecutive retryable failures since the last success.
+    consecutive_failures: i32,
+    /// Until when the indexer is backed off and skipped, when set.
+    backoff_until: Option<String>,
     enabled: bool,
     /// An indexer without tags serves every movie; one with tags serves the
     /// movies that share a tag (docs/04-database.md).
@@ -82,6 +90,10 @@ pub struct NewIndexer {
     priority: i32,
     #[serde(default = "default_true")]
     use_proxy: bool,
+    /// Floor, in seconds, under every back-off wait. Defaults to 0 (no
+    /// floor beyond the computed wait).
+    #[serde(default)]
+    minimum_delay_seconds: i32,
     #[serde(default = "default_true")]
     enabled: bool,
     #[serde(default)]
@@ -99,6 +111,7 @@ pub struct IndexerPatch {
     tv_categories: Option<Vec<i32>>,
     priority: Option<i32>,
     use_proxy: Option<bool>,
+    minimum_delay_seconds: Option<i32>,
     enabled: Option<bool>,
     /// Replaces the whole tag set.
     tags: Option<Vec<i32>>,
@@ -132,6 +145,9 @@ fn response(state: &AppState, stored: Stored) -> Result<Indexer, Problem> {
         tv_categories: serde_json::from_value(model.tv_categories).map_err(failed)?,
         priority: model.priority,
         use_proxy: model.use_proxy,
+        minimum_delay_seconds: model.minimum_delay_seconds,
+        consecutive_failures: model.consecutive_failures,
+        backoff_until: model.backoff_until,
         enabled: model.enabled,
         tags: stored.tags,
         created_at: model.created_at,
@@ -170,6 +186,15 @@ fn checked(new: NewIndexer, api_key: String) -> Result<Values, Problem> {
     if new.tv_categories.iter().any(|id| *id < 0) {
         return Err(Problem::validation("tvCategories", "must not be negative"));
     }
+    if !(0..=db::indexers::MAX_MINIMUM_DELAY_SECONDS).contains(&new.minimum_delay_seconds) {
+        return Err(Problem::validation(
+            "minimumDelaySeconds",
+            &format!(
+                "must be from 0 to {}",
+                db::indexers::MAX_MINIMUM_DELAY_SECONDS
+            ),
+        ));
+    }
     Ok(Values {
         name,
         kind: new.kind,
@@ -179,6 +204,7 @@ fn checked(new: NewIndexer, api_key: String) -> Result<Values, Problem> {
         tv_categories: json!(new.tv_categories),
         priority: new.priority,
         use_proxy: new.use_proxy,
+        minimum_delay_seconds: new.minimum_delay_seconds,
         enabled: new.enabled,
         tags: new.tags,
     })
@@ -304,6 +330,9 @@ pub async fn update_indexer(
             .unwrap_or_else(|| before.tv_categories.clone()),
         priority: body.priority.unwrap_or(before.priority),
         use_proxy: body.use_proxy.unwrap_or(before.use_proxy),
+        minimum_delay_seconds: body
+            .minimum_delay_seconds
+            .unwrap_or(before.minimum_delay_seconds),
         enabled: body.enabled.unwrap_or(before.enabled),
         tags: body.tags.unwrap_or_else(|| before.tags.clone()),
     };
@@ -318,6 +347,11 @@ pub async fn update_indexer(
         .field("tvCategories", &before.tv_categories, &after.tv_categories)
         .field("priority", before.priority, after.priority)
         .field("useProxy", before.use_proxy, after.use_proxy)
+        .field(
+            "minimumDelaySeconds",
+            before.minimum_delay_seconds,
+            after.minimum_delay_seconds,
+        )
         .field("enabled", before.enabled, after.enabled)
         .field("tags", &before.tags, &after.tags);
     if key_changed {
@@ -397,9 +431,10 @@ fn test_error(error: TorznabError) -> Problem {
             "indexer_rate_limited",
             "The indexer is rate limiting this server",
         ),
-        TorznabError::Url(_) | TorznabError::Indexer { .. } | TorznabError::Unavailable(_) => {
-            ("indexer_unavailable", "The indexer is not available")
-        }
+        TorznabError::Url(_)
+        | TorznabError::Indexer { .. }
+        | TorznabError::Unsupported(_)
+        | TorznabError::Unavailable(_) => ("indexer_unavailable", "The indexer is not available"),
     };
     test_problem(code, title, error)
 }
@@ -414,15 +449,19 @@ fn newznab_test_error(error: NewznabError) -> Problem {
             "indexer_rate_limited",
             "The indexer is rate limiting this server",
         ),
-        NewznabError::Url(_) | NewznabError::Indexer { .. } | NewznabError::Unavailable(_) => {
-            ("indexer_unavailable", "The indexer is not available")
-        }
+        NewznabError::Url(_)
+        | NewznabError::Indexer { .. }
+        | NewznabError::Unsupported(_)
+        | NewznabError::Unavailable(_) => ("indexer_unavailable", "The indexer is not available"),
     };
     test_problem(code, title, error)
 }
 
 /// Reads the capabilities of the saved indexer and asks it for one item, so
-/// a wrong API key is found even when `caps` is open.
+/// a wrong API key is found even when `caps` is open. A test is an explicit
+/// request, so it runs even while the indexer is backed off (issue #336);
+/// its outcome is recorded like a search: a success clears the back-off,
+/// a retryable failure extends it.
 #[utoipa::path(
     post,
     path = "/api/v1/indexers/{id}/test",
@@ -449,12 +488,21 @@ pub async fn test_indexer(
         )
     })?;
     let http = indexer_client(&state, model.use_proxy).await?;
+    let indexer_id = model.id;
     let result = match model.kind.as_str() {
         NEWZNAB => {
-            let caps = NewznabClient::new(http, &model.url, key.expose())
+            let caps = match NewznabClient::new(http, &model.url, key.expose())
                 .test()
                 .await
-                .map_err(newznab_test_error)?;
+            {
+                Ok(caps) => caps,
+                Err(error) => {
+                    let failure = IndexerFailure::from_newznab(&error);
+                    record_failure(&state, indexer_id, &failure).await;
+                    return Err(newznab_test_error(error));
+                }
+            };
+            record_success(&state, indexer_id).await;
             let movie = caps.movie_search.as_ref();
             IndexerTestResult {
                 movie_search: movie.is_some(),
@@ -472,10 +520,18 @@ pub async fn test_indexer(
             }
         }
         _ => {
-            let caps = TorznabClient::new(http, &model.url, key.expose())
+            let caps = match TorznabClient::new(http, &model.url, key.expose())
                 .test()
                 .await
-                .map_err(test_error)?;
+            {
+                Ok(caps) => caps,
+                Err(error) => {
+                    let failure = IndexerFailure::from_torznab(&error);
+                    record_failure(&state, indexer_id, &failure).await;
+                    return Err(test_error(error));
+                }
+            };
+            record_success(&state, indexer_id).await;
             let movie = caps.movie_search.as_ref();
             IndexerTestResult {
                 movie_search: movie.is_some(),

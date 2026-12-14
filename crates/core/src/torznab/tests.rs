@@ -133,7 +133,7 @@ fn an_indexer_that_cannot_search_for_the_movie_is_an_error() {
     let caps = parse_caps("<caps><searching/></caps>").unwrap();
     assert!(matches!(
         movie_params(&caps, &query()),
-        Err(TorznabError::Unavailable(_))
+        Err(TorznabError::Unsupported(_))
     ));
     // Id-only movie search and no id known.
     let xml = r#"<caps><searching>
@@ -297,6 +297,17 @@ fn error_elements_are_named() {
             description: "Function Not Available: movie search not supported".to_owned()
         })
     );
+    // A 429 error element is rate limiting with no stated wait when parsed
+    // on its own; over HTTP the Retry-After header fills the wait in (the
+    // `a_429_reports_the_wait_to_back_off` test below).
+    assert_eq!(
+        parse_feed(r#"<error code="429" description="Too many requests" />"#),
+        Err(TorznabError::RateLimited { retry_after: None })
+    );
+    assert_eq!(
+        parse_caps(r#"<error code="429" description="Too many requests" />"#),
+        Err(TorznabError::RateLimited { retry_after: None })
+    );
 }
 
 #[test]
@@ -443,6 +454,23 @@ async fn a_429_reports_the_wait_to_back_off() {
     assert_eq!(
         client(&server, "k").caps().await.unwrap_err(),
         TorznabError::RateLimited { retry_after: None }
+    );
+
+    // The same wait arrives on an `<error code="429">` body.
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "45")
+                .set_body_string(r#"<error code="429" description="Too many requests" />"#),
+        )
+        .mount(&server)
+        .await;
+    assert_eq!(
+        client(&server, "k").caps().await.unwrap_err(),
+        TorznabError::RateLimited {
+            retry_after: Some(Duration::from_secs(45))
+        }
     );
 }
 

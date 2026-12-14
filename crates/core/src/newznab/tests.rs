@@ -169,7 +169,7 @@ fn movie_text_search_sends_year_only_when_supported_and_falls_back_to_plain_sear
     let empty_caps = parse_caps("<caps><searching/></caps>").unwrap();
     assert!(matches!(
         movie_params(&empty_caps, &query()),
-        Err(NewznabError::Unavailable(_))
+        Err(NewznabError::Unsupported(_))
     ));
 }
 
@@ -187,11 +187,11 @@ fn text_and_rss_params_follow_caps() {
     );
     assert!(matches!(
         text_params(&geek, "   ", &[]),
-        Err(NewznabError::Unavailable(_))
+        Err(NewznabError::Unsupported(_))
     ));
     assert!(matches!(
         text_params(&Caps::default(), "Matrix", &[]),
-        Err(NewznabError::Unavailable(_))
+        Err(NewznabError::Unsupported(_))
     ));
 
     expect(
@@ -208,7 +208,7 @@ fn text_and_rss_params_follow_caps() {
     );
     assert!(matches!(
         rss_params(&Caps::default(), &[]),
-        Err(NewznabError::Unavailable(_))
+        Err(NewznabError::Unsupported(_))
     ));
 }
 
