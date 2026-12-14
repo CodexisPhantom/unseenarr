@@ -461,6 +461,17 @@ async fn cookie_is_secure_when_the_base_url_is_https() {
 }
 
 #[tokio::test]
+async fn cookie_is_secure_when_the_base_url_scheme_is_uppercase_https() {
+    let app = App::new(Some("HTTPS://unseenarr.example.com")).await;
+    app.seed_user().await;
+    let reply = app.sign_in(PASSWORD).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let cookie = reply.session_cookie();
+    assert!(cookie.starts_with("__Secure-better-auth.session_token="));
+    assert!(cookie.contains("Secure"), "{cookie}");
+}
+
+#[tokio::test]
 async fn unknown_auth_route_is_not_the_app() {
     let app = App::new(None).await;
     app.seed_user().await;

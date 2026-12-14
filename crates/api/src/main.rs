@@ -43,6 +43,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     api::logs::init_tracing(logs_dir.clone(), log_level, log_format);
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "unseenarr starting");
 
+    // Reject a bad base URL before the database is touched, including a
+    // set value that is not valid UTF-8. `AppState::new` checks again for
+    // other callers.
+    let base_url = api::base_path::from_env_value(std::env::var_os("UNSEENARR_BASE_URL"))?;
+
     let backups_dir = data_dir.join("backups");
     std::fs::create_dir_all(&backups_dir)?;
     api::backups::apply_pending_restore(&data_dir).await?;
@@ -60,7 +65,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let secret = api::auth::load_secret(std::env::var("UNSEENARR_SECRET").ok(), &data_dir)?;
-    let base_url = std::env::var("UNSEENARR_BASE_URL").ok();
     let state = api::AppState::new(db, &secret, base_url.as_deref())
         .await?
         .with_logs_dir(logs_dir)
