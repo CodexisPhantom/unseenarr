@@ -325,11 +325,21 @@ pub struct ImportedDownload {
     pub client: Option<download_clients::Model>,
 }
 
-/// Every imported download, oldest first. TV downloads are included: there is
-/// no movie filter. The client is `None` when its row is gone.
-pub async fn list_imported(db: &DatabaseConnection) -> Result<Vec<ImportedDownload>, DbErr> {
+/// Every imported download of the given clients, oldest first. TV downloads
+/// are included: there is no movie filter. The client is `None` when its row
+/// is gone. An empty client list loads nothing, so a caller that only cares
+/// about some clients (the completed-torrent sweep) never reads the whole
+/// imported history of every client ever configured.
+pub async fn list_imported_for_clients(
+    db: &DatabaseConnection,
+    client_ids: &[i32],
+) -> Result<Vec<ImportedDownload>, DbErr> {
+    if client_ids.is_empty() {
+        return Ok(Vec::new());
+    }
     let rows = downloads::Entity::find()
         .filter(downloads::Column::State.eq("imported"))
+        .filter(downloads::Column::DownloadClientId.is_in(client_ids.iter().copied()))
         .order_by_asc(downloads::Column::Id)
         .all(db)
         .await?;
@@ -1333,6 +1343,89 @@ mod tests {
 
         assert_eq!(ids, vec![first.id, second.id]);
         assert!(find_by_ids(&db, &[]).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn imported_downloads_load_only_for_the_asked_clients() {
+        let (db, _dir) = temp_db().await;
+        let movie_id = seed_movie(&db).await;
+        let mut client_ids = Vec::new();
+        for name in ["one", "two"] {
+            client_ids.push(
+                download_clients::ActiveModel {
+                    name: Set(name.into()),
+                    kind: Set("qbittorrent".into()),
+                    url: Set("http://localhost:8080".into()),
+                    category: Set("movies".into()),
+                    enabled: Set(true),
+                    remove_completed: Set(true),
+                    priority: Set(1),
+                    created_at: Set(crate::now()),
+                    ..Default::default()
+                }
+                .insert(&db)
+                .await
+                .unwrap()
+                .id,
+            );
+        }
+        let new_download =
+            |client_download_id: &str, download_client_id: Option<i32>, state: &str| NewDownload {
+                movie_id,
+                movie_profile_id: None,
+                indexer_id: None,
+                download_client_id,
+                client_download_id: client_download_id.into(),
+                release_title: client_download_id.into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 1_000,
+                state: state.into(),
+            };
+        create(
+            &db,
+            new_download("hash-one-imported", Some(client_ids[0]), "imported"),
+        )
+        .await
+        .unwrap();
+        create(
+            &db,
+            new_download("hash-two-imported", Some(client_ids[1]), "imported"),
+        )
+        .await
+        .unwrap();
+        create(
+            &db,
+            new_download("hash-one-active", Some(client_ids[0]), "downloading"),
+        )
+        .await
+        .unwrap();
+        create(&db, new_download("hash-no-client", None, "imported"))
+            .await
+            .unwrap();
+
+        let rows = list_imported_for_clients(&db, &[client_ids[0]])
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].download.client_download_id, "hash-one-imported");
+        assert_eq!(
+            rows[0].client.as_ref().map(|client| client.id),
+            Some(client_ids[0])
+        );
+        assert!(
+            list_imported_for_clients(&db, &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            list_imported_for_clients(&db, &client_ids)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[tokio::test]

@@ -2,7 +2,7 @@
 //! tables (M10)"). The items of a profile are stored as one JSON list;
 //! `core::subtitle` defines and validates them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, PaginatorTrait,
@@ -208,28 +208,55 @@ pub async fn wanted(db: &DatabaseConnection) -> Result<Vec<Wanted>, DbErr> {
         .order_by_asc(movies::Column::Id)
         .all(db)
         .await?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    // One bulk query each for the profiles, the files and the subtitles,
+    // grouped in memory: the wanted list costs a constant number of
+    // queries however many monitored movies the library holds. A profile
+    // shared by many movies is read once.
+    let profile_ids: Vec<i32> = rows
+        .iter()
+        .filter_map(|movie| movie.language_profile_id)
+        .collect();
+    let profiles: HashMap<i32, language_profiles::Model> = language_profiles::Entity::find()
+        .filter(language_profiles::Column::Id.is_in(profile_ids))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|profile| (profile.id, profile))
+        .collect();
+    let movie_ids: Vec<i32> = rows.iter().map(|movie| movie.id).collect();
+    let file_rows = movie_files::Entity::find()
+        .filter(movie_files::Column::MovieId.is_in(movie_ids))
+        .order_by_asc(movie_files::Column::Id)
+        .all(db)
+        .await?;
+    let file_ids: Vec<i32> = file_rows.iter().map(|file| file.id).collect();
+    let have: HashSet<(i32, String, String)> = subtitles::Entity::find()
+        .filter(subtitles::Column::MovieFileId.is_in(file_ids))
+        .all(db)
+        .await?
+        .into_iter()
+        .filter_map(|row| row.movie_file_id.map(|id| (id, row.language, row.kind)))
+        .collect();
+    let mut files_by_movie: HashMap<i32, Vec<movie_files::Model>> = HashMap::new();
+    for file in file_rows {
+        files_by_movie.entry(file.movie_id).or_default().push(file);
+    }
     let mut wanted = Vec::new();
     for movie in rows {
         let Some(profile_id) = movie.language_profile_id else {
             continue;
         };
-        let Some(profile) = find_profile(db, profile_id).await? else {
+        let Some(profile) = profiles.get(&profile_id) else {
             continue;
         };
-        let items = profile_items(&profile);
+        let items = profile_items(profile);
         if items.is_empty() {
             continue;
         }
-        let files: Vec<movie_files::Model> = movie_files::Entity::find()
-            .filter(movie_files::Column::MovieId.eq(movie.id))
-            .order_by_asc(movie_files::Column::Id)
-            .all(db)
-            .await?;
-        let have: HashSet<(i32, String, String)> = of_movie(db, movie.id)
-            .await?
-            .into_iter()
-            .filter_map(|row| row.movie_file_id.map(|id| (id, row.language, row.kind)))
-            .collect();
+        let files = files_by_movie.remove(&movie.id).unwrap_or_default();
         for file in files {
             for item in &items {
                 let key = (
@@ -278,26 +305,73 @@ pub async fn wanted_episodes(db: &DatabaseConnection) -> Result<Vec<WantedEpisod
         .order_by_asc(shows::Column::Id)
         .all(db)
         .await?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    // One bulk query each for the profiles, the files, the subtitles, the
+    // file links and the episodes, grouped in memory, as in [`wanted`].
+    let profile_ids: Vec<i32> = rows
+        .iter()
+        .filter_map(|show| show.language_profile_id)
+        .collect();
+    let profiles: HashMap<i32, language_profiles::Model> = language_profiles::Entity::find()
+        .filter(language_profiles::Column::Id.is_in(profile_ids))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|profile| (profile.id, profile))
+        .collect();
+    let show_ids: Vec<i32> = rows.iter().map(|show| show.id).collect();
+    let file_rows = crate::shows::files_of_shows(db, &show_ids).await?;
+    let file_ids: Vec<i32> = file_rows.iter().map(|file| file.id).collect();
+    let have: HashSet<(i32, String, String)> = subtitles::Entity::find()
+        .filter(subtitles::Column::EpisodeFileId.is_in(file_ids.clone()))
+        .all(db)
+        .await?
+        .into_iter()
+        .filter_map(|row| row.episode_file_id.map(|id| (id, row.language, row.kind)))
+        .collect();
+    let mut files_by_show: HashMap<i32, Vec<episode_files::Model>> = HashMap::new();
+    for file in file_rows {
+        files_by_show.entry(file.show_id).or_default().push(file);
+    }
+    // Files of these shows with the episodes they cover, by season then
+    // episode number, as `crate::shows::episodes_of_file` orders them:
+    // the link rows name the episode ids and the episode rows carry the
+    // numbers, so group the episodes under each file in that order.
+    let episodes_by_id: HashMap<i32, crate::entities::episodes::Model> =
+        crate::shows::episodes_of_shows(db, &show_ids)
+            .await?
+            .into_iter()
+            .map(|episode| (episode.id, episode))
+            .collect();
+    let mut episodes_by_file: HashMap<i32, Vec<crate::entities::episodes::Model>> = HashMap::new();
+    for link in crate::shows::file_links_of(db, &show_ids).await? {
+        if let Some(episode) = episodes_by_id.get(&link.episode_id) {
+            episodes_by_file
+                .entry(link.episode_file_id)
+                .or_default()
+                .push(episode.clone());
+        }
+    }
+    for episodes in episodes_by_file.values_mut() {
+        episodes.sort_by_key(|episode| (episode.season_number, episode.episode_number, episode.id));
+    }
     let mut wanted = Vec::new();
     for show in rows {
         let Some(profile_id) = show.language_profile_id else {
             continue;
         };
-        let Some(profile) = find_profile(db, profile_id).await? else {
+        let Some(profile) = profiles.get(&profile_id) else {
             continue;
         };
-        let items = profile_items(&profile);
+        let items = profile_items(profile);
         if items.is_empty() {
             continue;
         }
-        let files = crate::shows::files_of(db, show.id).await?;
-        let have: HashSet<(i32, String, String)> = of_show(db, show.id)
-            .await?
-            .into_iter()
-            .filter_map(|row| row.episode_file_id.map(|id| (id, row.language, row.kind)))
-            .collect();
+        let files = files_by_show.remove(&show.id).unwrap_or_default();
         for file in files {
-            let episodes = crate::shows::episodes_of_file(db, file.id).await?;
+            let episodes = episodes_by_file.get(&file.id).cloned().unwrap_or_default();
             if !episodes.is_empty() && !episodes.iter().any(|episode| episode.monitored) {
                 continue;
             }
@@ -1048,5 +1122,137 @@ mod tests {
             .await
             .unwrap();
         assert!(of_show(&db, show).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn wanted_groups_bulk_rows_over_movies_sharing_a_profile() {
+        use sea_orm::{ConnectionTrait, Statement};
+        let (db, _dir) = temp_db().await;
+        let (first, first_file) = movie_with_file(&db).await;
+        let backend = db.get_database_backend();
+        for sql in [
+            "INSERT INTO movies (id, tmdb_id, title, sort_title, year, status, root_folder_id, \
+             folder_name, monitored, minimum_availability, added_at, updated_at) \
+             VALUES (2, 604, 'The Matrix Reloaded', 'matrix reloaded', 2003, 'released', 1, \
+             'The Matrix Reloaded (2003)', 1, 'released', 'now', 'now')",
+            "INSERT INTO movie_files (id, movie_id, relative_path, size, quality_id, added_at) \
+             VALUES (2, 2, 'Reloaded.mkv', 1, 0, 'now')",
+            // An unmonitored movie with a file: never wanted.
+            "INSERT INTO movies (id, tmdb_id, title, sort_title, year, status, root_folder_id, \
+             folder_name, monitored, minimum_availability, added_at, updated_at) \
+             VALUES (3, 605, 'Revolutions', 'revolutions', 2003, 'released', 1, \
+             'Revolutions (2003)', 0, 'released', 'now', 'now')",
+            "INSERT INTO movie_files (id, movie_id, relative_path, size, quality_id, added_at) \
+             VALUES (3, 3, 'Revolutions.mkv', 1, 0, 'now')",
+        ] {
+            db.execute_raw(Statement::from_string(backend, sql))
+                .await
+                .unwrap();
+        }
+        let profile = create_profile(
+            &db,
+            Values {
+                name: "Shared".to_owned(),
+                items: json!([
+                    { "language": "en", "kind": "normal" },
+                    { "language": "pt-BR", "kind": "normal" },
+                ]),
+                cutoff: None,
+            },
+        )
+        .await
+        .unwrap();
+        for movie in [first, 2, 3] {
+            assert!(
+                set_movie_profile(&db, movie, Some(profile.id))
+                    .await
+                    .unwrap()
+            );
+        }
+        // The second movie already has its English subtitle.
+        sync_external(
+            &db,
+            Target::MovieFile(2),
+            &[found("en", Kind::Normal, "Reloaded.en.srt")],
+        )
+        .await
+        .unwrap();
+        let _ = first_file;
+
+        let listed = wanted(&db).await.unwrap();
+        let pairs: Vec<_> = listed
+            .iter()
+            .map(|w| (w.movie.id, w.file.id, w.language.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [(first, 1, "en"), (first, 1, "pt-BR"), (2, 2, "pt-BR"),]
+        );
+    }
+
+    #[tokio::test]
+    async fn wanted_episodes_groups_bulk_rows_and_keeps_unlinked_files() {
+        use sea_orm::{ConnectionTrait, Statement};
+        let (db, _dir) = temp_db().await;
+        let (first, first_file) = show_with_file(&db).await;
+        let backend = db.get_database_backend();
+        for sql in [
+            "INSERT INTO shows (id, tvdb_id, metadata_provider, title, sort_title, year, \
+             status, series_type, root_folder_id, folder_name, monitored, monitor_new_items, \
+             added_at, updated_at) VALUES (2, 78805, 'tvdb', 'Other Show', 'other show', \
+             2026, 'continuing', 'standard', 1, 'Other Show', 1, 'all', 'now', 'now')",
+            // A file covering no episode: wanted, with no numbers to search by.
+            "INSERT INTO episode_files (id, show_id, relative_path, size, quality_id, added_at) \
+             VALUES (2, 2, 'Season 1/Other Show - S01E01.mkv', 1, 0, 'now')",
+        ] {
+            db.execute_raw(Statement::from_string(backend, sql))
+                .await
+                .unwrap();
+        }
+        let profile = create_profile(
+            &db,
+            Values {
+                name: "Shared".to_owned(),
+                items: json!([
+                    { "language": "en", "kind": "normal" },
+                    { "language": "pt-BR", "kind": "normal" },
+                ]),
+                cutoff: None,
+            },
+        )
+        .await
+        .unwrap();
+        for show in [first, 2] {
+            assert!(set_show_profile(&db, show, Some(profile.id)).await.unwrap());
+        }
+        sync_external(
+            &db,
+            Target::EpisodeFile(first_file),
+            &[found("en", Kind::Normal, "Season 1/a.en.srt")],
+        )
+        .await
+        .unwrap();
+
+        let listed = wanted_episodes(&db).await.unwrap();
+        let rows: Vec<_> = listed
+            .iter()
+            .map(|w| {
+                (
+                    w.show.id,
+                    w.file.id,
+                    w.language.as_str(),
+                    w.season_number,
+                    w.episode_number,
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (first, first_file, "pt-BR", Some(1), Some(1)),
+                (2, 2, "en", None, None),
+                (2, 2, "pt-BR", None, None),
+            ]
+        );
     }
 }

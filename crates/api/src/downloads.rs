@@ -377,10 +377,26 @@ async fn delete_from_client(
 }
 
 /// Deletes imported torrents whose seeding limits are reached, for clients
-/// with `remove_completed` on. Never fails the poll; every client error is
-/// logged and skipped.
+/// with `remove_completed` on: their imported rows are matched against what
+/// the client still holds, so the load stays with the opted-in clients.
+/// Never fails the poll; every client error is logged and skipped.
 async fn remove_completed(state: &AppState) {
-    let imported = match db::downloads::list_imported(&state.db).await {
+    // Only the imports of clients that opted in are read, instead of every
+    // imported download ever recorded.
+    let clients = match db::download_clients::list(&state.db).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(%error, "remove completed sweep failed to list clients");
+            return;
+        }
+    };
+    let eligible: Vec<i32> = clients
+        .iter()
+        .map(|client| &client.model)
+        .filter(|client| client.enabled && client.remove_completed && client.kind == "qbittorrent")
+        .map(|client| client.id)
+        .collect();
+    let imported = match db::downloads::list_imported_for_clients(&state.db, &eligible).await {
         Ok(rows) => rows,
         Err(error) => {
             tracing::warn!(%error, "remove completed sweep failed to list imports");
@@ -390,9 +406,6 @@ async fn remove_completed(state: &AppState) {
     let mut by_client: HashMap<i32, (download_clients::Model, Vec<String>)> = HashMap::new();
     for row in imported {
         let Some(client) = row.client else { continue };
-        if !client.enabled || !client.remove_completed || client.kind != "qbittorrent" {
-            continue;
-        }
         by_client
             .entry(client.id)
             .or_insert_with(|| (client, Vec::new()))

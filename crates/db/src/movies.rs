@@ -227,6 +227,7 @@ async fn insert_profile(
 #[derive(Clone, Copy)]
 enum Scope<'a> {
     Library,
+    Monitored,
     Movie(i32),
     Tmdb(i32),
     Collection(i32),
@@ -238,6 +239,7 @@ async fn load(db: &DatabaseConnection, scope: Scope<'_>) -> Result<Vec<Movie>, D
     let mut query = movies::Entity::find().order_by_asc(movies::Column::SortTitle);
     match scope {
         Scope::Library => {}
+        Scope::Monitored => query = query.filter(movies::Column::Monitored.eq(true)),
         Scope::Movie(id) => query = query.filter(movies::Column::Id.eq(id)),
         Scope::Tmdb(tmdb_id) => query = query.filter(movies::Column::TmdbId.eq(tmdb_id)),
         Scope::Collection(id) => query = query.filter(movies::Column::CollectionId.eq(id)),
@@ -345,11 +347,10 @@ pub async fn wanted(db: &DatabaseConnection, limit: usize) -> Result<Vec<Wanted>
         .into_iter()
         .map(|quality_profile| quality_profile.id)
         .collect();
+    // Monitored movies only, filtered in SQL, so the relation queries
+    // read their tags, files and profiles instead of the whole library.
     let mut wanted = Vec::new();
-    for movie in load(db, Scope::Library).await? {
-        if !movie.model.monitored {
-            continue;
-        }
+    for movie in load(db, Scope::Monitored).await? {
         for profile in &movie.profiles {
             if profile.file_id.is_some() && !upgrading.contains(&profile.quality_profile_id) {
                 continue;
@@ -1221,6 +1222,65 @@ mod tests {
         attach(&db, other, hd, true).await.unwrap();
         assert!(attach(&db, id, hd, false).await.is_err());
         attach(&db, id, uhd, false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wanted_offers_monitored_profiles_without_a_file_or_with_upgrades() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let upgrading = profile(&db, "HD").await;
+        let no_upgrade = quality_profiles::ActiveModel {
+            name: Set("Fixed".into()),
+            upgrade_allowed: Set(false),
+            cutoff_quality_id: Set(7),
+            items: Set(serde_json::json!([])),
+            language: Set("any".into()),
+            min_format_score: Set(0),
+            cutoff_format_score: Set(0),
+            min_upgrade_format_score: Set(1),
+            created_at: Set(NOW.into()),
+            updated_at: Set(NOW.into()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap()
+        .id;
+
+        // Monitored, no file on the profile: wanted.
+        let bare = movie(&db, 601, root).await.unwrap();
+        attach(&db, bare, upgrading, true).await.unwrap();
+        // Unmonitored, no file: not wanted.
+        let unmonitored = movie(&db, 602, root).await.unwrap();
+        attach(&db, unmonitored, upgrading, true).await.unwrap();
+        update(
+            &db,
+            unmonitored,
+            Patch {
+                monitored: Some(false),
+                ..Patch::default()
+            },
+        )
+        .await
+        .unwrap();
+        // Monitored with a file on a profile that disallows upgrades: not wanted.
+        let settled = movie(&db, 603, root).await.unwrap();
+        let link = attach(&db, settled, no_upgrade, true).await.unwrap();
+        file(&db, settled, "a.mkv", Some(link)).await.unwrap();
+        // Monitored with a file on an upgrading profile: wanted.
+        let upgradable = movie(&db, 604, root).await.unwrap();
+        let link = attach(&db, upgradable, upgrading, true).await.unwrap();
+        file(&db, upgradable, "a.mkv", Some(link)).await.unwrap();
+
+        let movies: Vec<i32> = wanted(&db, 10)
+            .await
+            .unwrap()
+            .iter()
+            .map(|item| item.movie.model.id)
+            .collect();
+        assert_eq!(movies, [bare, upgradable]);
+        assert_eq!(wanted(&db, 1).await.unwrap().len(), 1);
+        assert!(wanted(&db, 0).await.unwrap().is_empty());
     }
 
     #[tokio::test]
