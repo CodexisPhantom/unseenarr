@@ -427,6 +427,7 @@ mod tests {
                 tmdb_id: 603,
                 title: "The Matrix".into(),
                 original_title: String::new(),
+                original_language: None,
                 overview: String::new(),
                 release_date: Some("1999-03-30".into()),
                 poster_path: None,

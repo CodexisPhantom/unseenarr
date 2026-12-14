@@ -226,6 +226,7 @@ fn existing_file_name(file: &movie_files::Model) -> &str {
 fn existing_file_decision_info(
     file: &movie_files::Model,
     movie_year: i32,
+    original_language: Option<&str>,
     scored_formats: &[ScoredFormat],
 ) -> scoring::Existing {
     let name = existing_file_name(file);
@@ -236,9 +237,9 @@ fn existing_file_decision_info(
         .and_then(|value| serde_json::from_value::<Vec<String>>(value.clone()).ok())
         .unwrap_or_default();
     let language_ids = if stored_languages.is_empty() {
-        release_language_ids(&parsed.languages, None)
+        release_language_ids(&parsed.languages, original_language)
     } else {
-        code_language_ids(&stored_languages, None)
+        code_language_ids(&stored_languages, original_language)
     };
     let mut info = release_info_from_parsed(
         name,
@@ -384,7 +385,14 @@ pub(crate) async fn scoring_input(
         Some(file_id) => db::movies::find_file(&state.db, movie.model.id, file_id)
             .await
             .map_err(failed)?
-            .map(|file| existing_file_decision_info(&file, movie.model.year, &scored_formats)),
+            .map(|file| {
+                existing_file_decision_info(
+                    &file,
+                    movie.model.year,
+                    movie.model.original_language.as_deref(),
+                    &scored_formats,
+                )
+            }),
         None => None,
     };
 
@@ -699,7 +707,7 @@ pub(crate) async fn search_movie_profile(
                 .model
                 .runtime
                 .and_then(|minutes| u32::try_from(minutes).ok()),
-            original_language: None,
+            original_language: movie.model.original_language.as_deref(),
             tags: &movie.tags,
         },
         profile: &scoring_input.profile,

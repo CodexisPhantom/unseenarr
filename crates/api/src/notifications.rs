@@ -536,6 +536,7 @@ async fn movie_view(state: &AppState, movie_id: i32) -> Option<(MovieView, Vec<S
         imdb_id: model.imdb_id.clone(),
         title: model.title.clone(),
         original_title: model.original_title.clone(),
+        original_language: model.original_language.clone(),
         sort_title: model.sort_title.clone(),
         year: model.year,
         overview: model.overview.clone(),

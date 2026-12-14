@@ -434,6 +434,44 @@ fn each_rejection_reason() {
             vec![R::Language],
         ),
         (
+            "tagged in the movie original language, profile original",
+            FRENCH,
+            5000,
+            |f| {
+                f.profile.language = "original".into();
+                f.original_language = Some("fr");
+            },
+            &[],
+            vec![],
+        ),
+        (
+            "untagged counts as a non-English original language",
+            GOOD,
+            5000,
+            |f| {
+                f.profile.language = "original".into();
+                f.original_language = Some("fr");
+            },
+            &[],
+            vec![],
+        ),
+        (
+            "tagged greek satisfies a greek profile",
+            "The.Matrix.1999.GREEK.1080p.BluRay.x264-A",
+            5000,
+            |f| f.profile.language = "el".into(),
+            &[],
+            vec![],
+        ),
+        (
+            "tagged greek does not satisfy a french profile",
+            "The.Matrix.1999.GREEK.1080p.BluRay.x264-A",
+            5000,
+            |f| f.profile.language = "fr".into(),
+            &[],
+            vec![R::Language],
+        ),
+        (
             "indexer tags share none",
             GOOD,
             5000,

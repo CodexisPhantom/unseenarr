@@ -154,6 +154,7 @@ impl App {
                     imdb_id: Some(imdb_id.into()),
                     title: title.into(),
                     original_title: None,
+                    original_language: None,
                     sort_title: sort.into(),
                     year: 1999,
                     overview: None,

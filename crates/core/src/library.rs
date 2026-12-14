@@ -340,6 +340,7 @@ mod tests {
             tmdb_id: id,
             title: title.to_owned(),
             original_title: title.to_owned(),
+            original_language: None,
             overview: String::new(),
             release_date: Some(date.to_owned()),
             poster_path: None,

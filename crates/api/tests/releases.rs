@@ -963,6 +963,150 @@ async fn rejected_releases_report_exact_reasons() {
 }
 
 #[tokio::test]
+async fn an_original_language_profile_uses_the_movie_original_language() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+
+    let (status, profile) = fx
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/quality-profiles",
+            Some(json!({
+                "name": "Original HD",
+                "upgradeAllowed": true,
+                "cutoff": 7,
+                "language": "original",
+                "items": [
+                    { "type": "quality", "qualityId": 7, "allowed": true }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{profile}");
+    let profile_id = profile["id"].as_i64().unwrap() as i32;
+
+    // A French movie, stored with its original language (#334).
+    let movie = db::movies::create(
+        &fx.app.state.db,
+        db::movies::NewMovie {
+            metadata: db::movies::Metadata {
+                tmdb_id: 194,
+                imdb_id: Some("tt0211915".into()),
+                title: "Amelie".into(),
+                original_title: Some("Le Fabuleux Destin d'Amelie Poulain".into()),
+                original_language: Some("fr".into()),
+                sort_title: "amelie".into(),
+                year: 2001,
+                overview: None,
+                runtime: Some(122),
+                status: "released".into(),
+                in_cinemas: None,
+                digital_release: None,
+                physical_release: None,
+                poster_path: None,
+                genres: Vec::new(),
+            },
+            root_folder_id: fx.root_id as i32,
+            folder_name: "Amelie (2001)".into(),
+            monitored: true,
+            minimum_availability: "released".into(),
+            collection_id: None,
+        },
+        &[profile_id],
+        &[],
+    )
+    .await
+    .unwrap();
+    let movie_id = movie.model.id;
+
+    let server = MockServer::start().await;
+    let feed = torznab_feed(&[
+        MockItem {
+            title: "Amelie.2001.FRENCH.1080p.BluRay.x264-G1",
+            guid: "fr-tagged",
+            size: 8000 * MIB,
+            seeders: 50,
+            peers: 55,
+            download_url: Some("http://idx.test/fr"),
+            magnet_url: None,
+            info_hash: None,
+            pub_date: None,
+        },
+        MockItem {
+            title: "Amelie.2001.1080p.BluRay.x264-G2",
+            guid: "untagged",
+            size: 8000 * MIB,
+            seeders: 40,
+            peers: 45,
+            download_url: Some("http://idx.test/untagged"),
+            magnet_url: None,
+            info_hash: None,
+            pub_date: None,
+        },
+        MockItem {
+            title: "Amelie.2001.ENGLISH.1080p.BluRay.x264-G3",
+            guid: "en-tagged",
+            size: 8000 * MIB,
+            seeders: 60,
+            peers: 65,
+            download_url: Some("http://idx.test/en"),
+            magnet_url: None,
+            info_hash: None,
+            pub_date: None,
+        },
+    ]);
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .and(query_param("apikey", "key"))
+        .respond_with(xml(JACKETT_CAPS))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "movie"))
+        .and(query_param("apikey", "key"))
+        .respond_with(xml(&feed))
+        .mount(&server)
+        .await;
+    fx.add_indexer(json!({
+        "name": "Idx",
+        "url": server.uri(),
+        "apiKey": "key",
+    }))
+    .await;
+
+    let (status, reply) = fx
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{movie_id}/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let releases = reply["releases"].as_array().unwrap();
+    let by_guid = |guid: &str| {
+        releases
+            .iter()
+            .find(|r| r["guid"] == guid)
+            .unwrap_or_else(|| panic!("missing {guid}"))
+    };
+    // The French tag names the original language, and an untagged release
+    // counts as the original language. English does not.
+    assert_eq!(by_guid("fr-tagged")["accepted"], true);
+    assert_eq!(by_guid("untagged")["accepted"], true);
+    let english = by_guid("en-tagged");
+    assert_eq!(english["accepted"], false);
+    let codes: Vec<&str> = english["rejections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(codes, ["language_not_allowed"]);
+}
+
+#[tokio::test]
 async fn existing_file_rules_for_cutoff_not_an_upgrade_and_upgrades_disabled() {
     let tmdb = MockServer::start().await;
     let fx = Fixture::new(&tmdb).await;
@@ -1226,6 +1370,7 @@ async fn profile_id_selects_non_primary_profile_and_rejects_invalid() {
                 imdb_id: None,
                 title: "Other".into(),
                 original_title: None,
+                original_language: None,
                 sort_title: "other".into(),
                 year: 2020,
                 overview: None,

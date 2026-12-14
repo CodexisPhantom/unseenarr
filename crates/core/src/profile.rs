@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::quality::Quality;
+use crate::release::Language;
 
 /// Quality groups have ids from this value up, as in Radarr, so a cutoff id
 /// names either a quality or a group.
@@ -67,7 +68,8 @@ fn invalid<T>(field: &'static str, message: impl Into<String>) -> Result<T, Inva
 
 /// Checks a profile. The cutoff must be an allowed quality or group, every
 /// quality appears once, groups have a unique id and name and at least two
-/// qualities, and the language is `any`, `original` or a language code.
+/// qualities, and the language is `any`, `original` or an ISO 639-1 code
+/// scoring can satisfy (see [`Language::from_code`]).
 pub fn validate(profile: &Profile) -> Result<(), Invalid> {
     if profile.name.trim().is_empty() {
         return invalid("name", "must not be empty");
@@ -84,9 +86,10 @@ pub fn validate(profile: &Profile) -> Result<(), Invalid> {
         );
     }
     let language = profile.language.as_str();
-    let code =
-        (2..=3).contains(&language.len()) && language.bytes().all(|b| b.is_ascii_lowercase());
-    if language != LANGUAGE_ANY && language != LANGUAGE_ORIGINAL && !code {
+    if language != LANGUAGE_ANY
+        && language != LANGUAGE_ORIGINAL
+        && Language::from_code(language).is_none()
+    {
         return invalid(
             "language",
             "must be `any`, `original` or a language code such as `en`",
@@ -323,10 +326,17 @@ mod tests {
     #[test]
     fn a_valid_profile_passes() {
         assert_eq!(validate(&profile()), Ok(()));
-        for language in ["original", "en", "fra"] {
+        for language in ["original", "any", "en", "el", "uk", "nb", "ga"] {
             let mut p = profile();
             p.language = language.into();
             assert_eq!(validate(&p), Ok(()), "{language}");
+        }
+        // Codes scoring has no language for can never be satisfied by a
+        // tagged release, so validation refuses them.
+        for language in ["fra", "xyz", "xx", "eng"] {
+            let mut p = profile();
+            p.language = language.into();
+            assert_eq!(validate(&p).unwrap_err().0, "language", "{language}");
         }
     }
 

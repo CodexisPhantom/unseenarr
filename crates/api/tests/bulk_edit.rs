@@ -272,6 +272,7 @@ async fn seed_movie(lib: &Library, root: i32, tmdb_id: i32, title: &str, tags: &
                 imdb_id: Some(format!("tt{tmdb_id}")),
                 title: title.into(),
                 original_title: None,
+                original_language: None,
                 sort_title: title.to_lowercase(),
                 year: 2020,
                 overview: None,

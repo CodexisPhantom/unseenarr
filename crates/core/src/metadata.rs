@@ -11,6 +11,9 @@ pub struct MovieSummary {
     pub tmdb_id: i32,
     pub title: String,
     pub original_title: String,
+    /// ISO 639-1 code of the original language, such as `en`. Absent when
+    /// the provider sends none.
+    pub original_language: Option<String>,
     pub overview: String,
     /// `YYYY-MM-DD`, absent when the movie has no date yet.
     pub release_date: Option<String>,
@@ -457,6 +460,7 @@ mod tests {
                 tmdb_id: 1,
                 title: "T".into(),
                 original_title: "T".into(),
+                original_language: None,
                 overview: String::new(),
                 release_date: None,
                 poster_path: None,
@@ -563,6 +567,7 @@ mod tests {
             tmdb_id: 1,
             title: String::new(),
             original_title: String::new(),
+            original_language: None,
             overview: String::new(),
             release_date: Some("1999-03-30".into()),
             poster_path: None,

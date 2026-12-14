@@ -43,6 +43,7 @@ fn db_failed(error: impl std::fmt::Display) -> CompatError {
 fn file_custom_formats(
     file: &movie_files::Model,
     movie_year: i32,
+    original_language: Option<&str>,
     resources: &HashMap<String, CustomFormatResource>,
     scored: &[ScoredFormat],
 ) -> (Vec<CustomFormatResource>, Option<i32>) {
@@ -64,9 +65,9 @@ fn file_custom_formats(
         .and_then(|value| serde_json::from_value::<Vec<String>>(value.clone()).ok())
         .unwrap_or_default();
     let language_ids = if stored_languages.is_empty() {
-        release_language_ids(&parsed.languages, None)
+        release_language_ids(&parsed.languages, original_language)
     } else {
-        code_language_ids(&stored_languages, None)
+        code_language_ids(&stored_languages, original_language)
     };
     let mut info = release_info_from_parsed(
         name,
@@ -92,11 +93,12 @@ fn file_custom_formats(
 fn file_view(
     file: &movie_files::Model,
     movie_year: i32,
+    original_language: Option<&str>,
     resources: &HashMap<String, CustomFormatResource>,
     scored: &[ScoredFormat],
 ) -> FileView {
     let (custom_formats, custom_format_score) =
-        file_custom_formats(file, movie_year, resources, scored);
+        file_custom_formats(file, movie_year, original_language, resources, scored);
     let languages = file
         .languages
         .as_ref()
@@ -151,7 +153,13 @@ fn build_movie_view(
                 .scored
                 .get(&quality_profile_id)
                 .map_or(&[][..], Vec::as_slice);
-            file_view(file, model.year, &formats.resources, scored)
+            file_view(
+                file,
+                model.year,
+                model.original_language.as_deref(),
+                &formats.resources,
+                scored,
+            )
         });
     let root_folder_path = root_folders
         .get(&model.root_folder_id)
@@ -167,6 +175,7 @@ fn build_movie_view(
         imdb_id: model.imdb_id.clone(),
         title: model.title.clone(),
         original_title: model.original_title.clone(),
+        original_language: model.original_language.clone(),
         sort_title: model.sort_title.clone(),
         year: model.year,
         overview: model.overview.clone(),
@@ -309,6 +318,7 @@ fn details_to_view(details: &MovieDetails) -> MovieView {
         imdb_id: details.imdb_id.clone(),
         title: summary.title.clone(),
         original_title: non_empty(&summary.original_title),
+        original_language: summary.original_language.clone(),
         sort_title: unseenarr_core::naming::sort_title(&summary.title),
         year: summary.year().unwrap_or(0),
         overview: non_empty(&summary.overview),
@@ -358,6 +368,7 @@ fn summary_to_view(summary: &MovieSummary, imdb_id: Option<&str>) -> MovieView {
         imdb_id: imdb_id.map(str::to_owned),
         title: summary.title.clone(),
         original_title: non_empty(&summary.original_title),
+        original_language: summary.original_language.clone(),
         sort_title: unseenarr_core::naming::sort_title(&summary.title),
         year: summary.year().unwrap_or(0),
         overview: non_empty(&summary.overview),
@@ -1316,7 +1327,7 @@ mod tests {
     #[test]
     fn matching_format_is_returned_with_its_score() {
         let formats = [scored("x264", "x264", 10), scored("x265", "x265", 5)];
-        let (matched, score) = file_custom_formats(&file(), 2020, &resources(), &formats);
+        let (matched, score) = file_custom_formats(&file(), 2020, None, &resources(), &formats);
         assert_eq!(matched, vec![resource(1, "x264")]);
         assert_eq!(score, Some(10));
     }
@@ -1324,7 +1335,7 @@ mod tests {
     #[test]
     fn no_matching_format_scores_zero() {
         let formats = [scored("x265", "x265", 5)];
-        let (matched, score) = file_custom_formats(&file(), 2020, &resources(), &formats);
+        let (matched, score) = file_custom_formats(&file(), 2020, None, &resources(), &formats);
         assert!(matched.is_empty());
         assert_eq!(score, Some(0));
     }

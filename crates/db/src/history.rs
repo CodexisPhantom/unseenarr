@@ -450,6 +450,7 @@ mod tests {
                     imdb_id: None,
                     title: title.to_owned(),
                     original_title: None,
+                    original_language: None,
                     sort_title: title.to_lowercase(),
                     year: 1999,
                     overview: None,

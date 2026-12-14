@@ -566,26 +566,7 @@ fn same_movie(movie: &Movie, parsed: &ParsedRelease) -> bool {
 }
 
 fn language_of_code(code: &str) -> Option<Language> {
-    Some(match code {
-        "en" => Language::English,
-        "fr" => Language::French,
-        "de" => Language::German,
-        "es" => Language::Spanish,
-        "it" => Language::Italian,
-        "nl" => Language::Dutch,
-        "pt" => Language::Portuguese,
-        "ru" => Language::Russian,
-        "ja" => Language::Japanese,
-        "ko" => Language::Korean,
-        "zh" => Language::Chinese,
-        "sv" => Language::Swedish,
-        "no" | "nb" => Language::Norwegian,
-        "da" => Language::Danish,
-        "fi" => Language::Finnish,
-        "pl" => Language::Polish,
-        "hi" => Language::Hindi,
-        _ => return None,
-    })
+    Language::from_code(code)
 }
 
 /// A name without a language tag counts as the original language of the
