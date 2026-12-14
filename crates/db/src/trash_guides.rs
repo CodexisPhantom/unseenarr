@@ -9,9 +9,11 @@ use sea_orm::{
 
 use crate::entities::trash_guide_items;
 
-/// The media kind of the rows [`find`] reads: the guide data Unseenarr
-/// syncs today is the movie guide.
+/// The media kind of the rows [`find`] reads. Sync stores each item under
+/// the kind of the tree it came from: `MOVIE` for the Radarr tree, `SHOW`
+/// for the Sonarr tree.
 pub const MOVIE: &str = "movie";
+pub const SHOW: &str = "show";
 
 /// One guide item as read from the guide.
 #[derive(Debug, Clone, PartialEq)]

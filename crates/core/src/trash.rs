@@ -386,8 +386,7 @@ pub fn parse_dir(root: &Path) -> Result<Vec<Item>, String> {
     for media_kind in MediaKind::ALL {
         for kind in Kind::ALL {
             let dir = root.join(media_kind.base()).join(kind.folder());
-            let entries =
-                std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            let entries = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             for entry in entries {
                 let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
                 if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -422,7 +421,11 @@ mod tests {
         let items = parse_dir(Path::new(FIXTURES)).unwrap();
         assert_eq!(items.len(), 10);
         for media_kind in MediaKind::ALL {
-            assert_eq!(count(&items, media_kind, Kind::CfGroup), 1, "{media_kind:?}");
+            assert_eq!(
+                count(&items, media_kind, Kind::CfGroup),
+                1,
+                "{media_kind:?}"
+            );
             assert_eq!(
                 count(&items, media_kind, Kind::QualityProfile),
                 1,
