@@ -106,6 +106,18 @@ async fn fixture_creates_the_right_seasons_and_episodes() {
     assert_eq!(episodes[2].season_number, 2);
     assert_eq!(episodes[2].title, "Return");
     assert!(episodes.iter().all(|episode| episode.monitored));
+    // TMDB sends no absolute number, so the stored one is the running
+    // count across seasons. The UTC moment is the air date at midnight.
+    let absolute: Vec<Option<i32>> = episodes.iter().map(|e| e.absolute_number).collect();
+    assert_eq!(absolute, [Some(1), Some(2), Some(3)]);
+    assert_eq!(
+        episodes[0].air_date_utc.as_deref(),
+        Some("2020-01-01T00:00:00Z")
+    );
+    assert_eq!(
+        episodes[2].air_date_utc.as_deref(),
+        Some("2021-01-05T00:00:00Z")
+    );
 }
 
 #[tokio::test]
@@ -169,7 +181,15 @@ async fn refresh_adds_a_newly_aired_episode() {
         .unwrap();
     assert_eq!(third.title, "Third");
     assert_eq!(third.air_date.as_deref(), Some("2020-01-15"));
+    assert_eq!(third.absolute_number, Some(3));
+    assert_eq!(third.air_date_utc.as_deref(), Some("2020-01-15T00:00:00Z"));
     assert!(third.monitored);
+    // The new episode pushes the season 2 count out by one on refresh.
+    let returned = episodes
+        .iter()
+        .find(|episode| episode.season_number == 2)
+        .unwrap();
+    assert_eq!(returned.absolute_number, Some(4));
 }
 
 #[tokio::test]
@@ -264,6 +284,11 @@ async fn create_show_from_tvdb_stores_both_ids() {
     assert_eq!(row.id, show.id);
     let eps = db::shows::episodes_of(&db, row.id).await.unwrap();
     assert_eq!(eps[0].tvdb_id, Some(9101));
+    // TVDB numbers here are 1 and 3 in the fixture. The stored values are
+    // the provider ones, not the derived running count of 1 and 2.
+    let absolute: Vec<Option<i32>> = eps.iter().map(|e| e.absolute_number).collect();
+    assert_eq!(absolute, [Some(1), Some(3)]);
+    assert_eq!(eps[1].air_date_utc.as_deref(), Some("2020-03-22T00:00:00Z"));
 }
 
 #[tokio::test]
