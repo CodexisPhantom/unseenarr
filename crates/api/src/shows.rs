@@ -647,6 +647,218 @@ pub async fn update_show(
     full(&state, updated).await.map(Json)
 }
 
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkSeasonPatch {
+    season_number: i32,
+    monitored: bool,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ShowBulkPatch {
+    /// Ids of the shows to change. Duplicates are ignored. The change is
+    /// applied to every show or to none of them.
+    ids: Vec<i32>,
+    monitored: Option<bool>,
+    monitor_new_items: Option<String>,
+    /// Replaces the whole tag set of every show. Cannot be combined with
+    /// `addTags` or `removeTags`.
+    tags: Option<Vec<i32>>,
+    /// Tag ids added to every show's tag set.
+    add_tags: Option<Vec<i32>>,
+    /// Tag ids removed from every show's tag set. An id in both lists is
+    /// removed.
+    remove_tags: Option<Vec<i32>>,
+    /// Makes this quality profile the primary profile of every show,
+    /// attaching it first when a show does not have it yet. Attaching
+    /// needs `library:add` in the show's library.
+    quality_profile_id: Option<i32>,
+    /// Sets the monitored flag of each named season (and all its episodes)
+    /// on every show that has that season. A repeated season number keeps
+    /// its last flag.
+    seasons: Option<Vec<BulkSeasonPatch>>,
+}
+
+/// Changes the same fields of many shows at once, including the monitored
+/// flag of named seasons on each of them (the bulk season pass). Every id
+/// must name a show in a library the caller may edit; one missing or
+/// out-of-scope id refuses the whole request and changes nothing. The
+/// root folder is not changed: it is set when the show is added
+/// (docs/05-api.md).
+#[utoipa::path(
+    post,
+    path = "/api/v1/shows/bulk-edit",
+    tag = "shows",
+    request_body = ShowBulkPatch,
+    responses(
+        (status = 200, description = "The changed shows, in the order of `ids`", body = Vec<Show>),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such show, or a show outside the caller's libraries", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
+    )
+)]
+pub async fn bulk_update_shows(
+    caller: Require<LibraryEdit>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Json(body): Json<ShowBulkPatch>,
+) -> Result<Json<Vec<Show>>, Problem> {
+    let mut ids: Vec<i32> = Vec::new();
+    for id in &body.ids {
+        if *id <= 0 {
+            return Err(Problem::validation("ids", "must be positive show ids"));
+        }
+        if !ids.contains(id) {
+            ids.push(*id);
+        }
+    }
+    if ids.is_empty() {
+        return Err(Problem::validation("ids", "must hold at least one show id"));
+    }
+    let add_tags = body.add_tags.clone().unwrap_or_default();
+    let remove_tags = body.remove_tags.clone().unwrap_or_default();
+    if body.tags.is_some() && (!add_tags.is_empty() || !remove_tags.is_empty()) {
+        return Err(Problem::validation(
+            "tags",
+            "cannot be combined with `addTags` or `removeTags`",
+        ));
+    }
+    if let Some(value) = &body.monitor_new_items {
+        check_monitor_new_items(value)?;
+    }
+    let mut tag_ids: Vec<i32> = body.tags.clone().unwrap_or_default();
+    tag_ids.extend(add_tags.iter().copied());
+    tag_ids.extend(remove_tags.iter().copied());
+    crate::movies::check_tags(&state, &tag_ids).await?;
+    if let Some(profile_id) = body.quality_profile_id {
+        crate::movies::check_profile_for_kind(
+            &state,
+            profile_id,
+            "qualityProfileId",
+            db::profiles::SHOW,
+        )
+        .await?;
+    }
+    let season_flags: Vec<(i32, bool)> = body
+        .seasons
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|season| (season.season_number, season.monitored))
+        .collect();
+    if season_flags.iter().any(|(number, _)| *number < 0) {
+        return Err(Problem::validation(
+            "seasons",
+            "season numbers must not be negative",
+        ));
+    }
+    let mut models: Vec<shows::Model> = Vec::with_capacity(ids.len());
+    for &id in &ids {
+        models.push(load(&state, id).await?);
+    }
+    let mut library_ids: Vec<i32> = Vec::with_capacity(models.len());
+    let mut before: Vec<(bool, String, Vec<i32>, Option<i32>)> = Vec::with_capacity(models.len());
+    for show in &models {
+        let library_id = ensure_root_folder_access(
+            &state,
+            &caller,
+            Permission::LibraryEdit,
+            show.root_folder_id,
+        )
+        .await?;
+        if let Some(profile_id) = body.quality_profile_id {
+            let links = db::shows::profiles_of(&state.db, show.id)
+                .await
+                .map_err(failed)?;
+            if !links
+                .iter()
+                .any(|link| link.quality_profile_id == profile_id)
+                && !caller.allows_in_library(Permission::LibraryAdd, library_id)
+            {
+                return Err(Problem::not_found());
+            }
+        }
+        before.push((
+            show.monitored,
+            show.monitor_new_items.clone(),
+            db::shows::tag_ids_of(&state.db, show.id)
+                .await
+                .map_err(failed)?,
+            db::shows::primary_profile(&state.db, show.id)
+                .await
+                .map_err(failed)?
+                .map(|link| link.id),
+        ));
+        library_ids.push(library_id);
+    }
+    let updated = db::shows::bulk_update(
+        &state.db,
+        &ids,
+        &db::shows::BulkPatch {
+            monitored: body.monitored,
+            monitor_new_items: body.monitor_new_items.clone(),
+            tags: body.tags.clone(),
+            add_tags,
+            remove_tags,
+            quality_profile_id: body.quality_profile_id,
+        },
+        &season_flags,
+    )
+    .await
+    .map_err(show_error)?;
+    let actor = Actor::of(&state, &caller).await;
+    for (index, show) in updated.iter().enumerate() {
+        let (before_monitored, before_new_items, before_tags, before_primary) = &before[index];
+        let after_tags = db::shows::tag_ids_of(&state.db, show.id)
+            .await
+            .map_err(failed)?;
+        let after_primary = db::shows::primary_profile(&state.db, show.id)
+            .await
+            .map_err(failed)?
+            .map(|link| link.id);
+        let mut changes = Changes::new()
+            .field("monitored", *before_monitored, show.monitored)
+            .field("monitorNewItems", before_new_items, &show.monitor_new_items)
+            .field("tags", before_tags, &after_tags);
+        if body.quality_profile_id.is_some() {
+            changes = changes.field("primaryProfileId", *before_primary, after_primary);
+        }
+        let mut data = changes.into_data();
+        if !season_flags.is_empty() {
+            data["seasons"] = json!(
+                season_flags
+                    .iter()
+                    .map(|(number, monitored)| json!({ "seasonNumber": number, "monitored": monitored }))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let event = Event::new("show.updated")
+            .target("show", show.id)
+            .data(data);
+        record(&state, &actor, &ip, event).await;
+        state.publish_show_changed_in_library(show.id, library_ids[index]);
+    }
+    let seasons = db::shows::seasons_of_shows(&state.db, &ids)
+        .await
+        .map_err(failed)?;
+    let episodes = db::shows::episodes_of_shows(&state.db, &ids)
+        .await
+        .map_err(failed)?;
+    let profiles = db::shows::profiles_of_shows(&state.db, &ids)
+        .await
+        .map_err(failed)?;
+    let tag_links = db::shows::tag_links_of_shows(&state.db, &ids)
+        .await
+        .map_err(failed)?;
+    let aliases = db::shows::aliases_of_shows(&state.db, &ids)
+        .await
+        .map_err(failed)?;
+    Ok(Json(assemble(
+        updated, seasons, episodes, profiles, tag_links, aliases,
+    )))
+}
+
 async fn root_path(state: &AppState, show: &shows::Model) -> Result<String, Problem> {
     Ok(db::root_folders::find(&state.db, show.root_folder_id)
         .await

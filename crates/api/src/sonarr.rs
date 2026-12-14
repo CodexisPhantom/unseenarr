@@ -101,6 +101,18 @@ pub fn routes() -> CompatRouter {
             crate::sonarr_series::update_series,
         )
         .require(
+            Permission::LibraryEdit,
+            Method::PUT,
+            "/series/editor",
+            crate::sonarr_series::bulk_update_series,
+        )
+        .require(
+            Permission::LibraryEdit,
+            Method::POST,
+            "/seasonpass",
+            crate::sonarr_series::season_pass,
+        )
+        .require(
             Permission::LibraryDelete,
             Method::DELETE,
             "/series/{id}",
