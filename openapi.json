@@ -3693,7 +3693,7 @@
         "tags": [
           "api-keys"
         ],
-        "summary": "The keys of the signed-in user.",
+        "summary": "The keys of the signed-in user. A request made with an API key cannot list them.",
         "operationId": "list_own",
         "responses": {
           "200": {
@@ -3711,6 +3711,16 @@
           },
           "401": {
             "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The request used an API key",
             "content": {
               "application/json": {
                 "schema": {
@@ -3788,7 +3798,7 @@
         "tags": [
           "api-keys"
         ],
-        "summary": "Revokes a key of the signed-in user. A key of another user is not found.",
+        "summary": "Revokes a key of the signed-in user. A request made with an API key cannot revoke one.\nA key of another user is not found.",
         "operationId": "revoke_own",
         "parameters": [
           {
@@ -3808,6 +3818,16 @@
           },
           "401": {
             "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The request used an API key",
             "content": {
               "application/json": {
                 "schema": {

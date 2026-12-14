@@ -48,7 +48,9 @@ Fixed in code as a Rust enum in `crates/core`. Format `resource:action`.
 | `requests:create` | Create a request for a movie or show, list and cancel own requests, use the requester lookup; scoped per library |
 | `requests:approve` | See the approver inbox for a library, approve (which fulfils through the normal add), deny and retry fulfilment; scoped per library |
 
-Every user manages their own API keys without a permission.
+Every user manages their own API keys without a permission. Managing own keys
+needs a session, so an API key caller cannot list, create or revoke keys at
+`/me/api-keys`.
 
 ## Request flow (ADR 0013)
 
@@ -131,6 +133,8 @@ A permission can be given to one user without creating a role, for example
   permissions. Removing a role from the user narrows the key at once.
 - Keys of a disabled user stop working.
 - Shown once at creation. Stored hashed.
+- Listing, creating and revoking own keys needs a session. A request with an
+  API key gets 403 with code `session_required` on those routes.
 - Accepted as `X-Api-Key` header or `?apikey=` query on `/api/v1` and the
   compat APIs.
 
@@ -153,7 +157,8 @@ The generated OpenAPI document is authoritative. This table is the plan.
 | Route | Permission |
 |---|---|
 | `GET /health`, `GET /setup` (status), `POST /setup`, `/api/auth/*` sign-in and sign-out | public |
-| `GET /me`, `GET/POST/DELETE /me/api-keys` | authenticated, no permission |
+| `GET /me` | authenticated, no permission |
+| `GET/POST/DELETE /me/api-keys` | session only, no permission |
 | `GET /permissions` | authenticated, no permission (the catalog is not secret; the users page needs it) |
 | `/roles` (all methods) | `roles:manage` |
 | `GET /assignable-roles`, `GET /assignable-libraries` | `users:manage` |
