@@ -164,7 +164,7 @@ The generated OpenAPI document is authoritative. This table is the plan.
 | `GET /language-profiles`, `/movies/{id}/subtitles`, `/settings/subtitles` | `library:read` |
 | `POST /language-profiles`, `PUT/DELETE /language-profiles/{id}`, `PUT /movies/{id}/language-profile`, `POST /movies/{id}/subtitles/scan`, `GET /movies/{id}/files/{fid}/subtitles/search`, `POST /movies/{id}/files/{fid}/subtitles/download`, `DELETE /movies/{id}/subtitles/{sid}`, `PUT /settings/subtitles` | `subtitles:manage` |
 | `GET /movies/lookup`, `POST /movies`, `POST /movies/{id}/profiles` | `library:add` |
-| `PATCH /movies/{id}`, `PATCH /collections/{id}`, `POST/PATCH/DELETE /tags` | `library:edit` |
+| `PATCH /movies/{id}`, `POST /movies/{id}/profiles/{pid}/primary`, `PATCH /collections/{id}`, `POST/PATCH/DELETE /tags` | `library:edit` |
 | `DELETE /movies/{id}`, `DELETE /movies/{id}/profiles/{pid}`, `DELETE /movies/{id}/files/{fid}` | `library:delete` |
 | `GET /quality-profiles`, `/qualities`, `/quality-definitions`, `/custom-formats`, `/trash-guides`, `POST /custom-formats/test` | `profiles:read` |
 | `POST/PATCH/DELETE /quality-profiles`, `/custom-formats`; `PATCH /quality-definitions`; `POST /custom-formats/import`, `/trash-guides/apply` | `profiles:manage` |

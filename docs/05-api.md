@@ -14,7 +14,7 @@ This document explains the conventions. The compat APIs are in
 | Users, roles, API keys | `/users`, `/roles`, `/api-keys` | M1 |
 | Audit log | `/audit-log` | M1 |
 | Permission catalog | `/permissions` | M1 |
-| Movies | `/movies`, `/movies/lookup`, `/movies/{id}/profiles`, `/movies/{id}/files`, `/movies/{id}/search` | M2, M5 |
+| Movies | `/movies`, `/movies/lookup`, `/movies/{id}/profiles`, `/movies/{id}/profiles/{pid}/primary`, `/movies/{id}/files`, `/movies/{id}/search` | M2, M5 |
 | Shows | `/shows`, `/shows/lookup`, `/shows/{id}/profiles`, `/shows/{id}/seasons/{season_number}`, `/shows/{id}/episodes/{episode_id}`, `/shows/{id}/search` | M7 |
 | Collections | `/collections` | M2 |
 | Root folders, tags | `/root-folders`, `/tags` | M2 |
@@ -84,8 +84,25 @@ hide existence with 404 once per-library scoping exists.
 { "items": [], "page": 1, "pageSize": 50, "total": 0 }
 ```
 
-Maximum `pageSize` is 500. The movie list may return everything when
-`pageSize=0`. Open question: confirm, or always page.
+Maximum `pageSize` is 500.
+
+The movie list is the exception. It is not paged. `GET /movies` returns every movie visible to
+the caller, by sort title, with its tags and profiles inline. It takes no
+query parameters. The library page filters and sorts that list on the
+client, by text, monitored state, profile and tag, and by title, year or
+date added. A library of 2,000 movies is one request and one client-side
+filter. The unit tests in `web/src/lib/library.test.ts` build a 2,000-movie
+list and check those counts.
+
+`POST /movies/{id}/profiles/{pid}/primary` (`library:edit`) makes the
+profile attachment `pid` the primary profile and returns the movie.
+Naming the profile that is already primary changes nothing. An id that is
+not a profile of the movie answers 422. The same change is available in a
+`PATCH /movies/{id}` with `primaryProfileId`, for an edit that also changes
+the movie itself. Removing the primary profile answers 409
+(`primary_profile`) while another profile exists, and the last profile
+cannot be removed (`last_profile`), so a movie always has exactly one
+primary profile.
 
 ## History
 

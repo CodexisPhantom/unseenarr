@@ -71,6 +71,10 @@ the preferred size lies between them.
   column is null in that case, and an explicit `none` on a profile beats
   a global preference that is not `none`.
 
+Groups need at least two qualities, a unique name, and an id of 1000 or
+more. The profile editor edits the language and the format scores, and it
+can form, rename and split groups, in the same dialog.
+
 ## Custom formats
 
 Same model and JSON format as Radarr, so that formats exported from Radarr
