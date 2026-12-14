@@ -417,8 +417,14 @@ payload, and `discord` keeps the one-line text.
 | `grabbed` | `Grab` |
 | `imported` | `Download` with `isUpgrade: false` |
 | `imported`, replacing an existing file | `Download` with `isUpgrade: true` and `deletedFiles` |
-| `failed` | Not sent to arr kinds |
+| `failed` | Not sent to arr kinds (selecting `failed` for an arr kind is a 422 at create and update time) |
 | `POST /api/v1/settings/notifications/{id}/test` | `Test` |
+
+Every arr payload carries `applicationUrl`: the origin and sub-path of
+`UNSEENARR_BASE_URL`, empty when no base URL is configured. There is no
+`Upgrade` event type: an upgrade is a `Download` payload with
+`isUpgrade: true`, and the `webhook-upgrade.json` fixtures are Download
+payloads.
 
 Key sets and JSON types were reconstructed field-for-field from the
 upstream Radarr/Sonarr `develop` payload classes in

@@ -29,12 +29,22 @@ pub const DISCORD: &str = "discord";
 pub const RADARR_WEBHOOK: &str = "radarr_webhook";
 /// A generic webhook with the Sonarr payload shape.
 pub const SONARR_WEBHOOK: &str = "sonarr_webhook";
-/// Sends before a delivery is dropped.
+/// Default sends before a delivery is dropped. The setting
+/// [`MAX_ATTEMPTS_KEY`] overrides it (docs/10-configuration.md).
 pub const MAX_ATTEMPTS: i32 = 3;
-/// A failed delivery waits this long, times the attempts made.
+/// Default wait before a retry, times the attempts made. The setting
+/// [`RETRY_SECONDS_KEY`] overrides it (docs/10-configuration.md).
 pub const RETRY_SECONDS: u64 = 60;
-/// How often the scheduler sends the due deliveries.
+/// Default scheduler interval for sending due deliveries. The setting
+/// [`DELIVERY_INTERVAL_KEY`] overrides it (docs/10-configuration.md).
 pub const DELIVERY_INTERVAL_SECONDS: u64 = 15;
+/// Setting for the delivery interval, in seconds.
+pub const DELIVERY_INTERVAL_KEY: &str = "tasks.notifications_delivery_interval_seconds";
+/// Setting for the sends before a delivery is dropped.
+pub const MAX_ATTEMPTS_KEY: &str = "notifications.max_attempts";
+/// Setting for the base retry wait, in seconds; the wait is this times the
+/// attempts made.
+pub const RETRY_SECONDS_KEY: &str = "notifications.retry_seconds";
 
 const BATCH: u64 = 50;
 const MAX_ERROR_CHARS: usize = 500;
@@ -75,7 +85,9 @@ pub struct NewNotificationTarget {
     kind: String,
     /// Stored encrypted and never returned.
     url: String,
-    /// At least one of `grabbed`, `imported` and `failed`.
+    /// At least one of `grabbed`, `imported` and `failed`. The
+    /// `radarr_webhook` and `sonarr_webhook` kinds only send `grabbed`
+    /// and `imported`, so `failed` is rejected for them.
     events: Vec<String>,
     #[serde(default = "default_true")]
     enabled: bool,
@@ -164,6 +176,66 @@ fn checked_events(events: &[String]) -> Result<Vec<String>, Problem> {
     Ok(ordered)
 }
 
+fn is_arr_kind(kind: &str) -> bool {
+    matches!(kind, RADARR_WEBHOOK | SONARR_WEBHOOK)
+}
+
+/// Validates the events for one kind. The arr-shaped kinds have no
+/// `failed` payload shape, so selecting `failed` for one is refused
+/// instead of being stored and then silently dropped at delivery.
+fn checked_kind_events(kind: &str, events: &[String]) -> Result<Vec<String>, Problem> {
+    let ordered = checked_events(events)?;
+    if is_arr_kind(kind) && ordered.iter().any(|event| event == "failed") {
+        return Err(Problem::validation(
+            "events",
+            &format!(
+                "`failed` is not supported for `{kind}` targets; they only send `grabbed` and `imported`"
+            ),
+        ));
+    }
+    Ok(ordered)
+}
+
+/// The public URL sent as `applicationUrl` in arr webhook payloads: the
+/// origin of `UNSEENARR_BASE_URL` plus its sub-path, or empty when no
+/// base URL is configured.
+fn application_url_from(origin: Option<&str>, base_path: &str) -> String {
+    match origin {
+        Some(origin) => format!("{origin}{base_path}"),
+        None => String::new(),
+    }
+}
+
+fn application_url(state: &AppState) -> String {
+    application_url_from(state.base_origin.as_deref(), &state.base_path)
+}
+
+/// A usable positive setting value: the parsed value when present and
+/// positive, else the default.
+fn positive_or(value: Option<i64>, default: i64) -> i64 {
+    value.filter(|value| *value > 0).unwrap_or(default).max(1)
+}
+
+/// Reads one whole-number setting (environment override first, then the
+/// table), falling back to `default` and clamping to at least 1.
+async fn setting_i64(state: &AppState, key: &str, default: i64) -> i64 {
+    if let Some(raw) = state.settings_overrides.get(key) {
+        return positive_or(raw.expose().trim().parse::<i64>().ok(), default);
+    }
+    let stored = db::settings::get_i64(&state.db, key).await.ok().flatten();
+    positive_or(stored, default)
+}
+
+async fn max_attempts(state: &AppState) -> i32 {
+    i32::try_from(setting_i64(state, MAX_ATTEMPTS_KEY, i64::from(MAX_ATTEMPTS)).await)
+        .unwrap_or(MAX_ATTEMPTS)
+}
+
+async fn retry_seconds(state: &AppState) -> u64 {
+    u64::try_from(setting_i64(state, RETRY_SECONDS_KEY, RETRY_SECONDS as i64).await)
+        .unwrap_or(RETRY_SECONDS)
+}
+
 fn checked_name(name: &str) -> Result<String, Problem> {
     let name = name.trim().to_owned();
     if name.is_empty() {
@@ -234,7 +306,7 @@ pub async fn create_target(
         ));
     }
     let url = encrypted_url(&state, &body.url)?;
-    let events = checked_events(&body.events)?;
+    let events = checked_kind_events(&body.kind, &body.events)?;
     let created = db::notifications::create(
         &state.db,
         Values {
@@ -285,7 +357,10 @@ pub async fn update_target(
         None => current.url,
     };
     let name = checked_name(body.name.as_deref().unwrap_or(&before.name))?;
-    let events = checked_events(body.events.as_deref().unwrap_or(&before.events))?;
+    let events = checked_kind_events(
+        &before.kind,
+        body.events.as_deref().unwrap_or(&before.events),
+    )?;
     let updated = db::notifications::update(
         &state.db,
         id,
@@ -372,7 +447,7 @@ pub async fn test_target(
 /// send `grabbed` and `imported`: series and movie payloads have no failure
 /// shape.
 fn supports_arr(kind: &str, event: &str) -> bool {
-    matches!(kind, RADARR_WEBHOOK | SONARR_WEBHOOK) && matches!(event, "grabbed" | "imported")
+    is_arr_kind(kind) && matches!(event, "grabbed" | "imported")
 }
 
 /// Queues one delivery per enabled target that selected `event`. The payload
@@ -671,8 +746,9 @@ fn radarr_deleted_files(folder: &str, payload: &Value) -> Vec<radarr_webhook::De
 /// The Radarr-shaped body for one delivery. `None` drops the delivery: the
 /// movie or the download it points at is gone.
 async fn build_radarr(state: &AppState, event: &str, payload: &Value) -> Option<Value> {
+    let application_url = application_url(state);
     if event == "test" {
-        return Some(radarr_webhook::test_payload("Unseenarr", ""));
+        return Some(radarr_webhook::test_payload("Unseenarr", &application_url));
     }
     let download_id = payload_id(payload, "downloadId")?;
     let download = match db::downloads::find(&state.db, download_id).await {
@@ -725,7 +801,7 @@ async fn build_radarr(state: &AppState, event: &str, payload: &Value) -> Option<
                 tag_names: &tag_names,
                 custom_format_info: &formats,
                 instance_name: "Unseenarr",
-                application_url: "",
+                application_url: &application_url,
             };
             Some(radarr_webhook::grab_payload(&view, &release, &context))
         }
@@ -771,7 +847,7 @@ async fn build_radarr(state: &AppState, event: &str, payload: &Value) -> Option<
                 tag_names: &tag_names,
                 custom_format_info: &formats,
                 instance_name: "Unseenarr",
-                application_url: "",
+                application_url: &application_url,
             };
             Some(radarr_webhook::download_payload(
                 &view, &file, &release, is_upgrade, deleted, &context,
@@ -860,8 +936,9 @@ fn sonarr_deleted_files(folder: &str, payload: &Value) -> Vec<sonarr_webhook::De
 /// movie download, or the download, show or episode file it points at is
 /// gone.
 async fn build_sonarr(state: &AppState, event: &str, payload: &Value) -> Option<Value> {
+    let application_url = application_url(state);
     if event == "test" {
-        return Some(sonarr_webhook::test_payload("Unseenarr", ""));
+        return Some(sonarr_webhook::test_payload("Unseenarr", &application_url));
     }
     let download_id = payload_id(payload, "downloadId")?;
     let download = match db::downloads::find(&state.db, download_id).await {
@@ -965,7 +1042,7 @@ async fn build_sonarr(state: &AppState, event: &str, payload: &Value) -> Option<
         tag_names: &tag_names,
         custom_format_info: &formats,
         instance_name: "Unseenarr",
-        application_url: "",
+        application_url: &application_url,
     };
     match event {
         "grabbed" => {
@@ -1155,11 +1232,14 @@ async fn deliver(
         Err(error) => error.chars().take(MAX_ERROR_CHARS).collect::<String>(),
     };
     let attempts = delivery.attempts + 1;
-    if attempts >= MAX_ATTEMPTS {
+    if attempts >= max_attempts(state).await {
         tracing::warn!(target = target.id, event = %delivery.event, %error, "notification dropped after its last attempt");
         drop_delivery(state, id).await;
     } else {
-        let next = db::notifications::later(RETRY_SECONDS * attempts as u64);
+        let wait = retry_seconds(state)
+            .await
+            .saturating_mul(attempts.max(1) as u64);
+        let next = db::notifications::later(wait);
         if let Err(db_error) = db::notifications::retry(&state.db, id, &error, &next).await {
             tracing::warn!(error = %db_error, delivery = id, "could not schedule a notification retry");
         }
@@ -1201,5 +1281,50 @@ mod tests {
         );
         assert!(ok(&[]).is_err());
         assert!(ok(&["grabbed", "deleted"]).is_err());
+    }
+
+    #[test]
+    fn arr_kinds_reject_failed_but_other_kinds_allow_it() {
+        let events = |list: &[&str]| list.iter().map(|e| (*e).to_owned()).collect::<Vec<_>>();
+        for kind in [RADARR_WEBHOOK, SONARR_WEBHOOK] {
+            assert_eq!(
+                checked_kind_events(kind, &events(&["imported", "grabbed"])).unwrap(),
+                ["grabbed", "imported"]
+            );
+            let error = checked_kind_events(kind, &events(&["grabbed", "failed"])).unwrap_err();
+            assert_eq!(error.status, 422);
+            assert_eq!(error.errors.len(), 1);
+            assert_eq!(error.errors[0].field, "events");
+            assert!(error.errors[0].message.contains("`failed`"), "{error:?}");
+            assert!(error.errors[0].message.contains(kind), "{error:?}");
+        }
+        for kind in [WEBHOOK, DISCORD] {
+            assert_eq!(
+                checked_kind_events(kind, &events(&["failed"])).unwrap(),
+                ["failed"]
+            );
+        }
+    }
+
+    #[test]
+    fn application_url_combines_origin_and_base_path() {
+        assert_eq!(application_url_from(None, ""), "");
+        assert_eq!(application_url_from(None, "/unseenarr"), "");
+        assert_eq!(
+            application_url_from(Some("https://unseenarr.example.com"), ""),
+            "https://unseenarr.example.com"
+        );
+        assert_eq!(
+            application_url_from(Some("https://unseenarr.example.com"), "/unseenarr"),
+            "https://unseenarr.example.com/unseenarr"
+        );
+    }
+
+    #[test]
+    fn timing_settings_fall_back_and_clamp_to_positive() {
+        assert_eq!(positive_or(None, 3), 3);
+        assert_eq!(positive_or(Some(5), 3), 5);
+        assert_eq!(positive_or(Some(0), 3), 3);
+        assert_eq!(positive_or(Some(-2), 3), 3);
     }
 }

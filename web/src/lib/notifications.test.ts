@@ -116,6 +116,18 @@ describe('notifications', () => {
     expect(draftProblem(valid(), false)).toBe('');
   });
 
+  it('refuses Failed for arr-format kinds but allows it elsewhere', () => {
+    for (const kind of ['radarr_webhook', 'sonarr_webhook'] as const) {
+      expect(draftProblem({ ...valid(), kind, events: ['grabbed', 'failed'] }, false)).toBe(
+        `${kindLabel(kind)} targets cannot receive Failed events. Uncheck Failed.`
+      );
+      expect(draftProblem({ ...valid(), kind, events: ['grabbed'] }, false)).toBe('');
+    }
+    for (const kind of ['webhook', 'discord'] as const) {
+      expect(draftProblem({ ...valid(), kind, events: ['failed'] }, false)).toBe('');
+    }
+  });
+
   it('allows an empty URL when editing', () => {
     expect(draftProblem({ ...valid(), url: '' }, true)).toBe('');
     expect(draftProblem({ ...valid(), url: 'nope' }, true)).toBe(

@@ -144,6 +144,11 @@ impl App {
     }
 
     async fn add_named_target(&self, name: &str, kind: &str, url: &str) -> Value {
+        let events: &[&str] = if kind == "radarr_webhook" || kind == "sonarr_webhook" {
+            &["grabbed", "imported"]
+        } else {
+            &["grabbed", "imported", "failed"]
+        };
         let (status, reply) = self
             .owner(
                 Method::POST,
@@ -152,7 +157,7 @@ impl App {
                     "name": name,
                     "kind": kind,
                     "url": url,
-                    "events": ["grabbed", "imported", "failed"],
+                    "events": events,
                 })),
             )
             .await;
@@ -787,7 +792,7 @@ async fn a_radarr_webhook_target_gets_grab_and_download_shapes() {
     let client = MockServer::start().await;
     mount_qbittorrent(&client).await;
 
-    let app = App::new().await;
+    let mut app = App::new().await;
     app.add_named_target("Radarr", "radarr_webhook", &format!("{}/hook", hook.uri()))
         .await;
     let library = tempfile::tempdir().unwrap();
@@ -826,6 +831,8 @@ async fn a_radarr_webhook_target_gets_grab_and_download_shapes() {
     let summary = api::importer::run_pending(&app.state).await;
     assert_eq!((summary.imported, summary.failed), (1, 0));
 
+    app.state.base_origin = Some("https://unseenarr.example.com".to_owned());
+    app.state.base_path = "/unseenarr".to_owned();
     assert_eq!(api::notifications::deliver_pending(&app.state).await, 2);
     let requests = hook.received_requests().await.unwrap();
     assert_eq!(requests.len(), 2);
@@ -896,6 +903,10 @@ async fn a_radarr_webhook_target_gets_grab_and_download_shapes() {
         ["imdbId", "title", "tmdbId", "year"]
     );
     assert_eq!(grab["movie"]["title"], "The Matrix");
+    assert_eq!(
+        grab["applicationUrl"],
+        "https://unseenarr.example.com/unseenarr"
+    );
     assert!(grab["release"]["quality"].is_string());
 
     let download = &bodies[0];
@@ -918,6 +929,10 @@ async fn a_radarr_webhook_target_gets_grab_and_download_shapes() {
         ]
     );
     assert_eq!(download["isUpgrade"], false);
+    assert_eq!(
+        download["applicationUrl"],
+        "https://unseenarr.example.com/unseenarr"
+    );
     assert!(download["deletedFiles"].is_null());
     assert_eq!(
         sorted_keys(&download["movieFile"]),
@@ -958,7 +973,7 @@ async fn the_test_endpoint_queues_arr_test_payloads() {
         .mount(&hook)
         .await;
 
-    let app = App::new().await;
+    let mut app = App::new().await;
     let radarr = app
         .add_named_target("Radarr", "radarr_webhook", &format!("{}/hook", hook.uri()))
         .await;
@@ -978,6 +993,8 @@ async fn the_test_endpoint_queues_arr_test_payloads() {
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
+    app.state.base_origin = Some("https://unseenarr.example.com".to_owned());
+    app.state.base_path = "/unseenarr".to_owned();
     assert_eq!(api::notifications::deliver_pending(&app.state).await, 2);
     let requests = hook.received_requests().await.unwrap();
     assert_eq!(requests.len(), 2);
@@ -995,6 +1012,10 @@ async fn the_test_endpoint_queues_arr_test_payloads() {
     });
     assert_eq!(bodies[0]["eventType"], "Test");
     assert_eq!(
+        bodies[0]["applicationUrl"],
+        "https://unseenarr.example.com/unseenarr"
+    );
+    assert_eq!(
         sorted_keys(&bodies[0]),
         [
             "applicationUrl",
@@ -1006,6 +1027,10 @@ async fn the_test_endpoint_queues_arr_test_payloads() {
         ]
     );
     assert_eq!(bodies[1]["eventType"], "Test");
+    assert_eq!(
+        bodies[1]["applicationUrl"],
+        "https://unseenarr.example.com/unseenarr"
+    );
     assert_eq!(
         sorted_keys(&bodies[1]),
         [
@@ -1024,7 +1049,7 @@ async fn the_test_endpoint_queues_arr_test_payloads() {
 }
 
 #[tokio::test]
-async fn arr_webhook_targets_skip_failed_events() {
+async fn arr_webhook_targets_reject_failed_at_create_and_update() {
     let hook = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/hook"))
@@ -1032,11 +1057,76 @@ async fn arr_webhook_targets_skip_failed_events() {
         .expect(0)
         .mount(&hook)
         .await;
-
+    let url = format!("{}/hook", hook.uri());
     let app = App::new().await;
-    app.add_named_target("Radarr", "radarr_webhook", &format!("{}/hook", hook.uri()))
-        .await;
 
+    // Create: `failed` is refused for both arr kinds, with the field named.
+    for kind in ["radarr_webhook", "sonarr_webhook"] {
+        let (status, reply) = app
+            .owner(
+                Method::POST,
+                TARGETS,
+                Some(json!({
+                    "name": format!("Bad {kind}"),
+                    "kind": kind,
+                    "url": url,
+                    "events": ["grabbed", "failed"],
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{kind} {reply}");
+        assert_eq!(reply["code"], "validation");
+        assert_eq!(reply["errors"][0]["field"], "events");
+        assert!(
+            reply["errors"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("`failed`"),
+            "{reply}"
+        );
+    }
+    let (status, list) = app.owner(Method::GET, TARGETS, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list, json!([]), "a refused create stores nothing");
+
+    // Update: a valid arr target cannot be patched onto `failed` either.
+    let created = app.add_named_target("Radarr", "radarr_webhook", &url).await;
+    assert_eq!(created["events"], json!(["grabbed", "imported"]));
+    let id = created["id"].as_i64().unwrap();
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("{TARGETS}/{id}"),
+            Some(json!({ "events": ["failed"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "events");
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("{TARGETS}/{id}"),
+            Some(json!({ "name": "Renamed" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["events"], json!(["grabbed", "imported"]));
+
+    // A legacy row stored before the rejection still never queues a
+    // `failed` delivery, and an update that keeps `failed` is refused
+    // until the events are fixed.
+    let legacy = db::notifications::create(
+        &app.state.db,
+        db::notifications::Values {
+            name: "Legacy".into(),
+            kind: "radarr_webhook".into(),
+            url: db::secret::encrypt(&app.state.secrets, &db::secret::Secret::new(&url)),
+            events: vec!["failed".into()],
+            enabled: true,
+        },
+    )
+    .await
+    .unwrap();
     api::notifications::notify(
         &app.state,
         "failed",
@@ -1049,6 +1139,90 @@ async fn arr_webhook_targets_skip_failed_events() {
         .unwrap();
     assert!(rows.is_empty(), "failed events never queue arr payloads");
     assert_eq!(api::notifications::deliver_pending(&app.state).await, 0);
+
+    let legacy_path = format!("{TARGETS}/{}", legacy.id);
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &legacy_path,
+            Some(json!({ "name": "Still bad" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &legacy_path,
+            Some(json!({ "events": ["grabbed"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["events"], json!(["grabbed"]));
+}
+
+#[tokio::test]
+async fn delivery_timing_settings_are_honoured() {
+    let hook = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(2)
+        .mount(&hook)
+        .await;
+    let app = App::new().await;
+    app.add_target(&format!("{}/hook", hook.uri())).await;
+
+    // A long retry wait: after one failed send the delivery is not due
+    // for half an hour, let alone at once.
+    db::settings::set_i64(&app.state.db, api::notifications::RETRY_SECONDS_KEY, 3600)
+        .await
+        .unwrap();
+    api::notifications::notify(
+        &app.state,
+        "grabbed",
+        json!({ "movieId": 1, "movieTitle": "Heat" }),
+    )
+    .await;
+    assert_eq!(api::notifications::deliver_pending(&app.state).await, 0);
+    assert_eq!(hook.received_requests().await.unwrap().len(), 1);
+    let rows = notification_deliveries::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].attempts, 1);
+    assert!(
+        db::notifications::due(&app.state.db, &db::notifications::later(1800), 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the configured retry wait has not passed yet"
+    );
+    assert_eq!(
+        db::notifications::due(&app.state.db, &db::notifications::later(7200), 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // With one attempt allowed, the next failure drops the delivery.
+    db::settings::set_i64(&app.state.db, api::notifications::MAX_ATTEMPTS_KEY, 1)
+        .await
+        .unwrap();
+    let mut row: notification_deliveries::ActiveModel = rows[0].clone().into();
+    row.next_attempt_at = Set(db::now());
+    row.update(&app.state.db).await.unwrap();
+    assert_eq!(api::notifications::deliver_pending(&app.state).await, 0);
+    assert_eq!(hook.received_requests().await.unwrap().len(), 2);
+    assert!(
+        notification_deliveries::Entity::find()
+            .all(&app.state.db)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the configured maximum drops the delivery"
+    );
 }
 
 #[tokio::test]
@@ -1063,7 +1237,7 @@ async fn a_sonarr_webhook_target_gets_grab_and_download_payloads() {
     let client = MockServer::start().await;
     mount_qbittorrent(&client).await;
 
-    let app = App::new().await;
+    let mut app = App::new().await;
     app.add_named_target("Sonarr", "sonarr_webhook", &format!("{}/hook", hook.uri()))
         .await;
     let library = tempfile::tempdir().unwrap();
@@ -1102,6 +1276,8 @@ async fn a_sonarr_webhook_target_gets_grab_and_download_payloads() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
+    app.state.base_origin = Some("https://unseenarr.example.com".to_owned());
+    app.state.base_path = "/unseenarr".to_owned();
     assert_eq!(api::notifications::deliver_pending(&app.state).await, 1);
     let bodies = hook_bodies(&hook).await;
     assert_eq!(bodies.len(), 1);
@@ -1121,6 +1297,10 @@ async fn a_sonarr_webhook_target_gets_grab_and_download_payloads() {
             "release",
             "series"
         ]
+    );
+    assert_eq!(
+        grab["applicationUrl"],
+        "https://unseenarr.example.com/unseenarr"
     );
     assert_eq!(grab["series"]["title"], "Example Show");
     assert_eq!(grab["episodes"][0]["id"], episode_id);

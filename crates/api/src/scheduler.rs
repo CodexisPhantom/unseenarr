@@ -398,7 +398,11 @@ impl Scheduler {
                 ),
                 Task::new(
                     "notifications.deliver",
-                    Interval::Fixed(DELIVERY_INTERVAL_SECONDS),
+                    Interval::Setting {
+                        key: crate::notifications::DELIVERY_INTERVAL_KEY,
+                        unit_seconds: 1,
+                        default_seconds: DELIVERY_INTERVAL_SECONDS,
+                    },
                     deliver,
                 ),
                 Task::new(

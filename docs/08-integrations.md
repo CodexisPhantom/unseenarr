@@ -527,6 +527,38 @@ that Unseenarr does not model. The feed also keeps Prowlarr's category
 mapping. Prowlarr tags are not imported; they are Prowlarr ids and need
 endpoints outside this issue.
 
+## Notifications (M11)
+
+Target kinds are decided (#109): exactly the four below, with Discord as
+the one chat provider in V1. There is no other chat provider catalog.
+The target URL often carries a secret token, so it is stored encrypted
+and write-only (ADR 0011, [11-security.md](11-security.md)); no response,
+log line or audit row shows it.
+
+| Kind | Payload | Selectable events |
+|---|---|---|
+| `webhook` | The Unseenarr payload (`event` plus the movie, release and message fields) | `grabbed`, `imported`, `failed` |
+| `discord` | One line of text (`Failed <title>: <message>` and so on) | `grabbed`, `imported`, `failed` |
+| `radarr_webhook` | The Radarr `Grab`, `Download` and `Test` shapes ([14-compatibility.md](14-compatibility.md)) | `grabbed`, `imported` |
+| `sonarr_webhook` | The Sonarr `Grab`, `Download` and `Test` shapes ([14-compatibility.md](14-compatibility.md)) | `grabbed`, `imported` |
+
+Selecting `failed` for an arr kind is a 422 at create and update time:
+those payload shapes have no failure form, so the delivery could only
+have been dropped silently. A target row stored before that check still
+skips `failed` at queue time and refuses an update that keeps it until
+the events are fixed.
+
+Delivery is queued in `notification_deliveries` (see
+[04-database.md](04-database.md)): the `notifications.deliver` task sends
+due rows every `tasks.notifications_delivery_interval_seconds` seconds
+(default 15, at most 50 per run), a failed send waits
+`notifications.retry_seconds` (default 60) times the attempts made, and a
+delivery is dropped after `notifications.max_attempts` (default 3)
+failed sends ([10-configuration.md](10-configuration.md) lists the keys).
+Every arr payload carries `applicationUrl`, the origin and sub-path of
+`UNSEENARR_BASE_URL`, empty when no base URL is configured, so a
+companion tool can link back to this instance.
+
 ## Decisions (2026-11-15)
 
 - Optional proxy for indexer traffic: yes, in V1.

@@ -3773,7 +3773,11 @@ export interface components {
         };
         NewNotificationTarget: {
             enabled?: boolean;
-            /** @description At least one of `grabbed`, `imported` and `failed`. */
+            /**
+             * @description At least one of `grabbed`, `imported` and `failed`. The
+             *     `radarr_webhook` and `sonarr_webhook` kinds only send `grabbed`
+             *     and `imported`, so `failed` is rejected for them.
+             */
             events: string[];
             /**
              * @description `webhook`, `discord`, `radarr_webhook` or `sonarr_webhook`.

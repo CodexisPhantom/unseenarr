@@ -13913,7 +13913,7 @@
             "items": {
               "type": "string"
             },
-            "description": "At least one of `grabbed`, `imported` and `failed`."
+            "description": "At least one of `grabbed`, `imported` and `failed`. The\n`radarr_webhook` and `sonarr_webhook` kinds only send `grabbed`\nand `imported`, so `failed` is rejected for them."
           },
           "kind": {
             "type": "string",

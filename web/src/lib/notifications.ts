@@ -101,6 +101,11 @@ export function draftProblem(draft: Draft, editing: boolean): string {
   if (!editing && url === '') return 'Enter the URL.';
   if (url !== '' && !/^https?:\/\//.test(url)) return 'The URL must start with http:// or https://.';
   if (draft.events.length === 0) return 'Select at least one event.';
+  if (
+    (draft.kind === 'radarr_webhook' || draft.kind === 'sonarr_webhook') &&
+    draft.events.includes('failed')
+  )
+    return `${kindLabel(draft.kind)} targets cannot receive Failed events. Uncheck Failed.`;
   return '';
 }
 
