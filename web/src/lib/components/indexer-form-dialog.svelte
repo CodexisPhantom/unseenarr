@@ -189,6 +189,20 @@
 					<FieldError message={fieldErrors.priority} />
 					<p class="text-xs text-muted-foreground">1 to 50. The lower number wins a tie.</p>
 				</div>
+				<div class="grid gap-2">
+					<Label for="indexer-minimum-delay">Minimum delay (seconds)</Label>
+					<Input
+						id="indexer-minimum-delay"
+						type="number"
+						min={0}
+						max={86400}
+						required
+						bind:value={draft.minimumDelaySeconds}
+					/>
+					<p class="text-xs text-muted-foreground">
+						Floor on the wait after a failure. 0 to 86400; 0 uses the computed back-off.
+					</p>
+				</div>
 			</div>
 			<div class="flex items-center justify-between gap-4">
 				<Label for="indexer-enabled">Enabled</Label>

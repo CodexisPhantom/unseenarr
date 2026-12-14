@@ -25,6 +25,9 @@ const indexer: Indexer = {
   tvCategories: [5000],
   priority: 10,
   useProxy: true,
+  minimumDelaySeconds: 0,
+  consecutiveFailures: 0,
+  backoffUntil: null,
   enabled: false,
   tags: [],
   createdAt: '2026-11-25T00:00:00.000Z'
@@ -63,6 +66,7 @@ describe('draftOf', () => {
       kind: 'torznab',
       categories: '2000',
       priority: '25',
+      minimumDelaySeconds: '0',
       enabled: true,
       apiKey: ''
     });
@@ -77,6 +81,7 @@ describe('draftOf', () => {
       categories: '2000, 2040',
       tvCategories: '5000',
       priority: '10',
+      minimumDelaySeconds: '0',
       enabled: false
     });
     expect(draftOf(usenetIndexer)).toEqual({
@@ -87,6 +92,7 @@ describe('draftOf', () => {
       categories: '2000, 2040',
       tvCategories: '5000',
       priority: '15',
+      minimumDelaySeconds: '0',
       enabled: true
     });
     expect(draftOf({ ...indexer, kind: 'unknown' }).kind).toBe('torznab');
@@ -117,6 +123,10 @@ describe('draftProblem', () => {
     expect(draftProblem({ ...draft, priority: '51' }, true)).not.toBe('');
     expect(draftProblem({ ...draft, priority: '2.5' }, true)).not.toBe('');
     expect(draftProblem({ ...draft, categories: 'x' }, true)).not.toBe('');
+    for (const minimumDelaySeconds of ['-1', '86401', '2.5', '']) {
+      expect(draftProblem({ ...draft, minimumDelaySeconds }, true)).not.toBe('');
+    }
+    expect(draftProblem({ ...draft, minimumDelaySeconds: '86400' }, true)).toBe('');
   });
 });
 
@@ -128,9 +138,17 @@ describe('requestBody and createRequestBody', () => {
   });
 
   it('sends numbers and trims text, and includes kind on create', () => {
-    expect(requestBody({ ...draftOf(indexer), name: ' A ', priority: '5' })).toMatchObject({
+    expect(
+      requestBody({
+        ...draftOf(indexer),
+        name: ' A ',
+        priority: '5',
+        minimumDelaySeconds: '300'
+      })
+    ).toMatchObject({
       name: 'A',
       priority: 5,
+      minimumDelaySeconds: 300,
       categories: [2000, 2040],
       enabled: false
     });
@@ -144,6 +162,7 @@ describe('requestBody and createRequestBody', () => {
       categories: [2000, 2040],
       tvCategories: [5000],
       priority: 15,
+      minimumDelaySeconds: 0,
       enabled: true
     });
   });
