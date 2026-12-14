@@ -4942,6 +4942,11 @@ export interface components {
              * @description The lowest score a candidate may have to be downloaded.
              */
             minimumScore: number;
+            /**
+             * @description Fields set by an environment variable (`UNSEENARR_SETTING_...`). They are
+             *     read-only: a change is refused with 409 `setting_overridden`.
+             */
+            overridden: string[];
         };
         SubtitleSettingsPatch: {
             /** @description A new key. Absent keeps the stored one. */
@@ -11572,6 +11577,15 @@ export interface operations {
             };
             /** @description Permission denied */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The environment sets this setting */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
