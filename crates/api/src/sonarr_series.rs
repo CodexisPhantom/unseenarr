@@ -1008,8 +1008,14 @@ pub async fn bulk_update_series(
         );
     }
     let mut library_ids: Vec<i32> = Vec::with_capacity(shows.len());
-    let mut before: Vec<(bool, String, Vec<i32>, Option<i32>, Vec<i32>)> =
-        Vec::with_capacity(shows.len());
+    struct SeriesBefore {
+        monitored: bool,
+        monitor_new_items: String,
+        tags: Vec<i32>,
+        quality_profile_id: Option<i32>,
+        profile_ids: Vec<i32>,
+    }
+    let mut before: Vec<SeriesBefore> = Vec::with_capacity(shows.len());
     for show in &shows {
         let library_id = library_of_folder(
             &state,
@@ -1033,15 +1039,15 @@ pub async fn bulk_update_series(
             .await
             .map_err(db_failed)?
             .map(|link| link.quality_profile_id);
-        before.push((
-            show.monitored,
-            show.monitor_new_items.clone(),
-            db::shows::tag_ids_of(&state.db, show.id)
+        before.push(SeriesBefore {
+            monitored: show.monitored,
+            monitor_new_items: show.monitor_new_items.clone(),
+            tags: db::shows::tag_ids_of(&state.db, show.id)
                 .await
                 .map_err(db_failed)?,
-            primary_quality,
-            links.iter().map(|link| link.quality_profile_id).collect(),
-        ));
+            quality_profile_id: primary_quality,
+            profile_ids: links.iter().map(|link| link.quality_profile_id).collect(),
+        });
         library_ids.push(library_id);
     }
     let updated = db::shows::bulk_update(
@@ -1073,8 +1079,14 @@ pub async fn bulk_update_series(
     })?;
     let actor = Actor::of(&state, &caller).await;
     for (index, show) in updated.iter().enumerate() {
-        let (before_monitored, before_new_items, before_tags, before_quality, before_profiles) =
-            &before[index];
+        let before = &before[index];
+        let (before_monitored, before_new_items, before_tags, before_quality, before_profiles) = (
+            before.monitored,
+            &before.monitor_new_items,
+            &before.tags,
+            before.quality_profile_id,
+            &before.profile_ids,
+        );
         let after_tags = db::shows::tag_ids_of(&state.db, show.id)
             .await
             .map_err(db_failed)?;
@@ -1084,10 +1096,10 @@ pub async fn bulk_update_series(
             .map(|link| link.quality_profile_id);
         let event = Event::new("show.updated").target("show", show.id).data(
             Changes::new()
-                .field("monitored", *before_monitored, show.monitored)
+                .field("monitored", before_monitored, show.monitored)
                 .field("monitorNewItems", before_new_items, &show.monitor_new_items)
                 .field("tags", before_tags, &after_tags)
-                .field("qualityProfileId", *before_quality, after_quality)
+                .field("qualityProfileId", before_quality, after_quality)
                 .into_data(),
         );
         record(&state, &actor, &ip, event).await;
