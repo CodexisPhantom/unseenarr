@@ -4,6 +4,9 @@ import adapter from '@sveltejs/adapter-static';
 import { sveltekit } from '@sveltejs/kit/vite';
 
 export default defineConfig({
+	// Component tests mount Svelte in jsdom; without the browser condition
+	// Vite picks Svelte's server build and `mount()` refuses to run.
+	resolve: process.env.VITEST ? { conditions: ['browser'] } : undefined,
 	// In development the API runs on its own port (`just dev`).
 	server: { proxy: { '/api': 'http://localhost:7979' } },
 	plugins: [
@@ -21,6 +24,7 @@ export default defineConfig({
 	],
 	test: {
 		environment: 'node',
+		setupFiles: ['./vitest.setup.ts'],
 		include: ['src/**/*.{test,spec}.{js,ts}'],
 		expect: { requireAssertions: true },
 		coverage: {
