@@ -390,7 +390,7 @@ async fn an_empty_stored_category_is_refused_at_test_time() {
         .expect(0)
         .mount(&qb_server)
         .await;
-    let qb_id = client_at(&app, &qb_server, "good").await;
+    let qb_id = client_at(&app, &qb_server, PASSWORD).await;
     empty_category(&app, qb_id).await;
     let (status, reply) = app
         .owner(Method::POST, &format!("{PATH}/{qb_id}/test"), None)
