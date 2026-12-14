@@ -1,6 +1,8 @@
 //! The TMDB key and language settings, and the client the routes build from
 //! them (docs/10-configuration.md, docs/08-integrations.md).
 
+use std::sync::Arc;
+
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -136,6 +138,27 @@ pub async fn tv_client(state: &AppState) -> Result<Box<dyn TvMetadataProvider>, 
         ));
     }
     Ok(Box::new(OrderedTvProviders { providers }))
+}
+
+/// The one provider that numbers a show: the refresh client for a show
+/// whose `metadata_provider` is `numbering`. A refresh asks this provider
+/// only, never the ordered fallback chain `tv_client` builds, so a show
+/// keeps its numbering for life (docs/03-domain-model.md). A numbering
+/// provider with no key configured is `provider_not_configured`.
+pub async fn tv_numbering_client(
+    state: &AppState,
+    numbering: &str,
+) -> Result<Arc<dyn TvMetadataProvider>, Problem> {
+    let provider: Box<dyn TvMetadataProvider> = match numbering {
+        "tmdb" => Box::new(tmdb_client(state).await?),
+        "tvdb" => Box::new(crate::tvdb::tvdb_client(state).await?),
+        _ => {
+            return Err(provider_not_configured(&format!(
+                "No metadata provider numbers these shows (`{numbering}`)."
+            )));
+        }
+    };
+    Ok(Arc::from(provider))
 }
 
 async fn tmdb_client(state: &AppState) -> Result<TmdbClient, Problem> {

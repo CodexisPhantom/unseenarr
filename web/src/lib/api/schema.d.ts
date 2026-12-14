@@ -4140,6 +4140,11 @@ export interface components {
             rootFolderId: number;
             /** @description Episode files sit in season folders. Default `true`. */
             seasonFolder?: boolean;
+            /**
+             * @description `standard`, `daily` or `anime`: how release names are matched to
+             *     episodes. Defaults to `standard`.
+             */
+            seriesType?: string;
             tags?: number[];
             /**
              * Format: int32
@@ -5036,6 +5041,8 @@ export interface components {
              *     its last flag.
              */
             seasons?: components["schemas"]["BulkSeasonPatch"][] | null;
+            /** @description `standard`, `daily` or `anime`, set on every show. */
+            seriesType?: string | null;
             /**
              * @description Replaces the whole tag set of every show. Cannot be combined with
              *     `addTags` or `removeTags`.
@@ -5080,6 +5087,8 @@ export interface components {
              */
             primaryProfileId?: number | null;
             seasonFolder?: boolean | null;
+            /** @description `standard`, `daily` or `anime`. */
+            seriesType?: string | null;
             /** @description Replaces the whole tag set. */
             tags?: number[] | null;
         };

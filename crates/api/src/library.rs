@@ -1060,7 +1060,7 @@ fn show_failure(folder_name: &str, error: &db::shows::ShowError) -> AdoptFailure
             ("provider_not_found", "The show is not on TMDB or TVDB")
         }
         ShowError::Provider(_) => ("provider_unavailable", "A metadata provider failed"),
-        ShowError::NotFound | ShowError::NoTmdbId => {
+        ShowError::NotFound | ShowError::NoNumberingId => {
             ("provider_not_found", "The show is not on TMDB or TVDB")
         }
         ShowError::Db(_)
@@ -1248,6 +1248,9 @@ pub async fn adopt_shows(
                 metadata_provider: metadata_provider.to_owned(),
                 root_folder_id: body.root_folder_id,
                 folder_name: item.folder_name.clone(),
+                // Adoption keeps the file layout it found on disk; the
+                // series type is `standard` until the user changes it.
+                series_type: "standard".to_owned(),
                 season_folder,
                 monitored: body.monitored,
                 monitor_new_items: body.monitor_new_items.clone(),

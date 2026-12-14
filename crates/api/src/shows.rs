@@ -24,6 +24,7 @@ use crate::tmdb::{tv_client, tv_provider_error};
 
 pub(crate) const MONITOR_OPTIONS: [&str; 4] = ["all", "future", "missing", "none"];
 pub(crate) const MONITOR_NEW_ITEMS: [&str; 2] = ["all", "none"];
+pub(crate) const SERIES_TYPES: [&str; 3] = ["standard", "daily", "anime"];
 
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -215,6 +216,10 @@ fn default_all() -> String {
     "all".to_owned()
 }
 
+fn default_series_type() -> String {
+    "standard".to_owned()
+}
+
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct NewShow {
@@ -228,6 +233,10 @@ pub struct NewShow {
     /// Episode files sit in season folders. Default `true`.
     #[serde(default = "default_true")]
     season_folder: bool,
+    /// `standard`, `daily` or `anime`: how release names are matched to
+    /// episodes. Defaults to `standard`.
+    #[serde(default = "default_series_type")]
+    series_type: String,
     #[serde(default = "default_true")]
     monitored: bool,
     #[serde(default = "default_all")]
@@ -246,6 +255,8 @@ pub struct NewShow {
 #[serde(rename_all = "camelCase")]
 pub struct ShowPatch {
     monitored: Option<bool>,
+    /// `standard`, `daily` or `anime`.
+    series_type: Option<String>,
     season_folder: Option<bool>,
     monitor_new_items: Option<String>,
     /// Replaces the whole tag set.
@@ -312,7 +323,7 @@ fn show_error(error: ShowError) -> Problem {
             Problem::conflict("last_profile", "A show keeps at least one profile")
         }
         ShowError::NoYear => Problem::validation("tmdbId", "has no first air date yet, so no year"),
-        ShowError::NoTmdbId => failed("show without TMDB id"),
+        ShowError::NoNumberingId => failed("show without an id for its numbering provider"),
         ShowError::Provider(error) => tv_provider_error(error),
         ShowError::Db(error) => failed(error),
     }
@@ -325,6 +336,17 @@ pub(crate) fn check_monitor_option(value: &str) -> Result<(), Problem> {
         Err(Problem::validation(
             "monitorOption",
             "must be `all`, `future`, `missing` or `none`",
+        ))
+    }
+}
+
+pub(crate) fn check_series_type(value: &str) -> Result<(), Problem> {
+    if SERIES_TYPES.contains(&value) {
+        Ok(())
+    } else {
+        Err(Problem::validation(
+            "seriesType",
+            "must be `standard`, `daily` or `anime`",
         ))
     }
 }
@@ -474,6 +496,7 @@ pub async fn create_show(
 ) -> Result<(StatusCode, Json<Show>), Problem> {
     check_monitor_option(&body.monitor_option)?;
     check_monitor_new_items(&body.monitor_new_items)?;
+    check_series_type(&body.series_type)?;
     if body.tmdb_id.is_none() && body.tvdb_id.is_none() {
         return Err(Problem::validation(
             "tmdbId",
@@ -571,6 +594,7 @@ pub async fn create_show(
             root_folder_id: root.id,
             folder_name,
             season_folder: body.season_folder,
+            series_type: body.series_type,
             monitored: body.monitored,
             monitor_new_items: body.monitor_new_items,
             monitor_option: body.monitor_option,
@@ -612,6 +636,9 @@ pub async fn update_show(
     if let Some(value) = &body.monitor_new_items {
         check_monitor_new_items(value)?;
     }
+    if let Some(value) = &body.series_type {
+        check_series_type(value)?;
+    }
     if let Some(tags) = &body.tags {
         crate::movies::check_tags(&state, tags).await?;
     }
@@ -624,6 +651,7 @@ pub async fn update_show(
     )
     .await?;
     let before_monitored = before_stored.monitored;
+    let before_series_type = before_stored.series_type.clone();
     let before_season_folder = before_stored.season_folder;
     let before_monitor_new_items = before_stored.monitor_new_items.clone();
     let before_tags = db::shows::tag_ids_of(&state.db, id).await.map_err(failed)?;
@@ -636,6 +664,7 @@ pub async fn update_show(
         id,
         Patch {
             monitored: body.monitored,
+            series_type: body.series_type,
             season_folder: body.season_folder,
             monitor_new_items: body.monitor_new_items,
             tags: body.tags,
@@ -651,6 +680,7 @@ pub async fn update_show(
         .map(|link| link.id);
     let changes = Changes::new()
         .field("monitored", before_monitored, updated.monitored)
+        .field("seriesType", &before_series_type, &updated.series_type)
         .field("seasonFolder", before_season_folder, updated.season_folder)
         .field(
             "monitorNewItems",
@@ -681,6 +711,8 @@ pub struct ShowBulkPatch {
     /// applied to every show or to none of them.
     ids: Vec<i32>,
     monitored: Option<bool>,
+    /// `standard`, `daily` or `anime`, set on every show.
+    series_type: Option<String>,
     season_folder: Option<bool>,
     monitor_new_items: Option<String>,
     /// Replaces the whole tag set of every show. Cannot be combined with
@@ -705,6 +737,7 @@ pub struct ShowBulkPatch {
 /// audit event.
 struct ShowBefore {
     monitored: bool,
+    series_type: String,
     season_folder: bool,
     monitor_new_items: String,
     tags: Vec<i32>,
@@ -757,6 +790,9 @@ pub async fn bulk_update_shows(
     }
     if let Some(value) = &body.monitor_new_items {
         check_monitor_new_items(value)?;
+    }
+    if let Some(value) = &body.series_type {
+        check_series_type(value)?;
     }
     let mut tag_ids: Vec<i32> = body.tags.clone().unwrap_or_default();
     tag_ids.extend(add_tags.iter().copied());
@@ -812,6 +848,7 @@ pub async fn bulk_update_shows(
         }
         before.push(ShowBefore {
             monitored: show.monitored,
+            series_type: show.series_type.clone(),
             season_folder: show.season_folder,
             monitor_new_items: show.monitor_new_items.clone(),
             tags: db::shows::tag_ids_of(&state.db, show.id)
@@ -829,6 +866,7 @@ pub async fn bulk_update_shows(
         &ids,
         &db::shows::BulkPatch {
             monitored: body.monitored,
+            series_type: body.series_type.clone(),
             season_folder: body.season_folder,
             monitor_new_items: body.monitor_new_items.clone(),
             tags: body.tags.clone(),
@@ -860,6 +898,9 @@ pub async fn bulk_update_shows(
             .field("tags", &before.tags, &after_tags);
         if body.season_folder.is_some() {
             changes = changes.field("seasonFolder", before.season_folder, show.season_folder);
+        }
+        if body.series_type.is_some() {
+            changes = changes.field("seriesType", &before.series_type, &show.series_type);
         }
         if body.quality_profile_id.is_some() {
             changes = changes.field("primaryProfileId", before.primary_profile_id, after_primary);

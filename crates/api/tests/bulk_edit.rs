@@ -342,6 +342,7 @@ async fn seed_show(lib: &Library, tmdb_id: i32, title: &str, seasons: &[i32]) ->
             root_folder_id: lib.root,
             folder_name: format!("{title} (2020)"),
             season_folder: true,
+            series_type: "standard".into(),
             monitored: true,
             monitor_new_items: "all".into(),
             monitor_option: "all".into(),
@@ -565,6 +566,7 @@ async fn bulk_edit_shows_applies_fields_and_the_season_pass() {
             Some(json!({
                 "ids": [first, second],
                 "monitorNewItems": "none",
+                "seriesType": "daily",
                 "addTags": [family],
                 "qualityProfileId": lib.show_hd,
                 "seasons": [
@@ -579,6 +581,7 @@ async fn bulk_edit_shows_applies_fields_and_the_season_pass() {
     assert_eq!(shows.len(), 2);
     for show in shows {
         assert_eq!(show["monitorNewItems"], "none");
+        assert_eq!(show["seriesType"], "daily");
         assert_eq!(show["tags"], json!([family]));
         assert_eq!(show["profiles"][0]["qualityProfileId"], lib.show_hd);
         assert_eq!(show["profiles"][0]["isPrimary"], true);
@@ -605,6 +608,10 @@ async fn bulk_edit_shows_applies_fields_and_the_season_pass() {
     for (body, expected) in [
         (
             json!({ "ids": [first], "monitorNewItems": "bogus" }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({ "ids": [first], "seriesType": "bogus" }),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
         (
@@ -722,6 +729,7 @@ async fn compat_series_editor_and_seasonpass_apply_bulk_changes() {
             Some(json!({
                 "seriesIds": [first, second],
                 "monitorNewItems": "none",
+                "seriesType": "daily",
                 "qualityProfileId": lib.show_hd,
                 "rootFolderPath": "/elsewhere",
                 "tags": [family],
@@ -733,6 +741,7 @@ async fn compat_series_editor_and_seasonpass_apply_bulk_changes() {
     let series = reply.as_array().unwrap();
     assert_eq!(series.len(), 2);
     assert_eq!(series[0]["monitorNewItems"], "none");
+    assert_eq!(series[0]["seriesType"], "daily");
     assert_eq!(series[0]["qualityProfileId"], lib.show_hd);
     assert_eq!(series[0]["tags"], json!([family]));
     assert_eq!(series[0]["rootFolderPath"], lib.root_path);
