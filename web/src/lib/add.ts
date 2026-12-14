@@ -61,9 +61,10 @@ export function configsFailed(
 
 /**
  * The `searchOnAdd` value the add dialog sends: only a monitored movie the
- * user asked to search at once, and only when the user holds `search:run`.
- * The server enforces the permission per library; this keeps the dialog
- * from asking for a search the caller may not run (docs/16-frontend.md).
+ * user asked to search at once, and only when the user holds `search:run` in
+ * the selected root folder's library. The server enforces the permission per
+ * library; this keeps the dialog from asking for a search the caller may not
+ * run (docs/16-frontend.md).
  */
 export function effectiveSearchOnAdd(
 	monitored: boolean,
