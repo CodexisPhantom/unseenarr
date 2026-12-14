@@ -4,11 +4,22 @@
 use std::time::{Duration, Instant};
 
 use api::AppState;
+use api::router;
 use api::scheduler::Scheduler;
+use axum::Router;
+use axum::body::{Body, BodyDataStream, to_bytes};
+use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
 use db::audit::Filter;
-use db::entities::media_requests;
+use db::entities::{media_requests, role_permissions, roles, user_roles};
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::time::timeout;
+use tower::ServiceExt;
 use unseenarr_core::request::State;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const PAST: &str = "2026-01-01T00:00:00.000Z";
 const FAR_FUTURE: &str = "2999-01-01T00:00:00.000Z";
@@ -126,4 +137,1328 @@ async fn the_expiry_task_expires_due_pending_requests_and_audits_them() {
         rows[0].data,
         Some(serde_json::json!({ "libraryId": library_id, "state": "expired" }))
     );
+}
+
+// --- The request endpoints (issue #396) ---
+
+const HOST: &str = "unseenarr.test";
+const ORIGIN: &str = "http://unseenarr.test";
+const PASSWORD: &str = "correct horse";
+const REQUESTS: &str = "/api/v1/requests";
+const MOVIE: &str = include_str!("../../../fixtures/tmdb/movie_603.json");
+const SEARCH: &str = include_str!("../../../fixtures/tmdb/search_movie.json");
+const TV_SEARCH: &str = include_str!("../../../fixtures/tmdb/tv_search.json");
+const TV: &str = include_str!("../../../fixtures/tmdb/tv_1001.json");
+const TV_S1: &str = include_str!("../../../fixtures/tmdb/tv_1001_season_1.json");
+const TV_S2: &str = include_str!("../../../fixtures/tmdb/tv_1001_season_2.json");
+const KEY: &str = "fixture-key-0123456789abcdef";
+
+struct App {
+    router: Router,
+    state: AppState,
+    owner: String,
+    _dir: TempDir,
+}
+
+impl App {
+    async fn new(tmdb: &MockServer) -> Self {
+        let (db, dir) = db::testing::temp_db().await;
+        let mut state = AppState::new(db, "test secret", None).await.unwrap();
+        state.tmdb_base_url = tmdb.uri();
+        let mut app = Self {
+            router: router(state.clone()),
+            state,
+            owner: String::new(),
+            _dir: dir,
+        };
+        let body = json!({ "name": "Owner", "email": "owner@example.com", "password": PASSWORD });
+        let (status, cookie, reply) = app
+            .send(Method::POST, "/api/v1/setup", None, Some(body))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+        app.owner = cookie.unwrap();
+        app
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Option<String>, Value) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, HOST)
+            .header(header::ORIGIN, ORIGIN);
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        let body = match body {
+            Some(body) => {
+                request = request.header(header::CONTENT_TYPE, "application/json");
+                Body::from(body.to_string())
+            }
+            None => Body::empty(),
+        };
+        let response = self
+            .router
+            .clone()
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let cookie = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .find(|cookie| cookie.contains("session_token="))
+            .map(|cookie| cookie.split(';').next().unwrap().to_owned());
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (
+            status,
+            cookie,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn owner(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let (status, _, body) = self.send(method, path, Some(&self.owner), body).await;
+        (status, body)
+    }
+
+    async fn as_user(
+        &self,
+        cookie: &str,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let (status, _, body) = self.send(method, path, Some(cookie), body).await;
+        (status, body)
+    }
+
+    /// A user holding a fresh all-libraries role with `permissions`.
+    async fn member(&self, email: &str, permissions: &[&str]) -> (String, String) {
+        self.state.policy.admit_next_signup(email);
+        let body = json!({ "name": "Member", "email": email, "password": PASSWORD });
+        let (status, cookie, reply) = self
+            .send(Method::POST, "/api/auth/sign-up/email", None, Some(body))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let user_id = reply["user"]["id"].as_str().unwrap().to_owned();
+        let role = roles::ActiveModel {
+            name: Set(format!("Role of {email}")),
+            is_owner: Set(false),
+            created_at: Set(db::now()),
+            updated_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap();
+        for permission in permissions {
+            role_permissions::ActiveModel {
+                role_id: Set(role.id),
+                permission: Set((*permission).into()),
+            }
+            .insert(&self.state.db)
+            .await
+            .unwrap();
+        }
+        user_roles::ActiveModel {
+            user_id: Set(user_id.clone()),
+            role_id: Set(role.id),
+            all_libraries: Set(true),
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap();
+        (user_id, cookie.unwrap())
+    }
+
+    /// A user whose role is assigned to `library_ids` only (`null` for
+    /// every library), created through the owner API.
+    async fn scoped_member(
+        &self,
+        email: &str,
+        permissions: &[&str],
+        library_ids: Value,
+    ) -> (String, String) {
+        let (status, role) = self
+            .owner(
+                Method::POST,
+                "/api/v1/roles",
+                Some(json!({ "name": format!("Scoped {email}"), "permissions": permissions })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{role}");
+        let role_id = role["id"].as_i64().unwrap();
+        let (status, created) = self
+            .owner(
+                Method::POST,
+                "/api/v1/users",
+                Some(json!({
+                    "name": "Scoped",
+                    "email": email,
+                    "password": PASSWORD,
+                    "roleAssignments": [{ "roleId": role_id, "libraryIds": library_ids }],
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let user_id = created["id"].as_str().unwrap().to_owned();
+        let (status, cookie, reply) = self
+            .send(
+                Method::POST,
+                "/api/auth/sign-in/email",
+                None,
+                Some(json!({ "email": email, "password": PASSWORD })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        (user_id, cookie.unwrap())
+    }
+
+    async fn audit(&self, action: &str) -> Vec<Value> {
+        let (status, reply) = self
+            .owner(
+                Method::GET,
+                &format!("/api/v1/audit-log?action={action}"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        reply["items"].as_array().unwrap().clone()
+    }
+}
+
+fn json_body(body: &str, status: u16) -> ResponseTemplate {
+    ResponseTemplate::new(status).set_body_raw(body.as_bytes().to_vec(), "application/json")
+}
+
+async fn tmdb_movie(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/3/movie/603"))
+        .respond_with(json_body(MOVIE, 200))
+        .mount(server)
+        .await;
+}
+
+async fn tmdb_show(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/3/tv/1001"))
+        .respond_with(json_body(TV, 200))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/3/tv/1001/season/1"))
+        .respond_with(json_body(TV_S1, 200))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/3/tv/1001/season/2"))
+        .respond_with(json_body(TV_S2, 200))
+        .mount(server)
+        .await;
+}
+
+struct Lib {
+    app: App,
+    root: i64,
+    kids_root: i64,
+    default_lib: i64,
+    kids_lib: i64,
+    hd: i64,
+    uhd: i64,
+    show_any: i64,
+    _dirs: Vec<TempDir>,
+}
+
+async fn library(server: &MockServer) -> Lib {
+    let app = App::new(server).await;
+    db::settings::set_secret(
+        &app.state.db,
+        &app.state.secrets,
+        "tmdb.api_key",
+        &db::secret::Secret::new(KEY),
+    )
+    .await
+    .unwrap();
+    let default_lib = db::libraries::default_id(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let (status, kids) = app
+        .owner(
+            Method::POST,
+            "/api/v1/libraries",
+            Some(json!({ "name": "Kids" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{kids}");
+    let kids_lib = kids["id"].as_i64().unwrap();
+    let mut dirs = Vec::new();
+    let mut root_in = |library_id: Option<i64>| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap().to_owned();
+        let mut body = json!({ "path": path });
+        if let Some(library_id) = library_id {
+            body["libraryId"] = library_id.into();
+        }
+        dirs.push(dir);
+        body
+    };
+    let (status, root) = app
+        .owner(Method::POST, "/api/v1/root-folders", Some(root_in(None)))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{root}");
+    let (status, kids_root) = app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(root_in(Some(kids_lib))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{kids_root}");
+    let (_, profiles) = app
+        .owner(Method::GET, "/api/v1/quality-profiles", None)
+        .await;
+    let find = |name: &str, kind: &str| {
+        profiles
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == name && p["mediaKind"] == kind)
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap()
+    };
+    Lib {
+        root: root["id"].as_i64().unwrap(),
+        kids_root: kids_root["id"].as_i64().unwrap(),
+        default_lib: i64::from(default_lib),
+        kids_lib,
+        hd: find("HD-1080p", "movie"),
+        uhd: find("Ultra-HD", "movie"),
+        show_any: find("Any", "show"),
+        app,
+        _dirs: dirs,
+    }
+}
+
+fn movie_request(lib: &Lib, root: i64) -> Value {
+    json!({
+        "targetKind": "movie",
+        "tmdbId": 603,
+        "rootFolderId": root,
+        "qualityProfileId": lib.uhd,
+        "message": "please",
+    })
+}
+
+async fn create_movie_request(lib: &Lib, cookie: &str) -> Value {
+    let (status, reply) = lib
+        .app
+        .as_user(
+            cookie,
+            Method::POST,
+            REQUESTS,
+            Some(movie_request(lib, lib.root)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    assert_eq!(reply["state"], "pending");
+    reply
+}
+
+#[tokio::test]
+async fn a_request_is_created_pending_and_approval_fulfils_it_with_the_chosen_profile() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let (requester_id, requester) = lib
+        .app
+        .member("fan@example.com", &["requests:create"])
+        .await;
+    let (_, approver) = lib
+        .app
+        .member("boss@example.com", &["requests:approve", "library:add"])
+        .await;
+    let (_, outsider) = lib.app.member("peek@example.com", &["library:read"]).await;
+
+    let mut rx = lib.app.state.events.subscribe();
+    let created = create_movie_request(&lib, &requester).await;
+    assert_eq!(created["title"], "The Matrix");
+    assert_eq!(created["year"], 1999);
+    assert_eq!(created["tmdbId"], 603);
+    assert_eq!(created["tvdbId"], Value::Null);
+    assert_eq!(created["libraryId"], lib.default_lib);
+    assert_eq!(created["rootFolderId"], lib.root);
+    assert_eq!(created["qualityProfileId"], lib.uhd);
+    assert_eq!(created["qualityProfileName"], "Ultra-HD");
+    assert_eq!(created["requesterId"], requester_id);
+    assert_eq!(created["message"], "please");
+    assert!(created["expiresAt"].is_string(), "{created}");
+    let request_id = created["id"].as_i64().unwrap();
+
+    // The requester sees it in their own list and by id; an outsider gets 404.
+    let (status, mine) = lib
+        .app
+        .as_user(&requester, Method::GET, "/api/v1/me/requests", None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(mine.as_array().unwrap().len(), 1);
+    let (status, _) = lib
+        .app
+        .as_user(
+            &outsider,
+            Method::GET,
+            &format!("{REQUESTS}/{request_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The approver's inbox holds it, pending first.
+    let (status, inbox) = lib
+        .app
+        .as_user(&approver, Method::GET, REQUESTS, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{inbox}");
+    assert_eq!(inbox.as_array().unwrap()[0]["id"], request_id);
+
+    let (status, approved) = lib
+        .app
+        .as_user(
+            &approver,
+            Method::POST,
+            &format!("{REQUESTS}/{request_id}/approve"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    assert_eq!(approved["state"], "fulfilled");
+    let movie_id = approved["movieId"].as_i64().unwrap();
+    assert_eq!(approved["showId"], Value::Null);
+
+    // The title was added with the requested root folder and profile.
+    let (status, movie) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/movies/{movie_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(movie["rootFolderId"], lib.root);
+    assert_eq!(movie["profiles"][0]["qualityProfileId"], lib.uhd);
+
+    // Each transition audited once, and the fulfilled row names the movie.
+    assert_eq!(lib.app.audit("request.created").await.len(), 1);
+    assert_eq!(lib.app.audit("request.approved").await.len(), 1);
+    let fulfilled = lib.app.audit("request.fulfilled").await;
+    assert_eq!(fulfilled.len(), 1);
+    assert_eq!(fulfilled[0]["data"]["movieId"], movie_id);
+    assert_eq!(fulfilled[0]["data"]["alreadyInLibrary"], false);
+
+    // SSE: request.updated for the creation and the fulfilment, addressed
+    // to the requester or to approvers of the library.
+    let mut updated: Vec<Value> = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if event.kind == "request.updated" {
+            assert_eq!(
+                event.permission,
+                Some(unseenarr_core::permission::Permission::RequestsApprove)
+            );
+            assert_eq!(event.library_id, Some(lib.default_lib as i32));
+            assert_eq!(event.target_user.as_deref(), Some(requester_id.as_str()));
+            assert!(event.target_user_or_permission);
+            updated.push(event.data);
+        }
+    }
+    assert_eq!(
+        updated,
+        [
+            json!({ "id": request_id, "state": "pending" }),
+            json!({ "id": request_id, "state": "approved" }),
+            json!({ "id": request_id, "state": "fulfilled" })
+        ]
+    );
+}
+
+#[tokio::test]
+async fn self_approval_is_refused_but_an_owner_may_approve_their_own_request() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let (_, both) = lib
+        .app
+        .member(
+            "self@example.com",
+            &["requests:create", "requests:approve", "library:add"],
+        )
+        .await;
+    let own = create_movie_request(&lib, &both).await;
+    let (status, reply) = lib
+        .app
+        .as_user(
+            &both,
+            Method::POST,
+            &format!("{REQUESTS}/{}/approve", own["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    assert_eq!(reply["code"], "self_approval_refused");
+    let (status, detail) = lib
+        .app
+        .as_user(
+            &both,
+            Method::GET,
+            &format!("{REQUESTS}/{}", own["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["state"], "pending");
+
+    // The Owner approving their own request goes through and is audited.
+    // Cancel the member's pending request first: it holds the title open.
+    let (status, _) = lib
+        .app
+        .as_user(
+            &both,
+            Method::POST,
+            &format!("{REQUESTS}/{}/cancel", own["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let owners = create_movie_request(&lib, &lib.app.owner.clone()).await;
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("{REQUESTS}/{}/approve", owners["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["state"], "fulfilled");
+    let approved = lib.app.audit("request.approved").await;
+    assert_eq!(approved.len(), 1);
+    assert_eq!(approved[0]["data"]["selfApproval"], true);
+}
+
+#[tokio::test]
+async fn approval_without_library_add_fails_and_retry_after_the_grant_fulfils() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let (_, requester) = lib
+        .app
+        .member("fan@example.com", &["requests:create"])
+        .await;
+    let (_, no_add) = lib
+        .app
+        .member("noadd@example.com", &["requests:approve"])
+        .await;
+    let (_, with_add) = lib
+        .app
+        .member("adder@example.com", &["requests:approve", "library:add"])
+        .await;
+    let created = create_movie_request(&lib, &requester).await;
+    let id = created["id"].as_i64().unwrap();
+
+    let (status, failed) = lib
+        .app
+        .as_user(
+            &no_add,
+            Method::POST,
+            &format!("{REQUESTS}/{id}/approve"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{failed}");
+    assert_eq!(failed["state"], "failed");
+    assert!(
+        failed["failureReason"]
+            .as_str()
+            .unwrap()
+            .contains("library:add"),
+        "{failed}"
+    );
+    assert_eq!(lib.app.audit("request.failed").await.len(), 1);
+    assert_eq!(lib.app.audit("request.fulfilled").await.len(), 0);
+
+    // Retrying as the same approver fails the same way.
+    let (status, failed) = lib
+        .app
+        .as_user(
+            &no_add,
+            Method::POST,
+            &format!("{REQUESTS}/{id}/retry-fulfilment"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{failed}");
+    assert_eq!(failed["state"], "failed");
+
+    // An approver with `library:add` retries it through.
+    let (status, fulfilled) = lib
+        .app
+        .as_user(
+            &with_add,
+            Method::POST,
+            &format!("{REQUESTS}/{id}/retry-fulfilment"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{fulfilled}");
+    assert_eq!(fulfilled["state"], "fulfilled");
+    assert_eq!(fulfilled["failureReason"], Value::Null);
+
+    // A fulfilled request takes no further action.
+    for action in ["approve", "retry-fulfilment", "deny", "cancel"] {
+        let cookie = if action == "cancel" {
+            &requester
+        } else {
+            &with_add
+        };
+        let (status, reply) = lib
+            .app
+            .as_user(
+                cookie,
+                Method::POST,
+                &format!("{REQUESTS}/{id}/{action}"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{action}: {reply}");
+        assert_eq!(reply["code"], "invalid_request_state", "{action}");
+    }
+}
+
+#[tokio::test]
+async fn deny_stores_a_readable_reason_and_cancel_is_the_requesters_alone() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let (_, requester) = lib
+        .app
+        .member("fan@example.com", &["requests:create"])
+        .await;
+    let (_, other) = lib
+        .app
+        .member("other@example.com", &["requests:create"])
+        .await;
+    let (_, approver) = lib
+        .app
+        .member("boss@example.com", &["requests:approve"])
+        .await;
+
+    let first = create_movie_request(&lib, &requester).await;
+    let first_id = first["id"].as_i64().unwrap();
+    // Another requester cannot cancel it: 404, and it stays pending.
+    let (status, _) = lib
+        .app
+        .as_user(
+            &other,
+            Method::POST,
+            &format!("{REQUESTS}/{first_id}/cancel"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, cancelled) = lib
+        .app
+        .as_user(
+            &requester,
+            Method::POST,
+            &format!("{REQUESTS}/{first_id}/cancel"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    assert_eq!(cancelled["state"], "cancelled");
+    assert_eq!(lib.app.audit("request.cancelled").await.len(), 1);
+
+    let second = create_movie_request(&lib, &requester).await;
+    let second_id = second["id"].as_i64().unwrap();
+    let (status, denied) = lib
+        .app
+        .as_user(
+            &approver,
+            Method::POST,
+            &format!("{REQUESTS}/{second_id}/deny"),
+            Some(json!({ "reason": "not for the kids" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{denied}");
+    assert_eq!(denied["state"], "denied");
+    assert_eq!(denied["denyReason"], "not for the kids");
+    let (status, detail) = lib
+        .app
+        .as_user(
+            &requester,
+            Method::GET,
+            &format!("{REQUESTS}/{second_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["denyReason"], "not for the kids");
+    assert_eq!(lib.app.audit("request.denied").await.len(), 1);
+
+    // Deny without a body works too, on the next request for the title.
+    let third = create_movie_request(&lib, &requester).await;
+    let (status, denied) = lib
+        .app
+        .as_user(
+            &approver,
+            Method::POST,
+            &format!("{REQUESTS}/{}/deny", third["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{denied}");
+    assert_eq!(denied["denyReason"], Value::Null);
+}
+
+#[tokio::test]
+async fn creation_conflicts_cover_the_open_duplicate_the_library_and_the_limit() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let (requester_id, requester) = lib
+        .app
+        .member("fan@example.com", &["requests:create"])
+        .await;
+    let (_, other) = lib
+        .app
+        .member("other@example.com", &["requests:create"])
+        .await;
+    let first = create_movie_request(&lib, &requester).await;
+
+    // A second open request for the same title and library conflicts,
+    // whoever asks, without naming the first requester.
+    let (status, reply) = lib
+        .app
+        .as_user(
+            &other,
+            Method::POST,
+            REQUESTS,
+            Some(movie_request(&lib, lib.root)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "request_already_open");
+    assert!(!reply.to_string().contains(&requester_id), "{reply}");
+
+    // The per-user limit for the library is one open request.
+    db::settings::set_i64(&lib.app.state.db, "requests.max_open_per_user", 1)
+        .await
+        .unwrap();
+    let (status, reply) = lib
+        .app
+        .as_user(
+            &requester,
+            Method::POST,
+            REQUESTS,
+            Some(json!({ "targetKind": "show", "tmdbId": 1001, "rootFolderId": lib.root })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "request_limit_reached");
+    db::settings::set_i64(&lib.app.state.db, "requests.max_open_per_user", 20)
+        .await
+        .unwrap();
+
+    // Once the title is in the library, a request for it conflicts.
+    let (status, _) = lib
+        .app
+        .as_user(
+            &requester,
+            Method::POST,
+            &format!("{REQUESTS}/{}/cancel", first["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, movie) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/movies",
+            Some(json!({ "tmdbId": 603, "rootFolderId": lib.root, "qualityProfileIds": [lib.hd] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{movie}");
+    let (status, reply) = lib
+        .app
+        .as_user(
+            &other,
+            Method::POST,
+            REQUESTS,
+            Some(movie_request(&lib, lib.root)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "already_in_library");
+}
+
+#[tokio::test]
+async fn creation_validates_the_target_the_root_folder_and_the_profile() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let (_, requester) = lib
+        .app
+        .member("fan@example.com", &["requests:create"])
+        .await;
+    let cases: Vec<(Value, &str)> = vec![
+        (
+            json!({ "targetKind": "episode", "tmdbId": 603, "rootFolderId": lib.root }),
+            "targetKind",
+        ),
+        (
+            json!({ "targetKind": "movie", "rootFolderId": lib.root }),
+            "tmdbId",
+        ),
+        (
+            json!({ "targetKind": "movie", "tmdbId": 603, "tvdbId": 12, "rootFolderId": lib.root }),
+            "tvdbId",
+        ),
+        (
+            json!({ "targetKind": "show", "rootFolderId": lib.root }),
+            "tmdbId",
+        ),
+        (movie_request(&lib, 9999), "rootFolderId"),
+        (
+            json!({ "targetKind": "movie", "tmdbId": 603, "rootFolderId": lib.root, "qualityProfileId": 9999 }),
+            "qualityProfileId",
+        ),
+        (
+            json!({ "targetKind": "movie", "tmdbId": 603, "rootFolderId": lib.root, "qualityProfileId": lib.show_any }),
+            "qualityProfileId",
+        ),
+    ];
+    for (body, field) in cases {
+        let (status, reply) = lib
+            .app
+            .as_user(&requester, Method::POST, REQUESTS, Some(body))
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{field}: {reply}");
+        assert_eq!(reply["errors"][0]["field"], field, "{reply}");
+    }
+    // Nothing was created.
+    let (_, mine) = lib
+        .app
+        .as_user(&requester, Method::GET, "/api/v1/me/requests", None)
+        .await;
+    assert_eq!(mine.as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn a_scoped_requester_cannot_create_see_or_act_in_another_library() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let (_, scoped) = lib
+        .app
+        .scoped_member(
+            "kidfan@example.com",
+            &["requests:create"],
+            json!([lib.default_lib]),
+        )
+        .await;
+    let (_, scoped_approver) = lib
+        .app
+        .scoped_member(
+            "kidboss@example.com",
+            &["requests:approve", "library:add"],
+            json!([lib.kids_lib]),
+        )
+        .await;
+    let (_, requester) = lib
+        .app
+        .member("fan@example.com", &["requests:create"])
+        .await;
+
+    // Creating into the Kids library is a 404 for the Default-scoped user.
+    let (status, _) = lib
+        .app
+        .as_user(
+            &scoped,
+            Method::POST,
+            REQUESTS,
+            Some(movie_request(&lib, lib.kids_root)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let created = create_movie_request(&lib, &requester).await;
+    // The Kids-scoped approver's inbox is empty and the detail is a 404.
+    let (status, inbox) = lib
+        .app
+        .as_user(&scoped_approver, Method::GET, REQUESTS, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(inbox.as_array().unwrap().len(), 0);
+    let (status, _) = lib
+        .app
+        .as_user(
+            &scoped_approver,
+            Method::GET,
+            &format!("{REQUESTS}/{}", created["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = lib
+        .app
+        .as_user(
+            &scoped_approver,
+            Method::POST,
+            &format!("{REQUESTS}/{}/approve", created["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_requester_lookup_needs_no_library_add() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/3/search/movie"))
+        .respond_with(json_body(SEARCH, 200))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/3/search/tv"))
+        .respond_with(json_body(TV_SEARCH, 200))
+        .mount(&server)
+        .await;
+    let lib = library(&server).await;
+    let (_, requester) = lib
+        .app
+        .member("fan@example.com", &["requests:create"])
+        .await;
+    let (_, reader) = lib.app.member("read@example.com", &["library:read"]).await;
+
+    let (status, reply) = lib
+        .app
+        .as_user(
+            &requester,
+            Method::GET,
+            &format!("{REQUESTS}/lookup?targetKind=movie&term=the%20matrix"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let movies = reply.as_array().unwrap();
+    assert_eq!(movies[0]["targetKind"], "movie");
+    assert_eq!(movies[0]["tmdbId"], 603);
+    assert_eq!(movies[0]["title"], "The Matrix");
+    assert_eq!(movies[0]["year"], 1999);
+
+    let (status, reply) = lib
+        .app
+        .as_user(
+            &requester,
+            Method::GET,
+            &format!("{REQUESTS}/lookup?targetKind=show&term=test"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let shows = reply.as_array().unwrap();
+    assert_eq!(shows[0]["targetKind"], "show");
+    assert_eq!(shows[0]["tmdbId"], 1001);
+    assert_eq!(shows[0]["firstAirDate"], "2020-01-01");
+
+    let (status, _) = lib
+        .app
+        .as_user(
+            &reader,
+            Method::GET,
+            &format!("{REQUESTS}/lookup?targetKind=movie&term=x"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, reply) = lib
+        .app
+        .as_user(
+            &requester,
+            Method::GET,
+            &format!("{REQUESTS}/lookup?targetKind=episode&term=x"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "targetKind");
+}
+
+#[tokio::test]
+async fn approval_links_a_title_that_entered_the_library_meanwhile() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let (_, requester) = lib
+        .app
+        .member("fan@example.com", &["requests:create"])
+        .await;
+    let (_, approver) = lib
+        .app
+        .member("boss@example.com", &["requests:approve", "library:add"])
+        .await;
+    let created = create_movie_request(&lib, &requester).await;
+    // The title arrives through the direct add in the meantime.
+    let (status, movie) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/movies",
+            Some(json!({ "tmdbId": 603, "rootFolderId": lib.root, "qualityProfileIds": [lib.hd] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{movie}");
+
+    let (status, fulfilled) = lib
+        .app
+        .as_user(
+            &approver,
+            Method::POST,
+            &format!("{REQUESTS}/{}/approve", created["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{fulfilled}");
+    assert_eq!(fulfilled["state"], "fulfilled");
+    assert_eq!(fulfilled["movieId"], movie["id"]);
+    let (_, movies) = lib.app.owner(Method::GET, "/api/v1/movies", None).await;
+    assert_eq!(movies.as_array().unwrap().len(), 1);
+    let rows = lib.app.audit("request.fulfilled").await;
+    assert_eq!(rows[0]["data"]["alreadyInLibrary"], true);
+}
+
+#[tokio::test]
+async fn approval_fulfils_a_show_request_with_both_provider_ids() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let (_, requester) = lib
+        .app
+        .member("fan@example.com", &["requests:create"])
+        .await;
+    let (_, approver) = lib
+        .app
+        .member("boss@example.com", &["requests:approve", "library:add"])
+        .await;
+    let (status, created) = lib
+        .app
+        .as_user(
+            &requester,
+            Method::POST,
+            REQUESTS,
+            Some(json!({
+                "targetKind": "show",
+                "tmdbId": 1001,
+                "rootFolderId": lib.root,
+                "qualityProfileId": lib.show_any,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["title"], "Test Show");
+    assert_eq!(created["year"], 2020);
+    assert_eq!(created["tvdbId"], 2001);
+
+    let (status, fulfilled) = lib
+        .app
+        .as_user(
+            &approver,
+            Method::POST,
+            &format!("{REQUESTS}/{}/approve", created["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{fulfilled}");
+    assert_eq!(fulfilled["state"], "fulfilled");
+    let show_id = fulfilled["showId"].as_i64().unwrap();
+    let (status, show) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/shows/{show_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(show["tvdbId"], 2001);
+    assert_eq!(show["profiles"][0]["qualityProfileId"], lib.show_any);
+}
+
+#[tokio::test]
+async fn a_deleted_chosen_profile_falls_back_to_the_add_defaults_at_fulfilment() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let (_, requester) = lib
+        .app
+        .member("fan@example.com", &["requests:create"])
+        .await;
+    let (_, approver) = lib
+        .app
+        .member("boss@example.com", &["requests:approve", "library:add"])
+        .await;
+    let created = create_movie_request(&lib, &requester).await;
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("/api/v1/quality-profiles/{}", lib.uhd),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+
+    let (status, fulfilled) = lib
+        .app
+        .as_user(
+            &approver,
+            Method::POST,
+            &format!("{REQUESTS}/{}/approve", created["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{fulfilled}");
+    assert_eq!(fulfilled["state"], "fulfilled");
+    // The request keeps the chosen name; the movie got a default profile.
+    assert_eq!(fulfilled["qualityProfileName"], "Ultra-HD");
+    assert_eq!(fulfilled["qualityProfileId"], Value::Null);
+    let (status, movie) = lib
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{}", fulfilled["movieId"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(movie["profiles"][0]["qualityProfileId"], lib.uhd);
+    let rows = lib.app.audit("request.fulfilled").await;
+    assert_eq!(rows[0]["data"]["profileFallback"], true);
+    assert_eq!(rows[0]["data"]["chosenQualityProfileName"], "Ultra-HD");
+}
+
+#[tokio::test]
+async fn each_request_transition_notifies_subscribed_targets_but_never_arr_kinds() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let hook = MockServer::start().await;
+    let arr_hook = MockServer::start().await;
+    for mock_server in [&hook, &arr_hook] {
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(mock_server)
+            .await;
+    }
+    let events = [
+        "request_created",
+        "request_approved",
+        "request_denied",
+        "request_fulfilled",
+    ];
+    for (name, kind, mock_server) in [
+        ("Generic", "webhook", &hook),
+        ("ArrShaped", "radarr_webhook", &arr_hook),
+    ] {
+        let (status, reply) = lib
+            .app
+            .owner(
+                Method::POST,
+                "/api/v1/settings/notifications",
+                Some(json!({
+                    "name": name,
+                    "kind": kind,
+                    "url": format!("{}/hook", mock_server.uri()),
+                    "events": events,
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+    }
+    let (_, requester) = lib
+        .app
+        .member("fan@example.com", &["requests:create"])
+        .await;
+    let (_, approver) = lib
+        .app
+        .member("boss@example.com", &["requests:approve", "library:add"])
+        .await;
+
+    // create -> approve -> fulfil: one notification per transition.
+    let created = create_movie_request(&lib, &requester).await;
+    assert_eq!(api::notifications::deliver_pending(&lib.app.state).await, 1);
+    let (status, fulfilled) = lib
+        .app
+        .as_user(
+            &approver,
+            Method::POST,
+            &format!("{REQUESTS}/{}/approve", created["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{fulfilled}");
+    assert_eq!(api::notifications::deliver_pending(&lib.app.state).await, 2);
+
+    // A denied request notifies its creation and its denial.
+    let (status, show_request) = lib
+        .app
+        .as_user(
+            &requester,
+            Method::POST,
+            REQUESTS,
+            Some(json!({ "targetKind": "show", "tmdbId": 1001, "rootFolderId": lib.root })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{show_request}");
+    let (status, _) = lib
+        .app
+        .as_user(
+            &approver,
+            Method::POST,
+            &format!("{REQUESTS}/{}/deny", show_request["id"]),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(api::notifications::deliver_pending(&lib.app.state).await, 2);
+
+    let mut seen: Vec<String> = hook
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| {
+            request.body_json::<Value>().unwrap()["event"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            "request_approved",
+            "request_created",
+            "request_created",
+            "request_denied",
+            "request_fulfilled",
+        ]
+    );
+    assert_eq!(arr_hook.received_requests().await.unwrap().len(), 0);
+}
+
+/// One open SSE response, parsed into (event, data) pairs.
+struct SseStream {
+    body: BodyDataStream,
+    buffer: String,
+}
+
+impl SseStream {
+    fn new(body: Body) -> Self {
+        Self {
+            body: body.into_data_stream(),
+            buffer: String::new(),
+        }
+    }
+
+    async fn next_event(&mut self) -> Option<(String, Value)> {
+        loop {
+            while let Some(split) = self.buffer.find("\n\n") {
+                let raw = self.buffer[..split].to_owned();
+                self.buffer.drain(..split + 2);
+                let mut name = None;
+                let mut data = Vec::new();
+                for line in raw.lines() {
+                    if let Some(rest) = line.strip_prefix("event:") {
+                        name = Some(rest.trim().to_owned());
+                    } else if let Some(rest) = line.strip_prefix("data:") {
+                        data.push(rest.trim_start().to_owned());
+                    }
+                }
+                if let Some(name) = name {
+                    let parsed = serde_json::from_str(&data.join("\n")).unwrap_or(Value::Null);
+                    return Some((name, parsed));
+                }
+            }
+            let chunk = self.body.next().await?.expect("valid SSE chunk");
+            self.buffer
+                .push_str(&std::str::from_utf8(&chunk).unwrap().replace("\r\n", "\n"));
+        }
+    }
+
+    async fn expect_event(&mut self) -> (String, Value) {
+        timeout(Duration::from_secs(5), self.next_event())
+            .await
+            .expect("timed out waiting for SSE event")
+            .expect("SSE stream ended early")
+    }
+
+    async fn assert_no_event(&mut self) {
+        if let Ok(Some((name, data))) = timeout(Duration::from_millis(200), self.next_event()).await
+        {
+            panic!("expected no SSE event, but got `{name}`: {data}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn request_updated_reaches_the_requester_and_the_library_approvers_only() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let (_, requester) = lib
+        .app
+        .member("fan@example.com", &["requests:create"])
+        .await;
+    let (_, approver) = lib
+        .app
+        .member("boss@example.com", &["requests:approve"])
+        .await;
+    let (_, outsider) = lib.app.member("peek@example.com", &["library:read"]).await;
+
+    let open = |cookie: &str| {
+        let router = lib.app.router.clone();
+        let cookie = cookie.to_owned();
+        async move {
+            let request = Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/events")
+                .header(header::HOST, HOST)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap();
+            let response = router.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            SseStream::new(response.into_body())
+        }
+    };
+    let mut requester_stream = open(&requester).await;
+    let mut approver_stream = open(&approver).await;
+    let mut outsider_stream = open(&outsider).await;
+
+    let created = create_movie_request(&lib, &requester).await;
+    let (name, data) = requester_stream.expect_event().await;
+    assert_eq!(name, "request.updated");
+    assert_eq!(data, json!({ "id": created["id"], "state": "pending" }));
+    let (name, data) = approver_stream.expect_event().await;
+    assert_eq!(name, "request.updated");
+    assert_eq!(data, json!({ "id": created["id"], "state": "pending" }));
+    outsider_stream.assert_no_event().await;
 }
