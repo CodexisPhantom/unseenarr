@@ -3,8 +3,14 @@
 # Unseenarr
 
 One self-hosted app that replaces Sonarr, Radarr, Prowlarr and Bazarr, including
-multiple Sonarr/Radarr instances. Status: M0 (foundation) is built; no
-feature for users yet.
+multiple Sonarr/Radarr instances. Status: pre-release and under active
+development. Movies, TV shows, downloads, accounts, and Radarr and Sonarr
+compatibility are built.
+
+Install and set up from the [user guide](docs/user-guide.md). It covers the
+compose file, first setup, migration from Radarr and Sonarr, Seerr, roles and
+API keys, notifications, two-factor authentication, backups, reverse
+proxies, and troubleshooting.
 
 ## Goal
 
@@ -82,6 +88,19 @@ databases, running their plugins or custom scripts.
 | M9 Usenet | Newznab and SABnzbd |
 | M10 Subtitles | OpenSubtitles |
 | M11 Polish | Notifications, backup/restore, 2FA/passkeys, Prowlarr import, user docs |
+
+## Documentation
+
+- [User guide](docs/user-guide.md): install, first run, migration, and daily
+  operation.
+- [Configuration reference](docs/10-configuration.md): environment variables
+  and settings.
+- [Deployment and operations](docs/13-deployment.md): compose examples,
+  reverse proxies, upgrades, logging, and backups.
+- [Security notes](docs/11-security.md) and
+  [permissions](docs/15-permissions.md): accounts, API keys, and the audit log.
+- [Compatibility](docs/14-compatibility.md): what the Radarr and Sonarr APIs
+  cover, and known differences.
 
 ## Contributing
 

@@ -20,7 +20,7 @@ Named inputs, because the checklist is split by what each group needs:
 |---|---|---|
 | Docker with Compose | Everything | Run from the repository root |
 | Your own TMDB API key | Group B (lookup, request) | `TMDB_API_KEY=...` in the shell for Unseenarr (the compose file passes it as `UNSEENARR_SETTING_TMDB_API_KEY`; an empty value overrides nothing), and the same kind of key entered in Seerr's general settings. There is no shared key (docs/08) |
-| An indexer and the qBittorrent client configured in Unseenarr | Group C (search, progress) | The compose file provides the client container at `http://qbittorrent:8080`; the indexer is yours to add in Unseenarr (Settings > Indexers) |
+| An indexer and the qBittorrent client configured in Unseenarr | Group C (search, progress) | The test compose file (`docker-compose.seerr.yml`) provides the client container at `http://qbittorrent:8080`, where qBittorrent runs as its own service with no Gluetun in front. The example stack reaches qBittorrent through Gluetun instead. The indexer is yours to add in Unseenarr (Settings > Indexers) |
 | A Seerr admin account | Everything | Seerr creates its first admin from a Plex, Jellyfin or Emby sign-in during its own setup. The recorded #84 run had no media server available and seeded a throwaway admin instead; that shortcut is a run-environment detail, not part of this checklist |
 
 Groups A and B also exercise the Seerr behaviours docs/14 records from
