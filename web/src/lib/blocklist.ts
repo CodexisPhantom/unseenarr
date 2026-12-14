@@ -28,3 +28,13 @@ export function sortBlocklist(items: readonly BlocklistItem[]): BlocklistItem[] 
 export function blocklistReason(reason: string): string {
 	return reason.trim() || 'The release failed.';
 }
+
+/** The movie or show a row belongs to. */
+export function blocklistTitle(item: BlocklistItem): string {
+	return item.movieTitle ?? item.showTitle ?? 'Unknown title';
+}
+
+/** The year of the movie or show a row belongs to, when it has one. */
+export function blocklistYear(item: BlocklistItem): number | null {
+	return item.movieYear ?? item.showYear ?? null;
+}

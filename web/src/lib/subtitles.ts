@@ -58,6 +58,7 @@ export function sortSubtitles(
 	fileIds: readonly number[]
 ): MovieSubtitle[] {
 	const rank = (subtitle: MovieSubtitle) => {
+		if (subtitle.movieFileId == null) return fileIds.length;
 		const index = fileIds.indexOf(subtitle.movieFileId);
 		return index === -1 ? fileIds.length : index;
 	};
