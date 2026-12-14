@@ -14,7 +14,8 @@ Status: reviewed (2026-11-16).
 | Permission behaviour | For each route: 401 without credentials, 403 without the permission, success with it. Generated from the OpenAPI document. | `crates/api/tests` |
 | Compat contract | Our responses validate against the upstream Radarr and Sonarr OpenAPI schemas; recorded request/response pairs from a real Radarr or Sonarr are the fixtures. | `crates/arr-compat/tests` |
 | Frontend unit | Stores and helpers with Vitest. | `web` |
-| End to end | A few Playwright tests against the real binary: setup, login, add movie, see queue. Planned. `web/e2e` does not exist yet, so no end to end test runs in CI. | `web/e2e` (planned) |
+| Frontend component | Svelte components mounted in jsdom with Testing Library; the API client is mocked. | `web/src/lib/components` |
+| End to end | Playwright tests against the Vite dev server with the API stubbed at the network layer (`page.route`): the setup and login flows and their field errors. A run against the real binary stays a manual smoke test. | `web/e2e` |
 
 ## Fixtures
 
@@ -99,7 +100,7 @@ push to `main`:
 | Job | Steps |
 |---|---|
 | Rust | `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo audit` (fails on any advisory outside the allowlist in `.cargo/audit.toml`); `just coverage` (all Rust tests under `cargo llvm-cov nextest`, with the minimums below); `bun install --frozen-lockfile` in `web`, then `just gen` and `git diff --exit-code` on `web/src/lib/api/schema.d.ts`. The Rust tests also compare the generated OpenAPI document with the committed `openapi.json` by value (`crates/api/tests/openapi_document.rs`), with object keys sorted, because utoipa extension key order changes between runs and a byte comparison would flake. A content change in either file fails the PR |
-| Web | `bun run check` (static-SPA check and `svelte-check`), `bun run lint` (ESLint), `bun run test` (Vitest with coverage), `bun run build` |
+| Web | `bun run check` (static-SPA check and `svelte-check`), `bun run lint` (ESLint), `bun run test` (Vitest with coverage), `bunx playwright install --with-deps chromium` then `bun run test:e2e` (Playwright, API stubbed), `bun run build` |
 | Core tests on Windows | `cargo nextest run -p core` |
 | Docker image | Builds the image with no push on every PR and push to `main`, then scans it with Trivy. A fixable HIGH or CRITICAL advisory fails the job. No path filter: the `Dockerfile` reads `crates/`, `Cargo.lock` and `web/`, so most changes can break the build. |
 
@@ -119,10 +120,9 @@ registries. [13-deployment.md](13-deployment.md) has the release side.
 Planned, not in the workflow yet:
 
 - The importer tests on Windows, when the importer exists (M4,
-  [09-filesystem.md](09-filesystem.md)).
-- The Playwright tests on `main` only, when `web/e2e` exists. Publishing
-  already happens from release tags in `.github/workflows/release.yml`
-  (see [13-deployment.md](13-deployment.md)).
+  [09-filesystem.md](09-filesystem.md)). Publishing already happens from
+  release tags in `.github/workflows/release.yml` (see
+  [13-deployment.md](13-deployment.md)).
 
 The compat contract tests (#80 for Radarr, #96 for Sonarr) run in the Rust
 job: they need no Radarr or Sonarr instance, only the pinned documents and
@@ -137,13 +137,15 @@ coverage on every pull request.
 |---|---|
 | `crates/core` (parsing, scoring, custom formats, naming, permissions, state machines) | 90% |
 | Rust workspace overall | 80% |
-| `web/src/lib` (stores, helpers, API wrappers) | 80% |
+| `web/src/lib` (stores, helpers, API wrappers; `.ts` files) | 80% |
 
 Not counted, because no test of ours can or should cover it:
 
 - Rust: `crates/db/src/auth_schema.rs` (generated) and `crates/api/src/main.rs`
   (process start; the end-to-end tests run it).
 - Web: the vendored shadcn-svelte code (`components/ui`, `hooks`, `utils.ts`),
+  the `.svelte` components (the component tests exercise them, but the
+  minimum is measured on the `.ts` count above),
   the generated `api/schema.d.ts`, and modules that only create an instance
   (`api/client.ts`). The list is in `web/vite.config.ts`.
 
