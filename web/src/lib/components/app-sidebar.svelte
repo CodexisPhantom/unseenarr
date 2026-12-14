@@ -13,6 +13,7 @@
 	import RulerIcon from '@lucide/svelte/icons/ruler';
 	import SearchIcon from '@lucide/svelte/icons/search';
 	import ShieldIcon from '@lucide/svelte/icons/shield';
+	import TagIcon from '@lucide/svelte/icons/tags';
 	import TvIcon from '@lucide/svelte/icons/tv';
 	import UsersIcon from '@lucide/svelte/icons/users';
 	import SlidersIcon from '@lucide/svelte/icons/sliders-horizontal';
@@ -43,6 +44,7 @@
 		'settings/notifications': BellIcon,
 		'settings/language-profiles': CaptionsIcon,
 		'settings/subtitles': LanguagesIcon,
+		'settings/tags': TagIcon,
 		users: UsersIcon,
 		roles: ShieldIcon,
 		system: ServerIcon,
