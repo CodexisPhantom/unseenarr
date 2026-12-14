@@ -28,6 +28,10 @@ Handled by Better Auth RS (ADR 0006). Required settings:
 - Cookie: `HttpOnly`, `SameSite=Lax`, `Secure` when `UNSEENARR_BASE_URL` is https. The session cookie uses `Path=/` so it is sent under any sub-path.
 - Session lifetime 30 days, sliding. Configurable.
 - Sessions of a disabled user are deleted at once.
+- Every `/api/v1` request also reads the disabled flag from the database.
+  A session that still exists after the flag is set gets 401, the same
+  answer as a missing session. An open SSE stream ends at its next
+  revocation check after the flag is set.
 - Permissions are loaded per request, never stored in the session.
 
 Measured on the spike server (library defaults, http base URL, 2026-11-16):

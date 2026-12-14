@@ -140,6 +140,9 @@ A permission can be given to one user without creating a role, for example
 - An Axum extractor resolves the caller (session or API key), loads roles and
   permissions for this request, and checks. Nothing is cached in the session.
 - 401 without valid credentials, 403 when the permission is missing.
+- A disabled account gets 401 on every `/api/v1` request. The extractor
+  reads the disabled flag with the grants, so a surviving session row does
+  not keep access.
 - `x-permission` in OpenAPI is generated from the same declaration.
 - `GET /api/v1/me` returns user, roles and effective permissions. The UI
   hides what the user cannot do; security never depends on that.
