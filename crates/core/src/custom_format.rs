@@ -9,16 +9,56 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::release::{Language, Modifier, ParsedRelease, Resolution, Source};
+use crate::tv_release::{ParsedTvRelease, TvReleaseType};
 
 #[cfg(test)]
 mod tests;
 
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
-/// The specification types the matcher implements (docs/07, "Custom
-/// formats"). Must mirror the arms of [`Specification::matches`]; the TV
-/// release-type type joins this list when TV formats land.
-const SUPPORTED_IMPLEMENTATIONS: [&str; 10] = [
+/// The media kind of a custom format, as stored in the `media_kind`
+/// column: `movie` for Radarr formats, `show` for Sonarr formats. A
+/// profile scores only formats of its own kind (docs/07, "Custom formats
+/// for TV").
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaKind {
+    /// A movie custom format (Radarr).
+    #[default]
+    Movie,
+    /// A show custom format (Sonarr).
+    Show,
+}
+
+impl MediaKind {
+    /// The stored form, `movie` or `show`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Movie => "movie",
+            Self::Show => "show",
+        }
+    }
+
+    /// The kind as stored, or `None` for any other text.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "movie" => Some(Self::Movie),
+            "show" => Some(Self::Show),
+            _ => None,
+        }
+    }
+
+    const fn is_movie(&self) -> bool {
+        matches!(self, Self::Movie)
+    }
+}
+
+/// The specification types the matcher implements for movie formats
+/// (docs/07, "Custom formats"). Must mirror the arms of
+/// [`Specification::matches`].
+const MOVIE_IMPLEMENTATIONS: [&str; 10] = [
     "ReleaseTitleSpecification",
     "ReleaseGroupSpecification",
     "EditionSpecification",
@@ -30,6 +70,27 @@ const SUPPORTED_IMPLEMENTATIONS: [&str; 10] = [
     "IndexerFlagSpecification",
     "YearSpecification",
 ];
+
+/// The specification types the matcher implements for show formats
+/// (docs/07, "Custom formats for TV"): the movie list without edition,
+/// quality modifier and year, plus the release type.
+const SHOW_IMPLEMENTATIONS: [&str; 8] = [
+    "ReleaseTitleSpecification",
+    "ReleaseGroupSpecification",
+    "LanguageSpecification",
+    "SourceSpecification",
+    "ResolutionSpecification",
+    "SizeSpecification",
+    "IndexerFlagSpecification",
+    "ReleaseTypeSpecification",
+];
+
+fn supported_implementations(kind: MediaKind) -> &'static [&'static str] {
+    match kind {
+        MediaKind::Movie => &MOVIE_IMPLEMENTATIONS,
+        MediaKind::Show => &SHOW_IMPLEMENTATIONS,
+    }
+}
 
 /// Radarr's language id for a movie's original language.
 pub const ORIGINAL_LANGUAGE_ID: i32 = -2;
@@ -126,6 +187,7 @@ pub fn release_info<'a>(
     movie_year: Option<i32>,
 ) -> ReleaseInfo<'a> {
     ReleaseInfo {
+        kind: MediaKind::Movie,
         title,
         release_group: parsed.release_group.as_deref(),
         edition: parsed.edition.as_deref(),
@@ -137,6 +199,83 @@ pub fn release_info<'a>(
         indexer_flags,
         year: parsed.year.map(i32::from),
         movie_year,
+        release_type: None,
+    }
+}
+
+/// Builds a [`ReleaseInfo`] from a parsed TV release. There is no edition
+/// for a TV release, and the parsed year stands in for `movie_year`.
+#[must_use]
+pub fn release_info_from_parsed_tv<'a>(
+    title: &'a str,
+    parsed: &'a ParsedTvRelease,
+    languages: &'a [i32],
+    size_bytes: i64,
+    indexer_flags: &'a [i32],
+) -> ReleaseInfo<'a> {
+    ReleaseInfo {
+        kind: MediaKind::Show,
+        title,
+        release_group: parsed.release_group.as_deref(),
+        edition: None,
+        languages,
+        source: Some(source_id(parsed.source)),
+        resolution: parsed.resolution.map(resolution_id),
+        quality_modifier: Some(modifier_id(parsed.modifier)),
+        size_bytes,
+        indexer_flags,
+        year: parsed.year.map(i32::from),
+        movie_year: parsed.year.map(i32::from),
+        release_type: Some(parsed.release_type),
+    }
+}
+
+/// Sonarr's numeric id for a [`TvReleaseType`], in enum order.
+#[must_use]
+pub const fn release_type_id(release_type: TvReleaseType) -> i32 {
+    match release_type {
+        TvReleaseType::Unknown => 0,
+        TvReleaseType::Episode => 1,
+        TvReleaseType::MultiEpisode => 2,
+        TvReleaseType::SeasonPack => 3,
+        TvReleaseType::MultiSeasonPack => 4,
+    }
+}
+
+fn release_type_from_id(id: i64) -> Option<TvReleaseType> {
+    Some(match id {
+        0 => TvReleaseType::Unknown,
+        1 => TvReleaseType::Episode,
+        2 => TvReleaseType::MultiEpisode,
+        3 => TvReleaseType::SeasonPack,
+        4 => TvReleaseType::MultiSeasonPack,
+        _ => return None,
+    })
+}
+
+fn release_type_from_name(name: &str) -> Option<TvReleaseType> {
+    let text = name.trim();
+    if let Ok(id) = text.parse::<i64>() {
+        return release_type_from_id(id);
+    }
+    Some(match text.to_ascii_lowercase().as_str() {
+        "unknown" => TvReleaseType::Unknown,
+        "episode" | "singleepisode" | "single_episode" => TvReleaseType::Episode,
+        "multiepisode" | "multi_episode" => TvReleaseType::MultiEpisode,
+        "seasonpack" | "season_pack" => TvReleaseType::SeasonPack,
+        "multiseasonpack" | "multi_season_pack" => TvReleaseType::MultiSeasonPack,
+        _ => return None,
+    })
+}
+
+/// The release type a release-type condition asks for: its `value` field
+/// as a Sonarr id or name. A `releaseType` field is read as a fallback.
+fn release_type_field(specification: &Specification) -> Option<TvReleaseType> {
+    let value = field(specification, "value").or_else(|| field(specification, "releaseType"))?;
+    match value {
+        Value::Number(number) => release_type_from_id(number.as_i64()?),
+        Value::String(text) => release_type_from_name(text.trim()),
+        _ => None,
     }
 }
 
@@ -146,6 +285,13 @@ pub struct CustomFormat {
     #[serde(default, rename = "includeCustomFormatWhenRenaming")]
     pub include_custom_format_when_renaming: bool,
     pub name: String,
+    /// `movie` (the default, not serialised in the Radarr shape) or `show`.
+    #[serde(
+        default,
+        rename = "mediaKind",
+        skip_serializing_if = "MediaKind::is_movie"
+    )]
+    pub kind: MediaKind,
     #[serde(default)]
     pub specifications: Vec<Specification>,
 }
@@ -174,6 +320,9 @@ pub struct Field {
 /// The facts a custom format matches against.
 #[derive(Debug, Clone, Copy)]
 pub struct ReleaseInfo<'a> {
+    /// The media kind of the release. A format matches only a release of
+    /// its own kind.
+    pub kind: MediaKind,
     pub title: &'a str,
     pub release_group: Option<&'a str>,
     pub edition: Option<&'a str>,
@@ -185,11 +334,18 @@ pub struct ReleaseInfo<'a> {
     pub indexer_flags: &'a [i32],
     pub year: Option<i32>,
     pub movie_year: Option<i32>,
+    /// The kind of TV release, for the release-type condition. `None` for
+    /// movie releases, which have no release type.
+    pub release_type: Option<TvReleaseType>,
 }
 
 impl CustomFormat {
-    /// Evaluates this format against a release.
+    /// Evaluates this format against a release. A format matches only a
+    /// release of its own kind.
     pub fn matches(&self, release: &ReleaseInfo<'_>) -> bool {
+        if self.kind != release.kind {
+            return false;
+        }
         let mut groups: Vec<(&str, bool)> = Vec::new();
         for specification in &self.specifications {
             let result = specification.matches(release);
@@ -236,7 +392,9 @@ impl CustomFormat {
                     message: "must not be empty".to_owned(),
                 });
             }
-            if !SUPPORTED_IMPLEMENTATIONS.contains(&specification.implementation.as_str()) {
+            if !supported_implementations(self.kind)
+                .contains(&specification.implementation.as_str())
+            {
                 return Err(ValidationError {
                     field: format!("specifications[{index}].implementation"),
                     message: format!(
@@ -306,6 +464,12 @@ impl CustomFormat {
                         });
                     }
                 }
+                "ReleaseTypeSpecification" if release_type_field(specification).is_none() => {
+                    return Err(ValidationError {
+                        field: format!("specifications[{index}].fields.value"),
+                        message: "must be a known release type".to_owned(),
+                    });
+                }
                 _ => {}
             }
         }
@@ -364,6 +528,8 @@ impl Specification {
                 let value = integer_field(self, "value").unwrap_or(0) as i32;
                 release.indexer_flags.contains(&value)
             }
+            "ReleaseTypeSpecification" => release_type_field(self)
+                .is_some_and(|requested| release.release_type == Some(requested)),
             "YearSpecification" => {
                 let year = release.year.filter(|year| *year > 0).or(release.movie_year);
                 let min = integer_field(self, "min").unwrap_or(0);
@@ -557,6 +723,7 @@ pub fn release_info_from_parsed<'a>(
     movie_year: Option<i32>,
 ) -> ReleaseInfo<'a> {
     ReleaseInfo {
+        kind: MediaKind::Movie,
         title,
         release_group: parsed.release_group.as_deref(),
         edition: parsed.edition.as_deref(),
@@ -568,6 +735,7 @@ pub fn release_info_from_parsed<'a>(
         indexer_flags,
         year: parsed.year.map(i32::from),
         movie_year,
+        release_type: None,
     }
 }
 

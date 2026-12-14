@@ -21,8 +21,8 @@ use db::movies::Movie as StoredMovie;
 use serde::Deserialize;
 use serde_json::json;
 use unseenarr_core::custom_format::{
-    self, CustomFormat, ScoredFormat, Specification, code_language_ids, release_info_from_parsed,
-    release_language_ids,
+    self, CustomFormat, MediaKind, ScoredFormat, Specification, code_language_ids,
+    release_info_from_parsed, release_language_ids,
 };
 use unseenarr_core::metadata::{LookupTerm, MetadataError, MovieDetails, MovieSummary, parse_term};
 use unseenarr_core::permission::Permission;
@@ -288,6 +288,7 @@ async fn load_profile_formats(
                 format: CustomFormat {
                     include_custom_format_when_renaming: entry.custom_format.include_when_renaming,
                     name: entry.custom_format.name,
+                    kind: MediaKind::parse(&entry.custom_format.media_kind).unwrap_or_default(),
                     specifications,
                 },
                 score: entry.score,
@@ -1122,6 +1123,7 @@ mod tests {
             format: CustomFormat {
                 include_custom_format_when_renaming: false,
                 name: name.to_owned(),
+                kind: MediaKind::Movie,
                 specifications,
             },
             score,

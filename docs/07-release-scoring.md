@@ -86,19 +86,23 @@ guide map form (`{"value": 1080}`), and serialize in the list form.
   group, so a group of required conditions must have all of them match. A
   format with no conditions matches every release. `negate` flips one
   condition's own result before grouping.
-- Condition types in V1: release title (regex), release group (regex),
-  edition (regex), language, source, resolution, quality modifier (remux and
-  others), size, indexer flag, year. Regexes use `fancy-regex`, because the
+- Condition types in V1 for a movie format: release title (regex), release
+  group (regex), edition (regex), language, source, resolution, quality
+  modifier (remux and others), size, indexer flag, year. A show format has
+  the same list without edition, quality modifier and year, plus release
+  type. Regexes use `fancy-regex`, because the
   guide data uses look-ahead and look-behind. A pattern matches
   case-insensitively and unanchored; an empty pattern matches nothing, and a
   pattern that does not compile does not match and does not panic.
-- Validation rejects a condition whose type is not in that list (the 422
-  field names the specification index), because the matcher would silently
-  never match it, negated or not. The TV release-type condition joins the
-  list when TV formats land. Validation also rejects an empty regex pattern
-  and size or year ranges that admit no release: size needs the maximum
-  above the minimum (the lower bound is exclusive), and year needs the
-  maximum at least the minimum and above 0.
+- Validation rejects a condition whose type is not in the list for the kind
+  of the format (the 422 field names the specification index), because the
+  matcher would silently never match it, negated or not. A release type
+  condition on a movie format is rejected there. So is an edition, quality
+  modifier or year condition on a show format. Validation also rejects a
+  release type condition whose value is not a known release type. It also
+  rejects an empty regex pattern and size or year ranges that admit no
+  release: size needs the maximum above the minimum (the lower bound is
+  exclusive), and year needs the maximum at least the minimum and above 0.
 - The total score of a release for a profile is the sum of the scores of the
   matching formats.
 - Formats with `includeWhenRenaming` appear in the `{Custom Formats}` naming
@@ -382,14 +386,16 @@ these four in both directions:
 | `Remux-2160p` (`Bluray-2160p Remux`) | 31 | 21 |
 
 Both tables come from the two `Quality.cs` files read on 2026-11-25. The
-translation table lives in `arr-compat`, and a test compares it with
-`fixtures/sonarr/qualitydefinition.json`.
+translation table lives in `arr-compat`. A test there asserts the four pairs
+in both directions.
 
 ### Quality definitions for TV
 
-The `show` rows of `quality_definitions` are seeded with the answer of
-`GET /api/v3/qualitydefinition` from a new Sonarr, recorded in
-`fixtures/sonarr/qualitydefinition.json`; a test compares every row with it.
+The `show` rows of `quality_definitions` carry the defaults from Sonarr's
+`DefaultQualityDefinitions` in its source, at Radarr quality ids. A test in
+`crates/db/src/quality_definitions.rs` compares every show row with those
+values. No recording of `GET /api/v3/qualitydefinition` from a live Sonarr
+backs this table yet, so there is no `fixtures/sonarr/qualitydefinition.json`.
 Units and validation are as for movies (megabytes per minute, editable with
 `profiles:manage`).
 
@@ -402,9 +408,17 @@ covered episode without any runtime skips the check.
 
 Custom formats of kind `show` use the same model and JSON. The conditions of
 Sonarr are: release title, release group, language, source, resolution, size,
-indexer flag and release type (`episode`, `multi_episode`, `season_pack`).
-Edition, year and quality modifier are movie conditions and do not exist for
-shows. A profile scores only formats of its own kind.
+indexer flag and release type (`episode`, `multi_episode`, `season_pack`,
+`multi_season_pack`). Edition, year and quality modifier are movie conditions
+and do not exist for shows. A profile scores only formats of its own kind.
+
+The release type condition takes a Sonarr release type id or name. It matches
+the release type the TV parser assigns to the release name. TV scoring adds
+up the scores of the matching show formats. That total feeds rule 10 below,
+the per-episode upgrade checks and the comparison order, as in movie scoring.
+An existing episode file counts with the score its stored facts produce under
+the same formats. A movie format never scores a TV release, and a show format
+never scores a movie release.
 
 ### Rejection rules for TV (in order)
 
