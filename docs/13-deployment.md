@@ -408,15 +408,22 @@ parameter a scraper can send ([15-permissions.md](15-permissions.md)).
 | `unseenarr_queue_depth` | gauge | — | Downloads still in progress; `imported`, `failed` and `removed` are excluded |
 | `unseenarr_downloads_by_state` | gauge | `state` | Download rows per state, terminal states included |
 
-The SSE stream is left out of the request counter and histogram: its
-duration is the client's connection lifetime, not request latency. Labels
-are deliberately bounded (no ids, paths or titles), so a scrape cannot blow
-up the series count; the latency histograms are global, not per route.
+An actual SSE response (`text/event-stream`) is left out of the request
+counter and histogram: its connection lifetime is not request latency.
+Failed requests to `/api/v1/events` (a 401, for example) are counted and
+logged like any other request. Labels are deliberately bounded (no ids,
+paths or titles), so a scrape cannot blow up the series count; the latency
+histograms are global, not per route.
 
 The registry is in the process and resets on restart. A counter is therefore
 only comparable with itself since the last start; alert on `rate()` or
-`increase()`, never on an absolute counter value. Each scrape also runs a
-ping and nine per-state count queries on SQLite.
+`increase()`, never on an absolute counter value. Each scrape pings the
+database and reads queue counts. If the ping or count query fails after
+authentication, the scrape still returns the in-memory metrics and
+`unseenarr_database_up`; queue metric samples are omitted until counts can be
+read again. Authentication itself reads the database, so during a full
+outage the scrape fails and Prometheus records `up == 0` rather than receiving
+`unseenarr_database_up 0`; alert on both.
 
 Scrape it with Prometheus (or any compatible agent):
 
@@ -430,15 +437,19 @@ scrape_configs:
       - targets: ["unseenarr:7979"]
 ```
 
-With a sub-path `UNSEENARR_BASE_URL`, prefix `metrics_path` with it. Example
-rules that cover what logs alone could not alert on:
+With a sub-path `UNSEENARR_BASE_URL`, prefix `metrics_path` with it.
+`?apikey=` is convenient for scrapers that cannot send a header, but reverse
+proxy access logs may record full URLs; use `X-Api-Key` when the scraper
+supports headers and keep scrape traffic on a trusted network
+([11-security.md](11-security.md)). Example rules that cover what logs alone
+could not alert on:
 
 ```yaml
 groups:
   - name: unseenarr
     rules:
       - alert: UnseenarrDatabaseDown
-        expr: unseenarr_database_up == 0
+        expr: up == 0 or unseenarr_database_up == 0
         for: 2m
       - alert: UnseenarrTaskFailing
         expr: increase(unseenarr_task_runs_total{outcome="failed"}[1h]) > 0

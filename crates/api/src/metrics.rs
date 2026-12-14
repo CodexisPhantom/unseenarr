@@ -5,17 +5,19 @@
 //! scrapes it with Prometheus instead of parsing logs. Labels are bounded
 //! on purpose — method and status for HTTP requests, task name and outcome
 //! for scheduled tasks, download state for queue depth — so no id or path
-//! can blow up the series count. The long-lived SSE stream is excluded
-//! from the request counter and histogram: its duration is the client's
-//! connection lifetime, not request latency.
+//! can blow up the series count. An actual SSE response (`text/event-stream`)
+//! is excluded from the request counter and histogram: its connection
+//! lifetime is not request latency. Failed requests to the events path are
+//! still counted and logged like any other response.
 //!
 //! Every request also gets a correlation id: an inbound `x-request-id` is
-//! reused when it is short printable ASCII, otherwise one is generated.
-//! The id goes on the response and on the completion log line, so a client
-//! error report can be matched to the server logs (and to any proxy or
-//! tracing tool upstream that forwards the header). Spans are not exported
-//! anywhere (no OpenTelemetry collector): structured logs plus this id are
-//! the tracing surface, deliberately.
+//! reused when it is 1 to 128 characters from `A-Z`, `a-z`, `0-9`, `-`, `_`,
+//! `.` or `:`, otherwise one is generated. The id goes on the response and on
+//! the completion log line (except the SSE stream, which is not logged per
+//! request), so a client error report can be matched to the server logs (and
+//! to any proxy or tracing tool upstream that forwards the header). Spans are
+//! not exported anywhere (no OpenTelemetry collector): structured logs plus
+//! this id are the tracing surface, deliberately.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -85,6 +87,14 @@ struct Inner {
     sequence: AtomicU64,
 }
 
+struct InFlightGuard(Metrics);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.inner.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// The in-process metrics registry held by [`AppState`].
 #[derive(Clone)]
 pub struct Metrics {
@@ -144,12 +154,9 @@ impl Metrics {
         format!("{sequence:08x}{nanos:024x}")
     }
 
-    fn request_started(&self) {
+    fn track_request(&self) -> InFlightGuard {
         self.inner.in_flight.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn request_finished(&self) {
-        self.inner.in_flight.fetch_sub(1, Ordering::Relaxed);
+        InFlightGuard(self.clone())
     }
 
     /// Counts one finished HTTP request and folds its duration into the
@@ -181,8 +188,8 @@ impl Metrics {
     }
 }
 
-/// An inbound correlation id is reused only when it is short printable
-/// ASCII with no separators that could forge log lines or headers.
+/// An inbound correlation id is reused only when it is short ASCII with no
+/// separators that could forge log lines or headers.
 fn valid_request_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
@@ -191,9 +198,23 @@ fn valid_request_id(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
-/// Whether `path` is the SSE stream, excluded from the request metrics.
-fn is_event_stream(path: &str) -> bool {
-    path == "/api/v1/events" || path.ends_with("/api/v1/events")
+/// Whether `response` is the SSE stream, excluded from the request metrics.
+/// The response content type decides, not only the path: a failed request to
+/// `/api/v1/events` (a 401, for example) is still a normal request.
+fn is_event_stream(response: &Response) -> bool {
+    response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|content_type| {
+            content_type.split(';').next().is_some_and(|media_type| {
+                media_type.trim().eq_ignore_ascii_case("text/event-stream")
+            })
+        })
+}
+
+fn request_path(req: &Request) -> String {
+    req.uri().path().to_owned()
 }
 
 /// Tracing middleware: assigns the correlation id, spans the request,
@@ -206,10 +227,9 @@ pub async fn trace_requests(State(state): State<AppState>, req: Request, next: N
         .map(str::to_owned);
     let request_id = state.metrics.request_id(inbound.as_deref());
     let method = req.method().as_str().to_owned();
-    let path = req.uri().path().to_owned();
-    let streamed = is_event_stream(&path);
+    let path = request_path(&req);
 
-    state.metrics.request_started();
+    let in_flight = state.metrics.track_request();
     let started = Instant::now();
     let span = tracing::info_span!(
         "http.request",
@@ -218,10 +238,10 @@ pub async fn trace_requests(State(state): State<AppState>, req: Request, next: N
     );
     let mut response = next.run(req).instrument(span).await;
     let duration = started.elapsed();
-    state.metrics.request_finished();
+    drop(in_flight);
 
     let status = response.status();
-    if !streamed {
+    if !is_event_stream(&response) {
         state
             .metrics
             .record_request(&method, status.as_u16(), duration);
@@ -275,7 +295,11 @@ fn write_histogram(out: &mut String, name: &str, histogram: &Histogram) {
 }
 
 /// Renders the registry in Prometheus text exposition format.
-fn render(snapshot: &Snapshot, queue_depth: &BTreeMap<String, u64>, database_up: bool) -> String {
+fn render(
+    snapshot: &Snapshot,
+    queue_depth: Option<&BTreeMap<String, u64>>,
+    database_up: bool,
+) -> String {
     let mut out = String::new();
     out.push_str("# HELP unseenarr_build_info Build information.\n");
     out.push_str("# TYPE unseenarr_build_info gauge\n");
@@ -345,24 +369,42 @@ fn render(snapshot: &Snapshot, queue_depth: &BTreeMap<String, u64>, database_up:
 
     out.push_str("# HELP unseenarr_queue_depth Downloads still in progress; terminal states (imported, failed, removed) are excluded.\n");
     out.push_str("# TYPE unseenarr_queue_depth gauge\n");
-    let in_progress: u64 = queue_depth
-        .iter()
-        .filter(|(state_name, _)| !db::downloads::is_final_state(state_name))
-        .map(|(_, count)| count)
-        .sum();
-    out.push_str(&format!("unseenarr_queue_depth {in_progress}\n"));
-
     out.push_str(
         "# HELP unseenarr_downloads_by_state Download rows per state, terminal states included.\n",
     );
     out.push_str("# TYPE unseenarr_downloads_by_state gauge\n");
-    for (state_name, count) in queue_depth {
-        out.push_str(&format!(
-            "unseenarr_downloads_by_state{{state=\"{}\"}} {count}\n",
-            escape_label(state_name)
-        ));
+    if let Some(queue_depth) = queue_depth {
+        let in_progress: u64 = queue_depth
+            .iter()
+            .filter(|(state_name, _)| !db::downloads::is_final_state(state_name))
+            .map(|(_, count)| count)
+            .sum();
+        out.push_str(&format!("unseenarr_queue_depth {in_progress}\n"));
+
+        for (state_name, count) in queue_depth {
+            out.push_str(&format!(
+                "unseenarr_downloads_by_state{{state=\"{}\"}} {count}\n",
+                escape_label(state_name)
+            ));
+        }
     }
     out
+}
+
+async fn collect_metrics(state: &AppState) -> String {
+    let database_up = state.db.ping().await.is_ok();
+    let queue_depth = if database_up {
+        match db::downloads::state_counts(&state.db).await {
+            Ok(counts) => Some(counts),
+            Err(error) => {
+                tracing::error!(%error, "read download queue depth for metrics");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    render(&state.metrics.snapshot(), queue_depth.as_ref(), database_up)
 }
 
 /// Scrapes the metrics surface: request and task counters and histograms
@@ -373,23 +415,13 @@ fn render(snapshot: &Snapshot, queue_depth: &BTreeMap<String, u64>, database_up:
     operation_id = "get_metrics",
     tag = "system",
     responses(
-        (status = 200, description = "Prometheus text exposition of the in-process metrics", content_type = "text/plain; charset=utf-8", body = String),
+        (status = 200, description = "Prometheus text exposition of the in-process metrics", content_type = "text/plain; version=0.0.4; charset=utf-8", body = String),
         (status = 403, description = "Missing `system:metrics`", body = Problem),
     )
 )]
-pub async fn endpoint(
-    _: Require<SystemMetrics>,
-    State(state): State<AppState>,
-) -> Result<Response, Problem> {
-    let queue_depth = db::downloads::state_counts(&state.db)
-        .await
-        .map_err(|error| {
-            tracing::error!(%error, "read download queue depth for metrics");
-            Problem::internal()
-        })?;
-    let database_up = state.db.ping().await.is_ok();
-    let body = render(&state.metrics.snapshot(), &queue_depth, database_up);
-    Ok((
+pub async fn endpoint(_: Require<SystemMetrics>, State(state): State<AppState>) -> Response {
+    let body = collect_metrics(&state).await;
+    (
         StatusCode::OK,
         [(
             header::CONTENT_TYPE,
@@ -397,7 +429,7 @@ pub async fn endpoint(
         )],
         body,
     )
-        .into_response())
+        .into_response()
 }
 
 #[cfg(test)]
@@ -434,6 +466,45 @@ mod tests {
         assert!(out.contains("test_seconds_sum 30.043000\n"), "{out}");
     }
 
+    #[tokio::test]
+    async fn unavailable_database_still_produces_metrics_without_queue_samples() {
+        let (db, _dir) = db::testing::temp_db().await;
+        db::testing::insert_user(&db, "metrics-user").await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        state
+            .metrics
+            .record_request("GET", 200, Duration::from_millis(1));
+        state.db.clone().close().await.unwrap();
+
+        let text = collect_metrics(&state).await;
+
+        assert!(text.lines().any(|line| line == "unseenarr_database_up 0"));
+        assert!(text.lines().any(|line| {
+            line == "unseenarr_http_requests_total{method=\"GET\",status=\"200\"} 1"
+        }));
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.starts_with("unseenarr_queue_depth "))
+        );
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.starts_with("unseenarr_downloads_by_state{"))
+        );
+    }
+
+    #[test]
+    fn dropped_in_flight_guard_releases_request_count() {
+        let metrics = Metrics::new();
+        let guard = metrics.track_request();
+        assert_eq!(metrics.snapshot().in_flight, 1);
+
+        drop(guard);
+
+        assert_eq!(metrics.snapshot().in_flight, 0);
+    }
+
     #[test]
     fn request_labels_are_bounded() {
         assert_eq!(method_label("GET"), "GET");
@@ -457,7 +528,7 @@ mod tests {
         queue.insert("importing".to_owned(), 1);
         // Terminal rows are reported per state but do not count as depth.
         queue.insert("imported".to_owned(), 5);
-        let text = render(&metrics.snapshot(), &queue, true);
+        let text = render(&metrics.snapshot(), Some(&queue), true);
         assert!(
             text.contains("unseenarr_http_requests_total{method=\"GET\",status=\"200\"} 1\n"),
             "{text}"
@@ -507,6 +578,7 @@ mod tests {
         assert!(!valid_request_id(""));
         assert!(!valid_request_id(&"a".repeat(129)));
         assert!(!valid_request_id("has space"));
+        assert!(!valid_request_id("line\nbreak"));
         assert!(!valid_request_id("quote\"id"));
         assert!(!valid_request_id("slash/id"));
         assert!(!valid_request_id("snowman-\u{2603}"));
@@ -524,11 +596,68 @@ mod tests {
     }
 
     #[test]
-    fn event_stream_detection_covers_the_base_path_prefix() {
-        assert!(is_event_stream("/api/v1/events"));
-        assert!(is_event_stream("/unseenarr/api/v1/events"));
-        assert!(!is_event_stream("/api/v1/events-list"));
-        assert!(!is_event_stream("/api/v1/movies"));
+    fn request_log_path_excludes_query_secrets_and_keeps_encoded_controls_safe() {
+        let request = Request::builder()
+            .uri("/api/v1/metrics?apikey=do-not-log&note=%0Aforged")
+            .body(axum::body::Body::empty())
+            .unwrap();
+
+        assert_eq!(request_path(&request), "/api/v1/metrics");
+    }
+
+    #[test]
+    fn event_stream_detection_uses_the_response_content_type() {
+        let stream = Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(is_event_stream(&stream));
+
+        let stream_with_charset = Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(is_event_stream(&stream_with_charset));
+
+        let unauthorized = Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .header(header::CONTENT_TYPE, "application/problem+json")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(!is_event_stream(&unauthorized));
+
+        let json = Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(!is_event_stream(&json));
+    }
+
+    #[test]
+    fn queue_samples_are_omitted_when_counts_are_unavailable() {
+        let metrics = Metrics::new();
+        let text = render(&metrics.snapshot(), None, true);
+        assert!(text.contains("unseenarr_database_up 1\n"), "{text}");
+        assert!(
+            text.contains("# TYPE unseenarr_queue_depth gauge"),
+            "{text}"
+        );
+        assert!(
+            text.contains("# TYPE unseenarr_downloads_by_state gauge"),
+            "{text}"
+        );
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.starts_with("unseenarr_queue_depth ")),
+            "{text}"
+        );
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.starts_with("unseenarr_downloads_by_state{")),
+            "{text}"
+        );
     }
 
     #[test]
