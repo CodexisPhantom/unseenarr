@@ -558,6 +558,12 @@ pub async fn test_client(
     Path(id): Path<i32>,
 ) -> Result<Json<TestResult>, Problem> {
     let model = load(&state, id).await?.model;
+    // A stored row can predate the save-time category rule (the import job
+    // writes its own rows), so the test button refuses an empty category
+    // instead of reporting a client that can never hold our downloads.
+    if model.category.trim().is_empty() {
+        return Err(Problem::validation("category", "must not be empty"));
+    }
     let version = match connect(&state, &model)? {
         ConnectedClient::Sabnzbd(client) => {
             client.test(&model.category).await.map_err(sab_error)?
