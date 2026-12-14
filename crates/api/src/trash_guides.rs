@@ -410,9 +410,16 @@ async fn current_local(
     state: &AppState,
     row: &trash_guide_items::Model,
 ) -> Result<Option<Value>, Problem> {
+    current_local_in(&state.db, row).await
+}
+
+async fn current_local_in(
+    db_conn: &impl ConnectionTrait,
+    row: &trash_guide_items::Model,
+) -> Result<Option<Value>, Problem> {
     match Kind::parse(&row.kind) {
         Some(Kind::CustomFormat) => Ok(db::custom_formats::find_by_trash_id_for_kind(
-            &state.db,
+            db_conn,
             &row.media_kind,
             &row.trash_id,
         )
@@ -421,22 +428,21 @@ async fn current_local(
         .map(|local| cf_snapshot(&local))),
         Some(Kind::QualityProfile) => {
             let Some(local) =
-                db::profiles::find_by_trash_id_for_kind(&state.db, &row.media_kind, &row.trash_id)
+                db::profiles::find_by_trash_id_for_kind(db_conn, &row.media_kind, &row.trash_id)
                     .await
                     .map_err(failed)?
             else {
                 return Ok(None);
             };
             let guide_keys = guide_score_keys(row);
-            let snapshot =
-                local_profile(&state.db, &local, &applied_keys(row, &guide_keys)).await?;
+            let snapshot = local_profile(db_conn, &local, &applied_keys(row, &guide_keys)).await?;
             Ok(Some(json!(snapshot)))
         }
         Some(Kind::QualitySize) => {
             let Ok(guide) = serde_json::from_value::<QualitySize>(row.data.clone()) else {
                 return Ok(None);
             };
-            let defs = db::quality_definitions::list_for_kind(&state.db, &row.media_kind)
+            let defs = db::quality_definitions::list_for_kind(db_conn, &row.media_kind)
                 .await
                 .map_err(failed)?;
             let ids = applied_size_ids(row, &size_ids(&guide, &row.media_kind));
@@ -605,6 +611,9 @@ struct Planned {
     /// The stored item row.
     item_id: i32,
     data_hash: String,
+    /// Local snapshot the plan checked before preparing an update.
+    local_snapshot: Option<Value>,
+    force: bool,
     /// Set for an `unchanged` skip: the item is only marked applied with this
     /// snapshot of the local object.
     unchanged: Option<Value>,
@@ -636,6 +645,11 @@ fn plan(
         keep_in_sync,
         item_id: row.id,
         data_hash: trash::hash(&row.data),
+        local_snapshot: row
+            .applied_local
+            .clone()
+            .filter(|_| row.applied_at.is_some()),
+        force: false,
         unchanged,
     }
 }
@@ -1102,6 +1116,7 @@ async fn plan_items(state: &AppState, items: &[ApplyItem]) -> Result<Vec<Planned
 
     let mut planned: Vec<Planned> = Vec::new();
     for (kind, row, keep, target_profile_id, force) in requested {
+        let planned_start = planned.len();
         match kind {
             Kind::CustomFormat => {
                 let seen = planned.iter().any(|p| {
@@ -1127,6 +1142,9 @@ async fn plan_items(state: &AppState, items: &[ApplyItem]) -> Result<Vec<Planned
             }
             Kind::QualitySize => planned.push(plan_quality_size(state, row, keep, force).await?),
             Kind::CfGroup => planned.push(skip(row, keep, "browse_only")),
+        }
+        for item in &mut planned[planned_start..] {
+            item.force = force;
         }
     }
     Ok(planned)
@@ -1159,26 +1177,49 @@ fn profile_error(error: ProfileError) -> Problem {
     }
 }
 
-async fn execute(state: &AppState, planned: Vec<Planned>) -> Result<(), Problem> {
+async fn execute(state: &AppState, planned: Vec<Planned>) -> Result<Vec<AppliedChange>, Problem> {
     execute_transaction(&state.db, planned).await
 }
 
 async fn execute_transaction(
     db_conn: &db::DatabaseConnection,
     planned: Vec<Planned>,
-) -> Result<(), Problem> {
+) -> Result<Vec<AppliedChange>, Problem> {
     let txn = db_conn.begin().await.map_err(failed)?;
-    execute_in(&txn, planned).await?;
-    txn.commit().await.map_err(failed)
+    let changes = execute_in(&txn, planned).await?;
+    txn.commit().await.map_err(failed)?;
+    Ok(changes)
 }
 
-async fn execute_in(db_conn: &impl ConnectionTrait, planned: Vec<Planned>) -> Result<(), Problem> {
-    for item in planned {
+async fn execute_in(
+    db_conn: &impl ConnectionTrait,
+    planned: Vec<Planned>,
+) -> Result<Vec<AppliedChange>, Problem> {
+    let mut changes = Vec::with_capacity(planned.len());
+    for mut item in planned {
         let media_kind = item.media_kind.clone();
+        if !item.force
+            && let Some(expected) = &item.local_snapshot
+            && let Some(row) = trash_guide_items::Entity::find_by_id(item.item_id)
+                .one(db_conn)
+                .await
+                .map_err(failed)?
+        {
+            let current = current_local_in(db_conn, &row).await?;
+            if current.as_ref() != Some(expected) {
+                item.change.action = "skip".to_owned();
+                item.change.reason = Some("changed_locally".to_owned());
+                changes.push(item.change);
+                continue;
+            }
+        }
         let snapshot = match item.operation {
             Operation::None => match item.unchanged {
                 Some(snapshot) => snapshot,
-                None => continue,
+                None => {
+                    changes.push(item.change);
+                    continue;
+                }
             },
             Operation::CustomFormat { id, values } => {
                 let trash_id = item.change.trash_id.clone();
@@ -1277,14 +1318,108 @@ async fn execute_in(db_conn: &impl ConnectionTrait, planned: Vec<Planned>) -> Re
         )
         .await
         .map_err(failed)?;
+        changes.push(item.change);
     }
-    Ok(())
+    Ok(changes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use db::testing::temp_db;
+
+    #[tokio::test]
+    async fn execution_skips_a_local_edit_made_after_planning() {
+        let (db_conn, _dir) = temp_db().await;
+        let local = db::custom_formats::create(
+            &db_conn,
+            db::custom_formats::Values {
+                name: "Format".to_owned(),
+                media_kind: db::profiles::MOVIE.to_owned(),
+                include_when_renaming: false,
+                specifications: json!([]),
+                trash_id: Some("cf".to_owned()),
+                trash_synced: true,
+            },
+        )
+        .await
+        .unwrap();
+        db::trash_guides::sync(
+            &db_conn,
+            vec![db::trash_guides::Values {
+                kind: Kind::CustomFormat,
+                media_kind: db::profiles::MOVIE.to_owned(),
+                trash_id: "cf".to_owned(),
+                name: "Format".to_owned(),
+                description: None,
+                trash_url: None,
+                data: json!({}),
+                guide_commit: "c".to_owned(),
+            }],
+        )
+        .await
+        .unwrap();
+        let row = db::trash_guides::find(&db_conn, "custom_format", "cf")
+            .await
+            .unwrap()
+            .unwrap();
+        db::trash_guides::mark_applied(
+            &db_conn,
+            row.id,
+            true,
+            &trash::hash(&row.data),
+            cf_snapshot(&local),
+        )
+        .await
+        .unwrap();
+        let row = db::trash_guides::find(&db_conn, "custom_format", "cf")
+            .await
+            .unwrap()
+            .unwrap();
+        let planned = plan(
+            &row,
+            true,
+            "update",
+            None,
+            Operation::CustomFormat {
+                id: Some(local.id),
+                values: db::custom_formats::Values {
+                    name: "Guide version".to_owned(),
+                    media_kind: db::profiles::MOVIE.to_owned(),
+                    include_when_renaming: false,
+                    specifications: json!([]),
+                    trash_id: Some("cf".to_owned()),
+                    trash_synced: true,
+                },
+            },
+            None,
+            Vec::new(),
+        );
+
+        db::custom_formats::update(
+            &db_conn,
+            local.id,
+            db::custom_formats::Values {
+                name: "My edit".to_owned(),
+                media_kind: db::profiles::MOVIE.to_owned(),
+                include_when_renaming: false,
+                specifications: json!([]),
+                trash_id: Some("cf".to_owned()),
+                trash_synced: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        let changes = execute_transaction(&db_conn, vec![planned]).await.unwrap();
+        assert_eq!(changes[0].action, "skip");
+        assert_eq!(changes[0].reason.as_deref(), Some("changed_locally"));
+        let saved = db::custom_formats::find_by_trash_id(&db_conn, "cf")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.name, "My edit");
+    }
 
     #[tokio::test]
     async fn apply_rolls_back_earlier_changes_when_a_later_change_fails() {
@@ -1489,13 +1624,16 @@ pub async fn apply(
         return Err(Problem::validation("items", "must not be empty"));
     }
     let planned = plan_items(&state, &body.items).await?;
-    let changes: Vec<AppliedChange> = planned.iter().map(|p| p.change.clone()).collect();
+    let mut changes: Vec<AppliedChange> = planned.iter().map(|p| p.change.clone()).collect();
     if !body.dry_run {
-        if let Err(problem) = execute(&state, planned).await {
-            let event = Event::new("trash_guide.apply_failed")
-                .data(json!({ "items": body.items, "changes": changes, "code": problem.code }));
-            record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
-            return Err(problem);
+        match execute(&state, planned).await {
+            Ok(executed) => changes = executed,
+            Err(problem) => {
+                let event = Event::new("trash_guide.apply_failed")
+                    .data(json!({ "items": body.items, "changes": changes, "code": problem.code }));
+                record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+                return Err(problem);
+            }
         }
         let event = Event::new("trash_guide.applied")
             .data(json!({ "items": body.items, "changes": changes }));
@@ -1680,12 +1818,11 @@ pub(crate) async fn run_sync(state: &AppState) -> Result<SyncResult, Problem> {
         };
         let planned = plan_items(state, std::slice::from_ref(&item)).await?;
         applied.extend(
-            planned
-                .iter()
-                .filter(|p| p.change.action != "skip")
-                .map(|p| p.change.clone()),
+            execute(state, planned)
+                .await?
+                .into_iter()
+                .filter(|change| change.action != "skip"),
         );
-        execute(state, planned).await?;
     }
     Ok(SyncResult {
         commit,
