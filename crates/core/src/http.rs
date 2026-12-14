@@ -67,6 +67,38 @@ pub fn check_url_text(text: &str) -> Result<(), UrlError> {
     check_url(&Url::parse(text).map_err(|_| UrlError::Invalid)?)
 }
 
+/// Refuses when one address of `addrs` is blocked. For a forwarded URL
+/// one blocked address is enough, because the service that fetches the URL
+/// picks the address itself.
+fn refuse_if_any_blocked(addrs: &[SocketAddr]) -> Result<(), UrlError> {
+    if addrs.iter().any(|addr| is_blocked(addr.ip())) {
+        Err(UrlError::Address)
+    } else {
+        Ok(())
+    }
+}
+
+/// Checks a URL that another service will fetch itself (docs/08, docs/11):
+/// the NZB link SABnzbd opens for `addurl`, or an http torrent URL
+/// qBittorrent fetches itself. The scheme and literal address checks
+/// always run. A domain name is also resolved here, and one blocked
+/// address refuses the URL. When the name does not resolve here the URL
+/// passes, and the fetching service resolves it its own way, as it does
+/// for a proxied target. A name that rebinds between this check and that
+/// fetch cannot be stopped from here.
+pub async fn check_forwarded_url(text: &str) -> Result<Url, UrlError> {
+    let url = Url::parse(text).map_err(|_| UrlError::Invalid)?;
+    check_url(&url)?;
+    if let Some(url::Host::Domain(host)) = url.host() {
+        let port = url.port_or_known_default().unwrap_or(443);
+        if let Ok(found) = tokio::net::lookup_host((host, port)).await {
+            let addrs: Vec<SocketAddr> = found.collect();
+            refuse_if_any_blocked(&addrs)?;
+        }
+    }
+    Ok(url)
+}
+
 /// Resolves a name with the system resolver and drops blocked addresses, so
 /// a DNS name cannot point at one. Nothing left means the connection fails.
 struct GuardedResolver;
@@ -291,6 +323,109 @@ mod tests {
                 "{blocked}"
             );
         }
+    }
+
+    /// One address of every blocked class, in literal and mapped form.
+    const BLOCKED: [&str; 13] = [
+        "169.254.169.254",
+        "169.254.1.1",
+        "fe80::1",
+        "febf::1",
+        "0.0.0.0",
+        "::",
+        "255.255.255.255",
+        "224.0.0.1",
+        "239.255.255.255",
+        "ff02::1",
+        "ff05::1",
+        "::ffff:169.254.169.254",
+        "::ffff:224.0.0.1",
+    ];
+
+    fn blocked_addr(text: &str) -> SocketAddr {
+        let ip: IpAddr = text.parse().unwrap();
+        SocketAddr::new(ip, 80)
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_url_refuses_every_blocked_class_as_a_literal() {
+        for ip in BLOCKED {
+            let text = if ip.contains(':') {
+                format!("http://[{ip}]/file.nzb")
+            } else {
+                format!("http://{ip}/file.nzb")
+            };
+            assert_eq!(
+                check_forwarded_url(&text).await,
+                Err(UrlError::Address),
+                "{text}"
+            );
+        }
+        // The decimal form of 169.254.169.254 is the same literal address.
+        assert_eq!(
+            check_forwarded_url("http://2852039166/file.nzb").await,
+            Err(UrlError::Address)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_url_needs_http_or_https_and_a_host() {
+        for (text, error) in [
+            ("ftp://example.org/file.nzb", UrlError::Scheme),
+            ("file:///etc/passwd", UrlError::Scheme),
+            ("magnet:?xt=urn:btih:abc", UrlError::Scheme),
+            ("not a url", UrlError::Invalid),
+        ] {
+            assert_eq!(check_forwarded_url(text).await, Err(error), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_url_allows_private_and_loopback_literals() {
+        for text in [
+            "http://192.168.1.10/file.nzb",
+            "http://10.0.0.5/file.nzb",
+            "http://127.0.0.1:9117/file.nzb",
+            "http://[::1]/file.nzb",
+            "http://[fd00::1]/file.nzb",
+        ] {
+            assert!(check_forwarded_url(text).await.is_ok(), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_domain_name_is_resolved_and_checked() {
+        // `localhost` resolves to loopback only, which is allowed.
+        assert!(check_forwarded_url("http://localhost/file.nzb")
+            .await
+            .is_ok());
+        // A name that resolves to nothing passes: the fetching service
+        // resolves it its own way (see check_forwarded_url).
+        assert!(check_forwarded_url("http://indexer.invalid/file.nzb")
+            .await
+            .is_ok());
+    }
+
+    #[test]
+    fn one_blocked_resolved_address_refuses_a_forwarded_url() {
+        let lan = blocked_addr("192.168.1.10");
+        for ip in BLOCKED {
+            let blocked = blocked_addr(ip);
+            assert_eq!(
+                refuse_if_any_blocked(&[blocked]),
+                Err(UrlError::Address),
+                "{ip}"
+            );
+            // One blocked address among allowed ones still refuses: the
+            // fetching service might pick it.
+            assert_eq!(
+                refuse_if_any_blocked(&[lan, blocked]),
+                Err(UrlError::Address),
+                "{ip}"
+            );
+        }
+        assert_eq!(refuse_if_any_blocked(&[lan]), Ok(()));
+        assert_eq!(refuse_if_any_blocked(&[]), Ok(()));
     }
 
     #[test]
@@ -661,16 +796,21 @@ mod tests {
 
     #[test]
     fn a_name_that_resolves_to_a_blocked_address_is_refused() {
-        let metadata: SocketAddr = "169.254.169.254:0".parse().unwrap();
         let lan: SocketAddr = "192.168.1.10:0".parse().unwrap();
-        assert_eq!(
-            allowed_addresses([metadata].into_iter()),
-            Err(UrlError::Address)
-        );
-        assert_eq!(
-            allowed_addresses([metadata, lan].into_iter()),
-            Ok(vec![lan])
-        );
+        for ip in BLOCKED {
+            let blocked = blocked_addr(ip);
+            assert_eq!(
+                allowed_addresses([blocked].into_iter()),
+                Err(UrlError::Address),
+                "{ip}"
+            );
+            // Our own requests drop the blocked address and keep the rest.
+            assert_eq!(
+                allowed_addresses([blocked, lan].into_iter()),
+                Ok(vec![lan]),
+                "{ip}"
+            );
+        }
     }
 
     /// Answers every connection with `response` and returns its address.
