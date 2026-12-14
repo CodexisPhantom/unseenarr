@@ -108,6 +108,29 @@ describe("visibleMovies", () => {
   });
 });
 
+describe("a library of 2000 movies", () => {
+  it("returns every movie unfiltered and narrows by text and monitored state", () => {
+    // The list contract is that GET /movies returns the whole visible
+    // library and this page filters and sorts it on the client. Build
+    // that large a library and check the result counts.
+    const many = Array.from({ length: 2000 }, (_, i) =>
+      movie({
+        id: i + 1,
+        title: `Movie ${i}`,
+        sortTitle: `movie ${i}`,
+        monitored: i % 2 === 0,
+      }),
+    );
+    expect(visibleMovies(many, noFilters, "title", "asc")).toHaveLength(2000);
+    expect(
+      visibleMovies(many, { ...noFilters, monitored: "monitored" }, "title", "asc"),
+    ).toHaveLength(1000);
+    expect(
+      visibleMovies(many, { ...noFilters, text: "movie 1999" }, "title", "asc").map((m) => m.id),
+    ).toEqual([2000]);
+  });
+});
+
 describe("profileState", () => {
   it("names the state of a profile", () => {
     const profile = {
