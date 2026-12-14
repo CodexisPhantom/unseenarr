@@ -274,13 +274,20 @@ Published to two registries with the same tags (`latest`, `x.y.z`, `x.y`):
 - GitHub Container Registry: `ghcr.io/codexisphantom/unseenarr`
 - Docker Hub: `codexisphantom/unseenarr`
 
+Each tag is a multi-arch image index with `linux/amd64` and `linux/arm64`
+variants under the same tag. A host pulls the variant for its platform
+from that tag: amd64 on an x86 host, arm64 on an ARM host such as a
+Raspberry Pi or an ARM NAS.
+
 The image must contain the OpenSSL 3 and ICU 78 shared libraries: the
 binary links both (ADR 0006).
 
-A release tag builds the image once. The build attaches an SBOM and a
-provenance attestation to the image index, and both registries receive the
-same digest. The release workflow then scans that digest with Trivy and
-fails the release on a fixable HIGH or CRITICAL advisory, before signing
+A release tag builds both platforms in one multi-platform build. The build
+attaches an SBOM and a provenance attestation to the image index, and both
+registries receive the same index digest; the workflow checks that both
+registries hold that digest and that the index lists both platforms. The
+release workflow then scans that digest with Trivy and fails the release
+on a fixable HIGH or CRITICAL advisory, before signing
 the digest with cosign in both registries. Signing is keyless, so no
 signing key sits in repository secrets. A release that fails the scan has
 already pushed the bad tags, so delete those tags by hand after a failed
@@ -515,7 +522,3 @@ groups:
 - Registries: Docker Hub and GitHub Container Registry.
 - Non-Docker installs: not for now.
 - Log access through `system:logs`: yes, in V1.
-
-## Open questions
-
-- Multi-arch images (amd64 and arm64) from the first release, or later.
