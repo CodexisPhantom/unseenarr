@@ -177,9 +177,10 @@ V1 client: Seerr. Endpoint list taken from Seerr's source,
 | `/sonarr/api/v3/*` | M8 | Seerr | See the Sonarr table below |
 
 `POST /movie` with `addOptions.searchForMovie = true` also needs
-`search:run`. Decided: the add succeeds and the search is skipped with one
-`warn` log line when the key lacks `search:run` (one route, one permission;
-the search is a side effect, not the operation, verified in M6).
+`search:run` in the movie's library. Decided: the add succeeds and the search
+is skipped with one `warn` log line when the key lacks `search:run` there
+(one route, one permission; the search is a side effect, not the operation,
+verified in M6).
 
 `GET /movie/lookup` accepts `tmdb:{id}`, `imdb:{id}` and plain text titles,
 resolved through TMDB like the native `GET /api/v1/movies/lookup`. A

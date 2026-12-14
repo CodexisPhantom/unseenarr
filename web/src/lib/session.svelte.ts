@@ -15,6 +15,12 @@ class Session {
 		return this.me?.permissions.includes(permission) ?? false;
 	}
 
+	/** Whether the user holds `permission` in the selected library. */
+	canInLibrary(permission: Permission, libraryId: number): boolean {
+		const grant = this.me?.scopedPermissions.find((entry) => entry.permission === permission);
+		return grant !== undefined && (grant.libraryIds == null || grant.libraryIds.includes(libraryId));
+	}
+
 	/** True when the user holds at least one of `permissions`. */
 	canAny(permissions: readonly Permission[]): boolean {
 		return permissions.some((permission) => this.can(permission));

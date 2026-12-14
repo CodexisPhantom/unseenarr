@@ -4,7 +4,7 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
-use db::entities::{role_permissions, roles, user_roles};
+use db::entities::{collections, role_permissions, roles, user_roles};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -341,6 +341,202 @@ async fn the_collection_shows_its_movies_and_the_missing_ones() {
 }
 
 #[tokio::test]
+async fn a_scoped_reader_does_not_see_other_libraries_movies_as_missing() {
+    let server = MockServer::start().await;
+    tmdb_collection(&server).await;
+    let lib = library(&server).await;
+
+    // A second library ("Kids") with its own root folder.
+    let (status, kids_lib) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/libraries",
+            Some(json!({ "name": "Kids" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{kids_lib}");
+    let kids_lib_id = kids_lib["id"].as_i64().unwrap();
+    let kids_dir = tempfile::tempdir().unwrap();
+    let (status, kids_root) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({
+                "path": kids_dir.path().to_str().unwrap(),
+                "libraryId": kids_lib_id,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{kids_root}");
+
+    // 603 lives only in the default library, 604 only in Kids; the
+    // collection defaults point at the default library.
+    let first = add_movie(&lib, 603).await;
+    let collection_id = first["collectionId"].clone();
+    let url = format!("{COLLECTIONS}/{collection_id}");
+    let (status, patched) = lib
+        .app
+        .owner(
+            Method::PATCH,
+            &url,
+            Some(json!({ "rootFolderId": lib.root, "qualityProfileId": lib.hd })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    let (status, second) = lib
+        .app
+        .owner(
+            Method::POST,
+            MOVIES,
+            Some(json!({
+                "tmdbId": 604,
+                "rootFolderId": kids_root["id"],
+                "qualityProfileIds": [lib.hd],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+
+    // Another collection the Kids scope has no visible movie or folder in.
+    let hidden = collections::ActiveModel {
+        tmdb_id: Set(9999),
+        title: Set("Hidden".into()),
+        sort_title: Set("hidden".into()),
+        monitored: Set(false),
+        root_folder_id: Set(Some(lib.root as i32)),
+        quality_profile_id: Set(Some(lib.hd as i32)),
+        minimum_availability: Set("released".into()),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&lib.app.state.db)
+    .await
+    .unwrap();
+
+    // A reader and editor scoped to Kids only.
+    let (status, role) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/roles",
+            Some(json!({
+                "name": "Kids access",
+                "permissions": ["library:read", "library:edit"],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{role}");
+    let (status, created) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/users",
+            Some(json!({
+                "name": "Kid",
+                "email": "kid@example.com",
+                "password": PASSWORD,
+                "roleAssignments": [{ "roleId": role["id"], "libraryIds": [kids_lib_id] }],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let (status, cookie, _) = lib
+        .app
+        .send(
+            Method::POST,
+            "/api/auth/sign-in/email",
+            None,
+            Some(json!({ "email": "kid@example.com", "password": PASSWORD })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let cookie = cookie.unwrap();
+
+    // The detail shows the Kids movie only. 603 exists in another library,
+    // so it is not missing either: only the nowhere-held 605 is missing.
+    let (status, _, detail) = lib.app.send(Method::GET, &url, Some(&cookie), None).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["movieCount"], 1);
+    assert_eq!(detail["movies"].as_array().unwrap().len(), 1);
+    assert_eq!(detail["movies"][0]["tmdbId"], 604);
+    let missing: Vec<i64> = detail["missing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|movie| movie["tmdbId"].as_i64().unwrap())
+        .collect();
+    assert_eq!(missing, [605]);
+    // The defaults point outside the scope and stay hidden.
+    assert_eq!(detail["rootFolderId"], Value::Null);
+    assert_eq!(detail["qualityProfileId"], Value::Null);
+
+    // The list agrees: visible count, hidden defaults, and the collection
+    // with nothing visible is omitted. Its detail and mutation are 404.
+    let (status, _, listed) = lib
+        .app
+        .send(Method::GET, COLLECTIONS, Some(&cookie), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let rows = listed.as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{listed}");
+    assert_eq!(rows[0]["id"], collection_id);
+    assert_eq!(rows[0]["movieCount"], 1);
+    assert_eq!(rows[0]["rootFolderId"], Value::Null);
+    assert_eq!(rows[0]["qualityProfileId"], Value::Null);
+    let hidden_url = format!("{COLLECTIONS}/{}", hidden.id);
+    let (status, _, _) = lib
+        .app
+        .send(Method::GET, &hidden_url, Some(&cookie), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = lib
+        .app
+        .send(
+            Method::PATCH,
+            &hidden_url,
+            Some(&cookie),
+            Some(json!({ "monitored": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The PATCH response of the visible collection hides the defaults and
+    // counts the visible movies only, like the list and the detail.
+    let (status, _, patched) = lib
+        .app
+        .send(
+            Method::PATCH,
+            &url,
+            Some(&cookie),
+            Some(json!({ "minimumAvailability": "announced" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["movieCount"], 1);
+    assert_eq!(patched["rootFolderId"], Value::Null);
+    assert_eq!(patched["qualityProfileId"], Value::Null);
+
+    // A deleted default root folder (null) also hides the leftover quality
+    // profile default from the scoped caller.
+    collections::ActiveModel {
+        id: Set(collection_id.as_i64().unwrap() as i32),
+        root_folder_id: Set(None),
+        quality_profile_id: Set(Some(lib.hd as i32)),
+        ..Default::default()
+    }
+    .update(&lib.app.state.db)
+    .await
+    .unwrap();
+    let (status, _, detail) = lib.app.send(Method::GET, &url, Some(&cookie), None).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["rootFolderId"], Value::Null);
+    assert_eq!(detail["qualityProfileId"], Value::Null);
+}
+
+#[tokio::test]
 async fn deleting_the_last_movie_keeps_the_collection() {
     let server = MockServer::start().await;
     tmdb_collection(&server).await;
@@ -667,6 +863,225 @@ async fn refresh_adds_new_movies_of_a_monitored_collection() {
             && entry["data"]["tmdbId"] == 606
     });
     assert!(created.is_some(), "{audit}");
+}
+
+#[tokio::test]
+async fn refresh_of_a_monitored_collection_with_either_default_missing_fails() {
+    let server = MockServer::start().await;
+    tmdb_collection(&server).await;
+    let lib = library(&server).await;
+    let movie = add_movie(&lib, 603).await;
+    let collection_id = movie["collectionId"].as_i64().unwrap() as i32;
+    let url = format!("{COLLECTIONS}/{collection_id}");
+    let (status, patched) = lib
+        .app
+        .owner(
+            Method::PATCH,
+            &url,
+            Some(json!({
+                "monitored": true,
+                "rootFolderId": lib.root,
+                "qualityProfileId": lib.hd,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+
+    // Deleting either default sets that column null (docs/04-database.md);
+    // simulate each foreign-key result independently.
+    let scheduler = Scheduler::new(lib.app.state.clone()).await.unwrap();
+    for (root_folder_id, quality_profile_id, expected_error) in [
+        (
+            None,
+            Some(lib.hd as i32),
+            "monitored but has no root folder",
+        ),
+        (
+            Some(lib.root as i32),
+            None,
+            "monitored but has no quality profile",
+        ),
+    ] {
+        collections::ActiveModel {
+            id: Set(collection_id),
+            root_folder_id: Set(root_folder_id),
+            quality_profile_id: Set(quality_profile_id),
+            ..Default::default()
+        }
+        .update(&lib.app.state.db)
+        .await
+        .unwrap();
+
+        scheduler.trigger("metadata.refresh").await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let row = loop {
+            let row = db::tasks::find(&lib.app.state.db, "metadata.refresh")
+                .await
+                .unwrap()
+                .unwrap();
+            if row
+                .last_status
+                .as_deref()
+                .is_some_and(|status| status != "running")
+            {
+                break row;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for the refresh"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(row.last_status.as_deref(), Some("failed"), "{row:?}");
+        let error = row.last_error.unwrap_or_default();
+        assert!(error.contains(expected_error), "{error}");
+    }
+
+    // Nothing was added for the collection without defaults.
+    let (_, movies) = lib.app.owner(Method::GET, MOVIES, None).await;
+    assert_eq!(movies.as_array().unwrap().len(), 2, "{movies}");
+}
+
+#[tokio::test]
+async fn refresh_does_not_readd_a_movie_deleted_with_an_import_exclusion() {
+    let server = MockServer::start().await;
+    tmdb_collection(&server).await;
+    let lib = library(&server).await;
+    let movie = add_movie(&lib, 603).await;
+    let url = format!("{COLLECTIONS}/{}", movie["collectionId"]);
+    // Monitoring adds 604 (603 is already there).
+    let (status, patched) = lib
+        .app
+        .owner(
+            Method::PATCH,
+            &url,
+            Some(json!({
+                "monitored": true,
+                "rootFolderId": lib.root,
+                "qualityProfileId": lib.hd,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    let (_, movies) = lib.app.owner(Method::GET, MOVIES, None).await;
+    let added = movies
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|movie| movie["tmdbId"] == 604)
+        .expect("604 was added by monitoring")
+        .clone();
+
+    // Deleting it with an import exclusion keeps the refresh from adding
+    // it again.
+    let (status, _) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{MOVIES}/{}?addImportExclusion=true", added["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let scheduler = Scheduler::new(lib.app.state.clone()).await.unwrap();
+    scheduler.trigger("metadata.refresh").await.unwrap();
+    wait_for_task(&lib.app.state, "metadata.refresh").await;
+
+    let (_, movies) = lib.app.owner(Method::GET, MOVIES, None).await;
+    let tmdb_ids: Vec<i64> = movies
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|movie| movie["tmdbId"].as_i64().unwrap())
+        .collect();
+    assert_eq!(tmdb_ids, [603], "{movies}");
+
+    // Deleting without an exclusion leaves the movie missing again, so the
+    // next refresh re-adds it; the excluded 604 stays out.
+    let (status, _) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{MOVIES}/{}?addImportExclusion=false", movies[0]["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let scheduler = Scheduler::new(lib.app.state.clone()).await.unwrap();
+    scheduler.trigger("metadata.refresh").await.unwrap();
+    wait_for_task(&lib.app.state, "metadata.refresh").await;
+    let (_, movies) = lib.app.owner(Method::GET, MOVIES, None).await;
+    let tmdb_ids: Vec<i64> = movies
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|movie| movie["tmdbId"].as_i64().unwrap())
+        .collect();
+    assert_eq!(tmdb_ids, [603], "{movies}");
+}
+
+#[tokio::test]
+async fn refresh_keeps_a_movie_that_left_the_tmdb_collection() {
+    let server = MockServer::start().await;
+    // The collection now lists only 603; 604 was added earlier and left it.
+    let mut collection: Value = serde_json::from_str(COLLECTION).unwrap();
+    let first_part = collection["parts"][0].clone();
+    collection["parts"] = json!([first_part]);
+    Mock::given(method("GET"))
+        .and(path("/3/collection/2344"))
+        .respond_with(json_body(&collection.to_string(), 200))
+        .mount(&server)
+        .await;
+    tmdb_movie(&server, 603, MOVIE.to_owned()).await;
+    tmdb_movie(
+        &server,
+        604,
+        movie_json(604, "The Matrix Reloaded", "2003-05-15", "Released"),
+    )
+    .await;
+    let lib = library(&server).await;
+    let movie = add_movie(&lib, 603).await;
+    let url = format!("{COLLECTIONS}/{}", movie["collectionId"]);
+    let (status, second) = lib
+        .app
+        .owner(
+            Method::POST,
+            MOVIES,
+            Some(json!({
+                "tmdbId": 604,
+                "rootFolderId": lib.root,
+                "qualityProfileIds": [lib.hd],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    let (status, patched) = lib
+        .app
+        .owner(
+            Method::PATCH,
+            &url,
+            Some(json!({
+                "monitored": true,
+                "rootFolderId": lib.root,
+                "qualityProfileId": lib.hd,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+
+    let scheduler = Scheduler::new(lib.app.state.clone()).await.unwrap();
+    scheduler.trigger("metadata.refresh").await.unwrap();
+    wait_for_task(&lib.app.state, "metadata.refresh").await;
+
+    let (_, movies) = lib.app.owner(Method::GET, MOVIES, None).await;
+    let tmdb_ids: Vec<i64> = movies
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|movie| movie["tmdbId"].as_i64().unwrap())
+        .collect();
+    assert_eq!(tmdb_ids, [603, 604], "{movies}");
 }
 
 #[tokio::test]

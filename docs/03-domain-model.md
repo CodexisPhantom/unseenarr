@@ -76,6 +76,18 @@ erDiagram
   USER ||--o{ DIRECT_GRANT : has
 ```
 
+## Collections and monitoring
+
+- A monitored collection adds its missing released or announced movies
+  with its defaults (root folder, quality profile, minimum
+  availability), when it is switched on and on every metadata refresh.
+- A movie deleted with an import exclusion is not re-added; one deleted
+  without an exclusion counts as missing again and is re-added. A movie
+  that leaves the TMDB collection stays in the library as it is.
+- A monitored collection whose defaults were deleted adds nothing and
+  fails its refresh until the defaults are set again
+  ([05-api.md](05-api.md#collections)).
+
 ## Several files per movie
 
 Decided 2026-11-15, see ADR 0010.

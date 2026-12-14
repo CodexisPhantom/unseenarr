@@ -185,6 +185,13 @@ A permission can be given to one user without creating a role, for example
 - `x-permission` in OpenAPI is generated from the same declaration.
 - `GET /api/v1/me` returns user, roles and effective permissions. The UI
   hides what the user cannot do; security never depends on that.
+- A search started as a side effect needs its own permission: `searchOnAdd`
+  on `POST /movies` (and `searchForMovie` in the compat API) searches only
+  when the caller holds `search:run` in the added movie's library. The
+  route itself needs `library:add`; without `search:run` there the movie is
+  added and no search runs. The add dialog likewise hides "Search when
+  added" in a library where the user lacks `search:run` and never sends
+  `searchOnAdd: true` without it.
 - SSE events are filtered by permission when sent.
 - Secrets are write-only for callers without `*:manage` on that resource.
 
@@ -267,6 +274,11 @@ Access is scoped per library, not per root folder or per movie.
 - Lists (`GET /movies`, `GET /collections`, `GET /queue`, `GET /root-folders`,
   `GET /libraries`, and the Radarr/Sonarr compatibility lists) are filtered to
   the caller's allowed libraries for the required permission.
+- A collection detail's `missing` list is computed against every movie
+  in the library across all libraries, so a movie in a library the caller
+  cannot see is neither listed as in the library nor reported missing;
+  collection defaults pointing outside the caller's libraries, or without
+  a root folder, are hidden.
 - Detail, mutation, search, subtitle, import and queue-removal routes return
   `404 Not Found` (never `403 Forbidden`) when the target movie, collection,
   download or root folder lies outside the caller's allowed libraries, so a
