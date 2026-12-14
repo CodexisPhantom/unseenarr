@@ -12938,7 +12938,7 @@
           "minimumDelaySeconds": {
             "type": "integer",
             "format": "int32",
-            "description": "Minimum seconds to wait after a failure before this indexer is\nused again; a floor under every back-off wait (issue #336)."
+            "description": "Minimum seconds between requests to this indexer, and a floor under\nevery back-off wait (issue #336)."
           },
           "name": {
             "type": "string"
@@ -14639,7 +14639,7 @@
           "minimumDelaySeconds": {
             "type": "integer",
             "format": "int32",
-            "description": "Floor, in seconds, under every back-off wait. Defaults to 0 (no\nfloor beyond the computed wait)."
+            "description": "Minimum seconds between requests to this indexer (and a floor under\nevery back-off wait). Defaults to 0 (no spacing or extra floor)."
           },
           "name": {
             "type": "string"

@@ -3395,8 +3395,8 @@ export interface components {
             kind: string;
             /**
              * Format: int32
-             * @description Minimum seconds to wait after a failure before this indexer is
-             *     used again; a floor under every back-off wait (issue #336).
+             * @description Minimum seconds between requests to this indexer, and a floor under
+             *     every back-off wait (issue #336).
              */
             minimumDelaySeconds: number;
             name: string;
@@ -4003,8 +4003,8 @@ export interface components {
             kind?: string;
             /**
              * Format: int32
-             * @description Floor, in seconds, under every back-off wait. Defaults to 0 (no
-             *     floor beyond the computed wait).
+             * @description Minimum seconds between requests to this indexer (and a floor under
+             *     every back-off wait). Defaults to 0 (no spacing or extra floor).
              */
             minimumDelaySeconds?: number;
             name: string;
