@@ -50,6 +50,21 @@
 		failure = '';
 	});
 
+	const languageChoice = $derived(
+		draft.language === 'any' || draft.language === 'original' ? draft.language : 'code'
+	);
+	const languageChoiceLabel = $derived(
+		languageChoice === 'any'
+			? 'Any language'
+			: languageChoice === 'original'
+				? 'Original language'
+				: `Specific language (${draft.language || 'no code yet'})`
+	);
+
+	function setLanguageChoice(value: string) {
+		draft.language = value === 'code' ? 'en' : value;
+	}
+
 	const choices = $derived(cutoffChoices(draft.items));
 	const problem = $derived(draftProblem(draft));
 	const cutoffLabel = $derived.by(() => {
@@ -91,6 +106,7 @@
 				minFormatScore,
 				cutoffFormatScore,
 				minUpgradeFormatScore,
+				language,
 				protocolPreference,
 				formatScores
 			} = draft;
@@ -104,6 +120,7 @@
 				minFormatScore,
 				cutoffFormatScore,
 				minUpgradeFormatScore,
+				language,
 				protocolPreference,
 				formatScores: formatScorePayload(formatScores)
 			};
@@ -192,6 +209,31 @@
 				</p>
 			</div>
 			<div class="grid gap-2">
+				<Label for="profile-language">Language</Label>
+				<Select.Root type="single" value={languageChoice} onValueChange={setLanguageChoice}>
+					<Select.Trigger id="profile-language" class="w-full">
+						{languageChoiceLabel}
+					</Select.Trigger>
+					<Select.Content>
+						<Select.Item value="any" label="Any language" />
+						<Select.Item value="original" label="Original language" />
+						<Select.Item value="code" label="Specific language" />
+					</Select.Content>
+				</Select.Root>
+				{#if languageChoice === 'code'}
+					<Input
+						aria-label="Language code"
+						placeholder="en"
+						maxlength={3}
+						bind:value={draft.language}
+					/>
+				{/if}
+				<p class="text-xs text-muted-foreground">
+					Releases in other languages are rejected. A release with no language tag counts as the
+					original language.
+				</p>
+			</div>
+			<div class="grid gap-2">
 				<Label for="profile-cutoff">Cutoff</Label>
 				<Select.Root
 					type="single"
@@ -210,7 +252,8 @@
 			<fieldset class="grid gap-2">
 				<legend class="mb-1 text-sm font-medium">Qualities, lowest first</legend>
 				<p class="text-xs text-muted-foreground">
-					Drag a handle, or focus it and press the up and down arrow keys, to reorder.
+					Drag a handle, or focus it and press the up and down arrow keys, to reorder. Select
+					qualities to group them as equal, and rename or split a group in its row.
 				</p>
 				<ProfileItems items={draft.items} cutoff={draft.cutoff} onchange={setItems} />
 			</fieldset>

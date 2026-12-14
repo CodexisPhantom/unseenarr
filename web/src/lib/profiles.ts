@@ -51,6 +51,9 @@ const webGroups = [
 
 const BLURAY_1080P = 7;
 
+/** Group ids start here, as in Radarr, so a cutoff id names a quality or a group. */
+export const GROUP_ID_MIN = 1000;
+
 /** The id a cutoff uses for an item: the quality id or the group id. */
 export function itemId(item: ProfileItem): number {
 	return item.type === 'quality' ? item.qualityId : item.id;
@@ -131,6 +134,93 @@ export function resolveCutoff(items: readonly ProfileItem[], cutoff: number | nu
 	return choices.length ? itemId(choices[choices.length - 1]) : null;
 }
 
+/** The first group id from [`GROUP_ID_MIN`] that no item in `items` uses. */
+export function nextGroupId(items: readonly ProfileItem[]): number {
+	const used = new Set(items.filter((item) => item.type === 'group').map((item) => item.id));
+	let id = GROUP_ID_MIN;
+	while (used.has(id)) id += 1;
+	return id;
+}
+
+/**
+ * `items` with the standalone qualities in `qualityIds` grouped under `name`,
+ * at the place of the first of them. Returns null when the group cannot be
+ * formed: fewer than two qualities, a quality that is not a standalone item,
+ * qualities that disagree on `allowed`, or a blank or taken group name.
+ */
+export function groupQualities(
+	items: readonly ProfileItem[],
+	qualityIds: readonly number[],
+	name: string
+): ProfileItem[] | null {
+	const wanted = new Set(qualityIds);
+	if (wanted.size < 2) return null;
+	const trimmed = name.trim();
+	if (!trimmed) return null;
+	if (
+		items.some(
+			(item) => item.type === 'group' && item.name.trim().toLowerCase() === trimmed.toLowerCase()
+		)
+	)
+		return null;
+	const chosen = items.filter(
+		(item): item is Extract<ProfileItem, { type: 'quality' }> =>
+			item.type === 'quality' && wanted.has(item.qualityId)
+	);
+	if (chosen.length !== wanted.size) return null;
+	const allowed = chosen[0].allowed;
+	if (!chosen.every((item) => item.allowed === allowed)) return null;
+	const group: ProfileItem = {
+		type: 'group',
+		id: nextGroupId(items),
+		name: trimmed,
+		qualityIds: chosen.map((item) => item.qualityId),
+		allowed
+	};
+	let placed = false;
+	return items.flatMap((item) => {
+		if (item.type === 'quality' && wanted.has(item.qualityId)) {
+			if (placed) return [];
+			placed = true;
+			return [group];
+		}
+		return [item];
+	});
+}
+
+/** `items` with the group at `index` split back into its qualities, each keeping the group's `allowed`. */
+export function ungroupItem(items: readonly ProfileItem[], index: number): ProfileItem[] {
+	const target = items[index];
+	if (!target || target.type !== 'group') return [...items];
+	return items.flatMap((item, i) =>
+		i === index
+			? target.qualityIds.map((qualityId): ProfileItem => ({
+					type: 'quality',
+					qualityId,
+					allowed: target.allowed
+				}))
+			: [item]
+	);
+}
+
+/** `items` with the name of the group at `index` replaced. A quality item keeps its name. */
+export function renameGroup(
+	items: readonly ProfileItem[],
+	index: number,
+	name: string
+): ProfileItem[] {
+	return items.map((item, i) =>
+		i === index && item.type === 'group' ? { ...item, name } : item
+	);
+}
+
+/** The wording for a profile language in a table cell. */
+export function languageLabel(language: string): string {
+	if (language === 'any') return 'Any language';
+	if (language === 'original') return 'Original language';
+	return language;
+}
+
 export interface Draft {
 	name: string;
 	/** `movie` or `show`. Fixed once the profile exists. */
@@ -141,6 +231,8 @@ export interface Draft {
 	minFormatScore: number;
 	cutoffFormatScore: number;
 	minUpgradeFormatScore: number;
+	/** `any`, `original` or one language code such as `en`. */
+	language: string;
 	/** Protocol preference, or `null` to inherit the global setting. */
 	protocolPreference: string | null;
 	formatScores: ProfileFormatScore[];
@@ -157,6 +249,35 @@ export const protocolPreferences: readonly (readonly [string, string])[] = [
 
 const tvQualityIdSet = new Set(tvQualityIds);
 
+/**
+ * The first structural problem with `items`, as the server words it, or an
+ * empty string: every quality once, group ids unique from 1000, group names
+ * unique and not blank, and at least two qualities per group.
+ */
+function itemsProblem(items: readonly ProfileItem[]): string {
+	const seenQualities = new Set<number>();
+	const seenGroupIds = new Set<number>();
+	const seenGroupNames = new Set<string>();
+	for (const item of items) {
+		const ids = item.type === 'group' ? item.qualityIds : [item.qualityId];
+		if (item.type === 'group') {
+			if (item.id < GROUP_ID_MIN || seenGroupIds.has(item.id))
+				return 'Group ids must be unique and 1000 or more.';
+			seenGroupIds.add(item.id);
+			const name = item.name.trim().toLowerCase();
+			if (!name || seenGroupNames.has(name)) return 'Group names must be unique and not empty.';
+			seenGroupNames.add(name);
+			if (item.qualityIds.length < 2) return `Group ${item.name.trim()} needs at least two qualities.`;
+		}
+		for (const id of ids) {
+			if (!qualityNames.has(id)) return `Unknown quality ${id}.`;
+			if (seenQualities.has(id)) return `Quality ${qualityName(id)} appears twice.`;
+			seenQualities.add(id);
+		}
+	}
+	return '';
+}
+
 /** The first rule the draft breaks, as the server words it, or an empty string. */
 export function draftProblem(draft: Draft): string {
 	if (draft.mediaKind !== 'movie' && draft.mediaKind !== 'show')
@@ -170,7 +291,15 @@ export function draftProblem(draft: Draft): string {
 		if (movieOnly) return 'A show profile may allow only TV qualities.';
 	}
 	if (!draft.name.trim()) return 'The name must not be empty.';
+	if (
+		draft.language !== 'any' &&
+		draft.language !== 'original' &&
+		!/^[a-z]{2,3}$/.test(draft.language)
+	)
+		return 'Language must be `any`, `original` or a language code such as `en`.';
 	if (!draft.items.some((item) => item.allowed)) return 'Allow at least one quality.';
+	const groupProblem = itemsProblem(draft.items);
+	if (groupProblem) return groupProblem;
 	if (draft.cutoff === null) return 'Choose a cutoff.';
 	if (!Number.isInteger(draft.minFormatScore)) return 'Minimum format score must be a whole number.';
 	if (!Number.isInteger(draft.cutoffFormatScore))
@@ -197,6 +326,7 @@ export function draftOf(
 			minFormatScore: 0,
 			cutoffFormatScore: 0,
 			minUpgradeFormatScore: 1,
+			language: 'any',
 			protocolPreference: null,
 			formatScores: availableFormats.map((entry) => ({
 				customFormatId: entry.customFormatId,
@@ -214,6 +344,7 @@ export function draftOf(
 		minFormatScore: profile.minFormatScore ?? 0,
 		cutoffFormatScore: profile.cutoffFormatScore ?? 0,
 		minUpgradeFormatScore: profile.minUpgradeFormatScore ?? 1,
+		language: profile.language ?? 'any',
 		protocolPreference: profile.protocolPreference ?? null,
 		formatScores: (profile.formatScores ?? []).map((entry) => ({ ...entry }))
 	};
