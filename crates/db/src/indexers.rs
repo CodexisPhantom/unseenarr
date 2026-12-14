@@ -9,7 +9,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait,
-    QueryFilter, QueryOrder, Set, SqlErr, TransactionTrait,
+    QueryFilter, QueryOrder, Set, SqlErr, TransactionTrait, sea_query::Expr,
 };
 
 use crate::entities::{indexer_tags, indexers};
@@ -36,8 +36,9 @@ pub struct Values {
     pub priority: i32,
     pub use_proxy: bool,
     pub enabled: bool,
-    /// Floor, in seconds, under every back-off wait for this indexer
-    /// (issue #336). The API validates the range; imports pass 0.
+    /// Minimum seconds between requests to this indexer, and floor under
+    /// every back-off wait (issue #336). The API validates the range;
+    /// imports pass 0.
     pub minimum_delay_seconds: i32,
     pub tags: Vec<i32>,
 }
@@ -259,8 +260,9 @@ fn checked_minimum_delay(seconds: i32) -> i32 {
 /// failure (issue #336, docs/08-integrations.md): the wait the indexer
 /// asked for (`Retry-After`), when it gave one, else an exponential wait
 /// from [`BACKOFF_BASE_SECONDS`] doubling per consecutive failure. The
-/// indexer's own `minimum_delay_seconds` floors the wait either way, and
-/// no wait is longer than [`MAX_BACKOFF_SECONDS`].
+/// indexer's own `minimum_delay_seconds` (its spacing between requests)
+/// floors the wait either way, and no wait is longer than
+/// [`MAX_BACKOFF_SECONDS`].
 pub fn backoff_wait(
     consecutive_failures: i32,
     retry_after: Option<Duration>,
@@ -305,36 +307,92 @@ pub async fn record_failure(
     retry_after: Option<Duration>,
     now: DateTime<Utc>,
 ) -> Result<Option<Indexer>, DbErr> {
-    let Some(row) = find(db, id).await? else {
-        return Ok(None);
-    };
-    let failures = row.model.consecutive_failures.saturating_add(1).max(1);
-    let wait = backoff_wait(failures, retry_after, row.model.minimum_delay_seconds);
-    let until = now + TimeDelta::from_std(wait).unwrap_or_default();
-    let mut active: indexers::ActiveModel = row.model.into();
-    active.consecutive_failures = Set(failures);
-    active.backoff_until = Set(Some(format_timestamp(until)));
-    active.update(db).await?;
-    find(db, id).await
+    loop {
+        let Some(model) = indexers::Entity::find_by_id(id).one(db).await? else {
+            return Ok(None);
+        };
+        let failures = model.consecutive_failures.saturating_add(1).max(1);
+        let wait = backoff_wait(failures, retry_after, model.minimum_delay_seconds);
+        let until = now + TimeDelta::from_std(wait).unwrap_or_default();
+        let changed = indexers::Entity::update_many()
+            .col_expr(indexers::Column::ConsecutiveFailures, Expr::value(failures))
+            .col_expr(
+                indexers::Column::BackoffUntil,
+                Expr::value(Some(format_timestamp(until))),
+            )
+            .filter(indexers::Column::Id.eq(id))
+            .filter(indexers::Column::ConsecutiveFailures.eq(model.consecutive_failures))
+            .filter(indexers::Column::MinimumDelaySeconds.eq(model.minimum_delay_seconds))
+            .filter(indexers::Column::Url.eq(model.url.clone()))
+            .filter(indexers::Column::Kind.eq(model.kind.clone()))
+            .filter(indexers::Column::ApiKey.eq(model.api_key.clone()))
+            .exec(db)
+            .await?;
+        if changed.rows_affected > 0 {
+            return find(db, id).await;
+        }
+
+        // A concurrent failure/success changed the counter; retry from the
+        // current value so failures are not lost. An identity edit clears
+        // the old endpoint's back-off, so an in-flight failure from it must
+        // not poison the new endpoint.
+        let Some(current) = indexers::Entity::find_by_id(id).one(db).await? else {
+            return Ok(None);
+        };
+        if current.url != model.url
+            || current.kind != model.kind
+            || current.api_key != model.api_key
+        {
+            return Ok(None);
+        }
+    }
 }
 
 /// Clears the failure count and back-off after a success. A row that is
 /// already clean is left untouched, so healthy indexers are not rewritten
-/// on every search.
+/// on every search. The conditional update is retried if a concurrent
+/// failure changed the state in the meantime.
 pub async fn record_success(db: &DatabaseConnection, id: i32) -> Result<Indexer, DbErr> {
-    let row = find(db, id)
-        .await?
-        .ok_or(DbErr::Custom("indexer not found".into()))?;
-    if row.model.consecutive_failures == 0 && row.model.backoff_until.is_none() {
-        return Ok(row);
+    loop {
+        let Some(model) = indexers::Entity::find_by_id(id).one(db).await? else {
+            return Err(DbErr::Custom("indexer not found".into()));
+        };
+        if model.consecutive_failures == 0 && model.backoff_until.is_none() {
+            return find(db, id)
+                .await?
+                .ok_or(DbErr::Custom("indexer not found".into()));
+        }
+        let mut update = indexers::Entity::update_many()
+            .col_expr(indexers::Column::ConsecutiveFailures, Expr::value(0))
+            .col_expr(indexers::Column::BackoffUntil, Expr::value(None::<String>))
+            .filter(indexers::Column::Id.eq(id))
+            .filter(indexers::Column::ConsecutiveFailures.eq(model.consecutive_failures))
+            .filter(indexers::Column::Url.eq(model.url.clone()))
+            .filter(indexers::Column::Kind.eq(model.kind.clone()))
+            .filter(indexers::Column::ApiKey.eq(model.api_key.clone()));
+        update = match &model.backoff_until {
+            Some(until) => update.filter(indexers::Column::BackoffUntil.eq(until.clone())),
+            None => update.filter(indexers::Column::BackoffUntil.is_null()),
+        };
+        let changed = update.exec(db).await?;
+        if changed.rows_affected > 0 {
+            return find(db, id)
+                .await?
+                .ok_or(DbErr::Custom("indexer not found".into()));
+        }
+
+        let Some(current) = indexers::Entity::find_by_id(id).one(db).await? else {
+            return Err(DbErr::Custom("indexer not found".into()));
+        };
+        if current.url != model.url
+            || current.kind != model.kind
+            || current.api_key != model.api_key
+        {
+            return find(db, id)
+                .await?
+                .ok_or(DbErr::Custom("indexer not found".into()));
+        }
     }
-    let mut active: indexers::ActiveModel = row.model.into();
-    active.consecutive_failures = Set(0);
-    active.backoff_until = Set(None);
-    active.update(db).await?;
-    find(db, id)
-        .await?
-        .ok_or(DbErr::Custom("indexer not found".into()))
 }
 
 #[cfg(test)]
@@ -523,6 +581,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_failures_all_increment_the_counter() {
+        let (db, _dir) = temp_db().await;
+        let created = create(&db, values("Concurrent")).await.unwrap();
+        let id = created.model.id;
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let db = db.clone();
+            tasks.spawn(async move { record_failure(&db, id, None, at(1_700_000_000)).await });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.expect("failure task").expect("failure update");
+        }
+
+        let stored = find(&db, id).await.unwrap().unwrap();
+        assert_eq!(stored.model.consecutive_failures, 8);
+        assert_eq!(
+            backed_off_until(&stored.model, at(1_700_000_000)).unwrap(),
+            at(1_700_000_000) + TimeDelta::seconds(7_680)
+        );
+    }
+
+    #[tokio::test]
     async fn failures_back_off_until_the_wait_passes_and_success_resets() {
         let (db, _dir) = temp_db().await;
         let mut guarded = values("Guarded");
@@ -569,6 +649,21 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn success_clears_failures_even_with_no_backoff_timestamp() {
+        let (db, _dir) = temp_db().await;
+        let created = create(&db, values("Unstamped")).await.unwrap();
+        let id = created.model.id;
+        let mut active: indexers::ActiveModel = created.model.into();
+        active.consecutive_failures = Set(2);
+        active.backoff_until = Set(None);
+        active.update(&db).await.unwrap();
+
+        let cleared = record_success(&db, id).await.unwrap();
+        assert_eq!(cleared.model.consecutive_failures, 0);
+        assert_eq!(cleared.model.backoff_until, None);
     }
 
     #[tokio::test]

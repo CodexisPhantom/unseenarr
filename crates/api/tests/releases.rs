@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use api::{AppState, router};
 use axum::Router;
@@ -2457,4 +2457,67 @@ async fn the_minimum_delay_floors_a_short_retry_after() {
         until <= Utc::now() + chrono::Duration::seconds(3601),
         "{until}"
     );
+}
+
+#[tokio::test]
+async fn a_configured_minimum_delay_spaces_the_caps_and_search_calls() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+
+    let server = MockServer::start().await;
+    mount_torznab(&server, "spaced-key", torznab_feed(&[])).await;
+    fx.add_indexer(json!({
+        "name": "Spaced",
+        "url": server.uri(),
+        "apiKey": "spaced-key",
+        "minimumDelaySeconds": 1,
+    }))
+    .await;
+
+    let started = Instant::now();
+    let reply = search_movies(&fx, movie_id).await;
+    assert_eq!(reply["indexerErrors"], json!([]), "{reply}");
+    // The caps call is followed by the movie search on the same indexer, so
+    // the configured one-second minimum delay holds the second call back.
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn a_5xx_indexer_is_backed_off() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let indexer_id = fx
+        .add_indexer(json!({
+            "name": "Broken",
+            "url": server.uri(),
+            "apiKey": "broken-key",
+        }))
+        .await;
+
+    let reply = search_movies(&fx, movie_id).await;
+    assert_eq!(reply["releases"], json!([]));
+    let errors = reply["indexerErrors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{reply}");
+    assert_eq!(errors[0]["indexerId"], indexer_id);
+    assert_eq!(errors[0]["consecutiveFailures"], 1);
+    assert!(
+        !errors[0]["backoffUntil"].as_str().unwrap().is_empty(),
+        "{reply}"
+    );
+    server.verify().await;
 }

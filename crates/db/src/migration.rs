@@ -2148,8 +2148,8 @@ impl MigrationName for M0039IndexerBackoff {
 /// Per-indexer back-off after retryable failures (issue #336,
 /// docs/08-integrations.md): the consecutive failure count, the instant
 /// until which search and RSS skip the indexer, and a configurable
-/// minimum delay that floors every back-off wait. Existing indexers start
-/// usable at once, with no floor.
+/// minimum delay between requests (which also floors every back-off
+/// wait). Existing indexers start usable at once, with no delay.
 const M0039_UP: &str = r#"
 ALTER TABLE indexers ADD COLUMN consecutive_failures integer NOT NULL DEFAULT 0;
 ALTER TABLE indexers ADD COLUMN backoff_until text;

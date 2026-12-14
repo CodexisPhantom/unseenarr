@@ -1,4 +1,5 @@
-//! Per-indexer back-off (issue #336, docs/08-integrations.md).
+//! Per-indexer back-off and minimum delay (issue #336,
+//! docs/08-integrations.md).
 //!
 //! A retryable failure (rate limiting, a 5xx answer, or no answer) records
 //! consecutive failures and a `backoff_until` in the database. While that
@@ -7,15 +8,48 @@
 //! a success resets the state. Configuration failures (a refused API key,
 //! an unwritable stored key, a bad URL) never count: they are fixed by
 //! editing the indexer, and editing its URL, kind or key clears any
-//! back-off (see `db::indexers::update`).
+//! back-off (see `db::indexers::update`). A configured minimum delay spaces
+//! every request to the indexer, and floors the wait after a failure.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use unseenarr_core::http::RequestPacer;
 use unseenarr_core::newznab::NewznabError;
 use unseenarr_core::torznab::TorznabError;
 
 use crate::AppState;
+
+/// The minimum delay between requests to one indexer (issue #336,
+/// docs/08-integrations.md), one pacer per indexer id for the lifetime of
+/// the server. Search, missing search, RSS sync and the test endpoint all
+/// share it, so spacing holds across concurrent tasks.
+#[derive(Clone, Default)]
+pub(crate) struct IndexerPacers {
+    pacers: Arc<Mutex<HashMap<i32, RequestPacer>>>,
+}
+
+impl IndexerPacers {
+    fn pacer(&self, indexer_id: i32) -> RequestPacer {
+        let mut pacers = self
+            .pacers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        pacers.entry(indexer_id).or_default().clone()
+    }
+}
+
+/// The spacing to apply before the next request to `indexer_id`.
+pub(crate) fn pace(
+    state: &AppState,
+    indexer_id: i32,
+    minimum_delay_seconds: i32,
+) -> (Duration, RequestPacer) {
+    let delay = Duration::from_secs(u64::try_from(minimum_delay_seconds.max(0)).unwrap_or(0));
+    (delay, state.indexer_pacers.pacer(indexer_id))
+}
 
 /// One indexer failure, classified for back-off.
 ///
@@ -46,7 +80,14 @@ impl IndexerFailure {
         let (retry_after, retryable) = match error {
             TorznabError::RateLimited { retry_after } => (*retry_after, true),
             TorznabError::Unavailable(_) => (None, true),
-            TorznabError::Indexer { code, .. } => (None, *code >= 500),
+            TorznabError::Indexer {
+                code, retry_after, ..
+            } => (*retry_after, *code >= 500),
+            TorznabError::HttpStatus {
+                status,
+                retry_after,
+                ..
+            } => (*retry_after, *status >= 500),
             TorznabError::Url(_) | TorznabError::ApiKey | TorznabError::Unsupported(_) => {
                 (None, false)
             }
@@ -62,7 +103,14 @@ impl IndexerFailure {
         let (retry_after, retryable) = match error {
             NewznabError::RateLimited { retry_after } => (*retry_after, true),
             NewznabError::Unavailable(_) => (None, true),
-            NewznabError::Indexer { code, .. } => (None, *code >= 500),
+            NewznabError::Indexer {
+                code, retry_after, ..
+            } => (*retry_after, *code >= 500),
+            NewznabError::HttpStatus {
+                status,
+                retry_after,
+                ..
+            } => (*retry_after, *status >= 500),
             NewznabError::Url(_) | NewznabError::ApiKey | NewznabError::Unsupported(_) => {
                 (None, false)
             }
@@ -184,6 +232,7 @@ mod tests {
             IndexerFailure::from_torznab(&TorznabError::Indexer {
                 code: 503,
                 description: "busy".into(),
+                retry_after: None,
             })
             .retryable
         );
@@ -208,9 +257,32 @@ mod tests {
             !IndexerFailure::from_torznab(&TorznabError::Indexer {
                 code: 203,
                 description: "no such function".into(),
+                retry_after: None,
             })
             .retryable
         );
+        let not_found = TorznabError::HttpStatus {
+            status: 404,
+            description: "not found".into(),
+            retry_after: Some(Duration::from_secs(30)),
+        };
+        assert!(!IndexerFailure::from_torznab(&not_found).retryable);
+        let down = TorznabError::HttpStatus {
+            status: 503,
+            description: "busy".into(),
+            retry_after: Some(Duration::from_secs(30)),
+        };
+        let failure = IndexerFailure::from_torznab(&down);
+        assert!(failure.retryable);
+        assert_eq!(failure.retry_after, Some(Duration::from_secs(30)));
+        let server_error = NewznabError::HttpStatus {
+            status: 503,
+            description: "busy".into(),
+            retry_after: Some(Duration::from_secs(30)),
+        };
+        let failure = IndexerFailure::from_newznab(&server_error);
+        assert!(failure.retryable);
+        assert_eq!(failure.retry_after, Some(Duration::from_secs(30)));
     }
 
     #[test]

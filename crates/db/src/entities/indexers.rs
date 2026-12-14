@@ -33,9 +33,8 @@ pub struct Model {
     /// ISO 8601 timestamp until which the indexer is backed off, or null
     /// when it may be used at once.
     pub backoff_until: Option<String>,
-    /// Minimum seconds to wait after a failure before using this indexer
-    /// again: a floor under every back-off wait (issue #336). Zero applies
-    /// no floor beyond the computed wait.
+    /// Minimum seconds between requests to this indexer, and a floor under
+    /// every back-off wait (issue #336). Zero adds no spacing or extra floor.
     pub minimum_delay_seconds: i32,
 }
 

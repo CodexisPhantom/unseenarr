@@ -33,7 +33,9 @@ use crate::AppState;
 use crate::access::{Require, SearchRun, ensure_root_folder_access};
 use crate::auth::hex;
 use crate::error::Problem;
-use crate::indexer_backoff::{IndexerFailure, record_failure, record_success, skipped_message};
+use crate::indexer_backoff::{
+    IndexerFailure, pace, record_failure, record_success, skipped_message,
+};
 use crate::proxy::indexer_client;
 
 /// Supported indexer kinds.
@@ -617,6 +619,7 @@ pub(crate) async fn search_movie_profile(
         let indexer_name = model.name;
         let indexer_url = model.url;
         let indexer_priority = model.priority;
+        let (min_delay, pacer) = pace(&state, indexer_id, model.minimum_delay_seconds);
         let indexer_tags = indexer.tags;
         let tmdb_id = Some(movie.model.tmdb_id);
         let imdb_id = movie.model.imdb_id.clone();
@@ -633,7 +636,8 @@ pub(crate) async fn search_movie_profile(
                         year,
                         categories,
                     };
-                    let client = NewznabClient::new(http, &indexer_url, api_key.expose());
+                    let client = NewznabClient::new(http, &indexer_url, api_key.expose())
+                        .with_min_delay(min_delay, pacer.clone());
                     async {
                         let caps = client.caps().await?;
                         let retention_days = caps.retention_days;
@@ -657,7 +661,8 @@ pub(crate) async fn search_movie_profile(
                         year,
                         categories,
                     };
-                    let client = TorznabClient::new(http, &indexer_url, api_key.expose());
+                    let client = TorznabClient::new(http, &indexer_url, api_key.expose())
+                        .with_min_delay(min_delay, pacer);
                     async {
                         let caps = client.caps().await?;
                         client.search_movie(&caps, &query).await

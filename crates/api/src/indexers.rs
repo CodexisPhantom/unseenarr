@@ -17,7 +17,7 @@ use crate::AppState;
 use crate::access::{IndexersManage, IndexersRead, Require};
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
 use crate::error::Problem;
-use crate::indexer_backoff::{IndexerFailure, record_failure, record_success};
+use crate::indexer_backoff::{IndexerFailure, pace, record_failure, record_success};
 use crate::proxy::indexer_client;
 
 /// Supported indexer protocols.
@@ -46,8 +46,8 @@ pub struct Indexer {
     priority: i32,
     /// Send the traffic through the configured proxy.
     use_proxy: bool,
-    /// Minimum seconds to wait after a failure before this indexer is
-    /// used again; a floor under every back-off wait (issue #336).
+    /// Minimum seconds between requests to this indexer, and a floor under
+    /// every back-off wait (issue #336).
     minimum_delay_seconds: i32,
     /// Consecutive retryable failures since the last success.
     consecutive_failures: i32,
@@ -90,8 +90,8 @@ pub struct NewIndexer {
     priority: i32,
     #[serde(default = "default_true")]
     use_proxy: bool,
-    /// Floor, in seconds, under every back-off wait. Defaults to 0 (no
-    /// floor beyond the computed wait).
+    /// Minimum seconds between requests to this indexer (and a floor under
+    /// every back-off wait). Defaults to 0 (no spacing or extra floor).
     #[serde(default)]
     minimum_delay_seconds: i32,
     #[serde(default = "default_true")]
@@ -433,6 +433,7 @@ fn test_error(error: TorznabError) -> Problem {
         ),
         TorznabError::Url(_)
         | TorznabError::Indexer { .. }
+        | TorznabError::HttpStatus { .. }
         | TorznabError::Unsupported(_)
         | TorznabError::Unavailable(_) => ("indexer_unavailable", "The indexer is not available"),
     };
@@ -451,6 +452,7 @@ fn newznab_test_error(error: NewznabError) -> Problem {
         ),
         NewznabError::Url(_)
         | NewznabError::Indexer { .. }
+        | NewznabError::HttpStatus { .. }
         | NewznabError::Unsupported(_)
         | NewznabError::Unavailable(_) => ("indexer_unavailable", "The indexer is not available"),
     };
@@ -489,9 +491,11 @@ pub async fn test_indexer(
     })?;
     let http = indexer_client(&state, model.use_proxy).await?;
     let indexer_id = model.id;
+    let (min_delay, pacer) = pace(&state, indexer_id, model.minimum_delay_seconds);
     let result = match model.kind.as_str() {
         NEWZNAB => {
             let caps = match NewznabClient::new(http, &model.url, key.expose())
+                .with_min_delay(min_delay, pacer.clone())
                 .test()
                 .await
             {
@@ -521,6 +525,7 @@ pub async fn test_indexer(
         }
         _ => {
             let caps = match TorznabClient::new(http, &model.url, key.expose())
+                .with_min_delay(min_delay, pacer)
                 .test()
                 .await
             {

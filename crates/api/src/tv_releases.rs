@@ -35,7 +35,9 @@ use crate::AppState;
 use crate::access::{Require, SearchRun, ensure_root_folder_access};
 use crate::auth::hex;
 use crate::error::Problem;
-use crate::indexer_backoff::{IndexerFailure, record_failure, record_success, skipped_message};
+use crate::indexer_backoff::{
+    IndexerFailure, pace, record_failure, record_success, skipped_message,
+};
 use crate::proxy::indexer_client;
 use crate::releases::{
     IndexerSearchError, ReleaseRejection, ReleaseScore, scored_formats_for_profile,
@@ -521,6 +523,7 @@ pub(crate) async fn search_tv(
         let indexer_name = model.name.clone();
         let indexer_url = model.url.clone();
         let indexer_priority = model.priority;
+        let (min_delay, pacer) = pace(&state, indexer_id, model.minimum_delay_seconds);
         let indexer_tags = indexer.tags.clone();
         let query = TvQuery {
             tvdb_id: show.tvdb_id,
@@ -532,7 +535,8 @@ pub(crate) async fn search_tv(
             categories,
         };
         join_set.spawn(async move {
-            let client = TorznabClient::new(http, &indexer_url, api_key.expose());
+            let client = TorznabClient::new(http, &indexer_url, api_key.expose())
+                .with_min_delay(min_delay, pacer);
             let result = async {
                 let caps = client.caps().await?;
                 client.search_tv(&caps, &query).await

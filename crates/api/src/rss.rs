@@ -21,7 +21,9 @@ use unseenarr_core::torznab::{Release as TorznabRelease, TorznabClient};
 
 use crate::AppState;
 use crate::grab::send_to_client;
-use crate::indexer_backoff::{IndexerFailure, record_failure, record_success, skipped_message};
+use crate::indexer_backoff::{
+    IndexerFailure, pace, record_failure, record_success, skipped_message,
+};
 use crate::proxy::indexer_client;
 use crate::releases::scoring_input;
 use crate::tv_releases::{existing_episode_files, tv_episode_refs, tv_scoring_input};
@@ -257,9 +259,11 @@ async fn fetch_feed(
         .map_err(|problem| {
             IndexerFailure::not_retryable(problem.detail.unwrap_or(problem.title))
         })?;
+    let (min_delay, pacer) = pace(state, model.id, model.minimum_delay_seconds);
     match kind {
         NEWZNAB => {
-            let client = NewznabClient::new(http, &model.url, api_key.expose());
+            let client = NewznabClient::new(http, &model.url, api_key.expose())
+                .with_min_delay(min_delay, pacer.clone());
             let caps = client
                 .caps()
                 .await
@@ -277,7 +281,8 @@ async fn fetch_feed(
                 })
         }
         _ => {
-            let client = TorznabClient::new(http, &model.url, api_key.expose());
+            let client = TorznabClient::new(http, &model.url, api_key.expose())
+                .with_min_delay(min_delay, pacer);
             let caps = client
                 .caps()
                 .await
