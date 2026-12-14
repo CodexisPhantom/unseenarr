@@ -172,12 +172,12 @@ for new movies of a monitored collection is M5.
 Library-scoped callers (ADR 0012): the list omits a collection the caller
 has no visible movie in and whose default root folder is outside the
 caller's libraries, and the detail answers 404 for it. Counts cover
-visible movies only, and a default root folder outside the caller's
-libraries hides both defaults (`rootFolderId` and `qualityProfileId`)
-in the list, the detail and the `PATCH` response. The detail's
-`missing` list is computed against every movie in the library, in any
-library: a movie held in a library the caller cannot see is neither
-listed nor reported missing.
+visible movies only, and a default root folder that is missing or
+outside the caller's libraries hides both defaults (`rootFolderId`
+and `qualityProfileId`) in the list, the detail and the `PATCH`
+response. The detail's `missing` list is computed against every movie
+in the library across all libraries: a movie held in a library the
+caller cannot see is neither listed nor reported missing.
 
 The scheduled refresh adds the missing released or announced movies of
 each monitored collection with its defaults, and nothing else changes:

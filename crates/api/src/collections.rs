@@ -129,19 +129,19 @@ async fn load(state: &AppState, id: i32) -> Result<collections::Model, Problem> 
         .ok_or_else(Problem::not_found)
 }
 
-/// Hides the collection defaults that point outside `allowed`: the root
-/// folder id and the quality profile paired with it. Returns whether the
-/// default root folder is visible to the caller.
+/// Hides the collection defaults unless the root folder is visible to the
+/// caller: the root folder id and the quality profile paired with it. A
+/// missing root folder also hides the leftover quality profile. Returns
+/// whether the default root folder is visible.
 fn hide_invisible_defaults(row: &mut collections::Model, allowed: &BTreeSet<i32>) -> bool {
-    let Some(root_folder_id) = row.root_folder_id else {
-        return false;
-    };
-    if allowed.contains(&root_folder_id) {
-        return true;
+    let visible = row
+        .root_folder_id
+        .is_some_and(|root_folder_id| allowed.contains(&root_folder_id));
+    if !visible {
+        row.root_folder_id = None;
+        row.quality_profile_id = None;
     }
-    row.root_folder_id = None;
-    row.quality_profile_id = None;
-    false
+    visible
 }
 
 async fn movie_count(state: &AppState, id: i32) -> Result<i64, Problem> {

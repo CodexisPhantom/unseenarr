@@ -518,6 +518,22 @@ async fn a_scoped_reader_does_not_see_other_libraries_movies_as_missing() {
     assert_eq!(patched["movieCount"], 1);
     assert_eq!(patched["rootFolderId"], Value::Null);
     assert_eq!(patched["qualityProfileId"], Value::Null);
+
+    // A deleted default root folder (null) also hides the leftover quality
+    // profile default from the scoped caller.
+    collections::ActiveModel {
+        id: Set(collection_id.as_i64().unwrap() as i32),
+        root_folder_id: Set(None),
+        quality_profile_id: Set(Some(lib.hd as i32)),
+        ..Default::default()
+    }
+    .update(&lib.app.state.db)
+    .await
+    .unwrap();
+    let (status, _, detail) = lib.app.send(Method::GET, &url, Some(&cookie), None).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["rootFolderId"], Value::Null);
+    assert_eq!(detail["qualityProfileId"], Value::Null);
 }
 
 #[tokio::test]
@@ -850,7 +866,7 @@ async fn refresh_adds_new_movies_of_a_monitored_collection() {
 }
 
 #[tokio::test]
-async fn refresh_of_a_monitored_collection_without_defaults_fails() {
+async fn refresh_of_a_monitored_collection_with_either_default_missing_fails() {
     let server = MockServer::start().await;
     tmdb_collection(&server).await;
     let lib = library(&server).await;
@@ -871,45 +887,55 @@ async fn refresh_of_a_monitored_collection_without_defaults_fails() {
         .await;
     assert_eq!(status, StatusCode::OK, "{patched}");
 
-    // Deleting the default root folder or profile sets the defaults null
-    // (docs/04-database.md); simulate that stored state directly.
-    collections::ActiveModel {
-        id: Set(collection_id),
-        root_folder_id: Set(None),
-        quality_profile_id: Set(None),
-        ..Default::default()
-    }
-    .update(&lib.app.state.db)
-    .await
-    .unwrap();
-
+    // Deleting either default sets that column null (docs/04-database.md);
+    // simulate each foreign-key result independently.
     let scheduler = Scheduler::new(lib.app.state.clone()).await.unwrap();
-    scheduler.trigger("metadata.refresh").await.unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let row = loop {
-        let row = db::tasks::find(&lib.app.state.db, "metadata.refresh")
-            .await
-            .unwrap()
-            .unwrap();
-        if row
-            .last_status
-            .as_deref()
-            .is_some_and(|status| status != "running")
-        {
-            break row;
+    for (root_folder_id, quality_profile_id, expected_error) in [
+        (
+            None,
+            Some(lib.hd as i32),
+            "monitored but has no root folder",
+        ),
+        (
+            Some(lib.root as i32),
+            None,
+            "monitored but has no quality profile",
+        ),
+    ] {
+        collections::ActiveModel {
+            id: Set(collection_id),
+            root_folder_id: Set(root_folder_id),
+            quality_profile_id: Set(quality_profile_id),
+            ..Default::default()
         }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for the refresh"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-    assert_eq!(row.last_status.as_deref(), Some("failed"), "{row:?}");
-    let error = row.last_error.unwrap_or_default();
-    assert!(
-        error.contains("monitored but has no root folder and quality profile"),
-        "{error}"
-    );
+        .update(&lib.app.state.db)
+        .await
+        .unwrap();
+
+        scheduler.trigger("metadata.refresh").await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let row = loop {
+            let row = db::tasks::find(&lib.app.state.db, "metadata.refresh")
+                .await
+                .unwrap()
+                .unwrap();
+            if row
+                .last_status
+                .as_deref()
+                .is_some_and(|status| status != "running")
+            {
+                break row;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for the refresh"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(row.last_status.as_deref(), Some("failed"), "{row:?}");
+        let error = row.last_error.unwrap_or_default();
+        assert!(error.contains(expected_error), "{error}");
+    }
 
     // Nothing was added for the collection without defaults.
     let (_, movies) = lib.app.owner(Method::GET, MOVIES, None).await;
@@ -993,6 +1019,69 @@ async fn refresh_does_not_readd_a_movie_deleted_with_an_import_exclusion() {
         .map(|movie| movie["tmdbId"].as_i64().unwrap())
         .collect();
     assert_eq!(tmdb_ids, [603], "{movies}");
+}
+
+#[tokio::test]
+async fn refresh_keeps_a_movie_that_left_the_tmdb_collection() {
+    let server = MockServer::start().await;
+    // The collection now lists only 603; 604 was added earlier and left it.
+    let mut collection: Value = serde_json::from_str(COLLECTION).unwrap();
+    let first_part = collection["parts"][0].clone();
+    collection["parts"] = json!([first_part]);
+    Mock::given(method("GET"))
+        .and(path("/3/collection/2344"))
+        .respond_with(json_body(&collection.to_string(), 200))
+        .mount(&server)
+        .await;
+    tmdb_movie(&server, 603, MOVIE.to_owned()).await;
+    tmdb_movie(
+        &server,
+        604,
+        movie_json(604, "The Matrix Reloaded", "2003-05-15", "Released"),
+    )
+    .await;
+    let lib = library(&server).await;
+    let movie = add_movie(&lib, 603).await;
+    let url = format!("{COLLECTIONS}/{}", movie["collectionId"]);
+    let (status, second) = lib
+        .app
+        .owner(
+            Method::POST,
+            MOVIES,
+            Some(json!({
+                "tmdbId": 604,
+                "rootFolderId": lib.root,
+                "qualityProfileIds": [lib.hd],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    let (status, patched) = lib
+        .app
+        .owner(
+            Method::PATCH,
+            &url,
+            Some(json!({
+                "monitored": true,
+                "rootFolderId": lib.root,
+                "qualityProfileId": lib.hd,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+
+    let scheduler = Scheduler::new(lib.app.state.clone()).await.unwrap();
+    scheduler.trigger("metadata.refresh").await.unwrap();
+    wait_for_task(&lib.app.state, "metadata.refresh").await;
+
+    let (_, movies) = lib.app.owner(Method::GET, MOVIES, None).await;
+    let tmdb_ids: Vec<i64> = movies
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|movie| movie["tmdbId"].as_i64().unwrap())
+        .collect();
+    assert_eq!(tmdb_ids, [603, 604], "{movies}");
 }
 
 #[tokio::test]
