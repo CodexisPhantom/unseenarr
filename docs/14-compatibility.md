@@ -131,6 +131,7 @@ V1 client: Seerr. Endpoint list taken from Seerr's source,
 | `POST /movie` | V1 | Seerr request | `library:add` |
 | `PUT /movie` | V1 | Seerr re-monitor | `library:edit` |
 | `PUT /movie/{id}` | V1 | Tools that use the upstream form | `library:edit` |
+| `PUT /movie/editor` | #354 | Bulk edit tools | `library:edit` |
 | `DELETE /movie/{id}` | V1 | Seerr remove | `library:delete` |
 | `POST /command` (`MoviesSearch`) | V1 | Seerr | `search:run` |
 | `POST /command` (`RefreshMonitoredDownloads`) | V1 | Seerr download tracker | `queue:read` |
@@ -277,6 +278,8 @@ Every call Seerr makes to Sonarr is in the table. Paths shared with Radarr
 | `GET /series/lookup?term=tmdb:{id}`, `?term=imdb:{id}` | M8 | Same providers as the native shows lookup | `library:read` |
 | `POST /series` | M8 | Seerr request | `library:add` |
 | `PUT /series` | M8 | Seerr, request for a series already in the library | `library:edit` |
+| `PUT /series/editor` | #354 | Bulk edit tools | `library:edit` |
+| `POST /seasonpass` | #354 | Bulk season monitoring tools | `library:edit` |
 | `DELETE /series/{id}?deleteFiles=true&addImportExclusion=false` | M8 | Seerr remove | `library:delete` |
 | `GET /episode?seriesId=` | M8 | Seerr, after a series update | `library:read` |
 | `PUT /episode/monitor` | M8 | Seerr, re-monitor requested seasons | `library:edit` |
@@ -570,6 +573,25 @@ are written with their M6 issues.
   payload and download kept no episode or series id reads both as 0.
 - `PUT /movie` and `PUT /movie/{id}` ignore `rootFolderPath` and the
   `moveFiles` flag: the root folder is set once at add time (V1 limitation).
+  The bulk editors below keep that rule.
+- `PUT /movie/editor` and `PUT /series/editor` (#354) apply one change to
+  many items in one transaction per request (docs/05-api.md, "Bulk
+  editing"). `qualityProfileId` sets the primary profile, attaching it
+  first when an item does not have it yet; an attach needs `library:add`
+  in the item's library. That differs from `PUT /movie`, which attaches
+  a new profile as non-primary for the Seerr second server flow. `tags`
+  follows `applyTags` (`add`, `remove` or `replace`; absent means
+  `replace`). `rootFolderPath`, `moveFiles`, `deleteFiles` and
+  `addImportExclusion` on the editor resource are accepted and ignored,
+  as are `language`, `seriesType`, `seasonFolder` and
+  `addImportListExclusion` on the series editor. The upstream bulk
+  deletes (`DELETE /movie/editor`, `DELETE /series/editor`) are not
+  implemented.
+- `POST /seasonpass` (#354) sets the monitored flag of each listed series
+  and of each listed season, cascading to episodes. `monitoringOptions`
+  is accepted and ignored: Unseenarr has no episode-level monitoring
+  rule to apply from it. Every listed season must exist on its series;
+  validation runs before any write.
 - A duplicate `POST /movie` (TMDB id already in the library) returns a `400`
   Radarr validation array (`MovieExistsValidator`), not a `409`.
 - Compat adds bypass the native request flow (ADR 0013): a key holding
