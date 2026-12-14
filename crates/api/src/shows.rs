@@ -104,6 +104,9 @@ pub struct Show {
     poster_path: Option<String>,
     root_folder_id: i32,
     folder_name: String,
+    /// Whether episode files sit in season folders. Off puts them in the
+    /// show folder itself.
+    season_folder: bool,
     monitored: bool,
     monitor_new_items: String,
     tags: Vec<i32>,
@@ -190,6 +193,7 @@ fn assemble(
                 poster_path: model.poster_path,
                 root_folder_id: model.root_folder_id,
                 folder_name: model.folder_name,
+                season_folder: model.season_folder,
                 monitored: model.monitored,
                 monitor_new_items: model.monitor_new_items,
                 tags: tags_by_show.remove(&model.id).unwrap_or_default(),
@@ -221,6 +225,9 @@ pub struct NewShow {
     #[serde(default)]
     tvdb_id: Option<i32>,
     root_folder_id: i32,
+    /// Episode files sit in season folders. Default `true`.
+    #[serde(default = "default_true")]
+    season_folder: bool,
     #[serde(default = "default_true")]
     monitored: bool,
     #[serde(default = "default_all")]
@@ -239,6 +246,7 @@ pub struct NewShow {
 #[serde(rename_all = "camelCase")]
 pub struct ShowPatch {
     monitored: Option<bool>,
+    season_folder: Option<bool>,
     monitor_new_items: Option<String>,
     /// Replaces the whole tag set.
     tags: Option<Vec<i32>>,
@@ -443,7 +451,8 @@ pub async fn get_show(
 /// Adds a show by TMDB id or TVDB id (at least one is required; when both
 /// are given the TMDB path is used). Both ids are stored when the provider
 /// that answered knows them. Unseenarr fetches the metadata and names the
-/// show folder `{Show Title} ({Year})`.
+/// show folder with the show folder naming template (the Sonarr default
+/// `{Series Title}`).
 #[utoipa::path(
     post,
     path = "/api/v1/shows",
@@ -546,7 +555,14 @@ pub async fn create_show(
         }
         Err(error) => return Err(show_error(error)),
     };
-    let folder_name = unseenarr_core::naming::movie_folder_name(&metadata.title, metadata.year);
+    let series_facts = unseenarr_core::naming::SeriesFacts {
+        title: metadata.title.clone(),
+        imdb_id: metadata.imdb_id.clone(),
+        tvdb_id: metadata.tvdb_id.unwrap_or(0),
+        tmdb_id: metadata.tmdb_id,
+        year: metadata.year,
+    };
+    let folder_name = crate::naming_settings::show_folder(&state, &series_facts).await?;
     let created = db::shows::create(
         &state.db,
         StoredNew {
@@ -554,6 +570,7 @@ pub async fn create_show(
             metadata_provider: metadata_provider.to_owned(),
             root_folder_id: root.id,
             folder_name,
+            season_folder: body.season_folder,
             monitored: body.monitored,
             monitor_new_items: body.monitor_new_items,
             monitor_option: body.monitor_option,
@@ -607,6 +624,7 @@ pub async fn update_show(
     )
     .await?;
     let before_monitored = before_stored.monitored;
+    let before_season_folder = before_stored.season_folder;
     let before_monitor_new_items = before_stored.monitor_new_items.clone();
     let before_tags = db::shows::tag_ids_of(&state.db, id).await.map_err(failed)?;
     let before_primary = db::shows::primary_profile(&state.db, id)
@@ -618,6 +636,7 @@ pub async fn update_show(
         id,
         Patch {
             monitored: body.monitored,
+            season_folder: body.season_folder,
             monitor_new_items: body.monitor_new_items,
             tags: body.tags,
             primary_profile_id: body.primary_profile_id,
@@ -632,6 +651,7 @@ pub async fn update_show(
         .map(|link| link.id);
     let changes = Changes::new()
         .field("monitored", before_monitored, updated.monitored)
+        .field("seasonFolder", before_season_folder, updated.season_folder)
         .field(
             "monitorNewItems",
             &before_monitor_new_items,
@@ -661,6 +681,7 @@ pub struct ShowBulkPatch {
     /// applied to every show or to none of them.
     ids: Vec<i32>,
     monitored: Option<bool>,
+    season_folder: Option<bool>,
     monitor_new_items: Option<String>,
     /// Replaces the whole tag set of every show. Cannot be combined with
     /// `addTags` or `removeTags`.
@@ -678,6 +699,16 @@ pub struct ShowBulkPatch {
     /// on every show that has that season. A repeated season number keeps
     /// its last flag.
     seasons: Option<Vec<BulkSeasonPatch>>,
+}
+
+/// The stored values of one bulk-edited show before the change, for the
+/// audit event.
+struct ShowBefore {
+    monitored: bool,
+    season_folder: bool,
+    monitor_new_items: String,
+    tags: Vec<i32>,
+    primary_profile_id: Option<i32>,
 }
 
 /// Changes the same fields of many shows at once, including the monitored
@@ -758,7 +789,7 @@ pub async fn bulk_update_shows(
         models.push(load(&state, id).await?);
     }
     let mut library_ids: Vec<i32> = Vec::with_capacity(models.len());
-    let mut before: Vec<(bool, String, Vec<i32>, Option<i32>)> = Vec::with_capacity(models.len());
+    let mut before: Vec<ShowBefore> = Vec::with_capacity(models.len());
     for show in &models {
         let library_id = ensure_root_folder_access(
             &state,
@@ -779,17 +810,18 @@ pub async fn bulk_update_shows(
                 return Err(Problem::not_found());
             }
         }
-        before.push((
-            show.monitored,
-            show.monitor_new_items.clone(),
-            db::shows::tag_ids_of(&state.db, show.id)
+        before.push(ShowBefore {
+            monitored: show.monitored,
+            season_folder: show.season_folder,
+            monitor_new_items: show.monitor_new_items.clone(),
+            tags: db::shows::tag_ids_of(&state.db, show.id)
                 .await
                 .map_err(failed)?,
-            db::shows::primary_profile(&state.db, show.id)
+            primary_profile_id: db::shows::primary_profile(&state.db, show.id)
                 .await
                 .map_err(failed)?
                 .map(|link| link.id),
-        ));
+        });
         library_ids.push(library_id);
     }
     let updated = db::shows::bulk_update(
@@ -797,6 +829,7 @@ pub async fn bulk_update_shows(
         &ids,
         &db::shows::BulkPatch {
             monitored: body.monitored,
+            season_folder: body.season_folder,
             monitor_new_items: body.monitor_new_items.clone(),
             tags: body.tags.clone(),
             add_tags,
@@ -809,7 +842,7 @@ pub async fn bulk_update_shows(
     .map_err(show_error)?;
     let actor = Actor::of(&state, &caller).await;
     for (index, show) in updated.iter().enumerate() {
-        let (before_monitored, before_new_items, before_tags, before_primary) = &before[index];
+        let before = &before[index];
         let after_tags = db::shows::tag_ids_of(&state.db, show.id)
             .await
             .map_err(failed)?;
@@ -818,11 +851,18 @@ pub async fn bulk_update_shows(
             .map_err(failed)?
             .map(|link| link.id);
         let mut changes = Changes::new()
-            .field("monitored", *before_monitored, show.monitored)
-            .field("monitorNewItems", before_new_items, &show.monitor_new_items)
-            .field("tags", before_tags, &after_tags);
+            .field("monitored", before.monitored, show.monitored)
+            .field(
+                "monitorNewItems",
+                &before.monitor_new_items,
+                &show.monitor_new_items,
+            )
+            .field("tags", &before.tags, &after_tags);
+        if body.season_folder.is_some() {
+            changes = changes.field("seasonFolder", before.season_folder, show.season_folder);
+        }
         if body.quality_profile_id.is_some() {
-            changes = changes.field("primaryProfileId", *before_primary, after_primary);
+            changes = changes.field("primaryProfileId", before.primary_profile_id, after_primary);
         }
         let mut data = changes.into_data();
         if !season_flags.is_empty() {

@@ -106,6 +106,15 @@ async fn direct_state() -> (AppState, TempDir) {
     (state, dir)
 }
 
+/// These pack tests assert the Sonarr default file names, so they turn
+/// episode renaming on: with it off (the default) an imported file keeps
+/// its original name.
+async fn enable_episode_renaming(state: &AppState) {
+    db::settings::set_bool(&state.db, "naming.rename_episodes", true)
+        .await
+        .unwrap();
+}
+
 /// A monitored show with season 1 holding three aired episodes.
 async fn seed_show(state: &AppState, root_path: &str) -> (i32, Vec<i32>) {
     let folder = root_folders::ActiveModel {
@@ -676,6 +685,7 @@ async fn rss_sync_grabs_an_episode_from_the_feed() {
 #[tokio::test]
 async fn a_season_pack_fixture_imports_every_episode_with_the_sonarr_names() {
     let (state, _dir) = direct_state().await;
+    enable_episode_renaming(&state).await;
     let library = tempfile::tempdir().unwrap();
     let downloads_dir = tempfile::tempdir().unwrap();
     let (show_id, episode_ids) = seed_show(&state, &library.path().to_string_lossy()).await;
@@ -865,6 +875,7 @@ async fn sab_pack_download(
 #[tokio::test]
 async fn a_sabnzbd_season_pack_moves_each_episode_out_of_the_pack_folder() {
     let (state, _dir) = direct_state().await;
+    enable_episode_renaming(&state).await;
     let library = tempfile::tempdir().unwrap();
     let downloads_dir = tempfile::tempdir().unwrap();
     let pack = downloads_dir.path().to_path_buf();
@@ -1051,5 +1062,49 @@ async fn a_sabnzbd_pack_rerun_with_an_invalid_source_path_fails() {
             .contains("not an episode video file"),
         "{:?}",
         stored.error
+    );
+}
+
+#[tokio::test]
+async fn with_rename_episodes_off_an_imported_episode_keeps_its_original_name() {
+    let (state, _dir) = direct_state().await;
+    let library = tempfile::tempdir().unwrap();
+    let downloads_dir = tempfile::tempdir().unwrap();
+    let (show_id, _episode_ids, _download_id) =
+        sab_pack_download(&state, &library, &downloads_dir, false).await;
+
+    // The default has renaming off: no setting is stored.
+    let summary = api::importer::run_pending(&state).await;
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 1,
+            failed: 0
+        }
+    );
+
+    let season_dir = library.path().join("Example Show").join("Season 1");
+    for number in 1..=3 {
+        let target = season_dir.join(format!(
+            "Example.Show.S01E{number:02}.1080p.WEBDL.x264-GRP.mkv"
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&target)
+                .unwrap_or_else(|_| panic!("expected imported file {}", target.display())),
+            format!("episode {number}")
+        );
+    }
+    let files = db::shows::files_of(&state.db, show_id).await.unwrap();
+    let paths: Vec<&str> = files
+        .iter()
+        .map(|file| file.relative_path.as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "Season 1/Example.Show.S01E01.1080p.WEBDL.x264-GRP.mkv",
+            "Season 1/Example.Show.S01E02.1080p.WEBDL.x264-GRP.mkv",
+            "Season 1/Example.Show.S01E03.1080p.WEBDL.x264-GRP.mkv",
+        ]
     );
 }

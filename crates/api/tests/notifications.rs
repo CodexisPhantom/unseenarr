@@ -1130,7 +1130,11 @@ async fn a_sonarr_webhook_target_gets_grab_and_download_payloads() {
     );
     assert_eq!(grab["downloadClientType"], "qBittorrent");
 
-    // Import: the Sonarr-shaped Download payload reaches the target.
+    // Import: the Sonarr-shaped Download payload reaches the target. The
+    // assertions below read the templated file name, so renaming is on.
+    db::settings::set_bool(&app.state.db, "naming.rename_episodes", true)
+        .await
+        .unwrap();
     let low = downloads
         .path()
         .join("Example.Show.S01E01.720p.WEBDL.x264-GRP.mkv");

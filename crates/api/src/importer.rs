@@ -1448,8 +1448,39 @@ pub(crate) async fn import_tv_with(
                 .and_then(|episode| episode.air_date.clone())
                 .or_else(|| parsed.air_date.clone()),
             quality_title: quality_title.clone(),
+            series_year: show.year,
+            imdb_id: show.imdb_id.clone(),
+            tvdb_id: show.tvdb_id.unwrap_or(0),
+            tmdb_id: show.tmdb_id.unwrap_or(0),
+            absolute_numbers: rows.iter().map(|episode| episode.absolute_number).collect(),
+            file: FileFacts {
+                quality: Quality::from_id(download.quality_id).map(|quality| QualityFacts {
+                    title: quality.name().to_owned(),
+                    version: 1,
+                }),
+                release_group: parsed.release_group.clone(),
+                scene_name: Some(download.release_title.clone()),
+                original_file_name: source
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().to_string()),
+                ..FileFacts::default()
+            },
         };
-        let stem = unseenarr_core::naming::episode_file_name(&context.naming, &facts);
+        // With `rename_episodes` off (the default) the file keeps its
+        // cleaned original name, as a movie file does.
+        let stem = if context.naming.rename_episodes {
+            unseenarr_core::naming::episode_file_name(&context.naming, &facts)
+        } else {
+            let kept = source
+                .file_stem()
+                .map(|stem| context.naming.original_file_name(&stem.to_string_lossy()))
+                .unwrap_or_default();
+            if kept.is_empty() {
+                unseenarr_core::naming::episode_file_name(&context.naming, &facts)
+            } else {
+                kept
+            }
+        };
         let extension = source
             .extension()
             .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
@@ -1462,11 +1493,10 @@ pub(crate) async fn import_tv_with(
         } else {
             format!("{stem}.{extension}")
         };
-        let season_folder = unseenarr_core::naming::season_folder_name(
-            &context.naming,
-            show.season_folder,
-            first_season,
-        );
+        let season_folder =
+            context
+                .naming
+                .season_folder(&facts.series_facts(), show.season_folder, first_season);
         let relative = if season_folder.is_empty() {
             file_name.clone()
         } else {
@@ -2622,6 +2652,7 @@ mod tests {
             db,
             naming: NamingConfig {
                 rename_movies: true,
+                rename_episodes: true,
                 ..NamingConfig::default()
             },
             use_hardlinks: true,

@@ -350,7 +350,8 @@ async fn adding_a_show_fetches_metadata_and_names_the_folder() {
     assert_eq!(show["imdbId"], "tt1001001");
     assert_eq!(show["tmdbId"], 1001);
     assert_eq!(show["tvdbId"], 3001);
-    assert_eq!(show["folderName"], "Test Show 1001 (2020)");
+    assert_eq!(show["folderName"], "Test Show 1001");
+    assert_eq!(show["seasonFolder"], true);
     assert_eq!(show["status"], "continuing");
     assert_eq!(show["seriesType"], "standard");
     assert_eq!(show["network"], "Test Network");
@@ -1204,4 +1205,70 @@ async fn root_folders_carry_a_media_kind() {
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
     assert_eq!(reply["errors"][0]["field"], "mediaKind");
+}
+
+#[tokio::test]
+async fn a_show_can_be_added_without_season_folders_and_patched_back() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+
+    let (status, show) = lib
+        .app
+        .owner(
+            Method::POST,
+            SHOWS,
+            Some(json!({
+                "tmdbId": 1001,
+                "rootFolderId": lib.root,
+                "seasonFolder": false
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{show}");
+    assert_eq!(show["seasonFolder"], false);
+    assert_eq!(show["folderName"], "Test Show 1001");
+
+    let (status, patched) = lib
+        .app
+        .owner(
+            Method::PATCH,
+            &format!("{SHOWS}/{}", show["id"]),
+            Some(json!({ "seasonFolder": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["seasonFolder"], true);
+
+    // A patch without the field keeps the stored value.
+    let (status, patched) = lib
+        .app
+        .owner(
+            Method::PATCH,
+            &format!("{SHOWS}/{}", show["id"]),
+            Some(json!({ "monitored": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["seasonFolder"], true);
+}
+
+#[tokio::test]
+async fn the_show_folder_template_names_a_new_show() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/naming",
+            Some(json!({ "showFolder": "{Series TitleYear}" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let show = add(&lib, "all").await;
+    assert_eq!(show["folderName"], "Test Show 1001 (2020)");
 }
