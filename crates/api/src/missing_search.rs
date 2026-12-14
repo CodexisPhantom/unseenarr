@@ -204,17 +204,20 @@ pub(crate) async fn search_show_missing(
             return summary;
         }
     };
-    let existing = match existing_episode_files(state, show.id, input.show_profile_id).await {
-        Ok(existing) => existing,
-        Err(problem) => {
-            tracing::warn!(
-                show_id = show.id,
-                detail = %problem.title,
-                "missing episode search could not read episode files"
-            );
-            return summary;
-        }
-    };
+    let existing =
+        match existing_episode_files(state, show.id, input.show_profile_id, &input.scored_formats)
+            .await
+        {
+            Ok(existing) => existing,
+            Err(problem) => {
+                tracing::warn!(
+                    show_id = show.id,
+                    detail = %problem.title,
+                    "missing episode search could not read episode files"
+                );
+                return summary;
+            }
+        };
     let today = today();
     let refs = tv_episode_refs(&episodes);
     let wanted_ids: HashSet<i32> = refs

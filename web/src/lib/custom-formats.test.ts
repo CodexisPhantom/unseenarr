@@ -9,7 +9,9 @@ import {
 	problemMessage,
 	setFieldValue,
 	specSummary,
-	specTypeInfo
+	specificationTypesForKind,
+	specTypeInfo,
+	type CustomFormat
 } from './custom-formats.js';
 
 describe('custom-formats helpers', () => {
@@ -20,6 +22,48 @@ describe('custom-formats helpers', () => {
 		expect(draft.specifications).toHaveLength(1);
 		expect(draft.specifications[0].implementation).toBe('ReleaseTitleSpecification');
 		expect(draftProblem(draft)).toBe('The name must not be empty.');
+	});
+
+	it('keeps the kind of an existing show format in the draft and payload', () => {
+		const format: CustomFormat = {
+			id: 3,
+			name: 'Season packs',
+			mediaKind: 'show',
+			includeCustomFormatWhenRenaming: false,
+			specifications: [],
+			trashSynced: false,
+			createdAt: '2026-01-01T00:00:00.000Z',
+			updatedAt: '2026-01-01T00:00:00.000Z'
+		};
+		const draft = draftOf(format);
+		expect(draft.mediaKind).toBe('show');
+		expect(draftToPayload(draft).mediaKind).toBe('show');
+		expect(draftOf(null).mediaKind).toBe('movie');
+	});
+
+	it('offers condition types for the kind of the format', () => {
+		const movie = specificationTypesForKind('movie').map((item) => item.implementation);
+		const show = specificationTypesForKind('show').map((item) => item.implementation);
+		expect(movie).toContain('EditionSpecification');
+		expect(movie).not.toContain('ReleaseTypeSpecification');
+		expect(show).toContain('ReleaseTypeSpecification');
+		expect(show).not.toContain('EditionSpecification');
+		expect(show).not.toContain('QualityModifierSpecification');
+		expect(show).not.toContain('YearSpecification');
+	});
+
+	it('summarises a release type condition with its label', () => {
+		const spec = createDraftSpec('ReleaseTypeSpecification');
+		expect(fieldValue(spec.fields, 'value')).toBe(1);
+		expect(specSummary(spec)).toBe('Release Type: Episode');
+	});
+
+	it('rejects a condition type that does not apply to the kind', () => {
+		const draft = draftOf(null);
+		draft.name = 'Wrong kind';
+		draft.mediaKind = 'show';
+		draft.specifications = [createDraftSpec('EditionSpecification')];
+		expect(draftProblem(draft)).toBe('A condition type does not apply to a TV show format.');
 	});
 
 	it('strips local keys when serializing draft to API payload', () => {

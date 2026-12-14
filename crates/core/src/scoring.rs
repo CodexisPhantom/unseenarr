@@ -8,7 +8,9 @@ use std::fmt;
 
 use chrono::{DateTime, Utc};
 
-use crate::custom_format::{self, ScoredFormat, release_info_from_parsed, release_language_ids};
+use crate::custom_format::{
+    self, ScoredFormat, release_info_from_parsed, release_info_from_parsed_tv, release_language_ids,
+};
 use crate::newznab::NzbRelease;
 use crate::profile::{Item, LANGUAGE_ANY, LANGUAGE_ORIGINAL, Profile};
 use crate::quality::{Quality, SizeCheck, SizeLimits};
@@ -937,6 +939,9 @@ pub fn rank_entries<'a, T>(
 pub struct TvShow<'a> {
     pub title: &'a str,
     pub original_title: Option<&'a str>,
+    /// Alternate titles of the show. A release title matching an alias
+    /// counts as a match for `[`title`]` (docs/07, TV rule 1).
+    pub aliases: &'a [&'a str],
     pub year: Option<u16>,
     /// Fallback runtime (minutes) for episodes without one.
     pub runtime_minutes: Option<u32>,
@@ -990,15 +995,17 @@ pub enum TvTarget {
     Season(i32),
 }
 
-/// Everything a TV decision depends on besides the release itself. Custom
-/// format scoring is movie-only for now, so a TV release scores 0 and the
-/// profile's `min_format_score` still applies.
+/// Everything a TV decision depends on besides the release itself. The
+/// custom formats are the show formats of the profile; a format of the
+/// movie kind never scores a TV release.
 #[derive(Debug, Clone, Copy)]
 pub struct TvContext<'a> {
     pub show: TvShow<'a>,
     pub episodes: &'a [TvEpisode<'a>],
     pub target: TvTarget,
     pub profile: &'a Profile,
+    /// Custom formats and the scores this profile assigns to them.
+    pub custom_formats: &'a [ScoredFormat],
     pub upgrade_allowed: bool,
     pub size_limits: &'a HashMap<Quality, SizeLimits>,
     /// The managed file of an episode, by episode id.
@@ -1039,6 +1046,10 @@ pub struct TvDecision<'a> {
     /// Empty when the release is accepted, else every rule it breaks.
     pub rejections: Vec<Rejection>,
     rank: Option<usize>,
+    /// Total custom format score for the profile.
+    custom_format_score: i32,
+    /// The custom formats that match, with the score each adds.
+    matched_formats: Vec<(String, i32)>,
     preferred_distance: Option<u64>,
     /// Whether this release's protocol is preferred by the context.
     preferred_protocol: bool,
@@ -1076,15 +1087,16 @@ impl TvDecision<'_> {
         self.rank
     }
 
-    /// Custom formats are not scored for TV releases yet.
+    /// Total custom format score for the profile.
     #[must_use]
     pub const fn custom_format_score(&self) -> i32 {
-        0
+        self.custom_format_score
     }
 
+    /// The custom formats that match the release, with the score each adds.
     #[must_use]
     pub fn matched_formats(&self) -> &[(String, i32)] {
-        &[]
+        &self.matched_formats
     }
 
     #[must_use]
@@ -1167,7 +1179,11 @@ fn same_show(show: &TvShow<'_>, parsed: &ParsedTvRelease) -> bool {
     let title_matches = normalize(&parsed.title) == normalize(show.title)
         || show
             .original_title
-            .is_some_and(|title| normalize(&parsed.title) == normalize(title));
+            .is_some_and(|title| normalize(&parsed.title) == normalize(title))
+        || show
+            .aliases
+            .iter()
+            .any(|title| normalize(&parsed.title) == normalize(title));
     let year_matches = match (show.year, parsed.year) {
         (Some(expected), Some(found)) => expected == found,
         _ => true,
@@ -1198,6 +1214,7 @@ fn upgrades_episode(
     covered: usize,
     rank: Option<usize>,
     allowed: bool,
+    format_score: i32,
     version: u8,
 ) -> bool {
     let Some(file) = ctx.existing.get(&episode) else {
@@ -1212,7 +1229,7 @@ fn upgrades_episode(
             ctx.upgrade_allowed,
             file.existing,
             rank,
-            0,
+            format_score,
             version,
         ),
         _ => false,
@@ -1231,6 +1248,20 @@ pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecis
     let item = find_item(ctx.profile, quality);
     let rank = item.map(|(index, _)| index);
     let allowed = item.is_some_and(|(_, allowed)| allowed);
+    let language_ids = release_language_ids(&parsed.languages, None);
+    let size_bytes = release
+        .size()
+        .and_then(|size| i64::try_from(size).ok())
+        .unwrap_or(0);
+    let release_info =
+        release_info_from_parsed_tv(release.title(), &parsed, &language_ids, size_bytes, &[]);
+    let matched_formats: Vec<(String, i32)> =
+        custom_format::matching_formats(ctx.custom_formats, &release_info)
+            .map(|entry| (entry.format.name.clone(), entry.score))
+            .collect();
+    let custom_format_score = matched_formats
+        .iter()
+        .fold(0i32, |total, (_, score)| total.saturating_add(*score));
     let covered = matched_episode_ids(&parsed, ctx.episodes);
     let by_id: HashMap<i32, TvEpisode<'a>> = ctx
         .episodes
@@ -1275,7 +1306,15 @@ pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecis
                 // Rule 5 names this one.
                 return false;
             }
-            !upgrades_episode(ctx, *id, covered.len(), rank, allowed, parsed.version)
+            !upgrades_episode(
+                ctx,
+                *id,
+                covered.len(),
+                rank,
+                allowed,
+                custom_format_score,
+                parsed.version,
+            )
         });
         if unwanted {
             rejections.push(Rejection::EpisodeNotWanted);
@@ -1323,8 +1362,8 @@ pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecis
     if !language_ok_values(ctx.profile, None, &parsed.languages) {
         rejections.push(Rejection::Language);
     }
-    // 10. Minimum custom format score (TV releases score 0 for now).
-    if 0 < ctx.profile.min_format_score {
+    // 10. Minimum custom format score.
+    if custom_format_score < ctx.profile.min_format_score {
         rejections.push(Rejection::MinFormatScore);
     }
     // 11 and 12. Upgrades, per covered episode with a file.
@@ -1342,7 +1381,14 @@ pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecis
                 continue;
             }
             let upgrades = file.covers <= covered.len()
-                && is_upgrade(ctx.profile, true, file.existing, rank, 0, parsed.version);
+                && is_upgrade(
+                    ctx.profile,
+                    true,
+                    file.existing,
+                    rank,
+                    custom_format_score,
+                    parsed.version,
+                );
             if !upgrades {
                 not_upgrade = true;
                 let quality_met = find_item(ctx.profile, file.existing.quality)
@@ -1406,6 +1452,8 @@ pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecis
         covered_episode_ids: covered,
         rejections,
         rank,
+        custom_format_score,
+        matched_formats,
         preferred_distance,
         preferred_protocol: ctx.protocol_preference.prefers(protocol),
         age_bucket,
@@ -1438,6 +1486,7 @@ fn compare_tv_decisions(a: &TvDecision<'_>, b: &TvDecision<'_>, target: TvTarget
     b.accepted()
         .cmp(&a.accepted())
         .then(b.rank.cmp(&a.rank))
+        .then(b.custom_format_score.cmp(&a.custom_format_score))
         .then(b.parsed.version.cmp(&a.parsed.version))
         .then(coverage)
         .then(b.preferred_protocol.cmp(&a.preferred_protocol))

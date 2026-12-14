@@ -6,7 +6,7 @@ use super::{
     Candidate, Context, Existing, Movie, Protocol, ProtocolPreference, Rejection as R, ReleaseRef,
     below_cutoff, evaluate, normalize_release_title, rank, wants_file,
 };
-use crate::custom_format::{CustomFormat, Field, ScoredFormat, Specification};
+use crate::custom_format::{CustomFormat, Field, MediaKind, ScoredFormat, Specification};
 use crate::newznab::NzbRelease;
 use crate::profile::{Item, Profile};
 use crate::quality::{Quality, SizeLimits};
@@ -241,11 +241,38 @@ fn tv_title_matching_folds_diacritics_too() {
     let show = TvShow {
         title: "Amélie Show",
         original_title: None,
+        aliases: &[],
         year: Some(2026),
         runtime_minutes: None,
     };
     let parsed = crate::tv_release::parse("Amelie.Show.S01E01.1080p.WEBDL.x264-GRP");
     assert!(super::same_show(&show, &parsed));
+}
+
+#[test]
+fn tv_title_matching_accepts_a_show_alias() {
+    let show = TvShow {
+        title: "Example Show",
+        original_title: None,
+        aliases: &["Example Show Alias"],
+        year: Some(2026),
+        runtime_minutes: None,
+    };
+    let parsed = crate::tv_release::parse("Example.Show.Alias.S01E01.1080p.WEBDL.x264-GRP");
+    assert!(super::same_show(&show, &parsed));
+}
+
+#[test]
+fn tv_title_matching_rejects_an_alias_release_with_the_wrong_year() {
+    let show = TvShow {
+        title: "Example Show",
+        original_title: None,
+        aliases: &["Example Show Alias"],
+        year: Some(2026),
+        runtime_minutes: None,
+    };
+    let parsed = crate::tv_release::parse("Example.Show.Alias.2025.S01E01.1080p.WEBDL.x264-GRP");
+    assert!(!super::same_show(&show, &parsed));
 }
 
 #[test]
@@ -1413,6 +1440,7 @@ fn title_format(name: &str, pattern: &str, score: i32) -> ScoredFormat {
         format: CustomFormat {
             include_custom_format_when_renaming: false,
             name: name.to_owned(),
+            kind: MediaKind::Movie,
             specifications: vec![Specification {
                 name: name.to_owned(),
                 implementation: "ReleaseTitleSpecification".to_owned(),
@@ -1683,6 +1711,10 @@ struct TvFixture {
     protocol_preference: ProtocolPreference,
     retention_days: Option<u32>,
     now: Option<DateTime<Utc>>,
+    custom_formats: Vec<ScoredFormat>,
+    min_format_score: i32,
+    cutoff_format_score: i32,
+    min_upgrade_format_score: i32,
 }
 
 impl TvFixture {
@@ -1697,6 +1729,10 @@ impl TvFixture {
             protocol_preference: ProtocolPreference::None,
             retention_days: None,
             now: Some(fixed_now()),
+            custom_formats: Vec::new(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_format_score: 1,
         }
     }
 
@@ -1723,7 +1759,13 @@ impl TvFixture {
         release: ReleaseRef<'static>,
         target: TvTarget,
     ) -> super::TvDecision<'static> {
-        let profile = Box::leak(Box::new(profile("any")));
+        let mut profile = profile("any");
+        profile.min_format_score = self.min_format_score;
+        profile.cutoff_format_score = self.cutoff_format_score;
+        profile.min_upgrade_format_score = self.min_upgrade_format_score;
+        let profile = Box::leak(Box::new(profile));
+        let custom_formats: &'static [ScoredFormat] =
+            Box::leak(Box::new(self.custom_formats.clone()));
         let limits = Box::leak(Box::new(limits()));
         // The decision borrows the context pieces, so leak clones for the
         // `'static` test helper.
@@ -1735,12 +1777,14 @@ impl TvFixture {
             show: TvShow {
                 title: "Example Show",
                 original_title: None,
+                aliases: &[],
                 year: Some(2026),
                 runtime_minutes: Some(60),
             },
             episodes,
             target,
             profile,
+            custom_formats,
             upgrade_allowed: true,
             size_limits: limits,
             existing,
@@ -1945,12 +1989,14 @@ fn tv_protocol_preference_and_retention_reject_and_order() {
             show: TvShow {
                 title: "Example Show",
                 original_title: None,
+                aliases: &[],
                 year: Some(2026),
                 runtime_minutes: Some(60),
             },
             episodes,
             target: TvTarget::Episode(2),
             profile,
+            custom_formats: &[],
             upgrade_allowed: true,
             size_limits: limits,
             existing,
@@ -2067,12 +2113,14 @@ fn tv_protocol_preference_orders_before_indexer_priority() {
             show: TvShow {
                 title: "Example Show",
                 original_title: None,
+                aliases: &[],
                 year: Some(2026),
                 runtime_minutes: Some(60),
             },
             episodes: &episodes,
             target: TvTarget::Episode(2),
             profile: &profile,
+            custom_formats: &[],
             upgrade_allowed: true,
             size_limits: &limits,
             existing: &existing,
@@ -2114,12 +2162,14 @@ fn a_season_search_prefers_the_pack_and_an_episode_search_the_single() {
         show: TvShow {
             title: "Example Show",
             original_title: None,
+            aliases: &[],
             year: Some(2026),
             runtime_minutes: Some(60),
         },
         episodes: &fixture.episodes,
         target: TvTarget::Season(1),
         profile: &profile,
+        custom_formats: &[],
         upgrade_allowed: true,
         size_limits: &limits,
         existing: &fixture.existing,
@@ -2162,4 +2212,186 @@ fn a_file_below_the_cutoff_format_score_keeps_the_search_wanted() {
     };
     assert!(below_cutoff(&profile, existing));
     assert!(wants_file(&profile, true, Some(existing)));
+}
+
+fn show_format(
+    name: &str,
+    implementation: &str,
+    value: serde_json::Value,
+    score: i32,
+) -> ScoredFormat {
+    ScoredFormat {
+        format: CustomFormat {
+            include_custom_format_when_renaming: false,
+            name: name.to_owned(),
+            kind: MediaKind::Show,
+            specifications: vec![Specification {
+                name: name.to_owned(),
+                implementation: implementation.to_owned(),
+                negate: false,
+                required: true,
+                fields: vec![Field {
+                    name: "value".to_owned(),
+                    value,
+                }],
+            }],
+        },
+        score,
+    }
+}
+
+#[test]
+fn a_tv_release_scores_its_show_custom_formats() {
+    let mut fixture = TvFixture::new();
+    fixture.custom_formats = vec![show_format(
+        "GRP",
+        "ReleaseTitleSpecification",
+        serde_json::Value::from("GRP"),
+        10,
+    )];
+    let d = fixture.decide("Example.Show.S01E02.1080p.WEBDL.x264-GRP", 3000);
+    assert!(d.accepted(), "{:?}", d.rejections);
+    assert_eq!(d.custom_format_score(), 10);
+    assert_eq!(d.matched_formats(), [("GRP".to_owned(), 10)]);
+    let d = fixture.decide("Example.Show.S01E02.1080p.WEBDL.x264-OTH", 3000);
+    assert_eq!(d.custom_format_score(), 0);
+    assert!(d.matched_formats().is_empty());
+}
+
+#[test]
+fn a_movie_custom_format_never_scores_a_tv_release() {
+    let mut fixture = TvFixture::new();
+    fixture.custom_formats = vec![ScoredFormat {
+        format: CustomFormat {
+            include_custom_format_when_renaming: false,
+            name: "GRP".to_owned(),
+            kind: MediaKind::Movie,
+            specifications: vec![Specification {
+                name: "GRP".to_owned(),
+                implementation: "ReleaseTitleSpecification".to_owned(),
+                negate: false,
+                required: true,
+                fields: vec![Field {
+                    name: "value".to_owned(),
+                    value: serde_json::Value::from("GRP"),
+                }],
+            }],
+        },
+        score: 10,
+    }];
+    let d = fixture.decide("Example.Show.S01E02.1080p.WEBDL.x264-GRP", 3000);
+    assert_eq!(d.custom_format_score(), 0);
+}
+
+#[test]
+fn a_tv_release_below_the_minimum_format_score_is_rejected() {
+    let mut fixture = TvFixture::new();
+    fixture.min_format_score = 5;
+    fixture.custom_formats = vec![show_format(
+        "GRP",
+        "ReleaseTitleSpecification",
+        serde_json::Value::from("GRP"),
+        10,
+    )];
+    let d = fixture.decide("Example.Show.S01E02.1080p.WEBDL.x264-OTH", 3000);
+    assert_eq!(d.rejections, [R::MinFormatScore]);
+    let d = fixture.decide("Example.Show.S01E02.1080p.WEBDL.x264-GRP", 3000);
+    assert!(d.accepted(), "{:?}", d.rejections);
+}
+
+#[test]
+fn a_season_pack_scores_by_its_release_type() {
+    let mut fixture = TvFixture::new();
+    fixture.custom_formats = vec![show_format(
+        "Pack",
+        "ReleaseTypeSpecification",
+        serde_json::Value::from(3),
+        7,
+    )];
+    let pack = fixture.decide_target(
+        "Example.Show.S01.1080p.WEBDL.x264-GRP",
+        9000,
+        TvTarget::Season(1),
+    );
+    assert!(pack.accepted(), "{:?}", pack.rejections);
+    assert_eq!(pack.custom_format_score(), 7);
+    let single = fixture.decide("Example.Show.S01E02.1080p.WEBDL.x264-GRP", 3000);
+    assert_eq!(single.custom_format_score(), 0);
+}
+
+#[test]
+fn a_format_score_gain_upgrades_the_episode_file() {
+    let mut fixture = TvFixture::new();
+    fixture.cutoff_format_score = 50;
+    fixture.min_upgrade_format_score = 5;
+    fixture.existing.insert(
+        2,
+        TvExisting {
+            existing: Existing {
+                quality: Quality::WebDl1080p,
+                version: 1,
+                custom_format_score: 0,
+            },
+            covers: 1,
+        },
+    );
+    let plain = fixture.decide("Example.Show.S01E02.1080p.WEBDL.x264-OTH", 3000);
+    assert!(!plain.accepted(), "{:?}", plain.rejections);
+    fixture.custom_formats = vec![show_format(
+        "GRP",
+        "ReleaseTitleSpecification",
+        serde_json::Value::from("GRP"),
+        10,
+    )];
+    let scored = fixture.decide("Example.Show.S01E02.1080p.WEBDL.x264-GRP", 3000);
+    assert!(scored.accepted(), "{:?}", scored.rejections);
+}
+
+#[test]
+fn a_higher_format_score_wins_a_tv_comparison_at_equal_quality() {
+    let fixture = TvFixture::new();
+    let profile = profile("any");
+    let limits = limits();
+    let formats = vec![show_format(
+        "GRP",
+        "ReleaseTitleSpecification",
+        serde_json::Value::from("GRP"),
+        10,
+    )];
+    let plain = release("Example.Show.S01E02.1080p.WEBDL.x264-OTH", 3000, Some(10));
+    let scored_rel = release("Example.Show.S01E02.1080p.WEBDL.x264-GRP", 3000, Some(10));
+    let both: &'static [Release] = Box::leak(Box::new([plain, scored_rel]));
+    let ctx = TvContext {
+        show: TvShow {
+            title: "Example Show",
+            original_title: None,
+            aliases: &[],
+            year: Some(2026),
+            runtime_minutes: Some(60),
+        },
+        episodes: &fixture.episodes,
+        target: TvTarget::Episode(2),
+        profile: &profile,
+        custom_formats: &formats,
+        upgrade_allowed: true,
+        size_limits: &limits,
+        existing: &fixture.existing,
+        active_episode_ids: &fixture.active,
+        blocklisted: &[],
+        manual_override: false,
+        minimum_seeders: 1,
+        today: "2026-06-01",
+        protocol_preference: ProtocolPreference::None,
+        retention_days: None,
+        now: Some(fixed_now()),
+    };
+    let candidates = both.iter().map(|rel| Candidate {
+        release: ReleaseRef::Torrent(rel),
+        indexer_priority: 1,
+        indexer_tags: &[],
+        indexer_retention_days: None,
+    });
+    let ranked = rank_tv(&ctx, candidates);
+    assert_eq!(ranked[0].candidate.release.title(), both[1].title);
+    assert_eq!(ranked[0].custom_format_score(), 10);
 }
