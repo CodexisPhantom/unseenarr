@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import FieldError from '#lib/components/field-error.svelte';
 	import { showBulkBody, showEditHasChanges, type BulkShowEdit } from '#lib/bulk-edit.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
@@ -8,6 +9,7 @@
 	import { Label } from '#lib/components/ui/label/index.js';
 	import * as Select from '#lib/components/ui/select/index.js';
 	import { monitorNewItemsNames } from '#lib/shows.js';
+	import { applyError, problemError } from '#lib/problem-errors.js';
 
 	type Tag = { id: number; label: string };
 	type Choice = { id: number; name: string };
@@ -37,6 +39,7 @@
 	let removeTagIds = $state<number[]>([]);
 	let seasonChoices = $state<Record<number, string>>({});
 	let failure = $state('');
+	let fieldErrors = $state<Record<string, string>>({});
 
 	// Start from no changes each time the dialog opens.
 	$effect(() => {
@@ -48,6 +51,7 @@
 		removeTagIds = [];
 		seasonChoices = Object.fromEntries(seasonNumbers.map((number) => [number, '']));
 		failure = '';
+		fieldErrors = {};
 	});
 
 	const edit = $derived<BulkShowEdit>({
@@ -72,14 +76,27 @@
 			const { error } = await api.POST('/api/v1/shows/bulk-edit', {
 				body: showBulkBody(ids, edit)
 			});
-			if (error) throw new Error(error.detail ?? error.title);
+			if (error) throw problemError(error);
 		},
 		onSuccess: async () => {
 			await queryClient.invalidateQueries({ queryKey: ['shows'] });
 			onsaved?.();
 			open = false;
 		},
-		onError: (error) => (failure = error.message)
+		onError: (error) => {
+			const applied = applyError(error, {
+				fields: [
+					'monitored',
+					'monitorNewItems',
+					'qualityProfileId',
+					'seasons',
+					'addTags',
+					'removeTags'
+				]
+			});
+			fieldErrors = applied.fields;
+			failure = applied.formError;
+		}
 	}));
 
 	function toggle(list: number[], id: number, on: boolean): number[] {
@@ -120,6 +137,7 @@
 						<Select.Item value="false" label="Not monitored" />
 					</Select.Content>
 				</Select.Root>
+				<FieldError message={fieldErrors.monitored} />
 			</div>
 			<div class="grid gap-2">
 				<Label for="bulk-show-new-items">Monitor new items</Label>
@@ -136,6 +154,7 @@
 						{/each}
 					</Select.Content>
 				</Select.Root>
+				<FieldError message={fieldErrors.monitorNewItems} />
 			</div>
 			{#if profiles.length > 0}
 				<div class="grid gap-2">
@@ -154,6 +173,7 @@
 							{/each}
 						</Select.Content>
 					</Select.Root>
+					<FieldError message={fieldErrors.qualityProfileId} />
 					<p class="text-xs text-muted-foreground">
 						A profile a show does not have yet is attached and made primary.
 					</p>
@@ -184,6 +204,7 @@
 							</Select.Root>
 						</div>
 					{/each}
+					<FieldError message={fieldErrors.seasons} />
 				</fieldset>
 			{/if}
 			{#if tags.length > 0}
@@ -198,6 +219,7 @@
 							{tag.label}
 						</Label>
 					{/each}
+					<FieldError message={fieldErrors.addTags} />
 				</fieldset>
 				<fieldset class="grid gap-2">
 					<legend class="mb-1 text-sm font-medium">Remove tags</legend>
@@ -211,6 +233,7 @@
 							{tag.label}
 						</Label>
 					{/each}
+					<FieldError message={fieldErrors.removeTags} />
 				</fieldset>
 			{/if}
 			{#if failure}

@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
+	import { z } from 'zod';
 	import { api } from '#lib/api/client.js';
+	import FieldError from '#lib/components/field-error.svelte';
 	import type { components } from '#lib/api/schema.js';
 	import FolderBrowserDialog from '#lib/components/folder-browser-dialog.svelte';
 	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
@@ -10,6 +12,7 @@
 	import { Label } from '#lib/components/ui/label/index.js';
 	import * as Select from '#lib/components/ui/select/index.js';
 	import * as Table from '#lib/components/ui/table/index.js';
+	import { applyError, fieldErrorsFromIssues, problemError } from '#lib/problem-errors.js';
 	import { formatBytes, mediaKindLabel } from '#lib/root-folders.js';
 	import { session } from '#lib/session.svelte.js';
 
@@ -40,6 +43,24 @@
 	let browsing = $state(false);
 	let removing = $state<RootFolder | null>(null);
 	let failure = $state('');
+	let fieldErrors = $state<Record<string, string>>({});
+
+	const pathSchema = z.object({
+		path: z.string().trim().min(1, 'Enter a folder path')
+	});
+
+	function checkedPath(): boolean {
+		const checked = pathSchema.safeParse({ path });
+		fieldErrors = checked.success ? {} : fieldErrorsFromIssues(checked.error.issues);
+		failure = '';
+		return checked.success;
+	}
+
+	function showError(error: Error) {
+		const applied = applyError(error, { fields: ['path', 'mediaKind', 'libraryId'] });
+		fieldErrors = applied.fields;
+		failure = applied.formError;
+	}
 
 	const effectiveLibraryId = $derived(selectedLibraryId ?? libraries.data?.[0]?.id ?? null);
 	const libraryName = (id: number) =>
@@ -61,13 +82,14 @@
 					...(effectiveLibraryId !== null ? { libraryId: effectiveLibraryId } : {})
 				}
 			});
-			if (error) throw new Error(error.detail ?? error.title);
+			if (error) throw problemError(error);
 		},
 		onSuccess: () => {
 			failure = '';
+			fieldErrors = {};
 			path = '';
 		},
-		onError: (error) => (failure = error.message),
+		onError: showError,
 		onSettled: () => invalidate()
 	}));
 	const moveLibrary = createMutation(() => ({
@@ -76,10 +98,13 @@
 				params: { path: { id: folderId } },
 				body: { libraryId }
 			});
-			if (error) throw new Error(error.detail ?? error.title);
+			if (error) throw problemError(error);
 		},
 		onSuccess: () => (failure = ''),
-		onError: (error) => (failure = error.message),
+		onError: (error) => {
+			fieldErrors = {};
+			failure = applyError(error).formError;
+		},
 		onSettled: () => invalidate()
 	}));
 	const remove = createMutation(() => ({
@@ -87,10 +112,13 @@
 			const { error } = await api.DELETE('/api/v1/root-folders/{id}', {
 				params: { path: { id: folder.id } }
 			});
-			if (error) throw new Error(error.detail ?? error.title);
+			if (error) throw problemError(error);
 		},
 		onSuccess: () => (failure = ''),
-		onError: (error) => (failure = error.message),
+		onError: (error) => {
+			fieldErrors = {};
+			failure = applyError(error).formError;
+		},
 		onSettled: () => invalidate()
 	}));
 </script>
@@ -182,7 +210,7 @@
 			class="mt-4 grid max-w-xl gap-2"
 			onsubmit={(event) => {
 				event.preventDefault();
-				add.mutate();
+				if (checkedPath()) add.mutate();
 			}}
 		>
 			<Label for="root-folder-path">Add a root folder</Label>
@@ -222,6 +250,9 @@
 				<Button type="button" variant="outline" onclick={() => (browsing = true)}>Browse</Button>
 				<Button type="submit" disabled={add.isPending}>Add</Button>
 			</div>
+			<FieldError message={fieldErrors.path} />
+			<FieldError message={fieldErrors.mediaKind} />
+			<FieldError message={fieldErrors.libraryId} />
 			<p class="text-xs text-muted-foreground">
 				The folder must exist, Unseenarr must be able to write to it, and it must not lie inside
 				another root folder.

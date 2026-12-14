@@ -3,6 +3,7 @@
 	import Trash2Icon from '@lucide/svelte/icons/trash-2';
 	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import FieldError from '#lib/components/field-error.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
 	import * as Dialog from '#lib/components/ui/dialog/index.js';
@@ -18,13 +19,13 @@
 		draftToPayload,
 		fieldValue,
 		optionLabel,
-		problemMessage,
 		setFieldValue,
 		specificationTypesForKind,
 		specTypeInfo,
 		type CustomFormat,
 		type CustomFormatDraft
 	} from '#lib/custom-formats.js';
+	import { applyError, problemError } from '#lib/problem-errors.js';
 
 	let {
 		open = $bindable(false),
@@ -32,7 +33,15 @@
 	}: { open: boolean; format: CustomFormat | null } = $props();
 
 	let draft = $derived<CustomFormatDraft>(open ? draftOf(format) : draftOf(null));
-	let failure = $derived(open ? '' : '');
+	let failure = $state('');
+	let fieldErrors = $state<Record<string, string>>({});
+
+	$effect(() => {
+		if (open) {
+			failure = '';
+			fieldErrors = {};
+		}
+	});
 
 	const queryClient = useQueryClient();
 
@@ -81,14 +90,19 @@
 						}
 					})
 				: await api.POST('/api/v1/custom-formats', { body: payload });
-			if (error) throw new Error(problemMessage(error));
+			if (error) throw problemError(error);
 		},
 		onSuccess: async () => {
 			await queryClient.invalidateQueries({ queryKey: ['custom-formats'] });
 			open = false;
 		},
 		onError: (error) => {
-			failure = error.message;
+			const applied = applyError(error, {
+				fields: ['name', 'mediaKind', 'specifications'],
+				prefixes: { 'specifications[': 'specifications' }
+			});
+			fieldErrors = applied.fields;
+			failure = applied.formError;
 		}
 	}));
 </script>
@@ -113,6 +127,7 @@
 			<div class="grid gap-2">
 				<Label for="cf-name">Name</Label>
 				<Input id="cf-name" required maxlength={120} bind:value={draft.name} />
+				<FieldError message={fieldErrors.name} />
 			</div>
 
 			<div class="grid gap-2">
@@ -131,6 +146,7 @@
 						<Select.Item value="show" label="TV shows" />
 					</Select.Content>
 				</Select.Root>
+				<FieldError message={fieldErrors.mediaKind} />
 				{#if format}
 					<p class="text-xs text-muted-foreground">The kind of an existing format does not change.</p>
 				{/if}
@@ -290,6 +306,7 @@
 						{/each}
 					</div>
 				{/if}
+				<FieldError message={fieldErrors.specifications} />
 			</fieldset>
 
 			{#if failure || problem}

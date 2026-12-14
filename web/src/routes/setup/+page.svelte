@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
-	import { defaults, superForm } from 'sveltekit-superforms';
+	import { defaults, setError, superForm } from 'sveltekit-superforms';
 	import { zod4 } from 'sveltekit-superforms/adapters';
 	import { z } from 'zod';
 	import { api } from '#lib/api/client.js';
@@ -9,6 +9,7 @@
 	import * as Card from '#lib/components/ui/card/index.js';
 	import * as Form from '#lib/components/ui/form/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
+	import { applyProblem } from '#lib/problem-errors.js';
 
 	// The server checks the same rules; the minimum length is docs/11-security.md.
 	const schema = z.object({
@@ -31,7 +32,16 @@
 				await goto(resolve(''));
 				return;
 			}
-			failure = error?.detail ?? error?.title ?? 'Setup failed. Try again.';
+			// A field error shows under its field; the rest stays one line.
+			const applied = applyProblem(
+				error,
+				{ fields: ['name', 'email', 'password'] },
+				'Setup failed. Try again.'
+			);
+			for (const [field, message] of Object.entries(applied.fields)) {
+				setError(form, field as 'name' | 'email' | 'password', message);
+			}
+			failure = applied.formError;
 		}
 	});
 	const { form: formData, enhance, submitting } = form;

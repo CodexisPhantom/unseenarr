@@ -2,6 +2,7 @@
 	import { resolve } from '$app/paths';
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import FieldError from '#lib/components/field-error.svelte';
 	import NoAccess from '#lib/components/no-access.svelte';
 	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
@@ -21,6 +22,7 @@
 		type Report,
 		type ResourceGroup
 	} from '#lib/radarr-import.js';
+	import { applyError, problemError } from '#lib/problem-errors.js';
 	import { session } from '#lib/session.svelte.js';
 
 	const allowed = $derived(session.can('import:run'));
@@ -57,6 +59,7 @@
 	let importDefinitions = $state(false);
 
 	let failure = $state('');
+	let fieldErrors = $state<Record<string, string>>({});
 	let connection = $state<{ appName: string; instanceName: string; version: string } | null>(null);
 	let report = $state<Report | null>(null);
 	let reportName = $state('');
@@ -77,16 +80,19 @@
 			const { data, error } = await api.POST('/api/v1/import-sources/test', {
 				body: { url: url.trim(), apiKey: apiKey.trim() }
 			});
-			if (!data) throw new Error(error?.detail ?? error?.title ?? 'The source did not answer.');
+			if (!data) throw problemError(error, 'The source did not answer.');
 			return data;
 		},
 		onSuccess: (data) => {
 			failure = '';
+			fieldErrors = {};
 			connection = data;
 		},
 		onError: (error) => {
 			connection = null;
-			failure = error.message;
+			const applied = applyError(error, { fields: ['url', 'apiKey'] });
+			fieldErrors = applied.fields;
+			failure = applied.formError;
 		}
 	}));
 
@@ -105,18 +111,26 @@
 					importQualityDefinitions: importDefinitions
 				}
 			});
-			if (!data) throw new Error(error?.detail ?? error?.title ?? 'The source could not be saved.');
+			if (!data) throw problemError(error, 'The source could not be saved.');
 			return data;
 		},
 		onSuccess: () => {
 			failure = '';
+			fieldErrors = {};
 			connection = null;
 			name = '';
 			url = '';
 			apiKey = '';
 			void queryClient.invalidateQueries({ queryKey: ['import-sources'] });
 		},
-		onError: (error) => (failure = error.message)
+		onError: (error) => {
+			const applied = applyError(error, {
+				fields: ['name', 'url', 'apiKey', 'remotePath', 'localPath', 'resources'],
+				aliases: { targetQualityProfileId: 'target' }
+			});
+			fieldErrors = applied.fields;
+			failure = applied.formError;
+		}
 	}));
 
 	const remove = createMutation(() => ({
@@ -132,7 +146,10 @@
 			previewed = null;
 			void queryClient.invalidateQueries({ queryKey: ['import-sources'] });
 		},
-		onError: (error) => (failure = error.message)
+		onError: (error) => {
+			fieldErrors = {};
+			failure = error.message;
+		}
 	}));
 
 	const reorder = createMutation(() => ({
@@ -144,7 +161,10 @@
 			failure = '';
 			void queryClient.invalidateQueries({ queryKey: ['import-sources'] });
 		},
-		onError: (error) => (failure = error.message)
+		onError: (error) => {
+			fieldErrors = {};
+			failure = error.message;
+		}
 	}));
 
 	const importer = createMutation(() => ({
@@ -345,14 +365,17 @@
 			<div class="grid gap-2">
 				<Label for="radarr-name">Name</Label>
 				<Input id="radarr-name" bind:value={name} placeholder="Radarr" />
+				<FieldError message={fieldErrors.name} />
 			</div>
 			<div class="grid gap-2">
 				<Label for="radarr-url">URL</Label>
 				<Input id="radarr-url" bind:value={url} placeholder="http://radarr:7878" />
+				<FieldError message={fieldErrors.url} />
 			</div>
 			<div class="grid gap-2">
 				<Label for="radarr-key">API key</Label>
 				<Input id="radarr-key" type="password" bind:value={apiKey} autocomplete="off" />
+				<FieldError message={fieldErrors.apiKey} />
 			</div>
 			<div class="grid content-start gap-3">
 				<Label class="gap-2 font-normal">
@@ -375,6 +398,7 @@
 							{/each}
 						</Select.Content>
 					</Select.Root>
+					<FieldError message={fieldErrors.target} />
 					<p class="text-xs text-muted-foreground">
 						Its own quality profiles are not imported then.
 					</p>
@@ -390,10 +414,12 @@
 						<div class="grid gap-2">
 							<Label for="radarr-remote">Path on the source</Label>
 							<Input id="radarr-remote" bind:value={remotePath} placeholder="/movies" />
+							<FieldError message={fieldErrors.remotePath} />
 						</div>
 						<div class="grid gap-2">
 							<Label for="radarr-local">Path on this machine</Label>
 							<Input id="radarr-local" bind:value={localPath} placeholder="D:\Movies" />
+							<FieldError message={fieldErrors.localPath} />
 						</div>
 					</div>
 				{/if}
@@ -418,6 +444,7 @@
 						</Label>
 					{/each}
 				</div>
+				<FieldError message={fieldErrors.resources} />
 				<Label class="mt-2 gap-2 font-normal">
 					<Switch bind:checked={importDefinitions} />
 					Apply the source's quality sizes to the global limits

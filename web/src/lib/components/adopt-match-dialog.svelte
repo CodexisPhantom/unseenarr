@@ -1,11 +1,13 @@
 <script lang="ts">
 	import { createMutation } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import FieldError from '#lib/components/field-error.svelte';
 	import type { MovieLookup } from '#lib/adopt.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Dialog from '#lib/components/ui/dialog/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
 	import { posterUrl } from '#lib/library.js';
+	import { applyError, problemError } from '#lib/problem-errors.js';
 
 	let {
 		open = $bindable(false),
@@ -23,20 +25,26 @@
 	let text = $state('');
 	let results = $state<MovieLookup[] | null>(null);
 	let failure = $state('');
+	let fieldErrors = $state<Record<string, string>>({});
 
 	const search = createMutation(() => ({
 		mutationFn: async (value: string) => {
 			const { data, error } = await api.GET('/api/v1/movies/lookup', {
 				params: { query: { term: value } }
 			});
-			if (!data) throw new Error(error?.detail ?? 'The search failed.');
+			if (!data) throw problemError(error, 'The search failed.');
 			return data;
 		},
 		onSuccess: (data) => {
 			failure = '';
+			fieldErrors = {};
 			results = data;
 		},
-		onError: (error) => (failure = error.message)
+		onError: (error) => {
+			const applied = applyError(error, { fields: ['term'] });
+			fieldErrors = applied.fields;
+			failure = applied.formError;
+		}
 	}));
 
 	// Start from the folder's title each time the dialog opens.
@@ -45,6 +53,7 @@
 		text = term;
 		results = null;
 		failure = '';
+		fieldErrors = {};
 		if (term.trim()) search.mutate(term.trim());
 	});
 
@@ -73,6 +82,7 @@
 			<Input aria-label="Search TMDB" placeholder="Title, tmdb: or imdb:" bind:value={text} />
 			<Button type="submit" disabled={search.isPending || !text.trim()}>Search</Button>
 		</form>
+		<FieldError class="mt-2 text-sm text-destructive" message={fieldErrors.term} />
 		{#if failure}
 			<p role="alert" class="text-sm text-destructive">{failure}</p>
 		{/if}

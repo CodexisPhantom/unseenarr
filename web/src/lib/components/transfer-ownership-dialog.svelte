@@ -2,10 +2,12 @@
 	import { invalidateAll } from '$app/navigation';
 	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import FieldError from '#lib/components/field-error.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Dialog from '#lib/components/ui/dialog/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
+	import { applyError, problemError } from '#lib/problem-errors.js';
 	import { session } from '#lib/session.svelte.js';
 	import type { components } from '#lib/api/schema.js';
 
@@ -22,6 +24,7 @@
 	let keepRoleId = $state('');
 	let password = $state('');
 	let failure = $state('');
+	let fieldErrors = $state<Record<string, string>>({});
 
 	const candidates = $derived(
 		users.filter((user) => !user.disabled && user.id !== session.me?.user.id)
@@ -35,6 +38,7 @@
 		keepRoleId = '';
 		password = '';
 		failure = '';
+		fieldErrors = {};
 	});
 
 	const transfer = createMutation(() => ({
@@ -46,7 +50,7 @@
 					...(keepRoleId ? { keepRoleId: Number(keepRoleId) } : {})
 				}
 			});
-			if (error) throw new Error(error.detail ?? error.title);
+			if (error) throw problemError(error);
 		},
 		onSuccess: async () => {
 			open = false;
@@ -54,7 +58,13 @@
 			// The session reloads `/me`: the caller is no longer an Owner.
 			await invalidateAll();
 		},
-		onError: (error) => (failure = error.message)
+		onError: (error) => {
+			const applied = applyError(error, {
+				fields: ['targetUserId', 'keepRoleId', 'password']
+			});
+			fieldErrors = applied.fields;
+			failure = applied.formError;
+		}
 	}));
 </script>
 
@@ -86,6 +96,7 @@
 						<option value={user.id}>{user.name} ({user.email})</option>
 					{/each}
 				</select>
+				<FieldError message={fieldErrors.targetUserId} />
 			</div>
 			<div class="grid gap-2">
 				<Label for="transfer-keep">Role you keep</Label>
@@ -99,6 +110,7 @@
 						<option value={String(role.id)}>{role.name}</option>
 					{/each}
 				</select>
+				<FieldError message={fieldErrors.keepRoleId} />
 			</div>
 			<div class="grid gap-2">
 				<Label for="transfer-password">Your password</Label>
@@ -109,6 +121,7 @@
 					autocomplete="current-password"
 					bind:value={password}
 				/>
+				<FieldError message={fieldErrors.password} />
 			</div>
 			{#if failure}
 				<p role="alert" class="text-sm text-destructive">{failure}</p>

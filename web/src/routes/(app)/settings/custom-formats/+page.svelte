@@ -8,6 +8,7 @@
 	import CustomFormatExportDialog from '#lib/components/custom-format-export-dialog.svelte';
 	import CustomFormatFormDialog from '#lib/components/custom-format-form-dialog.svelte';
 	import CustomFormatImportDialog from '#lib/components/custom-format-import-dialog.svelte';
+	import FieldError from '#lib/components/field-error.svelte';
 	import NoAccess from '#lib/components/no-access.svelte';
 	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
@@ -25,6 +26,7 @@
 		type CustomFormatTestResult
 	} from '#lib/custom-formats.js';
 	import { mediaKindLabel } from '#lib/root-folders.js';
+	import { applyError, problemError } from '#lib/problem-errors.js';
 	import { session } from '#lib/session.svelte.js';
 
 	const read = $derived(session.can('profiles:read'));
@@ -57,6 +59,7 @@
 	let movieYear = $state('');
 	let testResult = $state.raw<CustomFormatTestResult | null>(null);
 	let testError = $state('');
+	let testFieldErrors = $state<Record<string, string>>({});
 
 	const queryClient = useQueryClient();
 
@@ -129,15 +132,21 @@
 					movieYear: parsedYear
 				}
 			});
-			if (!data) throw new Error(error ? problemMessage(error) : 'Test failed.');
+			if (!data) throw problemError(error, 'Test failed.');
 			return data;
 		},
 		onSuccess: (data) => {
 			testError = '';
+			testFieldErrors = {};
 			testResult = data;
 		},
 		onError: (error) => {
-			testError = error.message;
+			const applied = applyError(error, {
+				fields: ['releaseName', 'movieYear'],
+				aliases: { sizeBytes: 'sizeGib' }
+			});
+			testFieldErrors = applied.fields;
+			testError = applied.formError;
 		}
 	}));
 </script>
@@ -297,6 +306,7 @@
 							placeholder="The.Matrix.1999.2160p.UHD.BluRay.REMUX.HDR.HEVC.TrueHD.7.1.Atmos-FGT"
 							bind:value={releaseName}
 						/>
+						<FieldError message={testFieldErrors.releaseName} />
 					</div>
 					<div class="grid gap-1.5 sm:col-span-2">
 						<Label for="test-size">Size (GiB, optional)</Label>
@@ -308,6 +318,7 @@
 							placeholder="e.g. 15"
 							bind:value={sizeGib}
 						/>
+						<FieldError message={testFieldErrors.sizeGib} />
 					</div>
 					<div class="grid gap-1.5 sm:col-span-2">
 						<Label for="test-year">Movie year (optional)</Label>
@@ -319,6 +330,7 @@
 							placeholder="e.g. 1999"
 							bind:value={movieYear}
 						/>
+						<FieldError message={testFieldErrors.movieYear} />
 					</div>
 				</div>
 

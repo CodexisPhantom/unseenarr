@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import FieldError from '#lib/components/field-error.svelte';
 	import { loadChoices, lookupYear, pickId, saveChoices, type MovieLookup } from '#lib/add.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
@@ -9,6 +10,7 @@
 	import * as Select from '#lib/components/ui/select/index.js';
 	import { Switch } from '#lib/components/ui/switch/index.js';
 	import { availabilityNames, type Movie } from '#lib/library.js';
+	import { applyError, problemError } from '#lib/problem-errors.js';
 
 	type Tag = { id: number; label: string };
 	type RootFolder = { id: number; path: string; accessible: boolean };
@@ -37,6 +39,7 @@
 	let searchOnAdd = $state(false);
 	let tagIds = $state<number[]>([]);
 	let failure = $state('');
+	let fieldErrors = $state<Record<string, string>>({});
 
 	// Start from the remembered folder and profile each time the dialog opens.
 	$effect(() => {
@@ -55,6 +58,7 @@
 		searchOnAdd = false;
 		tagIds = [];
 		failure = '';
+		fieldErrors = {};
 	});
 
 	const queryClient = useQueryClient();
@@ -74,7 +78,7 @@
 					tags: tagIds
 				}
 			});
-			if (!data) throw new Error(error?.detail ?? error?.title ?? 'The movie could not be added.');
+			if (!data) throw problemError(error, 'The movie could not be added.');
 			return data;
 		},
 		onSuccess: async (movie) => {
@@ -83,7 +87,14 @@
 			open = false;
 			onadded(movie);
 		},
-		onError: (error) => (failure = error.message)
+		onError: (error) => {
+			const applied = applyError(error, {
+				fields: ['rootFolderId', 'minimumAvailability', 'tags'],
+				aliases: { qualityProfileIds: 'profileId' }
+			});
+			fieldErrors = applied.fields;
+			failure = applied.formError;
+		}
 	}));
 
 	function toggleTag(id: number, on: boolean) {
@@ -125,6 +136,7 @@
 						{/each}
 					</Select.Content>
 				</Select.Root>
+				<FieldError message={fieldErrors.rootFolderId} />
 			</div>
 			<div class="grid gap-2">
 				<Label for="add-profile">Quality profile</Label>
@@ -142,6 +154,7 @@
 						{/each}
 					</Select.Content>
 				</Select.Root>
+				<FieldError message={fieldErrors.profileId} />
 			</div>
 			<div class="grid gap-2">
 				<Label for="add-availability">Minimum availability</Label>
@@ -155,6 +168,7 @@
 						{/each}
 					</Select.Content>
 				</Select.Root>
+				<FieldError message={fieldErrors.minimumAvailability} />
 			</div>
 			<div class="flex items-center justify-between gap-4">
 				<Label for="add-monitored">Monitored</Label>
@@ -179,6 +193,7 @@
 							{tag.label}
 						</Label>
 					{/each}
+					<FieldError message={fieldErrors.tags} />
 				</fieldset>
 			{/if}
 			{#if failure}
