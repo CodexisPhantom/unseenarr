@@ -14,8 +14,8 @@ This document explains the conventions. The compat APIs are in
 | Users, roles, API keys | `/users`, `/roles`, `/api-keys` | M1 |
 | Audit log | `/audit-log` | M1 |
 | Permission catalog | `/permissions` | M1 |
-| Movies | `/movies`, `/movies/lookup`, `/movies/{id}/profiles`, `/movies/{id}/profiles/{pid}/primary`, `/movies/{id}/files`, `/movies/{id}/search` | M2, M5 |
-| Shows | `/shows`, `/shows/lookup`, `/shows/{id}/profiles`, `/shows/{id}/seasons/{season_number}`, `/shows/{id}/episodes/{episode_id}`, `/shows/{id}/search` | M7 |
+| Movies | `/movies`, `/movies/bulk-edit`, `/movies/lookup`, `/movies/{id}/profiles`, `/movies/{id}/profiles/{pid}/primary`, `/movies/{id}/files`, `/movies/{id}/search` | M2, M5, #354 |
+| Shows | `/shows`, `/shows/bulk-edit`, `/shows/lookup`, `/shows/{id}/profiles`, `/shows/{id}/seasons/{season_number}`, `/shows/{id}/episodes/{episode_id}`, `/shows/{id}/search` | M7, #354 |
 | Collections | `/collections` | M2 |
 | Root folders, tags | `/root-folders`, `/tags` | M2 |
 | Quality profiles, qualities | `/quality-profiles`, `/qualities` | M2 |
@@ -166,6 +166,42 @@ announced. The new movies are monitored and carry the collection's defaults.
 TMDB is asked before anything is stored, so a TMDB failure leaves the
 collection as it was; send the request again to retry. The scheduled check
 for new movies of a monitored collection is M5.
+
+## Bulk editing
+
+`POST /movies/bulk-edit` and `POST /shows/bulk-edit` (`library:edit`, #354)
+apply one change to many items. The body carries `ids` (positive ids;
+duplicates are ignored) plus any of the fields below. Validation runs
+first, then the change is one transaction: every item changes or none
+does. An unknown, missing or out-of-scope id answers 404 and changes
+nothing, as do a bad `minimumAvailability` or `monitorNewItems`, unknown
+tag or profile ids, and a profile of the wrong media kind. The response
+is the changed items in the order of `ids`. One `movie.updated` or
+`show.updated` audit event is recorded per item, and one change event is
+published per item.
+
+- `monitored`: the stored value on every item.
+- Movies: `minimumAvailability`. Shows: `monitorNewItems` (`all` or `none`).
+- Tags: `tags` replaces the whole tag set on every item and cannot be
+  combined with `addTags` or `removeTags`. `addTags` and `removeTags` add
+  or remove tag ids on every item. An id in both lists is removed.
+- `qualityProfileId`: makes that quality profile the primary profile of
+  every item, attaching it first when the item does not have it yet. This
+  differs from the single-item `primaryProfileId`, which names an
+  existing attachment. Attaching needs `library:add` in the item's
+  library, checked per item before any write. A caller without it gets
+  404 for the whole request and nothing changes.
+- Shows only: `seasons` is a list of `{seasonNumber, monitored}` pairs.
+  Each pair is applied to every show that has that season and cascades to
+  its episodes. A season a show does not have is skipped. A repeated
+  season number keeps its last flag. This is the bulk season pass editor.
+
+The root folder is not a bulk field. It is set when a movie or show is
+added (the same limitation as the compat `PUT /movie`,
+docs/14-compatibility.md), and changing it for an item whose folder is on
+disk would also need the folder moved. Moving folders on a root folder
+change is a separate feature, so no edit route, single or bulk, changes
+`rootFolderId` today.
 
 ## Release search and grab
 

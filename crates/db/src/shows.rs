@@ -1254,49 +1254,206 @@ pub async fn update_with_seasons(
     seasons: &[(i32, bool)],
 ) -> Result<shows::Model, ShowError> {
     let txn = db.begin().await?;
+    let show = update_with_seasons_in(&txn, id, &patch, seasons).await?;
+    txn.commit().await?;
+    Ok(show)
+}
+
+/// The body of [`update_with_seasons`] on an existing transaction, so
+/// callers can run it for many shows inside one larger transaction. The
+/// caller commits or rolls back.
+async fn update_with_seasons_in(
+    txn: &sea_orm::DatabaseTransaction,
+    id: i32,
+    patch: &Patch,
+    seasons: &[(i32, bool)],
+) -> Result<shows::Model, ShowError> {
     let current = shows::Entity::find_by_id(id)
-        .one(&txn)
+        .one(txn)
         .await?
         .ok_or(ShowError::NotFound)?;
     let mut show: shows::ActiveModel = current.into();
     if let Some(monitored) = patch.monitored {
         show.monitored = Set(monitored);
     }
-    if let Some(monitor_new_items) = patch.monitor_new_items {
-        show.monitor_new_items = Set(monitor_new_items);
+    if let Some(monitor_new_items) = &patch.monitor_new_items {
+        show.monitor_new_items = Set(monitor_new_items.clone());
     }
     show.updated_at = Set(crate::now());
-    let show = show.update(&txn).await?;
+    let show = show.update(txn).await?;
     if let Some(tags) = &patch.tags {
-        set_tags(&txn, id, tags).await?;
+        set_tags(txn, id, tags).await?;
     }
     if let Some(profile_id) = patch.primary_profile_id {
         let profiles = show_profiles::Entity::find()
             .filter(show_profiles::Column::ShowId.eq(id))
-            .all(&txn)
+            .all(txn)
             .await?;
         if !profiles.iter().any(|p| p.id == profile_id) {
             return Err(ShowError::UnknownReference);
         }
-        // At most one primary row can exist, so clear the old one first.
-        show_profiles::Entity::update_many()
-            .col_expr(show_profiles::Column::IsPrimary, false.into())
-            .filter(show_profiles::Column::ShowId.eq(id))
-            .exec(&txn)
-            .await?;
-        show_profiles::Entity::update_many()
-            .col_expr(show_profiles::Column::IsPrimary, true.into())
-            .filter(show_profiles::Column::Id.eq(profile_id))
-            .exec(&txn)
-            .await?;
+        make_primary(txn, id, profile_id).await?;
     }
     for &(season_number, monitored) in seasons {
-        set_season_monitored_in(&txn, id, season_number, monitored)
+        set_season_monitored_in(txn, id, season_number, monitored)
             .await?
             .ok_or(ShowError::NotFound)?;
     }
-    txn.commit().await?;
     Ok(show)
+}
+
+/// Makes the profile attachment `profile_id` of show `id` the primary one.
+/// At most one primary row can exist, so the old one is cleared first.
+async fn make_primary(
+    txn: &sea_orm::DatabaseTransaction,
+    id: i32,
+    profile_id: i32,
+) -> Result<(), ShowError> {
+    show_profiles::Entity::update_many()
+        .col_expr(show_profiles::Column::IsPrimary, false.into())
+        .filter(show_profiles::Column::ShowId.eq(id))
+        .exec(txn)
+        .await?;
+    show_profiles::Entity::update_many()
+        .col_expr(show_profiles::Column::IsPrimary, true.into())
+        .filter(show_profiles::Column::Id.eq(profile_id))
+        .exec(txn)
+        .await?;
+    Ok(())
+}
+
+/// The editable parts of many shows at once. `None` and empty tag lists
+/// keep the stored value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BulkPatch {
+    pub monitored: Option<bool>,
+    pub monitor_new_items: Option<String>,
+    /// Replaces the whole tag set when set, as [`Patch::tags`] does.
+    pub tags: Option<Vec<i32>>,
+    /// Tag ids added to every show's tag set.
+    pub add_tags: Vec<i32>,
+    /// Tag ids removed from every show's tag set. An id in both lists is
+    /// removed (the caller validates that the lists hold existing tag ids).
+    pub remove_tags: Vec<i32>,
+    /// A `quality_profiles` id made the primary profile of every show,
+    /// attached first when the show does not have it yet.
+    pub quality_profile_id: Option<i32>,
+}
+
+/// Applies `patch` to every show in `ids` in one transaction, then sets the
+/// monitored flag of each `(season_number, monitored)` pair on every show
+/// that has that season (a repeated season number keeps its last flag).
+/// Either every show changes or none does. Returns the changed shows in
+/// `ids` order. `NotFound` when a show is missing.
+pub async fn bulk_update(
+    db: &DatabaseConnection,
+    ids: &[i32],
+    patch: &BulkPatch,
+    seasons: &[(i32, bool)],
+) -> Result<Vec<shows::Model>, ShowError> {
+    let flags: Vec<(i32, bool)> = {
+        let mut seen: Vec<(i32, bool)> = Vec::new();
+        for &(season_number, monitored) in seasons {
+            if let Some(entry) = seen.iter_mut().find(|entry| entry.0 == season_number) {
+                entry.1 = monitored;
+            } else {
+                seen.push((season_number, monitored));
+            }
+        }
+        seen
+    };
+    let txn = db.begin().await?;
+    let mut updated = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let current = shows::Entity::find_by_id(id)
+            .one(&txn)
+            .await?
+            .ok_or(ShowError::NotFound)?;
+        let mut show: shows::ActiveModel = current.into();
+        if let Some(monitored) = patch.monitored {
+            show.monitored = Set(monitored);
+        }
+        if let Some(monitor_new_items) = &patch.monitor_new_items {
+            show.monitor_new_items = Set(monitor_new_items.clone());
+        }
+        show.updated_at = Set(crate::now());
+        updated.push(show.update(&txn).await?);
+        if let Some(tags) = &patch.tags {
+            set_tags(&txn, id, tags).await?;
+        } else if !patch.add_tags.is_empty() || !patch.remove_tags.is_empty() {
+            let mut kept = tag_ids_of_in(&txn, id).await?;
+            kept.retain(|tag| !patch.remove_tags.contains(tag));
+            for tag in &patch.add_tags {
+                if !patch.remove_tags.contains(tag) && !kept.contains(tag) {
+                    kept.push(*tag);
+                }
+            }
+            set_tags(&txn, id, &kept).await?;
+        }
+        if let Some(quality_profile_id) = patch.quality_profile_id {
+            let existing = show_profiles::Entity::find()
+                .filter(show_profiles::Column::ShowId.eq(id))
+                .filter(show_profiles::Column::QualityProfileId.eq(quality_profile_id))
+                .one(&txn)
+                .await?;
+            match existing {
+                Some(link) => make_primary(&txn, id, link.id).await?,
+                None => {
+                    show_profiles::Entity::update_many()
+                        .col_expr(show_profiles::Column::IsPrimary, false.into())
+                        .filter(show_profiles::Column::ShowId.eq(id))
+                        .exec(&txn)
+                        .await?;
+                    insert_profile(&txn, id, quality_profile_id, true).await?;
+                }
+            }
+        }
+        for &(season_number, monitored) in &flags {
+            set_season_monitored_in(&txn, id, season_number, monitored).await?;
+        }
+    }
+    txn.commit().await?;
+    Ok(updated)
+}
+
+/// One series entry of a season pass change: the patch applied to that
+/// series and the monitored flags of its listed seasons.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SeasonPassPatch {
+    pub id: i32,
+    pub patch: Patch,
+    pub seasons: Vec<(i32, bool)>,
+}
+
+/// Applies every entry in one transaction: either every series changes or
+/// none does. Each season flag cascades to its episodes. Returns the
+/// changed shows in entry order. `NotFound` when a show or any listed
+/// season is missing (the transaction is rolled back either way).
+pub async fn bulk_update_with_seasons(
+    db: &DatabaseConnection,
+    entries: &[SeasonPassPatch],
+) -> Result<Vec<shows::Model>, ShowError> {
+    let txn = db.begin().await?;
+    let mut updated = Vec::with_capacity(entries.len());
+    for entry in entries {
+        updated.push(update_with_seasons_in(&txn, entry.id, &entry.patch, &entry.seasons).await?);
+    }
+    txn.commit().await?;
+    Ok(updated)
+}
+
+async fn tag_ids_of_in(
+    txn: &sea_orm::DatabaseTransaction,
+    show_id: i32,
+) -> Result<Vec<i32>, ShowError> {
+    Ok(show_tags::Entity::find()
+        .filter(show_tags::Column::ShowId.eq(show_id))
+        .order_by_asc(show_tags::Column::TagId)
+        .all(txn)
+        .await?
+        .into_iter()
+        .map(|link| link.tag_id)
+        .collect())
 }
 
 /// Deletes the show row; seasons, episodes, files, downloads and their links
@@ -1695,6 +1852,234 @@ mod tests {
         let updated = set_monitored(&db, alpha, false).await.unwrap().unwrap();
         assert!(!updated.monitored);
         assert!(set_monitored(&db, 999, false).await.unwrap().is_none());
+    }
+
+    async fn profile(db: &DatabaseConnection, name: &str) -> i32 {
+        quality_profiles::ActiveModel {
+            name: Set(name.into()),
+            media_kind: Set("show".into()),
+            upgrade_allowed: Set(true),
+            cutoff_quality_id: Set(7),
+            items: Set(serde_json::json!([])),
+            language: Set("any".into()),
+            min_format_score: Set(0),
+            cutoff_format_score: Set(0),
+            min_upgrade_format_score: Set(1),
+            created_at: Set(NOW.into()),
+            updated_at: Set(NOW.into()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap()
+        .id
+    }
+
+    async fn attach_profile(
+        db: &DatabaseConnection,
+        show_id: i32,
+        quality_profile_id: i32,
+        is_primary: bool,
+    ) {
+        show_profiles::ActiveModel {
+            show_id: Set(show_id),
+            quality_profile_id: Set(quality_profile_id),
+            is_primary: Set(is_primary),
+            created_at: Set(NOW.into()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn bulk_update_changes_every_show_and_named_seasons_or_none() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let (any, hd) = (
+            profile(&db, "Bulk Any").await,
+            profile(&db, "Bulk HD").await,
+        );
+        let alpha = show(&db, Some(1), None, "alpha", root).await;
+        let beta = show(&db, Some(2), None, "beta", root).await;
+        attach_profile(&db, alpha, any, true).await;
+        attach_profile(&db, beta, any, true).await;
+        season(&db, alpha, 1, true).await;
+        season(&db, alpha, 2, true).await;
+        season(&db, beta, 1, true).await;
+        let a1 = episode(&db, alpha, 1, 1, true).await;
+        let a2 = episode(&db, alpha, 2, 1, true).await;
+        let b1 = episode(&db, beta, 1, 1, true).await;
+        let tag = crate::tags::create(&db, "kids".into()).await.unwrap();
+        show_tags::ActiveModel {
+            show_id: Set(alpha),
+            tag_id: Set(tag.id),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let ids = [alpha, beta];
+
+        let changed = bulk_update(
+            &db,
+            &ids,
+            &BulkPatch {
+                monitored: Some(false),
+                monitor_new_items: Some("none".into()),
+                remove_tags: vec![tag.id],
+                quality_profile_id: Some(hd),
+                ..BulkPatch::default()
+            },
+            &[(1, false), (3, false)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(changed.iter().map(|s| s.id).collect::<Vec<_>>(), ids);
+        assert!(changed.iter().all(|s| !s.monitored));
+        assert!(changed.iter().all(|s| s.monitor_new_items == "none"));
+        assert!(tag_ids_of(&db, alpha).await.unwrap().is_empty());
+        for show_id in ids {
+            let links = profiles_of(&db, show_id).await.unwrap();
+            assert_eq!(links.len(), 2);
+            assert_eq!(links[0].quality_profile_id, hd);
+            assert!(links[0].is_primary);
+        }
+        // Season 1 is off everywhere it exists (episodes cascade); season 3
+        // exists nowhere and is skipped; alpha season 2 is untouched.
+        let alpha_seasons = seasons_of(&db, alpha).await.unwrap();
+        assert_eq!(
+            alpha_seasons
+                .iter()
+                .map(|s| (s.season_number, s.monitored))
+                .collect::<Vec<_>>(),
+            [(1, false), (2, true)]
+        );
+        let by_id = episodes_by_ids(&db, &[a1, a2, b1]).await.unwrap();
+        assert_eq!(
+            by_id.iter().map(|e| e.monitored).collect::<Vec<_>>(),
+            [false, true, false]
+        );
+
+        // One missing show rolls the whole change back.
+        assert!(matches!(
+            bulk_update(
+                &db,
+                &[alpha, 999],
+                &BulkPatch {
+                    monitored: Some(true),
+                    ..BulkPatch::default()
+                },
+                &[],
+            )
+            .await,
+            Err(ShowError::NotFound)
+        ));
+        assert!(!find(&db, alpha).await.unwrap().unwrap().monitored);
+    }
+
+    #[tokio::test]
+    async fn bulk_update_with_seasons_changes_every_show_or_none() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let alpha = show(&db, Some(1), None, "alpha", root).await;
+        let beta = show(&db, Some(2), None, "beta", root).await;
+        season(&db, alpha, 1, true).await;
+        season(&db, beta, 1, true).await;
+        episode(&db, alpha, 1, 1, true).await;
+        episode(&db, beta, 1, 1, true).await;
+
+        let changed = bulk_update_with_seasons(
+            &db,
+            &[
+                SeasonPassPatch {
+                    id: alpha,
+                    patch: Patch {
+                        monitored: Some(false),
+                        ..Patch::default()
+                    },
+                    seasons: vec![(1, false)],
+                },
+                SeasonPassPatch {
+                    id: beta,
+                    patch: Patch {
+                        monitored: Some(false),
+                        ..Patch::default()
+                    },
+                    seasons: vec![(1, false)],
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            changed.iter().map(|show| show.id).collect::<Vec<_>>(),
+            [alpha, beta]
+        );
+        assert!(changed.iter().all(|show| !show.monitored));
+        for show_id in [alpha, beta] {
+            let seasons = seasons_of(&db, show_id).await.unwrap();
+            assert_eq!(
+                seasons
+                    .iter()
+                    .map(|season| season.monitored)
+                    .collect::<Vec<_>>(),
+                [false]
+            );
+            let episodes = episodes_of(&db, show_id).await.unwrap();
+            assert_eq!(
+                episodes
+                    .iter()
+                    .map(|episode| episode.monitored)
+                    .collect::<Vec<_>>(),
+                [false]
+            );
+        }
+
+        // The second entry names a season beta does not have, so the
+        // whole change rolls back and alpha keeps its stored flags.
+        assert!(matches!(
+            bulk_update_with_seasons(
+                &db,
+                &[
+                    SeasonPassPatch {
+                        id: alpha,
+                        patch: Patch {
+                            monitored: Some(true),
+                            ..Patch::default()
+                        },
+                        seasons: vec![(1, true)],
+                    },
+                    SeasonPassPatch {
+                        id: beta,
+                        patch: Patch {
+                            monitored: Some(true),
+                            ..Patch::default()
+                        },
+                        seasons: vec![(99, true)],
+                    },
+                ],
+            )
+            .await,
+            Err(ShowError::NotFound)
+        ));
+        assert!(!find(&db, alpha).await.unwrap().unwrap().monitored);
+        let seasons = seasons_of(&db, alpha).await.unwrap();
+        assert_eq!(
+            seasons
+                .iter()
+                .map(|season| season.monitored)
+                .collect::<Vec<_>>(),
+            [false]
+        );
+        let episodes = episodes_of(&db, alpha).await.unwrap();
+        assert_eq!(
+            episodes
+                .iter()
+                .map(|episode| episode.monitored)
+                .collect::<Vec<_>>(),
+            [false]
+        );
     }
 
     #[tokio::test]

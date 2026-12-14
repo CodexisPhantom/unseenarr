@@ -799,6 +799,71 @@ impl MovieRequest {
     }
 }
 
+/// The body of `PUT /movie/editor`. A client sends the fields it knows, so
+/// everything is optional and anything else is ignored. `rootFolderPath`,
+/// `moveFiles`, `deleteFiles` and `addImportExclusion` ride along in the
+/// upstream resource; the API layer accepts and ignores them (docs/14).
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MovieEditorRequest {
+    pub movie_ids: Option<Vec<i32>>,
+    pub monitored: Option<bool>,
+    pub quality_profile_id: Option<i32>,
+    pub minimum_availability: Option<MovieStatusType>,
+    pub root_folder_path: Option<String>,
+    pub tags: Option<Vec<i32>>,
+    pub apply_tags: Option<ApplyTags>,
+}
+
+/// What `PUT /movie/editor` asks Unseenarr to change. `None` and empty tag
+/// lists keep the stored value. Exactly one of `tags`, `add_tags` and
+/// `remove_tags` is set when the body carried tags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateMovieEditor {
+    pub movie_ids: Vec<i32>,
+    pub quality_profile_id: Option<i32>,
+    pub monitored: Option<bool>,
+    pub minimum_availability: Option<MinimumAvailability>,
+    /// Replaces the whole tag set.
+    pub tags: Option<Vec<i32>>,
+    pub add_tags: Vec<i32>,
+    pub remove_tags: Vec<i32>,
+}
+
+impl MovieEditorRequest {
+    /// A bulk change: it needs at least one positive movie id. `applyTags`
+    /// defaults to `replace` when the body carries tags without it.
+    pub fn into_editor(self) -> Result<UpdateMovieEditor, MapError> {
+        let movie_ids: Vec<i32> = self
+            .movie_ids
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|id| *id > 0)
+            .collect();
+        if movie_ids.is_empty() {
+            return Err(MapError::Missing("movieIds"));
+        }
+        let (tags, add_tags, remove_tags) = match (self.tags, self.apply_tags) {
+            (None, _) => (None, Vec::new(), Vec::new()),
+            (Some(tags), Some(ApplyTags::Add)) => (None, tags, Vec::new()),
+            (Some(tags), Some(ApplyTags::Remove)) => (None, Vec::new(), tags),
+            (Some(tags), _) => (Some(tags), Vec::new(), Vec::new()),
+        };
+        Ok(UpdateMovieEditor {
+            movie_ids,
+            quality_profile_id: self.quality_profile_id.filter(|id| *id > 0),
+            monitored: self.monitored,
+            minimum_availability: self
+                .minimum_availability
+                .map(MinimumAvailability::try_from)
+                .transpose()?,
+            tags,
+            add_tags,
+            remove_tags,
+        })
+    }
+}
+
 // --------------------------------------------------------- quality profiles
 
 /// A quality profile as `quality_profiles` stores it.
@@ -1678,6 +1743,42 @@ mod tests {
             }
         );
         assert_eq!(parse("{}").into_update(), Err(MapError::Missing("id")));
+    }
+
+    #[test]
+    fn a_movie_editor_body_is_read_with_its_tag_mode() {
+        let parse_editor = |body: &str| {
+            serde_json::from_str::<MovieEditorRequest>(body)
+                .unwrap()
+                .into_editor()
+        };
+        // No `applyTags` means `replace`.
+        let replaced = parse_editor(
+            r#"{"movieIds": [1, 2, 0], "monitored": false, "tags": [3], "rootFolderPath": "/elsewhere"}"#,
+        )
+        .unwrap();
+        assert_eq!(replaced.movie_ids, [1, 2]);
+        assert_eq!(replaced.monitored, Some(false));
+        assert_eq!(replaced.tags, Some(vec![3]));
+        assert!(replaced.add_tags.is_empty() && replaced.remove_tags.is_empty());
+
+        let added = parse_editor(
+            r#"{"movieIds": [1], "tags": [3], "applyTags": "add", "qualityProfileId": 4}"#,
+        )
+        .unwrap();
+        assert_eq!(added.tags, None);
+        assert_eq!(added.add_tags, [3]);
+        assert_eq!(added.quality_profile_id, Some(4));
+
+        let removed =
+            parse_editor(r#"{"movieIds": [1], "tags": [3], "applyTags": "remove"}"#).unwrap();
+        assert_eq!(removed.remove_tags, [3]);
+
+        assert_eq!(parse_editor("{}"), Err(MapError::Missing("movieIds")));
+        assert_eq!(
+            parse_editor(r#"{"movieIds": [0]}"#),
+            Err(MapError::Missing("movieIds"))
+        );
     }
 
     #[test]

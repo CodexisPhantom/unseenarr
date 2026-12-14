@@ -15,7 +15,10 @@
 use std::collections::{BTreeSet, HashMap};
 
 use arr_compat::sonarr::dto::SeriesResource;
-use arr_compat::sonarr::map::{MapError, SeasonView, SeriesRequest, SeriesView, series_resource};
+use arr_compat::sonarr::map::{
+    MapError, SeasonPassRequest, SeasonView, SeriesEditorRequest, SeriesRequest, SeriesView,
+    series_resource,
+};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -941,6 +944,296 @@ pub async fn update_series(
     state.publish_show_changed_in_library(update.id, library_id);
 
     Ok(Json(series_resource_of(&state, &updated).await?))
+}
+
+/// `PUT /sonarr/api/v3/series/editor` (`library:edit`): the bulk form of
+/// [`update_series`]. `qualityProfileId` makes the profile the primary one
+/// of every series, attaching it first when a series does not have it yet
+/// (an attach needs `library:add` in the series' library, as in the native
+/// profile routes). `tags` follows `applyTags` (`add`, `remove` or
+/// `replace`, default `replace`) instead of the single update's
+/// accepted-and-ignored tags. `rootFolderPath`, `language`, `seriesType`,
+/// `seasonFolder`, `moveFiles`, `deleteFiles` and `addImportListExclusion`
+/// are accepted and ignored, as on `PUT /series`; the root folder is set
+/// at add time (docs/14). Every id must name a series in scope; one
+/// missing or out-of-scope id refuses the whole request and changes
+/// nothing.
+pub async fn bulk_update_series(
+    caller: ApiKeyCaller,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    body: Result<CompatJson<SeriesEditorRequest>, CompatError>,
+) -> Result<Json<Vec<SeriesResource>>, CompatError> {
+    let CompatJson(request) = body?;
+    let update = request.into_editor().map_err(map_error)?;
+    let mut ids: Vec<i32> = Vec::new();
+    for id in &update.series_ids {
+        if !ids.contains(id) {
+            ids.push(*id);
+        }
+    }
+    let mut tag_ids: Vec<i32> = update.tags.clone().unwrap_or_default();
+    tag_ids.extend(update.add_tags.iter().copied());
+    tag_ids.extend(update.remove_tags.iter().copied());
+    for tag_id in &tag_ids {
+        if db::tags::find(&state.db, *tag_id)
+            .await
+            .map_err(db_failed)?
+            .is_none()
+        {
+            return Err(CompatError::validation(
+                "tags",
+                "must be ids of existing tags",
+            ));
+        }
+    }
+    if let Some(profile_id) = update.quality_profile_id {
+        let found = db::profiles::find(&state.db, profile_id)
+            .await
+            .map_err(db_failed)?;
+        if !found.is_some_and(|profile| profile.media_kind == db::profiles::SHOW) {
+            return Err(CompatError::validation(
+                "qualityProfileId",
+                "must be the id of an existing show quality profile",
+            ));
+        }
+    }
+    let mut shows: Vec<StoredShow> = Vec::with_capacity(ids.len());
+    for &id in &ids {
+        shows.push(
+            db::shows::find(&state.db, id)
+                .await
+                .map_err(db_failed)?
+                .ok_or_else(CompatError::not_found)?,
+        );
+    }
+    let mut library_ids: Vec<i32> = Vec::with_capacity(shows.len());
+    struct SeriesBefore {
+        monitored: bool,
+        monitor_new_items: String,
+        tags: Vec<i32>,
+        quality_profile_id: Option<i32>,
+        profile_ids: Vec<i32>,
+    }
+    let mut before: Vec<SeriesBefore> = Vec::with_capacity(shows.len());
+    for show in &shows {
+        let library_id = library_of_folder(
+            &state,
+            &caller,
+            Permission::LibraryEdit,
+            show.root_folder_id,
+        )
+        .await?;
+        let links = db::shows::profiles_of(&state.db, show.id)
+            .await
+            .map_err(db_failed)?;
+        if let Some(profile_id) = update.quality_profile_id
+            && !links
+                .iter()
+                .any(|link| link.quality_profile_id == profile_id)
+            && !caller.allows_in_library(Permission::LibraryAdd, library_id)
+        {
+            return Err(CompatError::not_found());
+        }
+        let primary_quality = db::shows::primary_profile(&state.db, show.id)
+            .await
+            .map_err(db_failed)?
+            .map(|link| link.quality_profile_id);
+        before.push(SeriesBefore {
+            monitored: show.monitored,
+            monitor_new_items: show.monitor_new_items.clone(),
+            tags: db::shows::tag_ids_of(&state.db, show.id)
+                .await
+                .map_err(db_failed)?,
+            quality_profile_id: primary_quality,
+            profile_ids: links.iter().map(|link| link.quality_profile_id).collect(),
+        });
+        library_ids.push(library_id);
+    }
+    let updated = db::shows::bulk_update(
+        &state.db,
+        &ids,
+        &db::shows::BulkPatch {
+            monitored: update.monitored,
+            monitor_new_items: update
+                .monitor_new_items
+                .map(|value| value.wire().to_owned()),
+            tags: update.tags.clone(),
+            add_tags: update.add_tags.clone(),
+            remove_tags: update.remove_tags.clone(),
+            quality_profile_id: update.quality_profile_id,
+        },
+        &[],
+    )
+    .await
+    .map_err(|error| match error {
+        db::shows::ShowError::NotFound => CompatError::not_found(),
+        db::shows::ShowError::Db(error) => db_failed(error),
+        other => {
+            tracing::error!(
+                ?other,
+                "sonarr compat series editor: unexpected bulk update error"
+            );
+            CompatError::internal()
+        }
+    })?;
+    let actor = Actor::of(&state, &caller).await;
+    for (index, show) in updated.iter().enumerate() {
+        let before = &before[index];
+        let (before_monitored, before_new_items, before_tags, before_quality, before_profiles) = (
+            before.monitored,
+            &before.monitor_new_items,
+            &before.tags,
+            before.quality_profile_id,
+            &before.profile_ids,
+        );
+        let after_tags = db::shows::tag_ids_of(&state.db, show.id)
+            .await
+            .map_err(db_failed)?;
+        let after_quality = db::shows::primary_profile(&state.db, show.id)
+            .await
+            .map_err(db_failed)?
+            .map(|link| link.quality_profile_id);
+        let event = Event::new("show.updated").target("show", show.id).data(
+            Changes::new()
+                .field("monitored", before_monitored, show.monitored)
+                .field("monitorNewItems", before_new_items, &show.monitor_new_items)
+                .field("tags", before_tags, &after_tags)
+                .field("qualityProfileId", before_quality, after_quality)
+                .into_data(),
+        );
+        record(&state, &actor, &ip, event).await;
+        if let Some(profile_id) = update.quality_profile_id
+            && !before_profiles.contains(&profile_id)
+        {
+            let event = Event::new("show.profile_added")
+                .target("show", show.id)
+                .data(json!({ "qualityProfileId": profile_id }));
+            record(&state, &actor, &ip, event).await;
+        }
+        state.publish_show_changed_in_library(show.id, library_ids[index]);
+    }
+    let mut resources = Vec::with_capacity(updated.len());
+    for show in &updated {
+        resources.push(series_resource_of(&state, show).await?);
+    }
+    Ok(Json(resources))
+}
+
+/// `POST /sonarr/api/v3/seasonpass` (`library:edit`): sets the monitored
+/// flag of each listed series and of each listed season (cascading to its
+/// episodes). `monitoringOptions` is accepted and ignored: Unseenarr has
+/// no episode-level monitoring rule to apply from it (docs/14). Every
+/// series must be in scope and own every listed season; validation runs
+/// before any write and the change is one transaction, so a bad entry
+/// or a failed write changes nothing.
+pub async fn season_pass(
+    caller: ApiKeyCaller,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    body: Result<CompatJson<SeasonPassRequest>, CompatError>,
+) -> Result<Json<Vec<SeriesResource>>, CompatError> {
+    let CompatJson(request) = body?;
+    let mut entries = request.into_season_pass().map_err(map_error)?;
+    // A repeated series id keeps its last entry.
+    let mut deduped: Vec<arr_compat::sonarr::map::SeasonPassSeries> = Vec::new();
+    for entry in entries.drain(..) {
+        if let Some(slot) = deduped.iter_mut().find(|slot| slot.id == entry.id) {
+            *slot = entry;
+        } else {
+            deduped.push(entry);
+        }
+    }
+    let mut library_ids: Vec<i32> = Vec::with_capacity(deduped.len());
+    for entry in &deduped {
+        let show = db::shows::find(&state.db, entry.id)
+            .await
+            .map_err(db_failed)?
+            .ok_or_else(CompatError::not_found)?;
+        library_ids.push(
+            library_of_folder(
+                &state,
+                &caller,
+                Permission::LibraryEdit,
+                show.root_folder_id,
+            )
+            .await?,
+        );
+        if !entry.seasons.is_empty() {
+            let stored = db::shows::seasons_of(&state.db, entry.id)
+                .await
+                .map_err(db_failed)?;
+            let known: BTreeSet<i32> = stored.iter().map(|season| season.season_number).collect();
+            if entry
+                .seasons
+                .iter()
+                .any(|season| !known.contains(&season.season_number))
+            {
+                return Err(CompatError::validation(
+                    "seasons",
+                    "must be season numbers of the series",
+                ));
+            }
+        }
+    }
+    let patches: Vec<db::shows::SeasonPassPatch> = deduped
+        .iter()
+        .map(|entry| db::shows::SeasonPassPatch {
+            id: entry.id,
+            patch: db::shows::Patch {
+                monitored: entry.monitored,
+                ..db::shows::Patch::default()
+            },
+            seasons: entry
+                .seasons
+                .iter()
+                .map(|season| (season.season_number, season.monitored))
+                .collect(),
+        })
+        .collect();
+    let updated = db::shows::bulk_update_with_seasons(&state.db, &patches)
+        .await
+        .map_err(|error| match error {
+            db::shows::ShowError::NotFound => {
+                CompatError::validation("seasons", "must be season numbers of the series")
+            }
+            db::shows::ShowError::Db(error) => db_failed(error),
+            other => {
+                tracing::error!(?other, "sonarr compat seasonpass: unexpected update error");
+                CompatError::internal()
+            }
+        })?;
+    let actor = Actor::of(&state, &caller).await;
+    let mut resources = Vec::with_capacity(deduped.len());
+    for (index, entry) in deduped.iter().enumerate() {
+        let updated = &updated[index];
+        let mut data = serde_json::Map::new();
+        if let Some(monitored) = entry.monitored {
+            data.insert("monitored".into(), json!(monitored));
+        }
+        if !entry.seasons.is_empty() {
+            data.insert(
+                "seasons".into(),
+                json!(
+                    entry
+                        .seasons
+                        .iter()
+                        .map(|season| json!({
+                            "seasonNumber": season.season_number,
+                            "monitored": season.monitored,
+                        }))
+                        .collect::<Vec<_>>()
+                ),
+            );
+        }
+        let event = Event::new("show.updated")
+            .target("show", entry.id)
+            .data(serde_json::Value::Object(data));
+        record(&state, &actor, &ip, event).await;
+        state.publish_show_changed_in_library(entry.id, library_ids[index]);
+        resources.push(series_resource_of(&state, updated).await?);
+    }
+    Ok(Json(resources))
 }
 
 #[derive(Debug, Deserialize, Default)]

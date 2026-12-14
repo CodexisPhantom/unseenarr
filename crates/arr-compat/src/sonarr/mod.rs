@@ -95,6 +95,20 @@ pub const COMPAT_ENDPOINTS: &[CompatEndpoint] = &[
         fixture: "series.json",
         status: 200,
     },
+    // Upstream answers these two without a body; Unseenarr sends the
+    // changed series resources and clients ignore the difference.
+    CompatEndpoint {
+        method: "PUT",
+        path: "/sonarr/api/v3/series/editor",
+        fixture: "",
+        status: 200,
+    },
+    CompatEndpoint {
+        method: "POST",
+        path: "/sonarr/api/v3/seasonpass",
+        fixture: "",
+        status: 200,
+    },
     CompatEndpoint {
         method: "DELETE",
         path: "/sonarr/api/v3/series/{id}",

@@ -2,11 +2,15 @@
 	import { resolve } from '$app/paths';
 	import { createQuery } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import { distinctSeasonNumbers, toggleId } from '#lib/bulk-edit.js';
 	import LibrarySwitch from '#lib/components/library-switch.svelte';
 	import NoAccess from '#lib/components/no-access.svelte';
+	import ShowBulkEditDialog from '#lib/components/show-bulk-edit-dialog.svelte';
 	import ShowMonitoredSwitch from '#lib/components/show-monitored-switch.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
+	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
+	import { Label } from '#lib/components/ui/label/index.js';
 	import * as Select from '#lib/components/ui/select/index.js';
 	import { posterUrl, type MonitoredFilter, type SortDirection, type SortKey } from '#lib/library.js';
 	import { session } from '#lib/session.svelte.js';
@@ -26,6 +30,25 @@
 			return data;
 		}
 	}));
+	const canEdit = $derived(session.can('library:edit'));
+	const tags = createQuery(() => ({
+		queryKey: ['tags'],
+		enabled: read && canEdit,
+		queryFn: async () => {
+			const { data, error } = await api.GET('/api/v1/tags');
+			if (!data) throw new Error(error?.detail ?? 'The tags could not be loaded.');
+			return data;
+		}
+	}));
+	const profiles = createQuery(() => ({
+		queryKey: ['quality-profiles'],
+		enabled: read && canEdit && session.can('profiles:read'),
+		queryFn: async () => {
+			const { data, error } = await api.GET('/api/v1/quality-profiles');
+			if (!data) throw new Error(error?.detail ?? 'The profiles could not be loaded.');
+			return data;
+		}
+	}));
 
 	let filters = $state<ShowFilters>({ ...noShowFilters });
 	let sort = $state<SortKey>('title');
@@ -33,9 +56,32 @@
 	let failure = $state('');
 	let shown = $state(CHUNK);
 	let end = $state<HTMLElement | null>(null);
+	let selecting = $state(false);
+	let selected = $state<number[]>([]);
+	let bulkOpen = $state(false);
 
 	const rows = $derived(visibleShows(shows.data ?? [], filters, sort, direction));
 	const page = $derived(rows.slice(0, shown));
+	const showProfiles = $derived(
+		(profiles.data ?? [])
+			.filter((profile) => profile.mediaKind === 'show')
+			.map((profile) => ({ id: profile.id, name: profile.name }))
+	);
+	const seasonNumbers = $derived(
+		distinctSeasonNumbers((shows.data ?? []).filter((show) => selected.includes(show.id)))
+	);
+	const allFilteredSelected = $derived(
+		rows.length > 0 && rows.every((show) => selected.includes(show.id))
+	);
+
+	function setSelecting(next: boolean) {
+		selecting = next;
+		if (!next) selected = [];
+	}
+
+	function setAllFiltered(checked: boolean) {
+		selected = checked ? rows.map((show) => show.id) : [];
+	}
 
 	// A new filter or sort starts at the top again.
 	$effect(() => {
@@ -88,6 +134,16 @@
 		</h1>
 		<div class="flex flex-wrap items-center gap-2">
 			<LibrarySwitch current="shows" />
+			{#if canEdit}
+				<Button
+					size="sm"
+					variant={selecting ? 'default' : 'outline'}
+					aria-pressed={selecting}
+					onclick={() => setSelecting(!selecting)}
+				>
+					Bulk edit
+				</Button>
+			{/if}
 			{#if session.can('library:add')}
 				<Button size="sm" href={`${resolve('add')}?type=show`}>Add a show</Button>
 			{/if}
@@ -130,6 +186,23 @@
 		</Button>
 	</div>
 
+	{#if selecting}
+		<div class="mt-4 flex flex-wrap items-center gap-2">
+			<Label class="gap-2 font-normal">
+				<Checkbox
+					checked={allFilteredSelected}
+					onCheckedChange={(on) => setAllFiltered(on === true)}
+				/>
+				Select all filtered
+			</Label>
+			<span class="text-sm text-muted-foreground">{selected.length} selected</span>
+			<Button size="sm" disabled={selected.length === 0} onclick={() => (bulkOpen = true)}>
+				Edit selected
+			</Button>
+			<Button size="sm" variant="outline" onclick={() => setSelecting(false)}>Done</Button>
+		</div>
+	{/if}
+
 	{#if failure}
 		<p role="alert" class="mt-4 text-sm text-destructive">{failure}</p>
 	{/if}
@@ -154,7 +227,15 @@
 			{#each page as show (show.id)}
 				{@const poster = posterUrl(show.posterPath)}
 				{@const seasons = seasonCount(show)}
-				<li class="card flex flex-col gap-2">
+				<li class="card relative flex flex-col gap-2">
+					{#if selecting}
+						<Checkbox
+							class="absolute left-2 top-2 z-10 bg-background"
+							checked={selected.includes(show.id)}
+							onCheckedChange={() => (selected = toggleId(selected, show.id))}
+							aria-label={`Select ${show.title}`}
+						/>
+					{/if}
 					<a href={resolve('/(app)/shows/[id]', { id: String(show.id) })} class="block overflow-hidden rounded-lg border bg-muted">
 						{#if poster}
 							<img
@@ -193,6 +274,18 @@
 	{#if page.length < rows.length}
 		<div bind:this={end} class="h-8" aria-hidden="true"></div>
 	{/if}
+
+	<ShowBulkEditDialog
+		bind:open={bulkOpen}
+		ids={selected}
+		onsaved={() => {
+			selected = [];
+			selecting = false;
+		}}
+		tags={tags.data ?? []}
+		profiles={showProfiles}
+		{seasonNumbers}
+	/>
 {/if}
 
 <style>

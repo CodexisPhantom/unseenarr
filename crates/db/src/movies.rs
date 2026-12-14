@@ -676,19 +676,116 @@ async fn apply_patch(
         if !profiles.iter().any(|p| p.id == profile_id) {
             return Err(MovieError::UnknownReference);
         }
-        // At most one primary row can exist, so clear the old one first.
-        movie_profiles::Entity::update_many()
-            .col_expr(movie_profiles::Column::IsPrimary, false.into())
-            .filter(movie_profiles::Column::MovieId.eq(id))
-            .exec(txn)
-            .await?;
-        movie_profiles::Entity::update_many()
-            .col_expr(movie_profiles::Column::IsPrimary, true.into())
-            .filter(movie_profiles::Column::Id.eq(profile_id))
-            .exec(txn)
-            .await?;
+        make_primary(txn, id, profile_id).await?;
     }
     Ok(())
+}
+
+/// Makes the profile attachment `profile_id` of movie `id` the primary one.
+/// At most one primary row can exist, so the old one is cleared first.
+async fn make_primary(
+    txn: &sea_orm::DatabaseTransaction,
+    id: i32,
+    profile_id: i32,
+) -> Result<(), MovieError> {
+    movie_profiles::Entity::update_many()
+        .col_expr(movie_profiles::Column::IsPrimary, false.into())
+        .filter(movie_profiles::Column::MovieId.eq(id))
+        .exec(txn)
+        .await?;
+    movie_profiles::Entity::update_many()
+        .col_expr(movie_profiles::Column::IsPrimary, true.into())
+        .filter(movie_profiles::Column::Id.eq(profile_id))
+        .exec(txn)
+        .await?;
+    Ok(())
+}
+
+/// The editable parts of many movies at once. `None` and empty tag lists
+/// keep the stored value. An id in both `add_tags` and `remove_tags` is
+/// removed (the caller validates that the lists hold existing tag ids).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BulkPatch {
+    pub monitored: Option<bool>,
+    pub minimum_availability: Option<String>,
+    /// Replaces the whole tag set when set, as [`Patch::tags`] does.
+    pub tags: Option<Vec<i32>>,
+    /// Tag ids added to every movie's tag set.
+    pub add_tags: Vec<i32>,
+    /// Tag ids removed from every movie's tag set.
+    pub remove_tags: Vec<i32>,
+    /// A `quality_profiles` id made the primary profile of every movie,
+    /// attached first when the movie does not have it yet.
+    pub quality_profile_id: Option<i32>,
+}
+
+/// Applies `patch` to every movie in `ids` in one transaction: either every
+/// movie changes or none does. Returns the changed movies in `ids` order.
+/// `NotFound` when a movie is missing.
+pub async fn bulk_update(
+    db: &DatabaseConnection,
+    ids: &[i32],
+    patch: &BulkPatch,
+) -> Result<Vec<Movie>, MovieError> {
+    let txn = db.begin().await?;
+    for &id in ids {
+        let current = movies::Entity::find_by_id(id)
+            .one(&txn)
+            .await?
+            .ok_or(MovieError::NotFound)?;
+        let mut movie: movies::ActiveModel = current.into();
+        if let Some(monitored) = patch.monitored {
+            movie.monitored = Set(monitored);
+        }
+        if let Some(minimum_availability) = &patch.minimum_availability {
+            movie.minimum_availability = Set(minimum_availability.clone());
+        }
+        movie.updated_at = Set(crate::now());
+        movie.update(&txn).await?;
+        if let Some(tags) = &patch.tags {
+            set_tags(&txn, id, tags).await?;
+        } else if !patch.add_tags.is_empty() || !patch.remove_tags.is_empty() {
+            let mut kept: Vec<i32> = movie_tags::Entity::find()
+                .select_only()
+                .column(movie_tags::Column::TagId)
+                .filter(movie_tags::Column::MovieId.eq(id))
+                .into_tuple::<i32>()
+                .all(&txn)
+                .await?;
+            kept.retain(|tag| !patch.remove_tags.contains(tag));
+            for tag in &patch.add_tags {
+                if !patch.remove_tags.contains(tag) && !kept.contains(tag) {
+                    kept.push(*tag);
+                }
+            }
+            set_tags(&txn, id, &kept).await?;
+        }
+        if let Some(quality_profile_id) = patch.quality_profile_id {
+            let existing = movie_profiles::Entity::find()
+                .filter(movie_profiles::Column::MovieId.eq(id))
+                .filter(movie_profiles::Column::QualityProfileId.eq(quality_profile_id))
+                .one(&txn)
+                .await?;
+            match existing {
+                Some(link) => make_primary(&txn, id, link.id).await?,
+                None => {
+                    movie_profiles::Entity::update_many()
+                        .col_expr(movie_profiles::Column::IsPrimary, false.into())
+                        .filter(movie_profiles::Column::MovieId.eq(id))
+                        .exec(&txn)
+                        .await?;
+                    insert_profile(&txn, id, quality_profile_id, true).await?;
+                }
+            }
+        }
+    }
+    txn.commit().await?;
+    let mut by_id: HashMap<i32, Movie> = find_by_ids(db, ids)
+        .await?
+        .into_iter()
+        .map(|movie| (movie.model.id, movie))
+        .collect();
+    Ok(ids.iter().filter_map(|id| by_id.remove(id)).collect())
 }
 
 /// Deletes the movie row; tag links, profiles and files go with it.
@@ -1509,6 +1606,89 @@ mod lifecycle_tests {
             delete(&db, movie.model.id).await,
             Err(MovieError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn bulk_update_changes_every_movie_or_none() {
+        let (db, _dir) = temp_db().await;
+        let root = root(&db).await;
+        let (hd, uhd) = (profile(&db, "HD").await, profile(&db, "UHD").await);
+        let (t1, t2, t3) = (
+            tag(&db, "a").await,
+            tag(&db, "b").await,
+            tag(&db, "c").await,
+        );
+        let a = create(&db, new_movie(1, "A", root), &[hd], &[t1])
+            .await
+            .unwrap();
+        let b = create(&db, new_movie(2, "B", root), &[hd], &[t1, t2])
+            .await
+            .unwrap();
+        let ids = [a.model.id, b.model.id];
+
+        let changed = bulk_update(
+            &db,
+            &ids,
+            &BulkPatch {
+                monitored: Some(false),
+                minimum_availability: Some("announced".into()),
+                add_tags: vec![t3],
+                remove_tags: vec![t1],
+                quality_profile_id: Some(uhd),
+                ..BulkPatch::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(changed.iter().map(|m| m.model.id).collect::<Vec<_>>(), ids);
+        assert!(changed.iter().all(|m| !m.model.monitored));
+        assert!(
+            changed
+                .iter()
+                .all(|m| m.model.minimum_availability == "announced")
+        );
+        assert_eq!(changed[0].tags, [t3]);
+        assert_eq!(changed[1].tags, [t2, t3]);
+        for movie in &changed {
+            assert_eq!(movie.profiles.len(), 2);
+            assert_eq!(movie.profiles[0].quality_profile_id, uhd);
+            assert!(movie.profiles[0].is_primary);
+        }
+
+        // `tags` replaces the set on every movie.
+        let changed = bulk_update(
+            &db,
+            &ids,
+            &BulkPatch {
+                tags: Some(vec![t2]),
+                ..BulkPatch::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(changed.iter().all(|m| m.tags == [t2]));
+
+        // One missing id rolls the whole change back.
+        assert!(matches!(
+            bulk_update(
+                &db,
+                &[a.model.id, 999],
+                &BulkPatch {
+                    monitored: Some(true),
+                    ..BulkPatch::default()
+                },
+            )
+            .await,
+            Err(MovieError::NotFound)
+        ));
+        assert!(
+            !find(&db, a.model.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .model
+                .monitored
+        );
     }
 
     struct Fixed(Option<MovieDetails>);

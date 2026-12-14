@@ -10,8 +10,8 @@ use arr_compat::radarr::dto::{
     MovieResource,
 };
 use arr_compat::radarr::map::{
-    self, CustomFormatView, FileView, MapError, MovieRequest, MovieView, UpdateMovie,
-    lookup_movie_resource, movie_resource,
+    self, CustomFormatView, FileView, MapError, MovieEditorRequest, MovieRequest, MovieView,
+    UpdateMovie, lookup_movie_resource, movie_resource,
 };
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -1001,6 +1001,156 @@ async fn apply_movie_update(
     Ok((
         StatusCode::ACCEPTED,
         Json(movie_resource_of(&state, &stored).await?),
+    ))
+}
+
+/// `PUT /radarr/api/v3/movie/editor` (`library:edit`): the bulk form of
+/// [`update_movie`]. `qualityProfileId` makes the profile the primary one
+/// of every movie, attaching it first when a movie does not have it yet
+/// (an attach needs `library:add` in the movie's library, as in
+/// `PUT /movie`), which differs from the single update's attach-only
+/// behaviour. `tags` follows `applyTags` (`add`, `remove` or `replace`,
+/// default `replace`). `rootFolderPath` is accepted and ignored, like
+/// `PUT /movie`; the root folder is set at add time (docs/14). Every id
+/// must name a movie in scope; one missing or out-of-scope id refuses the
+/// whole request and changes nothing.
+pub async fn bulk_update_movies(
+    caller: ApiKeyCaller,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    body: Result<CompatJson<MovieEditorRequest>, CompatError>,
+) -> Result<Json<Vec<MovieResource>>, CompatError> {
+    let CompatJson(request) = body?;
+    let update = request.into_editor().map_err(map_error)?;
+    let mut ids: Vec<i32> = Vec::new();
+    for id in &update.movie_ids {
+        if !ids.contains(id) {
+            ids.push(*id);
+        }
+    }
+    let mut tag_ids: Vec<i32> = update.tags.clone().unwrap_or_default();
+    tag_ids.extend(update.add_tags.iter().copied());
+    tag_ids.extend(update.remove_tags.iter().copied());
+    check_tags_compat(&state, &tag_ids).await?;
+    if let Some(profile_id) = update.quality_profile_id {
+        let found = db::profiles::find(&state.db, profile_id)
+            .await
+            .map_err(db_failed)?;
+        if !found.is_some_and(|profile| profile.media_kind == db::profiles::MOVIE) {
+            return Err(CompatError::validation(
+                "qualityProfileId",
+                "must be the id of an existing movie quality profile",
+            ));
+        }
+    }
+    let stored = db::movies::find_by_ids(&state.db, &ids)
+        .await
+        .map_err(db_failed)?;
+    if stored.len() != ids.len() {
+        return Err(CompatError::not_found());
+    }
+    let mut by_id: HashMap<i32, StoredMovie> = stored
+        .into_iter()
+        .map(|movie| (movie.model.id, movie))
+        .collect();
+    let mut ordered: Vec<StoredMovie> = Vec::with_capacity(ids.len());
+    for id in &ids {
+        ordered.push(by_id.remove(id).expect("count checked above"));
+    }
+    let mut library_ids: Vec<i32> = Vec::with_capacity(ordered.len());
+    for movie in &ordered {
+        let library_id = library_of_folder(
+            &state,
+            &caller,
+            Permission::LibraryEdit,
+            movie.model.root_folder_id,
+        )
+        .await?;
+        if let Some(profile_id) = update.quality_profile_id
+            && !movie
+                .profiles
+                .iter()
+                .any(|link| link.quality_profile_id == profile_id)
+            && !caller.allows_in_library(Permission::LibraryAdd, library_id)
+        {
+            return Err(CompatError::not_found());
+        }
+        library_ids.push(library_id);
+    }
+    let before: Vec<StoredMovie> = ordered.clone();
+    let updated = db::movies::bulk_update(
+        &state.db,
+        &ids,
+        &db::movies::BulkPatch {
+            monitored: update.monitored,
+            minimum_availability: update
+                .minimum_availability
+                .map(|value| value.as_str().to_owned()),
+            tags: update.tags.clone(),
+            add_tags: update.add_tags.clone(),
+            remove_tags: update.remove_tags.clone(),
+            quality_profile_id: update.quality_profile_id,
+        },
+    )
+    .await
+    .map_err(|error| match error {
+        db::movies::MovieError::NotFound => CompatError::not_found(),
+        db::movies::MovieError::Db(error) => db_failed(error),
+        other => {
+            tracing::error!(
+                ?other,
+                "radarr compat movie editor: unexpected bulk update error"
+            );
+            CompatError::internal()
+        }
+    })?;
+    let primary_quality =
+        |movie: &StoredMovie| movie.profiles.first().map(|link| link.quality_profile_id);
+    let actor = Actor::of(&state, &caller).await;
+    for (index, stored) in updated.iter().enumerate() {
+        let event = Event::new("movie.updated")
+            .target("movie", stored.model.id)
+            .data(
+                Changes::new()
+                    .field(
+                        "monitored",
+                        before[index].model.monitored,
+                        stored.model.monitored,
+                    )
+                    .field(
+                        "minimumAvailability",
+                        &before[index].model.minimum_availability,
+                        &stored.model.minimum_availability,
+                    )
+                    .field("tags", &before[index].tags, &stored.tags)
+                    .field(
+                        "qualityProfileId",
+                        primary_quality(&before[index]),
+                        primary_quality(stored),
+                    )
+                    .into_data(),
+            );
+        record(&state, &actor, &ip, event).await;
+        if let Some(profile_id) = update.quality_profile_id
+            && !before[index]
+                .profiles
+                .iter()
+                .any(|link| link.quality_profile_id == profile_id)
+        {
+            let event = Event::new("movie.profile_added")
+                .target("movie", stored.model.id)
+                .data(json!({ "qualityProfileId": profile_id }));
+            record(&state, &actor, &ip, event).await;
+        }
+        state.publish_movie_changed_in_library(stored.model.id, library_ids[index]);
+    }
+    let now = db::now();
+    let views = load_movie_views(&state, &updated).await?;
+    Ok(Json(
+        views
+            .iter()
+            .map(|view| movie_resource(view, &now))
+            .collect(),
     ))
 }
 

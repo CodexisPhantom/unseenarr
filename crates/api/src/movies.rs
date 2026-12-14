@@ -551,6 +551,160 @@ pub async fn update_movie(
     Ok(Json(updated))
 }
 
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MovieBulkPatch {
+    /// Ids of the movies to change. Duplicates are ignored. The change is
+    /// applied to every movie or to none of them.
+    ids: Vec<i32>,
+    monitored: Option<bool>,
+    minimum_availability: Option<String>,
+    /// Replaces the whole tag set of every movie. Cannot be combined with
+    /// `addTags` or `removeTags`.
+    tags: Option<Vec<i32>>,
+    /// Tag ids added to every movie's tag set.
+    add_tags: Option<Vec<i32>>,
+    /// Tag ids removed from every movie's tag set. An id in both lists is
+    /// removed.
+    remove_tags: Option<Vec<i32>>,
+    /// Makes this quality profile the primary profile of every movie,
+    /// attaching it first when a movie does not have it yet. Attaching
+    /// needs `library:add` in the movie's library.
+    quality_profile_id: Option<i32>,
+}
+
+/// Changes the same fields of many movies at once. Every id must name a
+/// movie in a library the caller may edit; one missing or out-of-scope id
+/// refuses the whole request and changes nothing. The root folder is not
+/// changed: it is set when the movie is added (docs/05-api.md).
+#[utoipa::path(
+    post,
+    path = "/api/v1/movies/bulk-edit",
+    tag = "movies",
+    request_body = MovieBulkPatch,
+    responses(
+        (status = 200, description = "The changed movies, in the order of `ids`", body = Vec<Movie>),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such movie, or a movie outside the caller's libraries", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
+    )
+)]
+pub async fn bulk_update_movies(
+    caller: Require<LibraryEdit>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Json(body): Json<MovieBulkPatch>,
+) -> Result<Json<Vec<Movie>>, Problem> {
+    let mut ids: Vec<i32> = Vec::new();
+    for id in &body.ids {
+        if *id <= 0 {
+            return Err(Problem::validation("ids", "must be positive movie ids"));
+        }
+        if !ids.contains(id) {
+            ids.push(*id);
+        }
+    }
+    if ids.is_empty() {
+        return Err(Problem::validation(
+            "ids",
+            "must hold at least one movie id",
+        ));
+    }
+    let add_tags = body.add_tags.clone().unwrap_or_default();
+    let remove_tags = body.remove_tags.clone().unwrap_or_default();
+    if body.tags.is_some() && (!add_tags.is_empty() || !remove_tags.is_empty()) {
+        return Err(Problem::validation(
+            "tags",
+            "cannot be combined with `addTags` or `removeTags`",
+        ));
+    }
+    if let Some(value) = &body.minimum_availability {
+        check_availability(value)?;
+    }
+    let mut tag_ids: Vec<i32> = body.tags.clone().unwrap_or_default();
+    tag_ids.extend(add_tags.iter().copied());
+    tag_ids.extend(remove_tags.iter().copied());
+    check_tags(&state, &tag_ids).await?;
+    if let Some(profile_id) = body.quality_profile_id {
+        check_profile(&state, profile_id, "qualityProfileId").await?;
+    }
+    let stored = db::movies::find_by_ids(&state.db, &ids)
+        .await
+        .map_err(failed)?;
+    if stored.len() != ids.len() {
+        return Err(Problem::not_found());
+    }
+    let mut by_id: std::collections::HashMap<i32, Stored> = stored
+        .into_iter()
+        .map(|movie| (movie.model.id, movie))
+        .collect();
+    let mut ordered: Vec<Stored> = Vec::with_capacity(ids.len());
+    for id in &ids {
+        ordered.push(by_id.remove(id).expect("count checked above"));
+    }
+    let mut library_ids: Vec<i32> = Vec::with_capacity(ordered.len());
+    for movie in &ordered {
+        let library_id = ensure_root_folder_access(
+            &state,
+            &caller,
+            Permission::LibraryEdit,
+            movie.model.root_folder_id,
+        )
+        .await?;
+        if let Some(profile_id) = body.quality_profile_id
+            && !movie
+                .profiles
+                .iter()
+                .any(|link| link.quality_profile_id == profile_id)
+            && !caller.allows_in_library(Permission::LibraryAdd, library_id)
+        {
+            return Err(Problem::not_found());
+        }
+        library_ids.push(library_id);
+    }
+    let before: Vec<Movie> = ordered.iter().cloned().map(Movie::from).collect();
+    let updated_stored = db::movies::bulk_update(
+        &state.db,
+        &ids,
+        &db::movies::BulkPatch {
+            monitored: body.monitored,
+            minimum_availability: body.minimum_availability.clone(),
+            tags: body.tags.clone(),
+            add_tags,
+            remove_tags,
+            quality_profile_id: body.quality_profile_id,
+        },
+    )
+    .await
+    .map_err(movie_error)?;
+    let primary = |movie: &Movie| movie.profiles.first().map(|p| p.id);
+    let actor = Actor::of(&state, &caller).await;
+    let mut updated: Vec<Movie> = Vec::with_capacity(updated_stored.len());
+    for (index, stored) in updated_stored.into_iter().enumerate() {
+        let after = Movie::from(stored);
+        let changes = Changes::new()
+            .field("monitored", before[index].monitored, after.monitored)
+            .field(
+                "minimumAvailability",
+                &before[index].minimum_availability,
+                &after.minimum_availability,
+            )
+            .field("tags", &before[index].tags, &after.tags);
+        let changes = if body.quality_profile_id.is_some() {
+            changes.field("primaryProfileId", primary(&before[index]), primary(&after))
+        } else {
+            changes
+        };
+        let event = Event::new("movie.updated")
+            .target("movie", after.id)
+            .data(changes.into_data());
+        record(&state, &actor, &ip, event).await;
+        state.publish_movie_changed_in_library(after.id, library_ids[index]);
+        updated.push(after);
+    }
+    Ok(Json(updated))
+}
+
 pub(crate) async fn root_path(state: &AppState, movie: &movies::Model) -> Result<String, Problem> {
     Ok(db::root_folders::find(&state.db, movie.root_folder_id)
         .await

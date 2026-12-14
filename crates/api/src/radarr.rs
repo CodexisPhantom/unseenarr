@@ -106,6 +106,12 @@ pub fn routes() -> CompatRouter {
             radarr_movies::update_movie_by_id,
         )
         .require(
+            Permission::LibraryEdit,
+            Method::PUT,
+            "/movie/editor",
+            radarr_movies::bulk_update_movies,
+        )
+        .require(
             Permission::LibraryDelete,
             Method::DELETE,
             "/movie/{id}",

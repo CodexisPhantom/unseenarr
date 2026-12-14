@@ -53,6 +53,11 @@ wire_enum!(MovieStatusType {
     Released = "released",
     Deleted = "deleted",
 });
+wire_enum!(ApplyTags {
+    Add = "add",
+    Remove = "remove",
+    Replace = "replace",
+});
 wire_enum!(MediaCoverTypes {
     Unknown = "unknown",
     Poster = "poster",

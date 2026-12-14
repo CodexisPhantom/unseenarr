@@ -405,6 +405,16 @@ fn sonarr_routes_declare_expected_permissions() {
                 permission: Some(Permission::LibraryEdit),
             },
             CompatRouteEntry {
+                method: Method::PUT,
+                path: "/sonarr/api/v3/series/editor".to_owned(),
+                permission: Some(Permission::LibraryEdit),
+            },
+            CompatRouteEntry {
+                method: Method::POST,
+                path: "/sonarr/api/v3/seasonpass".to_owned(),
+                permission: Some(Permission::LibraryEdit),
+            },
+            CompatRouteEntry {
                 method: Method::DELETE,
                 path: "/sonarr/api/v3/series/{id}".to_owned(),
                 permission: Some(Permission::LibraryDelete),
@@ -711,6 +721,8 @@ async fn every_implemented_route_enforces_its_permission() {
         (Method::GET, "/sonarr/api/v3/series/lookup", "library:read"),
         (Method::POST, "/sonarr/api/v3/series", "library:add"),
         (Method::PUT, "/sonarr/api/v3/series", "library:edit"),
+        (Method::PUT, "/sonarr/api/v3/series/editor", "library:edit"),
+        (Method::POST, "/sonarr/api/v3/seasonpass", "library:edit"),
         (Method::DELETE, "/sonarr/api/v3/series/1", "library:delete"),
         (
             Method::GET,

@@ -3935,6 +3935,71 @@
         "x-permission": "library:add"
       }
     },
+    "/api/v1/movies/bulk-edit": {
+      "post": {
+        "tags": [
+          "movies"
+        ],
+        "summary": "Changes the same fields of many movies at once. Every id must name a\nmovie in a library the caller may edit; one missing or out-of-scope id\nrefuses the whole request and changes nothing. The root folder is not\nchanged: it is set when the movie is added (docs/05-api.md).",
+        "operationId": "bulk_update_movies",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MovieBulkPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The changed movies, in the order of `ids`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Movie"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such movie, or a movie outside the caller's libraries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:edit"
+      }
+    },
     "/api/v1/movies/lookup": {
       "get": {
         "tags": [
@@ -8185,6 +8250,71 @@
         "x-permission": "library:add"
       }
     },
+    "/api/v1/shows/bulk-edit": {
+      "post": {
+        "tags": [
+          "shows"
+        ],
+        "summary": "Changes the same fields of many shows at once, including the monitored\nflag of named seasons on each of them (the bulk season pass). Every id\nmust name a show in a library the caller may edit; one missing or\nout-of-scope id refuses the whole request and changes nothing. The\nroot folder is not changed: it is set when the show is added\n(docs/05-api.md).",
+        "operationId": "bulk_update_shows",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ShowBulkPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The changed shows, in the order of `ids`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Show"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such show, or a show outside the caller's libraries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:edit"
+      }
+    },
     "/api/v1/shows/lookup": {
       "get": {
         "tags": [
@@ -10814,6 +10944,22 @@
           }
         }
       },
+      "BulkSeasonPatch": {
+        "type": "object",
+        "required": [
+          "seasonNumber",
+          "monitored"
+        ],
+        "properties": {
+          "monitored": {
+            "type": "boolean"
+          },
+          "seasonNumber": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
       "Collection": {
         "type": "object",
         "required": [
@@ -12775,6 +12921,75 @@
           "year": {
             "type": "integer",
             "format": "int32"
+          }
+        }
+      },
+      "MovieBulkPatch": {
+        "type": "object",
+        "required": [
+          "ids"
+        ],
+        "properties": {
+          "addTags": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Tag ids added to every movie's tag set."
+          },
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Ids of the movies to change. Duplicates are ignored. The change is\napplied to every movie or to none of them."
+          },
+          "minimumAvailability": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "monitored": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "qualityProfileId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Makes this quality profile the primary profile of every movie,\nattaching it first when a movie does not have it yet. Attaching\nneeds `library:add` in the movie's library."
+          },
+          "removeTags": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Tag ids removed from every movie's tag set. An id in both lists is\nremoved."
+          },
+          "tags": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Replaces the whole tag set of every movie. Cannot be combined with\n`addTags` or `removeTags`."
           }
         }
       },
@@ -15715,6 +15930,85 @@
               "$ref": "#/components/schemas/AdoptFailure"
             },
             "description": "Folders that were not adopted. The others are adopted anyway."
+          }
+        }
+      },
+      "ShowBulkPatch": {
+        "type": "object",
+        "required": [
+          "ids"
+        ],
+        "properties": {
+          "addTags": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Tag ids added to every show's tag set."
+          },
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Ids of the shows to change. Duplicates are ignored. The change is\napplied to every show or to none of them."
+          },
+          "monitorNewItems": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "monitored": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "qualityProfileId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Makes this quality profile the primary profile of every show,\nattaching it first when a show does not have it yet. Attaching\nneeds `library:add` in the show's library."
+          },
+          "removeTags": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Tag ids removed from every show's tag set. An id in both lists is\nremoved."
+          },
+          "seasons": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/BulkSeasonPatch"
+            },
+            "description": "Sets the monitored flag of each named season (and all its episodes)\non every show that has that season. A repeated season number keeps\nits last flag."
+          },
+          "tags": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Replaces the whole tag set of every show. Cannot be combined with\n`addTags` or `removeTags`."
           }
         }
       },
