@@ -231,7 +231,9 @@ Rules of the client in `core` (`qbittorrent.rs`):
   delete or a properties call for its hash does nothing: the hashes sent to
   qBittorrent are the ones found in our category, never the caller's text.
 - Add takes a magnet link or an http(s) torrent URL, sets the category and
-  nothing else. The save path is left to qBittorrent, and Unseenarr reads
+  nothing else. An http(s) torrent URL passes the forwarded URL check in
+  [11-security.md](11-security.md) before qBittorrent is sent it, because
+  qBittorrent fetches the file itself. The save path is left to qBittorrent, and Unseenarr reads
   `content_path` from the torrent list. The category is created when
   `torrents/categories` does not have it, without a save path. A magnet link
   gives its info hash at once. A torrent URL does not, because qBittorrent
@@ -265,7 +267,11 @@ Rules of the client in `core` (`qbittorrent.rs`):
 
 - Add takes an http(s) NZB URL as `name` and the category as `cat`, with
   `nzbname` only when a display name is given, and returns the first of
-  `nzo_ids`. No password is sent: password protected NZBs are rejected at
+  `nzo_ids`. Unseenarr checks the NZB URL before it sends it, with the
+  forwarded URL check in [11-security.md](11-security.md), because SABnzbd
+  fetches the file itself and a hostile indexer could point it at an
+  internal address. An empty category is refused at save time, at test
+  time and on every call. No password is sent: password protected NZBs are rejected at
   scoring and never grabbed (see the Newznab notes above).
 - A queue slot in a post-processing status (`Verifying`, `QuickCheck`,
   `Repairing`, `Extracting`, `Unpacking`, `Moving`, `Running`,

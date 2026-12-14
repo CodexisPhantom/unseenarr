@@ -218,6 +218,17 @@ network, so private addresses cannot be blocked. The check is:
   the resolved-address check.
 - Proxy environment variables (`HTTP_PROXY` and others) are ignored; the
   only proxy is the one in settings, and it applies to indexer traffic only.
+- A URL that another service fetches itself passes the scheme and literal
+  address checks above: the NZB link sent to SABnzbd with `addurl`, and an
+  http torrent URL sent to qBittorrent. Unseenarr also resolves the name
+  itself and refuses the URL when any resolved address is blocked. When
+  the name does not resolve here, the other service resolves it its own
+  way, as with a proxied target. A name that rebinds between this check
+  and that fetch can still reach a blocked address through the other
+  service. Unseenarr cannot pin the other service's resolution, so that
+  case cannot be prevented from here. The blocked classes are link-local
+  (`169.254.0.0/16`, `fe80::/10`), unspecified, broadcast and multicast,
+  literal and resolved, for our own requests and for forwarded URLs.
 - Redirects are followed only to the same host, at most 5.
 - "Test" endpoints return a status and a short message, never the raw
   response body.
