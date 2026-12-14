@@ -8041,6 +8041,16 @@
               }
             }
           },
+          "409": {
+            "description": "The environment sets this setting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "422": {
             "description": "Validation failed",
             "content": {
@@ -16982,7 +16992,8 @@
           "excludeMachineTranslated",
           "hasApiKey",
           "apiKeyMustBeReentered",
-          "hasCredentials"
+          "hasCredentials",
+          "overridden"
         ],
         "properties": {
           "apiKeyMustBeReentered": {
@@ -17013,6 +17024,13 @@
             "type": "integer",
             "format": "int32",
             "description": "The lowest score a candidate may have to be downloaded."
+          },
+          "overridden": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Fields set by an environment variable (`UNSEENARR_SETTING_...`). They are\nread-only: a change is refused with 409 `setting_overridden`."
           }
         }
       },
