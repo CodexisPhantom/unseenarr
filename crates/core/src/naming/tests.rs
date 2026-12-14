@@ -100,6 +100,21 @@ fn the_default_templates_render_radarrs_example_names() {
 }
 
 #[test]
+fn an_original_file_name_keeps_the_stem_and_cleans_it() {
+    let config = NamingConfig::default();
+    assert_eq!(
+        config.original_file_name("The.Matrix.1999.1080p.BluRay.x264-GROUP"),
+        "The.Matrix.1999.1080p.BluRay.x264-GROUP"
+    );
+    assert_eq!(
+        config.original_file_name("Movie: The Title?"),
+        "Movie - The Title!"
+    );
+    assert_eq!(config.original_file_name("CON"), "CON_");
+    assert_eq!(config.original_file_name("  ..  "), "");
+}
+
+#[test]
 fn the_defaults_equal_radarrs() {
     let config = NamingConfig::default();
     assert_eq!(config.movie_folder, "{Movie Title} ({Release Year})");

@@ -322,6 +322,17 @@ impl NamingConfig {
         self.render(&self.movie_file, movie, Some(file))
     }
 
+    /// The name an import keeps when `rename_movies` is off: the source
+    /// file name without its extension, cleaned with the same rules as a
+    /// rendered template name. Empty when nothing usable remains of it.
+    pub fn original_file_name(&self, stem: &str) -> String {
+        let file = FileFacts {
+            original_file_name: Some(stem.to_owned()),
+            ..FileFacts::default()
+        };
+        self.render("{Original Filename}", &MovieFacts::default(), Some(&file))
+    }
+
     fn render(&self, template: &str, movie: &MovieFacts, file: Option<&FileFacts>) -> String {
         let context = Context {
             movie,

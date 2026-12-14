@@ -2062,7 +2062,10 @@ pub fn is_sample(file_name: &str) -> bool {
         .any(|word| word == "sample")
 }
 
-/// The target file name from the naming template, with the source extension.
+/// The target file name for an imported movie file, with the source
+/// extension. With `rename_movies` off (the default) the file keeps its
+/// cleaned original name. With it on the name comes from the movie file
+/// template.
 pub fn target_name(
     naming: &NamingConfig,
     movie: &db::entities::movies::Model,
@@ -2080,16 +2083,23 @@ pub fn target_name(
     let stem = source
         .file_stem()
         .map(|stem| stem.to_string_lossy().to_string());
-    let file = FileFacts {
-        quality: Quality::from_id(download.quality_id).map(|quality| QualityFacts {
-            title: quality.name().to_owned(),
-            version: 1,
-        }),
-        scene_name: Some(download.release_title.clone()),
-        original_file_name: stem,
-        ..Default::default()
+    let rendered = if naming.rename_movies {
+        let file = FileFacts {
+            quality: Quality::from_id(download.quality_id).map(|quality| QualityFacts {
+                title: quality.name().to_owned(),
+                version: 1,
+            }),
+            scene_name: Some(download.release_title.clone()),
+            original_file_name: stem,
+            ..Default::default()
+        };
+        naming.movie_file(&facts, &file).trim().to_owned()
+    } else {
+        match &stem {
+            Some(stem) => naming.original_file_name(stem),
+            None => String::new(),
+        }
     };
-    let rendered = naming.movie_file(&facts, &file).trim().to_owned();
     let base = if rendered.is_empty() {
         format!("{} ({})", movie.title, movie.year)
     } else {
@@ -2515,10 +2525,16 @@ mod tests {
         download.id
     }
 
+    /// The context most import tests use: renaming on, so targets come
+    /// from the naming template. Tests for the default (`rename_movies`
+    /// off) build their own context or reset the flag.
     async fn context(db: &DatabaseConnection) -> Context<'_> {
         Context {
             db,
-            naming: NamingConfig::default(),
+            naming: NamingConfig {
+                rename_movies: true,
+                ..NamingConfig::default()
+            },
             use_hardlinks: true,
             skip_free_space: true,
             recycle_bin: None,
@@ -2807,6 +2823,43 @@ mod tests {
         );
         let files = db::movies::files_of(&db, movie_id).await.unwrap();
         assert_eq!(files.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn with_rename_off_the_imported_file_keeps_its_original_name() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let first = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
+        let source = sidecar_fixture(downloads.path());
+        let download_id = add_download(&db, movie_id, profiles[0], 7, &source).await;
+        // The default naming config has `rename_movies` off.
+        let mut context = context(&db).await;
+        context.naming.rename_movies = false;
+
+        let placed = import_with(&context, download_id).await.unwrap();
+        let dir = library.path().join("The Matrix (1999)");
+        assert_eq!(
+            placed.target.as_deref(),
+            Some(dir.join("The.Matrix.1999.1080p.BluRay.mkv").as_path())
+        );
+        // The sidecar follows the kept name and keeps its language suffix.
+        assert_eq!(
+            names(&dir),
+            [
+                "The.Matrix.1999.1080p.BluRay.en.srt",
+                "The.Matrix.1999.1080p.BluRay.mkv"
+            ]
+        );
+        let files = db::movies::files_of(&db, movie_id).await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].relative_path, "The.Matrix.1999.1080p.BluRay.mkv");
+
+        // A retry finds the recorded file at the kept name.
+        let again = import_with(&context, download_id).await.unwrap();
+        assert!(again.already);
+        assert_eq!(again.file_id, placed.file_id);
     }
 
     #[tokio::test]
