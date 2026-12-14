@@ -7,6 +7,7 @@
 
 use std::error::Error;
 use std::fmt;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -86,13 +87,36 @@ fn refuse_if_any_blocked(addrs: &[SocketAddr]) -> Result<(), UrlError> {
 /// passes, and the fetching service resolves it its own way, as it does
 /// for a proxied target. A name that rebinds between this check and that
 /// fetch cannot be stopped from here.
+///
+/// Only the first URL is checked. The fetching service follows redirects
+/// itself, so it can be redirected from a public host to a blocked
+/// address after this check has passed, and this check never sees the
+/// redirect target. Unseenarr cannot prevent that. Running the download
+/// client on a network that cannot reach internal addresses removes the
+/// risk.
 pub async fn check_forwarded_url(text: &str) -> Result<Url, UrlError> {
+    check_forwarded_url_with(text, |host, port| async move {
+        tokio::net::lookup_host((host, port))
+            .await
+            .map(|found| found.collect())
+    })
+    .await
+}
+
+/// The worked part of [`check_forwarded_url`], with the resolver passed in
+/// so a test can resolve a name to a blocked address without DNS. When
+/// resolution fails, the URL passes, as in [`check_forwarded_url`].
+async fn check_forwarded_url_with<F, Fut>(text: &str, resolve: F) -> Result<Url, UrlError>
+where
+    F: FnOnce(String, u16) -> Fut,
+    Fut: Future<Output = std::io::Result<Vec<SocketAddr>>>,
+{
     let url = Url::parse(text).map_err(|_| UrlError::Invalid)?;
     check_url(&url)?;
     if let Some(url::Host::Domain(host)) = url.host() {
+        let host = host.to_owned();
         let port = url.port_or_known_default().unwrap_or(443);
-        if let Ok(found) = tokio::net::lookup_host((host, port)).await {
-            let addrs: Vec<SocketAddr> = found.collect();
+        if let Ok(addrs) = resolve(host, port).await {
             refuse_if_any_blocked(&addrs)?;
         }
     }
@@ -408,6 +432,46 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_name_that_resolves_to_a_blocked_address_is_refused() {
+        // The resolver is passed in, so this needs no DNS: a name that
+        // resolves to a blocked address is refused, for every class.
+        for ip in BLOCKED {
+            let blocked = blocked_addr(ip);
+            let result =
+                check_forwarded_url_with("http://evil.example/file.nzb", |_, _| async move {
+                    Ok(vec![blocked])
+                })
+                .await;
+            assert_eq!(result, Err(UrlError::Address), "{ip}");
+        }
+        let metadata = blocked_addr("169.254.169.254");
+        let lan = blocked_addr("192.168.1.10");
+        // One blocked address among allowed ones still refuses.
+        let result = check_forwarded_url_with("http://evil.example/file.nzb", |_, _| async move {
+            Ok(vec![lan, metadata])
+        })
+        .await;
+        assert_eq!(result, Err(UrlError::Address));
+        // A name that resolves only to allowed addresses passes.
+        let result = check_forwarded_url_with("http://files.example/file.nzb", |_, _| async move {
+            Ok(vec![lan])
+        })
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_literal_is_refused_without_resolution() {
+        // A literal address is decided by the literal check alone. The
+        // resolver must not be consulted for it.
+        let result = check_forwarded_url_with("http://169.254.169.254/file.nzb", |_, _| async {
+            panic!("a literal address needs no resolution")
+        })
+        .await;
+        assert_eq!(result, Err(UrlError::Address));
     }
 
     #[test]
