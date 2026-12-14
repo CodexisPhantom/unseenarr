@@ -10,7 +10,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
-use db::entities::{language_profiles, movie_files, movies, subtitles};
+use db::entities::{episode_files, language_profiles, movie_files, movies, shows, subtitles};
 use db::secret::Secret;
 use db::settings::{SecretSetting, get_bool, get_i64, get_secret, get_string};
 use db::subtitles::{Found, ProfileError, Values};
@@ -123,7 +123,7 @@ fn profile_error(error: ProfileError) -> Problem {
         }
         ProfileError::InUse => Problem::conflict(
             "profile_in_use",
-            "A movie uses this language profile; change the movie first",
+            "A movie or show uses this language profile; change it first",
         ),
         ProfileError::Db(error) => failed(error),
     }
@@ -470,16 +470,18 @@ pub async fn update_settings(
     Ok(Json(after))
 }
 
-/// A subtitle file of a movie file.
+/// A subtitle file of a movie file or an episode file. Exactly one of
+/// the two file ids is set.
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Subtitle {
     id: i32,
-    movie_file_id: i32,
+    movie_file_id: Option<i32>,
+    episode_file_id: Option<i32>,
     /// `en`, `pt-BR`, or `und` when the file name has no language.
     language: String,
     kind: String,
-    /// Relative to the movie's folder.
+    /// Relative to the folder of the video file.
     relative_path: String,
     /// `opensubtitles` for a downloaded subtitle. Absent for a file that was
     /// found next to the video.
@@ -493,6 +495,7 @@ impl From<subtitles::Model> for Subtitle {
         Self {
             id: row.id,
             movie_file_id: row.movie_file_id,
+            episode_file_id: row.episode_file_id,
             language: row.language,
             kind: row.kind,
             relative_path: row.relative_path,
@@ -644,6 +647,146 @@ pub async fn scan_subtitles(
     movie_subtitles(&state, id).await
 }
 
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ShowSubtitles {
+    /// The show's language profile. Absent: no subtitles are wanted.
+    language_profile_id: Option<i32>,
+    subtitles: Vec<Subtitle>,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ShowLanguageProfile {
+    /// `null` clears the profile: no subtitles are wanted.
+    language_profile_id: Option<i32>,
+}
+
+async fn load_show(state: &AppState, id: i32) -> Result<shows::Model, Problem> {
+    db::shows::find(&state.db, id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)
+}
+
+async fn show_subtitles(state: &AppState, id: i32) -> Result<Json<ShowSubtitles>, Problem> {
+    let show = load_show(state, id).await?;
+    let rows = db::subtitles::of_show(&state.db, id)
+        .await
+        .map_err(failed)?;
+    Ok(Json(ShowSubtitles {
+        language_profile_id: show.language_profile_id,
+        subtitles: rows.into_iter().map(Subtitle::from).collect(),
+    }))
+}
+
+/// The show's language profile and the subtitle files of all its episode
+/// files.
+#[utoipa::path(
+    get,
+    path = "/api/v1/shows/{id}/subtitles",
+    tag = "subtitles",
+    params(("id" = i32, Path, description = "Show id")),
+    responses(
+        (status = 200, description = "The subtitles", body = ShowSubtitles),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such show", body = Problem),
+    )
+)]
+pub async fn list_show_subtitles(
+    caller: Require<LibraryRead>,
+    State(state): State<AppState>,
+    Path(id): Path<i32>,
+) -> Result<Json<ShowSubtitles>, Problem> {
+    let show = load_show(&state, id).await?;
+    ensure_root_folder_access(
+        &state,
+        &caller,
+        Permission::LibraryRead,
+        show.root_folder_id,
+    )
+    .await?;
+    show_subtitles(&state, id).await
+}
+
+/// Sets or clears the language profile of a show.
+#[utoipa::path(
+    put,
+    path = "/api/v1/shows/{id}/language-profile",
+    tag = "subtitles",
+    params(("id" = i32, Path, description = "Show id")),
+    request_body = ShowLanguageProfile,
+    responses(
+        (status = 200, description = "The show's subtitles after the change", body = ShowSubtitles),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such show", body = Problem),
+        (status = 422, description = "No such language profile", body = Problem),
+    )
+)]
+pub async fn set_show_language_profile(
+    caller: Require<SubtitlesManage>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Path(id): Path<i32>,
+    Json(body): Json<ShowLanguageProfile>,
+) -> Result<Json<ShowSubtitles>, Problem> {
+    let show = load_show(&state, id).await?;
+    ensure_root_folder_access(
+        &state,
+        &caller,
+        Permission::SubtitlesManage,
+        show.root_folder_id,
+    )
+    .await?;
+    if let Some(profile_id) = body.language_profile_id {
+        check_profile(&state, profile_id, "languageProfileId").await?;
+    }
+    db::subtitles::set_show_profile(&state.db, id, body.language_profile_id)
+        .await
+        .map_err(failed)?;
+    let changes = Changes::new().field(
+        "languageProfileId",
+        show.language_profile_id,
+        body.language_profile_id,
+    );
+    let event = Event::new("show.language_profile_changed")
+        .target("show", id)
+        .data(changes.into_data());
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    show_subtitles(&state, id).await
+}
+
+/// Looks for subtitle files next to the episode files of a show, and
+/// records them. A subtitle whose file is gone is forgotten; one that came
+/// from a provider is left alone. Nothing on disk changes.
+#[utoipa::path(
+    post,
+    path = "/api/v1/shows/{id}/subtitles/scan",
+    tag = "subtitles",
+    params(("id" = i32, Path, description = "Show id")),
+    responses(
+        (status = 200, description = "The subtitles after the scan", body = ShowSubtitles),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such show", body = Problem),
+    )
+)]
+pub async fn scan_show_subtitles(
+    caller: Require<SubtitlesManage>,
+    State(state): State<AppState>,
+    Path(id): Path<i32>,
+) -> Result<Json<ShowSubtitles>, Problem> {
+    let show = load_show(&state, id).await?;
+    ensure_root_folder_access(
+        &state,
+        &caller,
+        Permission::SubtitlesManage,
+        show.root_folder_id,
+    )
+    .await?;
+    scan_show(&state, &show).await?;
+    show_subtitles(&state, id).await
+}
+
 /// Query of the manual candidate search. Both fields are optional: absent
 /// means every language or kind the provider offers for the file.
 #[derive(Deserialize, IntoParams)]
@@ -761,6 +904,8 @@ async fn search_candidates(
         imdb_id: movie.imdb_id.clone(),
         title: movie.title.clone(),
         year: Some(movie.year),
+        season_number: None,
+        episode_number: None,
         languages: language.map_or_else(Vec::new, |l| vec![l.to_owned()]),
         kinds: kind.map_or_else(Vec::new, |k| vec![provider_kind(k)]),
         hash: video_hash(state, movie, file).await,
@@ -938,7 +1083,7 @@ pub async fn download_movie_subtitle(
     // One download at a time, as for the automatic fetch: the quota in the
     // settings is one snapshot, and two downloads would spend it twice.
     let _running = FETCH_LOCK.lock().await;
-    if db::subtitles::find_for_file(&state.db, file.id, &candidate.language, kind)
+    if db::subtitles::find_for_movie_file(&state.db, file.id, &candidate.language, kind)
         .await
         .map_err(failed)?
         .is_some()
@@ -1002,7 +1147,7 @@ pub async fn download_movie_subtitle(
     let recorded = db::subtitles::insert_provider(
         &state.db,
         db::subtitles::Downloaded {
-            movie_file_id: file.id,
+            target: db::subtitles::Target::MovieFile(file.id),
             language: candidate.language.clone(),
             kind,
             relative_path: relative,
@@ -1027,7 +1172,7 @@ pub async fn download_movie_subtitle(
             return Err(failed(error));
         }
     }
-    let row = db::subtitles::find_for_file(&state.db, file.id, &candidate.language, kind)
+    let row = db::subtitles::find_for_movie_file(&state.db, file.id, &candidate.language, kind)
         .await
         .map_err(failed)?
         .ok_or_else(|| failed("the downloaded subtitle has no row"))?;
@@ -1081,8 +1226,11 @@ pub async fn delete_movie_subtitle(
         .await
         .map_err(failed)?
         .ok_or_else(Problem::not_found)?;
-    // A subtitle of another movie is not found here.
-    load_movie_file(&state, id, row.movie_file_id).await?;
+    // A subtitle of another movie (or of an episode file) is not found here.
+    let Some(movie_file_id) = row.movie_file_id else {
+        return Err(Problem::not_found());
+    };
+    load_movie_file(&state, id, movie_file_id).await?;
 
     let root = root_path(&state, &movie).await?;
     let dir = movie_dir(&root, &movie.folder_name)
@@ -1096,6 +1244,400 @@ pub async fn delete_movie_subtitle(
     }
     let data = json!({
         "movieId": id,
+        "language": row.language,
+        "kind": row.kind,
+        "relativePath": row.relative_path,
+    });
+    if !db::subtitles::delete(&state.db, sid)
+        .await
+        .map_err(failed)?
+    {
+        return Err(Problem::not_found());
+    }
+    let event = Event::new("subtitle.deleted")
+        .target("subtitle", sid)
+        .data(data);
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn load_episode_file(
+    state: &AppState,
+    show_id: i32,
+    file_id: i32,
+) -> Result<episode_files::Model, Problem> {
+    db::shows::files_of(&state.db, show_id)
+        .await
+        .map_err(failed)?
+        .into_iter()
+        .find(|file| file.id == file_id)
+        .ok_or_else(Problem::not_found)
+}
+
+/// The file name of an episode file, for scoring and hashing.
+fn episode_video_name(file: &episode_files::Model) -> &str {
+    file.relative_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(&file.relative_path)
+}
+
+/// The hash of an episode file, when it is there to hash.
+async fn episode_video_hash(
+    state: &AppState,
+    show: &shows::Model,
+    file: &episode_files::Model,
+) -> Option<String> {
+    let dir = show_dir_for(state, show).await.ok().flatten()?;
+    let video = movie_file_path(&dir, &file.relative_path)?;
+    if !tokio::fs::try_exists(&video).await.unwrap_or(false) {
+        return None;
+    }
+    match tokio::task::spawn_blocking(move || hash_file(&video)).await {
+        Ok(Ok(hash)) => hash,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "could not hash the video file for a subtitle search");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not hash the video file for a subtitle search");
+            None
+        }
+    }
+}
+
+/// Searches the provider for one episode file. The query names the show
+/// and, when the file covers a known episode, its season and episode
+/// number, so the provider does not answer with another episode's
+/// subtitles.
+async fn search_episode_candidates(
+    state: &AppState,
+    show: &shows::Model,
+    file: &episode_files::Model,
+    language: Option<&str>,
+    kind: Option<Kind>,
+) -> Result<Vec<ProviderCandidate>, Problem> {
+    let client = provider(state)
+        .await
+        .map_err(|detail| subtitle_provider_not_configured(&detail))?;
+    let first_episode = db::shows::episodes_of_file(&state.db, file.id)
+        .await
+        .map_err(failed)?
+        .into_iter()
+        .next();
+    let query = SubtitleQuery {
+        tmdb_id: show.tmdb_id,
+        imdb_id: show.imdb_id.clone(),
+        title: show.title.clone(),
+        year: Some(show.year),
+        season_number: first_episode.as_ref().map(|episode| episode.season_number),
+        episode_number: first_episode.as_ref().map(|episode| episode.episode_number),
+        languages: language.map_or_else(Vec::new, |l| vec![l.to_owned()]),
+        kinds: kind.map_or_else(Vec::new, |k| vec![provider_kind(k)]),
+        hash: episode_video_hash(state, show, file).await,
+        file_name: Some(episode_video_name(file).to_owned()),
+    };
+    match client.search(&query).await {
+        Ok(candidates) => Ok(candidates),
+        Err(error @ SubtitleError::Unauthorized) => {
+            save_quota(state, client.quota()).await;
+            Err(subtitle_problem(error))
+        }
+        Err(error) => Err(subtitle_problem(error)),
+    }
+}
+
+/// Searches the provider for the candidates of one episode file, every one
+/// of them with its score, best first.
+#[utoipa::path(
+    get,
+    path = "/api/v1/shows/{id}/files/{fid}/subtitles/search",
+    tag = "subtitles",
+    params(
+        ("id" = i32, Path, description = "Show id"),
+        ("fid" = i32, Path, description = "Episode file id"),
+        SubtitleSearchParams,
+    ),
+    responses(
+        (status = 200, description = "The candidates, best score first", body = Vec<SubtitleCandidate>),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such show or file", body = Problem),
+        (status = 409, description = "The subtitle provider is not configured", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
+        (status = 502, description = "The subtitle provider failed", body = Problem),
+    )
+)]
+pub async fn search_episode_subtitles(
+    caller: Require<SubtitlesManage>,
+    State(state): State<AppState>,
+    Path((id, fid)): Path<(i32, i32)>,
+    Query(params): Query<SubtitleSearchParams>,
+) -> Result<Json<Vec<SubtitleCandidate>>, Problem> {
+    let show = load_show(&state, id).await?;
+    ensure_root_folder_access(
+        &state,
+        &caller,
+        Permission::SubtitlesManage,
+        show.root_folder_id,
+    )
+    .await?;
+    let file = load_episode_file(&state, id, fid).await?;
+    if let Some(language) = &params.language {
+        checked_language(language)?;
+    }
+    let kind: Option<Kind> = params.kind.map(Into::into);
+    let candidates =
+        search_episode_candidates(&state, &show, &file, params.language.as_deref(), kind).await?;
+    let name = episode_video_name(&file);
+    let by_id = show.tmdb_id.is_some() || show.imdb_id.is_some();
+    let mut views: Vec<SubtitleCandidate> = candidates
+        .iter()
+        .filter(|candidate| {
+            params
+                .language
+                .as_deref()
+                .is_none_or(|language| candidate.language.eq_ignore_ascii_case(language))
+                && kind.is_none_or(|kind| candidate.kind == provider_kind(kind))
+        })
+        .map(|candidate| {
+            let score = subtitle_provider::score(
+                candidate,
+                Match {
+                    video_name: name,
+                    by_id,
+                },
+            );
+            candidate_view(candidate, score)
+        })
+        .collect();
+    views.sort_by(|left, right| {
+        right
+            .score
+            .cmp(&left.score)
+            .then_with(|| right.download_count.cmp(&left.download_count))
+            .then_with(|| left.provider_id.cmp(&right.provider_id))
+    });
+    Ok(Json(views))
+}
+
+/// Downloads one candidate of a manual search for an episode file and
+/// records it, as for a movie file.
+#[utoipa::path(
+    post,
+    path = "/api/v1/shows/{id}/files/{fid}/subtitles/download",
+    tag = "subtitles",
+    params(
+        ("id" = i32, Path, description = "Show id"),
+        ("fid" = i32, Path, description = "Episode file id"),
+    ),
+    request_body = DownloadSubtitle,
+    responses(
+        (status = 201, description = "The downloaded subtitle", body = Subtitle),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such show or file", body = Problem),
+        (status = 409, description = "The file already has this subtitle, or the subtitle provider is not configured", body = Problem),
+        (status = 422, description = "Validation failed, or the candidate is not for this language and kind", body = Problem),
+        (status = 429, description = "The subtitle download quota is used up until the reset time in the detail", body = Problem),
+        (status = 502, description = "The subtitle provider failed", body = Problem),
+    )
+)]
+pub async fn download_episode_subtitle(
+    caller: Require<SubtitlesManage>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Path((id, fid)): Path<(i32, i32)>,
+    Json(body): Json<DownloadSubtitle>,
+) -> Result<(StatusCode, Json<Subtitle>), Problem> {
+    let show = load_show(&state, id).await?;
+    ensure_root_folder_access(
+        &state,
+        &caller,
+        Permission::SubtitlesManage,
+        show.root_folder_id,
+    )
+    .await?;
+    let file = load_episode_file(&state, id, fid).await?;
+    checked_language(&body.language)?;
+    let provider_id = body.provider_id.trim();
+    if provider_id.is_empty() {
+        return Err(Problem::validation("providerId", "must not be empty"));
+    }
+    let kind: Kind = body.kind.into();
+
+    let candidates =
+        search_episode_candidates(&state, &show, &file, Some(&body.language), Some(kind)).await?;
+    let Some(candidate) = candidates.iter().find(|candidate| {
+        candidate.id == provider_id
+            && candidate.language.eq_ignore_ascii_case(&body.language)
+            && candidate.kind == provider_kind(kind)
+    }) else {
+        return Err(Problem::validation(
+            "providerId",
+            "is not a candidate for this file, language and kind",
+        ));
+    };
+    let candidate = candidate.clone();
+
+    let _running = FETCH_LOCK.lock().await;
+    if db::subtitles::find_for_episode_file(&state.db, file.id, &candidate.language, kind)
+        .await
+        .map_err(failed)?
+        .is_some()
+    {
+        return Err(subtitle_exists());
+    }
+    let client = provider(&state)
+        .await
+        .map_err(|detail| subtitle_provider_not_configured(&detail))?;
+    let downloaded = match client.download(&candidate.id).await {
+        Ok(downloaded) => downloaded,
+        Err(SubtitleError::QuotaExhausted { resets_at }) => {
+            save_quota(
+                &state,
+                Some(Quota {
+                    remaining: 0,
+                    resets_at: Some(resets_at),
+                }),
+            )
+            .await;
+            return Err(subtitle_problem(SubtitleError::QuotaExhausted {
+                resets_at,
+            }));
+        }
+        Err(error @ SubtitleError::Unauthorized) => {
+            save_quota(&state, client.quota()).await;
+            return Err(subtitle_problem(error));
+        }
+        Err(error) => return Err(subtitle_problem(error)),
+    };
+    save_quota(&state, downloaded.quota).await;
+
+    let score = subtitle_provider::score(
+        &candidate,
+        Match {
+            video_name: episode_video_name(&file),
+            by_id: show.tmdb_id.is_some() || show.imdb_id.is_some(),
+        },
+    );
+    let relative = subtitle_relative_path(
+        &file.relative_path,
+        &candidate.language,
+        kind,
+        &downloaded.extension,
+    );
+    let Some(dir) = show_dir_for(&state, &show).await? else {
+        return Err(failed("the show folder is not a valid path"));
+    };
+    let Some(target) = movie_file_path(&dir, &relative) else {
+        return Err(failed("the subtitle path is not a valid path"));
+    };
+    let bytes = downloaded.bytes;
+    let written_path = target.clone();
+    let written = tokio::task::spawn_blocking(move || write_subtitle(&target, &bytes))
+        .await
+        .map_err(failed)?
+        .map_err(failed)?;
+    if !written {
+        return Err(subtitle_exists());
+    }
+    let recorded = db::subtitles::insert_provider(
+        &state.db,
+        db::subtitles::Downloaded {
+            target: db::subtitles::Target::EpisodeFile(file.id),
+            language: candidate.language.clone(),
+            kind,
+            relative_path: relative,
+            provider: PROVIDER.to_owned(),
+            provider_id: candidate.id.clone(),
+            score,
+        },
+    )
+    .await;
+    match recorded {
+        Ok(true) => {}
+        Ok(false) => {
+            if let Err(remove) = tokio::fs::remove_file(&written_path).await {
+                tracing::warn!(%remove, "could not remove a subtitle that was not recorded");
+            }
+            return Err(subtitle_exists());
+        }
+        Err(error) => {
+            if let Err(remove) = tokio::fs::remove_file(&written_path).await {
+                tracing::warn!(%remove, "could not remove a subtitle that has no row");
+            }
+            return Err(failed(error));
+        }
+    }
+    let row = db::subtitles::find_for_episode_file(&state.db, file.id, &candidate.language, kind)
+        .await
+        .map_err(failed)?
+        .ok_or_else(|| failed("the downloaded subtitle has no row"))?;
+    let event = Event::new("subtitle.downloaded")
+        .target("subtitle", row.id)
+        .data(json!({
+            "showId": id,
+            "episodeFileId": file.id,
+            "language": candidate.language,
+            "kind": kind.as_str(),
+            "providerId": candidate.id,
+            "score": score,
+        }));
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    Ok((StatusCode::CREATED, Json(Subtitle::from(row))))
+}
+
+/// Deletes a subtitle of an episode file: the file is discarded as a
+/// deleted episode file is, and the row goes with it.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/shows/{id}/subtitles/{sid}",
+    tag = "subtitles",
+    params(
+        ("id" = i32, Path, description = "Show id"),
+        ("sid" = i32, Path, description = "Subtitle id"),
+    ),
+    responses(
+        (status = 204, description = "Deleted"),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such show or subtitle", body = Problem),
+    )
+)]
+pub async fn delete_episode_subtitle(
+    caller: Require<SubtitlesManage>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Path((id, sid)): Path<(i32, i32)>,
+) -> Result<StatusCode, Problem> {
+    let show = load_show(&state, id).await?;
+    ensure_root_folder_access(
+        &state,
+        &caller,
+        Permission::SubtitlesManage,
+        show.root_folder_id,
+    )
+    .await?;
+    let row = db::subtitles::find(&state.db, sid)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)?;
+    // A subtitle of another show (or of a movie file) is not found here.
+    let Some(episode_file_id) = row.episode_file_id else {
+        return Err(Problem::not_found());
+    };
+    load_episode_file(&state, id, episode_file_id).await?;
+
+    let Some(dir) = show_dir_for(&state, &show).await? else {
+        return Err(failed("the show folder is not a valid path"));
+    };
+    let path = movie_file_path(&dir, &row.relative_path)
+        .ok_or_else(|| failed(format!("unsafe subtitle path {:?}", row.relative_path)))?;
+    if tokio::fs::try_exists(&path).await.map_err(failed)? {
+        crate::recycle_bin::discard(&state, path, &row.relative_path)
+            .await
+            .map_err(crate::recycle_bin::discard_failed)?;
+    }
+    let data = json!({
+        "showId": id,
         "language": row.language,
         "kind": row.kind,
         "relativePath": row.relative_path,
@@ -1153,6 +1695,53 @@ fn sidecars_of(dir: &std::path::Path, relative_video: &str) -> std::io::Result<V
     Ok(found)
 }
 
+/// The folder of a show, when it is on a valid path.
+async fn show_dir_for(state: &AppState, show: &shows::Model) -> Result<Option<PathBuf>, Problem> {
+    let root = db::root_folders::find(&state.db, show.root_folder_id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(|| failed("the show's root folder does not exist"))?;
+    Ok(movie_dir(&root.path, &show.folder_name))
+}
+
+/// Records the subtitle files next to every episode file of `show`. Used by
+/// adoption and by the scan route.
+pub(crate) async fn scan_show(state: &AppState, show: &shows::Model) -> Result<(), Problem> {
+    let Some(dir) = show_dir_for(state, show).await? else {
+        return Ok(());
+    };
+    let files: Vec<episode_files::Model> = db::shows::files_of(&state.db, show.id)
+        .await
+        .map_err(failed)?;
+    let found = tokio::task::spawn_blocking(move || {
+        files
+            .into_iter()
+            .filter(|file| movie_file_path(&dir, &file.relative_path).is_some())
+            // A folder that cannot be read keeps what is recorded.
+            .filter_map(|file| {
+                sidecars_of(&dir, &file.relative_path)
+                    .map_err(|error| {
+                        tracing::warn!(%error, file = %file.relative_path, "subtitle scan");
+                    })
+                    .ok()
+                    .map(|found| (file.id, found))
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(failed)?;
+    for (file_id, found) in found {
+        db::subtitles::sync_external(
+            &state.db,
+            db::subtitles::Target::EpisodeFile(file_id),
+            &found,
+        )
+        .await
+        .map_err(failed)?;
+    }
+    Ok(())
+}
+
 /// Records the subtitle files next to every video file of `movie`. Used by
 /// adoption and by the scan route.
 pub(crate) async fn scan_movie(state: &AppState, movie: &movies::Model) -> Result<(), Problem> {
@@ -1181,7 +1770,7 @@ pub(crate) async fn scan_movie(state: &AppState, movie: &movies::Model) -> Resul
     .await
     .map_err(failed)?;
     for (file_id, found) in found {
-        db::subtitles::sync_external(&state.db, file_id, &found)
+        db::subtitles::sync_external(&state.db, db::subtitles::Target::MovieFile(file_id), &found)
             .await
             .map_err(failed)?;
     }
@@ -1369,6 +1958,79 @@ pub struct Fetch {
     pub failed: usize,
 }
 
+/// One wanted subtitle, normalized across movies and episodes so one
+/// fetch loop serves both. The folder is resolved when the item is built,
+/// so the loop never asks which kind of media it holds.
+struct FetchOne {
+    target: db::subtitles::Target,
+    title: String,
+    tmdb_id: Option<i32>,
+    imdb_id: Option<String>,
+    year: Option<i32>,
+    season_number: Option<i32>,
+    episode_number: Option<i32>,
+    language: String,
+    kind: Kind,
+    /// The video path relative to its folder, and the folder itself.
+    relative_path: String,
+    dir: PathBuf,
+}
+
+async fn movie_fetch_items(
+    state: &AppState,
+    wanted: Vec<db::subtitles::Wanted>,
+) -> Result<Vec<FetchOne>, String> {
+    let mut items = Vec::new();
+    for wanted in wanted {
+        let Some(dir) = movie_dir_for(state, &wanted.movie).await? else {
+            continue;
+        };
+        items.push(FetchOne {
+            target: db::subtitles::Target::MovieFile(wanted.file.id),
+            title: wanted.movie.title.clone(),
+            tmdb_id: Some(wanted.movie.tmdb_id),
+            imdb_id: wanted.movie.imdb_id.clone(),
+            year: Some(wanted.movie.year),
+            season_number: None,
+            episode_number: None,
+            language: wanted.language,
+            kind: wanted.kind,
+            relative_path: wanted.file.relative_path.clone(),
+            dir,
+        });
+    }
+    Ok(items)
+}
+
+async fn episode_fetch_items(
+    state: &AppState,
+    wanted: Vec<db::subtitles::WantedEpisode>,
+) -> Result<Vec<FetchOne>, String> {
+    let mut items = Vec::new();
+    for wanted in wanted {
+        let Some(dir) = show_dir_for(state, &wanted.show)
+            .await
+            .map_err(|error| error.title)?
+        else {
+            continue;
+        };
+        items.push(FetchOne {
+            target: db::subtitles::Target::EpisodeFile(wanted.file.id),
+            title: wanted.show.title.clone(),
+            tmdb_id: wanted.show.tmdb_id,
+            imdb_id: wanted.show.imdb_id.clone(),
+            year: Some(wanted.show.year),
+            season_number: wanted.season_number,
+            episode_number: wanted.episode_number,
+            language: wanted.language,
+            kind: wanted.kind,
+            relative_path: wanted.file.relative_path.clone(),
+            dir,
+        });
+    }
+    Ok(items)
+}
+
 /// Searches and downloads the subtitles that one movie still wants. Used
 /// after an import. Stops when the quota is used up or the provider refuses
 /// the credentials.
@@ -1380,20 +2042,39 @@ pub async fn fetch_movie(state: &AppState, movie_id: i32) -> Result<Fetch, Strin
         .into_iter()
         .filter(|wanted| wanted.movie.id == movie_id)
         .collect();
-    fetch(state, wanted).await
+    fetch(state, movie_fetch_items(state, wanted).await?).await
 }
 
-/// Searches and downloads every wanted subtitle. Used by the schedule. Stops
-/// when the quota is used up or the provider refuses the credentials.
+/// Searches and downloads the episode subtitles that one show still wants.
+/// Used after a show import.
+pub async fn fetch_show(state: &AppState, show_id: i32) -> Result<Fetch, String> {
+    let _running = FETCH_LOCK.lock().await;
+    let wanted = db::subtitles::wanted_episodes(&state.db)
+        .await
+        .map_err(|error| format!("could not list wanted subtitles: {error}"))?
+        .into_iter()
+        .filter(|wanted| wanted.show.id == show_id)
+        .collect();
+    fetch(state, episode_fetch_items(state, wanted).await?).await
+}
+
+/// Searches and downloads every wanted subtitle, of movies and episodes.
+/// Used by the schedule. Stops when the quota is used up or the provider
+/// refuses the credentials.
 pub async fn fetch_wanted(state: &AppState) -> Result<Fetch, String> {
     let _running = FETCH_LOCK.lock().await;
-    let wanted = db::subtitles::wanted(&state.db)
+    let movies = db::subtitles::wanted(&state.db)
         .await
         .map_err(|error| format!("could not list wanted subtitles: {error}"))?;
-    fetch(state, wanted).await
+    let episodes = db::subtitles::wanted_episodes(&state.db)
+        .await
+        .map_err(|error| format!("could not list wanted subtitles: {error}"))?;
+    let mut items = movie_fetch_items(state, movies).await?;
+    items.extend(episode_fetch_items(state, episodes).await?);
+    fetch(state, items).await
 }
 
-async fn fetch(state: &AppState, wanted: Vec<db::subtitles::Wanted>) -> Result<Fetch, String> {
+async fn fetch(state: &AppState, wanted: Vec<FetchOne>) -> Result<Fetch, String> {
     let mut summary = Fetch::default();
     if wanted.is_empty() {
         return Ok(summary);
@@ -1401,43 +2082,44 @@ async fn fetch(state: &AppState, wanted: Vec<db::subtitles::Wanted>) -> Result<F
     let client = provider(state).await?;
     let minimum = minimum_score(state).await;
     let exclude = exclude_machine_translated(state).await;
-    let mut hashes: HashMap<i32, Option<String>> = HashMap::new();
+    let mut hashes: HashMap<db::subtitles::Target, Option<String>> = HashMap::new();
     let mut first_error: Option<String> = None;
     for item in wanted {
-        let Some(video) = video_path(state, &item).await? else {
+        let Some(video) = movie_file_path(&item.dir, &item.relative_path) else {
             continue;
         };
         if !tokio::fs::try_exists(&video).await.unwrap_or(false) {
             tracing::warn!(
-                movie = item.movie.id,
-                file = %item.file.relative_path,
+                file = item.target.file_id(),
+                path = %item.relative_path,
                 "skipping subtitles, the video file is missing"
             );
             continue;
         }
-        let hash = match hashes.get(&item.file.id) {
+        let hash = match hashes.get(&item.target) {
             Some(hash) => hash.clone(),
             None => {
                 let computed = tokio::task::spawn_blocking(move || hash_file(&video))
                     .await
                     .map_err(|error| error.to_string())?
                     .map_err(|error| error.to_string())?;
-                hashes.insert(item.file.id, computed.clone());
+                hashes.insert(item.target, computed.clone());
                 computed
             }
         };
         let video_name = item
-            .file
             .relative_path
             .rsplit('/')
             .next()
-            .unwrap_or(&item.file.relative_path)
+            .unwrap_or(&item.relative_path)
             .to_owned();
         let query = SubtitleQuery {
-            tmdb_id: Some(item.movie.tmdb_id),
-            imdb_id: item.movie.imdb_id.clone(),
-            title: item.movie.title.clone(),
-            year: Some(item.movie.year),
+            tmdb_id: item.tmdb_id,
+            imdb_id: item.imdb_id.clone(),
+            title: item.title.clone(),
+            year: item.year,
+            season_number: item.season_number,
+            episode_number: item.episode_number,
             languages: vec![item.language.clone()],
             kinds: vec![provider_kind(item.kind)],
             hash,
@@ -1452,7 +2134,7 @@ async fn fetch(state: &AppState, wanted: Vec<db::subtitles::Wanted>) -> Result<F
             Err(error) => {
                 tracing::warn!(
                     %error,
-                    movie = item.movie.id,
+                    title = %item.title,
                     language = %item.language,
                     "subtitle search failed"
                 );
@@ -1495,7 +2177,7 @@ async fn fetch(state: &AppState, wanted: Vec<db::subtitles::Wanted>) -> Result<F
             Err(error) => {
                 tracing::warn!(
                     %error,
-                    movie = item.movie.id,
+                    title = %item.title,
                     language = %item.language,
                     "subtitle download failed"
                 );
@@ -1506,21 +2188,18 @@ async fn fetch(state: &AppState, wanted: Vec<db::subtitles::Wanted>) -> Result<F
         };
         save_quota(state, downloaded.quota).await;
         let relative = subtitle_relative_path(
-            &item.file.relative_path,
+            &item.relative_path,
             &item.language,
             item.kind,
             &downloaded.extension,
         );
-        let Some(dir) = movie_dir_for(state, &item.movie).await? else {
-            continue;
-        };
-        let Some(target) = movie_file_path(&dir, &relative) else {
+        let Some(target_path) = movie_file_path(&item.dir, &relative) else {
             summary.failed += 1;
             continue;
         };
         let bytes = downloaded.bytes;
-        let written_path = target.clone();
-        let written = tokio::task::spawn_blocking(move || write_subtitle(&target, &bytes))
+        let written_path = target_path.clone();
+        let written = tokio::task::spawn_blocking(move || write_subtitle(&target_path, &bytes))
             .await
             .map_err(|error| error.to_string())?
             .map_err(|error| error.to_string())?;
@@ -1530,7 +2209,7 @@ async fn fetch(state: &AppState, wanted: Vec<db::subtitles::Wanted>) -> Result<F
         let recorded = db::subtitles::insert_provider(
             &state.db,
             db::subtitles::Downloaded {
-                movie_file_id: item.file.id,
+                target: item.target,
                 language: item.language.clone(),
                 kind: item.kind,
                 relative_path: relative,
@@ -1570,15 +2249,6 @@ async fn movie_dir_for(state: &AppState, movie: &movies::Model) -> Result<Option
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "the movie's root folder does not exist".to_owned())?;
     Ok(movie_dir(&root.path, &movie.folder_name))
-}
-
-async fn video_path(
-    state: &AppState,
-    wanted: &db::subtitles::Wanted,
-) -> Result<Option<PathBuf>, String> {
-    Ok(movie_dir_for(state, &wanted.movie)
-        .await?
-        .and_then(|dir| movie_file_path(&dir, &wanted.file.relative_path)))
 }
 
 /// The name of a downloaded subtitle (docs/09-filesystem.md): the video's base

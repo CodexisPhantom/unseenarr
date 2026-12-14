@@ -176,9 +176,9 @@ impl Poller {
                                 "message": decision.error.clone().unwrap_or_default(),
                             }),
                         };
-                        // The history trail keeps the failure (and, for a
-                        // movie, the blocklisting it caused) after the queue
-                        // row is gone. A missing row must not fail the poll.
+                        // The history trail keeps the failure (and the
+                        // blocklisting it caused) after the queue row is
+                        // gone. A missing row must not fail the poll.
                         let recorded = match row.movie_id {
                             Some(movie_id) => {
                                 db::history::record_failed(
@@ -191,6 +191,8 @@ impl Poller {
                             None => {
                                 db::history::record_failed_show(
                                     &state.db,
+                                    row.show_id,
+                                    row.episode_ids.first().copied(),
                                     failed_payload.to_string(),
                                 )
                                 .await
@@ -207,6 +209,21 @@ impl Poller {
                             && let Err(error) = db::history::record_blocklisted(
                                 &state.db,
                                 movie_id,
+                                failed_payload.to_string(),
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                download_id = row.download.id,
+                                %error,
+                                "could not record the blocklisted release in history"
+                            );
+                        } else if row.movie_id.is_none()
+                            && row.show_id.is_some()
+                            && let Err(error) = db::history::record_blocklisted_show(
+                                &state.db,
+                                row.show_id,
+                                row.episode_ids.first().copied(),
                                 failed_payload.to_string(),
                             )
                             .await

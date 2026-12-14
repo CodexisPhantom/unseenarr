@@ -10,7 +10,7 @@ use sea_orm::{
 };
 use unseenarr_core::subtitle::Kind;
 
-use crate::entities::{language_profiles, movie_files, movies, subtitles};
+use crate::entities::{episode_files, language_profiles, movie_files, movies, shows, subtitles};
 
 /// The setting that holds the language profile of a new movie.
 pub const DEFAULT_PROFILE_KEY: &str = "subtitles.default_profile_id";
@@ -93,10 +93,10 @@ pub async fn update_profile(
     Ok(profile.update(db).await?)
 }
 
-/// Deletes a profile that no movie uses. When it is the default profile, the
-/// default is cleared with it.
+/// Deletes a profile that no movie or show uses. When it is the default
+/// profile, the default is cleared with it.
 pub async fn delete_profile(db: &DatabaseConnection, id: i32) -> Result<(), ProfileError> {
-    if movie_count(db, id).await? > 0 {
+    if movie_count(db, id).await? > 0 || show_count(db, id).await? > 0 {
         return Err(ProfileError::InUse);
     }
     if language_profiles::Entity::delete_by_id(id)
@@ -117,6 +117,14 @@ pub async fn delete_profile(db: &DatabaseConnection, id: i32) -> Result<(), Prof
 pub async fn movie_count(db: &DatabaseConnection, id: i32) -> Result<u64, DbErr> {
     movies::Entity::find()
         .filter(movies::Column::LanguageProfileId.eq(id))
+        .count(db)
+        .await
+}
+
+/// How many shows use the profile.
+pub async fn show_count(db: &DatabaseConnection, id: i32) -> Result<u64, DbErr> {
+    shows::Entity::find()
+        .filter(shows::Column::LanguageProfileId.eq(id))
         .count(db)
         .await
 }
@@ -150,6 +158,36 @@ pub async fn set_movie_profile(
         > 0)
 }
 
+/// Sets the language profile of a show, or clears it with `None`. `false`
+/// when there is no such show.
+pub async fn set_show_profile(
+    db: &DatabaseConnection,
+    show_id: i32,
+    profile_id: Option<i32>,
+) -> Result<bool, DbErr> {
+    Ok(shows::Entity::update_many()
+        .col_expr(shows::Column::LanguageProfileId, profile_id.into())
+        .col_expr(shows::Column::UpdatedAt, crate::now().into())
+        .filter(shows::Column::Id.eq(show_id))
+        .exec(db)
+        .await?
+        .rows_affected
+        > 0)
+}
+
+/// The items of a profile up to its cutoff, in order.
+fn profile_items(profile: &language_profiles::Model) -> Vec<unseenarr_core::subtitle::Item> {
+    let items: Vec<unseenarr_core::subtitle::Item> =
+        serde_json::from_value(profile.items.clone()).unwrap_or_default();
+    match profile.cutoff {
+        Some(cutoff) => items
+            .get(..usize::try_from(cutoff).unwrap_or(0).saturating_add(1))
+            .unwrap_or_default()
+            .to_vec(),
+        None => items,
+    }
+}
+
 /// A subtitle that a movie file still needs.
 #[derive(Debug, Clone)]
 pub struct Wanted {
@@ -178,14 +216,7 @@ pub async fn wanted(db: &DatabaseConnection) -> Result<Vec<Wanted>, DbErr> {
         let Some(profile) = find_profile(db, profile_id).await? else {
             continue;
         };
-        let items: Vec<unseenarr_core::subtitle::Item> =
-            serde_json::from_value(profile.items).unwrap_or_default();
-        let items = match profile.cutoff {
-            Some(cutoff) => items
-                .get(..usize::try_from(cutoff).unwrap_or(0).saturating_add(1))
-                .unwrap_or_default(),
-            None => items.as_slice(),
-        };
+        let items = profile_items(&profile);
         if items.is_empty() {
             continue;
         }
@@ -197,10 +228,10 @@ pub async fn wanted(db: &DatabaseConnection) -> Result<Vec<Wanted>, DbErr> {
         let have: HashSet<(i32, String, String)> = of_movie(db, movie.id)
             .await?
             .into_iter()
-            .map(|row| (row.movie_file_id, row.language, row.kind))
+            .filter_map(|row| row.movie_file_id.map(|id| (id, row.language, row.kind)))
             .collect();
         for file in files {
-            for item in items {
+            for item in &items {
                 let key = (
                     file.id,
                     item.language.clone(),
@@ -220,10 +251,100 @@ pub async fn wanted(db: &DatabaseConnection) -> Result<Vec<Wanted>, DbErr> {
     Ok(wanted)
 }
 
+/// A subtitle that an episode file still needs.
+#[derive(Debug, Clone)]
+pub struct WantedEpisode {
+    pub show: shows::Model,
+    pub file: episode_files::Model,
+    pub language: String,
+    pub kind: Kind,
+    /// Season and episode number of the first episode the file covers:
+    /// what a provider search asks for. `None` when no episode links to
+    /// the file.
+    pub season_number: Option<i32>,
+    pub episode_number: Option<i32>,
+}
+
+/// Every episode subtitle still wanted (docs/03-domain-model.md, "Subtitles
+/// for TV"): a monitored show with a language profile, whose episode file
+/// has no subtitle for a profile item. Only the items up to the cutoff are
+/// looked for. A file whose episodes are all unmonitored is skipped; a
+/// file with no episode link is still wanted, with no season or episode
+/// number to search by.
+pub async fn wanted_episodes(db: &DatabaseConnection) -> Result<Vec<WantedEpisode>, DbErr> {
+    let rows = shows::Entity::find()
+        .filter(shows::Column::Monitored.eq(true))
+        .filter(shows::Column::LanguageProfileId.is_not_null())
+        .order_by_asc(shows::Column::Id)
+        .all(db)
+        .await?;
+    let mut wanted = Vec::new();
+    for show in rows {
+        let Some(profile_id) = show.language_profile_id else {
+            continue;
+        };
+        let Some(profile) = find_profile(db, profile_id).await? else {
+            continue;
+        };
+        let items = profile_items(&profile);
+        if items.is_empty() {
+            continue;
+        }
+        let files = crate::shows::files_of(db, show.id).await?;
+        let have: HashSet<(i32, String, String)> = of_show(db, show.id)
+            .await?
+            .into_iter()
+            .filter_map(|row| row.episode_file_id.map(|id| (id, row.language, row.kind)))
+            .collect();
+        for file in files {
+            let episodes = crate::shows::episodes_of_file(db, file.id).await?;
+            if !episodes.is_empty() && !episodes.iter().any(|episode| episode.monitored) {
+                continue;
+            }
+            let first = episodes.first();
+            for item in &items {
+                let key = (
+                    file.id,
+                    item.language.clone(),
+                    item.kind.as_str().to_owned(),
+                );
+                if !have.contains(&key) {
+                    wanted.push(WantedEpisode {
+                        show: show.clone(),
+                        file: file.clone(),
+                        language: item.language.clone(),
+                        kind: item.kind,
+                        season_number: first.map(|episode| episode.season_number),
+                        episode_number: first.map(|episode| episode.episode_number),
+                    });
+                }
+            }
+        }
+    }
+    Ok(wanted)
+}
+
+/// The file a subtitle belongs to: a movie file, or an episode file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Target {
+    MovieFile(i32),
+    EpisodeFile(i32),
+}
+
+impl Target {
+    /// The file id, whichever kind it is.
+    #[must_use]
+    pub fn file_id(self) -> i32 {
+        match self {
+            Self::MovieFile(id) | Self::EpisodeFile(id) => id,
+        }
+    }
+}
+
 /// A subtitle that a provider delivered.
 #[derive(Debug, Clone)]
 pub struct Downloaded {
-    pub movie_file_id: i32,
+    pub target: Target,
     pub language: String,
     pub kind: Kind,
     /// Relative to the movie folder, with `/` between the parts.
@@ -240,8 +361,13 @@ pub async fn insert_provider(
     db: &DatabaseConnection,
     downloaded: Downloaded,
 ) -> Result<bool, DbErr> {
+    let (movie_file_id, episode_file_id) = match downloaded.target {
+        Target::MovieFile(id) => (Some(id), None),
+        Target::EpisodeFile(id) => (None, Some(id)),
+    };
     let inserted = subtitles::ActiveModel {
-        movie_file_id: Set(downloaded.movie_file_id),
+        movie_file_id: Set(movie_file_id),
+        episode_file_id: Set(episode_file_id),
         language: Set(downloaded.language),
         kind: Set(downloaded.kind.as_str().to_owned()),
         relative_path: Set(downloaded.relative_path),
@@ -267,19 +393,40 @@ pub async fn find(db: &DatabaseConnection, id: i32) -> Result<Option<subtitles::
     subtitles::Entity::find_by_id(id).one(db).await
 }
 
-/// The subtitle of one file for one language and kind, if the file has one.
-pub async fn find_for_file(
+/// The subtitle of one movie file for one language and kind, if it has one.
+pub async fn find_for_movie_file(
     db: &DatabaseConnection,
     movie_file_id: i32,
     language: &str,
     kind: Kind,
 ) -> Result<Option<subtitles::Model>, DbErr> {
-    subtitles::Entity::find()
-        .filter(subtitles::Column::MovieFileId.eq(movie_file_id))
+    find_for_target(db, Target::MovieFile(movie_file_id), language, kind).await
+}
+
+/// The subtitle of one episode file for one language and kind, if it has one.
+pub async fn find_for_episode_file(
+    db: &DatabaseConnection,
+    episode_file_id: i32,
+    language: &str,
+    kind: Kind,
+) -> Result<Option<subtitles::Model>, DbErr> {
+    find_for_target(db, Target::EpisodeFile(episode_file_id), language, kind).await
+}
+
+async fn find_for_target(
+    db: &DatabaseConnection,
+    target: Target,
+    language: &str,
+    kind: Kind,
+) -> Result<Option<subtitles::Model>, DbErr> {
+    let query = subtitles::Entity::find()
         .filter(subtitles::Column::Language.eq(language))
-        .filter(subtitles::Column::Kind.eq(kind.as_str()))
-        .one(db)
-        .await
+        .filter(subtitles::Column::Kind.eq(kind.as_str()));
+    let query = match target {
+        Target::MovieFile(id) => query.filter(subtitles::Column::MovieFileId.eq(id)),
+        Target::EpisodeFile(id) => query.filter(subtitles::Column::EpisodeFileId.eq(id)),
+    };
+    query.one(db).await
 }
 
 /// Deletes one subtitle row. `false` when there is no such subtitle.
@@ -312,6 +459,26 @@ pub async fn of_movie(
         .await
 }
 
+/// Every subtitle of every episode file of a show, by file, language and
+/// kind.
+pub async fn of_show(
+    db: &DatabaseConnection,
+    show_id: i32,
+) -> Result<Vec<subtitles::Model>, DbErr> {
+    let files: Vec<i32> = crate::shows::files_of(db, show_id)
+        .await?
+        .into_iter()
+        .map(|file| file.id)
+        .collect();
+    subtitles::Entity::find()
+        .filter(subtitles::Column::EpisodeFileId.is_in(files))
+        .order_by_asc(subtitles::Column::EpisodeFileId)
+        .order_by_asc(subtitles::Column::Language)
+        .order_by_asc(subtitles::Column::Kind)
+        .all(db)
+        .await
+}
+
 /// A subtitle file found next to a video.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found {
@@ -327,14 +494,19 @@ pub struct Found {
 /// subtitle that came from a provider is never changed or replaced.
 pub async fn sync_external(
     db: &DatabaseConnection,
-    movie_file_id: i32,
+    target: Target,
     found: &[Found],
 ) -> Result<(), DbErr> {
     let txn = db.begin().await?;
-    let existing = subtitles::Entity::find()
-        .filter(subtitles::Column::MovieFileId.eq(movie_file_id))
-        .all(&txn)
-        .await?;
+    let query = match target {
+        Target::MovieFile(id) => {
+            subtitles::Entity::find().filter(subtitles::Column::MovieFileId.eq(id))
+        }
+        Target::EpisodeFile(id) => {
+            subtitles::Entity::find().filter(subtitles::Column::EpisodeFileId.eq(id))
+        }
+    };
+    let existing = query.all(&txn).await?;
     let mut taken: HashSet<(String, String)> = existing
         .iter()
         .map(|row| (row.language.clone(), row.kind.clone()))
@@ -346,22 +518,68 @@ pub async fn sync_external(
             taken.remove(&(row.language.clone(), row.kind.clone()));
         }
     }
+    insert_missing(&txn, target, found, &mut taken).await?;
+    txn.commit().await
+}
+
+/// Inserts the subtitles of a file that are not recorded yet, and leaves
+/// every recorded row alone. The importer uses it for the sidecars it just
+/// placed next to a video: a sidecar that already sat at the destination
+/// (and was skipped by the import) keeps the row a scan recorded for it.
+/// When two files have the same language and kind, the first of `found`
+/// wins.
+pub async fn record_external(
+    db: &DatabaseConnection,
+    target: Target,
+    found: &[Found],
+) -> Result<(), DbErr> {
+    let txn = db.begin().await?;
+    let query = match target {
+        Target::MovieFile(id) => {
+            subtitles::Entity::find().filter(subtitles::Column::MovieFileId.eq(id))
+        }
+        Target::EpisodeFile(id) => {
+            subtitles::Entity::find().filter(subtitles::Column::EpisodeFileId.eq(id))
+        }
+    };
+    let existing = query.all(&txn).await?;
+    let mut taken: HashSet<(String, String)> = existing
+        .iter()
+        .map(|row| (row.language.clone(), row.kind.clone()))
+        .collect();
+    insert_missing(&txn, target, found, &mut taken).await?;
+    txn.commit().await
+}
+
+async fn insert_missing(
+    txn: &sea_orm::DatabaseTransaction,
+    target: Target,
+    found: &[Found],
+    taken: &mut HashSet<(String, String)>,
+) -> Result<(), DbErr> {
     for file in found {
         if !taken.insert((file.language.clone(), file.kind.as_str().to_owned())) {
             continue;
         }
         subtitles::ActiveModel {
-            movie_file_id: Set(movie_file_id),
+            movie_file_id: Set(match target {
+                Target::MovieFile(id) => Some(id),
+                Target::EpisodeFile(_) => None,
+            }),
+            episode_file_id: Set(match target {
+                Target::MovieFile(_) => None,
+                Target::EpisodeFile(id) => Some(id),
+            }),
             language: Set(file.language.clone()),
             kind: Set(file.kind.as_str().to_owned()),
             relative_path: Set(file.relative_path.clone()),
             added_at: Set(crate::now()),
             ..Default::default()
         }
-        .insert(&txn)
+        .insert(txn)
         .await?;
     }
-    txn.commit().await
+    Ok(())
 }
 
 #[cfg(test)]
@@ -400,6 +618,31 @@ mod tests {
              1, 'released', 'now', 'now')",
             "INSERT INTO movie_files (id, movie_id, relative_path, size, quality_id, added_at) \
              VALUES (1, 1, 'The Matrix.mkv', 1, 0, 'now')",
+        ] {
+            db.execute_raw(Statement::from_string(backend, sql))
+                .await
+                .unwrap();
+        }
+        (1, 1)
+    }
+
+    /// A show with one episode file covering one episode, built with SQL
+    /// for the same reason as `movie_with_file`.
+    async fn show_with_file(db: &DatabaseConnection) -> (i32, i32) {
+        use sea_orm::{ConnectionTrait, Statement};
+        let backend = db.get_database_backend();
+        for sql in [
+            "INSERT INTO root_folders (id, path, created_at) VALUES (1, '/s', 'now')",
+            "INSERT INTO shows (id, tvdb_id, metadata_provider, title, sort_title, year, \
+             status, series_type, root_folder_id, folder_name, monitored, monitor_new_items, \
+             added_at, updated_at) VALUES (1, 78804, 'tvdb', 'Example Show', 'example show', \
+             2026, 'continuing', 'standard', 1, 'Example Show', 1, 'all', 'now', 'now')",
+            "INSERT INTO seasons (show_id, season_number, monitored) VALUES (1, 1, 1)",
+            "INSERT INTO episodes (id, show_id, season_number, episode_number, title, \
+             monitored, added_at, updated_at) VALUES (1, 1, 1, 1, 'Episode 1', 1, 'now', 'now')",
+            "INSERT INTO episode_files (id, show_id, relative_path, size, quality_id, added_at) \
+             VALUES (1, 1, 'Season 1/Example Show - S01E01.mkv', 1, 0, 'now')",
+            "INSERT INTO episode_file_episodes (episode_file_id, episode_id) VALUES (1, 1)",
         ] {
             db.execute_raw(Statement::from_string(backend, sql))
                 .await
@@ -489,7 +732,7 @@ mod tests {
         let (movie, file) = movie_with_file(&db).await;
         sync_external(
             &db,
-            file,
+            Target::MovieFile(file),
             &[
                 found("en", Kind::Normal, "The Matrix.en.srt"),
                 // Same language and kind: the first wins.
@@ -522,7 +765,8 @@ mod tests {
         // A provider subtitle for de, then a second sync: the French file is
         // gone, a Spanish one is new, the provider row stays.
         subtitles::ActiveModel {
-            movie_file_id: Set(file),
+            movie_file_id: Set(Some(file)),
+            episode_file_id: Set(None),
             language: Set("de".to_owned()),
             kind: Set("normal".to_owned()),
             relative_path: Set("The Matrix.de.srt".to_owned()),
@@ -535,7 +779,7 @@ mod tests {
         .unwrap();
         sync_external(
             &db,
-            file,
+            Target::MovieFile(file),
             &[
                 found("en", Kind::Normal, "The Matrix.en.srt"),
                 found("es", Kind::Normal, "The Matrix.es.srt"),
@@ -597,7 +841,7 @@ mod tests {
         // One arrives: only the other is still wanted, and a second insert
         // for the same language and kind is refused.
         let downloaded = Downloaded {
-            movie_file_id: file,
+            target: Target::MovieFile(file),
             language: "en".to_owned(),
             kind: Kind::Normal,
             relative_path: "The Matrix.en.srt".to_owned(),
@@ -635,21 +879,25 @@ mod tests {
         let (db, _dir) = temp_db().await;
         let (_, file) = movie_with_file(&db).await;
         assert!(
-            find_for_file(&db, file, "en", Kind::Normal)
+            find_for_movie_file(&db, file, "en", Kind::Normal)
                 .await
                 .unwrap()
                 .is_none()
         );
-        sync_external(&db, file, &[found("en", Kind::Normal, "a.en.srt")])
-            .await
-            .unwrap();
-        let row = find_for_file(&db, file, "en", Kind::Normal)
+        sync_external(
+            &db,
+            Target::MovieFile(file),
+            &[found("en", Kind::Normal, "a.en.srt")],
+        )
+        .await
+        .unwrap();
+        let row = find_for_movie_file(&db, file, "en", Kind::Normal)
             .await
             .unwrap()
             .expect("the synced subtitle");
         assert_eq!(find(&db, row.id).await.unwrap().map(|r| r.id), Some(row.id));
         assert!(
-            find_for_file(&db, file, "en", Kind::Hi)
+            find_for_movie_file(&db, file, "en", Kind::Hi)
                 .await
                 .unwrap()
                 .is_none()
@@ -664,13 +912,141 @@ mod tests {
     async fn subtitles_go_with_their_file() {
         let (db, _dir) = temp_db().await;
         let (movie, file) = movie_with_file(&db).await;
-        sync_external(&db, file, &[found("en", Kind::Normal, "a.en.srt")])
-            .await
-            .unwrap();
+        sync_external(
+            &db,
+            Target::MovieFile(file),
+            &[found("en", Kind::Normal, "a.en.srt")],
+        )
+        .await
+        .unwrap();
         movie_files::Entity::delete_by_id(file)
             .exec(&db)
             .await
             .unwrap();
         assert!(of_movie(&db, movie).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_profile_that_a_show_uses_cannot_be_deleted() {
+        let (db, _dir) = temp_db().await;
+        let (show, _) = show_with_file(&db).await;
+        let profile = create_profile(&db, values("English")).await.unwrap();
+        assert!(set_show_profile(&db, show, Some(profile.id)).await.unwrap());
+        assert_eq!(show_count(&db, profile.id).await.unwrap(), 1);
+        assert!(matches!(
+            delete_profile(&db, profile.id).await,
+            Err(ProfileError::InUse)
+        ));
+        assert!(set_show_profile(&db, show, None).await.unwrap());
+        delete_profile(&db, profile.id).await.unwrap();
+        assert!(!set_show_profile(&db, 99, None).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn wanted_episodes_lists_the_items_an_episode_file_lacks() {
+        let (db, _dir) = temp_db().await;
+        let (show, file) = show_with_file(&db).await;
+        let profile = create_profile(
+            &db,
+            Values {
+                name: "English and Portuguese".to_owned(),
+                items: json!([
+                    { "language": "en", "kind": "normal" },
+                    { "language": "pt-BR", "kind": "normal" },
+                ]),
+                cutoff: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(set_show_profile(&db, show, Some(profile.id)).await.unwrap());
+
+        let listed = wanted_episodes(&db).await.unwrap();
+        let pairs: Vec<_> = listed
+            .iter()
+            .map(|w| {
+                (
+                    w.show.id,
+                    w.file.id,
+                    w.language.as_str(),
+                    w.kind,
+                    w.season_number,
+                    w.episode_number,
+                )
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                (1, 1, "en", Kind::Normal, Some(1), Some(1)),
+                (1, 1, "pt-BR", Kind::Normal, Some(1), Some(1)),
+            ]
+        );
+
+        // One arrives from a provider: it is no longer wanted, and a second
+        // insert for the same language and kind is refused.
+        let downloaded = Downloaded {
+            target: Target::EpisodeFile(file),
+            language: "en".to_owned(),
+            kind: Kind::Normal,
+            relative_path: "Season 1/Example Show - S01E01.en.srt".to_owned(),
+            provider: "opensubtitles".to_owned(),
+            provider_id: "8001".to_owned(),
+            score: 70,
+        };
+        assert!(insert_provider(&db, downloaded.clone()).await.unwrap());
+        assert!(!insert_provider(&db, downloaded).await.unwrap());
+        let listed = wanted_episodes(&db).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].language, "pt-BR");
+
+        // A file whose only episode is unmonitored is not wanted any more.
+        use sea_orm::{ConnectionTrait, Statement};
+        db.execute_raw(Statement::from_string(
+            db.get_database_backend(),
+            "UPDATE episodes SET monitored = 0 WHERE id = 1",
+        ))
+        .await
+        .unwrap();
+        assert!(wanted_episodes(&db).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn episode_subtitles_sync_find_and_go_with_their_file() {
+        let (db, _dir) = temp_db().await;
+        let (show, file) = show_with_file(&db).await;
+        sync_external(
+            &db,
+            Target::EpisodeFile(file),
+            &[
+                found("en", Kind::Normal, "Season 1/a.en.srt"),
+                // Same language and kind: the first wins.
+                found("en", Kind::Normal, "Season 1/a.en.ass"),
+                found("fr", Kind::Forced, "Season 1/a.fr.forced.srt"),
+            ],
+        )
+        .await
+        .unwrap();
+        let rows = of_show(&db, show).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.episode_file_id == Some(file)));
+        assert!(rows.iter().all(|r| r.movie_file_id.is_none()));
+        let row = find_for_episode_file(&db, file, "fr", Kind::Forced)
+            .await
+            .unwrap()
+            .expect("the synced subtitle");
+        assert_eq!(row.relative_path, "Season 1/a.fr.forced.srt");
+        assert!(
+            find_for_episode_file(&db, file, "de", Kind::Normal)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        episode_files::Entity::delete_by_id(file)
+            .exec(&db)
+            .await
+            .unwrap();
+        assert!(of_show(&db, show).await.unwrap().is_empty());
     }
 }

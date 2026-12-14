@@ -70,7 +70,7 @@ pub struct RemoveQueueQuery {
     /// Also delete the item and its files from the download client (default true).
     #[serde(default = "default_true")]
     pub remove_from_client: bool,
-    /// Add the release to the movie's blocklist so it is not grabbed again (default false).
+    /// Add the release to the blocklist of its movie or show so it is not grabbed again (default false).
     #[serde(default)]
     pub blocklist: bool,
 }
@@ -401,8 +401,7 @@ pub async fn remove_queue_item(
             .map_err(failed)?
             .ok_or_else(Problem::not_found)?;
 
-    // A blocklisting from the queue belongs in the history trail too (only a
-    // movie release is blocklisted here; TV blocklisting waits on #91).
+    // A blocklisting from the queue belongs in the history trail too.
     if query.blocklist
         && let Some(movie_id) = previous.movie_id
     {
@@ -413,6 +412,29 @@ pub async fn remove_queue_item(
         });
         if let Err(error) =
             db::history::record_blocklisted(&state.db, movie_id, history.to_string()).await
+        {
+            tracing::warn!(download_id = id, %error, "could not record the blocklisted release in history");
+        }
+    } else if query.blocklist
+        && let Some(show_id) = previous.show_id
+    {
+        let episodes = db::shows::episodes_of_download(&state.db, id)
+            .await
+            .unwrap_or_default();
+        let history = json!({
+            "showId": show_id,
+            "episodeIds": episodes.iter().map(|episode| episode.id).collect::<Vec<_>>(),
+            "downloadId": id,
+            "releaseTitle": previous.release_title,
+            "reason": "Removed from queue",
+        });
+        if let Err(error) = db::history::record_blocklisted_show(
+            &state.db,
+            Some(show_id),
+            episodes.first().map(|episode| episode.id),
+            history.to_string(),
+        )
+        .await
         {
             tracing::warn!(download_id = id, %error, "could not record the blocklisted release in history");
         }

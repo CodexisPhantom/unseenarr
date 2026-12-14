@@ -4,7 +4,10 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
 use db::downloads::NewDownload;
-use db::entities::{role_permissions, roles, user_roles};
+use db::entities::{
+    episode_file_episodes, episode_files, episodes, role_permissions, roles, root_folders, seasons,
+    shows, user_roles,
+};
 use serde_json::{Value, json};
 use std::fs;
 use std::time::Duration;
@@ -1252,4 +1255,415 @@ async fn a_subtitle_is_deleted_from_disk_and_forgotten() {
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+const EPISODE_VIDEO: &str = "Example Show - S01E01 - Episode 1.mkv";
+const EPISODE_BASE: &str = "Example Show - S01E01 - Episode 1";
+
+struct ShowSeed {
+    show_id: i64,
+    file_id: i64,
+    season_dir: std::path::PathBuf,
+    _dir: TempDir,
+}
+
+/// A show with one monitored episode and one episode file on disk, seeded
+/// straight into the database (no adoption flow needed for subtitle rows).
+async fn seed_show(app: &App) -> ShowSeed {
+    let dir = tempfile::tempdir().unwrap();
+    let show_dir = dir.path().join("Example Show");
+    let season_dir = show_dir.join("Season 1");
+    fs::create_dir_all(&season_dir).unwrap();
+    fs::write(season_dir.join(EPISODE_VIDEO), "x").unwrap();
+
+    let folder = root_folders::ActiveModel {
+        path: Set(dir.path().to_string_lossy().into_owned()),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    let show = shows::ActiveModel {
+        tvdb_id: Set(Some(78804)),
+        tmdb_id: Set(Some(1399)),
+        imdb_id: Set(Some("tt0944947".into())),
+        metadata_provider: Set("tvdb".into()),
+        title: Set("Example Show".into()),
+        sort_title: Set("example show".into()),
+        year: Set(2026),
+        status: Set("continuing".into()),
+        series_type: Set("standard".into()),
+        root_folder_id: Set(folder.id),
+        folder_name: Set("Example Show".into()),
+        monitored: Set(true),
+        monitor_new_items: Set("all".into()),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    seasons::ActiveModel {
+        show_id: Set(show.id),
+        season_number: Set(1),
+        monitored: Set(true),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    let episode = episodes::ActiveModel {
+        show_id: Set(show.id),
+        season_number: Set(1),
+        episode_number: Set(1),
+        title: Set("Episode 1".into()),
+        air_date: Set(Some("2026-01-01".into())),
+        monitored: Set(true),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    let file = episode_files::ActiveModel {
+        show_id: Set(show.id),
+        relative_path: Set(format!("Season 1/{EPISODE_VIDEO}")),
+        size: Set(10),
+        quality_id: Set(3),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    episode_file_episodes::ActiveModel {
+        episode_file_id: Set(file.id),
+        episode_id: Set(episode.id),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    ShowSeed {
+        show_id: i64::from(show.id),
+        file_id: i64::from(file.id),
+        season_dir,
+        _dir: dir,
+    }
+}
+
+/// The OpenSubtitles settings on a bare app (the `Library` helper needs a
+/// movie), with the minimum score lowered so fixture candidates qualify.
+async fn provider_settings(app: &App) {
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/subtitles",
+            Some(json!({
+                "minimumScore": 40,
+                "excludeMachineTranslated": false,
+                "apiKey": "key-123",
+                "username": "neo",
+                "password": "pa&ss",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+}
+
+#[tokio::test]
+async fn episode_sidecars_are_recorded_by_scan_and_the_profile_guards_deletion() {
+    let server = MockServer::start().await;
+    let app = App::new(&server).await;
+    let seed = seed_show(&app).await;
+    fs::write(seed.season_dir.join(format!("{EPISODE_BASE}.en.srt")), "x").unwrap();
+    fs::write(
+        seed.season_dir
+            .join(format!("{EPISODE_BASE}.fr.forced.srt")),
+        "x",
+    )
+    .unwrap();
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/shows/{}/subtitles/scan", seed.show_id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["languageProfileId"], Value::Null);
+    assert_eq!(
+        listed(&reply),
+        [
+            format!("en/normal/Season 1/{EPISODE_BASE}.en.srt"),
+            format!("fr/forced/Season 1/{EPISODE_BASE}.fr.forced.srt"),
+        ]
+    );
+    assert_eq!(reply["subtitles"][0]["episodeFileId"], seed.file_id);
+    assert!(reply["subtitles"][0]["movieFileId"].is_null(), "{reply}");
+
+    // The show's language profile: set, validated, and it keeps the
+    // profile from being deleted.
+    let (status, created) = app
+        .owner(
+            Method::POST,
+            "/api/v1/language-profiles",
+            Some(profile("English")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let pid = created["id"].as_i64().unwrap();
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            &format!("/api/v1/shows/{}/language-profile", seed.show_id),
+            Some(json!({ "languageProfileId": pid })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["languageProfileId"], pid);
+    let (status, _) = app
+        .owner(
+            Method::DELETE,
+            &format!("/api/v1/language-profiles/{pid}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            &format!("/api/v1/shows/{}/language-profile", seed.show_id),
+            Some(json!({ "languageProfileId": 999 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    let (status, _) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/shows/999/language-profile",
+            Some(json!({ "languageProfileId": null })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A rescan forgets the deleted French file and records the new Spanish one.
+    fs::remove_file(
+        seed.season_dir
+            .join(format!("{EPISODE_BASE}.fr.forced.srt")),
+    )
+    .unwrap();
+    fs::write(seed.season_dir.join(format!("{EPISODE_BASE}.es.ass")), "x").unwrap();
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/shows/{}/subtitles/scan", seed.show_id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        listed(&reply),
+        [
+            format!("en/normal/Season 1/{EPISODE_BASE}.en.srt"),
+            format!("es/normal/Season 1/{EPISODE_BASE}.es.ass"),
+        ]
+    );
+
+    // Clearing the profile lets it be deleted.
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            &format!("/api/v1/shows/{}/language-profile", seed.show_id),
+            Some(json!({ "languageProfileId": null })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["languageProfileId"], Value::Null);
+    let (status, _) = app
+        .owner(
+            Method::DELETE,
+            &format!("/api/v1/language-profiles/{pid}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn a_chosen_episode_candidate_is_downloaded_once_and_deleted() {
+    let server = MockServer::start().await;
+    let app = App::new(&server).await;
+    let seed = seed_show(&app).await;
+    provider_settings(&app).await;
+    mount_opensubtitles(&server, DOWNLOAD, &[90001]).await;
+    let download = format!(
+        "/api/v1/shows/{}/files/{}/subtitles/download",
+        seed.show_id, seed.file_id
+    );
+
+    let (status, found) = app
+        .owner(
+            Method::GET,
+            &format!(
+                "/api/v1/shows/{}/files/{}/subtitles/search?language=en",
+                seed.show_id, seed.file_id
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    assert!(!found.as_array().unwrap().is_empty(), "{found}");
+    assert_eq!(downloads_requested(&server).await, 0);
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &download,
+            Some(json!({ "providerId": "90001", "language": "en", "kind": "normal" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    assert_eq!(reply["episodeFileId"], seed.file_id);
+    assert!(reply["movieFileId"].is_null(), "{reply}");
+    let sid = reply["id"].as_i64().unwrap();
+    let relative = format!("Season 1/{EPISODE_BASE}.en.srt");
+    assert_eq!(reply["relativePath"], relative);
+    assert_eq!(
+        fs::read(seed.season_dir.join(format!("{EPISODE_BASE}.en.srt"))).unwrap(),
+        SUBTITLE_FILE
+    );
+    assert_eq!(downloads_requested(&server).await, 1);
+
+    // The same language and kind again: refused before quota is spent.
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &download,
+            Some(json!({ "providerId": "90001", "language": "en", "kind": "normal" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "subtitle_exists");
+    assert_eq!(downloads_requested(&server).await, 1);
+
+    // Deleting takes the file off disk and forgets the row.
+    let (status, _) = app
+        .owner(
+            Method::DELETE,
+            &format!("/api/v1/shows/{}/subtitles/{sid}", seed.show_id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(
+        !seed
+            .season_dir
+            .join(format!("{EPISODE_BASE}.en.srt"))
+            .exists()
+    );
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/shows/{}/subtitles", seed.show_id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(listed(&reply).is_empty(), "{reply}");
+    let (status, _) = app
+        .owner(
+            Method::DELETE,
+            &format!("/api/v1/shows/{}/subtitles/{sid}", seed.show_id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_episode_file_gets_its_wanted_subtitles_from_the_automatic_fetch() {
+    let server = MockServer::start().await;
+    let app = App::new(&server).await;
+    let seed = seed_show(&app).await;
+
+    let (status, created) = app
+        .owner(
+            Method::POST,
+            "/api/v1/language-profiles",
+            Some(json!({
+                "name": "English and Portuguese",
+                "items": [
+                    { "language": "en", "kind": "normal" },
+                    { "language": "pt-BR", "kind": "normal" },
+                ],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let pid = created["id"].as_i64().unwrap();
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            &format!("/api/v1/shows/{}/language-profile", seed.show_id),
+            Some(json!({ "languageProfileId": pid })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    provider_settings(&app).await;
+    mount_opensubtitles(&server, DOWNLOAD, &[90001, 90004]).await;
+
+    let fetch = api::subtitles::fetch_show(&app.state, seed.show_id as i32)
+        .await
+        .unwrap();
+    assert_eq!(fetch.downloaded, 2);
+    assert_eq!(fetch.failed, 0);
+
+    // The provider was asked for this episode, not just this show.
+    let requests = server.received_requests().await.unwrap();
+    let search = requests
+        .iter()
+        .find(|r| r.method == wiremock::http::Method::GET && r.url.path() == "/subtitles")
+        .expect("a subtitle search");
+    let pairs: Vec<(String, String)> = search
+        .url
+        .query_pairs()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    assert!(
+        pairs.contains(&("type".into(), "episode".into())),
+        "{pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("season_number".into(), "1".into())),
+        "{pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("episode_number".into(), "1".into())),
+        "{pairs:?}"
+    );
+
+    // Both files landed next to the episode file and are recorded on it.
+    for name in [
+        format!("{EPISODE_BASE}.en.srt"),
+        format!("{EPISODE_BASE}.pt-BR.srt"),
+    ] {
+        assert!(seed.season_dir.join(&name).exists(), "{name}");
+    }
+    let rows = db::subtitles::of_show(&app.state.db, seed.show_id as i32)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|r| r.provider.as_deref() == Some("opensubtitles"))
+    );
+
+    // Nothing is wanted any more.
+    let fetch = api::subtitles::fetch_show(&app.state, seed.show_id as i32)
+        .await
+        .unwrap();
+    assert_eq!(fetch.downloaded, 0);
 }

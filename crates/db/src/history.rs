@@ -4,8 +4,8 @@
 use std::collections::{BTreeSet, HashMap};
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, Select, Set,
+    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, Select, Set,
     sea_query::{Expr, ExprTrait, Query},
 };
 
@@ -21,12 +21,16 @@ pub async fn record_grabbed(
     record(db, Some(movie_id), "grabbed", data).await
 }
 
-/// Records that a TV release was sent to a download client.
+/// Records that a TV release was sent to a download client. `show_id` is
+/// the show the release belongs to and `episode_id` its first episode,
+/// when the caller knows them; the payload keeps every covered episode.
 pub async fn record_grabbed_show(
     db: &DatabaseConnection,
+    show_id: Option<i32>,
+    episode_id: Option<i32>,
     data: String,
 ) -> Result<history::Model, DbErr> {
-    record(db, None, "grabbed", data).await
+    record_target(db, None, show_id, episode_id, "grabbed", data).await
 }
 
 /// Records that a completed download was imported into the library.
@@ -41,9 +45,11 @@ pub async fn record_imported(
 /// Records that a TV download was imported into the library.
 pub async fn record_imported_show(
     db: &DatabaseConnection,
+    show_id: Option<i32>,
+    episode_id: Option<i32>,
     data: String,
 ) -> Result<history::Model, DbErr> {
-    record(db, None, "imported", data).await
+    record_target(db, None, show_id, episode_id, "imported", data).await
 }
 
 /// Records that a download failed (stalled, lost, client error, or an
@@ -59,9 +65,11 @@ pub async fn record_failed(
 /// Records that a TV download failed.
 pub async fn record_failed_show(
     db: &DatabaseConnection,
+    show_id: Option<i32>,
+    episode_id: Option<i32>,
     data: String,
 ) -> Result<history::Model, DbErr> {
-    record(db, None, "failed", data).await
+    record_target(db, None, show_id, episode_id, "failed", data).await
 }
 
 /// Records that a release was added to a movie's blocklist.
@@ -76,9 +84,11 @@ pub async fn record_blocklisted(
 /// Records that a TV release was blocklisted.
 pub async fn record_blocklisted_show(
     db: &DatabaseConnection,
+    show_id: Option<i32>,
+    episode_id: Option<i32>,
     data: String,
 ) -> Result<history::Model, DbErr> {
-    record(db, None, "blocklisted", data).await
+    record_target(db, None, show_id, episode_id, "blocklisted", data).await
 }
 
 /// The imported entries of a movie, oldest first.
@@ -106,8 +116,11 @@ pub async fn prune_older_than(db: &DatabaseConnection, cutoff: &str) -> Result<u
 }
 
 /// Which library a history listing is about. Movie rows carry a
-/// `movie_id`; show rows never do (a deleted movie's rows lose theirs to
-/// the foreign key and then read as show rows here, which the compat
+/// `movie_id` and no show columns; show rows carry `show_id` (and an
+/// `episode_id` when one episode is meant) and no `movie_id`. Rows
+/// written before those columns existed resolve their show from the
+/// payload instead (a deleted movie's rows lose their `movie_id` to the
+/// foreign key and then still read as show rows here, which the compat
 /// handlers name in their defaults).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -124,6 +137,9 @@ pub enum Kind {
 #[derive(Debug, Default, Clone)]
 pub struct Filter {
     pub movie_id: Option<i32>,
+    /// Rows of this show, by the `show_id` column. Rows written before the
+    /// column existed do not match here; `series_ids` resolves those.
+    pub show_id: Option<i32>,
     /// Rows of these movies (the compat `movieIds` list).
     pub movie_ids: Vec<i32>,
     pub event: Option<String>,
@@ -138,21 +154,21 @@ pub struct Filter {
     /// the payload names (the compat `downloadId`).
     pub client_download_id: Option<String>,
     /// Rows whose resolved episode id matches, in the Sonarr compat
-    /// handler's order: the payload's first `episodeIds` entry, else the
-    /// first episode (by season, then episode number) of the payload's
-    /// download. Show rows only.
+    /// handler's order: the `episode_id` column, else the payload's first
+    /// `episodeIds` entry, else the first episode (by season, then episode
+    /// number) of the payload's download. Show rows only.
     pub episode_id: Option<i32>,
     /// Rows whose resolved series id is in this list (the Sonarr compat
-    /// `seriesIds`), resolved as the payload's `showId`, else the show of
-    /// the resolved episode, else the payload download's show. Show rows
-    /// only; an empty list does not narrow.
+    /// `seriesIds`), resolved as the `show_id` column, else the payload's
+    /// `showId`, else the show of the resolved episode, else the payload
+    /// download's show. Show rows only; an empty list does not narrow.
     pub series_ids: Vec<i32>,
 }
 
 /// SQL for a show history row's resolved episode id (see
 /// [`Filter::episode_id`]). `data` names the outer `history` row; no
 /// table joined here has a column of that name.
-const RESOLVED_EPISODE_SQL: &str = "COALESCE(json_extract(data, '$.episodeIds[0]'), \
+const RESOLVED_EPISODE_SQL: &str = "COALESCE(history.episode_id, json_extract(data, '$.episodeIds[0]'), \
     (SELECT episodes.id FROM download_episodes \
     JOIN episodes ON episodes.id = download_episodes.episode_id \
     WHERE download_episodes.download_id = json_extract(data, '$.downloadId') \
@@ -163,7 +179,7 @@ const RESOLVED_EPISODE_SQL: &str = "COALESCE(json_extract(data, '$.episodeIds[0]
 /// handler resolves in memory.
 fn resolved_series_sql() -> String {
     format!(
-        "COALESCE(json_extract(data, '$.showId'), \
+        "COALESCE(history.show_id, json_extract(data, '$.showId'), \
         (SELECT episodes.show_id FROM episodes WHERE episodes.id = {RESOLVED_EPISODE_SQL}), \
         (SELECT downloads.show_id FROM downloads \
         WHERE downloads.id = json_extract(data, '$.downloadId')))"
@@ -181,6 +197,9 @@ impl Filter {
     fn apply(&self, mut query: Select<history::Entity>) -> Select<history::Entity> {
         if let Some(movie_id) = self.movie_id {
             query = query.filter(history::Column::MovieId.eq(movie_id));
+        }
+        if let Some(show_id) = self.show_id {
+            query = query.filter(history::Column::ShowId.eq(show_id));
         }
         if !self.movie_ids.is_empty() {
             query = query.filter(history::Column::MovieId.is_in(self.movie_ids.iter().copied()));
@@ -214,15 +233,19 @@ impl Filter {
 
 /// One history row with the movie or show it belongs to, when that row is
 /// still in the library. A deleted movie leaves `movie_id` null (the
-/// foreign key sets it null); the payload may still name the title.
+/// foreign key sets it null); the payload may still name the title. A
+/// deleted show or episode leaves its column null the same way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub entry: history::Model,
     pub movie_title: Option<String>,
     pub movie_year: Option<i32>,
-    /// From the payload (`showId`), when the writer recorded one.
+    /// The `show_id` column first, else the payload (`showId`).
     pub show_id: Option<i32>,
     pub show_title: Option<String>,
+    pub show_year: Option<i32>,
+    /// The `episode_id` column first, else the payload's first episode.
+    pub episode_id: Option<i32>,
 }
 
 /// One page of matching rows and the number of matches: newest first,
@@ -253,23 +276,27 @@ pub async fn list_page(
     let mut query = filter.apply(history::Entity::find());
     if let Some(allowed) = allowed_root_folders {
         let folders: Vec<i32> = allowed.iter().copied().collect();
+        let mut movies_in_folders = Query::select();
+        movies_in_folders
+            .column(movies::Column::Id)
+            .from(movies::Entity)
+            .and_where(movies::Column::RootFolderId.is_in(folders.clone()));
+        let mut shows_in_folders = Query::select();
+        shows_in_folders
+            .column(shows::Column::Id)
+            .from(shows::Entity)
+            .and_where(shows::Column::RootFolderId.is_in(folders));
         query = match filter.kind {
             Kind::Shows => {
-                let mut shows_in_folders = Query::select();
-                shows_in_folders
-                    .column(shows::Column::Id)
-                    .from(shows::Entity)
-                    .and_where(shows::Column::RootFolderId.is_in(folders));
                 query.filter(Expr::cust(resolved_series_sql()).in_subquery(shows_in_folders))
             }
-            Kind::All | Kind::Movies => {
-                let mut movies_in_folders = Query::select();
-                movies_in_folders
-                    .column(movies::Column::Id)
-                    .from(movies::Entity)
-                    .and_where(movies::Column::RootFolderId.is_in(folders));
-                query.filter(history::Column::MovieId.in_subquery(movies_in_folders))
-            }
+            Kind::Movies => query.filter(history::Column::MovieId.in_subquery(movies_in_folders)),
+            // A mixed listing shows the caller's movie rows and show rows.
+            Kind::All => query.filter(
+                Condition::any()
+                    .add(history::Column::MovieId.in_subquery(movies_in_folders))
+                    .add(Expr::cust(resolved_series_sql()).in_subquery(shows_in_folders)),
+            ),
         };
     }
     let query = if filter.ascending {
@@ -298,14 +325,12 @@ pub async fn list_page(
         .iter()
         .map(|row| serde_json::from_str(&row.data).unwrap_or(serde_json::Value::Null))
         .collect();
-    let show_ids: Vec<i32> = parsed
-        .iter()
-        .filter_map(|data| {
-            data.get("showId")
-                .and_then(serde_json::Value::as_i64)
-                .and_then(|id| i32::try_from(id).ok())
-        })
-        .collect();
+    let mut show_ids: Vec<i32> = rows.iter().filter_map(|row| row.show_id).collect();
+    show_ids.extend(parsed.iter().filter_map(|data| {
+        data.get("showId")
+            .and_then(serde_json::Value::as_i64)
+            .and_then(|id| i32::try_from(id).ok())
+    }));
     let show_map: HashMap<i32, shows::Model> = if show_ids.is_empty() {
         HashMap::new()
     } else {
@@ -323,11 +348,19 @@ pub async fn list_page(
         .zip(parsed)
         .map(|(entry, data)| {
             let movie = entry.movie_id.and_then(|id| movie_map.get(&id));
-            let show_id = data
-                .get("showId")
-                .and_then(serde_json::Value::as_i64)
-                .and_then(|id| i32::try_from(id).ok());
+            let show_id = entry.show_id.or_else(|| {
+                data.get("showId")
+                    .and_then(serde_json::Value::as_i64)
+                    .and_then(|id| i32::try_from(id).ok())
+            });
             let show = show_id.and_then(|id| show_map.get(&id));
+            let episode_id = entry.episode_id.or_else(|| {
+                data.get("episodeIds")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|ids| ids.first())
+                    .and_then(serde_json::Value::as_i64)
+                    .and_then(|id| i32::try_from(id).ok())
+            });
             Entry {
                 movie_title: movie
                     .map(|movie| movie.title.clone())
@@ -337,6 +370,8 @@ pub async fn list_page(
                 show_title: show
                     .map(|show| show.title.clone())
                     .or_else(|| data_string(&data, "showTitle")),
+                show_year: show.map(|show| show.year),
+                episode_id,
                 entry,
             }
         })
@@ -357,8 +392,21 @@ async fn record(
     event: &str,
     data: String,
 ) -> Result<history::Model, DbErr> {
+    record_target(db, movie_id, None, None, event, data).await
+}
+
+async fn record_target(
+    db: &DatabaseConnection,
+    movie_id: Option<i32>,
+    show_id: Option<i32>,
+    episode_id: Option<i32>,
+    event: &str,
+    data: String,
+) -> Result<history::Model, DbErr> {
     history::ActiveModel {
         movie_id: Set(movie_id),
+        show_id: Set(show_id),
+        episode_id: Set(episode_id),
         event: Set(event.into()),
         data: Set(data),
         created_at: Set(crate::now()),
@@ -595,6 +643,8 @@ mod tests {
         record_grabbed(&db, second, "{}".into()).await.unwrap();
         record_failed_show(
             &db,
+            None,
+            None,
             format!("{{\"showId\":{show_id},\"message\":\"lost\"}}"),
         )
         .await
@@ -723,17 +773,25 @@ mod tests {
         .unwrap();
 
         // No showId and no episodeIds: both resolve through the download.
-        let grabbed = record_grabbed_show(&db, format!("{{\"downloadId\":{}}}", download_a.id))
-            .await
-            .unwrap();
+        let grabbed = record_grabbed_show(
+            &db,
+            None,
+            None,
+            format!("{{\"downloadId\":{}}}", download_a.id),
+        )
+        .await
+        .unwrap();
         // The series resolves through the payload episode.
-        let imported = record_imported_show(&db, format!("{{\"episodeIds\":[{ep_a2}]}}"))
-            .await
-            .unwrap();
+        let imported =
+            record_imported_show(&db, None, None, format!("{{\"episodeIds\":[{ep_a2}]}}"))
+                .await
+                .unwrap();
         // Every source present; the payload client id wins over the
         // download row's.
         let failed_b = record_failed_show(
             &db,
+            None,
+            None,
             format!(
                 "{{\"showId\":{show_b},\"episodeIds\":[{ep_b1}],\"downloadId\":{},\"clientDownloadId\":\"payload-b\"}}",
                 download_b.id
@@ -741,10 +799,14 @@ mod tests {
         )
         .await
         .unwrap();
-        let unresolved = record_grabbed_show(&db, "{}".into()).await.unwrap();
+        let unresolved = record_grabbed_show(&db, None, None, "{}".into())
+            .await
+            .unwrap();
         // The payload showId wins over the download's show.
         let payload_wins = record_failed_show(
             &db,
+            None,
+            None,
             format!("{{\"showId\":{show_b},\"downloadId\":{}}}", download_a.id),
         )
         .await
@@ -902,5 +964,91 @@ mod tests {
         let (rows, total) = list_page(&db, &by_client, None, 1, 50).await.unwrap();
         assert_eq!(total, 2);
         assert_eq!(ids_of(&rows), vec![via_payload.id, via_download.id]);
+    }
+
+    #[tokio::test]
+    async fn show_and_episode_columns_carry_the_target_without_a_payload() {
+        let (db, _dir) = temp_db().await;
+        let (show_id, show_folder) = seed_show(&db, "/shows", 78804, "Example Show").await;
+        crate::entities::seasons::ActiveModel {
+            show_id: Set(show_id),
+            season_number: Set(1),
+            monitored: Set(true),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let episode_id = seed_episode(&db, show_id, 1, 1).await;
+
+        // No showId or episodeIds in the payload: the columns alone say
+        // which show and episode this event belongs to.
+        let row = record_failed_show(&db, Some(show_id), Some(episode_id), "{}".into())
+            .await
+            .unwrap();
+        assert_eq!(row.show_id, Some(show_id));
+        assert_eq!(row.episode_id, Some(episode_id));
+        assert_eq!(row.movie_id, None);
+
+        let (rows, total) = list_page(&db, &Filter::default(), None, 1, 50)
+            .await
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].show_id, Some(show_id));
+        assert_eq!(rows[0].show_title.as_deref(), Some("Example Show"));
+        assert_eq!(rows[0].show_year, Some(2026));
+        assert_eq!(rows[0].episode_id, Some(episode_id));
+
+        let by_show = Filter {
+            show_id: Some(show_id),
+            ..Default::default()
+        };
+        assert_eq!(list_page(&db, &by_show, None, 1, 50).await.unwrap().1, 1);
+        let by_other_show = Filter {
+            show_id: Some(show_id + 100),
+            ..Default::default()
+        };
+        assert_eq!(
+            list_page(&db, &by_other_show, None, 1, 50).await.unwrap().1,
+            0
+        );
+        let by_episode = Filter {
+            kind: Kind::Shows,
+            episode_id: Some(episode_id),
+            ..Default::default()
+        };
+        assert_eq!(list_page(&db, &by_episode, None, 1, 50).await.unwrap().1, 1);
+
+        // The columns scope the row to its show's library, with no payload
+        // to resolve.
+        let allowed: BTreeSet<i32> = [show_folder].into_iter().collect();
+        let shows = Filter {
+            kind: Kind::Shows,
+            ..Default::default()
+        };
+        assert_eq!(
+            list_page(&db, &shows, Some(&allowed), 1, 50)
+                .await
+                .unwrap()
+                .1,
+            1
+        );
+        assert_eq!(
+            list_page(&db, &Filter::default(), Some(&allowed), 1, 50)
+                .await
+                .unwrap()
+                .1,
+            1
+        );
+
+        // Deleting the show sets both columns null; the row stays as a
+        // payload-only record.
+        crate::shows::delete(&db, show_id).await.unwrap();
+        let (rows, total) = list_page(&db, &Filter::default(), None, 1, 50)
+            .await
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].entry.show_id, None);
+        assert_eq!(rows[0].entry.episode_id, None);
+        assert_eq!(rows[0].show_id, None);
     }
 }

@@ -8,6 +8,11 @@ pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i32,
     pub movie_id: Option<i32>,
+    /// The show an episode event belongs to, when it has one.
+    pub show_id: Option<i32>,
+    /// The episode an event belongs to. A pack event names its first
+    /// episode here; the payload keeps every covered episode.
+    pub episode_id: Option<i32>,
     pub event: String,
     pub data: String,
     pub created_at: String,

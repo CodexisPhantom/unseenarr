@@ -27,6 +27,10 @@ fn failed(error: impl std::fmt::Display) -> Problem {
 pub struct HistoryParams {
     /// Only rows of this movie.
     movie_id: Option<i32>,
+    /// Only rows of this show.
+    show_id: Option<i32>,
+    /// Only rows of this episode.
+    episode_id: Option<i32>,
     /// For example `grabbed`, `imported`, `failed`, `blocklisted`.
     event: Option<String>,
     /// Starts at 1.
@@ -42,9 +46,12 @@ pub struct HistoryItem {
     pub movie_id: Option<i32>,
     pub movie_title: Option<String>,
     pub movie_year: Option<i32>,
-    /// Set for a show event when the payload recorded it.
+    /// Set for a show event.
     pub show_id: Option<i32>,
     pub show_title: Option<String>,
+    pub show_year: Option<i32>,
+    /// Set for an episode event: the episode the row names.
+    pub episode_id: Option<i32>,
     /// `grabbed`, `imported`, `failed` or `blocklisted`.
     pub event: String,
     /// The event payload as written (release title, import path, message).
@@ -91,6 +98,8 @@ pub async fn list_history(
     let allowed = allowed_root_folders(&state, &caller, Permission::QueueRead).await?;
     let filter = db::history::Filter {
         movie_id: params.movie_id,
+        show_id: params.show_id,
+        episode_id: params.episode_id,
         event: params.event,
         ..Default::default()
     };
@@ -107,6 +116,8 @@ pub async fn list_history(
             movie_year: row.movie_year,
             show_id: row.show_id,
             show_title: row.show_title,
+            show_year: row.show_year,
+            episode_id: row.episode_id,
             event: row.entry.event,
             data: serde_json::from_str(&row.entry.data)
                 .unwrap_or_else(|_| Value::String(row.entry.data.clone())),

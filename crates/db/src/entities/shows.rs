@@ -25,6 +25,9 @@ pub struct Model {
     pub monitored: bool,
     pub monitor_new_items: String,
     pub refreshed_at: Option<String>,
+    /// The show's language profile, as a movie has one. `None` means no
+    /// subtitles are wanted for the show.
+    pub language_profile_id: Option<i32>,
     pub added_at: String,
     pub updated_at: String,
 }

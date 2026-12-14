@@ -469,6 +469,9 @@ async fn grab_show_season(
     let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
     let refs = tv_episode_refs(episodes);
     let today = now.format("%Y-%m-%d").to_string();
+    let blocklisted = db::downloads::blocklisted_titles_for_show(&state.db, show.id)
+        .await
+        .map_err(|error| error.to_string())?;
     let context = TvContext {
         show: TvShow {
             title: &show.title,
@@ -485,7 +488,7 @@ async fn grab_show_season(
         size_limits: &input.size_limits,
         existing: &existing,
         active_episode_ids: &active,
-        blocklisted: &[],
+        blocklisted: &blocklisted,
         manual_override: false,
         minimum_seeders: input.minimum_seeders,
         today: &today,

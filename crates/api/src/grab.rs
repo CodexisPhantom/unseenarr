@@ -232,6 +232,20 @@ pub(crate) async fn send_to_client(
             ));
         }
     }
+    if let CachedTarget::Tv { show_id, .. } = &release.target
+        && let Resolved::Tv(_) = &resolved
+    {
+        let blocklisted = db::downloads::blocklisted_titles_for_show(&state.db, *show_id)
+            .await
+            .map_err(failed)?;
+        let normalized = unseenarr_core::scoring::normalize_release_title(&release.title);
+        if blocklisted
+            .iter()
+            .any(|title| unseenarr_core::scoring::normalize_release_title(title) == normalized)
+        {
+            return Err(Problem::validation("id", "the release is on the blocklist"));
+        }
+    }
     // Every database prerequisite is resolved before the client is asked, so a
     // failure here leaves the client untouched.
     let show_tag_ids = match &resolved {
@@ -408,7 +422,14 @@ pub(crate) async fn send_to_client(
         Resolved::Movie(movie) => {
             db::history::record_grabbed(&state.db, movie.model.id, data.to_string()).await
         }
-        Resolved::Tv(_) => db::history::record_grabbed_show(&state.db, data.to_string()).await,
+        Resolved::Tv(show) => {
+            let episode_id = match &release.target {
+                CachedTarget::Tv { episode_ids, .. } => episode_ids.first().copied(),
+                CachedTarget::Movie { .. } => None,
+            };
+            db::history::record_grabbed_show(&state.db, Some(show.id), episode_id, data.to_string())
+                .await
+        }
     };
     if let Err(error) = recorded {
         // The client already holds the release: a missing activity row must not

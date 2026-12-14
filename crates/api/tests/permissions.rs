@@ -692,6 +692,36 @@ fn app_router_passes_route_coverage() {
             ),
             profiles(
                 Method::GET,
+                "/api/v1/shows/{id}/subtitles",
+                Permission::LibraryRead
+            ),
+            profiles(
+                Method::GET,
+                "/api/v1/shows/{id}/files/{fid}/subtitles/search",
+                Permission::SubtitlesManage
+            ),
+            profiles(
+                Method::PUT,
+                "/api/v1/shows/{id}/language-profile",
+                Permission::SubtitlesManage
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/shows/{id}/subtitles/scan",
+                Permission::SubtitlesManage
+            ),
+            profiles(
+                Method::DELETE,
+                "/api/v1/shows/{id}/subtitles/{sid}",
+                Permission::SubtitlesManage
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/shows/{id}/files/{fid}/subtitles/download",
+                Permission::SubtitlesManage
+            ),
+            profiles(
+                Method::GET,
                 "/api/v1/settings/subtitles",
                 Permission::LibraryRead
             ),
