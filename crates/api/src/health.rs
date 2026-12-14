@@ -76,26 +76,30 @@ pub async fn health(_: Public, State(state): State<AppState>) -> (StatusCode, Js
             (StatusCode::SERVICE_UNAVAILABLE, DatabaseStatus::Error, None)
         }
     };
-    let tasks = match db::tasks::list(&state.db).await {
-        Ok(rows) => {
-            let mut counts = TaskCounts {
-                registered: u64::try_from(rows.len()).unwrap_or(u64::MAX),
-                ..Default::default()
-            };
-            for row in &rows {
-                match row.last_status.as_deref() {
-                    Some("running") => counts.running += 1,
-                    Some("ok") => counts.ok += 1,
-                    Some("failed") => counts.failed += 1,
-                    _ => {}
+    let tasks = if status_code.is_success() {
+        match db::tasks::list(&state.db).await {
+            Ok(rows) => {
+                let mut counts = TaskCounts {
+                    registered: u64::try_from(rows.len()).unwrap_or(u64::MAX),
+                    ..Default::default()
+                };
+                for row in &rows {
+                    match row.last_status.as_deref() {
+                        Some("running") => counts.running += 1,
+                        Some("ok") => counts.ok += 1,
+                        Some("failed") => counts.failed += 1,
+                        _ => {}
+                    }
                 }
+                Some(counts)
             }
-            Some(counts)
+            Err(error) => {
+                tracing::warn!(%error, "read scheduled task counts for health failed");
+                None
+            }
         }
-        Err(error) => {
-            tracing::warn!(%error, "read scheduled task counts for health failed");
-            None
-        }
+    } else {
+        None
     };
     let status = if matches!(database, DatabaseStatus::Ok) {
         "ok"

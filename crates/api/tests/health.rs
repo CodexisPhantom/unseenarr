@@ -1,6 +1,8 @@
+use api::scheduler::Scheduler;
 use api::{AppState, router};
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
+use better_auth::seaorm::sea_orm::{ConnectionTrait, Statement};
 use serde_json::Value;
 use tower::ServiceExt;
 
@@ -34,8 +36,80 @@ async fn health_returns_version_and_database_status() {
     // No scheduler runs tasks in this test and no task has registered.
     assert_eq!(body["tasks"]["registered"], 0);
     assert_eq!(body["tasks"]["running"], 0);
+    assert_eq!(body["tasks"]["ok"], 0);
     assert_eq!(body["tasks"]["failed"], 0);
     assert_eq!(body["scheduler"], "unavailable");
+}
+
+#[tokio::test]
+async fn health_reports_task_counts_and_an_attached_scheduler() {
+    let (db, _dir) = db::testing::temp_db().await;
+    db::testing::insert_user(&db, "u1").await;
+    let state = AppState::new(db, "test secret", None).await.unwrap();
+    let scheduler = Scheduler::with_tasks(state.clone(), vec![]).await.unwrap();
+    let state = state.with_scheduler(scheduler);
+    db::tasks::upsert(&state.db, "health.ok", 3600)
+        .await
+        .unwrap();
+    db::tasks::mark_finished(&state.db, "health.ok", "ok", None)
+        .await
+        .unwrap();
+    db::tasks::upsert(&state.db, "health.failed", 3600)
+        .await
+        .unwrap();
+    db::tasks::mark_finished(&state.db, "health.failed", "failed", Some("boom"))
+        .await
+        .unwrap();
+    db::tasks::upsert(&state.db, "health.running", 3600)
+        .await
+        .unwrap();
+    db::tasks::mark_running(&state.db, "health.running", "2026-01-01T00:00:00.000Z")
+        .await
+        .unwrap();
+    db::tasks::upsert(&state.db, "health.never", 3600)
+        .await
+        .unwrap();
+
+    let request = Request::get("/api/v1/health").body(Body::empty()).unwrap();
+    let response = router(state).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["database"], "ok");
+    assert_eq!(body["scheduler"], "running");
+    assert_eq!(body["tasks"]["registered"], 4);
+    assert_eq!(body["tasks"]["running"], 1);
+    assert_eq!(body["tasks"]["ok"], 1);
+    assert_eq!(body["tasks"]["failed"], 1);
+    // The public endpoint exposes counts only, never names or errors.
+    let text = body.to_string();
+    assert!(!text.contains("health.failed"), "{text}");
+    assert!(!text.contains("boom"), "{text}");
+}
+
+#[tokio::test]
+async fn health_leaves_tasks_null_when_the_task_table_is_unreadable() {
+    let (db, _dir) = db::testing::temp_db().await;
+    db::testing::insert_user(&db, "u1").await;
+    let state = AppState::new(db, "test secret", None).await.unwrap();
+    state
+        .db
+        .execute_raw(Statement::from_string(
+            state.db.get_database_backend(),
+            "DROP TABLE scheduled_tasks".to_owned(),
+        ))
+        .await
+        .unwrap();
+
+    let request = Request::get("/api/v1/health").body(Body::empty()).unwrap();
+    let response = router(state).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["database"], "ok");
+    assert!(body["tasks"].is_null());
 }
 
 #[tokio::test]
@@ -52,7 +126,7 @@ async fn health_reports_503_when_the_database_is_unavailable() {
     assert_eq!(body["status"], "error");
     assert_eq!(body["database"], "error");
     assert!(body["databaseLatencyMs"].is_null());
-    // The task counts cannot be read from the closed database either.
+    // The failed ping short-circuits the optional task-count query.
     assert!(body["tasks"].is_null());
 }
 
