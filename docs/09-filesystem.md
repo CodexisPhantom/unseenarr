@@ -122,8 +122,9 @@ covers files adopted before this existed, and logs a warning with the path of
 each file it cannot parse. Files with a known quality are never changed.
 Probing the file with ffprobe is not part of this.
 
-Adoption never moves, renames or deletes anything. Renaming to the template
-is a separate, explicit action with a preview.
+Adoption never moves, renames or deletes anything. Renaming existing
+files or folders to the naming templates is not implemented; a rescan
+only records names changed outside Unseenarr in the database.
 
 ## Rescanning disk
 
@@ -159,13 +160,24 @@ yet.
 ## Import
 
 1. Find the video files of a completed download (skip samples and extras).
-2. Build the target path from the templates.
+2. Build the target path. The folder is the movie's stored folder name.
+   The file name comes from `naming.movie_file` when `naming.rename_movies`
+   is on. When it is off (the default), the file keeps its original name
+   without the extension, cleaned with the naming rules (see "Naming
+   templates" above); its sidecars are then named after that kept name.
 3. Hardlink. If the hardlink fails with a cross-device error, copy.
 4. Import sidecar subtitle files (see below).
 5. For an upgrade: remove the old file of the same movie profile after the
    new one is in place. Files of other profiles and unmanaged files are not
    touched.
 6. Record the file and write a history event.
+
+The settings that change an import are `naming.movie_file`,
+`naming.rename_movies`, `naming.replace_illegal_characters` and
+`naming.colon_replacement` (the last two also clean a kept original name),
+`import.use_hardlinks`, `import.skip_free_space_check`,
+`import.extra_file_extensions` and `recycle_bin.path` (see
+[10-configuration.md](10-configuration.md)).
 
 Two profiles of one movie share the movie folder. The target name must be
 unique in the folder: when the template gives the same name for both files,
