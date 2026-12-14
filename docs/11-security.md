@@ -291,8 +291,11 @@ proxy".
 - Set `UNSEENARR_BASE_URL` to the public https URL. It drives secure
   cookies and the CSRF origin check. The server refuses to start when the
   value is set and is not an absolute `http` or `https` URL with a host.
-- `UNSEENARR_TRUSTED_PROXIES` is not read yet, so the audit log and the
-  per-IP login rate limit see the proxy's address, not the client's.
+- `UNSEENARR_TRUSTED_PROXIES` lists trusted proxies as comma-separated
+  CIDRs. When the peer is in the list, the audit log and the per-IP login
+  rate limit use the rightmost untrusted entry of `X-Forwarded-For`. When
+  the peer is not in the list, they record the peer address. See
+  [10-configuration.md](10-configuration.md).
 - The proxy must not buffer `/api/v1/events` (SSE).
 - Use a subdomain. Sub-path hosting (`/unseenarr`) works through the base
   URL path; the proxy must then forward the full prefix without stripping
