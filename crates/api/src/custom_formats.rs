@@ -10,7 +10,8 @@ use db::entities::custom_formats;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use unseenarr_core::custom_format::{
-    self, CustomFormat as CoreCustomFormat, Field as CoreField, Specification as CoreSpecification,
+    self, CustomFormat as CoreCustomFormat, Field as CoreField, MediaKind,
+    Specification as CoreSpecification,
 };
 use unseenarr_core::release;
 use utoipa::ToSchema;
@@ -291,6 +292,7 @@ pub(crate) fn validate_and_prepare(
     let core_format = CoreCustomFormat {
         include_custom_format_when_renaming: include_when_renaming,
         name: name.clone(),
+        kind: MediaKind::parse(&media_kind).unwrap_or_default(),
         specifications: specifications.iter().map(CoreSpecification::from).collect(),
     };
     core_format
@@ -667,6 +669,7 @@ pub async fn test_custom_formats(
         let core_format = CoreCustomFormat {
             include_custom_format_when_renaming: row.include_when_renaming,
             name: row.name.clone(),
+            kind: MediaKind::parse(&row.media_kind).unwrap_or_default(),
             specifications: specs,
         };
         if core_format.matches(&release_info) {

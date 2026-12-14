@@ -59,8 +59,8 @@ V1 is the result of milestones M0 to M6. It contains:
 
 Leaves out: TV, Usenet, subtitles, notifications, backup UI, 2FA and
 passkeys, Prowlarr import, Recyclarr support, a request and approval flow,
-per-library access scoping, a recycle bin, sub-path hosting and delay
-profiles.
+per-library access scoping, a recycle bin, sub-path hosting, delay
+profiles and import lists (#462).
 
 ## Features by milestone
 
@@ -111,3 +111,18 @@ profiles.
   automatic grabs or also rejects releases in manual search. #100 deferred
   the question, and #352 records that deferral here. No delay-profile code
   or settings exist until that design is agreed.
+- Import lists, as in Radarr and Sonarr, are out of V1, are not
+  scheduled, and have no milestone. A user moving from Radarr or Sonarr
+  has to add the movies and shows on lists such as Trakt, IMDb and
+  Letterboxd by hand, one by one. Building lists needs a design first.
+  The design has to settle
+  which services come first and how the lists of each service are read:
+  Trakt lists come from its API and need a client id, while IMDb
+  watchlists and Letterboxd lists have no official API to read them
+  through. A list can also mix movies and shows. The design has to
+  settle what a sync does with items that left the remote list, which
+  quality profile, root folder, tags and monitored state a list
+  assigns, and how an item resolves when the list gives no id that the
+  TMDB, TVDB or IMDb lookup can use. #353 records that deferral here,
+  and #462 tracks the post-V1 design. No import list entity, client,
+  sync task, settings or UI exist until that design is agreed.

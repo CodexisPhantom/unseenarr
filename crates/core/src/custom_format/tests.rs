@@ -48,7 +48,15 @@ fn test_format(specifications: Vec<Specification>) -> CustomFormat {
     CustomFormat {
         include_custom_format_when_renaming: false,
         name: "Test".to_owned(),
+        kind: MediaKind::Movie,
         specifications,
+    }
+}
+
+fn test_show_format(specifications: Vec<Specification>) -> CustomFormat {
+    CustomFormat {
+        kind: MediaKind::Show,
+        ..test_format(specifications)
     }
 }
 
@@ -112,6 +120,7 @@ fn info<'a>(
     movie_year: Option<i32>,
 ) -> ReleaseInfo<'a> {
     ReleaseInfo {
+        kind: MediaKind::Movie,
         title,
         release_group: parsed.release_group.as_deref(),
         edition: parsed.edition.as_deref(),
@@ -123,6 +132,7 @@ fn info<'a>(
         indexer_flags,
         year: parsed.year.map(i32::from),
         movie_year,
+        release_type: None,
     }
 }
 
@@ -624,6 +634,7 @@ fn validate_rejects_empty_name_and_invalid_regex_with_position() {
     let empty_name = CustomFormat {
         include_custom_format_when_renaming: false,
         name: "   ".to_owned(),
+        kind: MediaKind::Movie,
         specifications: Vec::new(),
     };
     let err = empty_name.validate().unwrap_err();
@@ -842,4 +853,131 @@ fn validate_rejects_year_ranges_that_cannot_match() {
         )]);
         assert!(format.validate().is_ok());
     }
+}
+
+fn tv_info<'a>(title: &'a str, parsed: &'a crate::tv_release::ParsedTvRelease) -> ReleaseInfo<'a> {
+    let languages = release_language_ids(&parsed.languages, None);
+    // The language ids must outlive the info; leak in tests.
+    let languages: &'static [i32] = Box::leak(Box::new(languages));
+    release_info_from_parsed_tv(title, parsed, languages, 0, &[])
+}
+
+#[test]
+fn a_show_release_type_condition_matches_the_parsed_release_type() {
+    let pack_name = "Example.Show.S01.1080p.WEBDL.x264-GRP";
+    let pack = crate::tv_release::parse(pack_name);
+    let episode_name = "Example.Show.S01E02.1080p.WEBDL.x264-GRP";
+    let episode = crate::tv_release::parse(episode_name);
+    let by_id = test_show_format(vec![test_specification(
+        "ReleaseTypeSpecification",
+        true,
+        false,
+        fields(&[("value", number(3))]),
+    )]);
+    let by_name = test_show_format(vec![test_specification(
+        "ReleaseTypeSpecification",
+        true,
+        false,
+        fields(&[("value", string("seasonPack"))]),
+    )]);
+    let by_id_text = test_show_format(vec![test_specification(
+        "ReleaseTypeSpecification",
+        true,
+        false,
+        fields(&[("value", string("3"))]),
+    )]);
+    assert!(by_id.matches(&tv_info(pack_name, &pack)));
+    assert!(by_name.matches(&tv_info(pack_name, &pack)));
+    assert!(by_id_text.matches(&tv_info(pack_name, &pack)));
+    assert_eq!(release_type_id(pack.release_type), 3);
+    assert!(!by_id.matches(&tv_info(episode_name, &episode)));
+}
+
+#[test]
+fn a_format_matches_only_a_release_of_its_own_kind() {
+    let spec = || {
+        vec![test_specification(
+            "ReleaseTitleSpecification",
+            true,
+            false,
+            fields(&[("value", string("Example"))]),
+        )]
+    };
+    let show_format = test_show_format(spec());
+    let movie_format = test_format(spec());
+    let tv_name = "Example.Show.S01E02.1080p.WEBDL.x264-GRP";
+    let tv_parsed = crate::tv_release::parse(tv_name);
+    let tv = tv_info(tv_name, &tv_parsed);
+    let movie_name = "Example.Movie.2026.1080p.WEBDL.x264-GRP";
+    let movie_parsed = release::parse(movie_name);
+    let movie = info(movie_name, &movie_parsed, &[], 0, &[], None);
+    assert!(show_format.matches(&tv));
+    assert!(!show_format.matches(&movie));
+    assert!(movie_format.matches(&movie));
+    assert!(!movie_format.matches(&tv));
+    let scored = vec![
+        ScoredFormat {
+            format: movie_format,
+            score: 5,
+        },
+        ScoredFormat {
+            format: show_format,
+            score: 7,
+        },
+    ];
+    assert_eq!(score_release(&scored, &tv), 7);
+    assert_eq!(score_release(&scored, &movie), 5);
+}
+
+#[test]
+fn validation_uses_the_supported_specifications_of_the_format_kind() {
+    let edition = test_show_format(vec![test_specification(
+        "EditionSpecification",
+        true,
+        false,
+        fields(&[("value", string("Imax"))]),
+    )]);
+    let err = edition.validate().unwrap_err();
+    assert_eq!(err.field, "specifications[0].implementation");
+    assert!(err.message.contains("EditionSpecification"));
+
+    let release_type = test_format(vec![test_specification(
+        "ReleaseTypeSpecification",
+        true,
+        false,
+        fields(&[("value", number(1))]),
+    )]);
+    let err = release_type.validate().unwrap_err();
+    assert_eq!(err.field, "specifications[0].implementation");
+
+    let known = test_show_format(vec![test_specification(
+        "ReleaseTypeSpecification",
+        true,
+        false,
+        fields(&[("value", number(1))]),
+    )]);
+    assert!(known.validate().is_ok());
+
+    let unknown = test_show_format(vec![test_specification(
+        "ReleaseTypeSpecification",
+        true,
+        false,
+        fields(&[("value", number(9))]),
+    )]);
+    let err = unknown.validate().unwrap_err();
+    assert_eq!(err.field, "specifications[0].fields.value");
+}
+
+#[test]
+fn the_kind_serialises_only_for_show_formats() {
+    let movie = test_format(vec![]);
+    let value = serde_json::to_value(&movie).unwrap();
+    assert!(value.get("mediaKind").is_none(), "{value}");
+    let show = test_show_format(vec![]);
+    let value = serde_json::to_value(&show).unwrap();
+    assert_eq!(value["mediaKind"], "show");
+    let parsed =
+        CustomFormat::from_json(r#"[{"name": "Pack", "mediaKind": "show", "specifications": []}]"#)
+            .unwrap();
+    assert_eq!(parsed[0].kind, MediaKind::Show);
 }

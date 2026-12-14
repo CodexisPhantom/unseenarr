@@ -479,6 +479,52 @@ async fn unknown_implementation_and_unsatisfiable_size_are_validation_errors() {
 }
 
 #[tokio::test]
+async fn a_show_format_accepts_a_release_type_condition_and_rejects_movie_only_ones() {
+    let app = App::new().await;
+    let show_format = json!({
+        "name": "Season packs",
+        "mediaKind": "show",
+        "includeCustomFormatWhenRenaming": false,
+        "specifications": [
+            {
+                "name": "Season Pack",
+                "implementation": "ReleaseTypeSpecification",
+                "negate": false,
+                "required": true,
+                "fields": [{ "name": "value", "value": 3 }]
+            }
+        ]
+    });
+    let (status, reply) = app.owner(Method::POST, PATH, Some(show_format)).await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    assert_eq!(reply["mediaKind"], "show");
+    assert_eq!(reply["name"], "Season packs");
+
+    let edition = json!({
+        "name": "Edition packs",
+        "mediaKind": "show",
+        "includeCustomFormatWhenRenaming": false,
+        "specifications": [
+            {
+                "name": "Edition",
+                "implementation": "EditionSpecification",
+                "negate": false,
+                "required": true,
+                "fields": [{ "name": "value", "value": "Imax" }]
+            }
+        ]
+    });
+    let (status, reply) = app.owner(Method::POST, PATH, Some(edition)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(
+        reply["errors"][0]["field"],
+        "specifications[0].implementation"
+    );
+    let message = reply["errors"][0]["message"].as_str().unwrap();
+    assert!(message.contains("EditionSpecification"), "{message}");
+}
+
+#[tokio::test]
 async fn test_endpoint_returns_matching_formats_and_profile_scores() {
     let app = App::new().await;
     let fixture_path =

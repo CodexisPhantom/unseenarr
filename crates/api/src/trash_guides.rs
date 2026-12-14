@@ -12,7 +12,7 @@ use db::profiles::{FormatScore, ProfileError};
 use sea_orm::{ConnectionTrait, EntityTrait, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use unseenarr_core::custom_format::{CustomFormat, Specification};
+use unseenarr_core::custom_format::{CustomFormat, MediaKind, Specification};
 use unseenarr_core::profile::{self as core_profile, GROUP_ID_MIN, Item};
 use unseenarr_core::quality::{Quality, SizeLimits};
 use unseenarr_core::trash::{self, GuideCustomFormat, GuideProfile, Kind, QualitySize};
@@ -211,6 +211,7 @@ fn cf_snapshot(row: &custom_formats::Model) -> Value {
     serde_json::to_value(CustomFormat {
         include_custom_format_when_renaming: row.include_when_renaming,
         name: row.name.clone(),
+        kind: MediaKind::parse(&row.media_kind).unwrap_or_default(),
         specifications,
     })
     .unwrap_or(Value::Null)
@@ -637,9 +638,10 @@ async fn plan_custom_format(
     row: &trash_guide_items::Model,
     keep: bool,
 ) -> Result<Planned, Problem> {
-    let Ok(guide) = serde_json::from_value::<GuideCustomFormat>(row.data.clone()) else {
+    let Ok(mut guide) = serde_json::from_value::<GuideCustomFormat>(row.data.clone()) else {
         return Ok(skip(row, keep, "invalid_guide_item"));
     };
+    guide.format.kind = MediaKind::parse(&row.media_kind).unwrap_or_default();
     if guide.format.validate().is_err() {
         return Ok(skip(row, keep, "invalid_guide_item"));
     }
