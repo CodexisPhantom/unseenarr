@@ -53,7 +53,7 @@
 			open = false;
 		},
 		onError: (error) => {
-			const applied = applyError(error, { fields: ['body'] });
+			const applied = applyError(error, { fields: ['body'], prefixes: { 'items[': 'body' } });
 			fieldErrors = applied.fields;
 			failure = applied.formError;
 		}

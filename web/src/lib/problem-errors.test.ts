@@ -63,6 +63,21 @@ describe('applyProblem', () => {
 		).toEqual({ profileId: 'must hold at least one quality profile' });
 	});
 
+	it('maps indexed imported item errors to the JSON body field', () => {
+		const value = problem({
+			errors: [
+				{ field: 'items[0]', message: 'must be an object' },
+				{ field: 'items[1].name', message: 'must not be empty' }
+			]
+		});
+		expect(
+			applyProblem(value, { fields: ['body'], prefixes: { 'items[': 'body' } })
+		).toEqual({
+			fields: { body: 'must be an object must not be empty' },
+			formError: ''
+		});
+	});
+
 	it('lands indexed fields on the list editor that owns them', () => {
 		const value = problem({
 			errors: [
