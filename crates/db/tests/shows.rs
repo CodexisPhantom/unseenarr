@@ -71,6 +71,7 @@ async fn create_show(db: &DatabaseConnection, client: &TmdbClient) -> shows::Mod
             metadata_provider: "tmdb".into(),
             root_folder_id,
             folder_name: "Test Show (2020)".into(),
+            season_folder: true,
             monitored: true,
             monitor_new_items: "all".into(),
             monitor_option: "all".into(),
@@ -123,6 +124,7 @@ async fn create_with_future_monitors_only_unaired_episodes() {
             metadata_provider: "tmdb".into(),
             root_folder_id: root_folder(&db).await,
             folder_name: "Test Show (2020)".into(),
+            season_folder: true,
             monitored: true,
             monitor_new_items: "all".into(),
             monitor_option: "future".into(),
@@ -242,6 +244,7 @@ async fn create_show_from_tvdb_stores_both_ids() {
             metadata_provider: "tvdb".into(),
             root_folder_id,
             folder_name: "Harbour Lights".into(),
+            season_folder: true,
             monitored: true,
             monitor_new_items: "all".into(),
             monitor_option: "all".into(),
@@ -279,6 +282,7 @@ async fn update_with_seasons_rolls_back_everything_on_an_unknown_season() {
         show.id,
         db::shows::Patch {
             monitored: Some(false),
+            season_folder: None,
             monitor_new_items: Some("none".to_owned()),
             tags: None,
             primary_profile_id: None,
@@ -301,6 +305,7 @@ async fn update_with_seasons_rolls_back_everything_on_an_unknown_season() {
         show.id,
         db::shows::Patch {
             monitored: Some(false),
+            season_folder: None,
             monitor_new_items: Some("none".to_owned()),
             tags: None,
             primary_profile_id: None,
@@ -355,13 +360,13 @@ async fn create_with_episode_files_stores_the_show_and_its_files_together() {
             metadata_provider: "tmdb".into(),
             root_folder_id: root_folder(&db).await,
             folder_name: "Test Show".into(),
+            season_folder: false,
             monitored: true,
             monitor_new_items: "all".into(),
             monitor_option: "all".into(),
             quality_profile_ids: Vec::new(),
             tag_ids: Vec::new(),
         },
-        false,
         &[
             file("S01 double.mkv", vec![(1, 1), (1, 2)]),
             file("S02E01.mkv", vec![(2, 1)]),
@@ -395,13 +400,13 @@ async fn create_with_episode_files_rolls_back_for_an_unknown_episode() {
             metadata_provider: "tmdb".into(),
             root_folder_id: root_folder(&db).await,
             folder_name: "Test Show".into(),
+            season_folder: true,
             monitored: true,
             monitor_new_items: "all".into(),
             monitor_option: "all".into(),
             quality_profile_ids: Vec::new(),
             tag_ids: Vec::new(),
         },
-        true,
         &[db::shows::AdoptedEpisodeFile {
             relative_path: "nope.mkv".into(),
             size: 1,
@@ -439,13 +444,13 @@ async fn create_with_episode_files_rolls_back_when_unmonitoring_covered_episodes
             metadata_provider: "tmdb".into(),
             root_folder_id: root_folder(&db).await,
             folder_name: "Test Show".into(),
+            season_folder: true,
             monitored: true,
             monitor_new_items: "all".into(),
             monitor_option: "missing".into(),
             quality_profile_ids: Vec::new(),
             tag_ids: Vec::new(),
         },
-        false,
         &[db::shows::AdoptedEpisodeFile {
             relative_path: "S01E01.mkv".into(),
             size: 1,
@@ -496,6 +501,7 @@ async fn show_profiles_and_tags_follow_the_movie_rules() {
             metadata_provider: "tmdb".into(),
             root_folder_id: root_folder(&db).await,
             folder_name: "Test Show (2020)".into(),
+            season_folder: true,
             monitored: true,
             monitor_new_items: "all".into(),
             monitor_option: "all".into(),
@@ -556,6 +562,7 @@ async fn show_profiles_and_tags_follow_the_movie_rules() {
         show.id,
         db::shows::Patch {
             monitored: None,
+            season_folder: None,
             monitor_new_items: None,
             tags: None,
             primary_profile_id: Some(default_link),
@@ -586,6 +593,7 @@ async fn show_profiles_and_tags_follow_the_movie_rules() {
         show.id,
         db::shows::Patch {
             monitored: None,
+            season_folder: None,
             monitor_new_items: None,
             tags: Some(vec![tag.id]),
             primary_profile_id: None,
@@ -600,6 +608,7 @@ async fn show_profiles_and_tags_follow_the_movie_rules() {
             show.id,
             db::shows::Patch {
                 monitored: None,
+                season_folder: None,
                 monitor_new_items: None,
                 tags: Some(vec![999_999]),
                 primary_profile_id: None,
@@ -609,4 +618,46 @@ async fn show_profiles_and_tags_follow_the_movie_rules() {
         Err(db::shows::ShowError::UnknownReference)
     ));
     assert_eq!(db::shows::tag_ids_of(&db, show.id).await.unwrap(), [tag.id]);
+}
+
+#[tokio::test]
+async fn a_patch_changes_the_season_folder_choice_and_nothing_else() {
+    let server = MockServer::start().await;
+    mount_show(&server).await;
+    let (db, _dir) = temp_db().await;
+    let show = create_show(&db, &tmdb(&server)).await;
+    assert!(show.season_folder);
+
+    let updated = db::shows::update(
+        &db,
+        show.id,
+        db::shows::Patch {
+            monitored: None,
+            season_folder: Some(false),
+            monitor_new_items: None,
+            tags: None,
+            primary_profile_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!updated.season_folder);
+    assert!(updated.monitored);
+
+    // A patch without the field keeps the stored value.
+    let updated = db::shows::update(
+        &db,
+        show.id,
+        db::shows::Patch {
+            monitored: Some(false),
+            season_folder: None,
+            monitor_new_items: None,
+            tags: None,
+            primary_profile_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!updated.season_folder);
+    assert!(!updated.monitored);
 }
