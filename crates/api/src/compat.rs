@@ -127,6 +127,12 @@ impl CompatError {
         Self::BadRequest(message.into())
     }
 
+    /// HTTP 400 with a validation error on a path id that is not an integer.
+    #[must_use]
+    pub fn invalid_id() -> Self {
+        Self::validation("id", "must be an integer")
+    }
+
     /// HTTP 400 with a single-element Radarr validation error array.
     #[must_use]
     pub fn validation(property_name: impl Into<String>, error_message: impl Into<String>) -> Self {

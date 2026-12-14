@@ -219,6 +219,7 @@ impl App {
                     digital_release: None,
                     physical_release: None,
                     poster_path: None,
+                    genres: Vec::new(),
                 },
                 collection_id: None,
                 root_folder_id: folder.id,

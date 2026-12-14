@@ -771,6 +771,7 @@ mod tests {
             digital_release: digital.map(str::to_owned),
             physical_release: physical.map(str::to_owned),
             poster_path: None,
+            genres: serde_json::Value::Array(Vec::new()),
             collection_id: None,
             root_folder_id: 1,
             folder_name: "The Matrix (1999)".into(),
