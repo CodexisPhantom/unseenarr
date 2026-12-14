@@ -962,7 +962,12 @@ async fn malformed_compat_bodies_return_radarr_validation_array() {
     let (key, _) = app
         .create_key(
             &app.owner,
-            &["library:add", "library:edit", "profiles:manage"],
+            &[
+                "library:add",
+                "library:edit",
+                "profiles:manage",
+                "search:run",
+            ],
         )
         .await;
 
@@ -1131,6 +1136,31 @@ async fn malformed_compat_bodies_return_radarr_validation_array() {
         no_content_type.body
     );
     assert_one_failure(&no_content_type.body, "", Value::Null);
+
+    // The command body parses through the same compat parser.
+    let command_not_json = post(&app, &key, "/radarr/api/v3/command", "not-json").await;
+    assert_eq!(
+        command_not_json.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        command_not_json.body
+    );
+    assert_one_failure(&command_not_json.body, "", Value::Null);
+
+    let command_wrong_type = post(
+        &app,
+        &key,
+        "/radarr/api/v3/command",
+        &json!({ "name": "MoviesSearch", "movieIds": "x" }).to_string(),
+    )
+    .await;
+    assert_eq!(
+        command_wrong_type.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        command_wrong_type.body
+    );
+    assert_one_failure(&command_wrong_type.body, "movieIds", json!("x"));
 
     // Unauthenticated requests still fail auth before any body handling.
     let unauthenticated = post(&app, "", "/radarr/api/v3/movie", "{\"tmdbId\":").await;
