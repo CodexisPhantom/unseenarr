@@ -12,7 +12,6 @@ pub const CF_GROUP: &str = "cf_group";
 pub const QUALITY_PROFILE: &str = "quality_profile";
 pub const QUALITY_SIZE: &str = "quality_size";
 
-const BASE: &str = "docs/json/radarr/";
 /// The largest guide file read from an archive.
 const MAX_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES_BYTES: u64 = 256 * 1024 * 1024;
@@ -46,7 +45,7 @@ impl Kind {
         }
     }
 
-    /// The folder under `docs/json/radarr/` that holds this kind.
+    /// The folder under a guide tree that holds this kind.
     const fn folder(self) -> &'static str {
         match self {
             Self::CustomFormat => "cf",
@@ -64,8 +63,46 @@ impl Kind {
     ];
 }
 
+/// Which guide tree an item came from: the Radarr tree (`movie`) or the
+/// Sonarr tree (`show`). The two trees publish separate files, so the same
+/// trash id may exist once per tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaKind {
+    Movie,
+    Show,
+}
+
+impl MediaKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Movie => "movie",
+            Self::Show => "show",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "movie" => Some(Self::Movie),
+            "show" => Some(Self::Show),
+            _ => None,
+        }
+    }
+
+    /// The guide tree root, relative to the guide repository root.
+    const fn base(self) -> &'static str {
+        match self {
+            Self::Movie => "docs/json/radarr/",
+            Self::Show => "docs/json/sonarr/",
+        }
+    }
+
+    const ALL: [Self; 2] = [Self::Movie, Self::Show];
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Item {
+    pub media_kind: MediaKind,
     pub kind: Kind,
     pub trash_id: String,
     pub name: String,
@@ -220,17 +257,26 @@ fn canonical(value: &serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// Maps a path relative to the guide root to its kind. Subfolders are ignored.
-fn classify(path: &str) -> Option<Kind> {
-    let rest = path.strip_prefix(BASE)?;
-    let (folder, file) = rest.split_once('/')?;
-    if file.contains('/') || !file.ends_with(".json") {
-        return None;
+/// Maps a path relative to the guide root to its media kind and kind.
+/// Subfolders are ignored.
+fn classify(path: &str) -> Option<(MediaKind, Kind)> {
+    for media_kind in MediaKind::ALL {
+        let Some(rest) = path.strip_prefix(media_kind.base()) else {
+            continue;
+        };
+        let (folder, file) = rest.split_once('/')?;
+        if file.contains('/') || !file.ends_with(".json") {
+            return None;
+        }
+        return Kind::ALL
+            .into_iter()
+            .find(|k| k.folder() == folder)
+            .map(|kind| (media_kind, kind));
     }
-    Kind::ALL.into_iter().find(|k| k.folder() == folder)
+    None
 }
 
-fn build(kind: Kind, file: &str, bytes: &[u8]) -> Result<Item, String> {
+fn build(media_kind: MediaKind, kind: Kind, file: &str, bytes: &[u8]) -> Result<Item, String> {
     let data: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|e| format!("{file}: {e}"))?;
     let text = |key: &str| data.get(key).and_then(|v| v.as_str()).map(str::to_owned);
@@ -252,6 +298,7 @@ fn build(kind: Kind, file: &str, bytes: &[u8]) -> Result<Item, String> {
         ),
     };
     Ok(Item {
+        media_kind,
         kind,
         trash_id,
         name,
@@ -263,11 +310,20 @@ fn build(kind: Kind, file: &str, bytes: &[u8]) -> Result<Item, String> {
 
 fn sorted(mut items: Vec<Item>) -> Result<Vec<Item>, String> {
     items.sort_by(|a, b| {
-        (a.kind.as_str(), &a.name, &a.trash_id).cmp(&(b.kind.as_str(), &b.name, &b.trash_id))
+        (a.media_kind.as_str(), a.kind.as_str(), &a.name, &a.trash_id).cmp(&(
+            b.media_kind.as_str(),
+            b.kind.as_str(),
+            &b.name,
+            &b.trash_id,
+        ))
     });
     let mut seen = std::collections::HashSet::new();
     for item in &items {
-        if !seen.insert((item.kind.as_str(), item.trash_id.as_str())) {
+        if !seen.insert((
+            item.media_kind.as_str(),
+            item.kind.as_str(),
+            item.trash_id.as_str(),
+        )) {
             return Err(format!("duplicate trash_id {}", item.trash_id));
         }
     }
@@ -299,7 +355,7 @@ fn parse_archive_with_budget(bytes: &[u8], budget: u64) -> Result<Vec<Item>, Str
         let Some((_, relative)) = name.split_once('/') else {
             continue;
         };
-        let Some(kind) = classify(relative) else {
+        let Some((media_kind, kind)) = classify(relative) else {
             continue;
         };
         if entry.size() > MAX_ENTRY_BYTES {
@@ -318,25 +374,29 @@ fn parse_archive_with_budget(bytes: &[u8], budget: u64) -> Result<Vec<Item>, Str
             return Err(format!("{name}: file is too large"));
         }
         total += buf.len() as u64;
-        items.push(build(kind, &name, &buf)?);
+        items.push(build(media_kind, kind, &name, &buf)?);
     }
     sorted(items)
 }
 
-/// Parses a local copy of the guide folder (root contains `docs/json/radarr/...`).
+/// Parses a local copy of the guide folder. The root contains
+/// `docs/json/radarr/...` and `docs/json/sonarr/...`.
 pub fn parse_dir(root: &Path) -> Result<Vec<Item>, String> {
     let mut items = Vec::new();
-    for kind in Kind::ALL {
-        let dir = root.join(BASE).join(kind.folder());
-        let entries = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        for entry in entries {
-            let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
-            if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
+    for media_kind in MediaKind::ALL {
+        for kind in Kind::ALL {
+            let dir = root.join(media_kind.base()).join(kind.folder());
+            let entries =
+                std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            for entry in entries {
+                let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
+                if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let file = path.display().to_string();
+                let bytes = std::fs::read(&path).map_err(|e| format!("{file}: {e}"))?;
+                items.push(build(media_kind, kind, &file, &bytes)?);
             }
-            let file = path.display().to_string();
-            let bytes = std::fs::read(&path).map_err(|e| format!("{file}: {e}"))?;
-            items.push(build(kind, &file, &bytes)?);
         }
     }
     sorted(items)
@@ -350,36 +410,67 @@ mod tests {
 
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/trash_guides");
 
-    fn count(items: &[Item], kind: Kind) -> usize {
-        items.iter().filter(|i| i.kind == kind).count()
+    fn count(items: &[Item], media_kind: MediaKind, kind: Kind) -> usize {
+        items
+            .iter()
+            .filter(|i| i.kind == kind && i.media_kind == media_kind)
+            .count()
     }
 
     #[test]
     fn parses_fixture_dir() {
         let items = parse_dir(Path::new(FIXTURES)).unwrap();
-        assert_eq!(items.len(), 6);
-        assert_eq!(count(&items, Kind::CustomFormat), 3);
-        assert_eq!(count(&items, Kind::CfGroup), 1);
-        assert_eq!(count(&items, Kind::QualityProfile), 1);
-        assert_eq!(count(&items, Kind::QualitySize), 1);
+        assert_eq!(items.len(), 10);
+        for media_kind in MediaKind::ALL {
+            assert_eq!(count(&items, media_kind, Kind::CfGroup), 1, "{media_kind:?}");
+            assert_eq!(
+                count(&items, media_kind, Kind::QualityProfile),
+                1,
+                "{media_kind:?}"
+            );
+            assert_eq!(
+                count(&items, media_kind, Kind::QualitySize),
+                1,
+                "{media_kind:?}"
+            );
+        }
+        assert_eq!(count(&items, MediaKind::Movie, Kind::CustomFormat), 3);
+        assert_eq!(count(&items, MediaKind::Show, Kind::CustomFormat), 1);
         assert!(items.iter().all(|i| !i.trash_id.is_empty()));
-        let hdr = items.iter().find(|i| i.name == "HDR").unwrap();
+        let find = |media_kind: MediaKind, name: &str| {
+            items
+                .iter()
+                .find(|i| i.media_kind == media_kind && i.name == name)
+                .unwrap()
+        };
+        let hdr = find(MediaKind::Movie, "HDR");
         let parsed: GuideCustomFormat = serde_json::from_value(hdr.data.clone()).unwrap();
         assert_eq!(parsed.format.specifications.len(), 7);
-        let size = items.iter().find(|i| i.kind == Kind::QualitySize).unwrap();
-        assert_eq!(size.name, "movie");
-        assert!(size.description.is_none());
-        let profile = items
-            .iter()
-            .find(|i| i.kind == Kind::QualityProfile)
-            .unwrap();
+        // Items whose guide JSON has no trash_url keep none.
+        assert!(hdr.trash_url.is_none());
+        let sonarr_hdr = find(MediaKind::Show, "HDR");
+        assert_ne!(sonarr_hdr.trash_id, hdr.trash_id);
+        let parsed: GuideCustomFormat = serde_json::from_value(sonarr_hdr.data.clone()).unwrap();
+        assert_eq!(parsed.format.specifications.len(), 2);
+        let find_size = |media_kind: MediaKind| {
+            items
+                .iter()
+                .find(|i| i.media_kind == media_kind && i.kind == Kind::QualitySize)
+                .unwrap()
+        };
+        assert_eq!(find_size(MediaKind::Movie).name, "movie");
+        assert!(find_size(MediaKind::Movie).description.is_none());
+        assert_eq!(find_size(MediaKind::Show).name, "series");
+        let profile = find(MediaKind::Movie, "HD Bluray + WEB");
         assert_eq!(
             profile.trash_url.as_deref(),
             Some("https://trash-guides.info/Radarr/radarr-setup-quality-profiles/#hd-bluray-web")
         );
-        // Items whose guide JSON has no trash_url keep none.
-        let hdr = items.iter().find(|i| i.name == "HDR").unwrap();
-        assert!(hdr.trash_url.is_none());
+        let sonarr_profile = find(MediaKind::Show, "Remux + WEB 2160p");
+        assert_eq!(
+            sonarr_profile.trash_url.as_deref(),
+            Some("https://trash-guides.info/Sonarr/sonarr-setup-quality-profiles/#remux-web-2160p")
+        );
     }
 
     #[test]
@@ -415,16 +506,36 @@ mod tests {
     fn parses_archive() {
         let hdr =
             std::fs::read_to_string(format!("{FIXTURES}/docs/json/radarr/cf/hdr.json")).unwrap();
+        let sonarr_hdr =
+            std::fs::read_to_string(format!("{FIXTURES}/docs/json/sonarr/cf/hdr.json")).unwrap();
         let bytes = zip_of(&[
             ("Guides-master/docs/json/radarr/cf/hdr.json", &hdr),
+            ("Guides-master/docs/json/sonarr/cf/hdr.json", &sonarr_hdr),
             ("Guides-master/docs/json/radarr/cf/sub/x.json", "{}"),
+            ("Guides-master/docs/json/sonarr/naming/a.json", "{}"),
             ("Guides-master/docs/json/radarr/naming/a.json", "{}"),
         ]);
         let items = parse_archive(&bytes).unwrap();
-        assert_eq!(items.len(), 1);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].media_kind, MediaKind::Movie);
         assert_eq!(items[0].kind, Kind::CustomFormat);
+        assert_eq!(items[1].media_kind, MediaKind::Show);
+        assert_eq!(items[1].kind, Kind::CustomFormat);
         let empty = zip_of(&[("Guides-master/README.md", "x")]);
         assert!(parse_archive(&empty).unwrap().is_empty());
+    }
+
+    #[test]
+    fn same_trash_id_in_both_trees_is_not_a_duplicate() {
+        let cf = r#"{"trash_id":"a","name":"A","specifications":[]}"#;
+        let bytes = zip_of(&[
+            ("Guides-master/docs/json/radarr/cf/a.json", cf),
+            ("Guides-master/docs/json/sonarr/cf/b.json", cf),
+        ]);
+        let items = parse_archive(&bytes).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].media_kind, MediaKind::Movie);
+        assert_eq!(items[1].media_kind, MediaKind::Show);
     }
 
     #[test]
@@ -446,6 +557,21 @@ mod tests {
         ]);
         let error = parse_archive(&bytes).unwrap_err();
         assert!(error.contains("duplicate trash_id a"));
+        let bytes = zip_of(&[
+            ("Guides-master/docs/json/sonarr/cf/a.json", cf),
+            ("Guides-master/docs/json/sonarr/cf/b.json", cf),
+        ]);
+        let error = parse_archive(&bytes).unwrap_err();
+        assert!(error.contains("duplicate trash_id a"));
+    }
+
+    #[test]
+    fn media_kind_parses_its_stored_names() {
+        assert_eq!(MediaKind::parse("movie"), Some(MediaKind::Movie));
+        assert_eq!(MediaKind::parse("show"), Some(MediaKind::Show));
+        assert_eq!(MediaKind::parse("series"), None);
+        assert_eq!(MediaKind::Movie.as_str(), "movie");
+        assert_eq!(MediaKind::Show.as_str(), "show");
     }
 
     #[test]
