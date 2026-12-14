@@ -573,6 +573,7 @@ async fn movie_updated_and_task_status_are_filtered_by_permission_and_emitted_on
                 digital_release: None,
                 physical_release: None,
                 poster_path: None,
+                genres: Vec::new(),
             },
             root_folder_id: root.id,
             folder_name: "The Matrix (1999)".into(),

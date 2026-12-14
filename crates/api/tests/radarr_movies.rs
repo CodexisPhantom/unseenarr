@@ -1,6 +1,7 @@
 //! Integration and contract tests for Radarr v3 compat movie read endpoints:
 //! `GET /movie`, `GET /movie?tmdbId=`, `GET /movie/{id}`, and
-//! `GET /movie/lookup?term=tmdb:{id}` (issue #77, docs/14-compatibility.md).
+//! `GET /movie/lookup` with `tmdb:`, `imdb:` and text terms (issues #77
+//! and #365, docs/14-compatibility.md).
 
 use std::path::PathBuf;
 
@@ -27,6 +28,8 @@ const PASSWORD: &str = "correct horse";
 const TMDB_KEY: &str = "fixture-key-0123456789abcdef";
 const TMDB_MOVIE_603: &str = include_str!("../../../fixtures/tmdb/movie_603.json");
 const TMDB_NOT_FOUND: &str = include_str!("../../../fixtures/tmdb/error_not_found.json");
+const TMDB_SEARCH_MATRIX: &str = include_str!("../../../fixtures/tmdb/search_movie.json");
+const TMDB_FIND_IMDB: &str = include_str!("../../../fixtures/tmdb/find_imdb.json");
 
 const NULL_OBJECTS: [&str; 2] = ["MovieResource.movieFile", "MovieResource.collection"];
 
@@ -558,6 +561,7 @@ async fn list_get_and_filter_movies_for_seerr_library_scan() {
         digital_release: Set(Some("2004-09-21T00:00:00Z".to_owned())),
         physical_release: Set(None),
         poster_path: Set(Some("/poster.jpg".to_owned())),
+        genres: Set(json!(["Action", "Science Fiction"])),
         collection_id: Set(Some(collection.id)),
         root_folder_id: Set(root),
         folder_name: Set("The Matrix (1999)".to_owned()),
@@ -713,6 +717,7 @@ async fn list_get_and_filter_movies_for_seerr_library_scan() {
     assert_eq!(matrix_json["folderName"], "/media/movies/The Matrix (1999)");
     assert_eq!(matrix_json["rootFolderPath"], "/media/movies");
     assert_eq!(matrix_json["tags"], json!([tag.id]));
+    assert_eq!(matrix_json["genres"], json!(["Action", "Science Fiction"]));
     assert_eq!(
         matrix_json["collection"],
         json!({ "title": "The Matrix Collection", "tmdbId": 2344 })
@@ -777,6 +782,8 @@ async fn list_get_and_filter_movies_for_seerr_library_scan() {
     let invalid_id = app.send(req("/radarr/api/v3/movie/abc", &key)).await;
     assert_eq!(invalid_id.status, StatusCode::BAD_REQUEST);
     assert_eq!(invalid_id.content_type, "application/json");
+    assert_eq!(invalid_id.body[0]["propertyName"], "id");
+    assert_eq!(invalid_id.body[0]["attemptedValue"], Value::Null);
 }
 
 #[tokio::test]
@@ -794,6 +801,23 @@ async fn lookup_returns_library_movie_with_id_or_tmdb_movie_without_id() {
         .and(query_param("api_key", TMDB_KEY))
         .respond_with(json_body(TMDB_NOT_FOUND, 404))
         .expect(1)
+        .mount(&server)
+        .await;
+    // Text and IMDb lookups each run twice below: once outside the library
+    // and once after the movie is added.
+    Mock::given(method("GET"))
+        .and(path("/3/search/movie"))
+        .and(query_param("api_key", TMDB_KEY))
+        .and(query_param("query", "matrix"))
+        .respond_with(json_body(TMDB_SEARCH_MATRIX, 200))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/3/find/tt0133093"))
+        .and(query_param("api_key", TMDB_KEY))
+        .respond_with(json_body(TMDB_FIND_IMDB, 200))
+        .expect(2)
         .mount(&server)
         .await;
 
@@ -845,6 +869,51 @@ async fn lookup_returns_library_movie_with_id_or_tmdb_movie_without_id() {
     assert_eq!(not_found.status, StatusCode::OK);
     assert_eq!(not_found.body, json!([]));
 
+    // 2b. Text and IMDb terms outside the library: summaries without `id`.
+    //     The IMDb term fills `imdbId`; a text search leaves it empty.
+    let text_external = app
+        .send(req("/radarr/api/v3/movie/lookup?term=matrix", &key))
+        .await;
+    assert_eq!(
+        text_external.status,
+        StatusCode::OK,
+        "{}",
+        text_external.body
+    );
+    let results = text_external.body.as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    let movie = &results[0];
+    assert!(movie.get("id").is_none(), "external text result: {movie}");
+    assert_eq!(movie["tmdbId"], 603);
+    assert_eq!(movie["title"], "The Matrix");
+    assert_eq!(movie["year"], 1999);
+    assert_eq!(movie["imdbId"], "");
+    assert_eq!(movie["genres"], json!([]));
+    assert_eq!(movie["hasFile"], false);
+    assert_eq!(movie["inCinemas"], "1999-03-30T00:00:00Z");
+    assert_eq!(results[1]["tmdbId"], 604);
+    assert!(results[1].get("id").is_none(), "{}", results[1]);
+    assert!(
+        checker.problems("MovieResource", movie, false).is_empty(),
+        "{:#?}",
+        checker.problems("MovieResource", movie, false)
+    );
+
+    let imdb_external = app
+        .send(req("/radarr/api/v3/movie/lookup?term=imdb:tt0133093", &key))
+        .await;
+    assert_eq!(
+        imdb_external.status,
+        StatusCode::OK,
+        "{}",
+        imdb_external.body
+    );
+    let results = imdb_external.body.as_array().unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].get("id").is_none(), "{}", results[0]);
+    assert_eq!(results[0]["tmdbId"], 603);
+    assert_eq!(results[0]["imdbId"], "tt0133093");
+
     // 3. Add the movie to the library; subsequent lookup returns the library
     //    record WITH its `id` without hitting TMDB again (expect(1) above).
     let root = seed_root_folder(&app, "/media/movies").await;
@@ -895,16 +964,41 @@ async fn lookup_returns_library_movie_with_id_or_tmdb_movie_without_id() {
             .is_empty()
     );
 
-    // 4. Text lookup is out of scope (501), malformed/empty term is 400.
+    // 4. In the library, text and IMDb lookups return the library record
+    //    for their hit and outside summaries for the rest. A `tvdb:` term
+    //    matches nothing. Malformed or empty terms are 400 on `term`.
     let text_lookup = app
         .send(req("/radarr/api/v3/movie/lookup?term=matrix", &key))
         .await;
-    assert_eq!(text_lookup.status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(text_lookup.status, StatusCode::OK, "{}", text_lookup.body);
+    let results = text_lookup.body.as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0]["id"], stored.id);
+    assert_eq!(results[0]["qualityProfileId"], qp);
+    assert!(results[1].get("id").is_none(), "{}", results[1]);
+    assert_eq!(results[1]["tmdbId"], 604);
+
+    let imdb_lookup = app
+        .send(req("/radarr/api/v3/movie/lookup?term=imdb:tt0133093", &key))
+        .await;
+    assert_eq!(imdb_lookup.status, StatusCode::OK, "{}", imdb_lookup.body);
+    let results = imdb_lookup.body.as_array().unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["id"], stored.id);
+
+    let tvdb_lookup = app
+        .send(req("/radarr/api/v3/movie/lookup?term=tvdb:81189", &key))
+        .await;
+    assert_eq!(tvdb_lookup.status, StatusCode::OK, "{}", tvdb_lookup.body);
+    assert_eq!(tvdb_lookup.body, json!([]));
 
     for bad_uri in [
         "/radarr/api/v3/movie/lookup",
         "/radarr/api/v3/movie/lookup?term=",
         "/radarr/api/v3/movie/lookup?term=tmdb:abc",
+        "/radarr/api/v3/movie/lookup?term=imdb:tt",
+        "/radarr/api/v3/movie/lookup?term=imdb:123",
+        "/radarr/api/v3/movie/lookup?term=tvdb:abc",
     ] {
         let bad = app.send(req(bad_uri, &key)).await;
         assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{bad_uri}");
@@ -1022,6 +1116,8 @@ async fn post_movie_adds_to_library_and_duplicate_is_a_400_validation() {
         serde_json::Value::String(expected_path)
     );
     assert_eq!(created.body["tags"], json!([]));
+    // Genres come from the TMDB details fetched on add and are stored.
+    assert_eq!(created.body["genres"], json!(["Action", "Science Fiction"]));
     let id = created.body["id"].as_i64().unwrap();
 
     // Native view shows the movie in the library with the chosen profile.
@@ -1040,6 +1136,7 @@ async fn post_movie_adds_to_library_and_duplicate_is_a_400_validation() {
         .await;
     assert_eq!(single.status, StatusCode::OK, "{}", single.body);
     assert_eq!(single.body["tmdbId"], 603);
+    assert_eq!(single.body["genres"], json!(["Action", "Science Fiction"]));
 
     // A second add of the same TMDB id is a Radarr-shaped validation error,
     // not a 409 and not a 500.
@@ -1358,6 +1455,76 @@ async fn put_movie_updates_monitored_tags_and_second_profile() {
     assert_eq!(profiles[1]["qualityProfileId"], second_profile);
     assert_eq!(profiles[1]["isPrimary"], false);
 
+    // Upstream `PUT /movie/{id}` form: the path id carries the update, the
+    // body may omit `id`, and `moveFiles` is accepted and ignored.
+    let by_id = lib
+        .app
+        .send(put_json(
+            &format!("/radarr/api/v3/movie/{id}?moveFiles=true"),
+            &lib.key,
+            json!({ "monitored": false, "minimumAvailability": "announced" }),
+        ))
+        .await;
+    assert_eq!(by_id.status, StatusCode::ACCEPTED, "{}", by_id.body);
+    assert_eq!(by_id.body["id"], id);
+    assert_eq!(by_id.body["monitored"], false);
+    assert_eq!(by_id.body["minimumAvailability"], "announced");
+
+    // A body id that disagrees with the path is a validation error on `id`
+    // and changes nothing.
+    let mismatch = lib
+        .app
+        .send(put_json(
+            &format!("/radarr/api/v3/movie/{id}"),
+            &lib.key,
+            json!({ "id": 99999, "monitored": true }),
+        ))
+        .await;
+    assert_eq!(
+        mismatch.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        mismatch.body
+    );
+    assert_eq!(mismatch.body[0]["propertyName"], "id");
+    assert_eq!(mismatch.body[0]["attemptedValue"], 99999);
+    let unchanged = lib
+        .app
+        .send(req(&format!("/radarr/api/v3/movie/{id}"), &lib.key))
+        .await;
+    assert_eq!(unchanged.status, StatusCode::OK, "{}", unchanged.body);
+    assert_eq!(unchanged.body["monitored"], false);
+
+    // Unknown and malformed path ids on the by-id form.
+    let missing_by_id = lib
+        .app
+        .send(put_json(
+            "/radarr/api/v3/movie/99999",
+            &lib.key,
+            json!({ "monitored": true }),
+        ))
+        .await;
+    assert_eq!(
+        missing_by_id.status,
+        StatusCode::NOT_FOUND,
+        "{missing_by_id:?}",
+    );
+    let invalid_by_id = lib
+        .app
+        .send(put_json(
+            "/radarr/api/v3/movie/abc",
+            &lib.key,
+            json!({ "monitored": true }),
+        ))
+        .await;
+    assert_eq!(
+        invalid_by_id.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        invalid_by_id.body
+    );
+    assert_eq!(invalid_by_id.body[0]["propertyName"], "id");
+
     // Unknown id is a compat 404.
     let missing = lib
         .app
@@ -1386,6 +1553,22 @@ async fn put_movie_updates_monitored_tags_and_second_profile() {
         .await;
     assert_eq!(forbidden.status, StatusCode::FORBIDDEN, "{forbidden:?}");
     assert_eq!(forbidden.body["requiredPermission"], "library:edit");
+
+    // The by-id form has the same gate.
+    let forbidden_by_id = lib
+        .app
+        .send(put_json(
+            &format!("/radarr/api/v3/movie/{id}"),
+            &read_key,
+            json!({ "monitored": true }),
+        ))
+        .await;
+    assert_eq!(
+        forbidden_by_id.status,
+        StatusCode::FORBIDDEN,
+        "{forbidden_by_id:?}"
+    );
+    assert_eq!(forbidden_by_id.body["requiredPermission"], "library:edit");
 
     // Without a key the route is unauthorized.
     let unauth = lib
@@ -1804,6 +1987,7 @@ async fn compat_movie_writes_respect_library_scope() {
                 digital_release: None,
                 physical_release: None,
                 poster_path: None,
+                genres: Vec::new(),
             },
             root_folder_id: root_b,
             folder_name: "Scoped B (2024)".to_owned(),

@@ -16,8 +16,8 @@ use db::secret::decrypt;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 use unseenarr_core::custom_format::{
-    self, CustomFormat, ScoredFormat, Specification, code_language_ids, release_info_from_parsed,
-    release_language_ids,
+    self, CustomFormat, MediaKind, ScoredFormat, Specification, code_language_ids,
+    release_info_from_parsed, release_language_ids,
 };
 use unseenarr_core::newznab::{MovieQuery as NewznabMovieQuery, NewznabClient, NzbRelease};
 use unseenarr_core::permission::Permission;
@@ -283,6 +283,45 @@ pub(crate) struct ScoringInput {
     pub retention_days: Option<u32>,
 }
 
+/// The scored custom formats of one quality profile, each with its media
+/// kind from the stored row. A format with unreadable specifications is
+/// skipped with a warning, as a stored row this old should not fail a
+/// search.
+pub(crate) async fn scored_formats_for_profile(
+    state: &AppState,
+    quality_profile_id: i32,
+) -> Result<Vec<ScoredFormat>, Problem> {
+    let entries = db::profiles::scored_custom_formats(&state.db, quality_profile_id)
+        .await
+        .map_err(failed)?;
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| {
+            let specifications: Vec<Specification> =
+                match serde_json::from_value(entry.custom_format.specifications) {
+                    Ok(specs) => specs,
+                    Err(error) => {
+                        tracing::warn!(
+                            custom_format_id = entry.custom_format.id,
+                            %error,
+                            "skipping custom format with unreadable specifications"
+                        );
+                        return None;
+                    }
+                };
+            Some(ScoredFormat {
+                format: CustomFormat {
+                    include_custom_format_when_renaming: entry.custom_format.include_when_renaming,
+                    name: entry.custom_format.name,
+                    kind: MediaKind::parse(&entry.custom_format.media_kind).unwrap_or_default(),
+                    specifications,
+                },
+                score: entry.score,
+            })
+        })
+        .collect())
+}
+
 /// Resolves the movie profile (the given one, else the primary), its quality
 /// profile, custom formats, size limits and existing file.
 pub(crate) async fn scoring_input(
@@ -322,36 +361,7 @@ pub(crate) async fn scoring_input(
         min_upgrade_format_score: quality_profile_model.min_upgrade_format_score,
     };
 
-    let scored_formats: Vec<ScoredFormat> =
-        db::profiles::scored_custom_formats(&state.db, quality_profile_id)
-            .await
-            .map_err(failed)?
-            .into_iter()
-            .filter_map(|entry| {
-                let specifications: Vec<Specification> =
-                    match serde_json::from_value(entry.custom_format.specifications) {
-                        Ok(specs) => specs,
-                        Err(error) => {
-                            tracing::warn!(
-                                custom_format_id = entry.custom_format.id,
-                                %error,
-                                "skipping custom format with unreadable specifications"
-                            );
-                            return None;
-                        }
-                    };
-                Some(ScoredFormat {
-                    format: CustomFormat {
-                        include_custom_format_when_renaming: entry
-                            .custom_format
-                            .include_when_renaming,
-                        name: entry.custom_format.name,
-                        specifications,
-                    },
-                    score: entry.score,
-                })
-            })
-            .collect();
+    let scored_formats = scored_formats_for_profile(state, quality_profile_id).await?;
 
     let size_limits: HashMap<Quality, SizeLimits> = db::quality_definitions::list(&state.db)
         .await

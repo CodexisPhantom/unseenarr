@@ -7,7 +7,8 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
 use db::entities::{
-    downloads, episode_files, episodes, quality_profiles, root_folders, seasons, shows,
+    custom_formats, downloads, episode_files, episodes, quality_profile_custom_formats,
+    quality_profiles, root_folders, seasons, show_aliases, shows,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -407,6 +408,101 @@ async fn a_season_search_grabs_a_pack_covering_every_episode() {
         episode_ids,
         "a pack grab links every episode of the season"
     );
+}
+
+#[tokio::test]
+async fn a_season_search_scores_a_pack_with_a_show_custom_format() {
+    let torznab = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &torznab,
+        feed(
+            "Example.Show.Alias.S01.1080p.WEBDL.x264-GRP",
+            "guid-pack-scored",
+            15_000_000_000,
+        ),
+        1,
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+
+    let app = App::new().await;
+    let (show_id, _episode_ids) = seed_show(&app.state, "/shows").await;
+    add_indexer(&app.state, &torznab).await;
+    add_client(&app.state, &qbittorrent).await;
+    show_aliases::ActiveModel {
+        show_id: Set(show_id),
+        title: Set("Example Show Alias".into()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    let format = custom_formats::ActiveModel {
+        name: Set("Season Pack".into()),
+        media_kind: Set("show".into()),
+        include_when_renaming: Set(false),
+        specifications: Set(json!([{
+            "name": "Season Pack",
+            "implementation": "ReleaseTypeSpecification",
+            "negate": false,
+            "required": true,
+            "fields": [{ "name": "value", "value": 3 }]
+        }])),
+        trash_id: Set(None),
+        trash_synced: Set(false),
+        created_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    let profiles = db::profiles::list_for_kind(&app.state.db, db::profiles::SHOW)
+        .await
+        .unwrap();
+    let profile = profiles
+        .iter()
+        .find(|profile| profile.name == "Any")
+        .expect("the seeded Any show profile");
+    quality_profile_custom_formats::ActiveModel {
+        quality_profile_id: Set(profile.id),
+        custom_format_id: Set(format.id),
+        score: Set(25),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/shows/{show_id}/seasons/1/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let releases = reply["releases"].as_array().expect("releases");
+    assert_eq!(releases.len(), 1, "{reply}");
+    assert_eq!(releases[0]["accepted"], true, "{reply}");
+    assert_eq!(releases[0]["releaseType"], "season_pack");
+    assert_eq!(releases[0]["score"]["customFormatScore"], 25, "{reply}");
+
+    let release_id = releases[0]["id"].as_str().unwrap().to_owned();
+    let (status, grabbed) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": release_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{grabbed}");
+    let download_id = grabbed["downloadId"].as_i64().unwrap() as i32;
+    let download = db::downloads::find(&app.state.db, download_id)
+        .await
+        .unwrap()
+        .expect("download row");
+    assert_eq!(download.custom_format_score, 25);
 }
 
 #[tokio::test]

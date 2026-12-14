@@ -24,6 +24,7 @@
 		type CustomFormat,
 		type CustomFormatTestResult
 	} from '#lib/custom-formats.js';
+	import { mediaKindLabel } from '#lib/root-folders.js';
 	import { session } from '#lib/session.svelte.js';
 
 	const read = $derived(session.can('profiles:read'));
@@ -213,6 +214,7 @@
 			<Table.Header>
 				<Table.Row>
 					<Table.Head>Name</Table.Head>
+					<Table.Head>Kind</Table.Head>
 					<Table.Head>Conditions</Table.Head>
 					<Table.Head>In rename</Table.Head>
 					<Table.Head class="text-end">Actions</Table.Head>
@@ -222,6 +224,7 @@
 				{#each formats.data as format (format.id)}
 					<Table.Row>
 						<Table.Cell class="font-medium">{format.name}</Table.Cell>
+						<Table.Cell>{mediaKindLabel(format.mediaKind)}</Table.Cell>
 						<Table.Cell>
 							<div class="flex flex-wrap gap-1.5">
 								{#each format.specifications as spec, index (`${format.id}-${index}`)}
