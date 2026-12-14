@@ -479,6 +479,11 @@ impl TvMetadataProvider for TvdbClient {
                         .or_else(|| episode.get("episodeNumber"))
                         .and_then(i32_from)
                         .unwrap_or(0),
+                    absolute_number: episode
+                        .get("absoluteNumber")
+                        .or_else(|| episode.get("absolute_number"))
+                        .and_then(i32_from)
+                        .filter(|number| *number > 0),
                     title: s(episode, &["name", "title"]).unwrap_or_default(),
                     overview: s(episode, &["overview"]).unwrap_or_default(),
                     air_date: s(episode, &["aired", "airDate"]).filter(|d| !d.is_empty()),

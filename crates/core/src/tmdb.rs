@@ -517,6 +517,9 @@ impl TvMetadataProvider for TmdbClient {
                     tmdb_id: episode.id,
                     tvdb_id: None,
                     episode_number: episode.episode_number,
+                    // TMDB gives no absolute number. The database derives
+                    // one from the season order when it stores the episode.
+                    absolute_number: None,
                     title: episode.name,
                     overview: episode.overview.unwrap_or_default(),
                     air_date: non_empty(episode.air_date),

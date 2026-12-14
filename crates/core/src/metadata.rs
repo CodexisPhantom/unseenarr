@@ -224,6 +224,11 @@ pub struct EpisodeDetails {
     pub tmdb_id: i32,
     pub tvdb_id: Option<i32>,
     pub episode_number: i32,
+    /// The running count of regular episodes across seasons, when the
+    /// provider gives one. TVDB sends it as `absoluteNumber`; TMDB has no
+    /// absolute number, so its client leaves this `None` and the stored
+    /// value is derived from the season order instead (docs/03).
+    pub absolute_number: Option<i32>,
     pub title: String,
     pub overview: String,
     pub air_date: Option<String>,
