@@ -96,6 +96,7 @@ impl App {
                 local_path: None,
                 enabled,
                 remove_completed: false,
+                priority: 25,
                 tags: Vec::new(),
             },
         )
@@ -123,6 +124,7 @@ impl App {
                 local_path: None,
                 enabled: true,
                 remove_completed: false,
+                priority: 25,
                 tags: Vec::new(),
             },
         )
@@ -870,6 +872,7 @@ impl App {
                 local_path: None,
                 enabled: true,
                 remove_completed: true,
+                priority: 25,
                 tags: Vec::new(),
             },
         )

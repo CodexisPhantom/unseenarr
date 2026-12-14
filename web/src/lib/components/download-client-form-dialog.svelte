@@ -157,6 +157,20 @@
 					Unseenarr finds its own downloads by this category. Radarr uses <code>radarr</code>.
 				</p>
 			</div>
+			<div class="grid gap-2">
+				<Label for="client-priority">Priority</Label>
+				<Input
+					id="client-priority"
+					type="number"
+					min={1}
+					max={50}
+					required
+					bind:value={draft.priority}
+				/>
+				<p class="text-xs text-muted-foreground">
+					1 to 50. The lower number wins when several clients can serve a movie or show.
+				</p>
+			</div>
 			<fieldset class="grid gap-2">
 				<legend class="mb-1 text-sm font-medium">Remote path mapping</legend>
 				<p class="text-xs text-muted-foreground">

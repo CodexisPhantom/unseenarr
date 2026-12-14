@@ -386,6 +386,8 @@ async fn a_run_imports_an_instance_and_a_second_run_creates_nothing() {
     let clients = db::download_clients::list(&app.state.db).await.unwrap();
     assert_eq!(clients.len(), 1, "{first}");
     assert_eq!(clients[0].tags, vec![local_tag("family").await]);
+    // The fixture carries Radarr priority 1 for this client.
+    assert_eq!(clients[0].model.priority, 1, "{first}");
     let counts = all_created(&first);
     for kind in ["rootFolders", "qualityProfiles", "tags", "movies"] {
         assert!(created(&first, kind) > 0, "{kind}: {first}");

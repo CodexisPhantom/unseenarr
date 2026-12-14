@@ -16,6 +16,7 @@ export interface Draft {
   localPath: string;
   enabled: boolean;
   removeCompleted: boolean;
+  priority: string;
 }
 
 /** The form values for a new client, or for the client being edited. */
@@ -31,7 +32,8 @@ export function draftOf(client: DownloadClient | null): Draft {
     remotePath: client?.remotePath ?? '',
     localPath: client?.localPath ?? '',
     enabled: client?.enabled ?? true,
-    removeCompleted: client?.removeCompleted ?? false
+    removeCompleted: client?.removeCompleted ?? false,
+    priority: String(client?.priority ?? 25)
   };
 }
 
@@ -41,6 +43,10 @@ export function kindName(kind: string): string {
 
 /** Why the mapping cannot be saved, or an empty string. */
 export function draftProblem(draft: Draft, editing: boolean): string {
+  const priority = Number(draft.priority);
+  if (!Number.isInteger(priority) || priority < 1 || priority > 50) {
+    return 'Priority is a whole number from 1 to 50.';
+  }
   const remote = draft.remotePath.trim() !== '';
   const local = draft.localPath.trim() !== '';
   if (remote !== local) return 'Set both paths of the remote path mapping, or neither.';
@@ -73,6 +79,7 @@ export function requestBody(draft: Draft, editing: boolean) {
     remotePath: text(draft.remotePath),
     localPath: text(draft.localPath),
     enabled: draft.enabled,
+    priority: Number(draft.priority),
     removeCompleted: draft.kind === 'sabnzbd' ? false : draft.removeCompleted
   };
 }

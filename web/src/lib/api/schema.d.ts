@@ -2859,6 +2859,11 @@ export interface components {
             name: string;
             /** @description A password is stored but cannot be decrypted: enter it again. */
             passwordMustBeReentered: boolean;
+            /**
+             * Format: int32
+             * @description 1 to 50. The lower number wins when several clients serve a movie.
+             */
+            priority: number;
             /** @description Remote path mapping: a path as the client sees it ... */
             remotePath?: string | null;
             /**
@@ -2886,6 +2891,8 @@ export interface components {
             localPath?: string | null;
             name?: string | null;
             password?: string | null;
+            /** Format: int32 */
+            priority?: number | null;
             remotePath?: string | null;
             removeCompleted?: boolean | null;
             /** @description Replaces the whole tag set. */
@@ -3591,6 +3598,11 @@ export interface components {
             name: string;
             /** @description Stored encrypted and never returned. */
             password?: string | null;
+            /**
+             * Format: int32
+             * @description 1 to 50. The lower number wins when several clients serve a movie.
+             */
+            priority?: number;
             remotePath?: string | null;
             /** @description qBittorrent only; SABnzbd has no seeding so this is stored as false. */
             removeCompleted?: boolean;
