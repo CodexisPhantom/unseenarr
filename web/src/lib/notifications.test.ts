@@ -4,6 +4,8 @@ import {
   draftOf,
   draftProblem,
   eventLabel,
+  eventsForKind,
+  isArrKind,
   isNotificationEvent,
   isNotificationKind,
   kindLabel,
@@ -118,14 +120,26 @@ describe('notifications', () => {
 
   it('refuses Failed for arr-format kinds but allows it elsewhere', () => {
     for (const kind of ['radarr_webhook', 'sonarr_webhook'] as const) {
+      expect(isArrKind(kind)).toBe(true);
       expect(draftProblem({ ...valid(), kind, events: ['grabbed', 'failed'] }, false)).toBe(
         `${kindLabel(kind)} targets cannot receive Failed events. Uncheck Failed.`
       );
       expect(draftProblem({ ...valid(), kind, events: ['grabbed'] }, false)).toBe('');
     }
     for (const kind of ['webhook', 'discord'] as const) {
+      expect(isArrKind(kind)).toBe(false);
       expect(draftProblem({ ...valid(), kind, events: ['failed'] }, false)).toBe('');
     }
+  });
+
+  it('drops Failed when switching a target to an arr-format kind', () => {
+    expect(eventsForKind('radarr_webhook', ['grabbed', 'imported', 'failed'])).toEqual([
+      'grabbed',
+      'imported'
+    ]);
+    expect(eventsForKind('sonarr_webhook', ['failed'])).toEqual([]);
+    expect(eventsForKind('webhook', ['grabbed', 'failed'])).toEqual(['grabbed', 'failed']);
+    expect(eventsForKind('discord', ['failed'])).toEqual(['failed']);
   });
 
   it('allows an empty URL when editing', () => {
