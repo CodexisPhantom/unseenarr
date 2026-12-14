@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
 	blocklistDate,
 	blocklistReason,
+	blocklistTitle,
+	blocklistYear,
 	canManageBlocklist,
 	sortBlocklist,
 	type BlocklistItem
@@ -57,6 +59,33 @@ describe('sortBlocklist', () => {
 		sortBlocklist(items);
 
 		expect(items.map((item) => item.id)).toEqual([1, 2]);
+	});
+});
+
+describe('blocklistTitle and blocklistYear', () => {
+	it('name the movie of a movie row', () => {
+		const item = sample();
+		expect(blocklistTitle(item)).toBe('The Matrix');
+		expect(blocklistYear(item)).toBe(1999);
+	});
+
+	it('name the show of a show row', () => {
+		const item = sample({
+			movieId: null,
+			movieTitle: null,
+			movieYear: null,
+			showId: 7,
+			showTitle: 'Example Show',
+			showYear: 2026
+		});
+		expect(blocklistTitle(item)).toBe('Example Show');
+		expect(blocklistYear(item)).toBe(2026);
+	});
+
+	it('fall back when neither target is named', () => {
+		const item = sample({ movieId: null, movieTitle: null, movieYear: null });
+		expect(blocklistTitle(item)).toBe('Unknown title');
+		expect(blocklistYear(item)).toBeNull();
 	});
 });
 

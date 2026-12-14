@@ -1260,6 +1260,8 @@ async fn sonarr_queue_and_history_read_downloads() {
 
     db::history::record_grabbed_show(
         &app.state.db,
+        None,
+        None,
         json!({ "downloadId": download.id, "qualityId": 3, "releaseTitle": "Queue.Show.S01E01-GRP" })
             .to_string(),
     )
@@ -1267,6 +1269,8 @@ async fn sonarr_queue_and_history_read_downloads() {
     .unwrap();
     db::history::record_imported_show(
         &app.state.db,
+        None,
+        None,
         json!({ "episodeIds": [ep1], "qualityId": 3, "releaseTitle": "Queue.Show.S01E01-GRP" })
             .to_string(),
     )
@@ -1628,18 +1632,24 @@ async fn scoped_history_paging_totals_and_filters_do_not_leak_other_libraries() 
     .unwrap();
     let s_grabbed = db::history::record_grabbed_show(
         &app.state.db,
+        None,
+        None,
         json!({ "downloadId": kids_dl.id }).to_string(),
     )
     .await
     .unwrap();
     let s_imported = db::history::record_imported_show(
         &app.state.db,
+        None,
+        None,
         json!({ "episodeIds": [kids_ep2] }).to_string(),
     )
     .await
     .unwrap();
     let s_failed = db::history::record_failed_show(
         &app.state.db,
+        None,
+        None,
         json!({
             "showId": kids_show,
             "episodeIds": [kids_ep1],
@@ -1649,17 +1659,21 @@ async fn scoped_history_paging_totals_and_filters_do_not_leak_other_libraries() 
     )
     .await
     .unwrap();
-    let s_unresolved = db::history::record_grabbed_show(&app.state.db, "{}".into())
+    let s_unresolved = db::history::record_grabbed_show(&app.state.db, None, None, "{}".into())
         .await
         .unwrap();
     db::history::record_grabbed_show(
         &app.state.db,
+        None,
+        None,
         json!({ "downloadId": adult_dl.id }).to_string(),
     )
     .await
     .unwrap();
     db::history::record_imported_show(
         &app.state.db,
+        None,
+        None,
         json!({ "showId": adult_show, "episodeIds": [adult_ep1] }).to_string(),
     )
     .await

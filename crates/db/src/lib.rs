@@ -1033,6 +1033,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn migrates_on_top_of_m34_so_blocklist_history_and_subtitles_target_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        migration::Migrator::up(&db, Some(34)).await.unwrap();
+        let backend = db.get_database_backend();
+        db.execute_raw(Statement::from_string(
+            backend,
+            "INSERT INTO root_folders (path, created_at) VALUES ('/movies', '2026-01-01T00:00:00.000Z'); \
+             INSERT INTO movies (tmdb_id, title, sort_title, year, status, root_folder_id, folder_name, monitored, minimum_availability, added_at, updated_at) \
+             SELECT 603, 'The Matrix', 'matrix', 1999, 'released', id, 'The Matrix (1999)', 1, 'released', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z' FROM root_folders WHERE path = '/movies'; \
+             INSERT INTO movie_files (movie_id, relative_path, size, quality_id, added_at) \
+             SELECT id, 'The Matrix.mkv', 1, 0, '2026-01-01T00:00:00.000Z' FROM movies WHERE tmdb_id = 603; \
+             INSERT INTO shows (tvdb_id, metadata_provider, title, sort_title, year, status, series_type, root_folder_id, folder_name, monitored, monitor_new_items, added_at, updated_at) \
+             SELECT 78804, 'tvdb', 'Example Show', 'example show', 2026, 'continuing', 'standard', id, 'Example Show', 1, 'all', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z' FROM root_folders WHERE path = '/movies'; \
+             INSERT INTO seasons (show_id, season_number, monitored) SELECT id, 1, 1 FROM shows WHERE tvdb_id = 78804; \
+             INSERT INTO episodes (show_id, season_number, episode_number, title, monitored, added_at, updated_at) \
+             SELECT id, 1, 1, 'Episode 1', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z' FROM shows WHERE tvdb_id = 78804; \
+             INSERT INTO episode_files (show_id, relative_path, size, quality_id, added_at) \
+             SELECT id, 'Season 1/Example Show - S01E01.mkv', 1, 0, '2026-01-01T00:00:00.000Z' FROM shows WHERE tvdb_id = 78804; \
+             INSERT INTO episode_file_episodes (episode_file_id, episode_id) SELECT f.id, e.id FROM episode_files f, episodes e; \
+             INSERT INTO blocklist (movie_id, release_title, release_title_normalized, reason, created_at) \
+             SELECT id, 'The.Matrix.1999.1080p.BluRay', 'the matrix 1999 1080p bluray', 'stalled', '2026-01-01T00:00:00.000Z' FROM movies WHERE tmdb_id = 603; \
+             INSERT INTO subtitles (movie_file_id, language, kind, relative_path, added_at) \
+             SELECT id, 'en', 'normal', 'The Matrix.en.srt', '2026-01-01T00:00:00.000Z' FROM movie_files; \
+             INSERT INTO history (movie_id, event, data, created_at) \
+             SELECT id, 'grabbed', '{}', '2026-01-01T00:00:00.000Z' FROM movies WHERE tmdb_id = 603;"
+                .to_owned(),
+        ))
+        .await
+        .unwrap();
+        db.close().await.unwrap();
+
+        // Reopening runs m0035 on top of the seeded database.
+        let db = connect(dir.path()).await.unwrap();
+        let backend = db.get_database_backend();
+
+        // The seeded movie rows keep their meaning: the new target columns
+        // are null.
+        let blocked = downloads::list_blocklist(&db).await.unwrap();
+        assert_eq!(blocked.len(), 1);
+        assert!(blocked[0].movie_id.is_some());
+        assert_eq!(blocked[0].show_id, None);
+        let movie_subs = subtitles::of_movie(&db, blocked[0].movie_id.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(movie_subs.len(), 1);
+        assert_eq!(movie_subs[0].episode_file_id, None);
+
+        let show_id: i32 = db
+            .query_one_raw(Statement::from_string(
+                backend,
+                "SELECT id FROM shows WHERE tvdb_id = 78804",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "id")
+            .unwrap();
+        let episode_file_id: i32 = db
+            .query_one_raw(Statement::from_string(
+                backend,
+                "SELECT id FROM episode_files",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "id")
+            .unwrap();
+
+        // A show blocklist row and an episode subtitle sit next to the
+        // movie rows, and history can name the show and the episode.
+        db.execute_raw(Statement::from_string(
+            backend,
+            format!(
+                "INSERT INTO blocklist (show_id, release_title, release_title_normalized, reason, created_at) VALUES ({show_id}, 'Example.Show.S01E01.1080p', 'example show s01e01 1080p', 'stalled', '2026-01-02T00:00:00.000Z'); \
+                 INSERT INTO subtitles (episode_file_id, language, kind, relative_path, added_at) VALUES ({episode_file_id}, 'en', 'normal', 'Season 1/Example Show - S01E01.en.srt', '2026-01-02T00:00:00.000Z'); \
+                 INSERT INTO history (show_id, episode_id, event, data, created_at) SELECT {show_id}, e.id, 'grabbed', '{{}}', '2026-01-02T00:00:00.000Z' FROM episodes e;"
+            ),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            downloads::list_blocklist_for_show(&db, show_id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(subtitles::of_show(&db, show_id).await.unwrap().len(), 1);
+        let (rows, total) = history::list_page(
+            &db,
+            &history::Filter {
+                show_id: Some(show_id),
+                ..Default::default()
+            },
+            None,
+            1,
+            50,
+        )
+        .await
+        .unwrap();
+        assert_eq!(total, 1);
+        assert!(rows[0].episode_id.is_some());
+
+        // Exactly one target: neither and both are refused, and a second
+        // show row with the same normalized title is a duplicate.
+        for sql in [
+            "INSERT INTO blocklist (release_title, release_title_normalized, reason, created_at) VALUES ('No.Target', 'no target', 'x', 'now')",
+            &format!(
+                "INSERT INTO blocklist (movie_id, show_id, release_title, release_title_normalized, reason, created_at) SELECT id, {show_id}, 'Both.Targets', 'both targets', 'x', 'now' FROM movies"
+            ),
+            &format!(
+                "INSERT INTO blocklist (show_id, release_title, release_title_normalized, reason, created_at) VALUES ({show_id}, 'EXAMPLE SHOW S01E01 1080p', 'example show s01e01 1080p', 'lost', 'now')"
+            ),
+            "INSERT INTO subtitles (language, kind, relative_path, added_at) VALUES ('en', 'normal', 'x.srt', 'now')",
+            &format!(
+                "INSERT INTO subtitles (movie_file_id, episode_file_id, language, kind, relative_path, added_at) SELECT m.id, {episode_file_id}, 'en', 'normal', 'x.srt', 'now' FROM movie_files m"
+            ),
+            &format!(
+                "INSERT INTO subtitles (episode_file_id, language, kind, relative_path, added_at) VALUES ({episode_file_id}, 'en', 'normal', 'dup.srt', 'now')"
+            ),
+        ] {
+            assert!(
+                db.execute_raw(Statement::from_string(backend, sql.to_owned()))
+                    .await
+                    .is_err(),
+                "{sql}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn the_prowlarr_rebuild_keeps_import_source_order_options_and_map() {
         let dir = tempfile::tempdir().unwrap();
         let db = open(dir.path()).await.unwrap();

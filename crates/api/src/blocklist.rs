@@ -1,4 +1,5 @@
 //! Release blocklist (`GET /api/v1/blocklist`, `DELETE /api/v1/blocklist/{id}`).
+//! A row targets one movie or one show; the other fields stay null.
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -22,9 +23,14 @@ fn failed(error: impl std::fmt::Display) -> Problem {
 #[serde(rename_all = "camelCase")]
 pub struct BlocklistItem {
     pub id: i32,
-    pub movie_id: i32,
-    pub movie_title: String,
-    pub movie_year: i32,
+    /// Set for a movie row, null for a show row.
+    pub movie_id: Option<i32>,
+    pub movie_title: Option<String>,
+    pub movie_year: Option<i32>,
+    /// Set for a show row, null for a movie row.
+    pub show_id: Option<i32>,
+    pub show_title: Option<String>,
+    pub show_year: Option<i32>,
     pub release_title: String,
     pub indexer_id: Option<i32>,
     pub reason: String,
@@ -46,21 +52,29 @@ pub async fn list_blocklist(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<BlocklistItem>>, Problem> {
     let allowed = allowed_root_folders(&state, &caller, Permission::QueueManage).await?;
-    let rows = db::downloads::list_blocklist_with_movie(&state.db)
+    let rows = db::downloads::list_blocklist_with_target(&state.db)
         .await
         .map_err(failed)?;
     let items = rows
         .into_iter()
         .filter(|row| {
+            let root_folder_id = row
+                .movie
+                .as_ref()
+                .map(|movie| movie.root_folder_id)
+                .or_else(|| row.show.as_ref().map(|show| show.root_folder_id));
             allowed
                 .as_ref()
-                .is_none_or(|allowed| allowed.contains(&row.movie.root_folder_id))
+                .is_none_or(|allowed| root_folder_id.is_some_and(|id| allowed.contains(&id)))
         })
         .map(|row| BlocklistItem {
             id: row.entry.id,
-            movie_id: row.movie.id,
-            movie_title: row.movie.title,
-            movie_year: row.movie.year,
+            movie_id: row.movie.as_ref().map(|movie| movie.id),
+            movie_title: row.movie.as_ref().map(|movie| movie.title.clone()),
+            movie_year: row.movie.as_ref().map(|movie| movie.year),
+            show_id: row.show.as_ref().map(|show| show.id),
+            show_title: row.show.as_ref().map(|show| show.title.clone()),
+            show_year: row.show.as_ref().map(|show| show.year),
             release_title: row.entry.release_title,
             indexer_id: row.entry.indexer_id,
             reason: row.entry.reason,
@@ -94,17 +108,25 @@ pub async fn remove_blocklist_item(
         .await
         .map_err(failed)?
         .ok_or_else(Problem::not_found)?;
-    let movie = db::movies::find(&state.db, entry.movie_id)
-        .await
-        .map_err(failed)?
-        .ok_or_else(Problem::not_found)?;
-    ensure_root_folder_access(
-        &state,
-        &caller,
-        Permission::QueueManage,
-        movie.model.root_folder_id,
-    )
-    .await?;
+    let root_folder_id = match (entry.movie_id, entry.show_id) {
+        (Some(movie_id), _) => {
+            db::movies::find(&state.db, movie_id)
+                .await
+                .map_err(failed)?
+                .ok_or_else(Problem::not_found)?
+                .model
+                .root_folder_id
+        }
+        (None, Some(show_id)) => {
+            db::shows::find(&state.db, show_id)
+                .await
+                .map_err(failed)?
+                .ok_or_else(Problem::not_found)?
+                .root_folder_id
+        }
+        (None, None) => return Err(Problem::not_found()),
+    };
+    ensure_root_folder_access(&state, &caller, Permission::QueueManage, root_folder_id).await?;
 
     if !db::downloads::delete_blocklist(&state.db, id)
         .await
@@ -117,6 +139,7 @@ pub async fn remove_blocklist_item(
         .target("blocklist", id)
         .data(json!({
             "movieId": entry.movie_id,
+            "showId": entry.show_id,
             "releaseTitle": entry.release_title,
         }));
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;

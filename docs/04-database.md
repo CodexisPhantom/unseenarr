@@ -136,13 +136,13 @@ folder, quality profile, minimum availability) for movies added from it.
 | `download_clients` | `id` int PK, `name`, `kind` text (`qbittorrent`, `sabnzbd`), `url`, `username` null, `password` null (secret), `api_key` null (secret; required for sabnzbd), `category` text, `remote_path` text null, `local_path` text null, `remove_completed` bool default false, `enabled` bool, `created_at` | unique(`name`) |
 | `download_client_tags` | `download_client_id` FK cascade, `tag_id` FK cascade | PK(`download_client_id`, `tag_id`); index(`tag_id`) |
 | `downloads` | `id` int PK, `movie_id` int FK cascade, `movie_profile_id` int null FK set null, `indexer_id` int null FK set null, `download_client_id` int null FK set null, `client_download_id` text (torrent hash), `release_title`, `quality_id` int, `custom_format_score` int default 0, `size` int, `state` text, `error` null, `attempts` int default 0, `grabbed_at`, `completed_at` null, `imported_at` null | unique(`download_client_id`, `client_download_id`); index(`state`); index(`movie_id`) |
-| `blocklist` | `id` int PK, `movie_id` int FK cascade, `release_title`, `release_title_normalized`, `indexer_id` int null FK set null, `reason`, `created_at` | unique(`movie_id`, `release_title_normalized`); index(`movie_id`) |
+| `blocklist` | `id` int PK, `movie_id` int null FK cascade, `show_id` int null FK cascade, `release_title`, `release_title_normalized`, `indexer_id` int null FK set null, `reason`, `created_at` | check: exactly one of `movie_id` and `show_id` is set; partial unique(`movie_id`, `release_title_normalized`) where `movie_id` is not null; partial unique(`show_id`, `release_title_normalized`) where `show_id` is not null; index(`movie_id`); index(`show_id`) |
 
 `release_title_normalized` is the blocklist key: the title lower-cased with
 every run of non-alphanumeric characters replaced by one space (see
 [06-state-machines.md](06-state-machines.md#blocklist)). `release_title`
 keeps the first seen original title for display.
-| `history` | `id` int PK, `movie_id` int null FK set null, `event` text, `data` json, `created_at` | index(`movie_id`, `created_at`) |
+| `history` | `id` int PK, `movie_id` int null FK set null, `show_id` int null FK set null, `episode_id` int null FK set null, `event` text, `data` json, `created_at` | index(`movie_id`, `created_at`); index(`show_id`, `created_at`); index(`episode_id`) |
 
 Deleting a movie deletes its download rows. Deleting a download client keeps
 its download rows as history, with `download_client_id` null; the API refuses
@@ -163,7 +163,7 @@ Designed in the subtitles design. Created by migration `m0010_subtitles`.
 | Table | Columns | Keys and constraints |
 |---|---|---|
 | `language_profiles` | `id` int PK, `name` text, `items` json (ordered list of `{ language, kind }`; `kind` is `normal`, `hi` or `forced`), `cutoff` int null (index into `items`), `created_at`, `updated_at` | unique(`name`) |
-| `subtitles` | `id` int PK, `movie_file_id` int FK cascade, `language` text (`en`, `pt-BR`), `kind` text (`normal`, `hi`, `forced`), `relative_path` text, `provider` text null (`opensubtitles`; null for a file that was imported or added by the user), `provider_id` text null (the provider's file id), `score` int null, `added_at` | unique(`movie_file_id`, `language`, `kind`); index(`movie_file_id`) |
+| `subtitles` | `id` int PK, `movie_file_id` int null FK cascade, `episode_file_id` int null FK cascade, `language` text (`en`, `pt-BR`), `kind` text (`normal`, `hi`, `forced`), `relative_path` text, `provider` text null (`opensubtitles`; null for a file that was imported or added by the user), `provider_id` text null (the provider's file id), `score` int null, `added_at` | check: exactly one of `movie_file_id` and `episode_file_id` is set; partial unique(`movie_file_id`, `language`, `kind`) where `movie_file_id` is not null; partial unique(`episode_file_id`, `language`, `kind`) where `episode_file_id` is not null; index(`movie_file_id`); index(`episode_file_id`) |
 
 `movies` gets `language_profile_id` int null FK `language_profiles`
 (restrict: a profile that a movie uses cannot be deleted). A null value means
@@ -181,8 +181,13 @@ provider is kept in `settings` under `subtitles.opensubtitles.quota`
 
 Episode subtitles: `subtitles` also has `episode_file_id` (see
 [TV tables](#tv-tables-m7)). Both file columns are nullable and exactly one
-is set; unique(`episode_file_id`, `language`, `kind`) sits next to the movie
-key.
+is set. The two uniqueness rules are partial unique indexes, because a
+plain unique index over a nullable file column would let every row of the
+other kind pass. Migration `m0035_show_targets` rebuilt `blocklist` and
+`subtitles` to this shape, added the `history` show and episode columns
+and `shows.language_profile_id`, and kept the existing movie rows.
+`shows` gets `language_profile_id` int null FK `language_profiles`
+(restrict), as `movies` has.
 
 ## Notification tables (M11)
 
@@ -324,7 +329,11 @@ migration rebuilds `downloads` and `blocklist`: create the new table, copy the
 rows, drop the old table, rename the new one, recreate the indexes. It runs
 with foreign keys off and ends with a foreign key check. A database test
 applies the migration to a database that holds V1 movies, downloads and
-history, and compares the rows before and after.
+history, and compares the rows before and after. Issue #360 shipped the
+`blocklist`, `history` and `subtitles` changes above in `m0035_show_targets`
+(the subtitle tables in `m0010_subtitles` predate the TV tables, so the
+rebuild runs there), with a database test that migrates a database holding
+movie blocklist, subtitle and history rows and then writes show rows.
 
 The blocklist is per show: a blocked release title is skipped for that show,
 whatever episodes the release covers.

@@ -1286,6 +1286,9 @@ pub async fn adopt_shows(
                 "folderName": item.folder_name,
             }));
         record(&state, &actor, &ip, event).await;
+        // Subtitle files next to the episode files are recorded too, as
+        // for an adopted movie.
+        let _ = crate::subtitles::scan_show(&state, &show).await;
         state.publish_show_changed_in_library(show.id, library_id);
         taken_folders.insert(item.folder_name.clone());
         adopted.push(AdoptedShow {

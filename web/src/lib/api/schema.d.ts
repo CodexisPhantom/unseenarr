@@ -2036,6 +2036,63 @@ export interface paths {
         patch: operations["set_episode_monitored"];
         trace?: never;
     };
+    "/api/v1/shows/{id}/files/{fid}/subtitles/download": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Downloads one candidate of a manual search for an episode file and
+         *     records it, as for a movie file.
+         */
+        post: operations["download_episode_subtitle"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/shows/{id}/files/{fid}/subtitles/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Searches the provider for the candidates of one episode file, every one
+         *     of them with its score, best first.
+         */
+        get: operations["search_episode_subtitles"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/shows/{id}/language-profile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Sets or clears the language profile of a show. */
+        put: operations["set_show_language_profile"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/shows/{id}/profiles": {
         parameters: {
             query?: never;
@@ -2120,6 +2177,67 @@ export interface paths {
         put?: never;
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/shows/{id}/subtitles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The show's language profile and the subtitle files of all its episode
+         *     files.
+         */
+        get: operations["list_show_subtitles"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/shows/{id}/subtitles/scan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Looks for subtitle files next to the episode files of a show, and
+         *     records them. A subtitle whose file is gone is forgotten; one that came
+         *     from a provider is left alone. Nothing on disk changes.
+         */
+        post: operations["scan_show_subtitles"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/shows/{id}/subtitles/{sid}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Deletes a subtitle of an episode file: the file is discarded as a
+         *     deleted episode file is, and the row goes with it.
+         */
+        delete: operations["delete_episode_subtitle"];
         options?: never;
         head?: never;
         patch?: never;
@@ -2524,13 +2642,24 @@ export interface components {
             id: number;
             /** Format: int32 */
             indexerId?: number | null;
+            /**
+             * Format: int32
+             * @description Set for a movie row, null for a show row.
+             */
+            movieId?: number | null;
+            movieTitle?: string | null;
             /** Format: int32 */
-            movieId: number;
-            movieTitle: string;
-            /** Format: int32 */
-            movieYear: number;
+            movieYear?: number | null;
             reason: string;
             releaseTitle: string;
+            /**
+             * Format: int32
+             * @description Set for a show row, null for a movie row.
+             */
+            showId?: number | null;
+            showTitle?: string | null;
+            /** Format: int32 */
+            showYear?: number | null;
         };
         BrowserFolder: {
             name: string;
@@ -2824,6 +2953,11 @@ export interface components {
             createdAt: string;
             /** @description The event payload as written (release title, import path, message). */
             data: Record<string, never>;
+            /**
+             * Format: int32
+             * @description Set for an episode event: the episode the row names.
+             */
+            episodeId?: number | null;
             /** @description `grabbed`, `imported`, `failed` or `blocklisted`. */
             event: string;
             /** Format: int32 */
@@ -2835,10 +2969,12 @@ export interface components {
             movieYear?: number | null;
             /**
              * Format: int32
-             * @description Set for a show event when the payload recorded it.
+             * @description Set for a show event.
              */
             showId?: number | null;
             showTitle?: string | null;
+            /** Format: int32 */
+            showYear?: number | null;
         };
         HistoryPage: {
             items: components["schemas"]["HistoryItem"][];
@@ -4287,6 +4423,13 @@ export interface components {
             /** @description Folders that were not adopted. The others are adopted anyway. */
             failed: components["schemas"]["AdoptFailure"][];
         };
+        ShowLanguageProfile: {
+            /**
+             * Format: int32
+             * @description `null` clears the profile: no subtitles are wanted.
+             */
+            languageProfileId?: number | null;
+        };
         ShowLookup: {
             /** @description `YYYY-MM-DD`. */
             firstAirDate?: string | null;
@@ -4375,6 +4518,14 @@ export interface components {
         };
         /** @enum {string} */
         ShowScanStatus: "matched" | "unmatched" | "duplicate" | "noVideo";
+        ShowSubtitles: {
+            /**
+             * Format: int32
+             * @description The show's language profile. Absent: no subtitles are wanted.
+             */
+            languageProfileId?: number | null;
+            subtitles: components["schemas"]["Subtitle"][];
+        };
         /** @description The order the sources are listed and run in, first to last. */
         SourceOrder: {
             /** @description Every source id, once. */
@@ -4388,22 +4539,27 @@ export interface components {
             name: string;
             value: Record<string, never>;
         };
-        /** @description A subtitle file of a movie file. */
+        /**
+         * @description A subtitle file of a movie file or an episode file. Exactly one of
+         *     the two file ids is set.
+         */
         Subtitle: {
             addedAt: string;
+            /** Format: int32 */
+            episodeFileId?: number | null;
             /** Format: int32 */
             id: number;
             kind: string;
             /** @description `en`, `pt-BR`, or `und` when the file name has no language. */
             language: string;
             /** Format: int32 */
-            movieFileId: number;
+            movieFileId?: number | null;
             /**
              * @description `opensubtitles` for a downloaded subtitle. Absent for a file that was
              *     found next to the video.
              */
             provider?: string | null;
-            /** @description Relative to the movie's folder. */
+            /** @description Relative to the folder of the video file. */
             relativePath: string;
             /** Format: int32 */
             score?: number | null;
@@ -6104,6 +6260,10 @@ export interface operations {
             query?: {
                 /** @description Only rows of this movie. */
                 movieId?: number;
+                /** @description Only rows of this show. */
+                showId?: number;
+                /** @description Only rows of this episode. */
+                episodeId?: number;
                 /** @description For example `grabbed`, `imported`, `failed`, `blocklisted`. */
                 event?: string;
                 /** @description Starts at 1. */
@@ -9178,7 +9338,7 @@ export interface operations {
             query?: {
                 /** @description Also delete the item and its files from the download client (default true). */
                 removeFromClient?: boolean;
-                /** @description Add the release to the movie's blocklist so it is not grabbed again (default false). */
+                /** @description Add the release to the blocklist of its movie or show so it is not grabbed again (default false). */
                 blocklist?: boolean;
             };
             header?: never;
@@ -11439,6 +11599,217 @@ export interface operations {
             };
         };
     };
+    download_episode_subtitle: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Show id */
+                id: number;
+                /** @description Episode file id */
+                fid: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DownloadSubtitle"];
+            };
+        };
+        responses: {
+            /** @description The downloaded subtitle */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Subtitle"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such show or file */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The file already has this subtitle, or the subtitle provider is not configured */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed, or the candidate is not for this language and kind */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The subtitle download quota is used up until the reset time in the detail */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The subtitle provider failed */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    search_episode_subtitles: {
+        parameters: {
+            query?: {
+                /** @description A language code such as `en` or `pt-BR`. */
+                language?: string;
+                kind?: components["schemas"]["SubtitleKind"];
+            };
+            header?: never;
+            path: {
+                /** @description Show id */
+                id: number;
+                /** @description Episode file id */
+                fid: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The candidates, best score first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubtitleCandidate"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such show or file */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The subtitle provider is not configured */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The subtitle provider failed */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    set_show_language_profile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Show id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ShowLanguageProfile"];
+            };
+        };
+        responses: {
+            /** @description The show's subtitles after the change */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ShowSubtitles"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such show */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such language profile */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     add_show_profile: {
         parameters: {
             query?: never;
@@ -11689,6 +12060,129 @@ export interface operations {
             };
             /** @description Invalid profileId */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_show_subtitles: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Show id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The subtitles */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ShowSubtitles"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such show */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    scan_show_subtitles: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Show id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The subtitles after the scan */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ShowSubtitles"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such show */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_episode_subtitle: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Show id */
+                id: number;
+                /** @description Subtitle id */
+                sid: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such show or subtitle */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -43,6 +43,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0032ShowProfilesAndMediaKind),
             Box::new(M0033ProfileProtocolPreference),
             Box::new(M0034MovieGenres),
+            Box::new(M0035ShowTargets),
         ]
     }
 }
@@ -1909,6 +1910,114 @@ impl MigrationTrait for M0034MovieGenres {
             .get_connection()
             .execute_unprepared(M0034_UP)
             .await?;
+        Ok(())
+    }
+}
+
+struct M0035ShowTargets;
+
+impl MigrationName for M0035ShowTargets {
+    fn name(&self) -> &str {
+        "m0035_show_targets"
+    }
+}
+
+/// Blocklist, history and subtitles target shows and episodes as well as
+/// movies (issue #360, docs/04-database.md). `blocklist` and `subtitles` are
+/// rebuilt so exactly one target column is set: SQLite cannot drop a
+/// `NOT NULL` or add a `CHECK` to an existing table. Existing movie rows
+/// keep their meaning (the new columns are null). The uniqueness rules sit
+/// on partial unique indexes, because a plain unique index over a nullable
+/// target column would let every null-target row pass. `history` gains its
+/// show and episode columns, and `shows` its language profile.
+const M0035_UP: &str = r#"
+PRAGMA foreign_keys = OFF;
+BEGIN;
+
+CREATE TABLE blocklist_new (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    movie_id integer REFERENCES movies (id) ON DELETE CASCADE,
+    show_id integer REFERENCES shows (id) ON DELETE CASCADE,
+    release_title text NOT NULL,
+    release_title_normalized text NOT NULL,
+    indexer_id integer REFERENCES indexers (id) ON DELETE SET NULL,
+    reason text NOT NULL,
+    created_at text NOT NULL,
+    CHECK ((movie_id IS NOT NULL AND show_id IS NULL)
+        OR (movie_id IS NULL AND show_id IS NOT NULL))
+);
+INSERT INTO blocklist_new (id, movie_id, show_id, release_title, release_title_normalized, indexer_id, reason, created_at)
+SELECT id, movie_id, NULL, release_title, release_title_normalized, indexer_id, reason, created_at
+FROM blocklist;
+DROP TABLE blocklist;
+ALTER TABLE blocklist_new RENAME TO blocklist;
+CREATE INDEX blocklist_movie_id_idx ON blocklist (movie_id);
+CREATE INDEX blocklist_show_id_idx ON blocklist (show_id);
+CREATE UNIQUE INDEX blocklist_movie_id_release_title_normalized_uniq
+    ON blocklist (movie_id, release_title_normalized) WHERE movie_id IS NOT NULL;
+CREATE UNIQUE INDEX blocklist_show_id_release_title_normalized_uniq
+    ON blocklist (show_id, release_title_normalized) WHERE show_id IS NOT NULL;
+
+CREATE TABLE subtitles_new (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    movie_file_id integer REFERENCES movie_files (id) ON DELETE CASCADE,
+    episode_file_id integer REFERENCES episode_files (id) ON DELETE CASCADE,
+    language text NOT NULL,
+    kind text NOT NULL CHECK (kind IN ('normal', 'hi', 'forced')),
+    relative_path text NOT NULL,
+    provider text,
+    provider_id text,
+    score integer,
+    added_at text NOT NULL,
+    CHECK ((movie_file_id IS NOT NULL AND episode_file_id IS NULL)
+        OR (movie_file_id IS NULL AND episode_file_id IS NOT NULL))
+);
+INSERT INTO subtitles_new (id, movie_file_id, episode_file_id, language, kind, relative_path, provider, provider_id, score, added_at)
+SELECT id, movie_file_id, NULL, language, kind, relative_path, provider, provider_id, score, added_at
+FROM subtitles;
+DROP TABLE subtitles;
+ALTER TABLE subtitles_new RENAME TO subtitles;
+CREATE INDEX subtitles_movie_file_id_idx ON subtitles (movie_file_id);
+CREATE INDEX subtitles_episode_file_id_idx ON subtitles (episode_file_id);
+CREATE UNIQUE INDEX subtitles_movie_file_language_kind_uniq
+    ON subtitles (movie_file_id, language, kind) WHERE movie_file_id IS NOT NULL;
+CREATE UNIQUE INDEX subtitles_episode_file_language_kind_uniq
+    ON subtitles (episode_file_id, language, kind) WHERE episode_file_id IS NOT NULL;
+
+ALTER TABLE history ADD COLUMN show_id integer REFERENCES shows (id) ON DELETE SET NULL;
+ALTER TABLE history ADD COLUMN episode_id integer REFERENCES episodes (id) ON DELETE SET NULL;
+CREATE INDEX history_show_id_created_at_idx ON history (show_id, created_at);
+CREATE INDEX history_episode_id_idx ON history (episode_id);
+
+ALTER TABLE shows ADD COLUMN language_profile_id integer
+    REFERENCES language_profiles (id) ON DELETE RESTRICT;
+CREATE INDEX shows_language_profile_id_idx ON shows (language_profile_id);
+
+COMMIT;
+PRAGMA foreign_keys = ON;
+"#;
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0035ShowTargets {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let db = manager.get_connection();
+        if let Err(error) = db.execute_unprepared(M0035_UP).await {
+            let _ = db.execute_unprepared("ROLLBACK").await;
+            let _ = db.execute_unprepared("PRAGMA foreign_keys = ON").await;
+            return Err(error);
+        }
+        let violations = db
+            .query_all_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "PRAGMA foreign_key_check",
+            ))
+            .await?;
+        if !violations.is_empty() {
+            return Err(DbErr::Migration(format!(
+                "m0035_show_targets left {} foreign key violations",
+                violations.len()
+            )));
+        }
         Ok(())
     }
 }

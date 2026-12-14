@@ -356,6 +356,97 @@ async fn an_episode_search_scores_the_release_and_the_grab_links_the_episode() {
 }
 
 #[tokio::test]
+async fn a_blocklisted_show_release_is_rejected_until_its_entry_is_deleted() {
+    let torznab = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &torznab,
+        feed(
+            "Example.Show.S01E02.1080p.WEBDL.x264-GRP",
+            "guid-ep2",
+            5_000_000_000,
+        ),
+        2,
+    )
+    .await;
+
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_show(&app.state, "/shows").await;
+    add_indexer(&app.state, &torznab).await;
+    let episode_id = episode_ids[1];
+
+    // The same release fails once and lands on the show's blocklist.
+    let download = db::downloads::create_for_show(
+        &app.state.db,
+        db::downloads::NewShowDownload {
+            show_id,
+            show_profile_id: None,
+            episode_ids: vec![episode_id],
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: HASH.into(),
+            release_title: "Example.Show.S01E02.1080p.WEBDL.x264-GRP".into(),
+            quality_id: 3,
+            custom_format_score: 0,
+            size: 5_000_000_000,
+            state: "downloading".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::downloads::fail_and_blocklist(
+        &app.state.db,
+        download.id,
+        Some("stalled".into()),
+        "stalled",
+    )
+    .await
+    .unwrap()
+    .expect("downloading -> failed moves");
+    let blocked = db::downloads::list_blocklist_for_show(&app.state.db, show_id)
+        .await
+        .unwrap();
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0].show_id, Some(show_id));
+    assert_eq!(blocked[0].movie_id, None);
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/episodes/{episode_id}/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let releases = reply["releases"].as_array().expect("releases");
+    assert_eq!(releases.len(), 1, "{reply}");
+    assert_eq!(releases[0]["accepted"], false, "{reply}");
+    let codes: Vec<_> = releases[0]["rejections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(codes, ["blocklisted"], "{reply}");
+
+    // Deleting the blocklist entry makes the release grabbable again.
+    assert!(
+        db::downloads::delete_blocklist(&app.state.db, blocked[0].id)
+            .await
+            .unwrap()
+    );
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/episodes/{episode_id}/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let releases = reply["releases"].as_array().expect("releases");
+    assert_eq!(releases[0]["accepted"], true, "{reply}");
+}
+
+#[tokio::test]
 async fn a_season_search_grabs_a_pack_covering_every_episode() {
     let torznab = MockServer::start().await;
     mount_torznab_tvsearch(
@@ -598,6 +689,12 @@ async fn a_season_pack_fixture_imports_every_episode_with_the_sonarr_names() {
         )
         .unwrap();
     }
+    // A sidecar subtitle for episode 2 travels with its video.
+    std::fs::write(
+        pack.join("Example.Show.S01E02.1080p.WEBDL.x264-GRP.en.srt"),
+        "english",
+    )
+    .unwrap();
     // A file for an episode the download does not list, and a sample: both
     // are skipped, not imported.
     std::fs::write(
@@ -654,6 +751,17 @@ async fn a_season_pack_fixture_imports_every_episode_with_the_sonarr_names() {
             .join("Example Show - S01E04 - Episode 4 WEBDL-1080p.mkv")
             .exists()
     );
+    // The sidecar was placed next to episode 2 and recorded on its file.
+    let sidecar = season_dir.join("Example Show - S01E02 - Episode 2 WEBDL-1080p.en.srt");
+    assert_eq!(std::fs::read(&sidecar).unwrap(), b"english");
+    let recorded = db::subtitles::of_show(&state.db, show_id).await.unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].language, "en");
+    assert_eq!(
+        recorded[0].relative_path,
+        "Season 1/Example Show - S01E02 - Episode 2 WEBDL-1080p.en.srt"
+    );
+    assert_eq!(recorded[0].movie_file_id, None);
 
     let files = db::shows::files_of(&state.db, show_id).await.unwrap();
     assert_eq!(files.len(), 3, "every pack episode is recorded once");

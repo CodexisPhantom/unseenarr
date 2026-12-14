@@ -5,10 +5,13 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i32,
-    pub movie_file_id: i32,
+    /// Exactly one of `movie_file_id` and `episode_file_id` is set
+    /// (migration m0035).
+    pub movie_file_id: Option<i32>,
+    pub episode_file_id: Option<i32>,
     pub language: String,
     pub kind: String,
-    /// Relative to the movie folder, with `/` between the parts.
+    /// Relative to the folder of the video file, with `/` between the parts.
     pub relative_path: String,
     /// `None` for a file that was imported or added by the user.
     pub provider: Option<String>,

@@ -666,6 +666,25 @@ pub fn routes() -> ApiRouter {
                 subtitles::delete_movie_subtitle
             ),
         )
+        .require(
+            Permission::LibraryRead,
+            routes!(subtitles::list_show_subtitles),
+        )
+        .require(
+            Permission::SubtitlesManage,
+            routes!(
+                subtitles::set_show_language_profile,
+                subtitles::scan_show_subtitles,
+                subtitles::search_episode_subtitles,
+                subtitles::delete_episode_subtitle
+            ),
+        )
+        // A second POST in the group above would fold two POST handlers
+        // into one method router, which axum refuses.
+        .require(
+            Permission::SubtitlesManage,
+            routes!(subtitles::download_episode_subtitle),
+        )
         .require(Permission::LibraryRead, routes!(subtitles::get_settings))
         .require(
             Permission::SubtitlesManage,

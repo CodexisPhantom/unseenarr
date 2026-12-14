@@ -298,7 +298,23 @@ fn kind_filters(kinds: &[SubtitleKind]) -> (Option<&'static str>, Option<&'stati
 
 /// The search parameters, sorted by name as the provider asks for its cache.
 fn search_params(query: &SubtitleQuery) -> Vec<(&'static str, String)> {
-    let mut params = vec![("type", "movie".to_owned())];
+    let episode = match (query.season_number, query.episode_number) {
+        (Some(season), Some(episode)) => Some((season, episode)),
+        _ => None,
+    };
+    let mut params = vec![(
+        "type",
+        if episode.is_some() {
+            "episode"
+        } else {
+            "movie"
+        }
+        .to_owned(),
+    )];
+    if let Some((season, episode)) = episode {
+        params.push(("season_number", season.to_string()));
+        params.push(("episode_number", episode.to_string()));
+    }
     // An id is exact; the title is the fallback. Two ids would have to agree.
     let imdb_id = query.imdb_id.as_deref().and_then(|id| {
         id.trim()
@@ -608,6 +624,8 @@ mod tests {
             imdb_id: Some("tt0133093".into()),
             title: "The Matrix".into(),
             year: Some(1999),
+            season_number: None,
+            episode_number: None,
             languages: vec!["fr".into(), "en".into()],
             kinds: vec![],
             hash: Some("8E245D9679D31E12".into()),
@@ -652,6 +670,26 @@ mod tests {
         assert!(!candidates[1].hash_match);
         assert_eq!(candidates[2].kind, SubtitleKind::Forced);
         assert!(candidates[2].machine_translated, "AI translated");
+    }
+
+    #[tokio::test]
+    async fn an_episode_search_asks_for_type_episode_with_the_numbers() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/subtitles"))
+            .and(query_param("type", "episode"))
+            .and(query_param("season_number", "1"))
+            .and(query_param("episode_number", "2"))
+            .and(query_param("tmdb_id", "603"))
+            .respond_with(json(SEARCH))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut episode = query();
+        episode.season_number = Some(1);
+        episode.episode_number = Some(2);
+        let candidates = client(&server).search(&episode).await.unwrap();
+        assert_eq!(candidates.len(), 3);
     }
 
     #[tokio::test]

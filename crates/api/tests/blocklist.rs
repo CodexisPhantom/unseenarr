@@ -5,8 +5,8 @@ use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
-use better_auth::seaorm::sea_orm::EntityTrait;
-use db::entities::quality_profiles;
+use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
+use db::entities::{episodes, quality_profiles, seasons, shows};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -362,6 +362,110 @@ async fn failed_release_is_rejected_until_its_blocklist_entry_is_deleted() {
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_failed_show_release_is_listed_and_deleted_as_a_show_row() {
+    let app = App::new().await;
+    let show = shows::ActiveModel {
+        tvdb_id: Set(Some(78804)),
+        metadata_provider: Set("tvdb".into()),
+        title: Set("Example Show".into()),
+        sort_title: Set("example show".into()),
+        year: Set(2026),
+        status: Set("continuing".into()),
+        series_type: Set("standard".into()),
+        root_folder_id: Set(app.root_id),
+        folder_name: Set("Example Show".into()),
+        monitored: Set(true),
+        monitor_new_items: Set("all".into()),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    seasons::ActiveModel {
+        show_id: Set(show.id),
+        season_number: Set(1),
+        monitored: Set(true),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    let episode = episodes::ActiveModel {
+        show_id: Set(show.id),
+        season_number: Set(1),
+        episode_number: Set(1),
+        title: Set("Episode 1".into()),
+        monitored: Set(true),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    let download = db::downloads::create_for_show(
+        &app.state.db,
+        db::downloads::NewShowDownload {
+            show_id: show.id,
+            show_profile_id: None,
+            episode_ids: vec![episode.id],
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "show-hash".into(),
+            release_title: "Example.Show.S01E01.1080p.WEBDL".into(),
+            quality_id: 3,
+            custom_format_score: 0,
+            size: 1_000_000_000,
+            state: "downloading".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::downloads::fail_and_blocklist(
+        &app.state.db,
+        download.id,
+        Some("stalled".into()),
+        "stalled",
+    )
+    .await
+    .unwrap()
+    .expect("downloading -> failed moves");
+
+    let (status, list) = app.owner(Method::GET, "/api/v1/blocklist", None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let entries = list.as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{list}");
+    assert_eq!(entries[0]["showId"], show.id);
+    assert_eq!(entries[0]["showTitle"], "Example Show");
+    assert_eq!(entries[0]["showYear"], 2026);
+    assert!(entries[0]["movieId"].is_null(), "{list}");
+    assert!(entries[0]["movieTitle"].is_null(), "{list}");
+    assert_eq!(
+        entries[0]["releaseTitle"],
+        "Example.Show.S01E01.1080p.WEBDL"
+    );
+    let blocklist_id = entries[0]["id"].as_i64().unwrap();
+
+    let (status, _) = app
+        .owner(
+            Method::DELETE,
+            &format!("/api/v1/blocklist/{blocklist_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // The row is gone from the db query the grab recheck reads.
+    assert!(
+        db::downloads::blocklisted_titles_for_show(&app.state.db, show.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]

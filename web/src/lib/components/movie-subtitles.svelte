@@ -127,8 +127,8 @@
 	}));
 
 	const rows = $derived(sortSubtitles(subtitles.data?.subtitles ?? [], files.map((file) => file.id)));
-	const fileName = (fileId: number) =>
-		files.find((file) => file.id === fileId)?.relativePath ?? `File ${fileId}`;
+	const fileName = (fileId: number | null | undefined) =>
+		files.find((file) => file.id === fileId)?.relativePath ?? `File ${fileId ?? '?'}`;
 </script>
 
 <h2 class="mt-8 text-lg font-semibold">Subtitles</h2>

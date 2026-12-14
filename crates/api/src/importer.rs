@@ -686,6 +686,15 @@ async fn attempt_tv(
                 skipped = outcome.skipped.len(),
                 "show download imported"
             );
+            // As for a movie import, fetch the wanted episode subtitles
+            // without holding up the import loop.
+            let state = state.clone();
+            let show_id = outcome.show_id;
+            tokio::spawn(async move {
+                if let Err(error) = crate::subtitles::fetch_show(&state, show_id).await {
+                    tracing::warn!(show = show_id, %error, "subtitle fetch after show import");
+                }
+            });
             true
         }
         Err(error) => {
@@ -723,11 +732,26 @@ async fn fail(
                 "releaseTitle": after.release_title,
                 "message": message,
             });
+            let episode_id = match after.show_id {
+                Some(_) => db::shows::episodes_of_download(&state.db, download_id)
+                    .await
+                    .ok()
+                    .and_then(|episodes| episodes.first().map(|episode| episode.id)),
+                None => None,
+            };
             let recorded = match after.movie_id {
                 Some(movie_id) => {
                     db::history::record_failed(&state.db, movie_id, history.to_string()).await
                 }
-                None => db::history::record_failed_show(&state.db, history.to_string()).await,
+                None => {
+                    db::history::record_failed_show(
+                        &state.db,
+                        after.show_id,
+                        episode_id,
+                        history.to_string(),
+                    )
+                    .await
+                }
             };
             if let Err(error) = recorded {
                 tracing::warn!(
@@ -1116,6 +1140,14 @@ pub(crate) async fn import_with(
                 })?
         }
     };
+    record_placed_sidecars(
+        context.db,
+        db::subtitles::Target::MovieFile(file_id),
+        &relative,
+        &placed_sidecars,
+        "",
+    )
+    .await;
     let old = files
         .iter()
         .find(|file| file.movie_profile_id == Some(profile_id) && file.id != file_id)
@@ -1605,6 +1637,15 @@ pub(crate) async fn import_tv_with(
             }
         };
 
+        record_placed_sidecars(
+            context.db,
+            db::subtitles::Target::EpisodeFile(file.id),
+            &file_name,
+            &placed_sidecars,
+            &season_folder,
+        )
+        .await;
+
         // Upgrade: detach each covered episode from its previous file, and
         // remove a file that covers nothing any more.
         let mut deleted_files = Vec::new();
@@ -1655,7 +1696,13 @@ pub(crate) async fn import_tv_with(
                 .map(|name| name.to_string_lossy())
                 .collect::<Vec<_>>(),
         });
-        if let Err(error) = db::history::record_imported_show(context.db, history.to_string()).await
+        if let Err(error) = db::history::record_imported_show(
+            context.db,
+            Some(show_id),
+            ids.first().copied(),
+            history.to_string(),
+        )
+        .await
         {
             tracing::warn!(%error, file = file.id, "could not record the episode import");
         }
@@ -1674,7 +1721,9 @@ pub(crate) async fn import_tv_with(
             "clientDownloadId": download.client_download_id,
             "skipped": skipped,
         });
-        if let Err(error) = db::history::record_imported_show(context.db, history.to_string()).await
+        if let Err(error) =
+            db::history::record_imported_show(context.db, Some(show_id), None, history.to_string())
+                .await
         {
             tracing::warn!(%error, download = download.id, "could not record skipped episode files");
         }
@@ -1814,6 +1863,45 @@ fn sidecars(
         }
     }
     Ok(found)
+}
+
+/// Records the subtitle rows of the sidecars an import just placed next to
+/// a video (docs/09-filesystem.md, "Sidecar subtitles"). Names are read
+/// with the same rule a scan uses, so a file without a language suffix is
+/// recorded as `und` and a language or kind alias is stored normalized.
+/// A recording failure never fails the import: the sidecar files are in
+/// place and the next scan records them.
+async fn record_placed_sidecars(
+    db: &DatabaseConnection,
+    target: db::subtitles::Target,
+    video_name: &str,
+    placed: &[PathBuf],
+    folder_prefix: &str,
+) {
+    let found: Vec<db::subtitles::Found> = placed
+        .iter()
+        .filter_map(|path| path.file_name())
+        .filter_map(|name| name.to_str())
+        .filter_map(|name| {
+            unseenarr_core::subtitle::parse_sidecar(video_name, name).map(|sidecar| {
+                db::subtitles::Found {
+                    language: sidecar.language,
+                    kind: sidecar.kind,
+                    relative_path: if folder_prefix.is_empty() {
+                        name.to_owned()
+                    } else {
+                        format!("{folder_prefix}/{name}")
+                    },
+                }
+            })
+        })
+        .collect();
+    if found.is_empty() {
+        return;
+    }
+    if let Err(error) = db::subtitles::record_external(db, target, &found).await {
+        tracing::warn!(%error, file = target.file_id(), "could not record the imported subtitle sidecars");
+    }
 }
 
 /// Places the sidecar files of the source video next to the target video.
@@ -2824,6 +2912,18 @@ mod tests {
         );
         let files = db::movies::files_of(&db, movie_id).await.unwrap();
         assert_eq!(files.len(), 1);
+        // The placed sidecar is recorded as a subtitle of the new file;
+        // the .nfo next to the source is not a subtitle and stays unrecorded.
+        let recorded = db::subtitles::of_movie(&db, movie_id).await.unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].movie_file_id, Some(files[0].id));
+        assert_eq!(recorded[0].language, "en");
+        assert_eq!(recorded[0].kind, "normal");
+        assert_eq!(
+            recorded[0].relative_path,
+            "The Matrix (1999) Bluray-1080p.en.srt"
+        );
+        assert_eq!(recorded[0].provider, None);
     }
 
     #[tokio::test]

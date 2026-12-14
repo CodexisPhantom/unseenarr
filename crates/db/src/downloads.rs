@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait,
-    QueryFilter, QueryOrder, Set, TransactionTrait, sea_query::OnConflict,
+    QueryFilter, QueryOrder, Set, SqlErr, TransactionTrait,
 };
 
 use crate::entities::{blocklist, download_clients, download_episodes, downloads, movies, shows};
@@ -381,21 +381,29 @@ pub async fn set_movie(
     Ok(Some(active.update(db).await?))
 }
 
-/// Adds a release to the movie's blocklist unless it is already listed. The
-/// key is (`movie_id`, normalized `release_title`, docs/06-state-machines.md,
-/// "Blocklist"), so a case or separator variant of a listed release stays one
-/// entry; `release_title` keeps the first seen original for display. A unique
-/// index on the key makes the insert conflict-safe, so concurrent failures
-/// cannot create duplicate rows.
+/// Adds a release to the blocklist of one movie or show unless it is already
+/// listed. The key is (target id, normalized `release_title`,
+/// docs/06-state-machines.md, "Blocklist"), so a case or separator variant of
+/// a listed release stays one entry; `release_title` keeps the first seen
+/// original for display. A partial unique index on the key per target makes
+/// the insert conflict-safe, so concurrent failures cannot create duplicate
+/// rows. Exactly one target must be set, as the table check requires.
 async fn blocklist_release(
     txn: &DatabaseTransaction,
-    movie_id: i32,
+    movie_id: Option<i32>,
+    show_id: Option<i32>,
     release_title: &str,
     indexer_id: Option<i32>,
     reason: &str,
 ) -> Result<(), DbErr> {
-    let insert = blocklist::Entity::insert(blocklist::ActiveModel {
+    if movie_id.is_some() == show_id.is_some() {
+        return Err(DbErr::Custom(
+            "a blocklist row needs exactly one of a movie or a show".into(),
+        ));
+    }
+    let insert = blocklist::ActiveModel {
         movie_id: Set(movie_id),
+        show_id: Set(show_id),
         release_title: Set(release_title.to_owned()),
         release_title_normalized: Set(unseenarr_core::scoring::normalize_release_title(
             release_title,
@@ -404,21 +412,22 @@ async fn blocklist_release(
         reason: Set(reason.to_owned()),
         created_at: Set(crate::now()),
         ..Default::default()
-    })
-    .on_conflict(
-        OnConflict::columns([
-            blocklist::Column::MovieId,
-            blocklist::Column::ReleaseTitleNormalized,
-        ])
-        .do_nothing()
-        .to_owned(),
-    )
-    .exec(txn)
+    }
+    .insert(txn)
     .await;
     match insert {
-        Ok(_) | Err(DbErr::RecordNotInserted) => Ok(()),
+        Ok(_) => Ok(()),
+        Err(DbErr::RecordNotInserted) => Ok(()),
+        Err(error) if matches!(error.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) => {
+            Ok(())
+        }
         Err(error) => Err(error),
     }
+}
+
+/// The blocklist target of a download: its movie, or its show.
+fn blocklist_target(download: &downloads::Model) -> (Option<i32>, Option<i32>) {
+    (download.movie_id, download.show_id)
 }
 
 /// Marks a download as `removed` and, only when `add_to_blocklist` is set,
@@ -443,11 +452,12 @@ pub async fn mark_removed(
     active.state = Set("removed".to_owned());
     active.update(&txn).await?;
 
-    // TODO(#91): blocklist TV releases once `blocklist` can target a show.
-    if add_to_blocklist && let Some(movie_id) = existing.movie_id {
+    if add_to_blocklist {
+        let (movie_id, show_id) = blocklist_target(&existing);
         blocklist_release(
             &txn,
             movie_id,
+            show_id,
             &existing.release_title,
             existing.indexer_id,
             reason,
@@ -497,17 +507,16 @@ pub async fn fail_and_blocklist(
     active.error = Set(error);
     let after = active.update(&txn).await?;
 
-    // TODO(#91): blocklist TV releases once `blocklist` can target a show.
-    if let Some(movie_id) = existing.movie_id {
-        blocklist_release(
-            &txn,
-            movie_id,
-            &existing.release_title,
-            existing.indexer_id,
-            reason,
-        )
-        .await?;
-    }
+    let (movie_id, show_id) = blocklist_target(&existing);
+    blocklist_release(
+        &txn,
+        movie_id,
+        show_id,
+        &existing.release_title,
+        existing.indexer_id,
+        reason,
+    )
+    .await?;
 
     txn.commit().await?;
     Ok(Some((existing, after)))
@@ -614,11 +623,40 @@ pub async fn list_blocklist_for_movie(
         .await
 }
 
-/// A blocklist row with the movie it belongs to.
+/// Lists blocklist rows for a show, newest first. The blocklist is per show:
+/// a blocked release title is skipped for that show, whatever episodes the
+/// release covers (docs/04-database.md).
+pub async fn list_blocklist_for_show(
+    db: &DatabaseConnection,
+    show_id: i32,
+) -> Result<Vec<blocklist::Model>, DbErr> {
+    blocklist::Entity::find()
+        .filter(blocklist::Column::ShowId.eq(show_id))
+        .order_by_desc(blocklist::Column::Id)
+        .all(db)
+        .await
+}
+
+/// The release titles on a show's blocklist, for scoring. Scoring
+/// normalizes them, as for a movie's blocklist.
+pub async fn blocklisted_titles_for_show(
+    db: &DatabaseConnection,
+    show_id: i32,
+) -> Result<Vec<String>, DbErr> {
+    Ok(list_blocklist_for_show(db, show_id)
+        .await?
+        .into_iter()
+        .map(|row| row.release_title)
+        .collect())
+}
+
+/// A blocklist row with the movie or show it belongs to. Exactly one of the
+/// two is set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlocklistedRelease {
     pub entry: blocklist::Model,
-    pub movie: movies::Model,
+    pub movie: Option<movies::Model>,
+    pub show: Option<shows::Model>,
 }
 
 /// Lists every blocklist row, newest first.
@@ -629,27 +667,47 @@ pub async fn list_blocklist(db: &DatabaseConnection) -> Result<Vec<blocklist::Mo
         .await
 }
 
-/// Lists every blocklist row with its movie, newest first.
-pub async fn list_blocklist_with_movie(
+/// Lists every blocklist row with its movie or show, newest first.
+pub async fn list_blocklist_with_target(
     db: &DatabaseConnection,
 ) -> Result<Vec<BlocklistedRelease>, DbErr> {
     let rows = list_blocklist(db).await?;
     if rows.is_empty() {
         return Ok(Vec::new());
     }
-    let movie_ids: Vec<i32> = rows.iter().map(|row| row.movie_id).collect();
-    let movie_map: HashMap<i32, movies::Model> = movies::Entity::find()
-        .filter(movies::Column::Id.is_in(movie_ids))
-        .all(db)
-        .await?
-        .into_iter()
-        .map(|movie| (movie.id, movie))
-        .collect();
+    let movie_ids: Vec<i32> = rows.iter().filter_map(|row| row.movie_id).collect();
+    let movie_map: HashMap<i32, movies::Model> = if movie_ids.is_empty() {
+        HashMap::new()
+    } else {
+        movies::Entity::find()
+            .filter(movies::Column::Id.is_in(movie_ids))
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|movie| (movie.id, movie))
+            .collect()
+    };
+    let show_ids: Vec<i32> = rows.iter().filter_map(|row| row.show_id).collect();
+    let show_map: HashMap<i32, shows::Model> = if show_ids.is_empty() {
+        HashMap::new()
+    } else {
+        shows::Entity::find()
+            .filter(shows::Column::Id.is_in(show_ids))
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|show| (show.id, show))
+            .collect()
+    };
     Ok(rows
         .into_iter()
         .filter_map(|entry| {
-            let movie = movie_map.get(&entry.movie_id)?.clone();
-            Some(BlocklistedRelease { entry, movie })
+            let movie = entry.movie_id.and_then(|id| movie_map.get(&id).cloned());
+            let show = entry.show_id.and_then(|id| show_map.get(&id).cloned());
+            if movie.is_none() && show.is_none() {
+                return None;
+            }
+            Some(BlocklistedRelease { entry, movie, show })
         })
         .collect())
 }
@@ -849,7 +907,8 @@ mod tests {
 
         let listed = list_blocklist(&db).await.unwrap();
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].movie_id, movie_id);
+        assert_eq!(listed[0].movie_id, Some(movie_id));
+        assert_eq!(listed[0].show_id, None);
         assert_eq!(listed[0].release_title, "The.Matrix.1999.1080p.BluRay");
 
         assert!(delete_blocklist(&db, listed[0].id).await.unwrap());
@@ -870,9 +929,16 @@ mod tests {
             "the matrix 1999 1080p bluray",
         ] {
             let txn = db.begin().await.unwrap();
-            blocklist_release(&txn, movie_id, title, None, "Removed from queue")
-                .await
-                .unwrap();
+            blocklist_release(
+                &txn,
+                Some(movie_id),
+                None,
+                title,
+                None,
+                "Removed from queue",
+            )
+            .await
+            .unwrap();
             txn.commit().await.unwrap();
         }
 
@@ -890,7 +956,8 @@ mod tests {
         let (db, _dir) = temp_db().await;
         let movie_id = seed_movie(&db).await;
         let new_row = |release_title: &str| blocklist::ActiveModel {
-            movie_id: Set(movie_id),
+            movie_id: Set(Some(movie_id)),
+            show_id: Set(None),
             release_title: Set(release_title.to_owned()),
             release_title_normalized: Set(unseenarr_core::scoring::normalize_release_title(
                 release_title,
@@ -915,6 +982,165 @@ mod tests {
 
         let listed = list_blocklist_for_movie(&db, movie_id).await.unwrap();
         assert_eq!(listed.len(), 1);
+    }
+
+    async fn seed_show(db: &DatabaseConnection) -> (i32, Vec<i32>) {
+        use crate::entities::{episodes, seasons, shows};
+        let folder = root_folders::ActiveModel {
+            path: Set("/shows".into()),
+            created_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let show = shows::ActiveModel {
+            tvdb_id: Set(Some(78804)),
+            tmdb_id: Set(None),
+            metadata_provider: Set("tvdb".into()),
+            title: Set("Example Show".into()),
+            sort_title: Set("example show".into()),
+            year: Set(2026),
+            status: Set("continuing".into()),
+            series_type: Set("standard".into()),
+            root_folder_id: Set(folder.id),
+            folder_name: Set("Example Show".into()),
+            monitored: Set(true),
+            monitor_new_items: Set("all".into()),
+            added_at: Set(crate::now()),
+            updated_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        seasons::ActiveModel {
+            show_id: Set(show.id),
+            season_number: Set(1),
+            monitored: Set(true),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let mut episode_ids = Vec::new();
+        for number in 1..=2 {
+            let episode = episodes::ActiveModel {
+                show_id: Set(show.id),
+                season_number: Set(1),
+                episode_number: Set(number),
+                title: Set(format!("Episode {number}")),
+                monitored: Set(true),
+                added_at: Set(crate::now()),
+                updated_at: Set(crate::now()),
+                ..Default::default()
+            }
+            .insert(db)
+            .await
+            .unwrap();
+            episode_ids.push(episode.id);
+        }
+        (show.id, episode_ids)
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_removed_show_download_blocklists_for_the_show() {
+        let (db, _dir) = temp_db().await;
+        let (show_id, episode_ids) = seed_show(&db).await;
+        let pack = create_for_show(
+            &db,
+            NewShowDownload {
+                show_id,
+                show_profile_id: None,
+                episode_ids: episode_ids.clone(),
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "hash-show-failed".into(),
+                release_title: "Example.Show.S01.1080p.WEBDL".into(),
+                quality_id: 3,
+                custom_format_score: 0,
+                size: 9_000_000_000,
+                state: "downloading".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        fail_and_blocklist(&db, pack.id, Some("stalled".into()), "stalled")
+            .await
+            .unwrap()
+            .expect("downloading -> failed moves");
+        let blocked = list_blocklist_for_show(&db, show_id).await.unwrap();
+        assert_eq!(blocked.len(), 1);
+        assert_eq!(blocked[0].show_id, Some(show_id));
+        assert_eq!(blocked[0].movie_id, None);
+        assert_eq!(blocked[0].reason, "stalled");
+        assert_eq!(
+            blocklisted_titles_for_show(&db, show_id).await.unwrap(),
+            vec!["Example.Show.S01.1080p.WEBDL".to_owned()]
+        );
+
+        // A removed show download blocklists too, and a separator variant of
+        // the same release stays one entry for the show.
+        let single = create_for_show(
+            &db,
+            NewShowDownload {
+                show_id,
+                show_profile_id: None,
+                episode_ids: episode_ids[..1].to_vec(),
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "hash-show-removed".into(),
+                release_title: "example show s01 1080p webdl".into(),
+                quality_id: 3,
+                custom_format_score: 0,
+                size: 1_000_000_000,
+                state: "queued".into(),
+            },
+        )
+        .await
+        .unwrap();
+        mark_removed(&db, single.id, true, "Removed from queue")
+            .await
+            .unwrap()
+            .unwrap();
+        let blocked = list_blocklist_for_show(&db, show_id).await.unwrap();
+        assert_eq!(blocked.len(), 1);
+        assert_eq!(blocked[0].release_title, "Example.Show.S01.1080p.WEBDL");
+    }
+
+    #[tokio::test]
+    async fn blocklist_unique_index_rejects_a_duplicate_show_row() {
+        let (db, _dir) = temp_db().await;
+        let (show_id, _) = seed_show(&db).await;
+        let new_row = |release_title: &str| blocklist::ActiveModel {
+            movie_id: Set(None),
+            show_id: Set(Some(show_id)),
+            release_title: Set(release_title.to_owned()),
+            release_title_normalized: Set(unseenarr_core::scoring::normalize_release_title(
+                release_title,
+            )),
+            indexer_id: Set(None),
+            reason: Set("stalled".into()),
+            created_at: Set(crate::now()),
+            ..Default::default()
+        };
+        new_row("Example.Show.S01.1080p.WEBDL")
+            .insert(&db)
+            .await
+            .unwrap();
+        assert!(
+            new_row("EXAMPLE SHOW S01 1080p WEBDL")
+                .insert(&db)
+                .await
+                .is_err()
+        );
+        // No target at all, and both targets, fail the table check.
+        let mut both = new_row("Other.Release");
+        both.movie_id = Set(Some(1));
+        assert!(both.insert(&db).await.is_err());
+        let mut neither = new_row("Other.Release");
+        neither.show_id = Set(None);
+        assert!(neither.insert(&db).await.is_err());
     }
 
     #[tokio::test]

@@ -367,8 +367,15 @@ id plus the release group and the source is enough (60); the id alone is not.
 
 ### Manual search, download and delete
 
-One movie file at a time, all under `subtitles:manage` (and the caller's
-library scope, as for the scan):
+One movie file or episode file at a time, all under `subtitles:manage` (and the caller's
+library scope, as for the scan). The episode routes mirror the movie ones:
+`GET /shows/{id}/subtitles`, `PUT /shows/{id}/language-profile`,
+`POST /shows/{id}/subtitles/scan`,
+`GET /shows/{id}/files/{fid}/subtitles/search`,
+`POST /shows/{id}/files/{fid}/subtitles/download` and
+`DELETE /shows/{id}/subtitles/{sid}`. An episode search also sends the
+season and episode number of the first episode the file covers, so the
+provider answers for that episode and not for another one of the show:
 
 | Route | Does |
 |---|---|
@@ -391,7 +398,10 @@ stored so later downloads stop until it resets, as for the automatic fetch.
 
 Deleting a subtitle does not change what the language profile wants: while
 the item is still wanted, the scheduled fetch may download a subtitle for it
-again.
+again. The same deletion rule applies to an episode subtitle: the file is
+discarded like a deleted episode file (recycle bin when one is set, erased
+when it is not) and the row goes last. This settles the deletion behaviour
+for episode subtitles in the same way as for movies.
 
 ### Download flow
 
@@ -402,7 +412,9 @@ again.
    rename, and add the `subtitles` row.
 4. Run after an import, and on the schedule
    `tasks.subtitle_search_interval_hours` (default 24) for items still wanted.
-   A movie is searched at most once per run per item.
+   A movie is searched at most once per run per item. Episode files follow
+   the same flow after a show import and on the schedule, searched with
+   the show's ids and the episode's season and episode number.
 
 ## Radarr as import source (M6)
 

@@ -1705,6 +1705,7 @@ struct TvFixture {
     episodes: Vec<TvEpisode<'static>>,
     existing: HashMap<i32, TvExisting>,
     active: Vec<i32>,
+    blocklisted: Vec<String>,
     manual_override: bool,
     seeders: Option<u32>,
     minimum_seeders: u32,
@@ -1723,6 +1724,7 @@ impl TvFixture {
             episodes: tv_episodes(),
             existing: HashMap::new(),
             active: Vec::new(),
+            blocklisted: Vec::new(),
             manual_override: false,
             seeders: Some(10),
             minimum_seeders: 1,
@@ -1773,6 +1775,7 @@ impl TvFixture {
         let existing: &'static HashMap<i32, TvExisting> =
             Box::leak(Box::new(self.existing.clone()));
         let active: &'static [i32] = Box::leak(Box::new(self.active.clone()));
+        let blocklisted: &'static [String] = Box::leak(Box::new(self.blocklisted.clone()));
         let ctx = TvContext {
             show: TvShow {
                 title: "Example Show",
@@ -1789,7 +1792,7 @@ impl TvFixture {
             size_limits: limits,
             existing,
             active_episode_ids: active,
-            blocklisted: &[],
+            blocklisted,
             manual_override: self.manual_override,
             minimum_seeders: self.minimum_seeders,
             today: "2026-06-01",
@@ -1815,6 +1818,24 @@ fn a_matching_episode_release_is_accepted() {
     assert_eq!(d.covered_episode_ids, [2]);
     assert_eq!(d.quality, Quality::WebDl1080p);
     assert!(d.accepted(), "{:?}", d.rejections);
+}
+
+#[test]
+fn a_blocklisted_tv_release_is_rejected_under_a_retitled_variant() {
+    let mut fixture = TvFixture::new();
+    fixture.blocklisted = vec!["Example.Show.S01E02.1080p.WEBDL.x264-GRP".to_string()];
+    // The same release under a case and separator variant shares the
+    // normalized blocklist key.
+    let d = fixture.decide("example show s01e02 1080p webdl x264 grp", 3000);
+    assert!(!d.accepted());
+    assert!(d.rejections.contains(&R::Blocklisted), "{:?}", d.rejections);
+    // A different release of the same episode is not blocked.
+    let d = fixture.decide("Example.Show.S01E02.720p.WEBDL.x264-GRP", 1500);
+    assert!(
+        !d.rejections.contains(&R::Blocklisted),
+        "{:?}",
+        d.rejections
+    );
 }
 
 #[test]

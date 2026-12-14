@@ -1329,7 +1329,11 @@ pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecis
         rejections.push(Rejection::QualityNotAllowed);
     }
     // 7. Blocklist.
-    if ctx.blocklisted.iter().any(|title| title == release.title()) {
+    if ctx
+        .blocklisted
+        .iter()
+        .any(|title| normalize_release_title(title) == normalize_release_title(release.title()))
+    {
         rejections.push(Rejection::Blocklisted);
     }
     // 8. Size, scaled by the summed runtime of the covered episodes. A

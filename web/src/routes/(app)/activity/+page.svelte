@@ -11,6 +11,8 @@
 	import {
 		blocklistDate,
 		blocklistReason,
+		blocklistTitle,
+		blocklistYear,
 		canManageBlocklist,
 		sortBlocklist,
 		type BlocklistItem
@@ -413,7 +415,7 @@
 				<Table.Root class="mt-4">
 					<Table.Header>
 						<Table.Row>
-							<Table.Head>Movie</Table.Head>
+							<Table.Head>Title</Table.Head>
 							<Table.Head>Release</Table.Head>
 							<Table.Head>Reason</Table.Head>
 							<Table.Head class="w-28">Added</Table.Head>
@@ -424,13 +426,26 @@
 						{#each blocklistRows as item (item.id)}
 							<Table.Row>
 								<Table.Cell class="font-medium">
-									<a
-										class="underline-offset-4 hover:underline"
-										href={resolve('/(app)/library/[id]', { id: String(item.movieId) })}
-									>
-										{item.movieTitle}
-									</a>
-									<span class="text-xs text-muted-foreground">({item.movieYear})</span>
+									{#if item.movieId != null}
+										<a
+											class="underline-offset-4 hover:underline"
+											href={resolve('/(app)/library/[id]', { id: String(item.movieId) })}
+										>
+											{blocklistTitle(item)}
+										</a>
+									{:else if item.showId != null}
+										<a
+											class="underline-offset-4 hover:underline"
+											href={resolve('/(app)/shows/[id]', { id: String(item.showId) })}
+										>
+											{blocklistTitle(item)}
+										</a>
+									{:else}
+										{blocklistTitle(item)}
+									{/if}
+									{#if blocklistYear(item) != null}
+										<span class="text-xs text-muted-foreground">({blocklistYear(item)})</span>
+									{/if}
 								</Table.Cell>
 								<Table.Cell class="max-w-xs">
 									<div class="truncate" title={item.releaseTitle}>{item.releaseTitle}</div>
@@ -471,7 +486,7 @@
 					<AlertDialog.Description>
 						{#if unblocking}
 							<code class="break-all">{unblocking.releaseTitle}</code> becomes a candidate for
-							{unblocking.movieTitle} ({unblocking.movieYear}) again.
+							{blocklistTitle(unblocking)} ({blocklistYear(unblocking)}) again.
 						{/if}
 					</AlertDialog.Description>
 				</AlertDialog.Header>

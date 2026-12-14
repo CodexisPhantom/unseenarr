@@ -237,8 +237,14 @@ Subtitle names are `<video base name>.<language>[.<kind>].<extension>`:
   above (a `Subs` folder is not read). A scan adds new files and forgets
   files that are gone. It never changes a subtitle that has a provider, and
   it changes nothing on disk. When two files have the same language and kind
-  (`.en.srt` and `.en.ass`), `.srt` is kept.
-- Deleting a subtitle (`DELETE /movies/{id}/subtitles/{sid}`) takes the file
+  (`.en.srt` and `.en.ass`), `.srt` is kept. At import the placed sidecars
+  are recorded the same way, with the language and kind their names parse
+  to, so an imported subtitle satisfies a wanted item without a provider.
+  The same rules apply to episode files: adoption and
+  `POST /shows/{id}/subtitles/scan` record their sidecars, and a TV import
+  records the sidecars it places.
+- Deleting a subtitle (`DELETE /movies/{id}/subtitles/{sid}`, and for an
+  episode file `DELETE /shows/{id}/subtitles/{sid}`) takes the file
   off disk and removes its row. The file is discarded like a deleted movie
   file: moved into the recycle bin when one is configured, erased when the
   bin is off. A subtitle whose file is already gone loses only its row. The

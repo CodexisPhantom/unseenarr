@@ -1819,6 +1819,26 @@
             }
           },
           {
+            "name": "showId",
+            "in": "query",
+            "description": "Only rows of this show.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "episodeId",
+            "in": "query",
+            "description": "Only rows of this episode.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
             "name": "event",
             "in": "query",
             "description": "For example `grabbed`, `imported`, `failed`, `blocklisted`.",
@@ -5779,7 +5799,7 @@
           {
             "name": "blocklist",
             "in": "query",
-            "description": "Add the release to the movie's blocklist so it is not grabbed again (default false).",
+            "description": "Add the release to the blocklist of its movie or show so it is not grabbed again (default false).",
             "required": false,
             "schema": {
               "type": "boolean"
@@ -8504,6 +8524,308 @@
         "x-permission": "library:edit"
       }
     },
+    "/api/v1/shows/{id}/files/{fid}/subtitles/download": {
+      "post": {
+        "tags": [
+          "subtitles"
+        ],
+        "summary": "Downloads one candidate of a manual search for an episode file and\nrecords it, as for a movie file.",
+        "operationId": "download_episode_subtitle",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Show id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "fid",
+            "in": "path",
+            "description": "Episode file id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DownloadSubtitle"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The downloaded subtitle",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Subtitle"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such show or file",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The file already has this subtitle, or the subtitle provider is not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed, or the candidate is not for this language and kind",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "The subtitle download quota is used up until the reset time in the detail",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The subtitle provider failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "subtitles:manage"
+      }
+    },
+    "/api/v1/shows/{id}/files/{fid}/subtitles/search": {
+      "get": {
+        "tags": [
+          "subtitles"
+        ],
+        "summary": "Searches the provider for the candidates of one episode file, every one\nof them with its score, best first.",
+        "operationId": "search_episode_subtitles",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Show id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "fid",
+            "in": "path",
+            "description": "Episode file id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "language",
+            "in": "query",
+            "description": "A language code such as `en` or `pt-BR`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/SubtitleKind"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The candidates, best score first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SubtitleCandidate"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such show or file",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The subtitle provider is not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The subtitle provider failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "subtitles:manage"
+      }
+    },
+    "/api/v1/shows/{id}/language-profile": {
+      "put": {
+        "tags": [
+          "subtitles"
+        ],
+        "summary": "Sets or clears the language profile of a show.",
+        "operationId": "set_show_language_profile",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Show id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ShowLanguageProfile"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The show's subtitles after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShowSubtitles"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such show",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "No such language profile",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "subtitles:manage"
+      }
+    },
     "/api/v1/shows/{id}/profiles": {
       "post": {
         "tags": [
@@ -8865,6 +9187,171 @@
           }
         },
         "x-permission": "search:run"
+      }
+    },
+    "/api/v1/shows/{id}/subtitles": {
+      "get": {
+        "tags": [
+          "subtitles"
+        ],
+        "summary": "The show's language profile and the subtitle files of all its episode\nfiles.",
+        "operationId": "list_show_subtitles",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Show id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The subtitles",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShowSubtitles"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such show",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:read"
+      }
+    },
+    "/api/v1/shows/{id}/subtitles/scan": {
+      "post": {
+        "tags": [
+          "subtitles"
+        ],
+        "summary": "Looks for subtitle files next to the episode files of a show, and\nrecords them. A subtitle whose file is gone is forgotten; one that came\nfrom a provider is left alone. Nothing on disk changes.",
+        "operationId": "scan_show_subtitles",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Show id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The subtitles after the scan",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShowSubtitles"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such show",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "subtitles:manage"
+      }
+    },
+    "/api/v1/shows/{id}/subtitles/{sid}": {
+      "delete": {
+        "tags": [
+          "subtitles"
+        ],
+        "summary": "Deletes a subtitle of an episode file: the file is discarded as a\ndeleted episode file is, and the row goes with it.",
+        "operationId": "delete_episode_subtitle",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Show id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "sid",
+            "in": "path",
+            "description": "Subtitle id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such show or subtitle",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "subtitles:manage"
       }
     },
     "/api/v1/tags": {
@@ -10243,9 +10730,6 @@
         "type": "object",
         "required": [
           "id",
-          "movieId",
-          "movieTitle",
-          "movieYear",
           "releaseTitle",
           "reason",
           "createdAt"
@@ -10266,14 +10750,24 @@
             "format": "int32"
           },
           "movieId": {
-            "type": "integer",
-            "format": "int32"
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Set for a movie row, null for a show row."
           },
           "movieTitle": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "movieYear": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int32"
           },
           "reason": {
@@ -10281,6 +10775,27 @@
           },
           "releaseTitle": {
             "type": "string"
+          },
+          "showId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Set for a show row, null for a movie row."
+          },
+          "showTitle": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "showYear": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
           }
         }
       },
@@ -11151,6 +11666,14 @@
             "type": "object",
             "description": "The event payload as written (release title, import path, message)."
           },
+          "episodeId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Set for an episode event: the episode the row names."
+          },
           "event": {
             "type": "string",
             "description": "`grabbed`, `imported`, `failed` or `blocklisted`."
@@ -11185,13 +11708,20 @@
               "null"
             ],
             "format": "int32",
-            "description": "Set for a show event when the payload recorded it."
+            "description": "Set for a show event."
           },
           "showTitle": {
             "type": [
               "string",
               "null"
             ]
+          },
+          "showYear": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
           }
         }
       },
@@ -15170,6 +15700,19 @@
           }
         }
       },
+      "ShowLanguageProfile": {
+        "type": "object",
+        "properties": {
+          "languageProfileId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "`null` clears the profile: no subtitles are wanted."
+          }
+        }
+      },
       "ShowLookup": {
         "type": "object",
         "required": [
@@ -15435,6 +15978,28 @@
           "noVideo"
         ]
       },
+      "ShowSubtitles": {
+        "type": "object",
+        "required": [
+          "subtitles"
+        ],
+        "properties": {
+          "languageProfileId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The show's language profile. Absent: no subtitles are wanted."
+          },
+          "subtitles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Subtitle"
+            }
+          }
+        }
+      },
       "SourceOrder": {
         "type": "object",
         "description": "The order the sources are listed and run in, first to last.",
@@ -15470,10 +16035,9 @@
       },
       "Subtitle": {
         "type": "object",
-        "description": "A subtitle file of a movie file.",
+        "description": "A subtitle file of a movie file or an episode file. Exactly one of\nthe two file ids is set.",
         "required": [
           "id",
-          "movieFileId",
           "language",
           "kind",
           "relativePath",
@@ -15482,6 +16046,13 @@
         "properties": {
           "addedAt": {
             "type": "string"
+          },
+          "episodeFileId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
           },
           "id": {
             "type": "integer",
@@ -15495,7 +16066,10 @@
             "description": "`en`, `pt-BR`, or `und` when the file name has no language."
           },
           "movieFileId": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int32"
           },
           "provider": {
@@ -15507,7 +16081,7 @@
           },
           "relativePath": {
             "type": "string",
-            "description": "Relative to the movie's folder."
+            "description": "Relative to the folder of the video file."
           },
           "score": {
             "type": [

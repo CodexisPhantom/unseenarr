@@ -20,7 +20,7 @@ pub enum SubtitleKind {
     Forced,
 }
 
-/// What to look for, for one movie.
+/// What to look for, for one movie or one episode of a show.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SubtitleQuery {
     pub tmdb_id: Option<i32>,
@@ -28,6 +28,11 @@ pub struct SubtitleQuery {
     pub imdb_id: Option<String>,
     pub title: String,
     pub year: Option<i32>,
+    /// Season and episode number, for an episode search. Both set makes
+    /// the query an episode query, so a provider does not answer with
+    /// subtitles of another episode of the same show.
+    pub season_number: Option<i32>,
+    pub episode_number: Option<i32>,
     /// Language codes as stored: `en`, `fr`, `pt-BR`. Empty means any.
     pub languages: Vec<String>,
     /// Empty means any kind.
