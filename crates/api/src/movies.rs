@@ -701,8 +701,8 @@ pub async fn make_primary_profile(
                 "previousPrimaryProfileId": previous_primary,
             }));
         record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+        state.publish_movie_changed_in_library(id, library_id);
     }
-    state.publish_movie_changed_in_library(id, library_id);
     Ok(Json(updated.into()))
 }
 

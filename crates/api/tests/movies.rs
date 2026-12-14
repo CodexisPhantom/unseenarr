@@ -540,6 +540,7 @@ async fn the_primary_profile_route_moves_primary_and_is_idempotent() {
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
+    let mut rx = lib.app.state.events.subscribe();
     let (status, reply) = lib
         .app
         .owner(
@@ -554,7 +555,25 @@ async fn the_primary_profile_route_moves_primary_and_is_idempotent() {
     assert_eq!(reply["profiles"][1]["id"], first);
     assert_eq!(reply["profiles"][1]["isPrimary"], false);
 
-    // Naming the primary profile again leaves the profiles as they are.
+    // The change records an audit event and publishes movie.updated.
+    let event = rx.try_recv().expect("expected movie.updated event");
+    assert_eq!(event.kind, "movie.updated");
+    assert_eq!(event.data, json!({ "id": id }));
+    let (_, log) = lib
+        .app
+        .owner(
+            Method::GET,
+            "/api/v1/audit-log?action=movie.primary_profile_changed",
+            None,
+        )
+        .await;
+    assert_eq!(log["total"], 1, "{log}");
+    assert_eq!(log["items"][0]["targetKind"], "movie");
+    assert_eq!(log["items"][0]["data"]["movieProfileId"], second);
+    assert_eq!(log["items"][0]["data"]["previousPrimaryProfileId"], first);
+
+    // Naming the primary profile again leaves the profiles as they are,
+    // and records and publishes nothing.
     let (status, again) = lib
         .app
         .owner(
@@ -565,6 +584,22 @@ async fn the_primary_profile_route_moves_primary_and_is_idempotent() {
         .await;
     assert_eq!(status, StatusCode::OK, "{again}");
     assert_eq!(again["profiles"], reply["profiles"]);
+    assert!(
+        matches!(
+            rx.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ),
+        "repeat call published an event"
+    );
+    let (_, log) = lib
+        .app
+        .owner(
+            Method::GET,
+            "/api/v1/audit-log?action=movie.primary_profile_changed",
+            None,
+        )
+        .await;
+    assert_eq!(log["total"], 1, "{log}");
 
     // The old primary can now be removed.
     let (status, _) = lib
