@@ -5,7 +5,7 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
-use db::entities::{history, quality_profiles, root_folders};
+use db::entities::{history, movie_tags, quality_profiles, root_folders, tags};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -145,20 +145,51 @@ impl App {
     }
 
     async fn add_client(&self, server: &MockServer) -> i64 {
+        self.add_named_client(server, "Local", 25, &[]).await
+    }
+
+    async fn add_named_client(
+        &self,
+        server: &MockServer,
+        name: &str,
+        priority: i32,
+        client_tags: &[i32],
+    ) -> i64 {
         let (status, reply) = self
             .owner(
                 Method::POST,
                 "/api/v1/download-clients",
                 Some(json!({
-                    "name": "Local",
+                    "name": name,
                     "url": server.uri(),
                     "password": "good",
                     "category": CATEGORY,
+                    "priority": priority,
+                    "tags": client_tags,
                 })),
             )
             .await;
         assert_eq!(status, StatusCode::CREATED, "{reply}");
         reply["id"].as_i64().unwrap()
+    }
+
+    /// Gives the movie one tag and returns its id.
+    async fn tag_movie(&self, movie_id: i32) -> i32 {
+        let tag = tags::ActiveModel {
+            label: Set("family".into()),
+            ..Default::default()
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap();
+        movie_tags::ActiveModel {
+            movie_id: Set(movie_id),
+            tag_id: Set(tag.id),
+        }
+        .insert(&self.state.db)
+        .await
+        .unwrap();
+        tag.id
     }
 }
 
@@ -258,6 +289,89 @@ async fn grab_sends_the_release_with_the_client_category_and_records_it() {
     assert_eq!(entries[0].movie_id, Some(movie_id));
     // The id is consumed: a grab is not repeated by accident.
     assert!(app.state.search_cache.get("rel1").is_none());
+}
+
+#[tokio::test]
+async fn grab_uses_the_lowest_priority_client_that_serves_the_movie() {
+    let alpha = MockServer::start().await;
+    mount_qbittorrent(&alpha, 200, 0).await;
+    let beta = MockServer::start().await;
+    mount_qbittorrent(&beta, 200, 1).await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    // Alpha sorts first by name, so name order alone would pick it.
+    app.add_named_client(&alpha, "Alpha", 40, &[]).await;
+    let beta_id = app.add_named_client(&beta, "Beta", 10, &[]).await;
+    app.state.search_cache.insert(
+        "rel1".into(),
+        cached_release(movie_id, movie_profile_id, true),
+    );
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["downloadClientId"], beta_id);
+    alpha.verify().await;
+    beta.verify().await;
+}
+
+/// Tags filter the candidates, they do not order them: an untagged client
+/// with the lower priority number wins over a tagged client that also
+/// serves the movie.
+#[tokio::test]
+async fn a_tagged_client_has_no_precedence_over_priority() {
+    let alpha = MockServer::start().await;
+    mount_qbittorrent(&alpha, 200, 1).await;
+    let beta = MockServer::start().await;
+    mount_qbittorrent(&beta, 200, 0).await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    let tag_id = app.tag_movie(movie_id).await;
+    let alpha_id = app.add_named_client(&alpha, "Alpha", 1, &[]).await;
+    app.add_named_client(&beta, "Beta", 50, &[tag_id]).await;
+    app.state.search_cache.insert(
+        "rel1".into(),
+        cached_release(movie_id, movie_profile_id, true),
+    );
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["downloadClientId"], alpha_id);
+    alpha.verify().await;
+    beta.verify().await;
+}
+
+/// No enabled client serves the movie: the grab is refused before any
+/// client is asked.
+#[tokio::test]
+async fn a_grab_with_no_serving_client_is_refused() {
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 0).await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    let tag_id = app.tag_movie(movie_id).await;
+    // The only client carries a different tag, so it does not serve the movie.
+    let other = tags::ActiveModel {
+        label: Set("other".into()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    assert_ne!(other.id, tag_id);
+    app.add_named_client(&server, "Local", 1, &[other.id]).await;
+    app.state.search_cache.insert(
+        "rel1".into(),
+        cached_release(movie_id, movie_profile_id, true),
+    );
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "no_download_client");
+    assert!(app.state.search_cache.get("rel1").is_some());
+    server.verify().await;
 }
 
 #[tokio::test]

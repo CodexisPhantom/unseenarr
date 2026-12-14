@@ -280,6 +280,8 @@ async fn rejects_bad_input_and_duplicate_names() {
         ("url", json!({ "url": "http://169.254.169.254/" })),
         ("category", json!({ "category": " " })),
         ("kind", json!({ "kind": "transmission" })),
+        ("priority", json!({ "priority": 0 })),
+        ("priority", json!({ "priority": 51 })),
         ("apiKey", json!({ "kind": "sabnzbd", "apiKey": "" })),
         ("remotePath", json!({ "remotePath": "/downloads" })),
         ("tags", json!({ "tags": [999] })),
@@ -672,6 +674,44 @@ async fn remove_completed_defaults_off_round_trips_and_sabnzbd_forces_it_off() {
         .await;
     assert_eq!(status, StatusCode::CREATED, "{sab}");
     assert_eq!(sab["removeCompleted"], false);
+}
+
+#[tokio::test]
+async fn priority_defaults_to_25_round_trips_and_patches() {
+    let app = App::new().await;
+    let (status, created) = app.owner(Method::POST, PATH, Some(body("Plain"))).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["priority"], 25);
+    let id = created["id"].as_i64().unwrap();
+    let path = format!("{PATH}/{id}");
+
+    let mut preferred = body("Preferred");
+    preferred["priority"] = json!(10);
+    let (status, created) = app.owner(Method::POST, PATH, Some(preferred)).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["priority"], 10);
+
+    let (status, changed) = app
+        .owner(Method::PATCH, &path, Some(json!({ "priority": 5 })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(changed["priority"], 5);
+
+    // A PATCH without priority keeps the stored value.
+    let (status, renamed) = app
+        .owner(Method::PATCH, &path, Some(json!({ "name": "Plain2" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    assert_eq!(renamed["priority"], 5);
+
+    let (status, reply) = app
+        .owner(Method::PATCH, &path, Some(json!({ "priority": 99 })))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "priority");
+
+    let (_, audit) = app.owner(Method::GET, "/api/v1/audit-log", None).await;
+    assert!(audit.to_string().contains("priority"), "{audit}");
 }
 
 #[tokio::test]

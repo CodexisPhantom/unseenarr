@@ -24,6 +24,7 @@ const QBITTORRENT: &str = "qbittorrent";
 const SABNZBD: &str = "sabnzbd";
 /// The category Radarr uses, so an existing qBittorrent setup keeps working.
 const DEFAULT_CATEGORY: &str = "radarr";
+const DEFAULT_PRIORITY: i32 = 25;
 
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -56,6 +57,8 @@ pub struct DownloadClient {
     /// Delete an imported torrent and its data once its seeding limits are
     /// reached (qBittorrent only effect).
     remove_completed: bool,
+    /// 1 to 50. The lower number wins when several clients serve a movie.
+    priority: i32,
     /// A client without tags serves every movie; one with tags serves the
     /// movies that share a tag (docs/04-database.md).
     tags: Vec<i32>,
@@ -68,6 +71,10 @@ fn default_kind() -> String {
 
 fn default_category() -> String {
     DEFAULT_CATEGORY.to_owned()
+}
+
+fn default_priority() -> i32 {
+    DEFAULT_PRIORITY
 }
 
 fn default_true() -> bool {
@@ -96,6 +103,9 @@ pub struct NewDownloadClient {
     /// qBittorrent only; SABnzbd has no seeding so this is stored as false.
     #[serde(default)]
     remove_completed: bool,
+    /// 1 to 50. The lower number wins when several clients serve a movie.
+    #[serde(default = "default_priority")]
+    priority: i32,
     #[serde(default)]
     tags: Vec<i32>,
 }
@@ -115,6 +125,7 @@ pub struct DownloadClientPatch {
     local_path: Option<String>,
     enabled: Option<bool>,
     remove_completed: Option<bool>,
+    priority: Option<i32>,
     /// Replaces the whole tag set.
     tags: Option<Vec<i32>>,
 }
@@ -164,6 +175,7 @@ fn response(state: &AppState, stored: Stored) -> DownloadClient {
         local_path: model.local_path,
         enabled: model.enabled,
         remove_completed: model.remove_completed,
+        priority: model.priority,
         tags: stored.tags,
         created_at: model.created_at,
     }
@@ -212,6 +224,9 @@ fn checked(
     if category.is_empty() {
         return Err(Problem::validation("category", "must not be empty"));
     }
+    if !(1..=50).contains(&new.priority) {
+        return Err(Problem::validation("priority", "must be from 1 to 50"));
+    }
     let (remote_path, local_path) = (text(new.remote_path), text(new.local_path));
     if remote_path.is_some() != local_path.is_some() {
         return Err(Problem::validation(
@@ -232,6 +247,7 @@ fn checked(
         enabled: new.enabled,
         // SABnzbd has no seeding.
         remove_completed: new.remove_completed && !is_sabnzbd,
+        priority: new.priority,
         tags: new.tags,
     })
 }
@@ -350,6 +366,7 @@ pub async fn update_client(
         local_path: body.local_path.or_else(|| before.local_path.clone()),
         enabled: body.enabled.unwrap_or(before.enabled),
         remove_completed: body.remove_completed.unwrap_or(before.remove_completed),
+        priority: body.priority.unwrap_or(before.priority),
         tags: body.tags.unwrap_or_else(|| before.tags.clone()),
     };
     let updated = db::download_clients::update(&state.db, id, checked(merged, password, api_key)?)
@@ -369,6 +386,7 @@ pub async fn update_client(
             before.remove_completed,
             after.remove_completed,
         )
+        .field("priority", before.priority, after.priority)
         .field("tags", &before.tags, &after.tags);
     if password_changed {
         changes = changes.secret("password");

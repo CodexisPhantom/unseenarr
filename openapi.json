@@ -5196,8 +5196,8 @@
             }
           }
         },
-        "x-owner-only": true,
-        "x-permission": "authenticated"
+        "x-permission": "authenticated",
+        "x-owner-only": true
       }
     },
     "/api/v1/permissions": {
@@ -11191,6 +11191,7 @@
           "category",
           "enabled",
           "removeCompleted",
+          "priority",
           "tags",
           "createdAt"
         ],
@@ -11238,6 +11239,11 @@
           "passwordMustBeReentered": {
             "type": "boolean",
             "description": "A password is stored but cannot be decrypted: enter it again."
+          },
+          "priority": {
+            "type": "integer",
+            "format": "int32",
+            "description": "1 to 50. The lower number wins when several clients serve a movie."
           },
           "remotePath": {
             "type": [
@@ -11309,6 +11315,13 @@
               "string",
               "null"
             ]
+          },
+          "priority": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
           },
           "remotePath": {
             "type": [
@@ -13232,6 +13245,11 @@
               "null"
             ],
             "description": "Stored encrypted and never returned."
+          },
+          "priority": {
+            "type": "integer",
+            "format": "int32",
+            "description": "1 to 50. The lower number wins when several clients serve a movie."
           },
           "remotePath": {
             "type": [

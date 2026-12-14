@@ -21,6 +21,8 @@ pub struct Model {
     pub remote_path: Option<String>,
     pub local_path: Option<String>,
     pub remove_completed: bool,
+    /// 1 to 50. The lower number wins when several clients serve a movie.
+    pub priority: i32,
     pub enabled: bool,
     pub created_at: String,
 }
@@ -41,6 +43,7 @@ impl fmt::Debug for Model {
             .field("remote_path", &self.remote_path)
             .field("local_path", &self.local_path)
             .field("remove_completed", &self.remove_completed)
+            .field("priority", &self.priority)
             .field("enabled", &self.enabled)
             .field("created_at", &self.created_at)
             .finish()
