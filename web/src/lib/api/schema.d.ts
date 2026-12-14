@@ -2317,7 +2317,7 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** Deletes a tag that no movie carries. */
+        /** Deletes a tag that nothing carries. */
         delete: operations["delete_tag"];
         options?: never;
         head?: never;
@@ -12536,7 +12536,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description A movie carries the tag */
+            /** @description The tag is in use */
             409: {
                 headers: {
                     [name: string]: unknown;

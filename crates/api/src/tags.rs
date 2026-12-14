@@ -49,7 +49,7 @@ fn tag_error(error: TagError) -> Problem {
         TagError::LabelTaken => Problem::conflict("label_taken", "A tag has this label"),
         TagError::InUse => Problem::conflict(
             "tag_in_use",
-            "A movie carries this tag; remove it from the movie first",
+            "This tag is in use; remove it from the movie, show, indexer or download client first",
         ),
         TagError::Db(error) => failed(error),
     }
@@ -178,7 +178,7 @@ pub async fn update_tag(
     Ok(Json(renamed.into()))
 }
 
-/// Deletes a tag that no movie carries.
+/// Deletes a tag that nothing carries.
 #[utoipa::path(
     delete,
     path = "/api/v1/tags/{id}",
@@ -188,7 +188,7 @@ pub async fn update_tag(
         (status = 204, description = "Deleted"),
         (status = 403, description = "Permission denied", body = Problem),
         (status = 404, description = "No such tag", body = Problem),
-        (status = 409, description = "A movie carries the tag", body = Problem),
+        (status = 409, description = "The tag is in use", body = Problem),
     )
 )]
 pub async fn delete_tag(

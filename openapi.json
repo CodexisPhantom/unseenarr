@@ -9584,7 +9584,7 @@
         "tags": [
           "tags"
         ],
-        "summary": "Deletes a tag that no movie carries.",
+        "summary": "Deletes a tag that nothing carries.",
         "operationId": "delete_tag",
         "parameters": [
           {
@@ -9623,7 +9623,7 @@
             }
           },
           "409": {
-            "description": "A movie carries the tag",
+            "description": "The tag is in use",
             "content": {
               "application/json": {
                 "schema": {

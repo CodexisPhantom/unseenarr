@@ -5,13 +5,13 @@ use sea_orm::{
     QueryFilter, QueryOrder, Set, SqlErr,
 };
 
-use crate::entities::{movie_tags, tags};
+use crate::entities::{download_client_tags, indexer_tags, movie_tags, show_tags, tags};
 
 #[derive(Debug)]
 pub enum TagError {
     NotFound,
     LabelTaken,
-    /// A movie carries the tag.
+    /// A movie, show, indexer or download client carries the tag.
     InUse,
     Db(DbErr),
 }
@@ -61,13 +61,27 @@ pub async fn find(db: &DatabaseConnection, id: i32) -> Result<Option<tags::Model
     tags::Entity::find_by_id(id).one(db).await
 }
 
-/// Deletes a tag that no movie carries.
+/// Deletes a tag that nothing carries. A tag a movie, show, indexer or
+/// download client carries blocks the delete instead of losing the link
+/// (and, for an indexer or client, silently widening what it serves).
 pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<(), TagError> {
-    let used = movie_tags::Entity::find()
+    let used_by_movie = movie_tags::Entity::find()
         .filter(movie_tags::Column::TagId.eq(id))
         .count(db)
         .await?;
-    if used > 0 {
+    let used_by_show = show_tags::Entity::find()
+        .filter(show_tags::Column::TagId.eq(id))
+        .count(db)
+        .await?;
+    let used_by_indexer = indexer_tags::Entity::find()
+        .filter(indexer_tags::Column::TagId.eq(id))
+        .count(db)
+        .await?;
+    let used_by_client = download_client_tags::Entity::find()
+        .filter(download_client_tags::Column::TagId.eq(id))
+        .count(db)
+        .await?;
+    if used_by_movie > 0 || used_by_show > 0 || used_by_indexer > 0 || used_by_client > 0 {
         return Err(TagError::InUse);
     }
     if tags::Entity::delete_by_id(id).exec(db).await?.rows_affected == 0 {
@@ -79,7 +93,7 @@ pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<(), TagError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entities::{movies, root_folders};
+    use crate::entities::{download_clients, indexers, movies, root_folders, shows};
     use crate::testing::temp_db;
 
     #[tokio::test]
@@ -149,5 +163,109 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(delete(&db, tag.id).await, Err(TagError::InUse)));
+    }
+
+    #[tokio::test]
+    async fn a_tag_in_use_by_a_show_indexer_or_client_is_not_deleted() {
+        use sea_orm::ModelTrait as _;
+
+        let (db, _dir) = temp_db().await;
+        let root = root_folders::ActiveModel {
+            path: Set("/m".into()),
+            created_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap()
+        .id;
+
+        let show_tag = create(&db, "show-tag".into()).await.unwrap();
+        let show = shows::ActiveModel {
+            tmdb_id: Set(Some(1)),
+            metadata_provider: Set("tmdb".into()),
+            title: Set("S".into()),
+            sort_title: Set("s".into()),
+            year: Set(2020),
+            status: Set("ended".into()),
+            series_type: Set("standard".into()),
+            root_folder_id: Set(root),
+            folder_name: Set("S (2020)".into()),
+            monitored: Set(true),
+            added_at: Set(crate::now()),
+            updated_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let show_link = show_tags::ActiveModel {
+            show_id: Set(show.id),
+            tag_id: Set(show_tag.id),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        assert!(matches!(
+            delete(&db, show_tag.id).await,
+            Err(TagError::InUse)
+        ));
+
+        let indexer_tag = create(&db, "indexer-tag".into()).await.unwrap();
+        let indexer = indexers::ActiveModel {
+            name: Set("I".into()),
+            kind: Set("torznab".into()),
+            url: Set("http://127.0.0.1:1".into()),
+            api_key: Set(String::new()),
+            categories: Set(serde_json::json!([])),
+            tv_categories: Set(serde_json::json!([])),
+            enabled: Set(true),
+            created_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        indexer_tags::ActiveModel {
+            indexer_id: Set(indexer.id),
+            tag_id: Set(indexer_tag.id),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        assert!(matches!(
+            delete(&db, indexer_tag.id).await,
+            Err(TagError::InUse)
+        ));
+
+        let client_tag = create(&db, "client-tag".into()).await.unwrap();
+        let client = download_clients::ActiveModel {
+            name: Set("C".into()),
+            kind: Set("qbittorrent".into()),
+            url: Set("http://127.0.0.1:1".into()),
+            category: Set("movies".into()),
+            priority: Set(1),
+            enabled: Set(true),
+            created_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        download_client_tags::ActiveModel {
+            download_client_id: Set(client.id),
+            tag_id: Set(client_tag.id),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        assert!(matches!(
+            delete(&db, client_tag.id).await,
+            Err(TagError::InUse)
+        ));
+
+        // Once no show carries it, the tag can be deleted.
+        show_link.delete(&db).await.unwrap();
+        delete(&db, show_tag.id).await.unwrap();
     }
 }
