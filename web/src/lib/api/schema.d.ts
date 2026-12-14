@@ -997,6 +997,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/movies/bulk-edit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Changes the same fields of many movies at once. Every id must name a
+         *     movie in a library the caller may edit; one missing or out-of-scope id
+         *     refuses the whole request and changes nothing. The root folder is not
+         *     changed: it is set when the movie is added (docs/05-api.md).
+         */
+        post: operations["bulk_update_movies"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/movies/lookup": {
         parameters: {
             query?: never;
@@ -1973,6 +1995,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/shows/bulk-edit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Changes the same fields of many shows at once, including the monitored
+         *     flag of named seasons on each of them (the bulk season pass). Every id
+         *     must name a show in a library the caller may edit; one missing or
+         *     out-of-scope id refuses the whole request and changes nothing. The
+         *     root folder is not changed: it is set when the show is added
+         *     (docs/05-api.md).
+         */
+        post: operations["bulk_update_shows"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/shows/lookup": {
         parameters: {
             query?: never;
@@ -2665,6 +2711,11 @@ export interface components {
             name: string;
             path: string;
         };
+        BulkSeasonPatch: {
+            monitored: boolean;
+            /** Format: int32 */
+            seasonNumber: number;
+        };
         Collection: {
             addedAt: string;
             /** Format: int32 */
@@ -3346,6 +3397,34 @@ export interface components {
             updatedAt: string;
             /** Format: int32 */
             year: number;
+        };
+        MovieBulkPatch: {
+            /** @description Tag ids added to every movie's tag set. */
+            addTags?: number[] | null;
+            /**
+             * @description Ids of the movies to change. Duplicates are ignored. The change is
+             *     applied to every movie or to none of them.
+             */
+            ids: number[];
+            minimumAvailability?: string | null;
+            monitored?: boolean | null;
+            /**
+             * Format: int32
+             * @description Makes this quality profile the primary profile of every movie,
+             *     attaching it first when a movie does not have it yet. Attaching
+             *     needs `library:add` in the movie's library.
+             */
+            qualityProfileId?: number | null;
+            /**
+             * @description Tag ids removed from every movie's tag set. An id in both lists is
+             *     removed.
+             */
+            removeTags?: number[] | null;
+            /**
+             * @description Replaces the whole tag set of every movie. Cannot be combined with
+             *     `addTags` or `removeTags`.
+             */
+            tags?: number[] | null;
         };
         MovieFile: {
             addedAt: string;
@@ -4422,6 +4501,40 @@ export interface components {
             adopted: components["schemas"]["AdoptedShow"][];
             /** @description Folders that were not adopted. The others are adopted anyway. */
             failed: components["schemas"]["AdoptFailure"][];
+        };
+        ShowBulkPatch: {
+            /** @description Tag ids added to every show's tag set. */
+            addTags?: number[] | null;
+            /**
+             * @description Ids of the shows to change. Duplicates are ignored. The change is
+             *     applied to every show or to none of them.
+             */
+            ids: number[];
+            monitorNewItems?: string | null;
+            monitored?: boolean | null;
+            /**
+             * Format: int32
+             * @description Makes this quality profile the primary profile of every show,
+             *     attaching it first when a show does not have it yet. Attaching
+             *     needs `library:add` in the show's library.
+             */
+            qualityProfileId?: number | null;
+            /**
+             * @description Tag ids removed from every show's tag set. An id in both lists is
+             *     removed.
+             */
+            removeTags?: number[] | null;
+            /**
+             * @description Sets the monitored flag of each named season (and all its episodes)
+             *     on every show that has that season. A repeated season number keeps
+             *     its last flag.
+             */
+            seasons?: components["schemas"]["BulkSeasonPatch"][] | null;
+            /**
+             * @description Replaces the whole tag set of every show. Cannot be combined with
+             *     `addTags` or `removeTags`.
+             */
+            tags?: number[] | null;
         };
         ShowLanguageProfile: {
             /**
@@ -7955,6 +8068,57 @@ export interface operations {
             };
         };
     };
+    bulk_update_movies: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MovieBulkPatch"];
+            };
+        };
+        responses: {
+            /** @description The changed movies, in the order of `ids` */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Movie"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such movie, or a movie outside the caller's libraries */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     lookup: {
         parameters: {
             query?: {
@@ -11342,6 +11506,57 @@ export interface operations {
             };
             /** @description Every configured metadata provider failed (`provider_unavailable`, `provider_rate_limited` or `provider_key_rejected`) */
             502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    bulk_update_shows: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ShowBulkPatch"];
+            };
+        };
+        responses: {
+            /** @description The changed shows, in the order of `ids` */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Show"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such show, or a show outside the caller's libraries */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
