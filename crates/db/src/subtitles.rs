@@ -1145,7 +1145,7 @@ mod tests {
             "INSERT INTO movie_files (id, movie_id, relative_path, size, quality_id, added_at) \
              VALUES (3, 3, 'Revolutions.mkv', 1, 0, 'now')",
         ] {
-            db.execute_raw(Statement::from_string(backend.clone(), sql))
+            db.execute_raw(Statement::from_string(backend, sql))
                 .await
                 .unwrap();
         }
@@ -1205,7 +1205,7 @@ mod tests {
             "INSERT INTO episode_files (id, show_id, relative_path, size, quality_id, added_at) \
              VALUES (2, 2, 'Season 1/Other Show - S01E01.mkv', 1, 0, 'now')",
         ] {
-            db.execute_raw(Statement::from_string(backend.clone(), sql))
+            db.execute_raw(Statement::from_string(backend, sql))
                 .await
                 .unwrap();
         }
