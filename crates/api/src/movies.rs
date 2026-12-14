@@ -657,6 +657,55 @@ pub async fn add_profile(
     Ok((StatusCode::CREATED, Json(updated.into())))
 }
 
+/// Makes one attached profile the primary profile of a movie. The profile
+/// that was primary stays attached. Naming the profile that is already
+/// primary returns the movie unchanged in its profiles.
+#[utoipa::path(
+    post,
+    path = "/api/v1/movies/{id}/profiles/{pid}/primary",
+    tag = "movies",
+    params(
+        ("id" = i32, Path, description = "Movie id"),
+        ("pid" = i32, Path, description = "Profile attachment id (`profiles[].id`)"),
+    ),
+    responses(
+        (status = 200, description = "The movie with the new primary profile", body = Movie),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such movie", body = Problem),
+        (status = 422, description = "The profile is not a profile of this movie", body = Problem),
+    )
+)]
+pub async fn make_primary_profile(
+    caller: Require<LibraryEdit>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Path((id, pid)): Path<(i32, i32)>,
+) -> Result<Json<Movie>, Problem> {
+    let before = load(&state, id).await?;
+    let library_id = ensure_root_folder_access(
+        &state,
+        &caller,
+        Permission::LibraryEdit,
+        before.model.root_folder_id,
+    )
+    .await?;
+    let previous_primary = before.profiles.first().map(|profile| profile.id);
+    let updated = db::movies::set_primary_profile(&state.db, id, pid)
+        .await
+        .map_err(movie_error)?;
+    if updated.profiles.first().map(|profile| profile.id) != previous_primary {
+        let event = Event::new("movie.primary_profile_changed")
+            .target("movie", id)
+            .data(json!({
+                "movieProfileId": pid,
+                "previousPrimaryProfileId": previous_primary,
+            }));
+        record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    }
+    state.publish_movie_changed_in_library(id, library_id);
+    Ok(Json(updated.into()))
+}
+
 /// Detaches a quality profile. Its file stays as an unmanaged file. The
 /// primary profile cannot be removed while another exists.
 #[utoipa::path(

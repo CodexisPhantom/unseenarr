@@ -695,6 +695,27 @@ pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<(), MovieError> 
     Ok(())
 }
 
+/// Makes `profile_id` (a `movie_profiles` id of this movie) the primary
+/// profile, clearing the previous primary. Naming the profile that is
+/// already primary changes nothing but the movie's `updated_at`, as a
+/// movie patch naming it would. A profile of another movie (or no such
+/// profile) answers [`MovieError::UnknownReference`].
+pub async fn set_primary_profile(
+    db: &DatabaseConnection,
+    movie_id: i32,
+    profile_id: i32,
+) -> Result<Movie, MovieError> {
+    update(
+        db,
+        movie_id,
+        Patch {
+            primary_profile_id: Some(profile_id),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
 /// Attaches a quality profile to a movie as a non-primary profile.
 pub async fn add_profile(
     db: &DatabaseConnection,

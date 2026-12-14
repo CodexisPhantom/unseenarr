@@ -4747,6 +4747,80 @@
         "x-permission": "library:delete"
       }
     },
+    "/api/v1/movies/{id}/profiles/{pid}/primary": {
+      "post": {
+        "tags": [
+          "movies"
+        ],
+        "summary": "Makes one attached profile the primary profile of a movie. The profile\nthat was primary stays attached. Naming the profile that is already\nprimary returns the movie unchanged in its profiles.",
+        "operationId": "make_primary_profile",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Movie id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "pid",
+            "in": "path",
+            "description": "Profile attachment id (`profiles[].id`)",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The movie with the new primary profile",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Movie"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such movie",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The profile is not a profile of this movie",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "library:edit"
+      }
+    },
     "/api/v1/movies/{id}/releases": {
       "get": {
         "tags": [
