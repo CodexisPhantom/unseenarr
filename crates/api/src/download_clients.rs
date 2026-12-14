@@ -559,7 +559,9 @@ pub async fn test_client(
 ) -> Result<Json<TestResult>, Problem> {
     let model = load(&state, id).await?.model;
     let version = match connect(&state, &model)? {
-        ConnectedClient::Sabnzbd(client) => client.test().await.map_err(sab_error)?,
+        ConnectedClient::Sabnzbd(client) => {
+            client.test(&model.category).await.map_err(sab_error)?
+        }
         ConnectedClient::Qbittorrent(client) => client.test().await.map_err(qb_error)?,
     };
     Ok(Json(TestResult { version }))
