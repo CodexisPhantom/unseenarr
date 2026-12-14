@@ -70,8 +70,17 @@ RFC 9457 problem details, `Content-Type: application/problem+json`:
 | 403 | Cookie-authenticated mutation with a foreign `Origin` (`code: "invalid_origin"`, docs/11-security.md) |
 | 404 | Resource does not exist |
 | 409 | Conflict, for example duplicate TMDB id |
+| 413 | Request body too large |
+| 415 | Missing or wrong content type for the body |
 | 422 | Validation failed |
 | 502 | An external service failed (TMDB, indexer, download client) |
+
+Requests rejected before a handler runs get the same problem shape.
+Malformed JSON, a JSON body that does not match the schema, a missing JSON
+content type, and unparsable query or path parameters answer 400 with
+`code: "bad_request"`, 422 with `code: "validation"`, or 415 with
+`code: "unsupported_media_type"`, keeping the status Axum chose for the
+rejection.
 
 A user without `library:read` gets 403 on a movie, not 404. Open question:
 hide existence with 404 once per-library scoping exists.
