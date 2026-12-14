@@ -28,6 +28,7 @@ export const navEntries: readonly NavEntry[] = [
 	{ title: 'Notifications', path: 'settings/notifications', anyOf: ['settings:read'] },
 	{ title: 'Language profiles', path: 'settings/language-profiles', anyOf: ['library:read'] },
 	{ title: 'Subtitles', path: 'settings/subtitles', anyOf: ['library:read'] },
+	{ title: 'Tags', path: 'settings/tags', anyOf: ['library:read'] },
 	{ title: 'Users', path: 'users', anyOf: ['users:manage'] },
 	{ title: 'Roles', path: 'roles', anyOf: ['roles:manage'] },
 	{

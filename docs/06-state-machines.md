@@ -49,7 +49,7 @@ stateDiagram-v2
   Completed --> Importing
   Importing --> Imported: hardlink, copy or move done
   Importing --> ImportFailed: path missing, no match, disk full
-  ImportFailed --> Importing: manual retry
+  ImportFailed --> Importing: manual retry or match to another movie
   Downloading --> Failed: error, or stalled past the limit
   Queued --> Failed: client rejected or lost the item
   Failed --> [*]: blocklisted
@@ -73,7 +73,7 @@ A failed Usenet item is blocklisted and the movie is searched again, so the next
 | Item missing from client (lost) | `Failed` after 2 consecutive polls (1 at startup reconcile) | Yes |
 | Client error (torrent `error`/`missingFiles`, SABnzbd job `Failed`) | `Failed` | Yes |
 | Stalled (no progress) | `Failed` after `downloads.stalled_timeout_minutes` without progress, default 360 (6 hours); 0 turns it off. Time while paused, while the client is unreachable, or while SABnzbd reports post-processing does not count. | Yes |
-| Import error (path missing, no match, disk full) | `ImportFailed`, no automatic retry, manual retry in the queue | No |
+| Import error (path missing, no match, disk full) | `ImportFailed`, no automatic retry, manual retry or manual match to another movie in the queue | No |
 | Manual remove from the queue | `Removed` | Only when the remove request asks for it |
 | Indexer error during search | Skip that indexer, back off, do not fail the item | No |
 

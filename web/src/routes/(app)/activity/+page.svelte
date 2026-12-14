@@ -26,6 +26,7 @@
 		historyTitle
 	} from '#lib/history.js';
 	import NoAccess from '#lib/components/no-access.svelte';
+	import QueueMatchDialog from '#lib/components/queue-match-dialog.svelte';
 	import QueueRemoveDialog from '#lib/components/queue-remove-dialog.svelte';
 	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
@@ -33,6 +34,8 @@
 	import * as Table from '#lib/components/ui/table/index.js';
 	import { qualityName } from '#lib/profiles.js';
 	import {
+		canMatchToMovie,
+		canShowMatchAction,
 		formatEta,
 		formatSpeed,
 		failureReasonLabel,
@@ -46,6 +49,7 @@
 
 	const read = $derived(session.can('queue:read'));
 	const manage = $derived(canManageBlocklist(session.me?.permissions ?? []));
+	const canMatch = $derived(canShowMatchAction(session.me?.permissions ?? []));
 
 	const queue = createQuery(() => ({
 		queryKey: ['queue'],
@@ -131,11 +135,18 @@
 
 	let removing = $state<QueueItem | null>(null);
 	let removeOpen = $state(false);
+	let matching = $state<QueueItem | null>(null);
+	let matchOpen = $state(false);
 	let unblocking = $state<BlocklistItem | null>(null);
 
 	function openRemove(item: QueueItem) {
 		removing = item;
 		removeOpen = true;
+	}
+
+	function openMatch(item: QueueItem) {
+		matching = item;
+		matchOpen = true;
 	}
 </script>
 
@@ -246,7 +257,7 @@
 						</Table.Cell>
 						{#if manage}
 							<Table.Cell class="text-end">
-								<div class="flex items-center justify-end gap-2">
+								<div class="flex flex-wrap items-center justify-end gap-2">
 									{#if item.state === 'importFailed'}
 										<Button
 											variant="outline"
@@ -255,6 +266,11 @@
 											onclick={() => retry.mutate(item)}
 										>
 											Retry
+										</Button>
+									{/if}
+									{#if canMatch && canMatchToMovie(item)}
+										<Button variant="outline" size="sm" onclick={() => openMatch(item)}>
+											Match to movie
 										</Button>
 									{/if}
 									<Button variant="outline" size="sm" onclick={() => openRemove(item)}>
@@ -476,6 +492,9 @@
 
 	{#if manage}
 		<QueueRemoveDialog bind:open={removeOpen} item={removing} />
+		{#if canMatch}
+			<QueueMatchDialog bind:open={matchOpen} item={matching} />
+		{/if}
 		<AlertDialog.Root
 			open={unblocking !== null}
 			onOpenChange={(open) => !open && (unblocking = null)}

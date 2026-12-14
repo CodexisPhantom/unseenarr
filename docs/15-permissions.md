@@ -22,12 +22,12 @@ Fixed in code as a Rust enum in `crates/core`. Format `resource:action`.
 |---|---|
 | `library:read` | See movies, collections, files and tags |
 | `library:add` | Add a movie; add a profile to a movie |
-| `library:edit` | Edit a movie, its tags, monitored state; monitor a collection; create and rename tags |
+| `library:edit` | Edit a movie, its tags, monitored state; monitor a collection; create, rename and delete tags |
 | `library:delete` | Remove a movie, with or without files |
 | `search:run` | Start a manual or automatic search |
 | `release:grab` | Send a chosen release to a download client |
 | `queue:read` | See downloads and their progress |
-| `queue:manage` | Remove, retry or blocklist downloads |
+| `queue:manage` | Remove, retry or blocklist downloads; match a failed import to another movie |
 | `import:run` | Adopt a library folder; run an import from Radarr/Sonarr/Prowlarr |
 | `subtitles:manage` | Create, edit and delete language profiles; set the language profile of a movie and the default profile; scan for, search, download and delete subtitles (M10) |
 | `indexers:read` | See indexers without secrets |
@@ -190,6 +190,7 @@ The generated OpenAPI document is authoritative. This table is the plan.
 | `POST/PATCH/DELETE /download-clients` | `clients:manage` |
 | `GET /queue`, `/history` | `queue:read` |
 | `DELETE /queue/{id}`, `POST /queue/{id}/retry`, `/blocklist` | `queue:manage` |
+| `POST /queue/{id}/match` | `queue:manage`; the Activity UI also requires `library:read` to load the movie picker |
 | `GET /events` | authenticated; events filtered per permission |
 | `GET /tasks`, `POST /tasks/{name}/run` | `system:tasks` |
 | `GET /logs` | `system:logs` |

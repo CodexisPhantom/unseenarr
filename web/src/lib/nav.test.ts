@@ -39,6 +39,11 @@ describe('entryFor', () => {
 		}
 	});
 
+	it('lists the tags page for library:read only', () => {
+		const entry = navEntries.find((candidate) => candidate.path === 'settings/tags');
+		expect(entry?.anyOf).toEqual(['library:read']);
+	});
+
 	it('guards the import page with import:run', () => {
 		expect(entryFor('import')?.anyOf).toEqual(['import:run']);
 	});
