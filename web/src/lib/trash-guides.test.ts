@@ -5,6 +5,7 @@ import {
 	selectedProfileMediaKinds,
 	changeActionLabel,
 	changeActionVariant,
+	changeReasonLabel,
 	changeSummary,
 	diffLines,
 	effectiveChanges,
@@ -16,6 +17,8 @@ import {
 	lastSyncLabel,
 	matchesGuideQuery,
 	scoreChangeLabel,
+	selectionHasChangedLocally,
+	sizeChangeLabel,
 	stateBadgeVariant,
 	stateLabel,
 	syncSummary,
@@ -25,6 +28,7 @@ import {
 	type AppliedChange,
 	type GuideItem,
 	type ScoreChange,
+	type SizeChange,
 	type SyncResult
 } from './trash-guides.js';
 
@@ -53,6 +57,7 @@ const change = (over: Partial<AppliedChange> = {}): AppliedChange => ({
 	name: 'HDR10',
 	reason: null,
 	scoreChanges: [],
+	sizeChanges: [],
 	trashId: 'radarr-custom-format-hdr10',
 	...over
 });
@@ -181,6 +186,16 @@ describe('planned changes', () => {
 		).toBe('4 items: 1 create, 1 update, 2 skip');
 	});
 
+	it('labels reasons in plain language', () => {
+		expect(changeReasonLabel('changed_locally')).toBe('Changed locally');
+		expect(changeReasonLabel('unchanged')).toBe('Up to date');
+		expect(changeReasonLabel('name_taken')).toBe('Name already in use');
+		expect(changeReasonLabel('browse_only')).toBe('Browse only');
+		expect(changeReasonLabel('something_new')).toBe('something_new');
+		expect(changeReasonLabel(null)).toBe('');
+		expect(changeReasonLabel(undefined)).toBe('');
+	});
+
 	it('leaves skipped items out of what is applied', () => {
 		const create = change();
 		const skip = change({ action: 'skip', name: 'Existing' });
@@ -222,6 +237,27 @@ describe('applyItems with a target profile', () => {
 		expect(applyItems([profile], {}, null)).toEqual([
 			{ kind: 'quality_profile', mediaKind: 'movie', trashId: 'profile', keepInSync: false }
 		]);
+	});
+
+	it('sends force only for locally changed items when overwriting', () => {
+		const edited = item({ trashId: 'edited', state: 'changed_locally' });
+		const plain = item({ trashId: 'plain' });
+
+		expect(applyItems([edited, plain], {}, null, true)).toEqual([
+			{
+				kind: 'quality_profile',
+				mediaKind: 'movie',
+				trashId: 'edited',
+				keepInSync: false,
+				force: true
+			},
+			{ kind: 'quality_profile', mediaKind: 'movie', trashId: 'plain', keepInSync: false }
+		]);
+		expect(applyItems([edited], {}, null)).toEqual([
+			{ kind: 'quality_profile', mediaKind: 'movie', trashId: 'edited', keepInSync: false }
+		]);
+		expect(selectionHasChangedLocally([plain, edited])).toBe(true);
+		expect(selectionHasChangedLocally([plain])).toBe(false);
 	});
 
 	it('sends the media kind of a show item', () => {
@@ -274,6 +310,29 @@ describe('scoreChangeLabel', () => {
 
 	it('marks a score with no previous value as new', () => {
 		expect(scoreChangeLabel(score({ oldScore: null }))).toBe('HDR: new score 500');
+	});
+});
+
+describe('sizeChangeLabel', () => {
+	const size = (over: Partial<SizeChange> = {}): SizeChange => ({
+		qualityId: 9,
+		name: 'WEBDL-1080p',
+		oldMin: 8,
+		oldPreferred: 100,
+		oldMax: 200,
+		newMin: 12.5,
+		newPreferred: 1999,
+		newMax: 2000,
+		...over
+	});
+
+	it('shows old and new limits', () => {
+		expect(sizeChangeLabel(size())).toBe('WEBDL-1080p: min 8 → 12.5, preferred 100 → 1999, max 200 → 2000');
+	});
+
+	it('names only the limits that change and marks absent ones', () => {
+		expect(sizeChangeLabel(size({ newPreferred: 100, newMax: 200 }))).toBe('WEBDL-1080p: min 8 → 12.5');
+		expect(sizeChangeLabel(size({ oldPreferred: null }))).toContain('preferred none → 1999');
 	});
 });
 
