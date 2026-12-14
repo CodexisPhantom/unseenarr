@@ -64,7 +64,9 @@ The repository root holds `docker-compose.example.yml`. Copy it to
 
 The example pulls `ghcr.io/codexisphantom/unseenarr:latest`. To build from
 a checkout instead, replace the `image` line on the Unseenarr service with
-`build: .` and run `docker compose up -d --build`.
+`build: .` and put the compose file at the checkout root, or point `build:`
+at the checkout path, for example `build: /path/to/checkout`. Then run
+`docker compose up -d --build`.
 
 Publish ports bind `127.0.0.1` on purpose. Unseenarr answers at
 `http://localhost:7979`, qBittorrent at `http://localhost:8080`, and
