@@ -564,6 +564,7 @@ async fn movie_updated_and_task_status_are_filtered_by_permission_and_emitted_on
                 imdb_id: Some("tt0133093".into()),
                 title: "The Matrix".into(),
                 original_title: None,
+                original_language: None,
                 sort_title: "matrix".into(),
                 year: 1999,
                 overview: None,

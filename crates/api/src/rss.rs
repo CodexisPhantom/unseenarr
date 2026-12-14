@@ -345,7 +345,7 @@ async fn grab_movie(
                     .model
                     .runtime
                     .and_then(|minutes| u32::try_from(minutes).ok()),
-                original_language: None,
+                original_language: movie.model.original_language.as_deref(),
                 tags: &movie.tags,
             },
             profile: &input.profile,
@@ -765,6 +765,7 @@ mod tests {
             imdb_id: None,
             title: "The Matrix".into(),
             original_title: None,
+            original_language: Some("en".into()),
             sort_title: "matrix".into(),
             year: 1999,
             overview: None,

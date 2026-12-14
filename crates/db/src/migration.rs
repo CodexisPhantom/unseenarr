@@ -45,6 +45,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0034MovieGenres),
             Box::new(M0035ShowTargets),
             Box::new(M0036DownloadClientPriority),
+            Box::new(M0037MovieOriginalLanguage),
         ]
     }
 }
@@ -2019,6 +2020,34 @@ impl MigrationTrait for M0035ShowTargets {
                 violations.len()
             )));
         }
+        Ok(())
+    }
+}
+
+struct M0037MovieOriginalLanguage;
+
+impl MigrationName for M0037MovieOriginalLanguage {
+    fn name(&self) -> &str {
+        "m0037_movie_original_language"
+    }
+}
+
+/// The original language of a movie (issue #334), as an ISO 639-1 code such
+/// as `en` or `fr`. Scoring needs it for a profile language of `original`,
+/// for counting an untagged release as the original language, and for
+/// language conditions in custom formats. Existing rows stay null until a
+/// metadata refresh fills the column.
+const M0037_UP: &str = r#"
+ALTER TABLE movies ADD COLUMN original_language text;
+"#;
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0037MovieOriginalLanguage {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .get_connection()
+            .execute_unprepared(M0037_UP)
+            .await?;
         Ok(())
     }
 }

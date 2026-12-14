@@ -2049,6 +2049,7 @@ async fn compat_movie_writes_respect_library_scope() {
                 imdb_id: None,
                 title: "Scoped B".to_owned(),
                 original_title: None,
+                original_language: None,
                 sort_title: "scoped b".to_owned(),
                 year: 2024,
                 overview: None,

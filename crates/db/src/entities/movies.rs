@@ -9,6 +9,9 @@ pub struct Model {
     pub imdb_id: Option<String>,
     pub title: String,
     pub original_title: Option<String>,
+    /// ISO 639-1 code of the original language (migration m0037). Null for
+    /// movies added before it until a metadata refresh fills it.
+    pub original_language: Option<String>,
     pub sort_title: String,
     pub year: i32,
     pub overview: Option<String>,

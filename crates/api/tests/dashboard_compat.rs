@@ -279,6 +279,7 @@ async fn seed_movie(app: &App, folder_id: i32, seed: MovieSeed) -> i32 {
                 imdb_id: None,
                 title: seed.title.into(),
                 original_title: None,
+                original_language: None,
                 sort_title: seed.title.to_lowercase(),
                 year: 2026,
                 overview: Some("An overview.".into()),

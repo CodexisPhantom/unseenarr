@@ -769,6 +769,7 @@ mod tests {
                     imdb_id: Some("tt0133093".into()),
                     title: "The Matrix".into(),
                     original_title: None,
+                    original_language: Some("en".into()),
                     sort_title: "matrix".into(),
                     year: 1999,
                     overview: None,
