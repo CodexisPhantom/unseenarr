@@ -10,6 +10,7 @@
 		allowedSummary,
 		cutoffName,
 		formatScoreSummary,
+		languageLabel,
 		type QualityProfile
 	} from '#lib/profiles.js';
 	import { session } from '#lib/session.svelte.js';
@@ -86,6 +87,7 @@
 				<Table.Row>
 					<Table.Head>Name</Table.Head>
 					<Table.Head>Kind</Table.Head>
+					<Table.Head>Language</Table.Head>
 					<Table.Head>Allowed</Table.Head>
 					<Table.Head>Cutoff</Table.Head>
 					<Table.Head>Upgrades</Table.Head>
@@ -98,6 +100,7 @@
 					<Table.Row>
 						<Table.Cell class="font-medium">{profile.name}</Table.Cell>
 						<Table.Cell>{profile.mediaKind === 'show' ? 'TV shows' : 'Movies'}</Table.Cell>
+						<Table.Cell class="text-muted-foreground">{languageLabel(profile.language)}</Table.Cell>
 						<Table.Cell class="max-w-md truncate" title={allowedSummary(profile.items)}>
 							{allowedSummary(profile.items)}
 						</Table.Cell>

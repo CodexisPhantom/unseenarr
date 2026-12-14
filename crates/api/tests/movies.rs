@@ -502,6 +502,113 @@ async fn a_second_profile_can_be_added_and_the_primary_moves_before_it_is_remove
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
+#[tokio::test]
+async fn the_primary_profile_route_moves_primary_and_is_idempotent() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let id = movie["id"].as_i64().unwrap();
+    let path = format!("{MOVIES}/{id}");
+    let first = movie["profiles"][0]["id"].as_i64().unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("{path}/profiles"),
+            Some(json!({ "qualityProfileId": lib.uhd })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let second = reply["profiles"][1]["id"].as_i64().unwrap();
+
+    // A profile id that is not attached to this movie is refused, and a
+    // missing movie answers 404.
+    let (status, _) = lib
+        .app
+        .owner(Method::POST, &format!("{path}/profiles/9999/primary"), None)
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("{MOVIES}/999/profiles/{second}/primary"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let mut rx = lib.app.state.events.subscribe();
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("{path}/profiles/{second}/primary"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["profiles"][0]["id"], second);
+    assert_eq!(reply["profiles"][0]["isPrimary"], true);
+    assert_eq!(reply["profiles"][1]["id"], first);
+    assert_eq!(reply["profiles"][1]["isPrimary"], false);
+
+    // The change records an audit event and publishes movie.updated.
+    let event = rx.try_recv().expect("expected movie.updated event");
+    assert_eq!(event.kind, "movie.updated");
+    assert_eq!(event.data, json!({ "id": id }));
+    let (_, log) = lib
+        .app
+        .owner(
+            Method::GET,
+            "/api/v1/audit-log?action=movie.primary_profile_changed",
+            None,
+        )
+        .await;
+    assert_eq!(log["total"], 1, "{log}");
+    assert_eq!(log["items"][0]["targetKind"], "movie");
+    assert_eq!(log["items"][0]["data"]["movieProfileId"], second);
+    assert_eq!(log["items"][0]["data"]["previousPrimaryProfileId"], first);
+
+    // Naming the primary profile again leaves the profiles as they are,
+    // and records and publishes nothing.
+    let (status, again) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("{path}/profiles/{second}/primary"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["profiles"], reply["profiles"]);
+    assert!(
+        matches!(
+            rx.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ),
+        "repeat call published an event"
+    );
+    let (_, log) = lib
+        .app
+        .owner(
+            Method::GET,
+            "/api/v1/audit-log?action=movie.primary_profile_changed",
+            None,
+        )
+        .await;
+    assert_eq!(log["total"], 1, "{log}");
+
+    // The old primary can now be removed.
+    let (status, _) = lib
+        .app
+        .owner(Method::DELETE, &format!("{path}/profiles/{first}"), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
 /// The movie folder with one file, written to disk and recorded.
 async fn with_file(lib: &Library, movie: &Value, name: &str, managed: bool) -> (i64, PathBuf) {
     let folder = lib.dir.path().join(movie["folderName"].as_str().unwrap());
@@ -812,6 +919,13 @@ async fn every_route_needs_its_library_permission() {
             Method::PATCH,
             path.clone(),
             Some(json!({ "monitored": true })),
+            "library:edit",
+            &editor,
+        ),
+        (
+            Method::POST,
+            format!("{path}/profiles/{profile}/primary"),
+            None,
             "library:edit",
             &editor,
         ),

@@ -9,14 +9,19 @@ import {
 	dropIndex,
 	formatScorePayload,
 	formatScoreSummary,
+	groupQualities,
 	itemDetail,
 	itemId,
 	itemName,
+	languageLabel,
 	moveItem,
+	nextGroupId,
 	qualityName,
+	renameGroup,
 	resolveCutoff,
 	setAllowed,
 	setFormatScore,
+	ungroupItem,
 	type ProfileFormatScore,
 	type ProfileItem,
 	type QualityProfile
@@ -133,6 +138,7 @@ describe('draftProblem', () => {
 		minFormatScore: 0,
 		cutoffFormatScore: 0,
 		minUpgradeFormatScore: 1,
+		language: 'any',
 		protocolPreference: null,
 		formatScores: [] as ProfileFormatScore[]
 	};
@@ -145,6 +151,10 @@ describe('draftProblem', () => {
 		expect(draftProblem({ ...ok, name: '  ' })).toMatch(/name/);
 		expect(draftProblem({ ...ok, items: [quality(7, false)] })).toMatch(/at least one/);
 		expect(draftProblem({ ...ok, cutoff: null })).toMatch(/cutoff/);
+		for (const language of ['', 'English', 'EN', 'e', 'eng1'])
+			expect(draftProblem({ ...ok, language }), language).toMatch(/Language/);
+		for (const language of ['any', 'original', 'en', 'fra'])
+			expect(draftProblem({ ...ok, language }), language).toBe('');
 		expect(draftProblem({ ...ok, minFormatScore: 1.5 })).toMatch(/whole number/);
 		expect(draftProblem({ ...ok, cutoffFormatScore: Number.NaN })).toMatch(/whole number/);
 		expect(draftProblem({ ...ok, minUpgradeFormatScore: 0 })).toMatch(/at least 1/);
@@ -167,6 +177,7 @@ describe('draftOf', () => {
 		expect(draft.minFormatScore).toBe(0);
 		expect(draft.cutoffFormatScore).toBe(0);
 		expect(draft.minUpgradeFormatScore).toBe(1);
+		expect(draft.language).toBe('any');
 		// A new profile inherits the global protocol preference.
 		expect(draft.protocolPreference).toBeNull();
 		expect(draft.formatScores).toEqual([{ customFormatId: 2, name: 'HDR', score: 0 }]);
@@ -182,6 +193,7 @@ describe('draftOf', () => {
 			minFormatScore: 50,
 			cutoffFormatScore: 500,
 			minUpgradeFormatScore: 25,
+			language: 'fr',
 			protocolPreference: 'only_torrent',
 			formatScores: [{ customFormatId: 1, name: 'HDR', score: 300 }]
 		} as QualityProfile;
@@ -193,6 +205,7 @@ describe('draftOf', () => {
 			minFormatScore: 50,
 			cutoffFormatScore: 500,
 			minUpgradeFormatScore: 25,
+			language: 'fr',
 			protocolPreference: 'only_torrent'
 		});
 		draft.items[0].allowed = false;
@@ -236,6 +249,85 @@ describe('format scores helpers', () => {
 				formatScores: scores
 			})
 		).toBe('1 scored · min 100 · cutoff 500');
+	});
+});
+
+describe('groups', () => {
+	const items: ProfileItem[] = [quality(4, true), quality(3, true), quality(15, true), quality(7, false)];
+
+	it('names a profile language for a table cell', () => {
+		expect(languageLabel('any')).toBe('Any language');
+		expect(languageLabel('original')).toBe('Original language');
+		expect(languageLabel('fr')).toBe('fr');
+	});
+
+	it('picks the first free group id from 1000', () => {
+		expect(nextGroupId(items)).toBe(1000);
+		expect(nextGroupId([group, ...items])).toBe(1000);
+		expect(
+			nextGroupId([
+				{ ...group, id: 1000 },
+				{ ...group, id: 1001 }
+			])
+		).toBe(1002);
+	});
+
+	it('groups standalone qualities at the first of them, in list order', () => {
+		const grouped = groupQualities(items, [15, 3], 'WEB 1080p');
+		expect(grouped).toEqual([
+			quality(4, true),
+			{ type: 'group', id: 1000, name: 'WEB 1080p', qualityIds: [3, 15], allowed: true },
+			quality(7, false)
+		]);
+		expect(items).toHaveLength(4);
+	});
+
+	it('refuses a group it cannot form', () => {
+		expect(groupQualities(items, [3], 'WEB')).toBeNull();
+		expect(groupQualities(items, [3, 999], 'WEB')).toBeNull();
+		// Allowed and not allowed qualities disagree.
+		expect(groupQualities(items, [3, 7], 'WEB')).toBeNull();
+		expect(groupQualities(items, [3, 15], '  ')).toBeNull();
+		expect(groupQualities([group, ...items], [3, 15], 'web 1080P')).toBeNull();
+		// A quality already in a group is not a standalone item.
+		expect(groupQualities([group, quality(7, true)], [3, 7], 'WEB')).toBeNull();
+	});
+
+	it('splits a group back into its qualities with the group allowed flag', () => {
+		expect(ungroupItem([quality(4, true), group], 1)).toEqual([
+			quality(4, true),
+			quality(3, true),
+			quality(15, true)
+		]);
+		expect(ungroupItem(items, 0)).toEqual(items);
+		expect(ungroupItem(items, 9)).toEqual(items);
+	});
+
+	it('renames a group and leaves qualities alone', () => {
+		expect(renameGroup([group, quality(7, true)], 0, 'WEB').map(itemName)).toEqual([
+			'WEB',
+			'Bluray-1080p'
+		]);
+		expect(renameGroup(items, 0, 'WEB')).toEqual(items);
+	});
+
+	it('names the first broken group rule', () => {
+		const draft = { ...draftOf(null), name: 'HD' };
+		const withGroup = (bad: ProfileItem): string =>
+			draftProblem({ ...draft, items: [quality(7, true), bad] });
+		expect(withGroup({ ...group, id: 999 })).toMatch(/Group ids/);
+		expect(withGroup({ ...group, name: '  ' })).toMatch(/Group names/);
+		expect(withGroup({ ...group, qualityIds: [3] })).toMatch(/at least two/);
+		expect(
+			withGroup({ ...group, name: 'Other', qualityIds: [3, 3] })
+		).toMatch(/appears twice/);
+		expect(withGroup({ ...group, qualityIds: [3, 9999] })).toMatch(/Unknown quality/);
+		expect(
+			draftProblem({
+				...draft,
+				items: [quality(7, true), group, { ...group, id: 1003, name: 'web 1080p' }]
+			})
+		).toMatch(/Group names/);
 	});
 });
 

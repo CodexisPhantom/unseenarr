@@ -588,6 +588,10 @@ pub fn routes() -> ApiRouter {
         .require(Permission::LibraryEdit, routes!(movies::update_movie))
         .require(Permission::LibraryDelete, routes!(movies::delete_movie))
         .require(Permission::LibraryAdd, routes!(movies::add_profile))
+        .require(
+            Permission::LibraryEdit,
+            routes!(movies::make_primary_profile),
+        )
         .require(Permission::LibraryDelete, routes!(movies::remove_profile))
         .require(Permission::LibraryRead, routes!(movies::list_files))
         .require(Permission::LibraryDelete, routes!(movies::delete_file))

@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { page } from '$app/state';
 	import { resolve } from '$app/paths';
-	import { createQuery } from '@tanstack/svelte-query';
+	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
 	import MonitoredSwitch from '#lib/components/monitored-switch.svelte';
 	import MovieDeleteDialog from '#lib/components/movie-delete-dialog.svelte';
@@ -97,6 +97,22 @@
 			if (!data) throw new Error(error?.detail ?? 'The activity queue could not be loaded.');
 			return data;
 		}
+	}));
+
+	const queryClient = useQueryClient();
+	const makePrimary = createMutation(() => ({
+		mutationFn: async (pid: number) => {
+			const { data, error } = await api.POST('/api/v1/movies/{id}/profiles/{pid}/primary', {
+				params: { path: { id, pid } }
+			});
+			if (!data)
+				throw new Error(error?.detail ?? error?.title ?? 'The movie could not be updated.');
+			return data;
+		},
+		onSuccess: async () => {
+			await queryClient.invalidateQueries({ queryKey: ['movie', id] });
+		},
+		onError: (error) => (failure = error.message)
 	}));
 
 	let editOpen = $state(false);
@@ -235,6 +251,7 @@
 					<Table.Head>File</Table.Head>
 					<Table.Head>Quality</Table.Head>
 					<Table.Head class="text-end">Size</Table.Head>
+					{#if edit && m.profiles.length > 1}<Table.Head class="text-end">Actions</Table.Head>{/if}
 				</Table.Row>
 			</Table.Header>
 			<Table.Body>
@@ -260,6 +277,20 @@
 						<Table.Cell class="break-all">{file?.relativePath ?? '—'}</Table.Cell>
 						<Table.Cell>{file ? qualityName(file.qualityId) : '—'}</Table.Cell>
 						<Table.Cell class="text-end">{file ? formatBytes(file.size) : '—'}</Table.Cell>
+						{#if edit && m.profiles.length > 1}
+							<Table.Cell class="text-end">
+								{#if !profile.isPrimary}
+									<Button
+										variant="outline"
+										size="sm"
+										disabled={makePrimary.isPending}
+										onclick={() => makePrimary.mutate(profile.id)}
+									>
+										Make primary
+									</Button>
+								{/if}
+							</Table.Cell>
+						{/if}
 					</Table.Row>
 				{/each}
 			</Table.Body>

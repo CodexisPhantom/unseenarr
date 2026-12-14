@@ -562,6 +562,11 @@ fn app_router_passes_route_coverage() {
                 Permission::LibraryAdd
             ),
             profiles(
+                Method::POST,
+                "/api/v1/movies/{id}/profiles/{pid}/primary",
+                Permission::LibraryEdit
+            ),
+            profiles(
                 Method::DELETE,
                 "/api/v1/movies/{id}/profiles/{pid}",
                 Permission::LibraryDelete

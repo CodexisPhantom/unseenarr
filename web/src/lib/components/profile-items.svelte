@@ -2,14 +2,19 @@
 	import { tick } from 'svelte';
 	import GripVerticalIcon from '@lucide/svelte/icons/grip-vertical';
 	import { Badge } from '#lib/components/ui/badge/index.js';
+	import { Button } from '#lib/components/ui/button/index.js';
 	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
+	import { Input } from '#lib/components/ui/input/index.js';
 	import {
 		dropIndex,
+		groupQualities,
 		itemDetail,
 		itemId,
 		itemName,
 		moveItem,
+		renameGroup,
 		setAllowed,
+		ungroupItem,
 		type ProfileItem
 	} from '#lib/profiles.js';
 
@@ -23,6 +28,39 @@
 	let list = $state<HTMLOListElement | null>(null);
 	let dragging = $state<number | null>(null);
 	let announcement = $state('');
+	let selected = $state<number[]>([]);
+	let groupName = $state('');
+	let groupFailure = $state('');
+
+	// A new draft (a new profile, or a change of kind) can leave selected
+	// qualities that are no longer standalone items here.
+	$effect(() => {
+		const present = new Set(
+			items.flatMap((item) => (item.type === 'quality' ? [item.qualityId] : []))
+		);
+		const kept = selected.filter((id) => present.has(id));
+		if (kept.length !== selected.length) selected = kept;
+	});
+
+	function toggleSelected(qualityId: number, checked: boolean) {
+		selected = checked
+			? [...selected, qualityId]
+			: selected.filter((id) => id !== qualityId);
+		groupFailure = '';
+	}
+
+	function groupSelected() {
+		const next = groupQualities(items, selected, groupName);
+		if (!next) {
+			groupFailure =
+				'These qualities cannot be grouped. Pick qualities that are not in a group yet, all allowed or all not allowed, and a group name this profile does not use.';
+			return;
+		}
+		selected = [];
+		groupName = '';
+		groupFailure = '';
+		onchange(next);
+	}
 
 	function announce(index: number) {
 		announcement = `${itemName(items[index])} moved to position ${index + 1} of ${items.length}.`;
@@ -112,14 +150,78 @@
 				checked={item.allowed}
 				onCheckedChange={(checked) => onchange(setAllowed(items, index, checked === true))}
 			/>
+			{#if item.type === 'quality'}
+				<Checkbox
+					aria-label="Select {itemName(item)} for a group"
+					checked={selected.includes(item.qualityId)}
+					onCheckedChange={(checked) =>
+						toggleSelected(item.qualityId, checked === true)}
+				/>
+			{/if}
 			<div class="min-w-0 flex-1">
-				<div class="truncate text-sm font-medium">{itemName(item)}</div>
 				{#if item.type === 'group'}
-					<div class="truncate text-xs text-muted-foreground">{itemDetail(item)}</div>
+					<Input
+						aria-label="Group name"
+						class="h-8 max-w-56"
+						value={item.name}
+						oninput={(event) =>
+							onchange(renameGroup(items, index, event.currentTarget.value))}
+					/>
+					<div class="mt-0.5 truncate text-xs text-muted-foreground">{itemDetail(item)}</div>
+				{:else}
+					<div class="truncate text-sm font-medium">{itemName(item)}</div>
 				{/if}
 			</div>
+			{#if item.type === 'group'}
+				<Button
+					type="button"
+					variant="ghost"
+					size="sm"
+					class="shrink-0"
+					onclick={() => onchange(ungroupItem(items, index))}
+				>
+					Ungroup
+				</Button>
+			{/if}
 			{#if id === cutoff}<Badge variant="secondary">Cutoff</Badge>{/if}
 		</li>
 	{/each}
 </ol>
+{#if selected.length > 0}
+	<div class="mt-2 flex flex-wrap items-center gap-2">
+		<Input
+			aria-label="New group name"
+			placeholder="Group name"
+			class="w-40"
+			bind:value={groupName}
+		/>
+		<Button
+			type="button"
+			variant="outline"
+			size="sm"
+			disabled={selected.length < 2 || !groupName.trim()}
+			onclick={groupSelected}
+		>
+			Group {selected.length} qualities
+		</Button>
+		<Button
+			type="button"
+			variant="ghost"
+			size="sm"
+			onclick={() => {
+				selected = [];
+				groupName = '';
+				groupFailure = '';
+			}}
+		>
+			Clear
+		</Button>
+	</div>
+	<p class="mt-1 text-xs text-muted-foreground">
+		Grouped qualities count as equal. They must all be allowed or all not allowed.
+	</p>
+	{#if groupFailure}
+		<p role="alert" class="mt-1 text-sm text-destructive">{groupFailure}</p>
+	{/if}
+{/if}
 <p class="sr-only" role="status" aria-live="polite">{announcement}</p>
