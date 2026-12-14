@@ -1161,6 +1161,102 @@ async fn arr_webhook_targets_reject_failed_at_create_and_update() {
 }
 
 #[tokio::test]
+async fn delivery_settings_are_readable_and_editable() {
+    let app = App::new().await;
+    let path = "/api/v1/settings/notifications/delivery";
+
+    let (status, defaults) = app.owner(Method::GET, path, None).await;
+    assert_eq!(status, StatusCode::OK, "{defaults}");
+    assert_eq!(
+        defaults,
+        json!({
+            "deliveryIntervalSeconds": 15,
+            "maxAttempts": 3,
+            "retrySeconds": 60,
+            "overridden": []
+        })
+    );
+
+    let (status, updated) = app
+        .owner(
+            Method::PUT,
+            path,
+            Some(json!({
+                "deliveryIntervalSeconds": 60,
+                "maxAttempts": 5,
+                "retrySeconds": 120
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["deliveryIntervalSeconds"], 60);
+    assert_eq!(updated["maxAttempts"], 5);
+    assert_eq!(updated["retrySeconds"], 120);
+
+    let (status, partial) = app
+        .owner(Method::PUT, path, Some(json!({ "maxAttempts": 7 })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{partial}");
+    assert_eq!(partial["deliveryIntervalSeconds"], 60);
+    assert_eq!(partial["maxAttempts"], 7);
+    assert_eq!(partial["retrySeconds"], 120);
+
+    let (status, stored) = app.owner(Method::GET, path, None).await;
+    assert_eq!(status, StatusCode::OK, "{stored}");
+    assert_eq!(stored, partial);
+
+    for (field, value) in [
+        ("deliveryIntervalSeconds", 0),
+        ("deliveryIntervalSeconds", 86_401),
+        ("maxAttempts", 0),
+        ("maxAttempts", 101),
+        ("retrySeconds", 0),
+        ("retrySeconds", 86_401),
+    ] {
+        let mut body = serde_json::Map::new();
+        body.insert(field.to_owned(), json!(value));
+        let (status, reply) = app
+            .owner(Method::PUT, path, Some(Value::Object(body)))
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{field}={value} {reply}"
+        );
+        assert_eq!(reply["errors"][0]["field"], field);
+    }
+}
+
+#[tokio::test]
+async fn delivery_setting_environment_overrides_are_read_only() {
+    let mut app = App::new().await;
+    let key = api::notifications::RETRY_SECONDS_KEY;
+    app.state.settings_overrides = db::settings::Overrides::from_vars([(
+        db::settings::Overrides::var_name(key),
+        "120".to_owned(),
+    )]);
+    app.router = router(app.state.clone());
+    let path = "/api/v1/settings/notifications/delivery";
+
+    let (status, current) = app.owner(Method::GET, path, None).await;
+    assert_eq!(status, StatusCode::OK, "{current}");
+    assert_eq!(current["retrySeconds"], 120);
+    assert_eq!(current["overridden"], json!(["retrySeconds"]));
+
+    let (status, reply) = app
+        .owner(Method::PUT, path, Some(json!({ "retrySeconds": 60 })))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "setting_overridden");
+    assert!(
+        reply["detail"]
+            .as_str()
+            .unwrap()
+            .contains("UNSEENARR_SETTING_NOTIFICATIONS_RETRY_SECONDS")
+    );
+}
+
+#[tokio::test]
 async fn delivery_timing_settings_are_honoured() {
     let hook = MockServer::start().await;
     Mock::given(method("POST"))
@@ -1355,6 +1451,10 @@ async fn a_sonarr_webhook_target_gets_grab_and_download_payloads() {
         ]
     );
     assert_eq!(download["isUpgrade"], false);
+    assert_eq!(
+        download["applicationUrl"],
+        "https://unseenarr.example.com/unseenarr"
+    );
     assert!(download["deletedFiles"].is_null());
     assert_eq!(download["series"]["title"], "Example Show");
     assert_eq!(download["episodes"].as_array().unwrap().len(), 1);
@@ -1393,6 +1493,10 @@ async fn a_sonarr_webhook_target_gets_grab_and_download_payloads() {
     assert_eq!(bodies.len(), 3);
     let upgrade = &bodies[2];
     assert_eq!(upgrade["eventType"], "Download");
+    assert_eq!(
+        upgrade["applicationUrl"],
+        "https://unseenarr.example.com/unseenarr"
+    );
     assert_eq!(upgrade["isUpgrade"], true);
     let deleted = upgrade["deletedFiles"].as_array().expect("deletedFiles");
     assert_eq!(deleted.len(), 1, "{upgrade}");

@@ -46,6 +46,9 @@ pub const MAX_ATTEMPTS_KEY: &str = "notifications.max_attempts";
 /// attempts made.
 pub const RETRY_SECONDS_KEY: &str = "notifications.retry_seconds";
 
+pub(crate) const MAX_DELIVERY_INTERVAL_SECONDS: i64 = 86_400;
+const MAX_CONFIGURED_ATTEMPTS: i64 = 100;
+const MAX_RETRY_SECONDS: i64 = 86_400;
 const BATCH: u64 = 50;
 const MAX_ERROR_CHARS: usize = 500;
 
@@ -101,6 +104,27 @@ pub struct NotificationTargetPatch {
     url: Option<String>,
     events: Option<Vec<String>>,
     enabled: Option<bool>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationDeliverySettings {
+    /// Seconds between scheduled notification delivery runs (1 to 86400).
+    delivery_interval_seconds: i64,
+    /// Failed sends before a delivery is dropped (1 to 100).
+    max_attempts: i64,
+    /// Base retry wait in seconds, multiplied by the number of attempts (1 to 86400).
+    retry_seconds: i64,
+    /// Fields set by environment variables; they are read-only.
+    overridden: Vec<&'static str>,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationDeliverySettingsPatch {
+    delivery_interval_seconds: Option<i64>,
+    max_attempts: Option<i64>,
+    retry_seconds: Option<i64>,
 }
 
 fn failed(error: impl std::fmt::Display) -> Problem {
@@ -210,30 +234,47 @@ fn application_url(state: &AppState) -> String {
     application_url_from(state.base_origin.as_deref(), &state.base_path)
 }
 
-/// A usable positive setting value: the parsed value when present and
-/// positive, else the default.
-fn positive_or(value: Option<i64>, default: i64) -> i64 {
-    value.filter(|value| *value > 0).unwrap_or(default).max(1)
+/// Clamps a parsed setting to its supported range; unparsable values use the
+/// default instead.
+fn bounded_or(value: Option<i64>, default: i64, maximum: i64) -> i64 {
+    value.unwrap_or(default).clamp(1, maximum.max(1))
 }
 
 /// Reads one whole-number setting (environment override first, then the
-/// table), falling back to `default` and clamping to at least 1.
-async fn setting_i64(state: &AppState, key: &str, default: i64) -> i64 {
-    if let Some(raw) = state.settings_overrides.get(key) {
-        return positive_or(raw.expose().trim().parse::<i64>().ok(), default);
-    }
-    let stored = db::settings::get_i64(&state.db, key).await.ok().flatten();
-    positive_or(stored, default)
+/// table), falling back to `default` and clamping to the supported range.
+async fn setting_i64(state: &AppState, key: &str, default: i64, maximum: i64) -> i64 {
+    let value = if let Some(raw) = state.settings_overrides.get(key) {
+        raw.expose().trim().parse::<i64>().ok()
+    } else {
+        db::settings::get_i64(&state.db, key).await.ok().flatten()
+    };
+    bounded_or(value, default, maximum)
 }
 
 async fn max_attempts(state: &AppState) -> i32 {
-    i32::try_from(setting_i64(state, MAX_ATTEMPTS_KEY, i64::from(MAX_ATTEMPTS)).await)
-        .unwrap_or(MAX_ATTEMPTS)
+    i32::try_from(
+        setting_i64(
+            state,
+            MAX_ATTEMPTS_KEY,
+            i64::from(MAX_ATTEMPTS),
+            MAX_CONFIGURED_ATTEMPTS,
+        )
+        .await,
+    )
+    .unwrap_or(MAX_ATTEMPTS)
 }
 
 async fn retry_seconds(state: &AppState) -> u64 {
-    u64::try_from(setting_i64(state, RETRY_SECONDS_KEY, RETRY_SECONDS as i64).await)
-        .unwrap_or(RETRY_SECONDS)
+    u64::try_from(
+        setting_i64(
+            state,
+            RETRY_SECONDS_KEY,
+            RETRY_SECONDS as i64,
+            MAX_RETRY_SECONDS,
+        )
+        .await,
+    )
+    .unwrap_or(RETRY_SECONDS)
 }
 
 fn checked_name(name: &str) -> Result<String, Problem> {
@@ -251,6 +292,137 @@ fn encrypted_url(state: &AppState, url: &str) -> Result<String, Problem> {
         return Err(Problem::validation("url", &error.to_string()));
     }
     Ok(encrypt(&state.secrets, &Secret::new(url)))
+}
+
+const DELIVERY_SETTINGS_FIELDS: [(&str, &str); 3] = [
+    ("deliveryIntervalSeconds", DELIVERY_INTERVAL_KEY),
+    ("maxAttempts", MAX_ATTEMPTS_KEY),
+    ("retrySeconds", RETRY_SECONDS_KEY),
+];
+
+async fn current_delivery_settings(state: &AppState) -> NotificationDeliverySettings {
+    NotificationDeliverySettings {
+        delivery_interval_seconds: setting_i64(
+            state,
+            DELIVERY_INTERVAL_KEY,
+            DELIVERY_INTERVAL_SECONDS as i64,
+            MAX_DELIVERY_INTERVAL_SECONDS,
+        )
+        .await,
+        max_attempts: setting_i64(
+            state,
+            MAX_ATTEMPTS_KEY,
+            i64::from(MAX_ATTEMPTS),
+            MAX_CONFIGURED_ATTEMPTS,
+        )
+        .await,
+        retry_seconds: retry_seconds(state).await as i64,
+        overridden: DELIVERY_SETTINGS_FIELDS
+            .iter()
+            .filter(|(_, key)| state.settings_overrides.contains(key))
+            .map(|(field, _)| *field)
+            .collect(),
+    }
+}
+
+fn overridden_setting(key: &str) -> Problem {
+    let mut problem = Problem::conflict("setting_overridden", "The environment sets this setting");
+    problem.detail = Some(format!(
+        "Change {} in the environment instead.",
+        db::settings::Overrides::var_name(key)
+    ));
+    problem
+}
+
+/// Reads the notification delivery schedule and retry limits.
+#[utoipa::path(
+    get,
+    path = "/api/v1/settings/notifications/delivery",
+    operation_id = "get_notification_delivery_settings",
+    tag = "settings",
+    responses(
+        (status = 200, description = "Notification delivery settings", body = NotificationDeliverySettings),
+        (status = 403, description = "Permission denied", body = Problem),
+    )
+)]
+pub async fn get_delivery_settings(
+    _: Require<SettingsRead>,
+    State(state): State<AppState>,
+) -> Json<NotificationDeliverySettings> {
+    Json(current_delivery_settings(&state).await)
+}
+
+/// Changes the notification delivery schedule and retry limits.
+#[utoipa::path(
+    put,
+    path = "/api/v1/settings/notifications/delivery",
+    operation_id = "update_notification_delivery_settings",
+    tag = "settings",
+    request_body = NotificationDeliverySettingsPatch,
+    responses(
+        (status = 200, description = "Notification delivery settings after the change", body = NotificationDeliverySettings),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 409, description = "The environment sets this setting", body = Problem),
+        (status = 422, description = "A value is out of range", body = Problem),
+    )
+)]
+pub async fn update_delivery_settings(
+    caller: Require<SettingsManage>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Json(body): Json<NotificationDeliverySettingsPatch>,
+) -> Result<Json<NotificationDeliverySettings>, Problem> {
+    for ((field, key), (value, minimum, maximum)) in DELIVERY_SETTINGS_FIELDS.iter().zip([
+        (
+            body.delivery_interval_seconds,
+            1,
+            MAX_DELIVERY_INTERVAL_SECONDS,
+        ),
+        (body.max_attempts, 1, MAX_CONFIGURED_ATTEMPTS),
+        (body.retry_seconds, 1, MAX_RETRY_SECONDS),
+    ]) {
+        let Some(value) = value else { continue };
+        if state.settings_overrides.contains(key) {
+            return Err(overridden_setting(key));
+        }
+        if !(minimum..=maximum).contains(&value) {
+            return Err(Problem::validation(
+                field,
+                &format!("must be between {minimum} and {maximum}"),
+            ));
+        }
+    }
+
+    let before = current_delivery_settings(&state).await;
+    if let Some(value) = body.delivery_interval_seconds {
+        db::settings::set_i64(&state.db, DELIVERY_INTERVAL_KEY, value)
+            .await
+            .map_err(failed)?;
+    }
+    if let Some(value) = body.max_attempts {
+        db::settings::set_i64(&state.db, MAX_ATTEMPTS_KEY, value)
+            .await
+            .map_err(failed)?;
+    }
+    if let Some(value) = body.retry_seconds {
+        db::settings::set_i64(&state.db, RETRY_SECONDS_KEY, value)
+            .await
+            .map_err(failed)?;
+    }
+    let after = current_delivery_settings(&state).await;
+    let changes = Changes::new()
+        .field(
+            "deliveryIntervalSeconds",
+            before.delivery_interval_seconds,
+            after.delivery_interval_seconds,
+        )
+        .field("maxAttempts", before.max_attempts, after.max_attempts)
+        .field("retrySeconds", before.retry_seconds, after.retry_seconds);
+    let event = Event::new("setting.updated")
+        .target("setting", "notifications_delivery")
+        .data(changes.into_data());
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    Ok(Json(after))
 }
 
 /// Every notification target, ordered by name.
@@ -494,7 +666,8 @@ fn discord_content(event: &str, payload: &Value) -> String {
 }
 
 /// Sends every due delivery and returns how many succeeded. A failure waits
-/// and tries again, up to [`MAX_ATTEMPTS`] sends in all.
+/// and tries again, up to the configured `notifications.max_attempts` sends
+/// in all (default [`MAX_ATTEMPTS`]).
 pub async fn deliver_pending(state: &AppState) -> usize {
     let due = match db::notifications::due(&state.db, &db::now(), BATCH).await {
         Ok(due) => due,
@@ -1321,10 +1494,11 @@ mod tests {
     }
 
     #[test]
-    fn timing_settings_fall_back_and_clamp_to_positive() {
-        assert_eq!(positive_or(None, 3), 3);
-        assert_eq!(positive_or(Some(5), 3), 5);
-        assert_eq!(positive_or(Some(0), 3), 3);
-        assert_eq!(positive_or(Some(-2), 3), 3);
+    fn timing_settings_fall_back_and_clamp_to_supported_ranges() {
+        assert_eq!(bounded_or(None, 3, 100), 3);
+        assert_eq!(bounded_or(Some(5), 3, 100), 5);
+        assert_eq!(bounded_or(Some(0), 3, 100), 1);
+        assert_eq!(bounded_or(Some(-2), 3, 100), 1);
+        assert_eq!(bounded_or(Some(101), 3, 100), 100);
     }
 }

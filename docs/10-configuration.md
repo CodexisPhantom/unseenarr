@@ -99,9 +99,9 @@ Settings. A missing row means the default below.
 | `tasks.requests_expire_interval_hours` | `24` (design, ADR 0013) | `settings:manage` |
 | `trakt.client_id` | none (secret; design, ADR 0014) | `settings:manage` |
 | `tasks.lists_sync_interval_hours` | `24` (design, ADR 0014) | `settings:manage` |
-| `tasks.notifications_delivery_interval_seconds` | `15`; how often due notification deliveries are sent (at most 50 per run) | `settings:manage` |
-| `notifications.max_attempts` | `3`; sends before a notification delivery is dropped | `settings:manage` |
-| `notifications.retry_seconds` | `60`; a failed notification delivery waits this times the attempts made before it is tried again | `settings:manage` |
+| `tasks.notifications_delivery_interval_seconds` | `15` seconds; how often due notification deliveries are sent (1-86400, at most 50 per run) | `settings:manage` |
+| `notifications.max_attempts` | `3`; sends before a notification delivery is dropped (1-100) | `settings:manage` |
+| `notifications.retry_seconds` | `60` seconds; a failed notification delivery waits this long multiplied by the number of attempts made before it is tried again (1-86400) | `settings:manage` |
 
 Stored in their own tables, not in `settings`: root folders, quality
 profiles, quality definitions, custom formats, indexers, download clients
@@ -119,8 +119,11 @@ environment. `<KEY>` is the key in upper case with `.` written as `_`:
 `tmdb.api_key` is `UNSEENARR_SETTING_TMDB_API_KEY`, `tmdb.language` is
 `UNSEENARR_SETTING_TMDB_LANGUAGE`, `tvdb.api_key` is
 `UNSEENARR_SETTING_TVDB_API_KEY` and `metadata.provider_order` is
-`UNSEENARR_SETTING_METADATA_PROVIDER_ORDER`. Variables are read once at startup; an empty
-value does not override.
+`UNSEENARR_SETTING_METADATA_PROVIDER_ORDER`. Notification delivery settings
+use `UNSEENARR_SETTING_TASKS_NOTIFICATIONS_DELIVERY_INTERVAL_SECONDS`,
+`UNSEENARR_SETTING_NOTIFICATIONS_MAX_ATTEMPTS` and
+`UNSEENARR_SETTING_NOTIFICATIONS_RETRY_SECONDS`. Variables are read once at
+startup; an empty value does not override.
 
 - The environment value wins over the table. The table is never written for
   an overridden key, and a secret in the environment is not stored.

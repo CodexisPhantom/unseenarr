@@ -7265,6 +7265,98 @@
         "x-permission": "settings:manage"
       }
     },
+    "/api/v1/settings/notifications/delivery": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Reads the notification delivery schedule and retry limits.",
+        "operationId": "get_notification_delivery_settings",
+        "responses": {
+          "200": {
+            "description": "Notification delivery settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationDeliverySettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:read"
+      },
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Changes the notification delivery schedule and retry limits.",
+        "operationId": "update_notification_delivery_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NotificationDeliverySettingsPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Notification delivery settings after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationDeliverySettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The environment sets this setting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A value is out of range",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      }
+    },
     "/api/v1/settings/notifications/{id}": {
       "delete": {
         "tags": [
@@ -14196,6 +14288,65 @@
               "type": "integer",
               "format": "int32"
             }
+          }
+        }
+      },
+      "NotificationDeliverySettings": {
+        "type": "object",
+        "required": [
+          "deliveryIntervalSeconds",
+          "maxAttempts",
+          "retrySeconds",
+          "overridden"
+        ],
+        "properties": {
+          "deliveryIntervalSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Seconds between scheduled notification delivery runs (1 to 86400)."
+          },
+          "maxAttempts": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Failed sends before a delivery is dropped (1 to 100)."
+          },
+          "overridden": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Fields set by environment variables; they are read-only."
+          },
+          "retrySeconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Base retry wait in seconds, multiplied by the number of attempts (1 to 86400)."
+          }
+        }
+      },
+      "NotificationDeliverySettingsPatch": {
+        "type": "object",
+        "properties": {
+          "deliveryIntervalSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "maxAttempts": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "retrySeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
           }
         }
       },

@@ -891,8 +891,18 @@ fn app_router_passes_route_coverage() {
                 Permission::SettingsRead
             ),
             profiles(
+                Method::GET,
+                "/api/v1/settings/notifications/delivery",
+                Permission::SettingsRead
+            ),
+            profiles(
                 Method::POST,
                 "/api/v1/settings/notifications",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::PUT,
+                "/api/v1/settings/notifications/delivery",
                 Permission::SettingsManage
             ),
             profiles(

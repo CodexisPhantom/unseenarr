@@ -419,3 +419,21 @@ async fn the_notification_delivery_interval_setting_applies() {
         .unwrap();
     assert_eq!(row.interval_seconds, 60);
 }
+
+#[tokio::test]
+async fn the_notification_delivery_interval_is_capped_at_one_day() {
+    let (state, _dir) = temp_state().await;
+    db::settings::set_i64(
+        &state.db,
+        api::notifications::DELIVERY_INTERVAL_KEY,
+        i64::MAX,
+    )
+    .await
+    .unwrap();
+    let _scheduler = Scheduler::new(state.clone()).await.unwrap();
+    let row = db::tasks::find(&state.db, "notifications.deliver")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.interval_seconds, 86_400);
+}

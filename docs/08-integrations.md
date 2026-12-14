@@ -552,9 +552,10 @@ Delivery is queued in `notification_deliveries` (see
 [04-database.md](04-database.md)): the `notifications.deliver` task sends
 due rows every `tasks.notifications_delivery_interval_seconds` seconds
 (default 15, at most 50 per run), a failed send waits
-`notifications.retry_seconds` (default 60) times the attempts made, and a
-delivery is dropped after `notifications.max_attempts` (default 3)
-failed sends ([10-configuration.md](10-configuration.md) lists the keys).
+`notifications.retry_seconds` (default 60) multiplied by the number of
+attempts made, and a delivery is dropped after `notifications.max_attempts`
+(default 3) failed sends ([10-configuration.md](10-configuration.md) lists
+the keys).
 Every arr payload carries `applicationUrl`, the origin and sub-path of
 `UNSEENARR_BASE_URL`, empty when no base URL is configured, so a
 companion tool can link back to this instance.
