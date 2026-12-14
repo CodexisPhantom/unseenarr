@@ -65,8 +65,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let secret = api::auth::load_secret(std::env::var("UNSEENARR_SECRET").ok(), &data_dir)?;
+    // One shutdown token for the signal handler, the scheduler and the SSE
+    // streams (issue #374, docs/02-architecture.md "Shutdown order").
+    let shutdown = api::shutdown::ShutdownToken::new();
     let state = api::AppState::new(db, &secret, base_url.as_deref())
         .await?
+        .with_shutdown(shutdown.clone())
         .with_logs_dir(logs_dir)
         .with_backups_dir(backups_dir);
     api::logs::prune_expired_on_startup(&state).await;
@@ -79,21 +83,39 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let bind = std::env::var("UNSEENARR_BIND").unwrap_or("0.0.0.0:7979".into());
-    let listener = tokio::net::TcpListener::bind(&bind).await?;
+    let listener = match tokio::net::TcpListener::bind(&bind).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            // The loops are already running; drain them instead of
+            // dropping them with the runtime.
+            scheduler.shutdown().await;
+            return Err(error.into());
+        }
+    };
     tracing::info!(%bind, "listening");
-    axum::serve(
+    let served = axum::serve(
         listener,
         api::router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown())
-    .await?;
+    .with_graceful_shutdown(wait_for_shutdown_signal(shutdown))
+    .await;
+    // The signal already cancelled the token, so SSE streams have ended
+    // and an in-flight run has recorded `failed`. Await the loops here so
+    // those writes land before the runtime is dropped. Draining also
+    // covers a serve error, where no signal cancelled the token.
+    tracing::info!("draining background tasks");
+    scheduler.shutdown().await;
+    served?;
     tracing::info!("stopped");
     Ok(())
 }
 
-/// Resolves on Ctrl+C, and on SIGTERM (what `docker stop` sends). The process
-/// is PID 1 in the container, where SIGTERM does nothing without a handler.
-async fn shutdown() {
+/// Waits for Ctrl+C, and for SIGTERM (what `docker stop` sends), then
+/// cancels `token`. The process is PID 1 in the container, where SIGTERM
+/// does nothing without a handler. Cancelling here, as graceful shutdown
+/// begins, wakes the scheduler loops and ends the SSE streams that would
+/// otherwise hold the HTTP server open (issue #374).
+async fn wait_for_shutdown_signal(token: api::shutdown::ShutdownToken) {
     let ctrl_c = tokio::signal::ctrl_c();
     #[cfg(unix)]
     {
@@ -106,4 +128,5 @@ async fn shutdown() {
     }
     #[cfg(not(unix))]
     let _ = ctrl_c.await;
+    token.cancel();
 }
