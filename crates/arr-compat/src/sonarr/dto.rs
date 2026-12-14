@@ -10,7 +10,18 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+/// Deserializes `null` as `T::default()`, so nullable upstream fields that
+/// Sonarr emits as `null` parse into the same defaults as omitted keys while
+/// keeping serialisation unchanged.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
 
 /// A string enum with the wire names of the upstream schema. The first
 /// variant is the default.
@@ -188,6 +199,17 @@ wire_enum!(HealthCheckResult {
     Warning = "warning",
     Error = "error",
 });
+wire_enum!(PrivacyLevel {
+    Normal = "normal",
+    Password = "password",
+    ApiKey = "apiKey",
+    UserName = "userName",
+});
+wire_enum!(ProviderMessageType {
+    Info = "info",
+    Warning = "warning",
+    Error = "error",
+});
 wire_enum!(EpisodeHistoryEventType {
     Unknown = "unknown",
     Grabbed = "grabbed",
@@ -228,6 +250,7 @@ impl Default for Timestamp {
 #[serde(default, rename_all = "camelCase")]
 pub struct Language {
     pub id: i32,
+    #[serde(deserialize_with = "null_as_default")]
     pub name: String,
 }
 
@@ -244,6 +267,7 @@ impl Default for Language {
 #[serde(default, rename_all = "camelCase")]
 pub struct Quality {
     pub id: i32,
+    #[serde(deserialize_with = "null_as_default")]
     pub name: String,
     pub source: QualitySource,
     pub resolution: i32,
@@ -277,10 +301,13 @@ pub struct QualityModel {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AlternateTitleResource {
+    #[serde(deserialize_with = "null_as_default")]
     pub title: String,
     pub season_number: Option<i32>,
     pub scene_season_number: Option<i32>,
+    #[serde(deserialize_with = "null_as_default")]
     pub scene_origin: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub comment: String,
 }
 
@@ -288,7 +315,9 @@ pub struct AlternateTitleResource {
 #[serde(default, rename_all = "camelCase")]
 pub struct MediaCover {
     pub cover_type: MediaCoverTypes,
+    #[serde(deserialize_with = "null_as_default")]
     pub url: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub remote_url: String,
 }
 
@@ -352,8 +381,10 @@ pub struct SeasonStatisticsResource {
 pub struct SeasonResource {
     pub season_number: i32,
     pub monitored: bool,
+    #[serde(deserialize_with = "null_as_default")]
     pub title: String,
     pub statistics: SeasonStatisticsResource,
+    #[serde(deserialize_with = "null_as_default")]
     pub images: Vec<MediaCover>,
 }
 
@@ -373,27 +404,42 @@ pub struct SeriesStatisticsResource {
 #[serde(default, rename_all = "camelCase")]
 pub struct SeriesResource {
     pub id: i32,
+    #[serde(deserialize_with = "null_as_default")]
     pub title: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub alternate_titles: Vec<AlternateTitleResource>,
+    #[serde(deserialize_with = "null_as_default")]
     pub sort_title: String,
     pub status: SeriesStatusType,
     pub ended: bool,
+    #[serde(deserialize_with = "null_as_default")]
     pub profile_name: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub overview: String,
     pub next_airing: Option<Timestamp>,
     pub previous_airing: Option<Timestamp>,
+    #[serde(deserialize_with = "null_as_default")]
     pub network: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub air_time: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub images: Vec<MediaCover>,
     pub language: Language,
     pub original_language: Language,
+    #[serde(deserialize_with = "null_as_default")]
     pub remote_poster: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub season_type: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub seasons: Vec<SeasonResource>,
+    #[serde(deserialize_with = "null_as_default")]
     pub season_types: Vec<SeasonTypeResource>,
+    #[serde(deserialize_with = "null_as_default")]
     pub translations: Vec<SeriesTranslationResource>,
     pub year: i32,
+    #[serde(deserialize_with = "null_as_default")]
     pub path: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub pending_path: String,
     pub quality_profile_id: i32,
     pub season_folder: bool,
@@ -408,16 +454,27 @@ pub struct SeriesResource {
     pub first_aired: Option<Timestamp>,
     pub last_aired: Option<Timestamp>,
     pub series_type: SeriesTypes,
+    #[serde(deserialize_with = "null_as_default")]
     pub clean_title: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub original_title: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub clean_original_title: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub imdb_id: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub title_slug: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub root_folder_path: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub folder: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub folders: Vec<SeriesFolderResource>,
+    #[serde(deserialize_with = "null_as_default")]
     pub certification: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub genres: Vec<String>,
+    #[serde(deserialize_with = "null_as_default")]
     pub tags: Vec<i32>,
     pub added: Timestamp,
     pub add_options: AddSeriesOptions,
@@ -458,18 +515,27 @@ pub struct MediaInfoResource {
     pub id: i32,
     pub audio_bitrate: i64,
     pub audio_channels: f64,
+    #[serde(deserialize_with = "null_as_default")]
     pub audio_codec: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub audio_languages: String,
     pub audio_stream_count: i32,
     pub video_bit_depth: i32,
     pub video_bitrate: i64,
+    #[serde(deserialize_with = "null_as_default")]
     pub video_codec: String,
     pub video_fps: f64,
+    #[serde(deserialize_with = "null_as_default")]
     pub video_dynamic_range: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub video_dynamic_range_type: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub resolution: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub run_time: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub scan_type: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub subtitles: String,
 }
 
@@ -479,14 +545,20 @@ pub struct EpisodeFileResource {
     pub id: i32,
     pub series_id: i32,
     pub season_number: i32,
+    #[serde(deserialize_with = "null_as_default")]
     pub relative_path: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub path: String,
     pub size: i64,
     pub date_added: Timestamp,
+    #[serde(deserialize_with = "null_as_default")]
     pub scene_name: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub release_group: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub languages: Vec<Language>,
     pub quality: QualityModel,
+    #[serde(deserialize_with = "null_as_default")]
     pub custom_formats: Vec<CustomFormatResource>,
     pub custom_format_score: i32,
     pub indexer_flags: Option<i32>,
@@ -504,12 +576,15 @@ pub struct EpisodeResource {
     pub episode_file_id: i32,
     pub season_number: i32,
     pub episode_number: i32,
+    #[serde(deserialize_with = "null_as_default")]
     pub title: String,
     pub air_date: Option<String>,
     pub air_date_utc: Option<Timestamp>,
     pub last_search_time: Option<Timestamp>,
     pub runtime: i32,
+    #[serde(deserialize_with = "null_as_default")]
     pub finale_type: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub overview: String,
     pub episode_file: Option<EpisodeFileResource>,
     pub has_file: bool,
@@ -520,6 +595,7 @@ pub struct EpisodeResource {
     pub scene_season_number: Option<i32>,
     pub unverified_scene_numbering: bool,
     pub series: Option<SeriesResource>,
+    #[serde(deserialize_with = "null_as_default")]
     pub images: Vec<MediaCover>,
 }
 
@@ -535,6 +611,7 @@ pub struct EpisodesMonitoredResource {
 pub struct ProfileFormatItemResource {
     pub id: i32,
     pub format: i32,
+    #[serde(deserialize_with = "null_as_default")]
     pub name: String,
     pub score: i32,
 }
@@ -545,8 +622,10 @@ pub struct ProfileFormatItemResource {
 #[serde(default, rename_all = "camelCase")]
 pub struct QualityProfileQualityItemResource {
     pub id: i32,
+    #[serde(deserialize_with = "null_as_default")]
     pub name: String,
     pub quality: Option<Quality>,
+    #[serde(deserialize_with = "null_as_default")]
     pub items: Vec<QualityProfileQualityItemResource>,
     pub allowed: bool,
     pub min_size: Option<f64>,
@@ -558,13 +637,16 @@ pub struct QualityProfileQualityItemResource {
 #[serde(default, rename_all = "camelCase")]
 pub struct QualityProfileResource {
     pub id: i32,
+    #[serde(deserialize_with = "null_as_default")]
     pub name: String,
     pub upgrade_allowed: bool,
     pub cutoff: i32,
+    #[serde(deserialize_with = "null_as_default")]
     pub items: Vec<QualityProfileQualityItemResource>,
     pub min_format_score: i32,
     pub cutoff_format_score: i32,
     pub min_upgrade_format_score: i32,
+    #[serde(deserialize_with = "null_as_default")]
     pub format_items: Vec<ProfileFormatItemResource>,
 }
 
@@ -589,8 +671,11 @@ pub struct LanguageProfileResource {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UnmappedFolder {
+    #[serde(deserialize_with = "null_as_default")]
     pub name: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub path: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub relative_path: String,
 }
 
@@ -598,10 +683,12 @@ pub struct UnmappedFolder {
 #[serde(default, rename_all = "camelCase")]
 pub struct RootFolderResource {
     pub id: i32,
+    #[serde(deserialize_with = "null_as_default")]
     pub path: String,
     pub accessible: bool,
     pub free_space: Option<i64>,
     pub total_space: Option<i64>,
+    #[serde(deserialize_with = "null_as_default")]
     pub unmapped_folders: Vec<UnmappedFolder>,
 }
 
@@ -609,6 +696,7 @@ pub struct RootFolderResource {
 #[serde(default, rename_all = "camelCase")]
 pub struct TagResource {
     pub id: i32,
+    #[serde(deserialize_with = "null_as_default")]
     pub label: String,
 }
 
@@ -728,17 +816,24 @@ pub struct CommandResource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SystemResource {
+    #[serde(deserialize_with = "null_as_default")]
     pub app_name: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub instance_name: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub version: String,
     pub build_time: Timestamp,
     pub is_debug: bool,
     pub is_production: bool,
     pub is_admin: bool,
     pub is_user_interactive: bool,
+    #[serde(deserialize_with = "null_as_default")]
     pub startup_path: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub app_data: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub os_name: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub os_version: String,
     pub is_net_core: bool,
     pub is_linux: bool,
@@ -747,18 +842,27 @@ pub struct SystemResource {
     pub is_docker: bool,
     pub is_containerized: bool,
     pub mode: RuntimeMode,
+    #[serde(deserialize_with = "null_as_default")]
     pub branch: String,
     pub authentication: AuthenticationType,
+    #[serde(deserialize_with = "null_as_default")]
     pub sqlite_version: String,
     pub migration_version: i32,
+    #[serde(deserialize_with = "null_as_default")]
     pub url_base: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub runtime_version: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub runtime_name: String,
     pub start_time: Timestamp,
+    #[serde(deserialize_with = "null_as_default")]
     pub package_version: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub package_author: String,
     pub package_update_mechanism: UpdateMechanism,
+    #[serde(deserialize_with = "null_as_default")]
     pub package_update_mechanism_message: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub database_version: String,
     pub database_type: DatabaseType,
 }
@@ -850,6 +954,138 @@ pub struct HistoryResource {
 }
 
 pub type HistoryResourcePagingResource = Paging<HistoryResource>;
+
+/// One option of a select field. Sonarr has no `dividerAfter` here.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SelectOption {
+    pub value: i32,
+    #[serde(deserialize_with = "null_as_default")]
+    pub name: String,
+    pub order: i32,
+    #[serde(deserialize_with = "null_as_default")]
+    pub hint: String,
+}
+
+/// One configuration field of an indexer or download client.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Field {
+    pub order: i32,
+    #[serde(deserialize_with = "null_as_default")]
+    pub name: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub label: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub unit: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub help_text: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub help_text_warning: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub help_link: String,
+    pub value: Option<serde_json::Value>,
+    #[serde(rename = "type", deserialize_with = "null_as_default")]
+    pub kind: String,
+    pub advanced: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub select_options: Vec<SelectOption>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub select_options_provider_action: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub section: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub hidden: String,
+    pub privacy: PrivacyLevel,
+    #[serde(deserialize_with = "null_as_default")]
+    pub placeholder: String,
+    pub is_float: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ProviderMessage {
+    #[serde(deserialize_with = "null_as_default")]
+    pub message: String,
+    #[serde(rename = "type")]
+    pub kind: ProviderMessageType,
+}
+
+/// `GET /indexer`: one indexer of the source instance.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct IndexerResource {
+    pub id: i32,
+    #[serde(deserialize_with = "null_as_default")]
+    pub name: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub fields: Vec<Field>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub implementation_name: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub implementation: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub config_contract: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub info_link: String,
+    pub message: Option<ProviderMessage>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub tags: Vec<i32>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub presets: Vec<IndexerResource>,
+    pub enable_rss: bool,
+    pub enable_automatic_search: bool,
+    pub enable_interactive_search: bool,
+    pub supports_rss: bool,
+    pub supports_search: bool,
+    pub protocol: DownloadProtocol,
+    pub priority: i32,
+    pub season_search_maximum_single_episode_age: i32,
+    pub download_client_id: i32,
+}
+
+impl IndexerResource {
+    /// Looks up a configuration field by its Sonarr name (such as `baseUrl`).
+    pub fn field(&self, name: &str) -> Option<&Field> {
+        self.fields.iter().find(|field| field.name == name)
+    }
+}
+
+/// `GET /downloadclient`: one download client of the source instance.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DownloadClientResource {
+    pub id: i32,
+    #[serde(deserialize_with = "null_as_default")]
+    pub name: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub fields: Vec<Field>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub implementation_name: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub implementation: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub config_contract: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub info_link: String,
+    pub message: Option<ProviderMessage>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub tags: Vec<i32>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub presets: Vec<DownloadClientResource>,
+    pub enable: bool,
+    pub protocol: DownloadProtocol,
+    pub priority: i32,
+    pub remove_completed_downloads: bool,
+    pub remove_failed_downloads: bool,
+}
+
+impl DownloadClientResource {
+    /// Looks up a configuration field by its Sonarr name (such as `host`).
+    pub fn field(&self, name: &str) -> Option<&Field> {
+        self.fields.iter().find(|field| field.name == name)
+    }
+}
 
 /// `GET /queue/status`: how many queue records there are and whether any
 /// of them is in error or warning, split by whether the series is known.

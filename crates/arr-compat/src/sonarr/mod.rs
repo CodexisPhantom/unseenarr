@@ -2,6 +2,7 @@
 //! section D "Sonarr endpoints (M8)"): the resources in [`dto`] and the
 //! mapping in [`map`].
 
+pub mod client;
 pub mod dto;
 pub mod map;
 pub mod webhook;
