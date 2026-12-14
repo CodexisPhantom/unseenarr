@@ -22,6 +22,7 @@
 		selectedProfileMediaKinds,
 		changeActionLabel,
 		changeActionVariant,
+		changeReasonLabel,
 		changeSummary,
 		diffLines,
 		effectiveChanges,
@@ -34,6 +35,8 @@
 		lastSyncLabel,
 		matchesGuideQuery,
 		scoreChangeLabel,
+		selectionHasChangedLocally,
+		sizeChangeLabel,
 		stateBadgeVariant,
 		stateLabel,
 		syncSummary,
@@ -75,6 +78,8 @@
 	let keepInSync = $state<Record<string, boolean>>({});
 	// The existing profile a guide profile overwrites, or null to create one.
 	let targetProfileId = $state<number | null>(null);
+	// Replace items changed locally with the guide version instead of skipping them.
+	let overwriteLocal = $state(false);
 	let notice = $state('');
 	let previewOpen = $state(false);
 	let planned = $state<AppliedChange[] | null>(null);
@@ -91,8 +96,12 @@
 	const allVisibleSelected = $derived(
 		filtered.length > 0 && filtered.every((entry) => selected.includes(guideKey(entry)))
 	);
+	const plannedHasChangedLocally = $derived(
+		planned?.some((entry) => entry.reason === 'changed_locally') ?? false
+	);
 	const plannedChanges = $derived(planned ? effectiveChanges(planned) : []);
 	const plannedCount = $derived(plannedChanges.length);
+	const selectedHasChangedLocally = $derived(selectionHasChangedLocally(selectedItems));
 	const selectedHasProfile = $derived(
 		selectedItems.some((entry) => entry.kind === 'quality_profile')
 	);
@@ -114,6 +123,10 @@
 				)
 			: []
 	);
+	$effect(() => {
+		if (!selectedHasChangedLocally && overwriteLocal) overwriteLocal = false;
+	});
+
 	const diffAfterLabel = $derived(
 		diffItem?.state === 'update_available' ? 'Guide update' : 'Current local'
 	);
@@ -142,7 +155,8 @@
 					items: applyItems(
 						chosen,
 						keepInSync,
-						effectiveTargetProfileId(chosen, profiles.data ?? [], targetProfileId)
+						effectiveTargetProfileId(chosen, profiles.data ?? [], targetProfileId),
+						overwriteLocal
 					)
 				}
 			});
@@ -160,7 +174,7 @@
 			const { data, error } = await api.POST('/api/v1/trash-guides/apply', {
 				body: {
 					dryRun: false,
-					items: applyItems(selectedItems, keepInSync, effectiveTarget)
+					items: applyItems(selectedItems, keepInSync, effectiveTarget, overwriteLocal)
 				}
 			});
 			if (!data) throw new Error(error?.detail ?? 'The guides could not be applied.');
@@ -173,6 +187,7 @@
 			selected = [];
 			keepInSync = {};
 			targetProfileId = null;
+			overwriteLocal = false;
 			notice =
 				applied === 0
 					? 'Nothing needed a change.'
@@ -350,6 +365,19 @@
 			{/if}
 		{/if}
 
+		{#if manage && selectedHasChangedLocally}
+			<div class="mt-4 flex max-w-xl items-start justify-between gap-3">
+				<div class="grid gap-1">
+					<Label for="trash-guide-overwrite">Overwrite local changes</Label>
+					<p class="text-sm text-muted-foreground">
+						Changed-locally items use the guide version instead of being skipped. The preview
+						lists every change before anything is applied.
+					</p>
+				</div>
+				<Switch id="trash-guide-overwrite" bind:checked={overwriteLocal} />
+			</div>
+		{/if}
+
 		{#if filtered.length === 0}
 			<div class="mt-6 rounded-lg border border-dashed p-6">
 				<p class="font-medium">No guides match</p>
@@ -478,6 +506,12 @@
 			{#if planned.length === 0}
 				<p class="text-sm text-muted-foreground">These items are already up to date.</p>
 			{:else}
+				{#if plannedHasChangedLocally}
+					<p class="mb-3 text-sm text-muted-foreground">
+						Items marked Changed locally are skipped. Cancel, turn on Overwrite local changes
+						above the list, and preview again to replace them with the guide version.
+					</p>
+				{/if}
 				<ul class="divide-y rounded-md border">
 					{#each planned as entry (guideKey(entry))}
 						<li class="flex items-start gap-3 px-3 py-2">
@@ -489,12 +523,19 @@
 								<p class="text-sm text-muted-foreground">
 									{kindLabel(entry.kind)} · {mediaKindLabel(
 										entry.mediaKind
-									)}{entry.reason ? ` · ${entry.reason}` : ''}
+									)}{entry.reason ? ` · ${changeReasonLabel(entry.reason)}` : ''}
 								</p>
 								{#if entry.scoreChanges.length > 0}
 									<ul class="mt-1 space-y-0.5 text-sm tabular-nums">
 										{#each entry.scoreChanges as score (score.trashId)}
 											<li>{scoreChangeLabel(score)}</li>
+										{/each}
+									</ul>
+								{/if}
+								{#if entry.sizeChanges.length > 0}
+									<ul class="mt-1 space-y-0.5 text-sm tabular-nums">
+										{#each entry.sizeChanges as size (size.qualityId)}
+											<li>{sizeChangeLabel(size)}</li>
 										{/each}
 									</ul>
 								{/if}

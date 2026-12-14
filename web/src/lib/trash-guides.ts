@@ -16,17 +16,20 @@ export type GuideItem = Omit<
 export type GuideList = components['schemas']['GuideList'];
 export type AppliedChange = components['schemas']['AppliedChange'];
 export type ScoreChange = components['schemas']['ScoreChange'];
+export type SizeChange = components['schemas']['SizeChange'];
 export type ApplyItem = components['schemas']['ApplyItem'];
 export type SyncResult = components['schemas']['SyncResult'];
 export type GuideBadgeVariant = 'destructive' | 'default' | 'secondary' | 'outline';
 
 const KIND_LABELS: Record<string, string> = {
 	quality_profile: 'Quality profiles',
-	custom_format: 'Custom formats'
+	custom_format: 'Custom formats',
+	quality_size: 'Quality sizes',
+	cf_group: 'Custom format groups'
 };
 
 /** The order guide kinds are listed in; unknown kinds follow alphabetically. */
-const KIND_ORDER = ['quality_profile', 'custom_format'];
+const KIND_ORDER = ['quality_profile', 'custom_format', 'quality_size', 'cf_group'];
 
 /**
  * A stable selection key. The same trash id can exist once per kind and
@@ -134,6 +137,21 @@ export function changeActionVariant(action: string): GuideBadgeVariant {
 	}
 }
 
+const REASON_LABELS: Record<string, string> = {
+	changed_locally: 'Changed locally',
+	unchanged: 'Up to date',
+	name_taken: 'Name already in use',
+	invalid_guide_item: 'Invalid guide item',
+	browse_only: 'Browse only',
+	target_taken: 'Target profile already linked to another guide item'
+};
+
+/** Plain-language label for a planned change reason; empty when there is none. */
+export function changeReasonLabel(reason: string | null | undefined): string {
+	if (!reason) return '';
+	return REASON_LABELS[reason] ?? reason;
+}
+
 /** Title case label for a planned action. */
 export function changeActionLabel(action: string): string {
 	switch (action) {
@@ -167,12 +185,15 @@ export function effectiveChanges(changes: AppliedChange[]): AppliedChange[] {
 /**
  * The apply request body for the selected items, with their keep-in-sync
  * choices. A chosen target profile is sent only with quality profiles (issue
- * #131); other items create or update on their own.
+ * #131); other items create or update on their own. `forceOverwrite`
+ * overwrites local edits instead of skipping an item, so it is sent only
+ * with items the user marked as changed locally.
  */
 export function applyItems(
 	items: GuideItem[],
 	keepInSync: Record<string, boolean>,
-	targetProfileId?: number | null
+	targetProfileId?: number | null,
+	forceOverwrite = false
 ): ApplyItem[] {
 	return items.map((item) => {
 		const base: ApplyItem = {
@@ -184,8 +205,16 @@ export function applyItems(
 		if (targetProfileId != null && item.kind === 'quality_profile') {
 			base.targetProfileId = targetProfileId;
 		}
+		if (forceOverwrite && item.state === 'changed_locally') {
+			base.force = true;
+		}
 		return base;
 	});
+}
+
+/** True when the selection includes an item whose local copy was edited. */
+export function selectionHasChangedLocally(items: GuideItem[]): boolean {
+	return items.some((item) => item.state === 'changed_locally');
 }
 
 /** The media kinds of the selected quality profile items, in selection order. */
@@ -222,6 +251,25 @@ export function effectiveTargetProfileId(
 export function scoreChangeLabel(change: ScoreChange): string {
 	if (change.oldScore == null) return `${change.name}: new score ${change.newScore}`;
 	return `${change.name}: ${change.oldScore} → ${change.newScore}`;
+}
+
+function sizeValue(value: number | null | undefined): string {
+	return value == null ? 'none' : `${value}`;
+}
+
+/** The preview line for one changed quality size, naming only the limits that change. */
+export function sizeChangeLabel(change: SizeChange): string {
+	const parts: string[] = [];
+	if (change.oldMin !== change.newMin) {
+		parts.push(`min ${sizeValue(change.oldMin)} → ${sizeValue(change.newMin)}`);
+	}
+	if (change.oldPreferred !== change.newPreferred) {
+		parts.push(`preferred ${sizeValue(change.oldPreferred)} → ${sizeValue(change.newPreferred)}`);
+	}
+	if (change.oldMax !== change.newMax) {
+		parts.push(`max ${sizeValue(change.oldMax)} → ${sizeValue(change.newMax)}`);
+	}
+	return parts.length === 0 ? change.name : `${change.name}: ${parts.join(', ')}`;
 }
 
 /** The label for the last-sync time, or a prompt to sync when there is none. */

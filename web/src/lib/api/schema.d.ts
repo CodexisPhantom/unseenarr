@@ -2581,9 +2581,20 @@ export interface components {
             reason?: string | null;
             /** @description Every score this change sets that differs from the current one. */
             scoreChanges: components["schemas"]["ScoreChange"][];
+            /**
+             * @description Every quality size this change sets that differs from the current
+             *     one (only on quality-size changes).
+             */
+            sizeChanges: components["schemas"]["SizeChange"][];
             trashId: string;
         };
         ApplyItem: {
+            /**
+             * @description Overwrite local edits instead of skipping a `changed_locally` item
+             *     with the guide version. Only an explicit apply sets this; the sync
+             *     re-apply never does, so a sync still never overwrites local edits.
+             */
+            force?: boolean;
             keepInSync?: boolean;
             kind: string;
             /** @description `movie` (the default) or `show`. */
@@ -4718,6 +4729,24 @@ export interface components {
              */
             languageProfileId?: number | null;
             subtitles: components["schemas"]["Subtitle"][];
+        };
+        /** @description One quality size a quality-size change sets. */
+        SizeChange: {
+            name: string;
+            /** Format: double */
+            newMax?: number | null;
+            /** Format: double */
+            newMin: number;
+            /** Format: double */
+            newPreferred?: number | null;
+            /** Format: double */
+            oldMax?: number | null;
+            /** Format: double */
+            oldMin: number;
+            /** Format: double */
+            oldPreferred?: number | null;
+            /** Format: int32 */
+            qualityId: number;
         };
         /** @description The order the sources are listed and run in, first to last. */
         SourceOrder: {

@@ -10549,7 +10549,8 @@
           "trashId",
           "name",
           "action",
-          "scoreChanges"
+          "scoreChanges",
+          "sizeChanges"
         ],
         "properties": {
           "action": {
@@ -10579,6 +10580,13 @@
             },
             "description": "Every score this change sets that differs from the current one."
           },
+          "sizeChanges": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SizeChange"
+            },
+            "description": "Every quality size this change sets that differs from the current\none (only on quality-size changes)."
+          },
           "trashId": {
             "type": "string"
           }
@@ -10591,6 +10599,10 @@
           "trashId"
         ],
         "properties": {
+          "force": {
+            "type": "boolean",
+            "description": "Overwrite local edits instead of skipping a `changed_locally` item\nwith the guide version. Only an explicit apply sets this; the sync\nre-apply never does, so a sync still never overwrites local edits."
+          },
           "keepInSync": {
             "type": "boolean"
           },
@@ -16512,6 +16524,61 @@
             "items": {
               "$ref": "#/components/schemas/Subtitle"
             }
+          }
+        }
+      },
+      "SizeChange": {
+        "type": "object",
+        "description": "One quality size a quality-size change sets.",
+        "required": [
+          "qualityId",
+          "name",
+          "oldMin",
+          "newMin"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "newMax": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "newMin": {
+            "type": "number",
+            "format": "double"
+          },
+          "newPreferred": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "oldMax": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "oldMin": {
+            "type": "number",
+            "format": "double"
+          },
+          "oldPreferred": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "qualityId": {
+            "type": "integer",
+            "format": "int32"
           }
         }
       },
