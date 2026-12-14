@@ -1986,7 +1986,8 @@ export interface paths {
          * Adds a show by TMDB id or TVDB id (at least one is required; when both
          *     are given the TMDB path is used). Both ids are stored when the provider
          *     that answered knows them. Unseenarr fetches the metadata and names the
-         *     show folder `{Show Title} ({Year})`.
+         *     show folder with the show folder naming template (the Sonarr default
+         *     `{Series Title}`).
          */
         post: operations["create_show"];
         delete?: never;
@@ -3529,18 +3530,41 @@ export interface components {
             subtitles: components["schemas"]["Subtitle"][];
         };
         NamingPreview: {
+            /** @description The file name of the example anime episode, without the extension. */
+            episodeAnimeExample: string;
+            /** @description The file name of the example daily episode, without the extension. */
+            episodeDailyExample: string;
+            /** @description The file name of the example standard episode, without the extension. */
+            episodeStandardExample: string;
             /** @description The file name of the example movie, without the extension. */
             movieFileExample: string;
             /** @description The folder of Radarr's example movie, `The Movie: Title` (2010). */
             movieFolderExample: string;
+            /** @description The season 1 folder of the example show. */
+            seasonFolderExample: string;
+            /** @description The folder of the example show, `The Series: Title` (2024). */
+            showFolderExample: string;
+            /** @description The specials folder of the example show. */
+            specialsFolderExample: string;
         };
         /** @description The settings to preview: a field that is absent uses the stored value. */
         NamingPreviewRequest: {
             /** @description `delete`, `dash`, `spaceDash`, `spaceDashSpace` or `smart`. */
             colonReplacement?: string | null;
+            episodeAnime?: string | null;
+            episodeDaily?: string | null;
+            episodeStandard?: string | null;
             movieFile?: string | null;
             movieFolder?: string | null;
+            /**
+             * @description `extend`, `duplicate`, `repeat`, `scene`, `range` or
+             *     `prefixed_range`.
+             */
+            multiEpisodeStyle?: string | null;
             replaceIllegalCharacters?: boolean | null;
+            seasonFolder?: string | null;
+            showFolder?: string | null;
+            specialsFolder?: string | null;
         };
         NamingSettings: {
             /**
@@ -3548,6 +3572,12 @@ export interface components {
              *     `spaceDashSpace` or `smart`.
              */
             colonReplacement: string;
+            /** @description Template of an anime episode file name, without the extension. */
+            episodeAnime: string;
+            /** @description Template of a daily episode file name, without the extension. */
+            episodeDaily: string;
+            /** @description Template of a standard episode file name, without the extension. */
+            episodeStandard: string;
             /** @description Template of the movie file name, without the extension. */
             movieFile: string;
             /**
@@ -3556,23 +3586,49 @@ export interface components {
              */
             movieFolder: string;
             /**
+             * @description How a file covering several episodes writes their numbers:
+             *     `extend`, `duplicate`, `repeat`, `scene`, `range` or
+             *     `prefixed_range` (the default).
+             */
+            multiEpisodeStyle: string;
+            /**
              * @description Fields set by an environment variable (`UNSEENARR_SETTING_...`). They are
              *     read-only: a change is refused with 409 `setting_overridden`.
              */
             overridden: string[];
+            /** @description Off: an imported episode file keeps its original name. */
+            renameEpisodes: boolean;
             /** @description Off: an imported file keeps its original name. */
             renameMovies: boolean;
             /** @description Off: illegal characters are removed instead of replaced. */
             replaceIllegalCharacters: boolean;
+            /** @description Template of a season folder, for example `Season {season}`. */
+            seasonFolder: string;
+            /** @description Template of the show folder. The Sonarr default is `{Series Title}`. */
+            showFolder: string;
+            /** @description Template of the specials folder (season 0). */
+            specialsFolder: string;
         };
         /** @description A field that is absent keeps the stored value. */
         NamingSettingsPatch: {
             /** @description `delete`, `dash`, `spaceDash`, `spaceDashSpace` or `smart`. */
             colonReplacement?: string | null;
+            episodeAnime?: string | null;
+            episodeDaily?: string | null;
+            episodeStandard?: string | null;
             movieFile?: string | null;
             movieFolder?: string | null;
+            /**
+             * @description `extend`, `duplicate`, `repeat`, `scene`, `range` or
+             *     `prefixed_range`.
+             */
+            multiEpisodeStyle?: string | null;
+            renameEpisodes?: boolean | null;
             renameMovies?: boolean | null;
             replaceIllegalCharacters?: boolean | null;
+            seasonFolder?: string | null;
+            showFolder?: string | null;
+            specialsFolder?: string | null;
         };
         NewApiKey: {
             name: string;
@@ -3713,6 +3769,8 @@ export interface components {
             qualityProfileIds?: number[];
             /** Format: int32 */
             rootFolderId: number;
+            /** @description Episode files sit in season folders. Default `true`. */
+            seasonFolder?: boolean;
             tags?: number[];
             /**
              * Format: int32
@@ -4468,6 +4526,11 @@ export interface components {
             rootFolderId: number;
             /** Format: int32 */
             runtime?: number | null;
+            /**
+             * @description Whether episode files sit in season folders. Off puts them in the
+             *     show folder itself.
+             */
+            seasonFolder: boolean;
             seasons: components["schemas"]["Season"][];
             seriesType: string;
             sortTitle: string;
@@ -4536,6 +4599,7 @@ export interface components {
              *     removed.
              */
             removeTags?: number[] | null;
+            seasonFolder?: boolean | null;
             /**
              * @description Sets the monitored flag of each named season (and all its episodes)
              *     on every show that has that season. A repeated season number keeps
@@ -4585,6 +4649,7 @@ export interface components {
              * @description Makes this profile attachment (`profiles[].id`) the primary one.
              */
             primaryProfileId?: number | null;
+            seasonFolder?: boolean | null;
             /** @description Replaces the whole tag set. */
             tags?: number[] | null;
         };

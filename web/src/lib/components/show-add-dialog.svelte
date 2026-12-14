@@ -40,6 +40,7 @@
 	let profileId = $state<number | null>(null);
 	let tagIds = $state<number[]>([]);
 	let monitored = $state(true);
+	let seasonFolder = $state(true);
 	let monitorOption = $state('all');
 	let monitorNewItems = $state('all');
 	let failure = $state('');
@@ -57,6 +58,7 @@
 		);
 		tagIds = [];
 		monitored = true;
+		seasonFolder = true;
 		monitorOption = 'all';
 		monitorNewItems = 'all';
 		failure = '';
@@ -75,6 +77,7 @@
 					qualityProfileIds: profileId === null ? [] : [profileId],
 					tags: tagIds,
 					monitored,
+					seasonFolder,
 					monitorOption,
 					monitorNewItems
 				}
@@ -168,6 +171,10 @@
 			<div class="flex items-center justify-between gap-4">
 				<Label for="add-show-monitored">Monitored</Label>
 				<Switch id="add-show-monitored" bind:checked={monitored} />
+			</div>
+			<div class="flex items-center justify-between gap-4">
+				<Label for="add-show-season-folder">Season folders</Label>
+				<Switch id="add-show-season-folder" bind:checked={seasonFolder} />
 			</div>
 			<div class="grid gap-2">
 				<Label for="add-show-monitor-option">Episodes</Label>

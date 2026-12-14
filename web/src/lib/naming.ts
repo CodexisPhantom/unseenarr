@@ -7,6 +7,14 @@ export interface NamingDraft {
 	movieFolder: string;
 	movieFile: string;
 	renameMovies: boolean;
+	showFolder: string;
+	seasonFolder: string;
+	specialsFolder: string;
+	episodeStandard: string;
+	episodeDaily: string;
+	episodeAnime: string;
+	multiEpisodeStyle: string;
+	renameEpisodes: boolean;
 	replaceIllegalCharacters: boolean;
 	colonReplacement: string;
 }
@@ -19,11 +27,43 @@ export const COLON_OPTIONS = [
 	{ value: 'spaceDashSpace', label: 'Space dash space' }
 ] as const;
 
+export const MULTI_EPISODE_OPTIONS = [
+	{ value: 'prefixed_range', label: 'Prefixed range' },
+	{ value: 'extend', label: 'Extend' },
+	{ value: 'duplicate', label: 'Duplicate' },
+	{ value: 'repeat', label: 'Repeat' },
+	{ value: 'scene', label: 'Scene' },
+	{ value: 'range', label: 'Range' }
+] as const;
+
+const TEXT_FIELDS = [
+	'movieFolder',
+	'movieFile',
+	'showFolder',
+	'seasonFolder',
+	'specialsFolder',
+	'episodeStandard',
+	'episodeDaily',
+	'episodeAnime',
+	'multiEpisodeStyle',
+	'colonReplacement'
+] as const;
+
+const FLAG_FIELDS = ['renameMovies', 'renameEpisodes', 'replaceIllegalCharacters'] as const;
+
 export function draftOf(settings: NamingSettings): NamingDraft {
 	return {
 		movieFolder: settings.movieFolder,
 		movieFile: settings.movieFile,
 		renameMovies: settings.renameMovies,
+		showFolder: settings.showFolder,
+		seasonFolder: settings.seasonFolder,
+		specialsFolder: settings.specialsFolder,
+		episodeStandard: settings.episodeStandard,
+		episodeDaily: settings.episodeDaily,
+		episodeAnime: settings.episodeAnime,
+		multiEpisodeStyle: settings.multiEpisodeStyle,
+		renameEpisodes: settings.renameEpisodes,
 		replaceIllegalCharacters: settings.replaceIllegalCharacters,
 		colonReplacement: settings.colonReplacement
 	};
@@ -37,26 +77,15 @@ export function draftOf(settings: NamingSettings): NamingDraft {
  */
 export function changes(draft: NamingDraft, settings: NamingSettings) {
 	const body: Partial<NamingDraft> = {};
-	if (draft.movieFolder !== settings.movieFolder && !settings.overridden.includes('movieFolder')) {
-		body.movieFolder = draft.movieFolder;
+	for (const field of TEXT_FIELDS) {
+		if (draft[field] !== settings[field] && !settings.overridden.includes(field)) {
+			body[field] = draft[field];
+		}
 	}
-	if (draft.movieFile !== settings.movieFile && !settings.overridden.includes('movieFile')) {
-		body.movieFile = draft.movieFile;
-	}
-	if (draft.renameMovies !== settings.renameMovies && !settings.overridden.includes('renameMovies')) {
-		body.renameMovies = draft.renameMovies;
-	}
-	if (
-		draft.replaceIllegalCharacters !== settings.replaceIllegalCharacters &&
-		!settings.overridden.includes('replaceIllegalCharacters')
-	) {
-		body.replaceIllegalCharacters = draft.replaceIllegalCharacters;
-	}
-	if (
-		draft.colonReplacement !== settings.colonReplacement &&
-		!settings.overridden.includes('colonReplacement')
-	) {
-		body.colonReplacement = draft.colonReplacement;
+	for (const field of FLAG_FIELDS) {
+		if (draft[field] !== settings[field] && !settings.overridden.includes(field)) {
+			body[field] = draft[field];
+		}
 	}
 	return body;
 }
@@ -66,6 +95,13 @@ export function previewBody(draft: NamingDraft) {
 	return {
 		movieFolder: draft.movieFolder,
 		movieFile: draft.movieFile,
+		showFolder: draft.showFolder,
+		seasonFolder: draft.seasonFolder,
+		specialsFolder: draft.specialsFolder,
+		episodeStandard: draft.episodeStandard,
+		episodeDaily: draft.episodeDaily,
+		episodeAnime: draft.episodeAnime,
+		multiEpisodeStyle: draft.multiEpisodeStyle,
 		replaceIllegalCharacters: draft.replaceIllegalCharacters,
 		colonReplacement: draft.colonReplacement
 	};
