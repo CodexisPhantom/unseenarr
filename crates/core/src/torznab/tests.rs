@@ -532,11 +532,17 @@ async fn a_server_error_names_the_status_and_not_the_key() {
 
 #[tokio::test]
 async fn a_refused_connection_does_not_leak_the_key() {
-    let server = MockServer::start().await;
-    let client = client(&server, "topsecret");
-    drop(server);
+    // Port 1 refuses the connection on every test machine.
+    let client = TorznabClient::new(
+        OutboundClient::new().unwrap(),
+        "http://127.0.0.1:1/",
+        "topsecret",
+    );
     let error = client.caps().await.unwrap_err();
-    assert!(matches!(error, TorznabError::Unavailable(_)));
+    assert!(
+        matches!(error, TorznabError::Unavailable(_)),
+        "expected an unavailable error, got {error:?}"
+    );
     assert!(!error.to_string().contains("topsecret"));
     assert!(!format!("{client:?}").contains("topsecret"));
 }

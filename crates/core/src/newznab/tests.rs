@@ -646,11 +646,17 @@ async fn server_errors_refused_connections_and_blocked_urls_never_leak_key() {
     assert!(text.contains("502"), "{text}");
     assert!(!text.contains(fixture_token));
 
-    let closed = MockServer::start().await;
-    let api = client(&closed, fixture_token);
-    drop(closed);
+    // Port 1 refuses the connection on every test machine.
+    let api = NewznabClient::new(
+        OutboundClient::new().unwrap(),
+        "http://127.0.0.1:1/api",
+        fixture_token,
+    );
     let error = api.caps().await.unwrap_err();
-    assert!(matches!(error, NewznabError::Unavailable(_)));
+    assert!(
+        matches!(error, NewznabError::Unavailable(_)),
+        "expected an unavailable error, got {error:?}"
+    );
     assert!(!error.to_string().contains(fixture_token));
     assert!(!format!("{api:?}").contains(fixture_token));
 
