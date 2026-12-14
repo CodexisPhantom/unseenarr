@@ -18,6 +18,8 @@ pub struct Model {
     pub digital_release: Option<String>,
     pub physical_release: Option<String>,
     pub poster_path: Option<String>,
+    /// Genre labels as a JSON array of strings (migration m0034).
+    pub genres: Json,
     pub collection_id: Option<i32>,
     pub root_folder_id: i32,
     pub folder_name: String,

@@ -186,6 +186,7 @@ impl App {
                     digital_release: None,
                     physical_release: None,
                     poster_path: None,
+                    genres: Vec::new(),
                 },
                 root_folder_id,
                 folder_name: format!("{title} (2024)"),

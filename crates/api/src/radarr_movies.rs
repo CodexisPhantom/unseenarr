@@ -184,7 +184,7 @@ fn build_movie_view(
         quality_profile_id,
         file,
         collection,
-        genres: Vec::new(),
+        genres: db::movies::genre_labels(model),
     }
 }
 

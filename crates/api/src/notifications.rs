@@ -554,7 +554,7 @@ async fn movie_view(state: &AppState, movie_id: i32) -> Option<(MovieView, Vec<S
         quality_profile_id: primary.map_or(0, |profile| profile.quality_profile_id),
         file,
         collection: None,
-        genres: Vec::new(),
+        genres: db::movies::genre_labels(model),
     };
     Some((view, tag_names))
 }

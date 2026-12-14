@@ -558,6 +558,7 @@ async fn list_get_and_filter_movies_for_seerr_library_scan() {
         digital_release: Set(Some("2004-09-21T00:00:00Z".to_owned())),
         physical_release: Set(None),
         poster_path: Set(Some("/poster.jpg".to_owned())),
+        genres: Set(json!(["Action", "Science Fiction"])),
         collection_id: Set(Some(collection.id)),
         root_folder_id: Set(root),
         folder_name: Set("The Matrix (1999)".to_owned()),
@@ -713,6 +714,7 @@ async fn list_get_and_filter_movies_for_seerr_library_scan() {
     assert_eq!(matrix_json["folderName"], "/media/movies/The Matrix (1999)");
     assert_eq!(matrix_json["rootFolderPath"], "/media/movies");
     assert_eq!(matrix_json["tags"], json!([tag.id]));
+    assert_eq!(matrix_json["genres"], json!(["Action", "Science Fiction"]));
     assert_eq!(
         matrix_json["collection"],
         json!({ "title": "The Matrix Collection", "tmdbId": 2344 })
@@ -1022,6 +1024,8 @@ async fn post_movie_adds_to_library_and_duplicate_is_a_400_validation() {
         serde_json::Value::String(expected_path)
     );
     assert_eq!(created.body["tags"], json!([]));
+    // Genres come from the TMDB details fetched on add and are stored.
+    assert_eq!(created.body["genres"], json!(["Action", "Science Fiction"]));
     let id = created.body["id"].as_i64().unwrap();
 
     // Native view shows the movie in the library with the chosen profile.
@@ -1040,6 +1044,7 @@ async fn post_movie_adds_to_library_and_duplicate_is_a_400_validation() {
         .await;
     assert_eq!(single.status, StatusCode::OK, "{}", single.body);
     assert_eq!(single.body["tmdbId"], 603);
+    assert_eq!(single.body["genres"], json!(["Action", "Science Fiction"]));
 
     // A second add of the same TMDB id is a Radarr-shaped validation error,
     // not a 409 and not a 500.
@@ -1804,6 +1809,7 @@ async fn compat_movie_writes_respect_library_scope() {
                 digital_release: None,
                 physical_release: None,
                 poster_path: None,
+                genres: Vec::new(),
             },
             root_folder_id: root_b,
             folder_name: "Scoped B (2024)".to_owned(),

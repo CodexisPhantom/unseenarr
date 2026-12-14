@@ -256,6 +256,7 @@ impl App {
                     digital_release: None,
                     physical_release: Some("2020-01-01".into()),
                     poster_path: None,
+                    genres: Vec::new(),
                 },
                 collection_id: None,
                 root_folder_id,

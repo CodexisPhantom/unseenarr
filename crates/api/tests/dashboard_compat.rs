@@ -288,6 +288,7 @@ async fn seed_movie(app: &App, folder_id: i32, seed: MovieSeed) -> i32 {
                 digital_release: seed.digital,
                 physical_release: seed.physical,
                 poster_path: None,
+                genres: Vec::new(),
             },
             collection_id: None,
             root_folder_id: folder_id,
