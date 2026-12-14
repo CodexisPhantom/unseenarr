@@ -103,3 +103,20 @@ checked against exactly one permission. See [15-permissions.md](15-permissions.m
 3. Build the Better Auth instance (it validates entities, not the database).
 4. Recover in-flight downloads ([06-state-machines.md](06-state-machines.md)).
 5. Start the scheduler and the HTTP server.
+
+## Shutdown order
+
+One cancellation token is created at startup and shared by the HTTP
+server's signal handler, the scheduler and every SSE stream (issue #374).
+On SIGTERM or Ctrl-C:
+
+1. The token is cancelled and HTTP graceful shutdown begins at the same time.
+2. SSE streams end, so idle connections do not hold the server open.
+3. Scheduler loops wake from their sleep; a task run in flight is
+   interrupted and recorded as `failed` (`Interrupted by shutdown.`),
+   never left at `running`. No new run starts after this point; a
+   run-now request answered in this window gets 503 `shutting_down`.
+4. In-flight HTTP requests drain, then the HTTP server stops.
+5. The scheduler's tracked loops and run-now executions are awaited for
+   up to 10 seconds. Anything still alive after that is aborted, and any
+   row it left at `running` is marked `failed` before the process exits.
