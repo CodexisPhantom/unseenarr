@@ -297,24 +297,29 @@ pub(crate) async fn check_profile_for_kind(
 }
 
 /// The folder of a movie on disk, or `None` when the stored name would lead
-/// out of the root folder.
+/// out of the root folder. A folder template with a `/` stores a name with
+/// several parts, so any number of normal parts is accepted here.
 pub(crate) fn movie_dir(root: &str, folder_name: &str) -> Option<PathBuf> {
-    let mut parts = FsPath::new(folder_name).components();
-    match (parts.next(), parts.next()) {
-        (Some(Component::Normal(_)), None) => Some(FsPath::new(root).join(folder_name)),
-        _ => None,
-    }
+    path_inside(FsPath::new(root), folder_name)
 }
 
 /// A file below the movie's folder, or `None` for a path that is absolute or
 /// climbs out.
 pub(crate) fn movie_file_path(dir: &FsPath, relative: &str) -> Option<PathBuf> {
+    path_inside(dir, relative)
+}
+
+/// `base` joined with `relative` when `relative` is a non-empty path of
+/// normal components only. Component parsing normalizes `a/./b` to two
+/// normal parts, so it stays inside. A leading `./x` keeps its `.` part
+/// and is refused.
+fn path_inside(base: &FsPath, relative: &str) -> Option<PathBuf> {
     let parts = FsPath::new(relative).components();
     let inside = parts.clone().next().is_some()
         && parts
             .into_iter()
             .all(|part| matches!(part, Component::Normal(_)));
-    inside.then(|| dir.join(relative))
+    inside.then(|| base.join(relative))
 }
 
 /// Every movie, by sort title.
@@ -987,9 +992,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_plain_folder_name_stays_inside_the_root() {
+    fn only_a_relative_folder_path_stays_inside_the_root() {
         assert!(movie_dir("/m", "Dune (2021)").is_some());
-        for bad in ["", "..", "../x", "a/b", "/abs"] {
+        assert_eq!(
+            movie_dir("/m", "The Matrix Collection/The Matrix (1999)"),
+            Some(FsPath::new("/m").join("The Matrix Collection/The Matrix (1999)"))
+        );
+        for bad in ["", ".", "./Dune (2021)", "..", "../x", "a/../b", "/abs"] {
             assert!(movie_dir("/m", bad).is_none(), "{bad}");
         }
     }
@@ -999,7 +1008,7 @@ mod tests {
         let dir = FsPath::new("/m/Dune (2021)");
         assert!(movie_file_path(dir, "Dune.mkv").is_some());
         assert!(movie_file_path(dir, "extras/Dune.mkv").is_some());
-        for bad in ["", "../x.mkv", "/etc/passwd", "a/../../b", ".."] {
+        for bad in ["", "./x.mkv", "../x.mkv", "/etc/passwd", "a/../../b", ".."] {
             assert!(movie_file_path(dir, bad).is_none(), "{bad}");
         }
     }
