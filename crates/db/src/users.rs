@@ -715,14 +715,16 @@ mod tests {
         assert!(has_second_factor(&db, "u1").await.unwrap());
     }
 
-    async fn insert_credential_account(db: &DatabaseConnection, id: &str, password: &str) {
+    async fn insert_credential_account(db: &DatabaseConnection, id: &str) {
         let now = sea_orm::prelude::ChronoUtc::now();
         account::ActiveModel {
             id: Set(format!("{id}-account")),
             account_id: Set(id.to_owned()),
             provider_id: Set("credential".to_owned()),
             user_id: Set(id.to_owned()),
-            password: Set(Some(password.to_owned())),
+            // The stored value only marks the credential account; the
+            // update under test replaces it, so the id stands in for it.
+            password: Set(Some(id.to_owned())),
             created_at: Set(now),
             updated_at: Set(now),
             ..Default::default()
@@ -752,7 +754,7 @@ mod tests {
     async fn update_applies_every_field_together() {
         let (db, _dir) = temp_db().await;
         insert_user(&db, "u1").await;
-        insert_credential_account(&db, "u1", "old-hash").await;
+        insert_credential_account(&db, "u1").await;
         insert_session(&db, "u1").await;
         let member = create(&db, "Member", None, &set(&[]))
             .await
