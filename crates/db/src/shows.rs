@@ -648,9 +648,10 @@ pub struct EpisodeMetadata {
     pub tmdb_id: i32,
     pub tvdb_id: Option<i32>,
     pub episode_number: i32,
-    /// The absolute number the provider gave, or the running count the
-    /// fetch path derived for a provider (TMDB) that gives none. Season 0
-    /// keeps `None` unless the provider numbers its specials.
+    /// The absolute number the provider gave, or, for a TMDB-sourced
+    /// episode, the derived running count. A TVDB-sourced episode without
+    /// a provider number keeps `None`. Season 0 keeps `None` unless the
+    /// provider numbers its specials.
     pub absolute_number: Option<i32>,
     pub title: String,
     pub overview: Option<String>,
@@ -748,23 +749,23 @@ fn air_date_utc_of(date: &str) -> Option<String> {
     well_formed.then(|| format!("{day}T00:00:00Z"))
 }
 
-/// Fills the episode numbers the provider did not give, in season order.
-///
-/// A provider absolute number always wins, including a value that repeats
-/// or skips: the column is not unique (docs/04). An episode without one
-/// gets its running count over the regular seasons, so a TMDB show gets
-/// the same numbering an anime release name uses, in TMDB season order.
-/// Specials (season 0) never count and stay `None` unless the provider
-/// numbered them. The `air_date_utc` of an episode without one comes from
-/// its air date.
-fn fill_derived_numbers(seasons: &mut [SeasonMetadata]) {
+/// Fills `air_date_utc` from the air date, for both providers. Fills a
+/// missing absolute number from the running count over the regular
+/// seasons only when `derive_absolute` is set, which is the TMDB-sourced
+/// case. A provider absolute number always wins, including a value that
+/// repeats or skips: the column is not unique (docs/04). A TVDB-sourced
+/// episode without a provider number keeps `None`, so an absolute-only
+/// release name cannot match an episode TVDB left unnumbered. Specials
+/// (season 0) never count and stay `None` unless the provider numbered
+/// them.
+fn fill_derived_numbers(seasons: &mut [SeasonMetadata], derive_absolute: bool) {
     let mut next_absolute: i32 = 0;
     for season in seasons.iter_mut() {
         for episode in &mut season.episodes {
             if episode.air_date_utc.is_none() {
                 episode.air_date_utc = episode.air_date.as_deref().and_then(air_date_utc_of);
             }
-            if season.season_number == 0 {
+            if season.season_number == 0 || !derive_absolute {
                 continue;
             }
             next_absolute = next_absolute.saturating_add(1);
@@ -784,7 +785,18 @@ impl Metadata {
         let year = summary.year().ok_or(ShowError::NoYear)?;
         let mut seasons = seasons;
         seasons.sort_by_key(|season| season.season_number);
-        fill_derived_numbers(&mut seasons);
+        // The TMDB client sets a real `tmdb_id` on every episode and never
+        // an absolute number. The TVDB client sets `tmdb_id` to 0 and
+        // sends `absoluteNumber` when it has one. That marker holds on
+        // both fetch paths, including TMDB answering a by-TVDB-id fetch
+        // through the trait defaults, so it decides derivation here.
+        // TVDB values stay as given and a missing one stays missing
+        // (docs/04).
+        let derive_absolute = seasons
+            .iter()
+            .flat_map(|season| &season.episodes)
+            .any(|episode| episode.tmdb_id != 0);
+        fill_derived_numbers(&mut seasons, derive_absolute);
         Ok(Self {
             tmdb_id: summary.tmdb_id,
             tvdb_id: details.tvdb_id,
@@ -2475,7 +2487,7 @@ mod tests {
                 episodes: vec![episode_meta(None, None)],
             },
         ];
-        fill_derived_numbers(&mut seasons);
+        fill_derived_numbers(&mut seasons, true);
 
         // The special counts for nothing and keeps no number.
         assert_eq!(seasons[0].episodes[0].absolute_number, None);
@@ -2489,6 +2501,31 @@ mod tests {
         // The count still advances past the numbered episode.
         assert_eq!(seasons[2].episodes[0].absolute_number, Some(3));
         assert_eq!(seasons[2].episodes[0].air_date_utc, None);
+    }
+
+    #[test]
+    fn without_derivation_a_missing_absolute_number_stays_missing() {
+        let mut seasons = vec![SeasonMetadata {
+            season_number: 1,
+            episodes: vec![
+                episode_meta(None, Some("2020-01-01")),
+                episode_meta(Some(7), Some("2020-01-08")),
+            ],
+        }];
+        fill_derived_numbers(&mut seasons, false);
+
+        // TVDB-sourced: no invented number, provider value kept. The UTC
+        // fill still runs for both episodes.
+        assert_eq!(seasons[0].episodes[0].absolute_number, None);
+        assert_eq!(seasons[0].episodes[1].absolute_number, Some(7));
+        assert_eq!(
+            seasons[0].episodes[0].air_date_utc.as_deref(),
+            Some("2020-01-01T00:00:00Z")
+        );
+        assert_eq!(
+            seasons[0].episodes[1].air_date_utc.as_deref(),
+            Some("2020-01-08T00:00:00Z")
+        );
     }
 
     #[test]
