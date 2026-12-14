@@ -1906,6 +1906,8 @@ impl SonarrRun<'_> {
                 }
             }
             None => {
+                // The exclusion list stops an add. A series already in the
+                // library merged above, exclusion or not, as with movies.
                 let excluded = db::import_exclusions::is_show_excluded(
                     &self.state.db,
                     (series.tmdb_id != 0).then_some(series.tmdb_id),

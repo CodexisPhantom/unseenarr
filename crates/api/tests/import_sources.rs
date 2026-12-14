@@ -1340,6 +1340,57 @@ async fn an_excluded_show_is_skipped_by_sonarr_import_and_preview() {
     assert!(db::shows::list(&app.state.db).await.unwrap().is_empty());
 }
 
+/// An exclusion stops a show from being added. One already in the library
+/// still merges, as with movies (docs/14-compatibility.md, section C).
+#[tokio::test]
+async fn an_excluded_show_already_in_the_library_is_still_merged() {
+    let (app, _tmdb) = app().await;
+    let (a, b) = (MockServer::start().await, MockServer::start().await);
+    FakeSonarr::new().mount(&a, 1).await;
+    let mut episodes_b: Vec<Value> = serde_json::from_str(SONARR_EPISODES).unwrap();
+    episodes_b[0]["episodeFile"]["relativePath"] = json!("Season 1/uhd.mkv");
+    episodes_b[0]["episodeFile"]["path"] = json!("/tv/The Expanse/Season 1/uhd.mkv");
+    episodes_b[0]["episodeFile"]["size"] = json!(9_000_000_000i64);
+    FakeSonarr::new()
+        .with_episodes(json!(episodes_b))
+        .mount(&b, 2)
+        .await;
+    let source_a = add_sonarr_source(&app, "A", &a, None).await;
+    let source_b = add_sonarr_source(&app, "B", &b, None).await;
+
+    let first = import(&app, source_a, "run").await;
+    assert_eq!(created(&first, "series"), 1, "{first}");
+    db::import_exclusions::exclude_show(&app.state.db, Some(63639), Some(280619), "The Expanse")
+        .await
+        .unwrap();
+
+    let preview = import(&app, source_b, "preview").await;
+    assert_eq!(created(&preview, "series"), 0, "{preview}");
+    assert_eq!(preview["series"]["matched"], 1, "{preview}");
+    assert_eq!(preview["series"]["skipped"], 0, "{preview}");
+    assert_eq!(preview["mergedShows"], json!(["The Expanse"]), "{preview}");
+
+    let report = import(&app, source_b, "run").await;
+    assert_eq!(created(&report, "series"), 0, "{report}");
+    assert_eq!(report["series"]["matched"], 1, "{report}");
+    assert_eq!(report["series"]["skipped"], 0, "{report}");
+    assert_eq!(report["mergedShows"], json!(["The Expanse"]), "{report}");
+    assert!(
+        !report["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note.as_str().unwrap().contains("import exclusion list")),
+        "{report}"
+    );
+    let shows = db::shows::list(&app.state.db).await.unwrap();
+    assert_eq!(shows.len(), 1);
+    let files = db::shows::files_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 2, "the second source's file was adopted");
+}
+
 #[tokio::test]
 async fn a_sonarr_connection_is_tested_without_being_saved() {
     let (app, _tmdb) = app().await;
