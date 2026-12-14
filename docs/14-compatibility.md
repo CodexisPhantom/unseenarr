@@ -108,7 +108,8 @@ is not JSON at all), whose `attemptedValue` is the JSON value at that path when
 the body is readable JSON, and whose `errorCode` is `JsonParseValidator`. A
 native validation problem without an `errors[]` list (the Recyclarr custom
 format and quality profile writes) is mapped the same way, with the native
-problem code as `errorCode`.
+problem code as `errorCode`. A path id that is not an integer returns the
+same array shape with `propertyName` `id`.
 
 V1 client: Seerr. Endpoint list taken from Seerr's source,
 `seerr-team/seerr` branch `develop` at commit `fc53b3d` (2026-11-15):
@@ -126,8 +127,10 @@ V1 client: Seerr. Endpoint list taken from Seerr's source,
 | `GET /movie?tmdbId=` | V1 | Seerr | `library:read` |
 | `GET /movie/{id}` | V1 | Seerr availability sync | `library:read` |
 | `GET /movie/lookup?term=tmdb:{id}` | V1 | Seerr, before every add | `library:read` |
+| `GET /movie/lookup?term=imdb:{id}`, `?term=<text>` | V1 | Title and IMDb id searches by other tools | `library:read` |
 | `POST /movie` | V1 | Seerr request | `library:add` |
 | `PUT /movie` | V1 | Seerr re-monitor | `library:edit` |
+| `PUT /movie/{id}` | V1 | Tools that use the upstream form | `library:edit` |
 | `DELETE /movie/{id}` | V1 | Seerr remove | `library:delete` |
 | `POST /command` (`MoviesSearch`) | V1 | Seerr | `search:run` |
 | `POST /command` (`RefreshMonitoredDownloads`) | V1 | Seerr download tracker | `queue:read` |
@@ -138,7 +141,6 @@ V1 client: Seerr. Endpoint list taken from Seerr's source,
 | `GET /calendar` | #114 | Homarr calendar, Homepage | `library:read` |
 | `GET /wanted/missing` | #114 | Homarr missing widget | `library:read` |
 | `GET /history` | #114 | Dashboards | `queue:read` |
-| `GET /movie/lookup?term=<text>` | Later | Dashboards, other request tools | to define |
 | `GET /radarr/feed/v3/calendar/radarr.ics` | #114 | Calendar apps (ICS) | `library:read` |
 | Recyclarr endpoints (custom formats, quality profiles, quality definitions) | M11 | Recyclarr | `profiles:read`, `profiles:manage` |
 | `/notification`, `/config/*`, `/indexer`, `/downloadclient` writes | Never | | |
@@ -148,6 +150,20 @@ V1 client: Seerr. Endpoint list taken from Seerr's source,
 `search:run`. Decided: the add succeeds and the search is skipped with one
 `warn` log line when the key lacks `search:run` (one route, one permission;
 the search is a side effect, not the operation, verified in M6).
+
+`GET /movie/lookup` accepts `tmdb:{id}`, `imdb:{id}` and plain text titles,
+resolved through TMDB like the native `GET /api/v1/movies/lookup`. A
+`tvdb:` term returns an empty list, because movies have no TVDB ids. A
+movie in the visible library is returned as its library resource. Other
+results carry no `id` field. An empty or malformed term returns a `400`
+validation array on `term`. Text and IMDb results come from provider
+search summaries, so an outside result has an empty `genres` list and its
+`imdbId` is set only for an `imdb:` term.
+
+`PUT /movie/{id}` is the upstream form of `PUT /movie`. The path id is
+authoritative. A body id that disagrees with the path is a `400`
+validation error on `id`. The `moveFiles` query flag is accepted and
+ignored.
 
 The native request flow (ADR 0013, #139) does not change this table. Seerr
 approves in Seerr and then posts the approved title; Unseenarr adds it
@@ -417,7 +433,8 @@ null handling and enum conversion cannot be read off them.
   `indexerFlags` and custom format names default to empty (not stored);
 `mediaInfo` defaults (`0`, `""`, `[]`) until the file is probed, and
 `height`/`width` are always `0` (not probed). Live payloads also default
-what is not loaded: movie `genres` send `[]`, Sonarr `tags` are always `[]`
+what is not loaded: movie `genres` are the stored labels (empty for movies
+added before they were stored), Sonarr `tags` are always `[]`
 today, `originalLanguage` is `{id: 0, name: "Unknown"}` (no language is
 stored on a movie or a show), and `deletedFiles` entries send
 `languages: []`, the default `mediaInfo`, `sourcePath: ""` and
@@ -483,6 +500,10 @@ Notes:
 | `tags` | tag ids |
 | `images`, `ratings`, `genres`, `studio`, `certification`, `youTubeTrailerId`, `website`, `collection`, `popularity`, `statistics` | value if stored, otherwise the schema default (empty list, empty string, zero) |
 
+`genres` are stored when a movie is added or refreshed, from the TMDB
+details. A movie added before that storage existed reports `[]` until a
+metadata refresh fills the column.
+
 `system/status` returns `appName: "Radarr"`, `urlBase: "/radarr"` and a fixed
 Radarr version: the version of the Radarr release whose OpenAPI document and
 recorded responses are pinned for the contract tests. One constant in
@@ -547,8 +568,8 @@ are written with their M6 issues.
 - History `languages` and `quality` filters are not applied on either
   mount; the listed history parameters are. A Sonarr history row whose
   payload and download kept no episode or series id reads both as 0.
-- `PUT /movie` ignores `rootFolderPath`: the root folder is set once at add
-  time (V1 limitation).
+- `PUT /movie` and `PUT /movie/{id}` ignore `rootFolderPath` and the
+  `moveFiles` flag: the root folder is set once at add time (V1 limitation).
 - A duplicate `POST /movie` (TMDB id already in the library) returns a `400`
   Radarr validation array (`MovieExistsValidator`), not a `409`.
 - Compat adds bypass the native request flow (ADR 0013): a key holding

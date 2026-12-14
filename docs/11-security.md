@@ -247,8 +247,14 @@ Action names are `area.verb`: `auth.sign_in`, `auth.sign_in_failed`,
 `notification.created`, `notification.updated`, `notification.deleted`,
 `request.created`, `request.approved`, `request.denied`, `request.cancelled`,
 `request.fulfilled`, `request.failed`, `request.expired` (design, ADR 0013;
-the expiry task's actor is the system). A failed sign-in names
-the email that was tried and no user. The address is the peer of the
+the expiry task's actor is the system). A sign-in row carries the method
+in `data`: `password`, `passkey`, `totp`, `backup_code` or `otp`. A
+password sign-in that stops at the two-factor challenge records nothing.
+The verify request that finishes it records the sign-in, and a wrong code
+records a failed sign-in. Confirming TOTP enrolment while already signed
+in records nothing. A failed passkey or two-factor attempt names no user
+and no email. A failed password sign-in names the email that was tried
+and no user. The address is the peer of the
 connection, or, when that peer is in `UNSEENARR_TRUSTED_PROXIES`, the
 rightmost untrusted entry of its `X-Forwarded-For` header (the same
 resolution the sign-in rate limiter above uses). Nothing in the app

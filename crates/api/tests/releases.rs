@@ -1235,6 +1235,7 @@ async fn profile_id_selects_non_primary_profile_and_rejects_invalid() {
                 digital_release: None,
                 physical_release: None,
                 poster_path: None,
+                genres: Vec::new(),
             },
             root_folder_id: fx.root_id as i32,
             folder_name: "Other (2020)".into(),

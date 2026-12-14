@@ -1351,6 +1351,7 @@ fn metadata(movie: &MovieResource) -> Metadata {
         digital_release: date(movie.digital_release.as_ref()),
         physical_release: date(movie.physical_release.as_ref()),
         poster_path: None,
+        genres: movie.genres.clone(),
     }
 }
 

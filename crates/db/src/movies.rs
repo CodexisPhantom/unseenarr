@@ -40,6 +40,12 @@ pub async fn tag_labels(db: &DatabaseConnection, movie_id: i32) -> Result<Vec<St
         .collect())
 }
 
+/// The genre labels stored on a movie, empty when the stored value is
+/// unreadable (movies from before migration m0034 hold the default `[]`).
+pub fn genre_labels(model: &movies::Model) -> Vec<String> {
+    serde_json::from_value(model.genres.clone()).unwrap_or_default()
+}
+
 /// Every file of a movie, managed and unmanaged, by path.
 pub async fn files_of(
     db: &DatabaseConnection,
@@ -68,6 +74,7 @@ pub struct Metadata {
     pub digital_release: Option<String>,
     pub physical_release: Option<String>,
     pub poster_path: Option<String>,
+    pub genres: Vec<String>,
 }
 
 impl Metadata {
@@ -90,6 +97,7 @@ impl Metadata {
             digital_release: dates.digital,
             physical_release: dates.physical,
             poster_path: summary.poster_path.clone(),
+            genres: details.genres.clone(),
         })
     }
 }
@@ -466,6 +474,7 @@ pub async fn create_with_files(
         digital_release: Set(meta.digital_release),
         physical_release: Set(meta.physical_release),
         poster_path: Set(meta.poster_path),
+        genres: Set(serde_json::json!(meta.genres)),
         collection_id: Set(new.collection_id),
         root_folder_id: Set(new.root_folder_id),
         folder_name: Set(new.folder_name),
@@ -839,6 +848,7 @@ pub async fn refresh(
     movie.digital_release = Set(meta.digital_release);
     movie.physical_release = Set(meta.physical_release);
     movie.poster_path = Set(meta.poster_path);
+    movie.genres = Set(serde_json::json!(meta.genres));
     movie.collection_id = Set(collection_id);
     movie.updated_at = Set(crate::now());
     Ok(movie.update(db).await?)
@@ -1163,6 +1173,7 @@ mod lifecycle_tests {
             digital_release: None,
             physical_release: None,
             poster_path: None,
+            genres: vec!["Drama".into()],
         }
     }
 
@@ -1531,7 +1542,7 @@ mod lifecycle_tests {
             imdb_id: Some("tt1".into()),
             runtime_minutes: Some(120),
             status: "Released".into(),
-            genres: vec![],
+            genres: vec!["Thriller".into()],
             collection: None,
             release_dates: vec![ReleaseDate {
                 country: "US".into(),
@@ -1551,6 +1562,7 @@ mod lifecycle_tests {
             .await
             .unwrap();
         let id = movie.model.id;
+        assert_eq!(genre_labels(&movie.model), ["Drama"]);
 
         let provider = Fixed(Some(details("New Title", Some("2001-05-05"))));
         let refreshed = refresh(&db, &provider, id).await.unwrap();
@@ -1561,6 +1573,7 @@ mod lifecycle_tests {
             refreshed.digital_release.as_deref(),
             Some("2000-01-01T00:00:00.000Z")
         );
+        assert_eq!(genre_labels(&refreshed), ["Thriller"]);
         assert_eq!(refreshed.folder_name, "Old Title (1999)");
 
         assert!(matches!(

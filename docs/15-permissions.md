@@ -78,9 +78,11 @@ Rules that come with them:
 - Ownership transfer: an Owner opens "Transfer ownership", picks an enabled
   user and confirms with their own password. In one transaction the target
   gets the Owner role and the current Owner loses it (and keeps or receives
-  another role chosen in the dialog). The action is written to the audit log
-  and both users' sessions reload their permissions. Granting the Owner role
-  to a second user without giving it up stays possible.
+  another role chosen in the dialog). Only the Owner role moves. The old
+  Owner's other roles and direct grants stay. The action is written to
+  the audit log and both users' sessions reload their permissions.
+  Granting the Owner role to a second user without giving it up stays
+  possible.
 
 ## Custom roles
 

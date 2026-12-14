@@ -1,5 +1,6 @@
 //! Radarr v3 compatibility movie read endpoints (`GET /movie`,
-//! `GET /movie?tmdbId=`, `GET /movie/{id}`, `GET /movie/lookup?term=tmdb:{id}`)
+//! `GET /movie?tmdbId=`, `GET /movie/{id}`,
+//! `GET /movie/lookup?term={tmdb:{id}|imdb:{id}|text}`)
 //! (docs/14-compatibility.md, section D).
 
 use std::collections::{BTreeSet, HashMap};
@@ -9,12 +10,12 @@ use arr_compat::radarr::dto::{
     MovieResource,
 };
 use arr_compat::radarr::map::{
-    self, CustomFormatView, FileView, MapError, MovieRequest, MovieView, lookup_movie_resource,
-    movie_resource,
+    self, CustomFormatView, FileView, MapError, MovieRequest, MovieView, UpdateMovie,
+    lookup_movie_resource, movie_resource,
 };
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::{Method, StatusCode};
+use axum::http::StatusCode;
 use db::entities::movie_files;
 use db::movies::Movie as StoredMovie;
 use serde::Deserialize;
@@ -23,7 +24,7 @@ use unseenarr_core::custom_format::{
     self, CustomFormat, MediaKind, ScoredFormat, Specification, code_language_ids,
     release_info_from_parsed, release_language_ids,
 };
-use unseenarr_core::metadata::{LookupTerm, MetadataError, MovieDetails, parse_term};
+use unseenarr_core::metadata::{LookupTerm, MetadataError, MovieDetails, MovieSummary, parse_term};
 use unseenarr_core::permission::Permission;
 use unseenarr_core::release;
 
@@ -184,7 +185,7 @@ fn build_movie_view(
         quality_profile_id,
         file,
         collection,
-        genres: Vec::new(),
+        genres: db::movies::genre_labels(model),
     }
 }
 
@@ -338,6 +339,98 @@ fn details_to_view(details: &MovieDetails) -> MovieView {
     }
 }
 
+/// A provider search summary as an outside-library movie view. The summary
+/// carries a release date but no release-date breakdown, genre names or
+/// IMDb id, so `inCinemas` takes the release date and the rest stay at
+/// their defaults. `imdb_id` fills results found by IMDb id, like the
+/// native lookup. The `id` stays 0, which the lookup resource omits.
+fn summary_to_view(summary: &MovieSummary, imdb_id: Option<&str>) -> MovieView {
+    let non_empty = |text: &str| (!text.is_empty()).then(|| text.to_owned());
+    let today = db::now();
+    let status = match summary.release_date.as_deref() {
+        None => "tba",
+        Some(date) if date <= today.as_str() => "released",
+        Some(_) => "announced",
+    };
+    MovieView {
+        id: 0,
+        tmdb_id: summary.tmdb_id,
+        imdb_id: imdb_id.map(str::to_owned),
+        title: summary.title.clone(),
+        original_title: non_empty(&summary.original_title),
+        sort_title: unseenarr_core::naming::sort_title(&summary.title),
+        year: summary.year().unwrap_or(0),
+        overview: non_empty(&summary.overview),
+        runtime: None,
+        status: status.to_owned(),
+        in_cinemas: summary.release_date.clone(),
+        digital_release: None,
+        physical_release: None,
+        poster_path: summary.poster_path.clone(),
+        root_folder_path: String::new(),
+        folder_name: String::new(),
+        monitored: false,
+        minimum_availability: "released".to_owned(),
+        added_at: String::new(),
+        tags: Vec::new(),
+        quality_profile_id: 0,
+        file: None,
+        collection: None,
+        genres: Vec::new(),
+    }
+}
+
+/// Whether the caller may see this stored movie under `library:read`.
+async fn movie_visible(
+    state: &AppState,
+    caller: &ApiKeyCaller,
+    stored: &StoredMovie,
+) -> Result<bool, CompatError> {
+    if caller.has_all_libraries(Permission::LibraryRead) {
+        return Ok(true);
+    }
+    Ok(
+        db::libraries::library_of_root_folder(&state.db, stored.model.root_folder_id)
+            .await
+            .map_err(db_failed)?
+            .is_some_and(|library_id| {
+                caller.allows_in_library(Permission::LibraryRead, library_id)
+            }),
+    )
+}
+
+/// Provider summaries as lookup resources: a visible library movie with the
+/// same TMDB id replaces its summary, other summaries keep `id` 0.
+async fn summary_resources(
+    state: &AppState,
+    caller: &ApiKeyCaller,
+    summaries: &[MovieSummary],
+    imdb_id: Option<&str>,
+) -> Result<Vec<LookupMovieResource>, CompatError> {
+    let now = db::now();
+    let mut out = Vec::with_capacity(summaries.len());
+    for summary in summaries {
+        let stored = if summary.tmdb_id > 0 {
+            db::movies::find_movie_by_tmdb_id(&state.db, summary.tmdb_id)
+                .await
+                .map_err(db_failed)?
+        } else {
+            None
+        };
+        match stored {
+            Some(stored) if movie_visible(state, caller, &stored).await? => {
+                let views = load_movie_views(state, &[stored]).await?;
+                out.extend(views.iter().map(|view| lookup_movie_resource(view, &now)));
+            }
+            _ => out.push(lookup_movie_resource(
+                &summary_to_view(summary, imdb_id),
+                &now,
+            )),
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn query_param<'a>(params: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
     params
         .iter()
@@ -412,7 +505,7 @@ pub async fn get_movie(
 ) -> Result<Json<MovieResource>, CompatError> {
     let id = raw_id
         .parse::<i32>()
-        .map_err(|_| CompatError::bad_request("invalid movie id"))?;
+        .map_err(|_| CompatError::invalid_id())?;
     if id <= 0 {
         return Err(CompatError::not_found());
     }
@@ -436,7 +529,15 @@ pub async fn get_movie(
     Ok(Json(movie_resource(view, &now)))
 }
 
-/// `GET /radarr/api/v3/movie/lookup?term=tmdb:{id}`.
+/// `GET /radarr/api/v3/movie/lookup?term={tmdb:{id}|imdb:{id}|text}`.
+///
+/// Same term kinds as the native `GET /api/v1/movies/lookup`, over the
+/// same TMDB provider: `tmdb:` reads full details, plain text searches by
+/// title and `imdb:` finds by IMDb id. Movies have no TVDB ids, so a
+/// `tvdb:` term returns an empty list. A movie already in the caller
+/// visible library is returned as its library resource; other results
+/// keep `id` 0, which the lookup resource omits, so clients can tell
+/// library hits from outside results.
 pub async fn lookup_movie(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
@@ -445,51 +546,66 @@ pub async fn lookup_movie(
     let raw_term = query_param(&params, "term").unwrap_or_default();
     let term =
         parse_term(raw_term).map_err(|error| CompatError::validation("term", error.to_string()))?;
-
-    let tmdb_id = match term {
-        LookupTerm::Tmdb(tmdb_id) => tmdb_id,
-        LookupTerm::Text(_) | LookupTerm::Imdb(_) | LookupTerm::Tvdb(_) => {
-            tracing::warn!(
-                method = "GET",
-                path = "/radarr/api/v3/movie/lookup",
-                "unsupported radarr compat lookup term"
-            );
-            return Err(CompatError::not_implemented(
-                &Method::GET,
-                "/radarr/api/v3/movie/lookup",
-            ));
+    match term {
+        LookupTerm::Tvdb(_) => Ok(Json(Vec::new())),
+        LookupTerm::Text(text) => {
+            let provider = lookup_provider(&state).await?;
+            match provider.search(&text).await {
+                Ok(summaries) => Ok(Json(
+                    summary_resources(&state, &caller, &summaries, None).await?,
+                )),
+                Err(MetadataError::NotFound) => Ok(Json(Vec::new())),
+                Err(error) => {
+                    tracing::warn!(%error, "radarr compat lookup: tmdb search failed");
+                    Err(CompatError::internal())
+                }
+            }
         }
-    };
+        LookupTerm::Imdb(imdb_id) => {
+            let provider = lookup_provider(&state).await?;
+            match provider.find_by_imdb_id(&imdb_id).await {
+                Ok(summaries) => Ok(Json(
+                    summary_resources(&state, &caller, &summaries, Some(&imdb_id)).await?,
+                )),
+                Err(MetadataError::NotFound) => Ok(Json(Vec::new())),
+                Err(error) => {
+                    tracing::warn!(%error, "radarr compat lookup: tmdb find failed");
+                    Err(CompatError::internal())
+                }
+            }
+        }
+        LookupTerm::Tmdb(tmdb_id) => lookup_by_tmdb_id(&state, &caller, tmdb_id).await,
+    }
+}
 
+type LookupProvider = Box<dyn unseenarr_core::metadata::MetadataProvider>;
+
+async fn lookup_provider(state: &AppState) -> Result<LookupProvider, CompatError> {
+    tmdb::client(state).await.map_err(|problem| {
+        tracing::warn!(code = %problem.code, "radarr compat lookup: tmdb client unavailable");
+        CompatError::internal()
+    })
+}
+
+async fn lookup_by_tmdb_id(
+    state: &AppState,
+    caller: &ApiKeyCaller,
+    tmdb_id: i32,
+) -> Result<Json<Vec<LookupMovieResource>>, CompatError> {
     let now = db::now();
     if let Some(stored) = db::movies::find_movie_by_tmdb_id(&state.db, tmdb_id)
         .await
         .map_err(db_failed)?
+        && movie_visible(state, caller, &stored).await?
     {
-        let visible = if caller.has_all_libraries(Permission::LibraryRead) {
-            true
-        } else {
-            db::libraries::library_of_root_folder(&state.db, stored.model.root_folder_id)
-                .await
-                .map_err(db_failed)?
-                .is_some_and(|library_id| {
-                    caller.allows_in_library(Permission::LibraryRead, library_id)
-                })
-        };
-        if visible {
-            let views = load_movie_views(&state, &[stored]).await?;
-            let resources = views
-                .iter()
-                .map(|view| lookup_movie_resource(view, &now))
-                .collect();
-            return Ok(Json(resources));
-        }
+        let views = load_movie_views(state, &[stored]).await?;
+        let resources = views
+            .iter()
+            .map(|view| lookup_movie_resource(view, &now))
+            .collect();
+        return Ok(Json(resources));
     }
-
-    let provider = tmdb::client(&state).await.map_err(|problem| {
-        tracing::warn!(code = %problem.code, "radarr compat lookup: tmdb client unavailable");
-        CompatError::internal()
-    })?;
+    let provider = lookup_provider(state).await?;
     match provider.details(tmdb_id).await {
         Ok(details) => {
             let view = details_to_view(&details);
@@ -750,6 +866,51 @@ pub async fn update_movie(
 ) -> Result<(StatusCode, Json<MovieResource>), CompatError> {
     let CompatJson(request) = body?;
     let update = request.into_update().map_err(map_error)?;
+    apply_movie_update(caller, state, ip, update).await
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct UpdateMovieByIdQuery {
+    move_files: Option<bool>,
+}
+
+/// `PUT /radarr/api/v3/movie/{id}` (upstream form). The path id is
+/// authoritative: a body id that disagrees is a validation error on `id`.
+/// `moveFiles` is accepted and ignored, like `rootFolderPath` in the body:
+/// the root folder is set once at add time (docs/14, Known differences).
+pub async fn update_movie_by_id(
+    caller: ApiKeyCaller,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Path(raw_id): Path<String>,
+    Query(query): Query<UpdateMovieByIdQuery>,
+    body: Result<CompatJson<MovieRequest>, CompatError>,
+) -> Result<(StatusCode, Json<MovieResource>), CompatError> {
+    let _ = query.move_files;
+    let id = raw_id
+        .parse::<i32>()
+        .map_err(|_| CompatError::invalid_id())?;
+    if id <= 0 {
+        return Err(CompatError::not_found());
+    }
+    let CompatJson(mut request) = body?;
+    if let Some(body_id) = request.id.filter(|body_id| *body_id != id) {
+        return Err(CompatError::validation_errors(vec![
+            ValidationFailure::new("id", "must match the id in the path").attempted_value(body_id),
+        ]));
+    }
+    request.id = Some(id);
+    let update = request.into_update().map_err(map_error)?;
+    apply_movie_update(caller, state, ip, update).await
+}
+
+async fn apply_movie_update(
+    caller: ApiKeyCaller,
+    state: AppState,
+    ip: ClientIp,
+    update: UpdateMovie,
+) -> Result<(StatusCode, Json<MovieResource>), CompatError> {
     let stored = db::movies::find(&state.db, update.id)
         .await
         .map_err(db_failed)?
@@ -862,7 +1023,7 @@ pub async fn delete_movie(
 ) -> Result<StatusCode, CompatError> {
     let id = raw_id
         .parse::<i32>()
-        .map_err(|_| CompatError::bad_request("invalid movie id"))?;
+        .map_err(|_| CompatError::invalid_id())?;
     if id <= 0 {
         return Err(CompatError::not_found());
     }

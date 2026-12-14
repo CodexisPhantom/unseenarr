@@ -206,7 +206,7 @@ async fn get_custom_format(
     State(state): State<AppState>,
     path: Result<Path<i32>, PathRejection>,
 ) -> Result<Json<CustomFormatResource>, CompatError> {
-    let Path(id) = path.map_err(|_| CompatError::bad_request("invalid custom format id"))?;
+    let Path(id) = path.map_err(|_| CompatError::invalid_id())?;
     Ok(Json(resource(&load(&state, id).await?)))
 }
 
@@ -214,7 +214,7 @@ async fn get_quality_profile(
     State(state): State<AppState>,
     path: Result<Path<i32>, PathRejection>,
 ) -> Result<Json<QualityProfileResource>, CompatError> {
-    let Path(id) = path.map_err(|_| CompatError::bad_request("invalid quality profile id"))?;
+    let Path(id) = path.map_err(|_| CompatError::invalid_id())?;
     let model = db::profiles::find(&state.db, id)
         .await
         .map_err(failed)?
@@ -248,7 +248,7 @@ async fn update_custom_format(
     path: Result<Path<i32>, PathRejection>,
     body: Result<CompatJson<CustomFormatResource>, CompatError>,
 ) -> Result<(StatusCode, Json<CustomFormatResource>), CompatError> {
-    let Path(id) = path.map_err(|_| CompatError::bad_request("invalid custom format id"))?;
+    let Path(id) = path.map_err(|_| CompatError::invalid_id())?;
     let CompatJson(body) = body?;
     let before = load(&state, id).await?;
     let attempted = body.name.clone();
@@ -286,7 +286,7 @@ async fn delete_custom_format(
     ip: ClientIp,
     path: Result<Path<i32>, PathRejection>,
 ) -> Result<StatusCode, CompatError> {
-    let Path(id) = path.map_err(|_| CompatError::bad_request("invalid custom format id"))?;
+    let Path(id) = path.map_err(|_| CompatError::invalid_id())?;
     let current = load(&state, id).await?;
     db::custom_formats::delete(&state.db, id)
         .await
@@ -413,7 +413,7 @@ async fn update_quality_profile(
     path: Result<Path<i32>, PathRejection>,
     body: Result<CompatJson<QualityProfileResource>, CompatError>,
 ) -> Result<(StatusCode, Json<QualityProfileResource>), CompatError> {
-    let Path(id) = path.map_err(|_| CompatError::bad_request("invalid quality profile id"))?;
+    let Path(id) = path.map_err(|_| CompatError::invalid_id())?;
     let CompatJson(body) = body?;
     let existing = db::profiles::find(&state.db, id)
         .await
