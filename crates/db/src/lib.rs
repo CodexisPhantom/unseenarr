@@ -1168,7 +1168,7 @@ mod tests {
     async fn migrates_on_top_of_m37_and_keeps_indexers_usable() {
         let dir = tempfile::tempdir().unwrap();
         let db = open(dir.path()).await.unwrap();
-        // m0037 is the migration before the indexer back-off columns.
+        // Start at m0037, before the m0038 Sonarr import and m0039 indexer columns.
         migration::Migrator::up(&db, Some(37)).await.unwrap();
         let backend = db.get_database_backend();
         db.execute_raw(Statement::from_string(

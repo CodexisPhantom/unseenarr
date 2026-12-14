@@ -2216,6 +2216,7 @@ impl SonarrRun<'_> {
                         tv_categories: json!(tv_categories),
                         priority: item.priority.clamp(1, 50),
                         use_proxy: false,
+                        minimum_delay_seconds: 0,
                         enabled: false,
                         tags: self.local_tags(&item.tags),
                     },
