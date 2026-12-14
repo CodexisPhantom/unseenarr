@@ -59,6 +59,16 @@ Season episodes follow `links.next` page by page, at most 21 pages.
 
 Use only the search modes and parameters that `caps` advertises.
 
+Implementation notes (`torznab.rs`):
+
+- Derives indexer flags as Radarr does. A `downloadvolumefactor` of 0 names
+  `G_Freeleech` (1), 0.25 names `G_Freeleech75` (256), 0.5 names
+  `G_Halfleech` (2) and 0.75 names `G_Freeleech25` (512). An
+  `uploadvolumefactor` of 2 names `G_DoubleUpload` (4). A `tag` attribute of
+  `internal` names `G_Internal` (32) and `scene` names `G_Scene` (128), case
+  aside. A missing or unreadable factor counts as 1 and names no flag.
+  Scoring passes these flags to indexer flag conditions (see
+  [07-release-scoring.md](07-release-scoring.md)).
 
 The API key travels in the `apikey` query parameter, as the protocol
 requires, so no error text may carry the request URL. Indexer error
@@ -193,6 +203,9 @@ Implementation notes (`newznab.rs`):
   sent one and no password parameter is passed on add. A protected NZB
   therefore never reaches the unpack step, where it would fail and take
   the blocklist path.
+- Derives indexer flags as Radarr does. A `prematch` or `haspretime`
+  attribute of 1 names `G_Scene` (128). A `nuked` attribute of 1 names
+  `Nuked` (2048). Scoring passes these flags to indexer flag conditions.
 - Indexer rows accept `kind = "newznab"` alongside `"torznab"`, share the same
   write-only encrypted `api_key` and outbound proxy rules, and validate via
   `t=caps` followed by an RSS fetch with `limit=1`.
