@@ -1952,6 +1952,24 @@ fn tv_size_check_skips_when_runtime_limits_or_size_are_missing() {
     fixture.show_runtime_minutes = None;
     assert!(fixture.decide(title, 1).accepted());
 
+    // The covered episode has no runtime of its own, but the show does:
+    // the show runtime stands in, so the check still applies.
+    let mut fixture = TvFixture::new();
+    fixture.episodes[1].runtime_minutes = None;
+    let d = fixture.decide(title, 1);
+    assert_eq!(d.rejections, vec![R::TooSmall]);
+
+    // A pack is skipped when any covered episode has no runtime, even
+    // though the other covered episode has one of its own.
+    let pack = "Example.Show.S01E02E03.1080p.WEBDL.x264-GRP";
+    let d = TvFixture::new().decide(pack, 1);
+    assert_eq!(d.rejections, vec![R::TooSmall]);
+    let mut fixture = TvFixture::new();
+    fixture.episodes[2].runtime_minutes = None;
+    fixture.show_runtime_minutes = None;
+    let d = fixture.decide(pack, 1);
+    assert!(d.accepted(), "{:?}", d.rejections);
+
     // The quality has no entry in the size limits.
     let mut fixture = TvFixture::new();
     fixture.limits.clear();
