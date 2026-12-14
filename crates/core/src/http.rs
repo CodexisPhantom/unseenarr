@@ -396,14 +396,18 @@ mod tests {
     #[tokio::test]
     async fn a_forwarded_domain_name_is_resolved_and_checked() {
         // `localhost` resolves to loopback only, which is allowed.
-        assert!(check_forwarded_url("http://localhost/file.nzb")
-            .await
-            .is_ok());
+        assert!(
+            check_forwarded_url("http://localhost/file.nzb")
+                .await
+                .is_ok()
+        );
         // A name that resolves to nothing passes: the fetching service
         // resolves it its own way (see check_forwarded_url).
-        assert!(check_forwarded_url("http://indexer.invalid/file.nzb")
-            .await
-            .is_ok());
+        assert!(
+            check_forwarded_url("http://indexer.invalid/file.nzb")
+                .await
+                .is_ok()
+        );
     }
 
     #[test]

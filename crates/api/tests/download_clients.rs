@@ -307,10 +307,12 @@ async fn rejects_bad_input_and_duplicate_names() {
     // A SABnzbd client with an apiKey still needs a category: SABnzbd
     // filtering is by cat, and an empty one matches slots that are not ours.
     let mut request = body("NewSab");
-    request
-        .as_object_mut()
-        .unwrap()
-        .extend(json!({ "kind": "sabnzbd", "apiKey": "k", "category": " " }).as_object().unwrap().clone());
+    request.as_object_mut().unwrap().extend(
+        json!({ "kind": "sabnzbd", "apiKey": "k", "category": " " })
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
     let (status, reply) = app.owner(Method::POST, PATH, Some(request)).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
     assert_eq!(reply["errors"][0]["field"], "category");

@@ -848,6 +848,9 @@ mod tests {
             "http://169.254.169.254",
             "secret",
         );
-        assert_eq!(client.test("radarr").await, Err(SabError::Url(UrlError::Address)));
+        assert_eq!(
+            client.test("radarr").await,
+            Err(SabError::Url(UrlError::Address))
+        );
     }
 }
