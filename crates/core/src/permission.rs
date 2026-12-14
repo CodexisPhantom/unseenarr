@@ -66,6 +66,7 @@ macro_rules! for_each_permission {
             SystemBackup => "system:backup",
             SystemTasks => "system:tasks",
             SystemAudit => "system:audit",
+            SystemMetrics => "system:metrics",
             RequestsCreate => "requests:create",
             RequestsApprove => "requests:approve",
         }

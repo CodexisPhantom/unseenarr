@@ -45,6 +45,7 @@ Fixed in code as a Rust enum in `crates/core`. Format `resource:action`.
 | `system:backup` | Create and download backups; restore |
 | `system:tasks` | See scheduled tasks and run them now |
 | `system:audit` | Read the audit log |
+| `system:metrics` | Read the Prometheus metrics surface (`GET /metrics`) |
 | `requests:create` | Create a request for a movie or show, list and cancel own requests, use the requester lookup; scoped per library |
 | `requests:approve` | See the approver inbox for a library, approve (which fulfils through the normal add), deny and retry fulfilment; scoped per library |
 
@@ -227,6 +228,7 @@ The generated OpenAPI document is authoritative. This table is the plan.
 | `POST /queue/{id}/match` | `queue:manage`; the Activity UI also requires `library:read` to load the movie picker |
 | `GET /events` | authenticated; events filtered per permission |
 | `GET /tasks`, `POST /tasks/{name}/run` | `system:tasks` |
+| `GET /metrics` | `system:metrics` |
 | `GET /logs` | `system:logs` |
 | `GET/POST /backups`, `GET/DELETE /backups/{id}`, `POST /backups/{id}/restore` | `system:backup` |
 | `GET/PUT /settings/backup` | `settings:read` / `settings:manage` |
@@ -278,8 +280,9 @@ Access is scoped per library, not per root folder or per movie.
 - Scoping: per library, after V1.
 - Direct per-user grants: yes, in V1.
 - Ownership transfer: yes, in V1.
-- Audit log: yes, in V1, with the permission `system:audit` (27 permissions
-  in total since #395).
+- Audit log: yes, in V1, with the permission `system:audit` (28 permissions
+  in total: `system:metrics` joined with #382, `requests:create` and
+  `requests:approve` with #395).
 - Request and approval flow: wanted, after V1. Seerr covers it until then. The
   design is ADR 0013 (#139, 2026-12-10): new permissions `requests:create` and
   `requests:approve`, per-library limits and expiry, compat API stays a

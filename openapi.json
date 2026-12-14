@@ -3850,6 +3850,38 @@
         "x-permission": "authenticated"
       }
     },
+    "/api/v1/metrics": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Scrapes the metrics surface: request and task counters and histograms\nfrom memory, queue depth and the database ping read live.",
+        "operationId": "get_metrics",
+        "responses": {
+          "200": {
+            "description": "Prometheus text exposition of the in-process metrics",
+            "content": {
+              "text/plain; version=0.0.4; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing `system:metrics`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "system:metrics"
+      }
+    },
     "/api/v1/movies": {
       "get": {
         "tags": [
@@ -11829,11 +11861,53 @@
         "type": "object",
         "required": [
           "version",
-          "database"
+          "database",
+          "status",
+          "startedAt",
+          "uptimeSeconds",
+          "scheduler"
         ],
         "properties": {
           "database": {
             "$ref": "#/components/schemas/DatabaseStatus"
+          },
+          "databaseLatencyMs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How long the database ping took, in milliseconds. `null` when the\nping failed.",
+            "minimum": 0
+          },
+          "scheduler": {
+            "type": "string",
+            "description": "Whether the scheduler that runs the background tasks is attached.\n`200` does not depend on it: a state built without one (tests) is\nstill healthy as an HTTP server."
+          },
+          "startedAt": {
+            "type": "string",
+            "description": "When this process created its state, UTC ISO 8601. An orchestrator\nreads a restart from the value changing."
+          },
+          "status": {
+            "type": "string",
+            "description": "`\"ok\"` when the database answered, `\"error\"` otherwise. Mirrors the\nHTTP status: 200 for `\"ok\"`, 503 for `\"error\"`."
+          },
+          "tasks": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskCounts",
+                "description": "Scheduled-task rows by last status. `null` when the counts could not\nbe read; the health status does not depend on them."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "uptimeSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Seconds since `started_at`.",
+            "minimum": 0
           },
           "version": {
             "type": "string",
@@ -14289,6 +14363,7 @@
           "system:backup",
           "system:tasks",
           "system:audit",
+          "system:metrics",
           "requests:create",
           "requests:approve"
         ]
@@ -16901,6 +16976,41 @@
           "label": {
             "type": "string",
             "description": "Lower case letters, digits and `-`. Upper case is lowered."
+          }
+        }
+      },
+      "TaskCounts": {
+        "type": "object",
+        "required": [
+          "registered",
+          "running",
+          "ok",
+          "failed"
+        ],
+        "properties": {
+          "failed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Tasks whose last run failed.",
+            "minimum": 0
+          },
+          "ok": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Tasks whose last run succeeded.",
+            "minimum": 0
+          },
+          "registered": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Registered task rows.",
+            "minimum": 0
+          },
+          "running": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Tasks whose last run is still going.",
+            "minimum": 0
           }
         }
       },

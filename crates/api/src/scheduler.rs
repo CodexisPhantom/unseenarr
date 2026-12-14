@@ -552,11 +552,15 @@ async fn run_task(state: AppState, task: Task, guard: OwnedMutexGuard<()>) {
     state.publish_task_status(&task.name, "running");
 
     let future = (task.handler)();
+    let started = std::time::Instant::now();
     let (status, error, next) = match tokio::spawn(future).await {
         Ok(Ok(next)) => ("ok", None, next),
         Ok(Err(message)) => ("failed", Some(message), None),
         Err(join) => ("failed", Some(format!("task panicked: {join}")), None),
     };
+    state
+        .metrics
+        .record_task(&task.name, status, started.elapsed());
     if let Some(interval) = next {
         task.next_interval.store(interval.max(1), Ordering::SeqCst);
     }

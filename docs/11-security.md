@@ -299,7 +299,13 @@ in URLs can end up in proxy logs. Document this for users.
 
 - One port. No other listener.
 - `/api/v1/health` is the only unauthenticated endpoint after setup, besides
-  login and static UI files.
+  login and static UI files. Its body is limited to the version, database
+  status and ping latency, process start time and uptime, whether the
+  scheduler is attached and aggregate scheduled-task counts. It carries no
+  task names, errors, library data or secrets; expose it only where that
+  metadata is acceptable.
+- `/api/v1/metrics` needs `system:metrics` and exposes counters, histograms and
+  queue counts, never ids, paths, titles or credentials.
 - While no user exists, only the setup page and its endpoint work. Run first
   setup before exposing the server.
 
