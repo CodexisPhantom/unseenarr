@@ -183,7 +183,7 @@ Episode subtitles: `subtitles` also has `episode_file_id` (see
 [TV tables](#tv-tables-m7)). Both file columns are nullable and exactly one
 is set. The two uniqueness rules are partial unique indexes, because a
 plain unique index over a nullable file column would let every row of the
-other kind pass. Migration `m0034_show_targets` rebuilt `blocklist` and
+other kind pass. Migration `m0035_show_targets` rebuilt `blocklist` and
 `subtitles` to this shape, added the `history` show and episode columns
 and `shows.language_profile_id`, and kept the existing movie rows.
 `shows` gets `language_profile_id` int null FK `language_profiles`
@@ -330,7 +330,7 @@ rows, drop the old table, rename the new one, recreate the indexes. It runs
 with foreign keys off and ends with a foreign key check. A database test
 applies the migration to a database that holds V1 movies, downloads and
 history, and compares the rows before and after. Issue #360 shipped the
-`blocklist`, `history` and `subtitles` changes above in `m0034_show_targets`
+`blocklist`, `history` and `subtitles` changes above in `m0035_show_targets`
 (the subtitle tables in `m0010_subtitles` predate the TV tables, so the
 rebuild runs there), with a database test that migrates a database holding
 movie blocklist, subtitle and history rows and then writes show rows.
