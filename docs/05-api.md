@@ -35,6 +35,7 @@ This document explains the conventions. The compat APIs are in
 | Import sources | `/import-sources`, `/import-sources/test`, `/import-sources/order`, `/import-sources/{id}/preview`, `/import-sources/{id}/run` | M6 |
 | Import exclusions | `/import-exclusions` | #355 |
 | Settings | `/settings` | M2 onward |
+| Notification targets and delivery settings | `/settings/notifications`, `/settings/notifications/{id}`, `/settings/notifications/{id}/test`, `/settings/notifications/delivery` | M11 |
 | Requests | `/requests`, `/requests/lookup`, `/me/requests` | M11 design (ADR 0013), implementation #396 |
 | Import lists | `/import-lists`, `/import-lists/{id}/test`, `/import-lists/{id}/sync` | Post-V1 design (ADR 0014) |
 

@@ -29,13 +29,26 @@ pub const DISCORD: &str = "discord";
 pub const RADARR_WEBHOOK: &str = "radarr_webhook";
 /// A generic webhook with the Sonarr payload shape.
 pub const SONARR_WEBHOOK: &str = "sonarr_webhook";
-/// Sends before a delivery is dropped.
+/// Default sends before a delivery is dropped. The setting
+/// [`MAX_ATTEMPTS_KEY`] overrides it (docs/10-configuration.md).
 pub const MAX_ATTEMPTS: i32 = 3;
-/// A failed delivery waits this long, times the attempts made.
+/// Default wait before a retry, times the attempts made. The setting
+/// [`RETRY_SECONDS_KEY`] overrides it (docs/10-configuration.md).
 pub const RETRY_SECONDS: u64 = 60;
-/// How often the scheduler sends the due deliveries.
+/// Default scheduler interval for sending due deliveries. The setting
+/// [`DELIVERY_INTERVAL_KEY`] overrides it (docs/10-configuration.md).
 pub const DELIVERY_INTERVAL_SECONDS: u64 = 15;
+/// Setting for the delivery interval, in seconds.
+pub const DELIVERY_INTERVAL_KEY: &str = "tasks.notifications_delivery_interval_seconds";
+/// Setting for the sends before a delivery is dropped.
+pub const MAX_ATTEMPTS_KEY: &str = "notifications.max_attempts";
+/// Setting for the base retry wait, in seconds; the wait is this times the
+/// attempts made.
+pub const RETRY_SECONDS_KEY: &str = "notifications.retry_seconds";
 
+pub(crate) const MAX_DELIVERY_INTERVAL_SECONDS: i64 = 86_400;
+const MAX_CONFIGURED_ATTEMPTS: i64 = 100;
+const MAX_RETRY_SECONDS: i64 = 86_400;
 const BATCH: u64 = 50;
 const MAX_ERROR_CHARS: usize = 500;
 
@@ -75,7 +88,9 @@ pub struct NewNotificationTarget {
     kind: String,
     /// Stored encrypted and never returned.
     url: String,
-    /// At least one of `grabbed`, `imported` and `failed`.
+    /// At least one of `grabbed`, `imported` and `failed`. The
+    /// `radarr_webhook` and `sonarr_webhook` kinds only send `grabbed`
+    /// and `imported`, so `failed` is rejected for them.
     events: Vec<String>,
     #[serde(default = "default_true")]
     enabled: bool,
@@ -89,6 +104,27 @@ pub struct NotificationTargetPatch {
     url: Option<String>,
     events: Option<Vec<String>>,
     enabled: Option<bool>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationDeliverySettings {
+    /// Seconds between scheduled notification delivery runs (1 to 86400).
+    delivery_interval_seconds: i64,
+    /// Failed sends before a delivery is dropped (1 to 100).
+    max_attempts: i64,
+    /// Base retry wait in seconds, multiplied by the number of attempts (1 to 86400).
+    retry_seconds: i64,
+    /// Fields set by environment variables; they are read-only.
+    overridden: Vec<&'static str>,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationDeliverySettingsPatch {
+    delivery_interval_seconds: Option<i64>,
+    max_attempts: Option<i64>,
+    retry_seconds: Option<i64>,
 }
 
 fn failed(error: impl std::fmt::Display) -> Problem {
@@ -164,6 +200,83 @@ fn checked_events(events: &[String]) -> Result<Vec<String>, Problem> {
     Ok(ordered)
 }
 
+fn is_arr_kind(kind: &str) -> bool {
+    matches!(kind, RADARR_WEBHOOK | SONARR_WEBHOOK)
+}
+
+/// Validates the events for one kind. The arr-shaped kinds have no
+/// `failed` payload shape, so selecting `failed` for one is refused
+/// instead of being stored and then silently dropped at delivery.
+fn checked_kind_events(kind: &str, events: &[String]) -> Result<Vec<String>, Problem> {
+    let ordered = checked_events(events)?;
+    if is_arr_kind(kind) && ordered.iter().any(|event| event == "failed") {
+        return Err(Problem::validation(
+            "events",
+            &format!(
+                "`failed` is not supported for `{kind}` targets; they only send `grabbed` and `imported`"
+            ),
+        ));
+    }
+    Ok(ordered)
+}
+
+/// The public URL sent as `applicationUrl` in arr webhook payloads: the
+/// origin of `UNSEENARR_BASE_URL` plus its sub-path, or empty when no
+/// base URL is configured.
+fn application_url_from(origin: Option<&str>, base_path: &str) -> String {
+    match origin {
+        Some(origin) => format!("{origin}{base_path}"),
+        None => String::new(),
+    }
+}
+
+fn application_url(state: &AppState) -> String {
+    application_url_from(state.base_origin.as_deref(), &state.base_path)
+}
+
+/// Clamps a parsed setting to its supported range; unparsable values use the
+/// default instead.
+fn bounded_or(value: Option<i64>, default: i64, maximum: i64) -> i64 {
+    value.unwrap_or(default).clamp(1, maximum.max(1))
+}
+
+/// Reads one whole-number setting (environment override first, then the
+/// table), falling back to `default` and clamping to the supported range.
+async fn setting_i64(state: &AppState, key: &str, default: i64, maximum: i64) -> i64 {
+    let value = if let Some(raw) = state.settings_overrides.get(key) {
+        raw.expose().trim().parse::<i64>().ok()
+    } else {
+        db::settings::get_i64(&state.db, key).await.ok().flatten()
+    };
+    bounded_or(value, default, maximum)
+}
+
+async fn max_attempts(state: &AppState) -> i32 {
+    i32::try_from(
+        setting_i64(
+            state,
+            MAX_ATTEMPTS_KEY,
+            i64::from(MAX_ATTEMPTS),
+            MAX_CONFIGURED_ATTEMPTS,
+        )
+        .await,
+    )
+    .unwrap_or(MAX_ATTEMPTS)
+}
+
+async fn retry_seconds(state: &AppState) -> u64 {
+    u64::try_from(
+        setting_i64(
+            state,
+            RETRY_SECONDS_KEY,
+            RETRY_SECONDS as i64,
+            MAX_RETRY_SECONDS,
+        )
+        .await,
+    )
+    .unwrap_or(RETRY_SECONDS)
+}
+
 fn checked_name(name: &str) -> Result<String, Problem> {
     let name = name.trim().to_owned();
     if name.is_empty() {
@@ -179,6 +292,137 @@ fn encrypted_url(state: &AppState, url: &str) -> Result<String, Problem> {
         return Err(Problem::validation("url", &error.to_string()));
     }
     Ok(encrypt(&state.secrets, &Secret::new(url)))
+}
+
+const DELIVERY_SETTINGS_FIELDS: [(&str, &str); 3] = [
+    ("deliveryIntervalSeconds", DELIVERY_INTERVAL_KEY),
+    ("maxAttempts", MAX_ATTEMPTS_KEY),
+    ("retrySeconds", RETRY_SECONDS_KEY),
+];
+
+async fn current_delivery_settings(state: &AppState) -> NotificationDeliverySettings {
+    NotificationDeliverySettings {
+        delivery_interval_seconds: setting_i64(
+            state,
+            DELIVERY_INTERVAL_KEY,
+            DELIVERY_INTERVAL_SECONDS as i64,
+            MAX_DELIVERY_INTERVAL_SECONDS,
+        )
+        .await,
+        max_attempts: setting_i64(
+            state,
+            MAX_ATTEMPTS_KEY,
+            i64::from(MAX_ATTEMPTS),
+            MAX_CONFIGURED_ATTEMPTS,
+        )
+        .await,
+        retry_seconds: retry_seconds(state).await as i64,
+        overridden: DELIVERY_SETTINGS_FIELDS
+            .iter()
+            .filter(|(_, key)| state.settings_overrides.contains(key))
+            .map(|(field, _)| *field)
+            .collect(),
+    }
+}
+
+fn overridden_setting(key: &str) -> Problem {
+    let mut problem = Problem::conflict("setting_overridden", "The environment sets this setting");
+    problem.detail = Some(format!(
+        "Change {} in the environment instead.",
+        db::settings::Overrides::var_name(key)
+    ));
+    problem
+}
+
+/// Reads the notification delivery schedule and retry limits.
+#[utoipa::path(
+    get,
+    path = "/api/v1/settings/notifications/delivery",
+    operation_id = "get_notification_delivery_settings",
+    tag = "settings",
+    responses(
+        (status = 200, description = "Notification delivery settings", body = NotificationDeliverySettings),
+        (status = 403, description = "Permission denied", body = Problem),
+    )
+)]
+pub async fn get_delivery_settings(
+    _: Require<SettingsRead>,
+    State(state): State<AppState>,
+) -> Json<NotificationDeliverySettings> {
+    Json(current_delivery_settings(&state).await)
+}
+
+/// Changes the notification delivery schedule and retry limits.
+#[utoipa::path(
+    put,
+    path = "/api/v1/settings/notifications/delivery",
+    operation_id = "update_notification_delivery_settings",
+    tag = "settings",
+    request_body = NotificationDeliverySettingsPatch,
+    responses(
+        (status = 200, description = "Notification delivery settings after the change", body = NotificationDeliverySettings),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 409, description = "The environment sets this setting", body = Problem),
+        (status = 422, description = "A value is out of range", body = Problem),
+    )
+)]
+pub async fn update_delivery_settings(
+    caller: Require<SettingsManage>,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Json(body): Json<NotificationDeliverySettingsPatch>,
+) -> Result<Json<NotificationDeliverySettings>, Problem> {
+    for ((field, key), (value, minimum, maximum)) in DELIVERY_SETTINGS_FIELDS.iter().zip([
+        (
+            body.delivery_interval_seconds,
+            1,
+            MAX_DELIVERY_INTERVAL_SECONDS,
+        ),
+        (body.max_attempts, 1, MAX_CONFIGURED_ATTEMPTS),
+        (body.retry_seconds, 1, MAX_RETRY_SECONDS),
+    ]) {
+        let Some(value) = value else { continue };
+        if state.settings_overrides.contains(key) {
+            return Err(overridden_setting(key));
+        }
+        if !(minimum..=maximum).contains(&value) {
+            return Err(Problem::validation(
+                field,
+                &format!("must be between {minimum} and {maximum}"),
+            ));
+        }
+    }
+
+    let before = current_delivery_settings(&state).await;
+    if let Some(value) = body.delivery_interval_seconds {
+        db::settings::set_i64(&state.db, DELIVERY_INTERVAL_KEY, value)
+            .await
+            .map_err(failed)?;
+    }
+    if let Some(value) = body.max_attempts {
+        db::settings::set_i64(&state.db, MAX_ATTEMPTS_KEY, value)
+            .await
+            .map_err(failed)?;
+    }
+    if let Some(value) = body.retry_seconds {
+        db::settings::set_i64(&state.db, RETRY_SECONDS_KEY, value)
+            .await
+            .map_err(failed)?;
+    }
+    let after = current_delivery_settings(&state).await;
+    let changes = Changes::new()
+        .field(
+            "deliveryIntervalSeconds",
+            before.delivery_interval_seconds,
+            after.delivery_interval_seconds,
+        )
+        .field("maxAttempts", before.max_attempts, after.max_attempts)
+        .field("retrySeconds", before.retry_seconds, after.retry_seconds);
+    let event = Event::new("setting.updated")
+        .target("setting", "notifications_delivery")
+        .data(changes.into_data());
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    Ok(Json(after))
 }
 
 /// Every notification target, ordered by name.
@@ -234,7 +478,7 @@ pub async fn create_target(
         ));
     }
     let url = encrypted_url(&state, &body.url)?;
-    let events = checked_events(&body.events)?;
+    let events = checked_kind_events(&body.kind, &body.events)?;
     let created = db::notifications::create(
         &state.db,
         Values {
@@ -285,7 +529,10 @@ pub async fn update_target(
         None => current.url,
     };
     let name = checked_name(body.name.as_deref().unwrap_or(&before.name))?;
-    let events = checked_events(body.events.as_deref().unwrap_or(&before.events))?;
+    let events = checked_kind_events(
+        &before.kind,
+        body.events.as_deref().unwrap_or(&before.events),
+    )?;
     let updated = db::notifications::update(
         &state.db,
         id,
@@ -372,7 +619,7 @@ pub async fn test_target(
 /// send `grabbed` and `imported`: series and movie payloads have no failure
 /// shape.
 fn supports_arr(kind: &str, event: &str) -> bool {
-    matches!(kind, RADARR_WEBHOOK | SONARR_WEBHOOK) && matches!(event, "grabbed" | "imported")
+    is_arr_kind(kind) && matches!(event, "grabbed" | "imported")
 }
 
 /// Queues one delivery per enabled target that selected `event`. The payload
@@ -419,7 +666,8 @@ fn discord_content(event: &str, payload: &Value) -> String {
 }
 
 /// Sends every due delivery and returns how many succeeded. A failure waits
-/// and tries again, up to [`MAX_ATTEMPTS`] sends in all.
+/// and tries again, up to the configured `notifications.max_attempts` sends
+/// in all (default [`MAX_ATTEMPTS`]).
 pub async fn deliver_pending(state: &AppState) -> usize {
     let due = match db::notifications::due(&state.db, &db::now(), BATCH).await {
         Ok(due) => due,
@@ -671,8 +919,9 @@ fn radarr_deleted_files(folder: &str, payload: &Value) -> Vec<radarr_webhook::De
 /// The Radarr-shaped body for one delivery. `None` drops the delivery: the
 /// movie or the download it points at is gone.
 async fn build_radarr(state: &AppState, event: &str, payload: &Value) -> Option<Value> {
+    let application_url = application_url(state);
     if event == "test" {
-        return Some(radarr_webhook::test_payload("Unseenarr", ""));
+        return Some(radarr_webhook::test_payload("Unseenarr", &application_url));
     }
     let download_id = payload_id(payload, "downloadId")?;
     let download = match db::downloads::find(&state.db, download_id).await {
@@ -725,7 +974,7 @@ async fn build_radarr(state: &AppState, event: &str, payload: &Value) -> Option<
                 tag_names: &tag_names,
                 custom_format_info: &formats,
                 instance_name: "Unseenarr",
-                application_url: "",
+                application_url: &application_url,
             };
             Some(radarr_webhook::grab_payload(&view, &release, &context))
         }
@@ -771,7 +1020,7 @@ async fn build_radarr(state: &AppState, event: &str, payload: &Value) -> Option<
                 tag_names: &tag_names,
                 custom_format_info: &formats,
                 instance_name: "Unseenarr",
-                application_url: "",
+                application_url: &application_url,
             };
             Some(radarr_webhook::download_payload(
                 &view, &file, &release, is_upgrade, deleted, &context,
@@ -860,8 +1109,9 @@ fn sonarr_deleted_files(folder: &str, payload: &Value) -> Vec<sonarr_webhook::De
 /// movie download, or the download, show or episode file it points at is
 /// gone.
 async fn build_sonarr(state: &AppState, event: &str, payload: &Value) -> Option<Value> {
+    let application_url = application_url(state);
     if event == "test" {
-        return Some(sonarr_webhook::test_payload("Unseenarr", ""));
+        return Some(sonarr_webhook::test_payload("Unseenarr", &application_url));
     }
     let download_id = payload_id(payload, "downloadId")?;
     let download = match db::downloads::find(&state.db, download_id).await {
@@ -965,7 +1215,7 @@ async fn build_sonarr(state: &AppState, event: &str, payload: &Value) -> Option<
         tag_names: &tag_names,
         custom_format_info: &formats,
         instance_name: "Unseenarr",
-        application_url: "",
+        application_url: &application_url,
     };
     match event {
         "grabbed" => {
@@ -1155,11 +1405,14 @@ async fn deliver(
         Err(error) => error.chars().take(MAX_ERROR_CHARS).collect::<String>(),
     };
     let attempts = delivery.attempts + 1;
-    if attempts >= MAX_ATTEMPTS {
+    if attempts >= max_attempts(state).await {
         tracing::warn!(target = target.id, event = %delivery.event, %error, "notification dropped after its last attempt");
         drop_delivery(state, id).await;
     } else {
-        let next = db::notifications::later(RETRY_SECONDS * attempts as u64);
+        let wait = retry_seconds(state)
+            .await
+            .saturating_mul(attempts.max(1) as u64);
+        let next = db::notifications::later(wait);
         if let Err(db_error) = db::notifications::retry(&state.db, id, &error, &next).await {
             tracing::warn!(error = %db_error, delivery = id, "could not schedule a notification retry");
         }
@@ -1201,5 +1454,51 @@ mod tests {
         );
         assert!(ok(&[]).is_err());
         assert!(ok(&["grabbed", "deleted"]).is_err());
+    }
+
+    #[test]
+    fn arr_kinds_reject_failed_but_other_kinds_allow_it() {
+        let events = |list: &[&str]| list.iter().map(|e| (*e).to_owned()).collect::<Vec<_>>();
+        for kind in [RADARR_WEBHOOK, SONARR_WEBHOOK] {
+            assert_eq!(
+                checked_kind_events(kind, &events(&["imported", "grabbed"])).unwrap(),
+                ["grabbed", "imported"]
+            );
+            let error = checked_kind_events(kind, &events(&["grabbed", "failed"])).unwrap_err();
+            assert_eq!(error.status, 422);
+            assert_eq!(error.errors.len(), 1);
+            assert_eq!(error.errors[0].field, "events");
+            assert!(error.errors[0].message.contains("`failed`"), "{error:?}");
+            assert!(error.errors[0].message.contains(kind), "{error:?}");
+        }
+        for kind in [WEBHOOK, DISCORD] {
+            assert_eq!(
+                checked_kind_events(kind, &events(&["failed"])).unwrap(),
+                ["failed"]
+            );
+        }
+    }
+
+    #[test]
+    fn application_url_combines_origin_and_base_path() {
+        assert_eq!(application_url_from(None, ""), "");
+        assert_eq!(application_url_from(None, "/unseenarr"), "");
+        assert_eq!(
+            application_url_from(Some("https://unseenarr.example.com"), ""),
+            "https://unseenarr.example.com"
+        );
+        assert_eq!(
+            application_url_from(Some("https://unseenarr.example.com"), "/unseenarr"),
+            "https://unseenarr.example.com/unseenarr"
+        );
+    }
+
+    #[test]
+    fn timing_settings_fall_back_and_clamp_to_supported_ranges() {
+        assert_eq!(bounded_or(None, 3, 100), 3);
+        assert_eq!(bounded_or(Some(5), 3, 100), 5);
+        assert_eq!(bounded_or(Some(0), 3, 100), 1);
+        assert_eq!(bounded_or(Some(-2), 3, 100), 1);
+        assert_eq!(bounded_or(Some(101), 3, 100), 100);
     }
 }

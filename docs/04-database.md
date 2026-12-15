@@ -212,14 +212,22 @@ Created by migration `m0024_notifications`.
 
 | Table | Columns | Keys and constraints |
 |---|---|---|
-| `notification_targets` | `id` int PK, `name` text, `kind` text (`webhook`, `discord`), `url` text (encrypted, write-only), `events` json (list of `grabbed`, `imported`, `failed`, and from the request flow: `request_created`, `request_approved`, `request_denied`, `request_fulfilled`), `enabled` bool default true, `created_at` | unique(`name`) |
+| `notification_targets` | `id` int PK, `name` text, `kind` text (`webhook`, `discord`, `radarr_webhook`, `sonarr_webhook`), `url` text (encrypted, write-only), `events` json (list of `grabbed`, `imported`, `failed`; the request-flow events `request_created`, `request_approved`, `request_denied`, `request_fulfilled` are planned in ADR 0013), `enabled` bool default true, `created_at` | unique(`name`) |
 | `notification_deliveries` | `id` int PK, `target_id` int FK cascade, `event` text, `payload` json, `attempts` int default 0, `next_attempt_at`, `last_error` text null, `created_at` | index(`next_attempt_at`) |
 
 `notification_deliveries` is the send queue. An event adds one row per enabled
-target that selected it; the scheduler task `notifications.deliver` sends the
-due rows. A failed send waits and tries again; the row is deleted after a
-success or after the third failed attempt. A row whose target was disabled or deleted
-before the send is discarded, and so is a row whose URL cannot be decrypted.
+target that selected it, except that the `radarr_webhook` and
+`sonarr_webhook` kinds never queue a `failed` delivery (selecting `failed`
+for one of those kinds is a 422 at create and update time; a row stored
+before that check skips `failed` and must drop it on its next edit). The
+scheduler task `notifications.deliver` sends the due rows, at most 50 per
+run, every `tasks.notifications_delivery_interval_seconds` seconds
+(default 15, range 1-86400, [10-configuration.md](10-configuration.md)). A
+failed send waits `notifications.retry_seconds` (default 60, range 1-86400)
+multiplied by the number of attempts made and tries again; the row is deleted
+after a success or after `notifications.max_attempts` (default 3, range
+1-100) failed attempts. A row whose target was disabled or deleted before the
+send is discarded, and so is a row whose URL cannot be decrypted.
 
 ## Request tables (M11 design)
 
