@@ -1,16 +1,19 @@
-# Seerr manual verification (#84)
+# Seerr manual verification (#84, #98)
 
-The manual checklist that M6 is done by (docs/12-testing.md, "Not tested
-automatically"): a real Seerr against a real Unseenarr, driven by hand. This
-page is also the run-record artefact: the Seerr version and every 501 logged
-during a run are recorded in "Run record" at the bottom, with a decision for
-each one. Update that table on every run; do not record a run anywhere else.
+The manual checklists that M6 and M8 are done by (docs/12-testing.md, "Not
+tested automatically"): a real Seerr against a real Unseenarr, driven by
+hand. Groups A to C cover the Radarr server (#84). The "Sonarr TV checklist"
+section covers the Sonarr server (#98). This page is also the run-record
+artefact: the Seerr version and every 501 logged during a run are recorded
+in "Run record" at the bottom, with a decision for each one. Update that
+table on every run; do not record a run anywhere else.
 
-Out of scope: the Sonarr side of Seerr (M8) and automating this test.
+Out of scope: automating this test.
 
-User setup (creating the Seerr API key, adding the server to Seerr) is in
-[13-deployment.md](13-deployment.md), "Seerr (Radarr server)". The endpoint
-table and known differences are in [14-compatibility.md](14-compatibility.md).
+User setup (creating the Seerr API key, adding a server to Seerr) is in
+[13-deployment.md](13-deployment.md), "Seerr (Radarr server)" and
+"Seerr (Sonarr server)". The endpoint table and known differences are in
+[14-compatibility.md](14-compatibility.md).
 
 ## Prerequisites
 
@@ -19,15 +22,15 @@ Named inputs, because the checklist is split by what each group needs:
 | Input | Needed for | How to provide it |
 |---|---|---|
 | Docker with Compose | Everything | Run from the repository root |
-| Your own TMDB API key | Group B (lookup, request) | `TMDB_API_KEY=...` in the shell for Unseenarr (the compose file passes it as `UNSEENARR_SETTING_TMDB_API_KEY`; an empty value overrides nothing), and the same kind of key entered in Seerr's general settings. There is no shared key (docs/08) |
-| An indexer and the qBittorrent client configured in Unseenarr | Group C (search, progress) | The test compose file (`docker-compose.seerr.yml`) provides the client container at `http://qbittorrent:8080`, where qBittorrent runs as its own service with no Gluetun in front. The example stack reaches qBittorrent through Gluetun instead. The indexer is yours to add in Unseenarr (Settings > Indexers) |
+| Your own TMDB API key | Group B, T-B and TV lookup | `TMDB_API_KEY=...` in the shell for Unseenarr (the compose file passes it as `UNSEENARR_SETTING_TMDB_API_KEY`; an empty value overrides nothing), and the same kind of key entered in Seerr's general settings. There is no shared key (docs/08). A TVDB key is an optional fallback for shows TMDB does not know |
+| An indexer and the qBittorrent client configured in Unseenarr | Group C and T-C (search, progress) | The test compose file (`docker-compose.seerr.yml`) provides the client container at `http://qbittorrent:8080`, where qBittorrent runs as its own service with no Gluetun in front. The example stack reaches qBittorrent through Gluetun instead. The indexer is yours to add in Unseenarr (Settings > Indexers) |
 | A Seerr admin account | Everything | Seerr creates its first admin from a Plex, Jellyfin or Emby sign-in during its own setup. The recorded #84 run had no media server available and seeded a throwaway admin instead; that shortcut is a run-environment detail, not part of this checklist |
 
 Groups A and B also exercise the Seerr behaviours docs/14 records from
 Seerr's source: the tag created per requester, the `PUT` re-monitor, the
 second-server profile attach, the delete with `deleteFiles=true`, and the
 `searchForMovie`-without-`search:run` warn-skip. Each step below names the
-call it depends on.
+call and the API-key permission it depends on.
 
 ## Start the stack
 
@@ -43,16 +46,17 @@ side). On a fresh data volume, create the library and download folders once
 
 ```bash
 docker compose -f docker-compose.seerr.yml exec --user root unseenarr \
-  sh -c 'mkdir -p /data/movies /data/torrents && chown -R "$PUID:$PGID" /data'
+  sh -c 'mkdir -p /data/movies /data/shows /data/torrents && chown -R "$PUID:$PGID" /data'
 ```
 
 Then finish first setup in Unseenarr at `http://localhost:7979`, add the
-root folder `/data/movies` (Settings, Root folders section), and create the
-dedicated Seerr API key as in docs/13. Finish Seerr's own setup at
-`http://localhost:5055`, enter your TMDB key in its general settings, and
-add the Unseenarr Radarr server as in docs/13 (hostname `unseenarr`, port
-`7979` and URL base `/radarr` from inside the compose network; from another
-host, the host name or LAN address with the published port).
+root folders `/data/movies` and `/data/shows` (Settings, Root folders
+section), and create the dedicated Seerr API key as in docs/13. Finish
+Seerr's own setup at `http://localhost:5055`, enter your TMDB key in its
+general settings, and add the Unseenarr Radarr and Sonarr servers as in
+docs/13. From inside the compose network the hostname is `unseenarr`, the
+port is `7979`, and the URL bases are `/radarr` and `/sonarr`; from another
+host use the host name or LAN address with the published port.
 
 Reset everything between runs with
 `docker compose -f docker-compose.seerr.yml down -v`.
@@ -130,6 +134,78 @@ cannot be seeded from the client container alone.
   `GET /queue`, with live `sizeleft` and status). After import, Seerr's
   availability sync shows the title available.
 
+## Sonarr TV checklist
+
+This checklist covers the Sonarr server flow (#98). Use the same Seerr key
+and Unseenarr instance as the Radarr groups. Each step names the call and
+the API-key permission it needs.
+
+### T-A. Connection and library
+
+- [ ] **T-A1 Test passes.** In Seerr, Test the Sonarr server. Seerr calls
+  `GET /system/status` and `GET /rootfolder` (`settings:read`),
+  `GET /qualityProfile` and `GET /languageprofile` (`profiles:read`), and
+  `GET /tag` (`library:read`) with the key as `?apikey=`. The status answers
+  `appName: "Sonarr"` and `urlBase: "/sonarr"`. `GET /languageprofile`
+  answers `200` with an empty list `[]` and logs no warning. The quality
+  profile and root folder lists are offered for selection.
+- [ ] **T-A2 Library scan.** Trigger Seerr's library sync for the Sonarr
+  server. It reads `GET /series` (`library:read`) without error; a show
+  already in Unseenarr's library appears in Seerr as in-library.
+- [ ] **T-A3 Availability sync.** A show in the library is reported available
+  by Seerr after a sync, through `GET /series/lookup?term=tvdb:{id}`,
+  `GET /series/{id}`, `GET /series?tvdbId=` and `GET /episode?seriesId=`
+  (`library:read`). As with the Radarr server, the availability-sync job
+  needs its media-server admin configured.
+- [ ] **T-A4 501 sweep.** No `unimplemented compat endpoint` warn line for
+  the Sonarr mount in the Unseenarr log. Any line fails the run until "501
+  decisions" below gives it a decision.
+
+### T-B. Request flow
+
+- [ ] **T-B1 Request a new season.** Request a show and one season that is
+  not in the library, with search on. Seerr looks it up with
+  `GET /series/lookup?term=tvdb:{id}` (`library:read`), creates the
+  requester tag with `POST /tag` (`library:edit`), and posts `POST /series`
+  (`library:add`) with the requested season monitored. The show appears in
+  Unseenarr with its seasons and episodes monitored for the request, and as
+  requested or processing in Seerr.
+- [ ] **T-B2 `searchForMissingEpisodes` without `search:run`.** Remove
+  `search:run` from the Seerr key and request another new monitored season
+  with search on. The add still succeeds in Seerr and Unseenarr, the search
+  is skipped, and Unseenarr logs one `warn` line for the skipped search.
+  Restore `search:run` afterwards.
+- [ ] **T-B3 Re-monitor an existing series.** Request a season of a show that
+  is already in the library but unmonitored. Seerr sends `GET /series` and
+  `GET /series/{id}` (`library:read`), `PUT /series` (`library:edit`), then
+  `GET /episode?seriesId=` (`library:read`) and `PUT /episode/monitor`
+  (`library:edit`) for the requested season. The show and requested episodes
+  are monitored in Unseenarr afterwards and keep the union of their tags.
+- [ ] **T-B4 Delete with `deleteFiles=true`.** Remove a show through Seerr.
+  After `GET /series/lookup?term=tvdb:{id}` (`library:read`), Seerr sends
+  `DELETE /series/{id}?deleteFiles=true&addImportExclusion=false`
+  (`library:delete`). The record leaves Unseenarr and its folder is
+  discarded; the show does not land on the import exclusion list.
+
+### T-C. Search and progress
+
+Needs the indexer and download client from the prerequisites. The Seerr key
+needs `search:run` in the show root folder's library for any search, and
+`queue:read` for the download tracker.
+
+- [ ] **T-C1 Search runs.** With search on, the search-on-add path of
+  `POST /series` or a `POST /command` with `MissingEpisodeSearch`
+  (`search:run`) searches the requested season in Unseenarr and grabs a
+  suitable release when the indexer offers one. Seerr sends
+  `MissingEpisodeSearch` with `seriesId` when a show that already exists is
+  requested with search on.
+- [ ] **T-C2 Progress in Seerr.** While the download runs, Seerr's download
+  tracker calls `POST /command` with `RefreshMonitoredDownloads`
+  (`queue:read`) and then `GET /queue?includeEpisode=true` (`queue:read`).
+  The show or episode appears progressing with live `sizeleft` and status.
+  After import, Seerr's availability sync through `GET /series/{id}` shows
+  the episode available.
+
 ## 501 decisions
 
 Unimplemented compat endpoints answer 501 and log one `warn` with the
@@ -139,18 +215,21 @@ every distinct method and path in "Run record". A 501 that comes from a
 checklist step is unexpected and fails the run: fix it, or file a follow-up
 issue and record the decision here before calling the run done.
 
+`GET /languageprofile` on the Sonarr mount is not a 501 candidate: it
+answers `200` with an empty list `[]`.
+
 Candidates known in advance (docs/14, section D). None of these is called
-by the checklist above; if one appears anyway, it is still recorded, with
+by the checklists above; if one appears anyway, it is still recorded, with
 the decision it already has:
 
 | Method and path | Decision |
 |---|---|
 | `GET /movie/lookup?term=<text>` | Expected. "Later" in docs/14 (dashboards); Seerr only ever sends `tmdb:{id}` |
 | `GET /health`, `/diskspace`, `/calendar`, `/wanted/missing` | Expected. "Later" in docs/14 (Homarr, Homepage); Seerr does not call them on a Radarr entry |
-| `POST /command` with any other name | Expected. Only `MoviesSearch` and `RefreshMonitoredDownloads` are implemented (docs/14) |
+| `POST /command` with any other name | Expected. Only `MoviesSearch` and `MissingEpisodeSearch` for search, and `RefreshMonitoredDownloads` for the download tracker, are implemented (docs/14) |
 | Queue deletes | Expected. Not implemented, out of scope (docs/14, Known differences) |
 | `GET`/`PUT /config/mediamanagement`, `/config/naming` | Expected. Recyclarr's separate sync features keep the 501 fallback (docs/14) |
-| `/notification`, `/config/*`, `/indexer`, `/downloadclient` writes | Expected. "Never" in docs/14; Seerr does not call them on a Radarr entry |
+| `/notification`, `/config/*`, `/indexer`, `/downloadclient` writes | Expected. "Never" in docs/14; Seerr does not call them on a Radarr or Sonarr entry |
 
 ## Run record
 
@@ -163,3 +242,10 @@ the sweep, or `none`; a path already decided above still gets named.
 
 B1–B6 and C1–C2 still need one run with the maintainer's own TMDB and
 indexer credentials; add its row above rather than editing this one.
+
+The Sonarr TV checklist (T-A1 to T-C2) has not been run live yet. Its
+request, search-on-add and command calls are covered by the replay tests in
+`crates/api/tests/sonarr.rs`: `seerr_sonarr_request_sequence_lookup_add_sync_update_delete`,
+`series_add_with_search_for_missing_episodes_searches_and_grabs` and
+`missing_episode_search_command_searches_the_series`. Add the live run as
+its own row above once it has been done.

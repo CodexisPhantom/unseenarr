@@ -4,7 +4,8 @@
 //! than the app's graceful handler needs (issue #380). The Seerr manual
 //! verification stack (issue #84) gets the same guards, plus checks that
 //! the Seerr guide and checklist keep naming the `?apikey=` log note, the
-//! key permissions, the verified behaviours and the run-record artefact.
+//! key permissions, the verified behaviours, the Sonarr TV checklist (#98)
+//! and the run-record artefact.
 
 fn repo_file(relative: &str) -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -205,6 +206,7 @@ fn seerr_guide_documents_key_permissions_and_apikey_log_note() {
     let doc = repo_file("docs/13-deployment.md");
     for expected in [
         "### Seerr (Radarr server)",
+        "### Seerr (Sonarr server)",
         "`settings:read`",
         "`profiles:read`",
         "`library:read`",
@@ -213,8 +215,11 @@ fn seerr_guide_documents_key_permissions_and_apikey_log_note() {
         "`library:delete`",
         "`search:run`",
         "`queue:read`",
+        "`MissingEpisodeSearch`",
         "URL base",
         "`/radarr`",
+        "`/sonarr`",
+        "`GET /languageprofile`",
     ] {
         assert!(doc.contains(expected), "docs/13 is missing: {expected}");
     }
@@ -237,6 +242,11 @@ fn seerr_checklist_covers_verified_behaviours_and_records_runs() {
         "Second-server profile attach",
         "`deleteFiles=true`",
         "`searchForMovie` without `search:run`",
+        "## Sonarr TV checklist",
+        "`GET /languageprofile`",
+        "`searchForMissingEpisodes` without `search:run`",
+        "`MissingEpisodeSearch`",
+        "`RefreshMonitoredDownloads`",
         "## 501 decisions",
         "## Run record",
         "ghcr.io/seerr-team/seerr:v3.5.2",
@@ -256,6 +266,14 @@ fn seerr_checklist_covers_verified_behaviours_and_records_runs() {
     assert!(
         compat.contains("v3.5.2"),
         "docs/14 must record the Seerr release the live run used"
+    );
+    assert!(
+        compat.contains("empty JSON list"),
+        "docs/14 must state the expected GET /languageprofile response"
+    );
+    assert!(
+        !compat.contains("Draft answer"),
+        "docs/14 must not leave the languageprofile response as a draft"
     );
     assert!(
         compat.contains("[seerr-manual-test.md](seerr-manual-test.md)"),

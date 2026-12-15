@@ -132,7 +132,7 @@ The manual verification checklist for this flow is
    | `library:edit` | The tag Seerr creates per requester and renames, and re-monitoring a title already in the library |
    | `library:add` | Adding an approved request (`POST /movie`) |
    | `library:delete` | Removing a title from Seerr |
-   | `search:run` | `MoviesSearch` and search-on-add. Without it the add still succeeds and the search is skipped with a `warn` log line |
+   | `search:run` | `MoviesSearch`, `MissingEpisodeSearch` and search-on-add. Without it the add still succeeds and the search is skipped with a `warn` log line |
    | `queue:read` | The download tracker (progress in Seerr) |
 
    The key is shown once; store it in Seerr, not in notes that get shared.
@@ -174,21 +174,62 @@ The manual verification checklist for this flow is
    ([08-integrations.md](08-integrations.md)); there is no shared key.
 
 The `?apikey=` log note: Seerr sends the API key as an `apikey` query
-parameter on every Radarr request, which is why the compat API accepts
-`?apikey=` ([11-security.md](11-security.md)). Unseenarr's own logs never
-record it — the `warn` line for an unimplemented endpoint carries only the
-method and path. But anything between Seerr and Unseenarr that logs full
+parameter on every Radarr and Sonarr request, which is why the compat API
+accepts `?apikey=` ([11-security.md](11-security.md)). Unseenarr's own logs
+never record it. The `warn` line for an unimplemented endpoint carries only
+the method and path. But anything between Seerr and Unseenarr that logs full
 URLs, above all a reverse proxy's access log, will capture the key.
 Keep this traffic on localhost or a trusted LAN, configure the proxy to
 log the path without the query string where it allows that, treat existing
-logs that contain `/radarr` URLs as secret-bearing, and revoke and
-re-create the key if such a log leaves the machine.
+logs that contain `/radarr` or `/sonarr` URLs as secret-bearing, and revoke
+and re-create the key if such a log leaves the machine.
 
 Expected limits are the known differences in
 [14-compatibility.md](14-compatibility.md): Seerr sees the primary quality
-profile of a movie, commands answer with `id: 0` and no polling (progress
-comes through the queue), and searches and downloads still happen in
-Unseenarr as usual.
+profile of a movie or show, commands answer with `id: 0` and no polling
+(progress comes through the queue), and searches and downloads still happen
+in Unseenarr as usual.
+
+### Seerr (Sonarr server)
+
+Seerr manages shows in Unseenarr through the Sonarr-compatible API at
+`/sonarr/api/v3` ([14-compatibility.md](14-compatibility.md), section D).
+The TV manual verification checklist is in
+[seerr-manual-test.md](seerr-manual-test.md), "Sonarr TV checklist".
+
+1. Use the same dedicated API key and permission list as the Radarr server.
+   The connection test uses `settings:read` and `profiles:read`, the library
+   scan, lookup, availability sync and episode reads use `library:read`,
+   `POST /series` uses `library:add`, tags and monitoring writes use
+   `library:edit`, removals use `library:delete`, search on add and
+   `MissingEpisodeSearch` use `search:run`, and the download tracker uses
+   `queue:read`. Without `search:run` the add still succeeds and the search
+   is skipped with one `warn` log line.
+
+2. Add the show root folder in Unseenarr before adding the server in Seerr.
+   In the manual test stack, create `/data/shows` alongside `/data/movies`
+   with the `mkdir` command in [seerr-manual-test.md](seerr-manual-test.md).
+
+3. In Seerr, under Settings > Services > Sonarr, add a server:
+
+   | Field | Value |
+   |---|---|
+   | Hostname | Where Seerr can reach Unseenarr: the `unseenarr` service name when both run in one compose network, otherwise the host name or LAN address of the Docker host |
+   | Port | `7979` inside the compose network (the published host port from another host) |
+   | URL base | `/sonarr` |
+   | API key | The key from step 1 |
+   | Default server (TV) | On, unless this entry is the second TV entry for the same Unseenarr; mark only one entry per kind as default |
+
+   Leave SSL off for the plain compose-network address; turn it on only when
+   the address is an https endpoint. Click Test: Seerr reads the status,
+   quality profiles, language profiles, root folders and tags. The status
+   answers `appName: "Sonarr"` and `urlBase: "/sonarr"`; `GET /languageprofile`
+   answers `200` with an empty list `[]`, not `501`. Seerr lists the show
+   profiles and folders it found. Then Save.
+
+4. The TV lookup uses the TMDB key from the Radarr server setup by TVDB id.
+   A TVDB key is an optional fallback when TMDB does not know the show. Set
+   it in Unseenarr or pass `UNSEENARR_SETTING_TVDB_API_KEY`.
 
 ## Reverse proxy
 

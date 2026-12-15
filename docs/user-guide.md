@@ -354,7 +354,7 @@ the known differences, and a manual verification checklist are in
    | `library:edit` | The tag Seerr creates per requester and renames, and re-monitoring a title already in the library |
    | `library:add` | Adding an approved request |
    | `library:delete` | Removing a title from Seerr |
-   | `search:run` | Search on add. Without it the add still succeeds and the search is skipped with a `warn` log line |
+   | `search:run` | Search on add and `MoviesSearch` or `MissingEpisodeSearch`. Without it the add still succeeds and the search is skipped with a `warn` log line |
    | `queue:read` | The download tracker |
 
    The key shows once. Store it in Seerr, not in notes that get shared.
@@ -383,8 +383,13 @@ the known differences, and a manual verification checklist are in
    proxy below. Press Test. Seerr reads the status, quality profiles,
    root folders, and tags, and lists what it found. Then save.
 
-   For shows, add a second server entry with URL base `/sonarr`. Start
-   from the same permission list for its key.
+   For shows, under Settings, Services, Sonarr, add a server with the same
+   host, port, API key and permission list, and URL base `/sonarr`. Mark one
+   entry as the default TV server. Click Test: Seerr reads the status,
+   quality profiles, language profiles, root folders, and tags. The language
+   profile list is empty because Sonarr v4 has no language profiles, and the
+   call answers `200` with `[]`, not `501`. Save after the test passes. The
+   TV lookup uses the TMDB key by TVDB id; a TVDB key is an optional fallback.
 
 4. Give both apps a TMDB key. Seerr needs its own to search and resolve
    titles. Unseenarr needs its own for the lookup Seerr performs before
@@ -707,7 +712,7 @@ tasks and runs one now. Intervals live in settings. See the tasks rows in
 | Nothing downloads after a grab | Test the download client under Settings. Check the category in Unseenarr matches the client. Unseenarr tracks downloads by category only, so a release in another category is invisible to it |
 | Download completes but never imports | Check the category, then the remote path mapping. Leave both mapping fields empty only when Unseenarr and the client see the download folder at the same path. Look at the error under Activity and in System, Logs |
 | Imports copy files slowly instead of hardlinking | Downloads and library are on different filesystems. Keep both under one mount, `/data` in the example, so the import stays on one filesystem |
-| Seerr connection test fails | Check the Seerr API key permissions in [Seerr setup](#seerr-setup), the URL base (`/radarr`, not `/radarr/api/v3`), and that a root folder exists. Leave SSL off for a plain http address inside the compose network |
+| Seerr connection test fails | Check the Seerr API key permissions in [Seerr setup](#seerr-setup), the URL base (`/radarr` or `/sonarr`, not the `/api/v3` path), and that a root folder for movies or shows exists. Leave SSL off for a plain http address inside the compose network |
 | Seerr adds a title but nothing searches or downloads | The Seerr key lacks `search:run`. The add succeeds and the search is skipped. Add the permission to the key and request again |
 | "Secret must be re-entered" after a restore or a move | The database arrived without the matching secret file. Restore the `secret` file from the old data directory with the database, or re-enter the integration secrets in Settings. See [Backup and restore](#backup-and-restore) |
 | Signed in, but the API refuses everything with `two_factor_required` | Enforcement is on and your account has no second factor. Enrol an authenticator app or a passkey under Settings, Security. Recovery paths are in [Two-factor authentication and passkeys](#two-factor-authentication-and-passkeys) |
