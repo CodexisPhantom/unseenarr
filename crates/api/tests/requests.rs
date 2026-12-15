@@ -1342,25 +1342,52 @@ async fn each_request_transition_notifies_subscribed_targets_but_never_arr_kinds
         "request_denied",
         "request_fulfilled",
     ];
-    for (name, kind, mock_server) in [
-        ("Generic", "webhook", &hook),
-        ("ArrShaped", "radarr_webhook", &arr_hook),
-    ] {
-        let (status, reply) = lib
-            .app
-            .owner(
-                Method::POST,
-                "/api/v1/settings/notifications",
-                Some(json!({
-                    "name": name,
-                    "kind": kind,
-                    "url": format!("{}/hook", mock_server.uri()),
-                    "events": events,
-                })),
-            )
-            .await;
-        assert_eq!(status, StatusCode::CREATED, "{reply}");
-    }
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/settings/notifications",
+            Some(json!({
+                "name": "Generic",
+                "kind": "webhook",
+                "url": format!("{}/hook", hook.uri()),
+                "events": events,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    // An arr-kind target cannot select the request events at all: they
+    // have no arr payload shape, so storing them would silently drop
+    // every delivery.
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/settings/notifications",
+            Some(json!({
+                "name": "ArrShaped",
+                "kind": "radarr_webhook",
+                "url": format!("{}/hook", arr_hook.uri()),
+                "events": events,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "events", "{reply}");
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/settings/notifications",
+            Some(json!({
+                "name": "ArrShaped",
+                "kind": "radarr_webhook",
+                "url": format!("{}/hook", arr_hook.uri()),
+                "events": ["grabbed", "imported"],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
     let (_, requester) = lib
         .app
         .member("fan@example.com", &["requests:create"])

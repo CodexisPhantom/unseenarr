@@ -208,15 +208,20 @@ fn is_arr_kind(kind: &str) -> bool {
 }
 
 /// Validates the events for one kind. The arr-shaped kinds have no
-/// `failed` payload shape, so selecting `failed` for one is refused
-/// instead of being stored and then silently dropped at delivery.
+/// payload shape for `failed` or the request events, so selecting any
+/// of those for one is refused instead of being stored and then
+/// silently dropped at delivery.
 fn checked_kind_events(kind: &str, events: &[String]) -> Result<Vec<String>, Problem> {
     let ordered = checked_events(events)?;
-    if is_arr_kind(kind) && ordered.iter().any(|event| event == "failed") {
+    if is_arr_kind(kind)
+        && let Some(event) = ordered
+            .iter()
+            .find(|event| !matches!(event.as_str(), "grabbed" | "imported"))
+    {
         return Err(Problem::validation(
             "events",
             &format!(
-                "`failed` is not supported for `{kind}` targets; they only send `grabbed` and `imported`"
+                "`{event}` is not supported for `{kind}` targets; they only send `grabbed` and `imported`"
             ),
         ));
     }
@@ -1477,11 +1482,26 @@ mod tests {
             assert_eq!(error.errors[0].field, "events");
             assert!(error.errors[0].message.contains("`failed`"), "{error:?}");
             assert!(error.errors[0].message.contains(kind), "{error:?}");
+            // The request events are dropped for arr kinds too, so
+            // selecting one is refused the same way.
+            let error =
+                checked_kind_events(kind, &events(&["grabbed", "request_created"])).unwrap_err();
+            assert_eq!(error.status, 422);
+            assert!(
+                error.errors[0].message.contains("`request_created`"),
+                "{error:?}"
+            );
+            assert!(error.errors[0].message.contains(kind), "{error:?}");
         }
         for kind in [WEBHOOK, DISCORD] {
             assert_eq!(
                 checked_kind_events(kind, &events(&["failed"])).unwrap(),
                 ["failed"]
+            );
+            assert_eq!(
+                checked_kind_events(kind, &events(&["request_created", "request_fulfilled"]))
+                    .unwrap(),
+                ["request_created", "request_fulfilled"]
             );
         }
     }
