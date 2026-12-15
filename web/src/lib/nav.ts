@@ -13,6 +13,8 @@ export const navEntries: readonly NavEntry[] = [
 	{ title: 'TV shows', path: 'shows', anyOf: ['library:read'] },
 	{ title: 'Collections', path: 'collections', anyOf: ['library:read'] },
 	{ title: 'Add', path: 'add', anyOf: ['library:add'] },
+	{ title: 'My requests', path: 'my-requests', anyOf: ['requests:create'] },
+	{ title: 'Requests', path: 'requests', anyOf: ['requests:approve'] },
 	{ title: 'Import', path: 'import', anyOf: ['import:run'] },
 	{ title: 'Activity', path: 'activity', anyOf: ['queue:read'] },
 	{
