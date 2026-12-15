@@ -429,34 +429,34 @@ pub async fn update_settings(
 ) -> Result<Json<SubtitleSettings>, Problem> {
     // A setting the environment sets is read-only, whatever the patch also
     // holds: refuse the whole change before anything is written.
-    if body.default_profile_id.is_some()
-        && state
-            .settings_overrides
-            .contains(db::subtitles::DEFAULT_PROFILE_KEY)
+    let sent = [
+        body.default_profile_id.is_some(),
+        body.minimum_score.is_some(),
+        body.exclude_machine_translated.is_some(),
+        body.api_key.is_some(),
+        body.username.is_some(),
+        body.password.is_some(),
+    ];
+    for ((_, key), sent) in FIELDS.iter().zip(sent) {
+        if sent && state.settings_overrides.contains(key) {
+            return Err(overridden(key));
+        }
+    }
+    // Validate before writing, so a refused change writes nothing at all.
+    if let Some(Some(id)) = body.default_profile_id {
+        check_profile(&state, id, "defaultProfileId").await?;
+    }
+    if let Some(score) = body.minimum_score
+        && !(0..=100).contains(&score)
     {
-        return Err(overridden(db::subtitles::DEFAULT_PROFILE_KEY));
-    }
-    if body.minimum_score.is_some() && state.settings_overrides.contains(MINIMUM_SCORE_KEY) {
-        return Err(overridden(MINIMUM_SCORE_KEY));
-    }
-    if body.exclude_machine_translated.is_some()
-        && state.settings_overrides.contains(EXCLUDE_MACHINE_KEY)
-    {
-        return Err(overridden(EXCLUDE_MACHINE_KEY));
-    }
-    if body.api_key.is_some() && state.settings_overrides.contains(API_KEY) {
-        return Err(overridden(API_KEY));
-    }
-    if body.username.is_some() && state.settings_overrides.contains(USERNAME_KEY) {
-        return Err(overridden(USERNAME_KEY));
-    }
-    if body.password.is_some() && state.settings_overrides.contains(PASSWORD_KEY) {
-        return Err(overridden(PASSWORD_KEY));
+        return Err(Problem::validation(
+            "minimumScore",
+            "must be between 0 and 100",
+        ));
     }
     let before = settings_view(&state).await?;
     match body.default_profile_id {
         Some(Some(id)) => {
-            check_profile(&state, id, "defaultProfileId").await?;
             db::settings::set_i64(&state.db, db::subtitles::DEFAULT_PROFILE_KEY, id.into())
                 .await
                 .map_err(failed)?;
@@ -467,12 +467,6 @@ pub async fn update_settings(
         None => {}
     }
     if let Some(score) = body.minimum_score {
-        if !(0..=100).contains(&score) {
-            return Err(Problem::validation(
-                "minimumScore",
-                "must be between 0 and 100",
-            ));
-        }
         db::settings::set_i64(&state.db, MINIMUM_SCORE_KEY, score.into())
             .await
             .map_err(failed)?;

@@ -837,6 +837,60 @@ async fn an_overridden_default_profile_that_is_gone_or_invalid_reads_as_none() {
 }
 
 #[tokio::test]
+async fn an_invalid_subtitle_change_writes_nothing() {
+    let server = MockServer::start().await;
+    let app = App::new(&server).await;
+    let (_, created) = app
+        .owner(
+            Method::POST,
+            "/api/v1/language-profiles",
+            Some(profile("English")),
+        )
+        .await;
+    let pid = created["id"].as_i64().unwrap();
+
+    // The score is invalid: the profile in the same patch is not written.
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/subtitles",
+            Some(json!({ "defaultProfileId": pid, "minimumScore": 101 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    let (status, reply) = app
+        .owner(Method::GET, "/api/v1/settings/subtitles", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["defaultProfileId"], Value::Null);
+    assert_eq!(reply["minimumScore"], 60);
+
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/subtitles",
+            Some(json!({ "defaultProfileId": pid })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    // Clearing the profile with an invalid score keeps the profile.
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/subtitles",
+            Some(json!({ "defaultProfileId": null, "minimumScore": -1 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    let (status, reply) = app
+        .owner(Method::GET, "/api/v1/settings/subtitles", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["defaultProfileId"], pid);
+}
+
+#[tokio::test]
 async fn reading_needs_library_read_and_writing_needs_subtitles_manage() {
     let server = MockServer::start().await;
     let lib = library(&server, &[VIDEO]).await;
