@@ -1,11 +1,14 @@
-//! The Newznab client (docs/08-integrations.md): `t=caps`, movie search,
-//! text search and the latest-releases RSS feed for Usenet indexers.
+//! The Newznab client (docs/08-integrations.md): `t=caps`, movie search, TV
+//! search, text search and the latest-releases RSS feed for Usenet indexers.
 //!
 //! Use only the search modes and parameters that `caps` advertises. A movie
 //! is searched by IMDb or TMDB id when the indexer supports one of them,
-//! otherwise by text. The API key travels in the `apikey` query parameter, so
-//! no error text may carry the request URL.
+//! otherwise by text. A show is searched by TVDB, IMDb or TMDB id when the
+//! mode supports one, otherwise by text carrying the season and episode. The
+//! API key travels in the `apikey` query parameter, so no error text may carry
+//! the request URL.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::time::Duration;
 
@@ -104,6 +107,7 @@ pub struct Caps {
     /// `None` when the mode is missing or `available="no"`.
     pub search: Option<SearchMode>,
     pub movie_search: Option<SearchMode>,
+    pub tv_search: Option<SearchMode>,
     /// Maximum and default result limits from `<limits max= default=/>`.
     pub limits_max: Option<u32>,
     pub limits_default: Option<u32>,
@@ -167,6 +171,21 @@ pub struct MovieQuery {
     pub imdb_id: Option<String>,
     pub title: String,
     pub year: Option<i32>,
+    /// Newznab category ids; empty searches every category.
+    pub categories: Vec<i32>,
+}
+
+/// What to look for in a TV search: one episode (`season` and `episode`), or
+/// a whole season (`season` alone, for a season pack).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TvQuery {
+    pub tvdb_id: Option<i32>,
+    pub tmdb_id: Option<i32>,
+    /// With or without the `tt` prefix.
+    pub imdb_id: Option<String>,
+    pub title: String,
+    pub season: Option<u16>,
+    pub episode: Option<u16>,
     /// Newznab category ids; empty searches every category.
     pub categories: Vec<i32>,
 }
@@ -275,6 +294,7 @@ pub fn parse_caps(xml: &str) -> Result<Caps, NewznabError> {
     Ok(Caps {
         search: searching.and_then(|s| mode(s, "search")),
         movie_search: searching.and_then(|s| mode(s, "movie-search")),
+        tv_search: searching.and_then(|s| mode(s, "tv-search")),
         limits_max: limits.and_then(|n| n.attribute("max")?.parse().ok()),
         limits_default: limits.and_then(|n| n.attribute("default")?.parse().ok()),
         retention_days: retention.and_then(|n| n.attribute("days")?.parse().ok()),
@@ -439,7 +459,8 @@ fn release(item: Node) -> Option<NzbRelease> {
 }
 
 /// Parses a search or RSS feed answer. An item without a title or without any
-/// NZB download address is skipped, because it cannot be grabbed.
+/// NZB download address is skipped, because it cannot be grabbed. Repeated
+/// GUIDs keep the first item and drop the later copies.
 pub fn parse_feed(xml: &str) -> Result<Vec<NzbRelease>, NewznabError> {
     let document = parse_document(xml)?;
     let root = document.root_element();
@@ -449,10 +470,12 @@ pub fn parse_feed(xml: &str) -> Result<Vec<NzbRelease>, NewznabError> {
     if root.tag_name().name() != "rss" {
         return Err(not_newznab());
     }
+    let mut seen = HashSet::new();
     Ok(root
         .descendants()
         .filter(|n| n.has_tag_name("item"))
         .filter_map(release)
+        .filter(|item| seen.insert(item.guid.clone()))
         .collect())
 }
 
@@ -508,6 +531,82 @@ pub fn movie_params(caps: &Caps, query: &MovieQuery) -> Result<Params, NewznabEr
         };
         params.push(("t", "search".to_owned()));
         params.push(("q", text));
+    }
+    params.push(("extended", "1".to_owned()));
+    params.extend(categories(&query.categories));
+    Ok(params)
+}
+
+/// The first TV id that the query has and the mode supports. TVDB is the
+/// numbering Newznab TV search is built on, so it wins over IMDb and TMDB.
+fn tv_id_param(mode: &SearchMode, query: &TvQuery) -> Option<(&'static str, String)> {
+    if let Some(id) = query.tvdb_id.filter(|_| mode.supports("tvdbid")) {
+        return Some(("tvdbid", id.to_string()));
+    }
+    let imdb = query
+        .imdb_id
+        .as_deref()
+        .map(|id| id.trim().trim_start_matches("tt"))
+        .filter(|id| !id.is_empty() && mode.supports("imdbid"));
+    if let Some(id) = imdb {
+        return Some(("imdbid", id.to_owned()));
+    }
+    query
+        .tmdb_id
+        .filter(|_| mode.supports("tmdbid"))
+        .map(|id| ("tmdbid", id.to_string()))
+}
+
+/// The text a plain search carries for a TV query: the title with the
+/// `SxxExx` (or `Sxx`) token appended, so a text-only indexer can still
+/// narrow to the episode or season.
+fn tv_text(query: &TvQuery) -> String {
+    let title = query.title.trim();
+    match (query.season, query.episode) {
+        (Some(season), Some(episode)) => format!("{title} S{season:02}E{episode:02}"),
+        (Some(season), None) => format!("{title} S{season:02}"),
+        _ => title.to_owned(),
+    }
+}
+
+/// The query parameters of a TV search, from what `caps` advertises. An
+/// episode search sends `season` and `ep` when the mode supports them; a
+/// season search sends only `season`. Without a TV mode the plain text
+/// search carries the numbering in the query text. Always passes
+/// `extended=1` so the indexer includes `newznab:attr` metadata.
+pub fn tv_params(caps: &Caps, query: &TvQuery) -> Result<Params, NewznabError> {
+    let title = query.title.trim();
+    let mut params: Params = Vec::new();
+    if let Some(mode) = &caps.tv_search {
+        let by_id = tv_id_param(mode, query);
+        let by_text = mode.supports("q") && !title.is_empty();
+        if by_id.is_some() || by_text {
+            params.push(("t", "tvsearch".to_owned()));
+            if let Some(id) = by_id {
+                params.push(id);
+            } else if mode.supports("season") || mode.supports("ep") {
+                params.push(("q", title.to_owned()));
+            } else {
+                // No numbering parameters: the text carries them instead.
+                params.push(("q", tv_text(query)));
+            }
+            if let Some(season) = query.season.filter(|_| mode.supports("season")) {
+                params.push(("season", season.to_string()));
+            }
+            if let Some(episode) = query.episode.filter(|_| mode.supports("ep")) {
+                params.push(("ep", episode.to_string()));
+            }
+        }
+    }
+    if params.is_empty() {
+        let supports_text = caps.search.as_ref().is_some_and(|mode| mode.supports("q"));
+        if !supports_text || title.is_empty() {
+            return Err(NewznabError::Unsupported(
+                "the indexer cannot search for this show".to_owned(),
+            ));
+        }
+        params.push(("t", "search".to_owned()));
+        params.push(("q", tv_text(query)));
     }
     params.push(("extended", "1".to_owned()));
     params.extend(categories(&query.categories));
@@ -661,6 +760,15 @@ impl NewznabClient {
         query: &MovieQuery,
     ) -> Result<Vec<NzbRelease>, NewznabError> {
         parse_feed(&self.get(&movie_params(caps, query)?).await?)
+            .map_err(|error| self.scrub_key(error))
+    }
+
+    pub async fn search_tv(
+        &self,
+        caps: &Caps,
+        query: &TvQuery,
+    ) -> Result<Vec<NzbRelease>, NewznabError> {
+        parse_feed(&self.get(&tv_params(caps, query)?).await?)
             .map_err(|error| self.scrub_key(error))
     }
 

@@ -61,6 +61,35 @@ fn nzbgeek_and_drunkenslug_caps_parse_modes_limits_retention_and_categories() {
     assert_eq!(slug.limits_default, Some(50));
     assert_eq!(slug.retention_days, Some(4200));
     assert!(slug.categories.iter().any(|c| c.id == 2050));
+
+    let geek_tv = geek_tv_caps();
+    assert!(geek_tv.supports("tvdbid"));
+    assert!(geek_tv.supports("imdbid"));
+    assert!(geek_tv.supports("tmdbid"));
+    assert!(geek_tv.supports("season") && geek_tv.supports("ep"));
+    let slug_tv = slug_tv_caps();
+    assert!(slug_tv.supports("tvdbid"));
+    assert!(!slug_tv.supports("tmdbid"));
+}
+
+fn geek_tv_caps() -> SearchMode {
+    parse_caps(NZBGEEK_CAPS).unwrap().tv_search.unwrap()
+}
+
+fn slug_tv_caps() -> SearchMode {
+    parse_caps(DRUNKENSLUG_CAPS).unwrap().tv_search.unwrap()
+}
+
+fn tv_query() -> TvQuery {
+    TvQuery {
+        tvdb_id: Some(78804),
+        tmdb_id: Some(1399),
+        imdb_id: Some("tt0944947".to_owned()),
+        title: "Game of Thrones".to_owned(),
+        season: Some(1),
+        episode: Some(2),
+        categories: vec![5000, 5030],
+    }
 }
 
 #[test]
@@ -68,9 +97,11 @@ fn a_mode_marked_unavailable_is_absent() {
     let xml = r#"<caps><searching>
         <search available="yes" supportedParams="q"/>
         <movie-search available="no" supportedParams="q,imdbid"/>
+        <tv-search available="no" supportedParams="q,season,ep"/>
     </searching></caps>"#;
     let caps = parse_caps(xml).unwrap();
     assert!(caps.movie_search.is_none());
+    assert!(caps.tv_search.is_none());
     assert!(caps.search.is_some());
 }
 
@@ -171,6 +202,143 @@ fn movie_text_search_sends_year_only_when_supported_and_falls_back_to_plain_sear
         movie_params(&empty_caps, &query()),
         Err(NewznabError::Unsupported(_))
     ));
+}
+
+#[test]
+fn tv_params_prefer_tvdb_then_imdb_then_text_and_respect_caps() {
+    let geek = parse_caps(NZBGEEK_CAPS).unwrap();
+    expect(
+        tv_params(&geek, &tv_query()).unwrap(),
+        &[
+            ("t", "tvsearch"),
+            ("tvdbid", "78804"),
+            ("season", "1"),
+            ("ep", "2"),
+            ("extended", "1"),
+            ("cat", "5000,5030"),
+        ],
+    );
+
+    let by_imdb = TvQuery {
+        tvdb_id: None,
+        categories: vec![],
+        ..tv_query()
+    };
+    expect(
+        tv_params(&geek, &by_imdb).unwrap(),
+        &[
+            ("t", "tvsearch"),
+            ("imdbid", "0944947"),
+            ("season", "1"),
+            ("ep", "2"),
+            ("extended", "1"),
+        ],
+    );
+
+    // DrunkenSlug does not advertise tmdbid, so without TVDB or IMDb it uses text.
+    let slug = parse_caps(DRUNKENSLUG_CAPS).unwrap();
+    let slug_no_tvdb = TvQuery {
+        tvdb_id: None,
+        imdb_id: None,
+        categories: vec![],
+        ..tv_query()
+    };
+    expect(
+        tv_params(&slug, &slug_no_tvdb).unwrap(),
+        &[
+            ("t", "tvsearch"),
+            ("q", "Game of Thrones"),
+            ("season", "1"),
+            ("ep", "2"),
+            ("extended", "1"),
+        ],
+    );
+    let by_text = TvQuery {
+        tvdb_id: None,
+        imdb_id: None,
+        tmdb_id: None,
+        categories: vec![],
+        ..tv_query()
+    };
+    expect(
+        tv_params(&geek, &by_text).unwrap(),
+        &[
+            ("t", "tvsearch"),
+            ("q", "Game of Thrones"),
+            ("season", "1"),
+            ("ep", "2"),
+            ("extended", "1"),
+        ],
+    );
+
+    let q_only = parse_caps(
+        r#"<caps><searching><tv-search available="yes" supportedParams="q"/></searching></caps>"#,
+    )
+    .unwrap();
+    expect(
+        tv_params(&q_only, &by_text).unwrap(),
+        &[
+            ("t", "tvsearch"),
+            ("q", "Game of Thrones S01E02"),
+            ("extended", "1"),
+        ],
+    );
+
+    let search_only = parse_caps(
+        r#"<caps><searching><search available="yes" supportedParams="q"/></searching></caps>"#,
+    )
+    .unwrap();
+    let season = TvQuery {
+        episode: None,
+        categories: vec![],
+        ..tv_query()
+    };
+    expect(
+        tv_params(&search_only, &season).unwrap(),
+        &[
+            ("t", "search"),
+            ("q", "Game of Thrones S01"),
+            ("extended", "1"),
+        ],
+    );
+
+    let empty_caps = parse_caps("<caps><searching/></caps>").unwrap();
+    assert!(matches!(
+        tv_params(&empty_caps, &tv_query()),
+        Err(NewznabError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn duplicate_guids_keep_the_first_item() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+      <channel>
+        <item>
+          <title>First.Release</title>
+          <guid>same-guid</guid>
+          <link>https://indexer.example/get/1.nzb</link>
+        </item>
+        <item>
+          <title>Repeated.Release</title>
+          <guid>same-guid</guid>
+          <link>https://indexer.example/get/2.nzb</link>
+        </item>
+        <item>
+          <title>Other.Release</title>
+          <guid>other-guid</guid>
+          <link>https://indexer.example/get/3.nzb</link>
+        </item>
+      </channel>
+    </rss>"#;
+    let releases = parse_feed(xml).unwrap();
+    assert_eq!(
+        releases
+            .iter()
+            .map(|r| r.title.as_str())
+            .collect::<Vec<_>>(),
+        ["First.Release", "Other.Release"]
+    );
 }
 
 #[test]
@@ -535,6 +703,29 @@ async fn caps_movie_search_text_search_and_rss_send_expected_params() {
 
     let latest = api.rss(&caps, &[]).await.unwrap();
     assert_eq!(latest.len(), 2);
+}
+
+#[tokio::test]
+async fn search_tv_sends_tvsearch_extended_and_parses_nzb_results() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "tvsearch"))
+        .and(query_param("tvdbid", "78804"))
+        .and(query_param("season", "1"))
+        .and(query_param("ep", "2"))
+        .and(query_param("extended", "1"))
+        .and(query_param("cat", "5000,5030"))
+        .and(query_param("apikey", "secret"))
+        .respond_with(xml(NZBGEEK_MOVIE))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let caps = parse_caps(NZBGEEK_CAPS).unwrap();
+    let releases = client(&server, "secret")
+        .search_tv(&caps, &tv_query())
+        .await
+        .unwrap();
+    assert_eq!(releases.len(), 2);
 }
 
 #[tokio::test]
