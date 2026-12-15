@@ -1,11 +1,11 @@
 //! Manual release search for episodes and season packs
 //! (docs/05-api.md, docs/07-release-scoring.md, docs/08-integrations.md).
 //!
-//! Queries every enabled Torznab indexer with `t=tvsearch`, parses each
-//! result with the TV parser, resolves it to the show's episodes, scores it
-//! against a quality profile, and caches the results so a grab can
-//! reference them by id. The missing search and RSS sync reuse the same
-//! path with automatic rules.
+//! Queries every enabled Torznab and Newznab indexer with `t=tvsearch`,
+//! parses each result with the TV parser, resolves it to the show's episodes,
+//! scores it against a quality profile, and caches the results so a grab can
+//! reference them by id. The missing search and RSS sync reuse the same path
+//! with automatic rules.
 
 use std::collections::HashMap;
 
@@ -19,6 +19,7 @@ use unseenarr_core::custom_format::{
     ScoredFormat, code_language_ids, release_info_from_parsed_tv, release_language_ids,
     score_release,
 };
+use unseenarr_core::newznab::{NewznabClient, NewznabError, NzbRelease, TvQuery as NewznabTvQuery};
 use unseenarr_core::permission::Permission;
 use unseenarr_core::profile::{Item, Profile, default_tv_profile};
 use unseenarr_core::quality::{Quality, SizeLimits};
@@ -75,7 +76,7 @@ pub struct TvRelease {
     pub published_at: Option<String>,
     /// Age in hours since `published_at`.
     pub age_hours: Option<f64>,
-    /// Download protocol (`torrent`).
+    /// Download protocol (`torrent` or `usenet`).
     pub protocol: String,
     /// Lowercase ISO 639-1 language codes (or `multi`) parsed from the title.
     pub languages: Vec<String>,
@@ -358,12 +359,49 @@ pub(crate) async fn existing_episode_files(
     Ok(by_episode)
 }
 
+enum FetchedPayload {
+    Torrent(unseenarr_core::torznab::Release),
+    Usenet(NzbRelease),
+}
+
+impl FetchedPayload {
+    fn release_ref(&self) -> ReleaseRef<'_> {
+        match self {
+            Self::Torrent(release) => release.into(),
+            Self::Usenet(release) => release.into(),
+        }
+    }
+
+    fn leechers(&self) -> Option<u32> {
+        match self {
+            Self::Torrent(release) => release
+                .peers
+                .zip(release.seeders)
+                .map(|(peers, seeders)| peers.saturating_sub(seeders)),
+            Self::Usenet(_) => None,
+        }
+    }
+
+    fn download_fields(&self) -> (Option<String>, Option<String>, Option<String>) {
+        match self {
+            Self::Torrent(release) => (
+                release.download_url.clone(),
+                release.magnet_url.clone(),
+                release.info_hash.clone(),
+            ),
+            Self::Usenet(release) => (Some(release.download_url.clone()), None, None),
+        }
+    }
+}
+
 struct Fetched {
     indexer_id: i32,
     indexer_name: String,
     indexer_priority: i32,
     indexer_tags: Vec<i32>,
-    release: unseenarr_core::torznab::Release,
+    /// Retention in days the indexer advertises in its Newznab caps.
+    retention_days: Option<u32>,
+    payload: FetchedPayload,
 }
 
 struct IndexerOutcome {
@@ -372,12 +410,12 @@ struct IndexerOutcome {
     indexer_name: String,
     indexer_priority: i32,
     indexer_tags: Vec<i32>,
-    result: Result<Vec<unseenarr_core::torznab::Release>, IndexerFailure>,
+    result: Result<(Vec<FetchedPayload>, Option<u32>), IndexerFailure>,
 }
 
-/// Queries all enabled Torznab indexers for one episode or season, scores
-/// every result, and caches them for a later grab. The caller checks
-/// access; the missing search and RSS sync use this too.
+/// Queries all enabled Torznab and Newznab indexers for one episode or
+/// season, scores every result, and caches them for a later grab. The caller
+/// checks access; the missing search and RSS sync use this too.
 pub(crate) async fn search_tv(
     state: AppState,
     show: db::entities::shows::Model,
@@ -445,13 +483,14 @@ pub(crate) async fn search_tv(
     let backoff_now = Utc::now();
     for (order, indexer) in enabled_indexers.into_iter().enumerate() {
         let model = indexer.model;
-        if model.kind != "torznab" {
+        let kind = model.kind.clone();
+        if !matches!(kind.as_str(), "torznab" | "newznab") {
             ordered_errors.push((
                 order,
                 IndexerSearchError::plain(
                     model.id,
                     model.name,
-                    "TV search needs a Torznab indexer".to_owned(),
+                    format!("unsupported indexer kind `{kind}`"),
                 ),
             ));
             continue;
@@ -525,24 +564,65 @@ pub(crate) async fn search_tv(
         let indexer_priority = model.priority;
         let (min_delay, pacer) = pace(&state, indexer_id, model.minimum_delay_seconds);
         let indexer_tags = indexer.tags.clone();
-        let query = TvQuery {
-            tvdb_id: show.tvdb_id,
-            tmdb_id: show.tmdb_id,
-            imdb_id: show.imdb_id.clone(),
-            title: show.title.clone(),
-            season: season_param,
-            episode: episode_param,
-            categories,
-        };
+        let tvdb_id = show.tvdb_id;
+        let tmdb_id = show.tmdb_id;
+        let imdb_id = show.imdb_id.clone();
+        let title = show.title.clone();
         join_set.spawn(async move {
-            let client = TorznabClient::new(http, &indexer_url, api_key.expose())
-                .with_min_delay(min_delay, pacer);
-            let result = async {
-                let caps = client.caps().await?;
-                client.search_tv(&caps, &query).await
-            }
-            .await
-            .map_err(|error| IndexerFailure::from_torznab(&error));
+            let result = match kind.as_str() {
+                "newznab" => {
+                    let query = NewznabTvQuery {
+                        tvdb_id,
+                        tmdb_id,
+                        imdb_id,
+                        title,
+                        season: season_param,
+                        episode: episode_param,
+                        categories,
+                    };
+                    let client = NewznabClient::new(http, &indexer_url, api_key.expose())
+                        .with_min_delay(min_delay, pacer.clone());
+                    async {
+                        let caps = client.caps().await?;
+                        let retention_days = caps.retention_days;
+                        let items = client.search_tv(&caps, &query).await?;
+                        Ok::<_, NewznabError>((items, retention_days))
+                    }
+                    .await
+                    .map(|(items, retention_days)| {
+                        (
+                            items.into_iter().map(FetchedPayload::Usenet).collect(),
+                            retention_days,
+                        )
+                    })
+                    .map_err(|error| IndexerFailure::from_newznab(&error))
+                }
+                _ => {
+                    let query = TvQuery {
+                        tvdb_id,
+                        tmdb_id,
+                        imdb_id,
+                        title,
+                        season: season_param,
+                        episode: episode_param,
+                        categories,
+                    };
+                    let client = TorznabClient::new(http, &indexer_url, api_key.expose())
+                        .with_min_delay(min_delay, pacer);
+                    async {
+                        let caps = client.caps().await?;
+                        client.search_tv(&caps, &query).await
+                    }
+                    .await
+                    .map(|items| {
+                        (
+                            items.into_iter().map(FetchedPayload::Torrent).collect(),
+                            None,
+                        )
+                    })
+                    .map_err(|error| IndexerFailure::from_torznab(&error))
+                }
+            };
             IndexerOutcome {
                 order,
                 indexer_id,
@@ -558,16 +638,17 @@ pub(crate) async fn search_tv(
     while let Some(joined) = join_set.join_next().await {
         match joined {
             Ok(outcome) => match outcome.result {
-                Ok(found) => {
+                Ok((found, retention_days)) => {
                     record_success(&state, outcome.indexer_id).await;
                     let batch = found
                         .into_iter()
-                        .map(|release| Fetched {
+                        .map(|payload| Fetched {
                             indexer_id: outcome.indexer_id,
                             indexer_name: outcome.indexer_name.clone(),
                             indexer_priority: outcome.indexer_priority,
                             indexer_tags: outcome.indexer_tags.clone(),
-                            release,
+                            retention_days,
+                            payload,
                         })
                         .collect();
                     fetched_batches.push((outcome.order, batch));
@@ -645,11 +726,10 @@ pub(crate) async fn search_tv(
             (
                 item,
                 Candidate {
-                    release: ReleaseRef::Torrent(&item.release),
+                    release: item.payload.release_ref(),
                     indexer_priority: item.indexer_priority,
                     indexer_tags: &item.indexer_tags,
-                    // Torznab caps advertise no retention.
-                    indexer_retention_days: None,
+                    indexer_retention_days: item.retention_days,
                 },
             )
         }),
@@ -660,18 +740,18 @@ pub(crate) async fn search_tv(
     let mut cache_entries = Vec::with_capacity(ranked.len());
     for (index, (fetched_item, decision)) in ranked.into_iter().enumerate() {
         let release_id = hex(&rand::random::<[u8; 16]>());
-        let raw = &fetched_item.release;
+        let raw = fetched_item.payload.release_ref();
         let accepted = decision.accepted();
-        let published = raw.published;
+        let published = raw.published();
         let published_at = published.map(|dt| dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
         let age_hours = published.map(|dt| {
             let elapsed = (now_secs - dt.timestamp()).max(0);
             elapsed as f64 / 3600.0
         });
-        let leechers = raw
-            .peers
-            .zip(raw.seeders)
-            .map(|(peers, seeders)| peers.saturating_sub(seeders));
+        let seeders = raw.seeders();
+        let leechers = fetched_item.payload.leechers();
+        let protocol = raw.protocol().as_str().to_owned();
+        let (download_url, magnet_url, info_hash) = fetched_item.payload.download_fields();
         let languages = decision
             .parsed
             .languages
@@ -708,32 +788,32 @@ pub(crate) async fn search_tv(
                 },
                 indexer_id: fetched_item.indexer_id,
                 indexer_name: fetched_item.indexer_name.clone(),
-                guid: raw.guid.clone(),
-                title: raw.title.clone(),
-                download_url: raw.download_url.clone(),
-                magnet_url: raw.magnet_url.clone(),
-                info_hash: raw.info_hash.clone(),
-                size: raw.size,
+                guid: raw.guid().to_owned(),
+                title: raw.title().to_owned(),
+                download_url,
+                magnet_url,
+                info_hash,
+                size: raw.size(),
                 quality_id: decision.quality.id(),
                 custom_format_score: decision.custom_format_score(),
-                protocol: "torrent".to_owned(),
+                protocol: protocol.clone(),
                 accepted,
             },
         ));
         releases.push(TvRelease {
             id: release_id,
-            guid: raw.guid.clone(),
-            title: raw.title.clone(),
+            guid: raw.guid().to_owned(),
+            title: raw.title().to_owned(),
             indexer_id: fetched_item.indexer_id,
             indexer_name: fetched_item.indexer_name.clone(),
             quality_id: decision.quality.id(),
             quality_name: decision.quality.name().to_owned(),
-            size: raw.size,
-            seeders: raw.seeders,
+            size: raw.size(),
+            seeders,
             leechers,
             published_at,
             age_hours,
-            protocol: "torrent".to_owned(),
+            protocol,
             languages,
             release_group: decision.parsed.release_group.clone(),
             proper: decision.parsed.proper,

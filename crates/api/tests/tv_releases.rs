@@ -184,19 +184,55 @@ async fn seed_show(state: &AppState, root_path: &str) -> (i32, Vec<i32>) {
 }
 
 async fn add_indexer(state: &AppState, server: &MockServer) {
+    add_indexer_kind(state, server, "torznab", json!([]), json!([])).await;
+}
+
+async fn add_indexer_kind(
+    state: &AppState,
+    server: &MockServer,
+    kind: &str,
+    categories: serde_json::Value,
+    tv_categories: serde_json::Value,
+) {
     db::indexers::create(
         &state.db,
         db::indexers::Values {
-            tv_categories: serde_json::json!([]),
-            name: "Alpha".into(),
-            kind: "torznab".into(),
+            name: format!("Alpha {kind}"),
+            kind: kind.into(),
             url: format!("{}/api", server.uri()),
             api_key: db::secret::encrypt(&state.secrets, &db::secret::Secret::new("key")),
-            categories: json!([]),
+            categories,
+            tv_categories,
             priority: 25,
             use_proxy: false,
             minimum_delay_seconds: 0,
             enabled: true,
+            tags: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+async fn add_sab_client(state: &AppState, server: &MockServer) {
+    db::download_clients::create(
+        &state.db,
+        db::download_clients::Values {
+            name: "Sab".into(),
+            kind: "sabnzbd".into(),
+            url: server.uri(),
+            username: None,
+            password: None,
+            api_key: Some(db::secret::encrypt(
+                &state.secrets,
+                &db::secret::Secret::new("sabkey"),
+            )),
+            category: CATEGORY.into(),
+            remote_path: None,
+            local_path: None,
+            enabled: true,
+            remove_completed: false,
+            priority: 25,
             tags: Vec::new(),
         },
     )
@@ -248,6 +284,41 @@ fn feed(title: &str, guid: &str, size: u64) -> String {
 </channel>
 </rss>"#
     )
+}
+
+const NEWZNAB_CAPS: &str = include_str!("../../../fixtures/newznab/nzbgeek_caps.xml");
+
+fn nzb_feed(title: &str, guid: &str, size: u64) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+<channel>
+<item>
+<title>{title}</title>
+<guid>{guid}</guid>
+<pubDate>Sat, 21 Nov 2026 12:30:00 +0000</pubDate>
+<enclosure url="https://nzb.test/getnzb/{guid}.nzb" length="{size}" type="application/x-nzb" />
+<newznab:attr name="size" value="{size}" />
+<newznab:attr name="category" value="5040" />
+<newznab:attr name="usenetdate" value="Sat, 21 Nov 2026 12:30:00 +0000" />
+</item>
+</channel>
+</rss>"#
+    )
+}
+
+async fn mount_sabnzbd(server: &MockServer, adds: u64) {
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("mode", "addurl"))
+        .and(query_param("apikey", "sabkey"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": true,
+            "nzo_ids": ["SABnzbd_nzo_tv1"],
+        })))
+        .expect(adds)
+        .mount(server)
+        .await;
 }
 
 async fn mount_torznab_tvsearch(server: &MockServer, body: String, adds: u64) {
@@ -681,6 +752,206 @@ async fn rss_sync_grabs_an_episode_from_the_feed() {
         linked.iter().map(|e| e.id).collect::<Vec<_>>(),
         [episode_ids[0]]
     );
+}
+
+#[tokio::test]
+async fn a_newznab_tv_search_uses_tv_categories_and_grabs_the_nzb() {
+    let newznab = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "caps"))
+        .and(query_param("apikey", "key"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(NEWZNAB_CAPS))
+        .mount(&newznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "tvsearch"))
+        .and(query_param("tvdbid", "78804"))
+        .and(query_param("season", "1"))
+        .and(query_param("ep", "2"))
+        .and(query_param("extended", "1"))
+        .and(query_param("cat", "5000"))
+        .and(query_param("apikey", "key"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(nzb_feed(
+            "Example.Show.S01E02.1080p.WEBDL.x264-GRP",
+            "guid-tv-nzb",
+            5_000_000_000,
+        )))
+        .expect(1)
+        .mount(&newznab)
+        .await;
+    let sab = MockServer::start().await;
+    mount_sabnzbd(&sab, 1).await;
+
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_show(&app.state, "/shows-nzb").await;
+    add_indexer_kind(
+        &app.state,
+        &newznab,
+        "newznab",
+        json!([2000]),
+        json!([5000]),
+    )
+    .await;
+    add_sab_client(&app.state, &sab).await;
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/episodes/{}/releases", episode_ids[1]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let releases = reply["releases"].as_array().expect("releases");
+    assert_eq!(releases.len(), 1, "{reply}");
+    assert_eq!(releases[0]["accepted"], true, "{reply}");
+    assert_eq!(releases[0]["protocol"], "usenet", "{reply}");
+    assert_eq!(releases[0]["qualityName"], "WEBDL-1080p", "{reply}");
+    assert_eq!(releases[0]["episodeIds"], json!([episode_ids[1]]));
+
+    let release_id = releases[0]["id"].as_str().unwrap().to_owned();
+    let (status, grabbed) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": release_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{grabbed}");
+    let download_id = grabbed["downloadId"].as_i64().unwrap() as i32;
+    let download = db::downloads::find(&app.state.db, download_id)
+        .await
+        .unwrap()
+        .expect("download row");
+    assert_eq!(download.show_id, Some(show_id));
+    assert_eq!(download.movie_id, None);
+    sab.verify().await;
+}
+
+#[tokio::test]
+async fn rss_sync_grabs_a_newznab_episode_with_both_category_sets() {
+    let usenet = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "caps"))
+        .and(query_param("apikey", "key"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(NEWZNAB_CAPS))
+        .mount(&usenet)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("cat", "2000,5000"))
+        .and(query_param("apikey", "key"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(nzb_feed(
+            "Example.Show.S01E01.1080p.WEBDL.x264-GRP",
+            "guid-rss-nzb",
+            5_000_000_000,
+        )))
+        .expect(1)
+        .mount(&usenet)
+        .await;
+    let sab = MockServer::start().await;
+    mount_sabnzbd(&sab, 1).await;
+
+    let (state, _dir) = direct_state().await;
+    let (show_id, episode_ids) = seed_show(&state, "/shows-rss-nzb").await;
+    add_indexer_kind(&state, &usenet, "newznab", json!([2000]), json!([5000])).await;
+    add_sab_client(&state, &sab).await;
+
+    api::rss::run(&state).await.unwrap();
+    let rows = downloads::Entity::find().all(&state.db).await.unwrap();
+    assert_eq!(rows.len(), 1, "RSS sync grabbed the NZB episode");
+    assert_eq!(rows[0].show_id, Some(show_id));
+    let linked = db::shows::episodes_of_download(&state.db, rows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(
+        linked.iter().map(|e| e.id).collect::<Vec<_>>(),
+        [episode_ids[0]]
+    );
+    sab.verify().await;
+}
+
+#[tokio::test]
+async fn rss_sync_requests_both_category_sets_and_grabs_an_episode() {
+    let torznab = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "caps"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(JACKETT_CAPS))
+        .mount(&torznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("cat", "2000,5000"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed(
+            "Example.Show.S01E01.1080p.WEBDL.x264-GRP",
+            "guid-rss-cats",
+            5_000_000_000,
+        )))
+        .expect(1)
+        .mount(&torznab)
+        .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+
+    let (state, _dir) = direct_state().await;
+    let (show_id, episode_ids) = seed_show(&state, "/shows-rss-cats").await;
+    add_indexer_kind(&state, &torznab, "torznab", json!([2000]), json!([5000])).await;
+    add_client(&state, &qbittorrent).await;
+
+    api::rss::run(&state).await.unwrap();
+    let rows = downloads::Entity::find().all(&state.db).await.unwrap();
+    assert_eq!(rows.len(), 1, "RSS sync grabbed the episode");
+    assert_eq!(rows[0].show_id, Some(show_id));
+    let linked = db::shows::episodes_of_download(&state.db, rows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(
+        linked.iter().map(|e| e.id).collect::<Vec<_>>(),
+        [episode_ids[0]]
+    );
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn tv_search_uses_movie_categories_when_tv_categories_are_empty() {
+    let torznab = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "caps"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(JACKETT_CAPS))
+        .mount(&torznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "tvsearch"))
+        .and(query_param("cat", "2000"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed(
+            "Example.Show.S01E02.1080p.WEBDL.x264-GRP",
+            "guid-fallback-cat",
+            5_000_000_000,
+        )))
+        .expect(1)
+        .mount(&torznab)
+        .await;
+
+    let app = App::new().await;
+    let (_show_id, episode_ids) = seed_show(&app.state, "/shows-fallback").await;
+    add_indexer_kind(&app.state, &torznab, "torznab", json!([2000]), json!([])).await;
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/episodes/{}/releases", episode_ids[1]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["releases"].as_array().unwrap().len(), 1, "{reply}");
 }
 
 #[tokio::test]

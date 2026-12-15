@@ -13132,9 +13132,11 @@
         "description": "What the test learned about the indexer.",
         "required": [
           "movieSearch",
+          "tvSearch",
           "textSearch",
           "imdbId",
           "tmdbId",
+          "tvdbId",
           "categories"
         ],
         "properties": {
@@ -13159,6 +13161,14 @@
           "tmdbId": {
             "type": "boolean",
             "description": "Movie search accepts a TMDB id."
+          },
+          "tvSearch": {
+            "type": "boolean",
+            "description": "The indexer advertises TV search."
+          },
+          "tvdbId": {
+            "type": "boolean",
+            "description": "TV search accepts a TVDB id."
           }
         }
       },
@@ -18350,7 +18360,7 @@
           },
           "protocol": {
             "type": "string",
-            "description": "Download protocol (`torrent`)."
+            "description": "Download protocol (`torrent` or `usenet`)."
           },
           "publishedAt": {
             "type": [

@@ -399,12 +399,16 @@ pub async fn delete_indexer(
 pub struct IndexerTestResult {
     /// The indexer advertises movie search.
     movie_search: bool,
+    /// The indexer advertises TV search.
+    tv_search: bool,
     /// The indexer advertises plain text search.
     text_search: bool,
     /// Movie search accepts an IMDb id.
     imdb_id: bool,
     /// Movie search accepts a TMDB id.
     tmdb_id: bool,
+    /// TV search accepts a TVDB id.
+    tvdb_id: bool,
     categories: Vec<IndexerTestCategory>,
 }
 
@@ -508,11 +512,14 @@ pub async fn test_indexer(
             };
             record_success(&state, indexer_id).await;
             let movie = caps.movie_search.as_ref();
+            let tv = caps.tv_search.as_ref();
             IndexerTestResult {
                 movie_search: movie.is_some(),
+                tv_search: tv.is_some(),
                 text_search: caps.search.is_some(),
                 imdb_id: movie.is_some_and(|mode| mode.supports("imdbid")),
                 tmdb_id: movie.is_some_and(|mode| mode.supports("tmdbid")),
+                tvdb_id: tv.is_some_and(|mode| mode.supports("tvdbid")),
                 categories: caps
                     .categories
                     .into_iter()
@@ -538,11 +545,14 @@ pub async fn test_indexer(
             };
             record_success(&state, indexer_id).await;
             let movie = caps.movie_search.as_ref();
+            let tv = caps.tv_search.as_ref();
             IndexerTestResult {
                 movie_search: movie.is_some(),
+                tv_search: tv.is_some(),
                 text_search: caps.search.is_some(),
                 imdb_id: movie.is_some_and(|mode| mode.supports("imdbid")),
                 tmdb_id: movie.is_some_and(|mode| mode.supports("tmdbid")),
+                tvdb_id: tv.is_some_and(|mode| mode.supports("tvdbid")),
                 categories: caps
                     .categories
                     .into_iter()
