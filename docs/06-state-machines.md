@@ -56,6 +56,10 @@ stateDiagram-v2
   Imported --> [*]
   Queued --> Removed: removed by user
   Downloading --> Removed: removed by user
+  Paused --> Removed: removed by user
+  Completed --> Removed: removed by user
+  Importing --> Removed: removed by user
+  ImportFailed --> Removed: removed by user
   Removed --> [*]
 ```
 
@@ -69,23 +73,26 @@ A failed Usenet item is blocklisted and the movie is searched again, so the next
 
 | Failure | Behaviour | Blocklisted |
 |---|---|---|
-| Download client unreachable | Keep state, retry on next poll, mark client unhealthy after 3 misses | No |
-| Item missing from client (lost) | `Failed` after 2 consecutive polls (1 at startup reconcile) | Yes |
+| Download client unreachable | Keep state, retry on next poll; mark the client unhealthy after 3 consecutive unreachable polls, cleared by a reachable poll | No |
+| Item missing from client (lost) | `Failed` after 2 consecutive polls (1 at startup reconcile); a `Paused` item steps through `Downloading` first | Yes |
 | Client error (torrent `error`/`missingFiles`, SABnzbd job `Failed`) | `Failed` | Yes |
 | Stalled (no progress) | `Failed` after `downloads.stalled_timeout_minutes` without progress, default 360 (6 hours); 0 turns it off. Time while paused, while the client is unreachable, or while SABnzbd reports post-processing does not count. | Yes |
 | Import error (path missing, no match, disk full) | `ImportFailed`, no automatic retry, manual retry or manual match to another movie in the queue | No |
-| Manual remove from the queue | `Removed` | Only when the remove request asks for it |
+| Manual remove from the queue | `Removed` from any non-final state; refused with 409 `import_in_progress` while an import runs | Only when the remove request asks for it |
 | Indexer error during search | Skip that indexer, back off, do not fail the item | No |
 
 ## Blocklist
 
 Which failures blocklist a release is the table above, and nothing else:
 `Failed` (stalled, client error, lost) blocklists, `ImportFailed` does not,
-and a manual remove blocklists only when requested. A blocklisted release is
-removed from the download client, the movie is searched again, and scoring
-rejects the release with reason `blocklisted` until the entry is deleted.
-The same rejection applies to a TV release against its show's blocklist,
-including the grab-time recheck of a cached search result.
+and a manual remove blocklists only when requested. On a failed download the
+release is removed from the download client when it is still there, the movie
+or show is searched again, and scoring rejects the release with reason
+`blocklisted` until the entry is deleted. A manual remove with
+`blocklist=true` adds the entry without starting a search and leaves the
+client copy alone when `removeFromClient=false`. The same rejection applies
+to a TV release against its show's blocklist, including the grab-time recheck
+of a cached search result.
 
 The blocklist key is (the row's target, normalized `release_title`):
 `movie_id` for a movie row, `show_id` for a show row. A blocked TV release
@@ -99,14 +106,26 @@ title is kept in `release_title` for display. Different words are a different
 key: matching by info-hash or guid across indexers is out of scope (#71), so
 the same torrent retitled with different tokens can still be grabbed again.
 
+## Queue removal
+
+`DELETE /api/v1/queue/{id}` removes any non-final download through the state
+machine to `Removed`. It takes the same import claim as the importer, so a
+removal while an import runs answers 409 `import_in_progress` and changes
+nothing. `removeFromClient` defaults to true and deletes the item and its
+files from the client before the row becomes `Removed`; a client failure
+answers 502 and leaves the row unchanged. `blocklist` defaults to false and
+adds the release to the movie or show blocklist independently of
+`removeFromClient`. A manual removal does not start a search.
+
 ## Restart
 
 On startup, before the scheduler runs:
 
 1. Load downloads whose state is not final (`Imported`, `Failed`, `Removed`).
 2. Ask each client for those items by `client_download_id`.
-3. Reconcile: update state from the client; items missing from the client go
-   to `Failed`.
+3. Reconcile: update state from the client through the one-step rule; items
+   missing from the client start toward `Failed` (a `Paused` item moves to
+   `Downloading` on the reconcile poll and to `Failed` on the next poll).
 4. `Importing` at crash time: run the import again. Import is idempotent: a
    hardlink that already exists with the same inode counts as success. For
    a Usenet (move) import the source file is gone after the move, so a
@@ -114,8 +133,12 @@ On startup, before the scheduler runs:
    counts as placed instead. A target that belongs to another profile, or
    to other episodes, still fails the import.
 
-Nothing is held only in memory. A search that was in progress is simply lost;
-the item is `Missing` again and the next run picks it up.
+Poll tracking is stored on the rows: `downloads.tracked_progress`,
+`downloads.last_progress_at` (null until the first poll of a new row) and
+`downloads.missing_polls` keep the stall clock and missing-poll count, and
+`download_clients.unreachable_polls` keeps the consecutive unreachable poll
+count. Nothing is held only in memory. A search that was in progress is
+simply lost; the item is `Missing` again and the next run picks it up.
 
 ## Removal from the download client
 
