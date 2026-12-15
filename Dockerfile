@@ -1,7 +1,9 @@
 # syntax=docker/dockerfile:1
 
-# 1. Frontend: static files in /web/build.
-FROM oven/bun:1-slim AS web
+# 1. Frontend: static files in /web/build. Built on the builder platform,
+# not the target: the output is static files the target binary embeds, so
+# a linux/arm64 image does not need an emulated Bun on an amd64 builder.
+FROM --platform=$BUILDPLATFORM oven/bun:1-slim AS web
 WORKDIR /web
 COPY web/package.json web/bun.lock ./
 RUN bun install --frozen-lockfile
