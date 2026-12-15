@@ -103,6 +103,9 @@ Settings. A missing row means the default below.
 | `notifications.max_attempts` | `3`; sends before a notification delivery is dropped (1-100) | `settings:manage` |
 | `notifications.retry_seconds` | `60` seconds; a failed notification delivery waits this long multiplied by the number of attempts made before it is tried again (1-86400) | `settings:manage` |
 
+`{MediaInfo ...}` naming tokens read the release name. Files are not probed,
+and there is no setting for media probing.
+
 Stored in their own tables, not in `settings`: root folders, quality
 profiles, quality definitions, custom formats, indexers, download clients
 (including "remove completed downloads"), import sources, import lists

@@ -86,7 +86,9 @@ An unknown token is a 422 when the template is saved. The preview endpoint
 saved or unsaved settings, so the UI can show the result while the user types.
 The expected output for each token is tested against what Radarr produces
 (the table test in `crates/core/src/naming/tests.rs` holds values from
-Radarr's own unit tests and example movie).
+Radarr's own unit tests and example movie). The `MediaInfo` values in that
+table are Radarr's example values; an import reads them from the release
+name instead.
 
 Whatever the template says, a rendered name is a relative path that cannot
 leave the root folder: no `.` or `..` part, none of `<>:"|?*` or control
@@ -94,8 +96,10 @@ characters, no trailing dot or space, and no Windows device name. Radarr
 writes `Con_Game` for `Con.Game`; Unseenarr does the same and writes `CON_` for a
 part that is the device name alone.
 
-Open question: `MediaInfo` tokens need a media probe (ffprobe or a Rust
-library). Decide in M4; until then those tokens render from the release name.
+`MediaInfo` tokens read the release name: video codec, audio codec, audio
+channels, dynamic range type and 3D come from its tags. Files are not probed,
+so a tag the release name lacks renders empty. There is no media-probe
+setting.
 
 ## Adopting an existing library
 
@@ -170,7 +174,8 @@ yet.
 5. For an upgrade: remove the old file of the same movie profile after the
    new one is in place. Files of other profiles and unmanaged files are not
    touched.
-6. Record the file and write a history event.
+6. Record the file with the languages parsed from the target file name,
+   the movie folder name or the release title, and write a history event.
 
 The settings that change an import are `naming.movie_file`,
 `naming.rename_movies`, `naming.replace_illegal_characters` and

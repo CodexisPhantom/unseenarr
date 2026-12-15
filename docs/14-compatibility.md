@@ -11,7 +11,7 @@ Status: reviewed (2026-11-16). Scope decision: ADR 0008.
 | Adopt an existing library in place | Radarr | Sonarr (M8) |
 | Default naming equals upstream defaults | Yes | TV |
 | Template tokens accepted | See [09-filesystem.md](09-filesystem.md) | TV tokens |
-| Names rendered from a template | Same as Radarr, except `{Release Group}` without a group (`Unseenarr`, not `Radarr`), Windows-unsafe characters and device names (replaced on every platform), and the `:` token options (refused) | TV |
+| Names rendered from a template | Same as Radarr, except `{Release Group}` without a group (`Unseenarr`, not `Radarr`), `{MediaInfo ...}` read from the release name (files are not probed), Windows-unsafe characters and device names (replaced on every platform), and the `:` token options (refused) | TV |
 | Hardlink behaviour | Same | Same |
 | qBittorrent category convention | Category per client, reused on import | Same |
 
@@ -465,10 +465,10 @@ null handling and enum conversion cannot be read off them.
 - `dateAdded` and `airDateUtc` are upstream `DateTime` values; Unseenarr
   sends the stored timestamp string.
 - `downloadClientType` only special-cases `qbittorrent` to `qBittorrent`
-  and `sabnzbd` to `SABnzbd`; `releaseGroup`, `languages`,
-  `indexerFlags` and custom format names default to empty (not stored);
-`mediaInfo` defaults (`0`, `""`, `[]`) until the file is probed, and
-`height`/`width` are always `0` (not probed). Live payloads also default
+  and `sabnzbd` to `SABnzbd`; `releaseGroup`, `indexerFlags` and custom
+  format names default to empty (not stored); `languages` come from the
+  stored file; `mediaInfo` defaults (`0`, `""`, `[]`) because files are not
+  probed, and `height`/`width` are always `0` (not probed). Live payloads also default
 what is not loaded: movie `genres` are the stored labels (empty for movies
 added before they were stored), Sonarr `tags` are always `[]`
 today, `originalLanguage` is `{id: 0, name: "Unknown"}` (no language is
