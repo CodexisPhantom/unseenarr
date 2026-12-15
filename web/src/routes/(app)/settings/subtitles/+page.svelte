@@ -121,6 +121,11 @@
 		<p class="mt-4 text-destructive">{settings.error.message}</p>
 	{:else}
 		{@const current = settings.data}
+		{@const storedApiKey = current.hasApiKey && !current.overridden.includes('apiKey')}
+		{@const storedCredentials =
+			current.hasCredentials &&
+			!current.overridden.includes('username') &&
+			!current.overridden.includes('password')}
 		<form
 			class="mt-4 grid max-w-xl gap-4"
 			onsubmit={(event) => {
@@ -135,7 +140,7 @@
 					value={draft.defaultProfileId === null ? 'none' : String(draft.defaultProfileId)}
 					onValueChange={(value) =>
 						(draft.defaultProfileId = value === 'none' ? null : Number(value))}
-					disabled={!manage}
+					disabled={!manage || current.overridden.includes('defaultProfileId')}
 				>
 					<Select.Trigger id="subtitles-default-profile" class="w-full">
 						{profiles.data?.find((profile) => profile.id === draft.defaultProfileId)?.name ??
@@ -149,6 +154,9 @@
 					</Select.Content>
 				</Select.Root>
 				<FieldError message={fieldErrors.defaultProfileId} />
+				{#if current.overridden.includes('defaultProfileId')}
+					<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
+				{/if}
 				{#if profiles.isError}
 					<p class="text-xs text-destructive">{profiles.error.message}</p>
 				{/if}
@@ -162,21 +170,27 @@
 					min="0"
 					max="100"
 					class="w-32 tabular-nums"
-					disabled={!manage}
+					disabled={!manage || current.overridden.includes('minimumScore')}
 					value={draft.minimumScore}
 					oninput={(event) => (draft.minimumScore = parseScore(event.currentTarget.value))}
 				/>
 				<FieldError message={fieldErrors.minimumScore} />
 				<p class="text-xs text-muted-foreground">From 0 to 100.</p>
+				{#if current.overridden.includes('minimumScore')}
+					<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
+				{/if}
 			</div>
 			<div class="flex items-center gap-2">
 				<Switch
 					id="subtitles-exclude-machine"
-					disabled={!manage}
+					disabled={!manage || current.overridden.includes('excludeMachineTranslated')}
 					bind:checked={draft.excludeMachineTranslated}
 				/>
 				<Label for="subtitles-exclude-machine">Do not download machine translated subtitles</Label>
 				<FieldError message={fieldErrors.excludeMachineTranslated} />
+				{#if current.overridden.includes('excludeMachineTranslated')}
+					<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
+				{/if}
 			</div>
 
 			<fieldset class="grid gap-4 rounded-md border p-3">
@@ -188,15 +202,18 @@
 						type="password"
 						autocomplete="new-password"
 						class="font-mono"
-						disabled={!manage}
+						disabled={!manage || current.overridden.includes('apiKey')}
 						bind:value={draft.apiKey}
 					/>
 					<FieldError message={fieldErrors.apiKey} />
+					{#if current.overridden.includes('apiKey')}
+						<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
+					{/if}
 					{#if current.apiKeyMustBeReentered}
 						<p class="text-xs text-destructive">
 							The stored API key cannot be read. Enter it again.
 						</p>
-					{:else if current.hasApiKey}
+					{:else if storedApiKey}
 						<p class="text-xs text-muted-foreground">
 							A key is stored. Enter a new one to replace it, or leave the field empty to keep it.
 						</p>
@@ -208,10 +225,13 @@
 						id="subtitles-username"
 						type="text"
 						autocomplete="username"
-						disabled={!manage}
+						disabled={!manage || current.overridden.includes('username')}
 						bind:value={draft.username}
 					/>
 					<FieldError message={fieldErrors.username} />
+					{#if current.overridden.includes('username')}
+						<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
+					{/if}
 				</div>
 				<div class="grid gap-2">
 					<Label for="subtitles-password">Password</Label>
@@ -219,21 +239,24 @@
 						id="subtitles-password"
 						type="password"
 						autocomplete="new-password"
-						disabled={!manage}
+						disabled={!manage || current.overridden.includes('password')}
 						bind:value={draft.password}
 					/>
 					<FieldError message={fieldErrors.password} />
-					{#if current.hasCredentials}
+					{#if current.overridden.includes('password')}
+						<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
+					{/if}
+					{#if storedCredentials}
 						<p class="text-xs text-muted-foreground">
 							A username and password are stored. Enter new ones to replace them, or leave the
 							fields empty to keep them.
 						</p>
 					{/if}
 				</div>
-				{#if current.hasApiKey || current.hasCredentials}
+				{#if storedApiKey || storedCredentials}
 					<div class="flex flex-wrap gap-2">
-						{#if current.hasApiKey}<Badge variant="secondary">API key stored</Badge>{/if}
-						{#if current.hasCredentials}<Badge variant="secondary">Credentials stored</Badge>{/if}
+						{#if storedApiKey}<Badge variant="secondary">API key stored</Badge>{/if}
+						{#if storedCredentials}<Badge variant="secondary">Credentials stored</Badge>{/if}
 					</div>
 				{/if}
 			</fieldset>
@@ -249,7 +272,7 @@
 					<Button type="submit" disabled={!dirty || problem !== '' || save.isPending}>
 						{save.isPending ? 'Saving…' : 'Save'}
 					</Button>
-					{#if current.hasApiKey}
+					{#if current.hasApiKey && !current.overridden.includes('apiKey')}
 						<Button
 							type="button"
 							variant="outline"
@@ -259,14 +282,16 @@
 							Remove the API key
 						</Button>
 					{/if}
-					<Button
-						type="button"
-						variant="outline"
-						disabled={save.isPending}
-						onclick={() => save.mutate(credentialsRemovalPatch())}
-					>
-						Remove stored credentials
-					</Button>
+					{#if !current.overridden.includes('username') || !current.overridden.includes('password')}
+						<Button
+							type="button"
+							variant="outline"
+							disabled={save.isPending}
+							onclick={() => save.mutate(credentialsRemovalPatch(current))}
+						>
+							Remove stored credentials
+						</Button>
+					{/if}
 				</div>
 			{/if}
 		</form>
