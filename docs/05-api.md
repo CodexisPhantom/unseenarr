@@ -326,6 +326,11 @@ starts with new events only, and clients resync by refetching. A
 `keep-alive` comment every 15 seconds keeps an idle connection open through
 a reverse proxy.
 
+A client that falls behind the event bus drops the missed events (the
+server logs a warning), reloads its permissions, and continues with newer
+events on the same connection. The stream ends when the server shuts down;
+see "Shutdown order" in [02-architecture.md](02-architecture.md).
+
 ## Versioning
 
 `/api/v1` changes only in backward-compatible ways after V1. Before V1,

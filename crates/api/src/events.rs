@@ -18,6 +18,7 @@ use crate::AppState;
 use crate::access::Caller;
 use crate::auth::Policy;
 use crate::error::Problem;
+use crate::shutdown::ShutdownToken;
 
 /// One event published on the bus. `permission` is checked against the
 /// recipient's live grants when the event is sent; `library_id` additionally
@@ -70,6 +71,9 @@ impl EventBus {
 }
 
 struct FilterState {
+    /// Ends the stream when shutdown begins, so graceful HTTP shutdown is
+    /// not held open by idle SSE connections (issue #374).
+    shutdown: ShutdownToken,
     rx: broadcast::Receiver<AppEvent>,
     db: db::DatabaseConnection,
     policy: Policy,
@@ -178,7 +182,8 @@ impl FilterState {
 
 /// A stream of events the caller may see. Permissions are loaded lazily and
 /// refreshed after a lag or a `permissions.changed` event, so a revoked
-/// permission stops delivery on an already open connection.
+/// permission stops delivery on an already open connection. The stream
+/// never ends on shutdown; use [`filtered_with_shutdown`] for that.
 pub fn filtered(
     bus: &EventBus,
     db: db::DatabaseConnection,
@@ -187,7 +192,31 @@ pub fn filtered(
     api_key: Option<i32>,
     session_id: Option<String>,
 ) -> impl Stream<Item = Result<Event, Infallible>> + use<> {
+    filtered_with_shutdown(
+        bus,
+        db,
+        policy,
+        user_id,
+        api_key,
+        session_id,
+        ShutdownToken::new(),
+    )
+}
+
+/// Like [`filtered`], but the stream also ends as soon as `shutdown` is
+/// cancelled. A client that reconnects after a server restart starts with
+/// new events only, as it already does after any dropped stream.
+pub fn filtered_with_shutdown(
+    bus: &EventBus,
+    db: db::DatabaseConnection,
+    policy: Policy,
+    user_id: String,
+    api_key: Option<i32>,
+    session_id: Option<String>,
+    shutdown: ShutdownToken,
+) -> impl Stream<Item = Result<Event, Infallible>> + use<> {
     let state = FilterState {
+        shutdown,
         rx: bus.subscribe(),
         db,
         policy,
@@ -200,7 +229,11 @@ pub fn filtered(
     };
     stream::unfold(state, |mut state| async move {
         loop {
+            if state.shutdown.is_cancelled() {
+                return None;
+            }
             let received = tokio::select! {
+                _ = state.shutdown.cancelled() => return None,
                 _ = tokio::time::sleep_until(state.next_revocation_check),
                     if state.session_id.is_some() || state.api_key.is_some() => {
                     if state.revoked().await {
@@ -310,13 +343,14 @@ pub async fn stream_events(
     State(state): State<AppState>,
     caller: Caller,
 ) -> axum::response::Response {
-    let stream = filtered(
+    let stream = filtered_with_shutdown(
         &state.events,
         state.db.clone(),
         state.policy.clone(),
         caller.user_id().to_owned(),
         caller.api_key(),
         caller.session_id().map(str::to_owned),
+        state.shutdown.clone(),
     );
     let mut response = Sse::new(stream)
         .keep_alive(

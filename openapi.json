@@ -10510,6 +10510,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Server is shutting down",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         },
         "x-permission": "system:tasks"
