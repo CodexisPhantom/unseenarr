@@ -13,10 +13,8 @@ fixture is the response body only, matching the existing files in
 ``fixtures/sonarr``. Write endpoints (series/tag adds and updates) return
 the same resources these reads record, so they need no separate recording;
 run this against a throwaway Sonarr whose version matches the pinned
-``SONARR_VERSION`` in ``crates/arr-compat/src/sonarr/mod.rs``. The
-unimplemented endpoint (`POST /command`, docs/14) is not recorded: it
-answers the logged ``501`` fallback here, not a Sonarr body. The ICS feed
-is likewise skipped (it is not JSON).
+``SONARR_VERSION`` in ``crates/arr-compat/src/sonarr/mod.rs``. The ICS feed
+is skipped because it is not JSON.
 
 Responses are scrubbed before writing: values under keys that look like
 secrets (password, api key, token, secret) are replaced, values under
@@ -46,6 +44,7 @@ ENDPOINTS = [
     ("GET", "/api/v3/rootfolder", "rootfolder.json", None),
     ("GET", "/api/v3/languageprofile", "languageprofile.json", None),
     ("GET", "/api/v3/tag", "tag.json", None),
+    ("POST", "/api/v3/command", "command.json", {"name": "MissingEpisodeSearch", "seriesId": 1}),
     ("GET", "/api/v3/health", "health.json", None),
     ("GET", "/api/v3/diskspace", "diskspace.json", None),
     ("GET", "/api/v3/calendar", "calendar.json", None),
