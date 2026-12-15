@@ -27,8 +27,9 @@ What SvelteKit 3 changes against older guides:
 - The global CSS file is `src/routes/layout.css`.
 - Internal links go through `resolve` from `$app/paths`, with a path that
   has no leading slash: `resolve('library')`, `resolve('')` for the root. A
-  string that starts with `/` is read as a route id. ESLint
-  (`svelte/no-navigation-without-resolve`) fails on a plain `href`. This also
+  string that starts with `/` is read as a route id. Review rejects a plain
+  `href`: Oxlint reads only the script blocks of `.svelte` files, so
+  `svelte/no-navigation-without-resolve` cannot check the markup. This also
   prepares sub-path hosting (M11).
 
 ## Forbidden because of adapter-static
@@ -154,8 +155,8 @@ progress, tooltip, form, field, separator, avatar, breadcrumb.
 | Command | Does |
 |---|---|
 | `bun run check` | `scripts/check-static.mjs`, then `svelte-check` |
-| `bun run lint` | ESLint with `typescript-eslint` and `eslint-plugin-svelte` |
-| `bun run test` | Vitest with coverage; the minimum is in [12-testing.md](12-testing.md) |
+| `bun run lint` | `vp lint` (Oxlint, configured in `vite.config.ts`). It checks TypeScript and the script blocks of `.svelte` files, not their markup |
+| `bun run test` | `vp test` (Vitest) with coverage; the minimum is in [12-testing.md](12-testing.md) |
 | `bun run test:e2e` | Playwright against the Vite dev server, API stubbed at the network layer |
 
 Unit tests are `*.test.ts` files next to the module they test; component

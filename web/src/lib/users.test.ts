@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vite-plus/test';
 import type { components } from './api/schema.js';
 import type { Permission } from './session.svelte.js';
 import { canAssignRole, canChangeUser, effectivePermissions, formatLibraryScope } from './users.js';

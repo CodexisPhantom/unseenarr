@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vite-plus/test';
 import {
 	COLON_OPTIONS,
 	MULTI_EPISODE_OPTIONS,

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vite-plus/test';
 import { groupPermissions, missingPermissions, roleTemplates } from './roles.js';
 import type { Permission } from './session.svelte.js';
 

@@ -9,7 +9,8 @@ done.
   at the repository root, so rustup installs it on the first `cargo` command.
   `rust-version` in `Cargo.toml` states the same version as the minimum.
   `just`, [`cargo-nextest`](https://nexte.st)
-- Bun
+- Bun. `bun install` in `web/` also installs [Vite+](https://viteplus.dev)
+  (`vp`), which runs the dev server, build, lint and unit tests.
 - OpenSSL 3 and ICU 78 development files. `rustls` does not remove the
   OpenSSL requirement (ADR 0006). Set `RUST_ICU_MAJOR_VERSION_NUMBER=78`. On
   Windows also set `OPENSSL_DIR` and `RUST_ICU_LINK_SEARCH_DIR`, and put both
