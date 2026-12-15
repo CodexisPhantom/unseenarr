@@ -157,6 +157,7 @@ impl Fixture {
                 categories: json!([]),
                 priority: 25,
                 use_proxy: false,
+                minimum_delay_seconds: 0,
                 enabled: true,
                 tags: Vec::new(),
             },
@@ -500,6 +501,7 @@ impl Fixture {
                 categories: json!([]),
                 priority: 25,
                 use_proxy: false,
+                minimum_delay_seconds: 0,
                 enabled: true,
                 tags: Vec::new(),
             },
@@ -683,4 +685,38 @@ async fn rss_grabs_usenet_within_the_indexer_retention() {
         "a fresh NZB within the caps retention is grabbed"
     );
     sabnzbd.verify().await;
+}
+
+#[tokio::test]
+async fn a_rate_limited_rss_indexer_is_skipped_until_the_backoff_passes() {
+    let torznab = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "120"))
+        .expect(1)
+        .mount(&torznab)
+        .await;
+
+    let fixture = Fixture::new().await;
+    fixture
+        .seed_movie("The Matrix", 1999, true, Some("1999-03-31"))
+        .await;
+    fixture.add_indexer(&torznab).await;
+
+    // The first run hits the indexer once and backs it off; with no other
+    // indexer every run fails, and the error names the rate limit.
+    let first = api::rss::run(&fixture.state).await.unwrap_err();
+    assert!(first.contains("rate limiting"), "{first}");
+    let indexed = db::indexers::list(&fixture.state.db).await.unwrap();
+    assert_eq!(indexed[0].model.consecutive_failures, 1);
+    assert!(indexed[0].model.backoff_until.is_some());
+
+    // The next run does not hit it at all and does not extend the back-off.
+    let until = indexed[0].model.backoff_until.clone();
+    let second = api::rss::run(&fixture.state).await.unwrap_err();
+    assert!(second.contains("backed off"), "{second}");
+    torznab.verify().await;
+    let indexed = db::indexers::list(&fixture.state.db).await.unwrap();
+    assert_eq!(indexed[0].model.consecutive_failures, 1);
+    assert_eq!(indexed[0].model.backoff_until, until);
 }

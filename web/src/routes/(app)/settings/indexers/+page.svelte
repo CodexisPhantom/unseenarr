@@ -109,6 +109,14 @@
 						<Table.Cell>
 							{indexer.name}
 							{#if !indexer.enabled}<Badge variant="secondary" class="ms-2">Disabled</Badge>{/if}
+							{#if indexer.backoffUntil && new Date(indexer.backoffUntil).getTime() > Date.now()}
+								<Badge variant="secondary" class="ms-2">
+									Backed off after {indexer.consecutiveFailures}
+									{indexer.consecutiveFailures === 1 ? 'failure' : 'failures'} until {new Date(
+										indexer.backoffUntil
+									).toLocaleString()}
+								</Badge>
+							{/if}
 							{#if indexer.apiKeyMustBeReentered}
 								<Badge variant="destructive" class="ms-2">API key must be re-entered</Badge>
 							{/if}

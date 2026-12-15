@@ -1165,6 +1165,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn migrates_on_top_of_m37_and_keeps_indexers_usable() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        // Start at m0037, before the m0038 Sonarr import and m0039 indexer columns.
+        migration::Migrator::up(&db, Some(37)).await.unwrap();
+        let backend = db.get_database_backend();
+        db.execute_raw(Statement::from_string(
+            backend,
+            "INSERT INTO indexers (name, kind, url, api_key, categories, enabled, created_at) \
+             VALUES ('Old', 'torznab', 'http://old.test/api', '', '[]', 1, '2026-01-01T00:00:00.000Z')"
+                .to_owned(),
+        ))
+        .await
+        .unwrap();
+        db.close().await.unwrap();
+
+        let db = connect(dir.path()).await.unwrap();
+        let stored = indexers::find(&db, 1).await.unwrap().unwrap();
+        assert_eq!(stored.model.name, "Old");
+        assert_eq!(stored.model.consecutive_failures, 0);
+        assert_eq!(stored.model.backoff_until, None);
+        assert_eq!(stored.model.minimum_delay_seconds, 0);
+    }
+
+    #[tokio::test]
     async fn the_prowlarr_rebuild_keeps_import_source_order_options_and_map() {
         let dir = tempfile::tempdir().unwrap();
         let db = open(dir.path()).await.unwrap();

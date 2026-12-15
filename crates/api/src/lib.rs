@@ -23,6 +23,7 @@ mod import_exclusions;
 mod import_settings;
 pub mod import_sources;
 pub mod importer;
+mod indexer_backoff;
 mod indexers;
 mod libraries;
 mod library;
@@ -140,6 +141,8 @@ pub struct AppState {
     pub trash_source: unseenarr_core::trash::Source,
     /// Serializes syncs from the scheduled task and the sync endpoint.
     pub(crate) trash_sync: Arc<tokio::sync::Mutex<()>>,
+    /// Per-indexer request pacers (issue #336).
+    pub(crate) indexer_pacers: crate::indexer_backoff::IndexerPacers,
 }
 
 impl AppState {
@@ -408,6 +411,7 @@ impl AppState {
             scheduler: None,
             trash_source: unseenarr_core::trash::Source::default(),
             trash_sync: Arc::new(tokio::sync::Mutex::new(())),
+            indexer_pacers: crate::indexer_backoff::IndexerPacers::default(),
         })
     }
 

@@ -21,6 +21,9 @@ use unseenarr_core::torznab::{Release as TorznabRelease, TorznabClient};
 
 use crate::AppState;
 use crate::grab::send_to_client;
+use crate::indexer_backoff::{
+    IndexerFailure, pace, record_failure, record_success, skipped_message,
+};
 use crate::proxy::indexer_client;
 use crate::releases::scoring_input;
 use crate::tv_releases::{existing_episode_files, tv_episode_refs, tv_scoring_input};
@@ -238,28 +241,38 @@ fn newest(items: &[Payload]) -> Option<&Payload> {
 async fn fetch_feed(
     state: &AppState,
     indexer: &db::indexers::Indexer,
-) -> Result<(Vec<Payload>, Option<u32>), String> {
+) -> Result<(Vec<Payload>, Option<u32>), IndexerFailure> {
     let model = &indexer.model;
     let kind = model.kind.as_str();
     if !matches!(kind, TORZNAB | NEWZNAB) {
-        return Err(format!("unsupported indexer kind `{kind}`"));
+        return Err(IndexerFailure::not_retryable(format!(
+            "unsupported indexer kind `{kind}`"
+        )));
     }
-    let api_key = decrypt(&state.secrets, &model.api_key)
-        .map_err(|_| "The stored API key cannot be read; enter it again".to_owned())?;
+    let api_key = decrypt(&state.secrets, &model.api_key).map_err(|_| {
+        IndexerFailure::not_retryable("The stored API key cannot be read; enter it again")
+    })?;
     let categories: Vec<i32> = serde_json::from_value(model.categories.clone())
-        .map_err(|_| "The stored categories could not be read".to_owned())?;
+        .map_err(|_| IndexerFailure::not_retryable("The stored categories could not be read"))?;
     let http = indexer_client(state, model.use_proxy)
         .await
-        .map_err(|problem| problem.detail.unwrap_or(problem.title))?;
+        .map_err(|problem| {
+            IndexerFailure::not_retryable(problem.detail.unwrap_or(problem.title))
+        })?;
+    let (min_delay, pacer) = pace(state, model.id, model.minimum_delay_seconds);
     match kind {
         NEWZNAB => {
-            let client = NewznabClient::new(http, &model.url, api_key.expose());
-            let caps = client.caps().await.map_err(|error| error.to_string())?;
+            let client = NewznabClient::new(http, &model.url, api_key.expose())
+                .with_min_delay(min_delay, pacer.clone());
+            let caps = client
+                .caps()
+                .await
+                .map_err(|error| IndexerFailure::from_newznab(&error))?;
             let retention_days = caps.retention_days;
             client
                 .rss(&caps, &categories)
                 .await
-                .map_err(|error| error.to_string())
+                .map_err(|error| IndexerFailure::from_newznab(&error))
                 .map(|items| {
                     (
                         items.into_iter().map(Payload::Usenet).collect(),
@@ -268,22 +281,31 @@ async fn fetch_feed(
                 })
         }
         _ => {
-            let client = TorznabClient::new(http, &model.url, api_key.expose());
-            let caps = client.caps().await.map_err(|error| error.to_string())?;
+            let client = TorznabClient::new(http, &model.url, api_key.expose())
+                .with_min_delay(min_delay, pacer);
+            let caps = client
+                .caps()
+                .await
+                .map_err(|error| IndexerFailure::from_torznab(&error))?;
             client
                 .latest(&caps, &categories)
                 .await
-                .map_err(|error| error.to_string())
+                .map_err(|error| IndexerFailure::from_torznab(&error))
                 .map(|items| (items.into_iter().map(Payload::Torrent).collect(), None))
         }
     }
 }
 
 /// Fetches one indexer and keeps only the items newer than its last seen one.
+/// A backed-off indexer is skipped without a request (issue #336); that
+/// skip is not a failure, so `run` must not record it as one.
 async fn fetch_indexer(
     state: &AppState,
     indexer: &db::indexers::Indexer,
-) -> Result<Fetched, String> {
+) -> Result<Fetched, IndexerFailure> {
+    if let Some(message) = skipped_message(&indexer.model, Utc::now()) {
+        return Err(IndexerFailure::not_retryable(message));
+    }
     let (items, retention_days) = fetch_feed(state, indexer).await?;
     let Some(newest) = newest(&items) else {
         return Ok(Fetched {
@@ -595,14 +617,20 @@ pub async fn run(state: &AppState) -> Result<(), String> {
     let mut failures = Vec::new();
     for indexer in &indexers {
         match fetch_indexer(state, indexer).await {
-            Ok(feed) => fetched.push(feed),
-            Err(message) => {
+            Ok(feed) => {
+                record_success(state, indexer.model.id).await;
+                fetched.push(feed);
+            }
+            Err(failure) => {
+                // Records only retryable failures; a backed-off skip and
+                // configuration errors leave the back-off untouched.
+                record_failure(state, indexer.model.id, &failure).await;
                 tracing::warn!(
                     indexer = %indexer.model.name,
-                    %message,
+                    message = %failure.message,
                     "RSS sync failed for the indexer"
                 );
-                failures.push(format!("{}: {message}", indexer.model.name));
+                failures.push(format!("{}: {}", indexer.model.name, failure.message));
             }
         }
     }

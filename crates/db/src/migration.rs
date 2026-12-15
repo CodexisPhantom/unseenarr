@@ -47,6 +47,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0036DownloadClientPriority),
             Box::new(M0037MovieOriginalLanguage),
             Box::new(M0038SonarrImportSources),
+            Box::new(M0039IndexerBackoff),
         ]
     }
 }
@@ -2131,6 +2132,36 @@ impl MigrationTrait for M0038SonarrImportSources {
         manager
             .get_connection()
             .execute_unprepared(M0038_UP)
+            .await?;
+        Ok(())
+    }
+}
+
+struct M0039IndexerBackoff;
+
+impl MigrationName for M0039IndexerBackoff {
+    fn name(&self) -> &str {
+        "m0039_indexer_backoff"
+    }
+}
+
+/// Per-indexer back-off after retryable failures (issue #336,
+/// docs/08-integrations.md): the consecutive failure count, the instant
+/// until which search and RSS skip the indexer, and a configurable
+/// minimum delay between requests (which also floors every back-off
+/// wait). Existing indexers start usable at once, with no delay.
+const M0039_UP: &str = r#"
+ALTER TABLE indexers ADD COLUMN consecutive_failures integer NOT NULL DEFAULT 0;
+ALTER TABLE indexers ADD COLUMN backoff_until text;
+ALTER TABLE indexers ADD COLUMN minimum_delay_seconds integer NOT NULL DEFAULT 0;
+"#;
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0039IndexerBackoff {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .get_connection()
+            .execute_unprepared(M0039_UP)
             .await?;
         Ok(())
     }
