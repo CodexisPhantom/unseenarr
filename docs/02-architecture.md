@@ -118,5 +118,12 @@ On SIGTERM or Ctrl-C:
    run-now request answered in this window gets 503 `shutting_down`.
 4. In-flight HTTP requests drain, then the HTTP server stops.
 5. The scheduler's tracked loops and run-now executions are awaited for
-   up to 10 seconds. Anything still alive after that is aborted, and any
-   row it left at `running` is marked `failed` before the process exits.
+   up to 10 seconds. Anything still alive after that is aborted (the
+   wait for it to unwind is bounded again), and any row still at
+   `running` is marked `failed` before the process exits, including a
+   run that panicked or could not store its result on the clean path.
+   The sweep is bounded too; a row it cannot reach is recovered by the
+   startup sweep on the next boot. Work spawned directly by request
+   handlers (search-on-add, the `*arr` compat commands) is not tracked
+   here: it has no task row, and the runtime dropping the remaining
+   tasks at exit is what stops it.
