@@ -60,7 +60,7 @@ movies:
 | Root folders | `GET /rootfolder` | Root folder with the same path (path mapping if mounts differ) |
 | Quality profiles | `GET /qualityprofile` | Show quality profile; Sonarr quality ids are translated to Unseenarr's, and custom format scores are not imported |
 | Tags | `GET /tag` | Tag, matched by label |
-| Series | `GET /series` plus `GET /episode?seriesId=` with its episode files | Show matched by TMDB id, else TVDB id, with seasons, episodes and episode files adopted in place; the source's monitored flags are kept |
+| Series | `GET /series` plus `GET /episode?seriesId=` with its episode files | Show matched by TMDB id, else TVDB id, with seasons, episodes and episode files adopted in place; the source's monitored flags and series type are kept |
 | Indexers | `GET /indexer` | Torznab indexers only; secrets are masked upstream, so entries arrive disabled; TV categories are kept |
 | Download clients | `GET /downloadclient` | qBittorrent only (`tvCategory`); password must be re-entered |
 
