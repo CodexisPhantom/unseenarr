@@ -49,6 +49,10 @@ Fixed in code as a Rust enum in `crates/core`. Format `resource:action`.
 | `requests:create` | Create a request for a movie or show, list and cancel own requests, use the requester lookup; scoped per library |
 | `requests:approve` | See the approver inbox for a library, approve (which fulfils through the normal add), deny and retry fulfilment; scoped per library |
 
+Monitoring a collection uses `library:edit` in the library of its root folder.
+Adding the collection's missing movies does not also check `library:add`
+([05-api.md](05-api.md#collections)).
+
 Every user manages their own API keys without a permission. Managing own keys
 needs a session, so an API key caller cannot list, create or revoke keys at
 `/me/api-keys`.

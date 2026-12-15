@@ -48,6 +48,11 @@ after Radarr's `FileNameBuilder`; the settings are read and saved at
 | Replace illegal characters | on |
 | Colon replacement | Smart (Radarr 6; Radarr 5 and older default to Delete, which is also available) |
 
+Adding a movie by TMDB id names its folder with the movie folder template:
+the movies API, the Radarr compatible API, request fulfilment and a monitored
+collection, on monitoring and on scheduled refresh. Adopting or importing an
+existing library keeps the folder name on disk.
+
 Supported tokens in V1. The syntax is Radarr's, including the separator
 variants (`{Movie.Title}`, `{Movie_Title}`), case variants and the optional
 prefix/suffix inside braces (`{[Quality Full]}`, `{-Release Group}`).

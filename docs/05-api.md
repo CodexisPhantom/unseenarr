@@ -184,9 +184,12 @@ which come from TMDB.
 needs a root folder and a quality profile, and adds every movie of the
 collection that is not in the library and that TMDB marks released or
 announced. The new movies are monitored and carry the collection's defaults.
-TMDB is asked before anything is stored, so a TMDB failure leaves the
-collection as it was; send the request again to retry. The scheduled check
-for new movies of a monitored collection is M5.
+Their folder name comes from the movie folder template, as on `POST /movies`.
+Setting `monitored` to `true` needs `library:edit` in the library of the root
+folder, not `library:add`. TMDB is asked before anything is stored, so a TMDB
+failure leaves the collection as it was; send the request again to retry. The
+scheduled check for new movies of a monitored collection runs with the
+metadata refresh.
 
 Library-scoped callers (ADR 0012): the list omits a collection the caller
 has no visible movie in and whose default root folder is outside the
