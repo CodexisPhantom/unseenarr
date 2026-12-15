@@ -67,6 +67,16 @@ pub async fn mark_running(db: &DatabaseConnection, name: &str, at: &str) -> Resu
 /// `running` until the task next finishes a run. Rows for tasks that are no
 /// longer registered recover the same way. Returns how many rows changed.
 pub async fn recover_stale_running(db: &DatabaseConnection) -> Result<u64, DbErr> {
+    recover_stale_running_with_message(db, "Interrupted by a restart.").await
+}
+
+/// Like [`recover_stale_running`], but records `message` as the `last_error`
+/// of the recovered rows. Shutdown passes its own wording, so a run
+/// interrupted by shutdown is not reported as interrupted by a restart.
+pub async fn recover_stale_running_with_message(
+    db: &DatabaseConnection,
+    message: &str,
+) -> Result<u64, DbErr> {
     let result = scheduled_tasks::Entity::update_many()
         .col_expr(
             scheduled_tasks::Column::LastStatus,
@@ -74,7 +84,7 @@ pub async fn recover_stale_running(db: &DatabaseConnection) -> Result<u64, DbErr
         )
         .col_expr(
             scheduled_tasks::Column::LastError,
-            sea_orm::sea_query::Expr::value("Interrupted by a restart."),
+            sea_orm::sea_query::Expr::value(message),
         )
         .filter(scheduled_tasks::Column::LastStatus.eq("running"))
         .exec(db)
@@ -215,6 +225,26 @@ mod tests {
 
         // A second startup finds nothing left to recover.
         assert_eq!(recover_stale_running(&db).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn recover_stale_running_with_message_records_the_given_error() {
+        let (db, _dir) = temp_db().await;
+        upsert(&db, "interrupted", 60).await.unwrap();
+        mark_running(&db, "interrupted", "2026-01-01T00:00:00.000Z")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            recover_stale_running_with_message(&db, "Interrupted by shutdown.")
+                .await
+                .unwrap(),
+            1
+        );
+
+        let row = find(&db, "interrupted").await.unwrap().unwrap();
+        assert_eq!(row.last_status.as_deref(), Some("failed"));
+        assert_eq!(row.last_error.as_deref(), Some("Interrupted by shutdown."));
     }
 
     #[tokio::test]

@@ -10,13 +10,66 @@ use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use chrono::{DateTime, Utc};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::header::{HeaderMap, RETRY_AFTER};
 use reqwest::redirect::Policy;
 use reqwest::{Client, ClientBuilder, Method, Proxy as ReqwestProxy, RequestBuilder, Url};
+use tokio::sync::Mutex as AsyncMutex;
 
 const MAX_REDIRECTS: usize = 5;
+
+/// A minimum delay between requests that share it (docs/08-integrations.md).
+/// Clones share the time of the previous request, so an indexer's caps call,
+/// search and RSS calls are spaced even when they run from separate tasks.
+#[derive(Clone, Default)]
+pub struct RequestPacer {
+    last: Arc<AsyncMutex<Option<Instant>>>,
+}
+
+impl RequestPacer {
+    /// Waits until `delay` has passed since the previous call, then marks
+    /// this call. The lock is held while sleeping so concurrent callers queue
+    /// up and stay spaced instead of waking together. A zero delay is a no-op.
+    pub async fn wait(&self, delay: Duration) {
+        if delay.is_zero() {
+            return;
+        }
+        let mut last = self.last.lock().await;
+        if let Some(wait) = last.and_then(|at| delay.checked_sub(at.elapsed())) {
+            tokio::time::sleep(wait).await;
+        }
+        *last = Some(Instant::now());
+    }
+}
+
+fn now_utc() -> DateTime<Utc> {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+        });
+    DateTime::from_timestamp(secs, 0).unwrap_or(DateTime::UNIX_EPOCH)
+}
+
+/// Parses the HTTP `Retry-After` forms: delta-seconds or an HTTP date.
+pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    retry_after_value(value, now_utc())
+}
+
+fn retry_after_value(value: &str, now: DateTime<Utc>) -> Option<Duration> {
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let retry_at = DateTime::parse_from_rfc2822(value)
+        .ok()?
+        .with_timezone(&Utc);
+    let seconds = retry_at.signed_duration_since(now).num_seconds().max(0);
+    Some(Duration::from_secs(u64::try_from(seconds).unwrap_or(0)))
+}
 
 /// Why a URL was refused.
 #[derive(Debug, PartialEq, Eq)]
@@ -327,6 +380,35 @@ mod tests {
 
     fn url(text: &str) -> Url {
         Url::parse(text).unwrap()
+    }
+
+    #[tokio::test]
+    async fn request_pacer_spaces_clones_and_serializes_a_burst() {
+        let pacer = RequestPacer::default();
+        let shared = pacer.clone();
+        pacer.wait(Duration::from_millis(120)).await;
+        let started = Instant::now();
+        let (first, second) = tokio::join!(
+            shared.wait(Duration::from_millis(120)),
+            pacer.wait(Duration::from_millis(120)),
+        );
+        let _: ((), ()) = (first, second);
+        assert!(started.elapsed() >= Duration::from_millis(220));
+    }
+
+    #[test]
+    fn retry_after_accepts_delta_seconds_and_http_dates() {
+        let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let later = (now + chrono::Duration::seconds(90)).to_rfc2822();
+        let earlier = (now - chrono::Duration::seconds(90)).to_rfc2822();
+
+        assert_eq!(retry_after_value("45", now), Some(Duration::from_secs(45)));
+        assert_eq!(
+            retry_after_value(&later, now),
+            Some(Duration::from_secs(90))
+        );
+        assert_eq!(retry_after_value(&earlier, now), Some(Duration::ZERO));
+        assert_eq!(retry_after_value("not a date", now), None);
     }
 
     #[test]

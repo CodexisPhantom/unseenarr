@@ -671,7 +671,10 @@ export interface paths {
         put?: never;
         /**
          * Reads the capabilities of the saved indexer and asks it for one item, so
-         *     a wrong API key is found even when `caps` is open.
+         *     a wrong API key is found even when `caps` is open. A test is an explicit
+         *     request, so it runs even while the indexer is backed off (issue #336);
+         *     its outcome is recorded like a search: a success clears the back-off,
+         *     a retryable failure extends it.
          */
         post: operations["test_indexer"];
         delete?: never;
@@ -3373,8 +3376,15 @@ export interface components {
         Indexer: {
             /** @description A key is stored but cannot be decrypted: enter it again. */
             apiKeyMustBeReentered: boolean;
+            /** @description Until when the indexer is backed off and skipped, when set. */
+            backoffUntil?: string | null;
             /** @description Torznab or Newznab category ids to search, for example `2000` for movies. */
             categories: number[];
+            /**
+             * Format: int32
+             * @description Consecutive retryable failures since the last success.
+             */
+            consecutiveFailures: number;
             createdAt: string;
             enabled: boolean;
             /** @description The key itself is never returned. */
@@ -3383,6 +3393,12 @@ export interface components {
             id: number;
             /** @description `torznab` or `newznab`. */
             kind: string;
+            /**
+             * Format: int32
+             * @description Minimum seconds between requests to this indexer, and a floor under
+             *     every back-off wait (issue #336).
+             */
+            minimumDelaySeconds: number;
             name: string;
             /**
              * Format: int32
@@ -3408,6 +3424,8 @@ export interface components {
             apiKey?: string | null;
             categories?: number[] | null;
             enabled?: boolean | null;
+            /** Format: int32 */
+            minimumDelaySeconds?: number | null;
             name?: string | null;
             /** Format: int32 */
             priority?: number | null;
@@ -3419,6 +3437,17 @@ export interface components {
         };
         /** @description A failure from one indexer during a manual search. */
         IndexerSearchError: {
+            /**
+             * @description The instant until which the indexer is backed off, when this
+             *     failure backed it off or it was skipped for an active back-off
+             *     (issue #336). Absent for failures that carry no back-off.
+             */
+            backoffUntil?: string | null;
+            /**
+             * Format: int32
+             * @description Consecutive failures behind the back-off, under the same rule.
+             */
+            consecutiveFailures?: number | null;
             /** Format: int32 */
             indexerId: number;
             indexerName: string;
@@ -3972,6 +4001,12 @@ export interface components {
             enabled?: boolean;
             /** @description `torznab` or `newznab`. Defaults to `torznab`. */
             kind?: string;
+            /**
+             * Format: int32
+             * @description Minimum seconds between requests to this indexer (and a floor under
+             *     every back-off wait). Defaults to 0 (no spacing or extra floor).
+             */
+            minimumDelaySeconds?: number;
             name: string;
             /** Format: int32 */
             priority?: number;
@@ -13756,6 +13791,15 @@ export interface operations {
             };
             /** @description The task is running already */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Server is shutting down */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

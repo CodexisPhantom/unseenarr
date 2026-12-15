@@ -23,6 +23,7 @@ mod import_exclusions;
 mod import_settings;
 pub mod import_sources;
 pub mod importer;
+mod indexer_backoff;
 mod indexers;
 mod libraries;
 mod library;
@@ -54,6 +55,7 @@ pub mod scheduler;
 mod scoring_settings;
 pub mod setup;
 mod shows;
+pub mod shutdown;
 pub mod sonarr;
 mod sonarr_dashboard;
 mod sonarr_episodes;
@@ -136,10 +138,16 @@ pub struct AppState {
     pub metrics: metrics::Metrics,
     /// The background task runner, when this state serves the application.
     pub scheduler: Option<Arc<scheduler::Scheduler>>,
+    /// Cancelled when graceful shutdown begins. Shared by the scheduler
+    /// loops, run-now executions and SSE streams so all of them end and
+    /// drain instead of being dropped with the runtime (issue #374).
+    pub shutdown: shutdown::ShutdownToken,
     /// Where the TRaSH guide data is downloaded from. Tests point this at a mock.
     pub trash_source: unseenarr_core::trash::Source,
     /// Serializes syncs from the scheduled task and the sync endpoint.
     pub(crate) trash_sync: Arc<tokio::sync::Mutex<()>>,
+    /// Per-indexer request pacers (issue #336).
+    pub(crate) indexer_pacers: crate::indexer_backoff::IndexerPacers,
 }
 
 impl AppState {
@@ -406,8 +414,10 @@ impl AppState {
             started_at: db::now(),
             metrics: metrics::Metrics::new(),
             scheduler: None,
+            shutdown: shutdown::ShutdownToken::new(),
             trash_source: unseenarr_core::trash::Source::default(),
             trash_sync: Arc::new(tokio::sync::Mutex::new(())),
+            indexer_pacers: crate::indexer_backoff::IndexerPacers::default(),
         })
     }
 
@@ -422,6 +432,15 @@ impl AppState {
     #[must_use]
     pub fn with_scheduler(mut self, scheduler: Arc<scheduler::Scheduler>) -> Self {
         self.scheduler = Some(scheduler);
+        self
+    }
+
+    /// Shares `token` as the shutdown signal for this state, its scheduler
+    /// and its SSE streams. `main` creates one token and gives the same
+    /// clone to the signal handler, so one cancellation reaches all three.
+    #[must_use]
+    pub fn with_shutdown(mut self, token: shutdown::ShutdownToken) -> Self {
+        self.shutdown = token;
         self
     }
 

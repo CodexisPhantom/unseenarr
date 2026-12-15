@@ -66,6 +66,7 @@ pub async fn list(
         (status = 403, description = "Missing `system:tasks`", body = Problem),
         (status = 404, description = "No such task", body = Problem),
         (status = 409, description = "The task is running already", body = Problem),
+        (status = 503, description = "Server is shutting down", body = Problem),
     )
 )]
 pub async fn run(
@@ -84,6 +85,13 @@ pub async fn run(
             ));
         }
         Err(TriggerError::Storage) => return Err(Problem::internal()),
+        Err(TriggerError::ShuttingDown) => {
+            return Err(Problem::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "shutting_down",
+                "Server is shutting down.",
+            ));
+        }
     }
     let row = db::tasks::find(&state.db, &name)
         .await

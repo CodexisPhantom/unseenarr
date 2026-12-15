@@ -15,6 +15,13 @@
 //!
 //! Registration recovers rows a killed process left at `running`: startup
 //! marks those runs `failed` before any new run starts.
+//!
+//! Shutdown (issue #374): one token from `AppState` is shared by every loop
+//! and run-now execution. Cancelling it wakes a sleeping loop, interrupts a
+//! run in flight and records that run as `failed` (`Interrupted by
+//! shutdown.`) instead of leaving its row at `running`. Both kinds of spawn
+//! are tracked in a `JoinSet`, and [`Scheduler::shutdown`] cancels the token
+//! and awaits the set (with a grace period) before the process exits.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -24,10 +31,12 @@ use std::time::Duration;
 
 use better_auth::seaorm::sea_orm::DbErr;
 use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::task::JoinSet;
 
 use crate::AppState;
 use crate::downloads::Poller;
 use crate::notifications::DELIVERY_INTERVAL_SECONDS;
+use crate::shutdown::ShutdownToken;
 
 /// Setting for the metadata refresh interval (`docs/10-configuration.md`).
 pub const METADATA_REFRESH_KEY: &str = "tasks.metadata_refresh_interval_hours";
@@ -48,6 +57,16 @@ pub const DEFAULT_RECYCLE_BIN_HOURS: u64 = 24;
 
 const DOWNLOAD_ACTIVE_SECONDS: u64 = 5;
 const DOWNLOAD_IDLE_SECONDS: u64 = 60;
+/// How long [`Scheduler::shutdown`] waits for loops and runs to finish
+/// recording their result after the token is cancelled, before aborting
+/// what is left. Cancellation interrupts a run immediately, so this is a
+/// bound on the final database writes, not on the work itself. The abort
+/// cleanup and the final sweep of `running` rows in
+/// [`Scheduler::shutdown_with_grace`] are bounded separately, by the same
+/// grace (the sweep by at least a second), so shutdown always returns.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+/// The `last_error` of a run interrupted by shutdown.
+const INTERRUPTED_BY_SHUTDOWN: &str = "Interrupted by shutdown.";
 /// Retention prunes run once a day. The window they prune by is a setting
 /// (`logs.retention_days`, `audit_log.retention_days`,
 /// `history.retention_days`); the interval itself is fixed so a prune
@@ -127,11 +146,23 @@ pub enum TriggerError {
     Unknown,
     Running,
     Storage,
+    /// Shutdown has begun, so no new run is started.
+    ShuttingDown,
 }
 
 pub struct Scheduler {
     state: AppState,
     tasks: Vec<Task>,
+    /// The shared shutdown token, cloned from the `AppState` this scheduler
+    /// was built with, so it is the same token the SSE streams observe.
+    shutdown: ShutdownToken,
+    /// Every loop and run-now execution spawned so far, so shutdown can
+    /// await them instead of dropping them with the runtime (issue #374).
+    handles: std::sync::Mutex<JoinSet<()>>,
+    /// Serializes concurrent `shutdown` calls: a second caller waits for
+    /// the first caller's drain instead of finding an empty set (the
+    /// first caller took it) and returning while work is still running.
+    drain_lock: Mutex<()>,
 }
 
 impl Scheduler {
@@ -505,7 +536,14 @@ impl Scheduler {
             let interval = task.interval.resolve(&state).await;
             db::tasks::upsert(&state.db, &task.name, interval).await?;
         }
-        Ok(Arc::new(Self { state, tasks }))
+        let shutdown = state.shutdown.clone();
+        Ok(Arc::new(Self {
+            state,
+            tasks,
+            shutdown,
+            handles: std::sync::Mutex::new(JoinSet::new()),
+            drain_lock: Mutex::new(()),
+        }))
     }
 
     /// The registered task names, in registration order.
@@ -515,19 +553,139 @@ impl Scheduler {
     }
 
     /// Starts one loop per task. Each loop runs once immediately, then sleeps.
+    /// The loops are tracked so [`Self::shutdown`] can await them.
     pub fn spawn(self: &Arc<Self>) {
+        let mut handles = self.lock_handles();
         for task in &self.tasks {
-            tokio::spawn(task_loop(self.clone(), task.clone()));
+            handles.spawn(task_loop(self.clone(), task.clone()));
         }
+    }
+
+    /// The token whose cancellation begins shutdown for this scheduler.
+    #[must_use]
+    pub fn shutdown_token(&self) -> ShutdownToken {
+        self.shutdown.clone()
+    }
+
+    /// Begins shutdown and waits for the loops and any run-now execution to
+    /// finish, up to [`SHUTDOWN_GRACE`].
+    pub async fn shutdown(&self) {
+        self.shutdown_with_grace(SHUTDOWN_GRACE).await;
+    }
+
+    /// Cancels the shared token, which wakes sleeping loops, ends SSE
+    /// streams and interrupts a run in flight (recorded as `failed`), then
+    /// awaits every tracked task. A task still alive after `grace` is
+    /// aborted (the wait for it to unwind is bounded by `grace` again).
+    /// Either way, any row still at `running` afterwards is marked
+    /// `failed`: an aborted run may have been dropped before it could
+    /// record its result, and a run that panicked or could not store its
+    /// result leaves the same row behind on the clean path. The sweep
+    /// itself is bounded (by `grace`, at least a second); if it times out
+    /// the row stays `running` until the sweep startup runs. Concurrent
+    /// calls are serialized, and a later call finds no tracked tasks.
+    pub async fn shutdown_with_grace(&self, grace: Duration) {
+        let _drain = self.drain_lock.lock().await;
+        self.shutdown.cancel();
+        let mut handles = std::mem::take(&mut *self.lock_handles());
+        let drained = tokio::time::timeout(grace, async {
+            while let Some(result) = handles.join_next().await {
+                if let Err(error) = result
+                    && !error.is_cancelled()
+                {
+                    tracing::warn!(%error, "scheduler task panicked during shutdown");
+                }
+            }
+        })
+        .await;
+        if drained.is_err() {
+            tracing::warn!(
+                grace_secs = grace.as_secs_f64(),
+                "scheduler tasks did not finish within the shutdown grace, aborting them"
+            );
+            handles.abort_all();
+            // A task blocked in synchronous work cannot observe the abort
+            // until it yields, so this wait is bounded too. Dropping
+            // `handles` afterwards aborts whatever is left (a JoinSet
+            // aborts its remaining tasks on drop).
+            let unwound = tokio::time::timeout(grace, async {
+                while handles.join_next().await.is_some() {}
+            })
+            .await;
+            if unwound.is_err() {
+                tracing::warn!(
+                    grace_secs = grace.as_secs_f64(),
+                    "scheduler tasks are still alive after abort; leaving them to the runtime"
+                );
+            }
+        }
+        // Runs on the clean path too: a tracked task that finished without
+        // recording its result (a panic outside the handler it spawned,
+        // or a failed `mark_finished` write) leaves its row at `running`.
+        // No tracked run can still be recording here, and no new run can
+        // start (the token is cancelled), so the sweep cannot fail a run
+        // that is legitimately in flight.
+        let sweep_bound = grace.max(Duration::from_secs(1));
+        match tokio::time::timeout(
+            sweep_bound,
+            db::tasks::recover_stale_running_with_message(&self.state.db, INTERRUPTED_BY_SHUTDOWN),
+        )
+        .await
+        {
+            Ok(Ok(0)) => {}
+            Ok(Ok(recovered)) => {
+                tracing::warn!(
+                    recovered,
+                    "marked scheduled task runs interrupted by shutdown as failed"
+                );
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "mark interrupted scheduled task runs failed");
+            }
+            Err(_) => {
+                tracing::warn!(
+                    grace_secs = sweep_bound.as_secs_f64(),
+                    "timed out marking interrupted scheduled task runs failed"
+                );
+            }
+        }
+    }
+
+    /// Drops the handles of tracked tasks that already finished.
+    /// `trigger` calls this after spawning: without it, every completed
+    /// run-now execution stays in the set until shutdown, so the set
+    /// grows without bound over the life of the process.
+    fn reap_completed(handles: &mut JoinSet<()>) {
+        while let Some(result) = handles.try_join_next() {
+            if let Err(error) = result
+                && !error.is_cancelled()
+            {
+                tracing::warn!(%error, "scheduler task panicked");
+            }
+        }
+    }
+
+    fn lock_handles(&self) -> std::sync::MutexGuard<'_, JoinSet<()>> {
+        // The guard is only held for the synchronous spawn/take, never
+        // across an await, so it cannot be poisoned by a panicking task.
+        self.handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Starts one run now without waiting for it. The task is marked running
     /// before this returns, so a status read straight after cannot show the
     /// previous result.
     pub async fn trigger(&self, name: &str) -> Result<(), TriggerError> {
+        // Unknown first: a name that was never a task is a 404 even while
+        // shutting down. The check under the handles lock below stays the
+        // authority on shutdown.
         let Some(task) = self.tasks.iter().find(|task| task.name == name) else {
             return Err(TriggerError::Unknown);
         };
+        if self.shutdown.is_cancelled() {
+            return Err(TriggerError::ShuttingDown);
+        }
         let Ok(guard) = task.lock.clone().try_lock_owned() else {
             return Err(TriggerError::Running);
         };
@@ -538,45 +696,138 @@ impl Scheduler {
         self.state.publish_task_status(&task.name, "running");
         let state = self.state.clone();
         let task = task.clone();
-        tokio::spawn(async move {
-            run_task(state, task, guard).await;
-        });
+        let shutdown = self.shutdown.clone();
+        // Check and spawn under the handles lock: `shutdown` cancels the
+        // token before taking that lock, so either this run lands in the
+        // set shutdown drains, or the check sees the cancellation and the
+        // run is never spawned untracked. A run already spawned records
+        // `failed` in `run_task` when shutdown interrupts it.
+        {
+            let mut handles = self.lock_handles();
+            if self.shutdown.is_cancelled() {
+                drop(handles);
+                if let Err(write_error) = db::tasks::mark_finished(
+                    &self.state.db,
+                    &task.name,
+                    "failed",
+                    Some(INTERRUPTED_BY_SHUTDOWN),
+                )
+                .await
+                {
+                    tracing::warn!(%write_error, task = %task.name, "store task result failed");
+                }
+                self.state.publish_task_status(&task.name, "failed");
+                return Err(TriggerError::ShuttingDown);
+            }
+            handles.spawn(async move {
+                run_task(state, task, guard, shutdown).await;
+            });
+            // Reap runs that already finished, so their handles do not
+            // accumulate until shutdown. Reaping can only remove a task
+            // whose `run_task` has already returned, i.e. after it
+            // recorded its result, so it cannot disturb this run either.
+            Self::reap_completed(&mut handles);
+        }
         Ok(())
     }
 }
 
 async fn task_loop(scheduler: Arc<Scheduler>, task: Task) {
     loop {
+        if scheduler.shutdown.is_cancelled() {
+            break;
+        }
         if let Ok(guard) = task.lock.clone().try_lock_owned() {
-            run_task(scheduler.state.clone(), task.clone(), guard).await;
+            run_task(
+                scheduler.state.clone(),
+                task.clone(),
+                guard,
+                scheduler.shutdown.clone(),
+            )
+            .await;
+        }
+        if scheduler.shutdown.is_cancelled() {
+            break;
         }
         let adaptive = task.next_interval.swap(0, Ordering::SeqCst);
         let interval = if adaptive > 0 {
             adaptive
         } else {
-            task.interval.resolve(&scheduler.state).await
+            // Resolving a setting reads the database; race it against
+            // shutdown so a slow read delays the wake by one query at
+            // most, not by the loop noticing afterwards.
+            tokio::select! {
+                biased;
+                _ = scheduler.shutdown.cancelled() => break,
+                resolved = task.interval.resolve(&scheduler.state) => resolved,
+            }
         };
+        if scheduler.shutdown.is_cancelled() {
+            break;
+        }
         if let Err(error) = db::tasks::set_interval(&scheduler.state.db, &task.name, interval).await
         {
             tracing::warn!(%error, task = %task.name, "store task interval failed");
         }
-        tokio::time::sleep(Duration::from_secs(interval.max(1))).await;
+        // Shutdown wakes the sleep instead of waiting out the interval.
+        tokio::select! {
+            biased;
+            _ = scheduler.shutdown.cancelled() => break,
+            _ = tokio::time::sleep(Duration::from_secs(interval.max(1))) => {}
+        }
     }
 }
 
-async fn run_task(state: AppState, task: Task, guard: OwnedMutexGuard<()>) {
+/// Aborts the wrapped task when the guard is dropped. `run_task` holds
+/// one for the handler it spawns: if `run_task` itself is aborted (the
+/// shutdown grace expired), dropping its `JoinHandle` would otherwise
+/// detach the handler and let it keep running past the drain. Dropping
+/// the guard after a normal finish aborts an already-finished task,
+/// which is a no-op.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn run_task(
+    state: AppState,
+    task: Task,
+    guard: OwnedMutexGuard<()>,
+    shutdown: ShutdownToken,
+) {
     let _guard = guard;
     if let Err(error) = db::tasks::mark_running(&state.db, &task.name, &db::now()).await {
         tracing::warn!(%error, task = %task.name, "mark task running failed");
     }
     state.publish_task_status(&task.name, "running");
 
-    let future = (task.handler)();
     let started = std::time::Instant::now();
-    let (status, error, next) = match tokio::spawn(future).await {
-        Ok(Ok(next)) => ("ok", None, next),
-        Ok(Err(message)) => ("failed", Some(message), None),
-        Err(join) => ("failed", Some(format!("task panicked: {join}")), None),
+    // Build the handler's future inside the spawned task, so a panic in
+    // constructing it is caught as a `JoinError` like a panic in the run
+    // itself, instead of ending the calling loop.
+    let handler = task.handler.clone();
+    let mut handle = tokio::spawn(async move { handler().await });
+    let _abort_on_drop = AbortOnDrop(handle.abort_handle());
+    // A handler has no cancellation point of its own, so shutdown aborts
+    // it and the run is recorded as failed below, before this returns.
+    // `biased` prefers a result that landed at the same moment.
+    let (status, error, next) = tokio::select! {
+        biased;
+        result = &mut handle => match result {
+            Ok(Ok(next)) => ("ok", None, next),
+            Ok(Err(message)) => ("failed", Some(message), None),
+            Err(join) => ("failed", Some(format!("task panicked: {join}")), None),
+        },
+        _ = shutdown.cancelled() => {
+            handle.abort();
+            // Wait for the aborted handler to be dropped, so no part of
+            // it is still running when the failure is recorded.
+            let _ = (&mut handle).await;
+            ("failed", Some(INTERRUPTED_BY_SHUTDOWN.to_owned()), None)
+        }
     };
     state
         .metrics
@@ -593,4 +844,41 @@ async fn run_task(state: AppState, task: Task, guard: OwnedMutexGuard<()>) {
         tracing::warn!(%write_error, task = %task.name, "store task result failed");
     }
     state.publish_task_status(&task.name, status);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+    #[tokio::test]
+    async fn abort_on_drop_aborts_the_wrapped_task() {
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = finished.clone();
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            flag.store(true, AtomicOrdering::SeqCst);
+        });
+        let guard = AbortOnDrop(handle.abort_handle());
+        drop(guard);
+        let joined = tokio::time::timeout(Duration::from_secs(5), handle).await;
+        let result = joined.expect("aborted task must unwind promptly");
+        assert!(result.is_err(), "expected a cancelled join, got {result:?}");
+        assert!(!finished.load(AtomicOrdering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn reap_completed_removes_only_finished_tasks() {
+        let mut handles: JoinSet<()> = JoinSet::new();
+        handles.spawn(async {});
+        handles.spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        // Let the finished task run to completion.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        Scheduler::reap_completed(&mut handles);
+        assert_eq!(handles.len(), 1, "only the still-running task remains");
+        handles.shutdown().await;
+        assert_eq!(handles.len(), 0);
+    }
 }

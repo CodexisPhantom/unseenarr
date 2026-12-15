@@ -483,6 +483,44 @@ impl Plan {
     }
 }
 
+/// Runs one post-import subtitle fetch without holding up the import loop,
+/// and stops it when shutdown begins (issue #374). The fetch is spawned by
+/// the download poll task, so without the token it would escape that
+/// task's drain: the poll records its run finished while the fetch goes
+/// on, and only the runtime drop stops it, mid-write. `fetch` receives a
+/// cloned state to build the future with. Subtitle writes go through a
+/// temporary file and a rename (`subtitles::write_subtitle`), so dropping
+/// the fetch here leaves at most an orphaned temporary file, never a
+/// truncated subtitle at its target path.
+fn spawn_fetch_after_import<Fut>(
+    state: &AppState,
+    kind: &'static str,
+    id: i32,
+    fetch: impl FnOnce(AppState) -> Fut,
+) -> tokio::task::JoinHandle<()>
+where
+    Fut: std::future::Future<Output = Result<crate::subtitles::Fetch, String>> + Send + 'static,
+{
+    let shutdown = state.shutdown.clone();
+    let fetch = fetch(state.clone());
+    tokio::spawn(async move {
+        let mut fetch = Box::pin(fetch);
+        // `biased`: a fetch that has not started yet must not run at all
+        // once shutdown has begun.
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => {
+                tracing::info!(kind, id, "subtitle fetch after import interrupted by shutdown");
+            }
+            result = &mut fetch => {
+                if let Err(error) = result {
+                    tracing::warn!(kind, id, %error, "subtitle fetch after import failed");
+                }
+            }
+        }
+    })
+}
+
 /// Imports an `Importing` download and records the outcome: `Imported` with its
 /// notifications, or `ImportFailed` with the error. The poll loop and the
 /// manual retry both end here, so a retry lands in the same state.
@@ -575,12 +613,9 @@ pub(crate) async fn attempt(
             );
             // The fetch lock may be held by the scheduled fetch, so it
             // must not hold up the import loop.
-            let state = state.clone();
             let movie_id = outcome.movie_id;
-            tokio::spawn(async move {
-                if let Err(error) = crate::subtitles::fetch_movie(&state, movie_id).await {
-                    tracing::warn!(movie = movie_id, %error, "subtitle fetch after import");
-                }
+            spawn_fetch_after_import(state, "movie", movie_id, move |state| async move {
+                crate::subtitles::fetch_movie(&state, movie_id).await
             });
             true
         }
@@ -688,12 +723,9 @@ async fn attempt_tv(
             );
             // As for a movie import, fetch the wanted episode subtitles
             // without holding up the import loop.
-            let state = state.clone();
             let show_id = outcome.show_id;
-            tokio::spawn(async move {
-                if let Err(error) = crate::subtitles::fetch_show(&state, show_id).await {
-                    tracing::warn!(show = show_id, %error, "subtitle fetch after show import");
-                }
+            spawn_fetch_after_import(state, "show", show_id, move |state| async move {
+                crate::subtitles::fetch_show(&state, show_id).await
             });
             true
         }
@@ -3183,5 +3215,46 @@ mod tests {
         let dir = library.path().join("The Matrix (1999)");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
         assert!(files.iter().all(|file| file.movie_profile_id.is_some()));
+    }
+
+    #[tokio::test]
+    async fn a_fetch_after_import_stops_when_shutdown_begins() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let (db, _dir) = temp_db().await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = finished.clone();
+        let handle = spawn_fetch_after_import(&state, "movie", 1, move |_state| async move {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            flag.store(true, Ordering::SeqCst);
+            Err("fetch finished".to_owned())
+        });
+        state.shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("fetch task must stop promptly on shutdown")
+            .unwrap();
+        assert!(!finished.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_fetch_after_import_never_starts_once_shutdown_has_begun() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (db, _dir) = temp_db().await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        state.shutdown.cancel();
+        let started = Arc::new(AtomicBool::new(false));
+        let flag = started.clone();
+        let handle = spawn_fetch_after_import(&state, "show", 1, move |_state| async move {
+            flag.store(true, Ordering::SeqCst);
+            Err("fetch finished".to_owned())
+        });
+        handle.await.unwrap();
+        assert!(!started.load(Ordering::SeqCst));
     }
 }

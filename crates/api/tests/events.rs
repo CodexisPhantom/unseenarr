@@ -794,3 +794,54 @@ async fn an_expired_session_row_stops_events_on_an_open_stream() {
         "expired session row must still exist"
     );
 }
+
+#[tokio::test]
+async fn shutdown_ends_an_open_sse_stream() {
+    let app = App::new().await;
+    let mut stream = app.subscribe(Auth::Cookie(&app.owner_cookie)).await;
+
+    app.state.publish_movie_changed(1);
+    assert_eq!(
+        stream.expect_event().await,
+        ("movie.updated".into(), json!({ "id": 1 }))
+    );
+
+    // Graceful shutdown cancels the shared token (issue #374): the stream
+    // ends instead of holding the HTTP server's shutdown open.
+    app.state.shutdown.cancel();
+    let ended = timeout(EVENT_TIMEOUT, stream.next_frame())
+        .await
+        .expect("timed out waiting for SSE stream to end on shutdown");
+    assert!(ended.is_none(), "expected the SSE stream to end");
+}
+
+#[tokio::test]
+async fn a_lagging_client_skips_missed_events_and_continues_with_new_ones() {
+    let app = App::new().await;
+    let mut stream = app.subscribe(Auth::Cookie(&app.owner_cookie)).await;
+
+    // Publish more events than the 256-event bus holds without reading,
+    // so this client lags and the missed ones are dropped.
+    for id in 0..300 {
+        app.state.publish_movie_changed(id);
+    }
+    let (name, data) = stream.expect_event().await;
+    assert_eq!(name, "movie.updated");
+    let first = data["id"].as_i64().expect("event id");
+    assert!(
+        (44..300).contains(&first),
+        "lagging client resumed at {first}, expected a retained event"
+    );
+
+    // It then continues with new events, after the retained backlog.
+    app.state.publish_movie_changed(9999);
+    let mut reached = false;
+    for _ in 0..400 {
+        let (_, data) = stream.expect_event().await;
+        if data["id"] == 9999 {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "lagging client never received new events");
+}

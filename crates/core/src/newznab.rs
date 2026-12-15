@@ -10,11 +10,10 @@ use std::fmt;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use reqwest::header::RETRY_AFTER;
 use reqwest::{Method, StatusCode};
 use roxmltree::{Document, Node};
 
-use crate::http::{OutboundClient, UrlError};
+use crate::http::{OutboundClient, RequestPacer, UrlError};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum NewznabError {
@@ -24,10 +23,24 @@ pub enum NewznabError {
     /// or HTTP 401 and 403).
     ApiKey,
     /// The indexer answered with an `<error>` element.
-    Indexer { code: u32, description: String },
+    Indexer {
+        code: u32,
+        description: String,
+        retry_after: Option<Duration>,
+    },
     /// HTTP 429, or Newznab error 429 / 500 / 501 (request or download limit).
     /// The caller backs off for `retry_after`, when the indexer said how long.
     RateLimited { retry_after: Option<Duration> },
+    /// A non-success HTTP response without a more specific protocol error.
+    HttpStatus {
+        status: u16,
+        description: String,
+        retry_after: Option<Duration>,
+    },
+    /// The indexer's advertised capabilities cannot serve this request
+    /// (no search mode for it, or a missing required query field). This is
+    /// a configuration gap, not a failure of the indexer.
+    Unsupported(String),
     /// No answer, or an answer that is not Newznab.
     Unavailable(String),
 }
@@ -37,9 +50,9 @@ impl fmt::Display for NewznabError {
         match self {
             Self::Url(error) => write!(f, "{error}"),
             Self::ApiKey => f.write_str("the indexer refused the API key"),
-            Self::Indexer { code, description } => {
-                write!(f, "the indexer answered error {code}: {description}")
-            }
+            Self::Indexer {
+                code, description, ..
+            } => write!(f, "the indexer answered error {code}: {description}"),
             Self::RateLimited {
                 retry_after: Some(wait),
             } => write!(
@@ -48,6 +61,12 @@ impl fmt::Display for NewznabError {
                 wait.as_secs()
             ),
             Self::RateLimited { retry_after: None } => f.write_str("the indexer is rate limiting"),
+            Self::HttpStatus {
+                status,
+                description,
+                ..
+            } => write!(f, "the indexer answered HTTP {status}: {description}"),
+            Self::Unsupported(reason) => f.write_str(reason),
             Self::Unavailable(reason) => write!(f, "the indexer is not available: {reason}"),
         }
     }
@@ -156,6 +175,8 @@ pub struct NewznabClient {
     http: OutboundClient,
     base_url: String,
     api_key: String,
+    min_delay: Duration,
+    pacer: RequestPacer,
 }
 
 // No derive: the key must not reach a log line.
@@ -203,6 +224,7 @@ fn error_element(root: Node, retry_after: Option<Duration>) -> Option<NewznabErr
         _ => NewznabError::Indexer {
             code,
             description: root.attribute("description").unwrap_or_default().to_owned(),
+            retry_after,
         },
     })
 }
@@ -476,7 +498,7 @@ pub fn movie_params(caps: &Caps, query: &MovieQuery) -> Result<Params, NewznabEr
     if params.is_empty() {
         let supports_text = caps.search.as_ref().is_some_and(|mode| mode.supports("q"));
         if !supports_text || title.is_empty() {
-            return Err(NewznabError::Unavailable(
+            return Err(NewznabError::Unsupported(
                 "the indexer cannot search for this movie".to_owned(),
             ));
         }
@@ -496,13 +518,13 @@ pub fn movie_params(caps: &Caps, query: &MovieQuery) -> Result<Params, NewznabEr
 pub fn text_params(caps: &Caps, query: &str, category_ids: &[i32]) -> Result<Params, NewznabError> {
     let text = query.trim();
     if text.is_empty() {
-        return Err(NewznabError::Unavailable(
+        return Err(NewznabError::Unsupported(
             "the search text must not be empty".to_owned(),
         ));
     }
     let supports_text = caps.search.as_ref().is_some_and(|mode| mode.supports("q"));
     if !supports_text {
-        return Err(NewznabError::Unavailable(
+        return Err(NewznabError::Unsupported(
             "the indexer does not support text search".to_owned(),
         ));
     }
@@ -522,7 +544,7 @@ pub fn rss_params(caps: &Caps, category_ids: &[i32]) -> Result<Params, NewznabEr
         (Some(_), _) => "movie",
         (None, Some(_)) => "search",
         (None, None) => {
-            return Err(NewznabError::Unavailable(
+            return Err(NewznabError::Unsupported(
                 "the indexer advertises no search".to_owned(),
             ));
         }
@@ -540,7 +562,18 @@ impl NewznabClient {
             http,
             base_url: base_url.to_owned(),
             api_key: api_key.to_owned(),
+            min_delay: Duration::ZERO,
+            pacer: RequestPacer::default(),
         }
+    }
+
+    /// Sets the minimum delay between requests made through this client.
+    /// `pacer` shares the last request time with the other clients for the
+    /// same indexer (issue #336), so caps, search and RSS calls are spaced.
+    pub fn with_min_delay(mut self, delay: Duration, pacer: RequestPacer) -> Self {
+        self.min_delay = delay;
+        self.pacer = pacer;
+        self
     }
 
     /// Replaces the configured key wherever the indexer echoed it back. The key
@@ -552,9 +585,23 @@ impl NewznabClient {
         }
         let redact = |text: String| text.replace(self.api_key.as_str(), "[redacted]");
         match error {
-            NewznabError::Indexer { code, description } => NewznabError::Indexer {
+            NewznabError::Indexer {
+                code,
+                description,
+                retry_after,
+            } => NewznabError::Indexer {
                 code,
                 description: redact(description),
+                retry_after,
+            },
+            NewznabError::HttpStatus {
+                status,
+                description,
+                retry_after,
+            } => NewznabError::HttpStatus {
+                status,
+                description: redact(description),
+                retry_after,
             },
             NewznabError::Unavailable(reason) => NewznabError::Unavailable(redact(reason)),
             other => other,
@@ -562,21 +609,18 @@ impl NewznabClient {
     }
 
     async fn get(&self, params: &[(&'static str, String)]) -> Result<String, NewznabError> {
-        let response = self
+        let request = self
             .http
             .request(Method::GET, &self.base_url)?
             .query(&[("apikey", self.api_key.as_str())])
-            .query(params)
+            .query(params);
+        self.pacer.wait(self.min_delay).await;
+        let response = request
             .send()
             .await
             .map_err(|error| self.scrub_key(unavailable(error)))?;
         let status = response.status();
-        let retry_after = response
-            .headers()
-            .get(RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.trim().parse().ok())
-            .map(Duration::from_secs);
+        let retry_after = crate::http::retry_after(response.headers());
         let body = response
             .text()
             .await
@@ -585,16 +629,24 @@ impl NewznabClient {
         if let Ok(document) = Document::parse(&body)
             && let Some(error) = error_element(document.root_element(), retry_after)
         {
+            if status.is_server_error() && !matches!(&error, NewznabError::RateLimited { .. }) {
+                return Err(self.scrub_key(NewznabError::HttpStatus {
+                    status: status.as_u16(),
+                    description: error.to_string(),
+                    retry_after,
+                }));
+            }
             return Err(self.scrub_key(error));
         }
         match status {
             StatusCode::TOO_MANY_REQUESTS => Err(NewznabError::RateLimited { retry_after }),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(NewznabError::ApiKey),
             status if status.is_success() => Ok(body),
-            status => Err(self.scrub_key(NewznabError::Unavailable(format!(
-                "answered HTTP {status}: {}",
-                snippet(&body)
-            )))),
+            status => Err(self.scrub_key(NewznabError::HttpStatus {
+                status: status.as_u16(),
+                description: snippet(&body),
+                retry_after,
+            })),
         }
     }
 

@@ -679,6 +679,7 @@ async fn a_prowlarr_run_imports_indexers_and_a_second_run_creates_nothing() {
             categories: json!([2000]),
             priority: 25,
             use_proxy: false,
+            minimum_delay_seconds: 0,
             enabled: true,
             tags: vec![],
         },

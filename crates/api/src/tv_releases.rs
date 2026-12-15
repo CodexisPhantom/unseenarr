@@ -35,6 +35,9 @@ use crate::AppState;
 use crate::access::{Require, SearchRun, ensure_root_folder_access};
 use crate::auth::hex;
 use crate::error::Problem;
+use crate::indexer_backoff::{
+    IndexerFailure, pace, record_failure, record_success, skipped_message,
+};
 use crate::proxy::indexer_client;
 use crate::releases::{
     IndexerSearchError, ReleaseRejection, ReleaseScore, scored_formats_for_profile,
@@ -369,7 +372,7 @@ struct IndexerOutcome {
     indexer_name: String,
     indexer_priority: i32,
     indexer_tags: Vec<i32>,
-    result: Result<Vec<unseenarr_core::torznab::Release>, String>,
+    result: Result<Vec<unseenarr_core::torznab::Release>, IndexerFailure>,
 }
 
 /// Queries all enabled Torznab indexers for one episode or season, scores
@@ -439,17 +442,24 @@ pub(crate) async fn search_tv(
 
     let mut ordered_errors: Vec<(usize, IndexerSearchError)> = Vec::new();
     let mut join_set: JoinSet<IndexerOutcome> = JoinSet::new();
+    let backoff_now = Utc::now();
     for (order, indexer) in enabled_indexers.into_iter().enumerate() {
         let model = indexer.model;
         if model.kind != "torznab" {
             ordered_errors.push((
                 order,
-                IndexerSearchError {
-                    indexer_id: model.id,
-                    indexer_name: model.name,
-                    message: "TV search needs a Torznab indexer".to_owned(),
-                },
+                IndexerSearchError::plain(
+                    model.id,
+                    model.name,
+                    "TV search needs a Torznab indexer".to_owned(),
+                ),
             ));
+            continue;
+        }
+        // A backed-off indexer is not hit at all (issue #336); the skip
+        // itself is not a failure and does not extend the back-off.
+        if let Some(message) = skipped_message(&model, backoff_now) {
+            ordered_errors.push((order, IndexerSearchError::backed_off(&model, message)));
             continue;
         }
         let api_key = match decrypt(&state.secrets, &model.api_key) {
@@ -457,11 +467,11 @@ pub(crate) async fn search_tv(
             Err(_) => {
                 ordered_errors.push((
                     order,
-                    IndexerSearchError {
-                        indexer_id: model.id,
-                        indexer_name: model.name,
-                        message: "The stored API key cannot be read; enter it again".to_owned(),
-                    },
+                    IndexerSearchError::plain(
+                        model.id,
+                        model.name,
+                        "The stored API key cannot be read; enter it again".to_owned(),
+                    ),
                 ));
                 continue;
             }
@@ -478,11 +488,11 @@ pub(crate) async fn search_tv(
             Err(_) => {
                 ordered_errors.push((
                     order,
-                    IndexerSearchError {
-                        indexer_id: model.id,
-                        indexer_name: model.name,
-                        message: "The stored categories could not be read".to_owned(),
-                    },
+                    IndexerSearchError::plain(
+                        model.id,
+                        model.name,
+                        "The stored categories could not be read".to_owned(),
+                    ),
                 ));
                 continue;
             }
@@ -497,14 +507,14 @@ pub(crate) async fn search_tv(
             Err(problem) => {
                 ordered_errors.push((
                     order,
-                    IndexerSearchError {
-                        indexer_id: model.id,
-                        indexer_name: model.name,
-                        message: problem
+                    IndexerSearchError::plain(
+                        model.id,
+                        model.name,
+                        problem
                             .detail
                             .clone()
                             .unwrap_or_else(|| problem.title.clone()),
-                    },
+                    ),
                 ));
                 continue;
             }
@@ -513,6 +523,7 @@ pub(crate) async fn search_tv(
         let indexer_name = model.name.clone();
         let indexer_url = model.url.clone();
         let indexer_priority = model.priority;
+        let (min_delay, pacer) = pace(&state, indexer_id, model.minimum_delay_seconds);
         let indexer_tags = indexer.tags.clone();
         let query = TvQuery {
             tvdb_id: show.tvdb_id,
@@ -524,13 +535,14 @@ pub(crate) async fn search_tv(
             categories,
         };
         join_set.spawn(async move {
-            let client = TorznabClient::new(http, &indexer_url, api_key.expose());
+            let client = TorznabClient::new(http, &indexer_url, api_key.expose())
+                .with_min_delay(min_delay, pacer);
             let result = async {
                 let caps = client.caps().await?;
                 client.search_tv(&caps, &query).await
             }
             .await
-            .map_err(|error| error.to_string());
+            .map_err(|error| IndexerFailure::from_torznab(&error));
             IndexerOutcome {
                 order,
                 indexer_id,
@@ -547,6 +559,7 @@ pub(crate) async fn search_tv(
         match joined {
             Ok(outcome) => match outcome.result {
                 Ok(found) => {
+                    record_success(&state, outcome.indexer_id).await;
                     let batch = found
                         .into_iter()
                         .map(|release| Fetched {
@@ -559,21 +572,24 @@ pub(crate) async fn search_tv(
                         .collect();
                     fetched_batches.push((outcome.order, batch));
                 }
-                Err(message) => {
+                Err(failure) => {
                     tracing::warn!(
                         indexer_id = outcome.indexer_id,
                         indexer = %outcome.indexer_name,
-                        error = %message,
+                        error = %failure.message,
                         "indexer TV search failed"
                     );
-                    ordered_errors.push((
-                        outcome.order,
-                        IndexerSearchError {
-                            indexer_id: outcome.indexer_id,
-                            indexer_name: outcome.indexer_name,
-                            message,
-                        },
-                    ));
+                    let recorded = record_failure(&state, outcome.indexer_id, &failure).await;
+                    let mut error = IndexerSearchError::plain(
+                        outcome.indexer_id,
+                        outcome.indexer_name,
+                        failure.message,
+                    );
+                    if let Some((failures, until)) = recorded {
+                        error.consecutive_failures = Some(failures);
+                        error.backoff_until = until;
+                    }
+                    ordered_errors.push((outcome.order, error));
                 }
             },
             Err(error) => {

@@ -213,6 +213,7 @@ impl App {
                 categories: json!([]),
                 priority: 25,
                 use_proxy: false,
+                minimum_delay_seconds: 0,
                 enabled: true,
                 tags: Vec::new(),
             },
