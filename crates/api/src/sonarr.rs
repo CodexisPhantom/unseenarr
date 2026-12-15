@@ -28,7 +28,7 @@ use unseenarr_core::profile::Item;
 use unseenarr_core::root_folder;
 
 use crate::AppState;
-use crate::access::{LibraryEdit, LibraryRead, ProfilesRead, SettingsRead};
+use crate::access::{Caller, LibraryEdit, LibraryRead, ProfilesRead, SettingsRead};
 use crate::audit::{Actor, ClientIp, Event, record};
 use crate::compat::{CompatError, CompatJson, CompatRouter, RequireApiKey};
 
@@ -123,6 +123,12 @@ pub fn routes() -> CompatRouter {
             Method::GET,
             "/episode",
             crate::sonarr_episodes::list_episodes,
+        )
+        .require(
+            Permission::LibraryRead,
+            Method::GET,
+            "/episode/{id}",
+            crate::sonarr_episodes::get_episode,
         )
         .require(
             Permission::LibraryEdit,
@@ -220,10 +226,15 @@ async fn list_quality_profiles(
     let models = db::profiles::list_for_kind(&state.db, db::profiles::SHOW)
         .await
         .map_err(|err| failed("quality_profiles", err))?;
+    let ids: Vec<i32> = models.iter().map(|model| model.id).collect();
+    let mut scores = db::profiles::format_scores_for_profiles(&state.db, &ids)
+        .await
+        .map_err(|err| failed("quality_profile_formats", err))?;
     let mut out = Vec::with_capacity(models.len());
     for model in models {
         let items: Vec<Item> = serde_json::from_value(model.items)
             .map_err(|err| failed("quality_profile_items", err))?;
+        let format_scores = scores.remove(&model.id).unwrap_or_default();
         let view = ProfileView {
             id: model.id,
             name: model.name,
@@ -233,6 +244,14 @@ async fn list_quality_profiles(
             min_format_score: model.min_format_score,
             cutoff_format_score: model.cutoff_format_score,
             min_upgrade_format_score: model.min_upgrade_format_score,
+            format_scores: format_scores
+                .into_iter()
+                .map(|entry| map::ProfileFormatScoreView {
+                    custom_format_id: entry.custom_format_id,
+                    name: entry.name,
+                    score: entry.score,
+                })
+                .collect(),
         };
         out.push(map::quality_profile(&view));
     }
@@ -274,11 +293,13 @@ fn list_subdir_names(path: &Path) -> std::io::Result<Vec<String>> {
         .collect())
 }
 
-/// `GET /sonarr/api/v3/rootfolder` (`settings:read`).
-async fn list_root_folders(
-    caller: RequireApiKey<SettingsRead>,
-    State(state): State<AppState>,
-) -> Result<Json<Vec<RootFolderResource>>, CompatError> {
+/// Root folders in the caller's `settings:read` scope, described on disk off
+/// the async runtime. On the Sonarr mount the mapped folders are the show
+/// folders of each root folder.
+pub(crate) async fn load_show_root_folders(
+    state: &AppState,
+    caller: &Caller,
+) -> Result<Vec<RootFolderResource>, CompatError> {
     let models = db::root_folders::list(&state.db)
         .await
         .map_err(|err| failed("root_folders", err))?;
@@ -287,20 +308,27 @@ async fn list_root_folders(
         if !caller.allows_in_library(Permission::SettingsRead, model.library_id) {
             continue;
         }
-        let known = db::root_folders::movie_folder_names(&state.db, model.id)
+        let known = db::root_folders::show_folder_names(&state.db, model.id)
             .await
             .map_err(|err| failed("root_folder_known_names", err))?;
         folders.push((model.id, model.path, known));
     }
-    let described = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         folders
             .into_iter()
             .map(|(id, path, known)| describe_root_folder(id, path, &known))
             .collect()
     })
     .await
-    .map_err(|err| failed("root_folders_blocking", err))?;
-    Ok(Json(described))
+    .map_err(|err| failed("root_folders_blocking", err))
+}
+
+/// `GET /sonarr/api/v3/rootfolder` (`settings:read`).
+async fn list_root_folders(
+    caller: RequireApiKey<SettingsRead>,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<RootFolderResource>>, CompatError> {
+    Ok(Json(load_show_root_folders(&state, &caller).await?))
 }
 
 /// `GET /sonarr/api/v3/languageprofile` (`profiles:read`).

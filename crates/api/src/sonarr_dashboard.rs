@@ -88,25 +88,7 @@ async fn described_folders(
     state: &AppState,
     caller: &ApiKeyCaller,
 ) -> Result<Vec<arr_compat::sonarr::dto::RootFolderResource>, CompatError> {
-    let models = db::root_folders::list(&state.db).await.map_err(failed)?;
-    let mut folders = Vec::with_capacity(models.len());
-    for model in models {
-        if !caller.allows_in_library(Permission::SettingsRead, model.library_id) {
-            continue;
-        }
-        let known = db::root_folders::movie_folder_names(&state.db, model.id)
-            .await
-            .map_err(failed)?;
-        folders.push((model.id, model.path, known));
-    }
-    tokio::task::spawn_blocking(move || {
-        folders
-            .into_iter()
-            .map(|(id, path, known)| crate::sonarr::describe_root_folder(id, path, &known))
-            .collect()
-    })
-    .await
-    .map_err(failed)
+    crate::sonarr::load_show_root_folders(state, caller).await
 }
 
 /// `GET /sonarr/api/v3/health` (`settings:read`): the checks that are not
@@ -277,6 +259,7 @@ async fn episode_resources(
     } else {
         (Vec::new(), Vec::new())
     };
+    let file_details = crate::sonarr_episodes::load_file_details(state, &files, &links).await?;
     let files: HashMap<i32, db::entities::episode_files::Model> =
         files.into_iter().map(|file| (file.id, file)).collect();
     let file_of_episode: HashMap<i32, i32> = links
@@ -300,7 +283,7 @@ async fn episode_resources(
                 .map_or("", String::as_str),
             show,
         );
-        let view = episode_view(episode, &files, &file_of_episode);
+        let view = episode_view(episode, &files, &file_of_episode, &file_details);
         let mut resource = map::episode_resource(&view, &path);
         if !include_episode_file {
             resource.episode_file = None;
@@ -577,6 +560,8 @@ async fn history(
                 db::shows::file_links_of(&state.db, &show_ids),
             )
             .map_err(failed)?;
+            let file_details =
+                crate::sonarr_episodes::load_file_details(&state, &files, &links).await?;
             let files: HashMap<i32, db::entities::episode_files::Model> =
                 files.into_iter().map(|file| (file.id, file)).collect();
             let file_of_episode: HashMap<i32, i32> = links
@@ -589,7 +574,12 @@ async fn history(
                 .collect();
             for view in &mut page_views {
                 if let Some(episode) = by_id.get(&view.episode_id) {
-                    view.episode = Some(episode_view(episode, &files, &file_of_episode));
+                    view.episode = Some(episode_view(
+                        episode,
+                        &files,
+                        &file_of_episode,
+                        &file_details,
+                    ));
                 }
             }
         }
@@ -705,6 +695,7 @@ async fn load_queue_views(
         .into_iter()
         .map(|episode| (episode.id, episode))
         .collect();
+    let file_details = crate::sonarr_episodes::load_file_details(state, &files, &links).await?;
     let files: HashMap<i32, db::entities::episode_files::Model> =
         files.into_iter().map(|file| (file.id, file)).collect();
     let file_of_episode: HashMap<i32, i32> = links
@@ -735,7 +726,8 @@ async fn load_queue_views(
         views.push(QueueView {
             id: item.id,
             series: item.show_id.and_then(|id| series_by_id.get(&id).cloned()),
-            episode: first_episode.map(|episode| episode_view(episode, &files, &file_of_episode)),
+            episode: first_episode
+                .map(|episode| episode_view(episode, &files, &file_of_episode, &file_details)),
             season_number: first_episode.map(|episode| episode.season_number),
             quality_id: item.quality_id,
             languages: Vec::new(),

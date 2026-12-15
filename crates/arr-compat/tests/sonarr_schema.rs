@@ -398,6 +398,8 @@ fn episode_view() -> EpisodeView {
             scene_name: Some("The.Expanse.S01E01.1080p.BluRay.REMUX-GRP".to_owned()),
             languages: vec!["en".to_owned(), "fr".to_owned()],
             release_type: ReleaseType::SingleEpisode,
+            custom_formats: Vec::new(),
+            custom_format_score: 0,
             media_info: Some(MediaInfoResource {
                 id: 1,
                 audio_bitrate: 640_000,
@@ -550,6 +552,7 @@ fn quality_and_language_profiles_have_every_field() {
         min_format_score: 0,
         cutoff_format_score: 10,
         min_upgrade_format_score: 1,
+        format_scores: Vec::new(),
     });
     assert_valid("QualityProfileResource", &profile);
     profile.format_items = vec![ProfileFormatItemResource {
@@ -871,6 +874,7 @@ fn sample_for(schema: &str) -> Value {
                 min_format_score: 0,
                 cutoff_format_score: 10,
                 min_upgrade_format_score: 1,
+                format_scores: Vec::new(),
             });
             profile.format_items = vec![ProfileFormatItemResource {
                 id: 1,

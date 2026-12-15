@@ -493,19 +493,24 @@ pub struct CustomFormatResource {
     pub specifications: Vec<CustomFormatSpecificationSchema>,
 }
 
-/// Unseenarr has no custom formats in the compat API until M11, so this is
-/// always an empty list; the shape is only here so the type is complete.
+/// One condition specification inside a [`CustomFormatResource`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CustomFormatSpecificationSchema {
     pub id: i32,
+    #[serde(deserialize_with = "null_as_default")]
     pub name: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub implementation: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub implementation_name: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub info_link: String,
     pub negate: bool,
     pub required: bool,
-    pub fields: Vec<serde_json::Value>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub fields: Vec<Field>,
+    #[serde(deserialize_with = "null_as_default")]
     pub presets: Vec<CustomFormatSpecificationSchema>,
 }
 
