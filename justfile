@@ -31,8 +31,8 @@ test:
 
 # Run the Rust tests with cargo-llvm-cov and nextest; fail below the minimums in docs/12-testing.md
 coverage:
-    cargo llvm-cov nextest --profile ci --workspace --ignore-filename-regex "(auth_schema|main)\.rs$" --fail-under-lines 80
-    cargo llvm-cov nextest --profile ci --package core --fail-under-lines 90
+    cargo llvm-cov nextest --locked --profile ci --workspace --ignore-filename-regex "(auth_schema|main)\.rs$" --fail-under-lines 80
+    cargo llvm-cov nextest --locked --profile ci --package core --fail-under-lines 90
 
 # Build the frontend into web/build
 web-build:
@@ -48,5 +48,5 @@ gen-auth:
 
 # Regenerate openapi.json and the TypeScript types in web/src/lib/api
 gen:
-    cargo run -q -p api -- openapi openapi.json
+    cargo run -q --locked -p api -- openapi openapi.json
     bun run --cwd web gen
