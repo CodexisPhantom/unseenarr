@@ -380,6 +380,7 @@ async fn tmdb_show(server: &MockServer) {
 struct Lib {
     app: App,
     root: i64,
+    root_path: String,
     kids_root: i64,
     default_lib: i64,
     kids_lib: i64,
@@ -450,6 +451,7 @@ async fn library(server: &MockServer) -> Lib {
     };
     Lib {
         root: root["id"].as_i64().unwrap(),
+        root_path: root["path"].as_str().unwrap().to_owned(),
         kids_root: kids_root["id"].as_i64().unwrap(),
         default_lib: i64::from(default_lib),
         kids_lib,
@@ -1112,6 +1114,57 @@ async fn the_requester_lookup_needs_no_library_add() {
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
     assert_eq!(reply["errors"][0]["field"], "targetKind");
+}
+
+#[tokio::test]
+async fn request_options_need_only_requests_create_and_stay_in_the_callers_libraries() {
+    let server = MockServer::start().await;
+    let lib = library(&server).await;
+    let (_, scoped) = lib
+        .app
+        .scoped_member(
+            "kidfan@example.com",
+            &["requests:create"],
+            json!([lib.default_lib]),
+        )
+        .await;
+    let (_, reader) = lib.app.member("read@example.com", &["library:read"]).await;
+
+    let (status, reply) = lib
+        .app
+        .as_user(&scoped, Method::GET, &format!("{REQUESTS}/options"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let folders = reply["rootFolders"].as_array().unwrap();
+    assert_eq!(folders.len(), 1, "{reply}");
+    assert_eq!(folders[0]["id"].as_i64(), Some(lib.root));
+    assert_eq!(folders[0]["libraryId"].as_i64(), Some(lib.default_lib));
+    assert_eq!(folders[0]["mediaKind"], "movie");
+    assert_eq!(folders[0]["accessible"], true);
+    assert_eq!(folders[0]["path"], lib.root_path.as_str());
+    assert!(!folders.iter().any(|folder| folder["id"] == lib.kids_root));
+
+    let profiles = reply["qualityProfiles"].as_array().unwrap();
+    assert!(
+        profiles
+            .iter()
+            .any(|profile| profile["id"].as_i64() == Some(lib.uhd)
+                && profile["mediaKind"] == "movie"),
+        "{reply}"
+    );
+    assert!(
+        profiles
+            .iter()
+            .any(|profile| profile["id"].as_i64() == Some(lib.show_any)
+                && profile["mediaKind"] == "show"),
+        "{reply}"
+    );
+
+    let (status, _) = lib
+        .app
+        .as_user(&reader, Method::GET, &format!("{REQUESTS}/options"), None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
