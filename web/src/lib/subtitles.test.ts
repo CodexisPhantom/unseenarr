@@ -53,7 +53,8 @@ const settings: SubtitleSettings = {
 	excludeMachineTranslated: true,
 	hasApiKey: true,
 	apiKeyMustBeReentered: false,
-	hasCredentials: true
+	hasCredentials: true,
+	overridden: []
 };
 
 describe('labels', () => {
@@ -221,8 +222,49 @@ describe('settings changes', () => {
 		});
 	});
 
+	it('never sends a field the environment sets', () => {
+		const overridden: SubtitleSettings = {
+			...settings,
+			overridden: [
+				'defaultProfileId',
+				'minimumScore',
+				'excludeMachineTranslated',
+				'apiKey',
+				'username',
+				'password'
+			]
+		};
+		const draft = {
+			...settingsDraftOf(settings),
+			defaultProfileId: null,
+			minimumScore: 80,
+			excludeMachineTranslated: false,
+			apiKey: 'new-key',
+			username: 'new-user',
+			password: 'new-pass'
+		};
+		expect(settingsChanges(draft, overridden)).toEqual({});
+		expect(
+			settingsChanges(draft, { ...settings, overridden: ['minimumScore', 'password'] })
+		).toEqual({
+			defaultProfileId: null,
+			excludeMachineTranslated: false,
+			apiKey: 'new-key',
+			username: 'new-user'
+		});
+	});
+
 	it('clears both stored credentials, even a lone username or password', () => {
-		expect(credentialsRemovalPatch()).toEqual({ username: '', password: '' });
+		expect(credentialsRemovalPatch(settings)).toEqual({ username: '', password: '' });
+	});
+
+	it('leaves an overridden credential out of the removal patch', () => {
+		expect(credentialsRemovalPatch({ ...settings, overridden: ['username'] })).toEqual({
+			password: ''
+		});
+		expect(
+			credentialsRemovalPatch({ ...settings, overridden: ['username', 'password'] })
+		).toEqual({});
 	});
 
 	it('flags a minimum score outside 0 to 100', () => {

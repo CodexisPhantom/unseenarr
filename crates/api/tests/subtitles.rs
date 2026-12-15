@@ -586,6 +586,311 @@ async fn the_default_profile_setting_must_name_a_profile() {
 }
 
 #[tokio::test]
+async fn environment_overrides_win_and_refuse_changes_to_subtitle_settings() {
+    let server = MockServer::start().await;
+    let mut app = App::new(&server).await;
+    let (_, first) = app
+        .owner(
+            Method::POST,
+            "/api/v1/language-profiles",
+            Some(profile("English")),
+        )
+        .await;
+    let stored_id = first["id"].as_i64().unwrap();
+    let (_, second) = app
+        .owner(
+            Method::POST,
+            "/api/v1/language-profiles",
+            Some(profile("French")),
+        )
+        .await;
+    let env_id = second["id"].as_i64().unwrap();
+
+    // The stored values the environment will win over.
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/subtitles",
+            Some(json!({ "defaultProfileId": stored_id, "minimumScore": 70 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["overridden"], json!([]));
+
+    app.state.settings_overrides = db::settings::Overrides::from_vars([
+        (
+            "UNSEENARR_SETTING_SUBTITLES_DEFAULT_PROFILE_ID".to_owned(),
+            env_id.to_string(),
+        ),
+        (
+            "UNSEENARR_SETTING_SUBTITLES_MINIMUM_SCORE".to_owned(),
+            "80".to_owned(),
+        ),
+        (
+            "UNSEENARR_SETTING_SUBTITLES_EXCLUDE_MACHINE_TRANSLATED".to_owned(),
+            "false".to_owned(),
+        ),
+        (
+            "UNSEENARR_SETTING_SUBTITLES_OPENSUBTITLES_API_KEY".to_owned(),
+            "env-key".to_owned(),
+        ),
+        (
+            "UNSEENARR_SETTING_SUBTITLES_OPENSUBTITLES_USERNAME".to_owned(),
+            "env-user".to_owned(),
+        ),
+        (
+            "UNSEENARR_SETTING_SUBTITLES_OPENSUBTITLES_PASSWORD".to_owned(),
+            "env-pass".to_owned(),
+        ),
+    ]);
+    app.router = router(app.state.clone());
+
+    let (status, reply) = app
+        .owner(Method::GET, "/api/v1/settings/subtitles", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["defaultProfileId"], env_id);
+    assert_eq!(reply["minimumScore"], 80);
+    assert_eq!(reply["excludeMachineTranslated"], false);
+    assert_eq!(reply["hasApiKey"], true);
+    assert_eq!(reply["apiKeyMustBeReentered"], false);
+    assert_eq!(reply["hasCredentials"], true);
+    assert_eq!(
+        reply["overridden"],
+        json!([
+            "defaultProfileId",
+            "minimumScore",
+            "excludeMachineTranslated",
+            "apiKey",
+            "username",
+            "password"
+        ])
+    );
+    assert!(!reply.to_string().contains("env-key"));
+    assert!(!reply.to_string().contains("env-user"));
+    assert!(!reply.to_string().contains("env-pass"));
+
+    let (_, log_before) = app
+        .owner(
+            Method::GET,
+            "/api/v1/audit-log?action=setting.updated",
+            None,
+        )
+        .await;
+    for (body, var) in [
+        (
+            json!({ "defaultProfileId": stored_id }),
+            "UNSEENARR_SETTING_SUBTITLES_DEFAULT_PROFILE_ID",
+        ),
+        (
+            json!({ "defaultProfileId": null }),
+            "UNSEENARR_SETTING_SUBTITLES_DEFAULT_PROFILE_ID",
+        ),
+        (
+            json!({ "minimumScore": 10 }),
+            "UNSEENARR_SETTING_SUBTITLES_MINIMUM_SCORE",
+        ),
+        (
+            json!({ "excludeMachineTranslated": true }),
+            "UNSEENARR_SETTING_SUBTITLES_EXCLUDE_MACHINE_TRANSLATED",
+        ),
+        (
+            json!({ "apiKey": "other-key" }),
+            "UNSEENARR_SETTING_SUBTITLES_OPENSUBTITLES_API_KEY",
+        ),
+        (
+            json!({ "apiKey": "" }),
+            "UNSEENARR_SETTING_SUBTITLES_OPENSUBTITLES_API_KEY",
+        ),
+        (
+            json!({ "username": "other" }),
+            "UNSEENARR_SETTING_SUBTITLES_OPENSUBTITLES_USERNAME",
+        ),
+        (
+            json!({ "password": "other" }),
+            "UNSEENARR_SETTING_SUBTITLES_OPENSUBTITLES_PASSWORD",
+        ),
+        // A mixed patch is refused whole, naming the first overridden field.
+        (
+            json!({ "minimumScore": 10, "apiKey": "other-key" }),
+            "UNSEENARR_SETTING_SUBTITLES_MINIMUM_SCORE",
+        ),
+    ] {
+        let (status, reply) = app
+            .owner(Method::PUT, "/api/v1/settings/subtitles", Some(body))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+        assert_eq!(reply["code"], "setting_overridden");
+        assert!(reply["detail"].as_str().unwrap().contains(var), "{reply}");
+    }
+    let (_, log) = app
+        .owner(
+            Method::GET,
+            "/api/v1/audit-log?action=setting.updated",
+            None,
+        )
+        .await;
+    assert_eq!(log["total"], log_before["total"]);
+
+    // Without the overrides the stored values show, unchanged: the refused
+    // changes wrote nothing, and the environment secrets were never stored.
+    app.state.settings_overrides = db::settings::Overrides::default();
+    app.router = router(app.state.clone());
+    let (status, reply) = app
+        .owner(Method::GET, "/api/v1/settings/subtitles", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["defaultProfileId"], stored_id);
+    assert_eq!(reply["minimumScore"], 70);
+    assert_eq!(reply["excludeMachineTranslated"], true);
+    assert_eq!(reply["hasApiKey"], false);
+    assert_eq!(reply["hasCredentials"], false);
+    assert_eq!(reply["overridden"], json!([]));
+}
+
+#[tokio::test]
+async fn an_overridden_minimum_score_leaves_the_other_subtitle_settings_writable() {
+    let server = MockServer::start().await;
+    let mut app = App::new(&server).await;
+    app.state.settings_overrides = db::settings::Overrides::from_vars([(
+        "UNSEENARR_SETTING_SUBTITLES_MINIMUM_SCORE".to_owned(),
+        "80".to_owned(),
+    )]);
+    app.router = router(app.state.clone());
+
+    let (status, reply) = app
+        .owner(Method::GET, "/api/v1/settings/subtitles", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["minimumScore"], 80);
+    assert_eq!(reply["overridden"], json!(["minimumScore"]));
+
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/subtitles",
+            Some(json!({
+                "excludeMachineTranslated": false,
+                "apiKey": "key-123",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["minimumScore"], 80);
+    assert_eq!(reply["excludeMachineTranslated"], false);
+    assert_eq!(reply["hasApiKey"], true);
+    assert_eq!(reply["overridden"], json!(["minimumScore"]));
+
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/subtitles",
+            Some(json!({ "minimumScore": 10 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "setting_overridden");
+    assert!(
+        reply["detail"]
+            .as_str()
+            .unwrap()
+            .contains("UNSEENARR_SETTING_SUBTITLES_MINIMUM_SCORE")
+    );
+
+    // The refused change stored nothing: the default shows again.
+    app.state.settings_overrides = db::settings::Overrides::default();
+    app.router = router(app.state.clone());
+    let (status, reply) = app
+        .owner(Method::GET, "/api/v1/settings/subtitles", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["minimumScore"], 60);
+}
+
+#[tokio::test]
+async fn an_overridden_default_profile_that_is_gone_or_invalid_reads_as_none() {
+    let server = MockServer::start().await;
+    let mut app = App::new(&server).await;
+    for value in ["999", "not-a-number"] {
+        app.state.settings_overrides = db::settings::Overrides::from_vars([(
+            "UNSEENARR_SETTING_SUBTITLES_DEFAULT_PROFILE_ID".to_owned(),
+            value.to_owned(),
+        )]);
+        app.router = router(app.state.clone());
+        let (status, reply) = app
+            .owner(Method::GET, "/api/v1/settings/subtitles", None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["defaultProfileId"], Value::Null);
+        assert_eq!(reply["overridden"], json!(["defaultProfileId"]));
+
+        let (status, reply) = app
+            .owner(
+                Method::PUT,
+                "/api/v1/settings/subtitles",
+                Some(json!({ "defaultProfileId": null })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+        assert_eq!(reply["code"], "setting_overridden");
+    }
+}
+
+#[tokio::test]
+async fn an_invalid_subtitle_change_writes_nothing() {
+    let server = MockServer::start().await;
+    let app = App::new(&server).await;
+    let (_, created) = app
+        .owner(
+            Method::POST,
+            "/api/v1/language-profiles",
+            Some(profile("English")),
+        )
+        .await;
+    let pid = created["id"].as_i64().unwrap();
+
+    // The score is invalid: the profile in the same patch is not written.
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/subtitles",
+            Some(json!({ "defaultProfileId": pid, "minimumScore": 101 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    let (status, reply) = app
+        .owner(Method::GET, "/api/v1/settings/subtitles", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["defaultProfileId"], Value::Null);
+    assert_eq!(reply["minimumScore"], 60);
+
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/subtitles",
+            Some(json!({ "defaultProfileId": pid })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    // Clearing the profile with an invalid score keeps the profile.
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/subtitles",
+            Some(json!({ "defaultProfileId": null, "minimumScore": -1 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    let (status, reply) = app
+        .owner(Method::GET, "/api/v1/settings/subtitles", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["defaultProfileId"], pid);
+}
+
+#[tokio::test]
 async fn reading_needs_library_read_and_writing_needs_subtitles_manage() {
     let server = MockServer::start().await;
     let lib = library(&server, &[VIDEO]).await;

@@ -200,20 +200,31 @@ export function settingsProblem(draft: SettingsDraft): string {
 
 /**
  * The fields to send: only what changed. A secret is sent only when a new
- * one was typed; an empty secret field keeps the stored one.
+ * one was typed; an empty secret field keeps the stored one. A field the
+ * environment sets is never sent: the server refuses it.
  */
 export function settingsChanges(draft: SettingsDraft, settings: SubtitleSettings): SubtitleSettingsPatch {
 	const body: SubtitleSettingsPatch = {};
-	if (draft.defaultProfileId !== (settings.defaultProfileId ?? null)) {
+	if (
+		draft.defaultProfileId !== (settings.defaultProfileId ?? null) &&
+		!settings.overridden.includes('defaultProfileId')
+	) {
 		body.defaultProfileId = draft.defaultProfileId;
 	}
-	if (draft.minimumScore !== settings.minimumScore) body.minimumScore = draft.minimumScore;
-	if (draft.excludeMachineTranslated !== settings.excludeMachineTranslated) {
+	if (draft.minimumScore !== settings.minimumScore && !settings.overridden.includes('minimumScore')) {
+		body.minimumScore = draft.minimumScore;
+	}
+	if (
+		draft.excludeMachineTranslated !== settings.excludeMachineTranslated &&
+		!settings.overridden.includes('excludeMachineTranslated')
+	) {
 		body.excludeMachineTranslated = draft.excludeMachineTranslated;
 	}
-	if (draft.apiKey.trim()) body.apiKey = draft.apiKey.trim();
-	if (draft.username.trim()) body.username = draft.username.trim();
-	if (draft.password.trim()) body.password = draft.password.trim();
+	if (draft.apiKey.trim() && !settings.overridden.includes('apiKey')) body.apiKey = draft.apiKey.trim();
+	if (draft.username.trim() && !settings.overridden.includes('username'))
+		body.username = draft.username.trim();
+	if (draft.password.trim() && !settings.overridden.includes('password'))
+		body.password = draft.password.trim();
 	return body;
 }
 
@@ -221,10 +232,15 @@ export function settingsChanges(draft: SettingsDraft, settings: SubtitleSettings
  * The patch that removes the stored OpenSubtitles username and password.
  * The API removes a secret sent as an empty value and keeps one that is
  * absent, so both fields are sent empty; `hasCredentials` is true only when
- * both are stored, which would hide removal of a lone stored secret.
+ * both are stored, which would hide removal of a lone stored secret. A
+ * field the environment sets is left out: the server refuses the whole
+ * patch for it.
  */
-export function credentialsRemovalPatch(): SubtitleSettingsPatch {
-	return { username: '', password: '' };
+export function credentialsRemovalPatch(settings: SubtitleSettings): SubtitleSettingsPatch {
+	const body: SubtitleSettingsPatch = {};
+	if (!settings.overridden.includes('username')) body.username = '';
+	if (!settings.overridden.includes('password')) body.password = '';
+	return body;
 }
 
 /**

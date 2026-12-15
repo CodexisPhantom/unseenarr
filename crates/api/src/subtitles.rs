@@ -314,6 +314,9 @@ pub struct SubtitleSettings {
     api_key_must_be_reentered: bool,
     /// An OpenSubtitles username and password are stored.
     has_credentials: bool,
+    /// Fields set by an environment variable (`UNSEENARR_SETTING_...`). They are
+    /// read-only: a change is refused with 409 `setting_overridden`.
+    overridden: Vec<&'static str>,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -335,6 +338,27 @@ pub struct SubtitleSettingsPatch {
     password: Option<String>,
 }
 
+/// The settings fields and the keys that hold them, in the order a change
+/// is refused in.
+const FIELDS: [(&str, &str); 6] = [
+    ("defaultProfileId", db::subtitles::DEFAULT_PROFILE_KEY),
+    ("minimumScore", MINIMUM_SCORE_KEY),
+    ("excludeMachineTranslated", EXCLUDE_MACHINE_KEY),
+    ("apiKey", API_KEY),
+    ("username", USERNAME_KEY),
+    ("password", PASSWORD_KEY),
+];
+
+/// 409 for a change to a setting that the environment sets.
+fn overridden(key: &str) -> Problem {
+    let mut problem = Problem::conflict("setting_overridden", "The environment sets this setting");
+    problem.detail = Some(format!(
+        "{key} is set by {} and cannot be changed here. Remove the variable to edit it.",
+        db::settings::Overrides::var_name(key)
+    ));
+    problem
+}
+
 /// Tells an absent field from a `null` one.
 fn nullable_profile_id<'de, D: Deserializer<'de>>(
     deserializer: D,
@@ -346,9 +370,7 @@ fn nullable_profile_id<'de, D: Deserializer<'de>>(
 async fn settings_view(state: &AppState) -> Result<SubtitleSettings, Problem> {
     let key = stored_secret(state, API_KEY).await?;
     Ok(SubtitleSettings {
-        default_profile_id: db::subtitles::default_profile(&state.db)
-            .await
-            .map_err(failed)?,
+        default_profile_id: default_profile_id(state).await?,
         minimum_score: minimum_score(state).await,
         exclude_machine_translated: exclude_machine_translated(state).await,
         has_api_key: matches!(key, Some(SecretSetting::Set(_))),
@@ -360,6 +382,11 @@ async fn settings_view(state: &AppState) -> Result<SubtitleSettings, Problem> {
             ),
             (Some(SecretSetting::Set(_)), Some(SecretSetting::Set(_)))
         ),
+        overridden: FIELDS
+            .iter()
+            .filter(|(_, key)| state.settings_overrides.contains(key))
+            .map(|(field, _)| *field)
+            .collect(),
     })
 }
 
@@ -390,6 +417,7 @@ pub async fn get_settings(
     responses(
         (status = 200, description = "The settings after the change", body = SubtitleSettings),
         (status = 403, description = "Permission denied", body = Problem),
+        (status = 409, description = "The environment sets this setting", body = Problem),
         (status = 422, description = "Validation failed", body = Problem),
     )
 )]
@@ -399,10 +427,36 @@ pub async fn update_settings(
     ip: ClientIp,
     Json(body): Json<SubtitleSettingsPatch>,
 ) -> Result<Json<SubtitleSettings>, Problem> {
+    // A setting the environment sets is read-only, whatever the patch also
+    // holds: refuse the whole change before anything is written.
+    let sent = [
+        body.default_profile_id.is_some(),
+        body.minimum_score.is_some(),
+        body.exclude_machine_translated.is_some(),
+        body.api_key.is_some(),
+        body.username.is_some(),
+        body.password.is_some(),
+    ];
+    for ((_, key), sent) in FIELDS.iter().zip(sent) {
+        if sent && state.settings_overrides.contains(key) {
+            return Err(overridden(key));
+        }
+    }
+    // Validate before writing, so a refused change writes nothing at all.
+    if let Some(Some(id)) = body.default_profile_id {
+        check_profile(&state, id, "defaultProfileId").await?;
+    }
+    if let Some(score) = body.minimum_score
+        && !(0..=100).contains(&score)
+    {
+        return Err(Problem::validation(
+            "minimumScore",
+            "must be between 0 and 100",
+        ));
+    }
     let before = settings_view(&state).await?;
     match body.default_profile_id {
         Some(Some(id)) => {
-            check_profile(&state, id, "defaultProfileId").await?;
             db::settings::set_i64(&state.db, db::subtitles::DEFAULT_PROFILE_KEY, id.into())
                 .await
                 .map_err(failed)?;
@@ -413,12 +467,6 @@ pub async fn update_settings(
         None => {}
     }
     if let Some(score) = body.minimum_score {
-        if !(0..=100).contains(&score) {
-            return Err(Problem::validation(
-                "minimumScore",
-                "must be between 0 and 100",
-            ));
-        }
         db::settings::set_i64(&state.db, MINIMUM_SCORE_KEY, score.into())
             .await
             .map_err(failed)?;
@@ -1814,6 +1862,33 @@ async fn provider_secret(state: &AppState, key: &str) -> Result<Option<Secret>, 
         Ok(_) => Ok(None),
         Err(_) => Err(format!("could not read {key}")),
     }
+}
+
+/// The default profile, from the environment when it sets it, else the
+/// table. `None` when it is not set, does not parse, or names a profile
+/// that is gone.
+async fn default_profile_id(state: &AppState) -> Result<Option<i32>, Problem> {
+    if let Some(raw) = state
+        .settings_overrides
+        .get(db::subtitles::DEFAULT_PROFILE_KEY)
+    {
+        let Some(id) = raw
+            .expose()
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .and_then(|id| i32::try_from(id).ok())
+        else {
+            return Ok(None);
+        };
+        return Ok(db::subtitles::find_profile(&state.db, id)
+            .await
+            .map_err(failed)?
+            .map(|profile| profile.id));
+    }
+    db::subtitles::default_profile(&state.db)
+        .await
+        .map_err(failed)
 }
 
 /// The lowest score a candidate may have to be downloaded.
