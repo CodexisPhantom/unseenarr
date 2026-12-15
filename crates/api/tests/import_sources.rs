@@ -964,6 +964,50 @@ async fn quality_definitions_are_applied_only_when_asked() {
     assert_ne!(row, before);
 }
 
+#[tokio::test]
+async fn an_invalid_imported_quality_definition_is_skipped() {
+    let (app, _tmdb) = app().await;
+    let mut definitions: Vec<Value> = serde_json::from_str(DEFINITIONS).unwrap();
+    let quality_id = i32::try_from(definitions[0]["quality"]["id"].as_i64().unwrap()).unwrap();
+    let before = db::quality_definitions::find(&app.state.db, quality_id)
+        .await
+        .unwrap()
+        .unwrap();
+    // A maximum below the minimum: the API would refuse this change.
+    definitions[0]["minSize"] = json!(50.0);
+    definitions[0]["maxSize"] = json!(10.0);
+    definitions[0]["preferredSize"] = Value::Null;
+    let server = MockServer::start().await;
+    Fake::new()
+        .with("qualitydefinition", json!(definitions))
+        .mount(&server, 1)
+        .await;
+    let source = add_source_extra(
+        &app,
+        "BadDefs",
+        &server,
+        json!({ "importQualityDefinitions": true }),
+    )
+    .await;
+    let report = import(&app, source, "run").await;
+    assert_eq!(created(&report, "qualityDefinitions"), 0, "{report}");
+    assert_eq!(
+        report["qualityDefinitions"]["skipped"],
+        json!(1),
+        "{report}"
+    );
+    assert_eq!(
+        report["qualityDefinitions"]["matched"],
+        json!(definitions.len() - 1),
+        "{report}"
+    );
+    let row = db::quality_definitions::find(&app.state.db, quality_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row, before);
+}
+
 const STATUS: &str = r#"{"appName":"Radarr","instanceName":"Docker","version":"5.2.6.8376"}"#;
 
 #[tokio::test]
