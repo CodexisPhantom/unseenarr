@@ -3469,6 +3469,10 @@ export interface components {
             textSearch: boolean;
             /** @description Movie search accepts a TMDB id. */
             tmdbId: boolean;
+            /** @description The indexer advertises TV search. */
+            tvSearch: boolean;
+            /** @description TV search accepts a TVDB id. */
+            tvdbId: boolean;
         };
         /** @description One wanted subtitle. */
         LanguageItem: {
@@ -5406,7 +5410,7 @@ export interface components {
             /** Format: int32 */
             leechers?: number | null;
             proper: boolean;
-            /** @description Download protocol (`torrent`). */
+            /** @description Download protocol (`torrent` or `usenet`). */
             protocol: string;
             /** @description UTC ISO 8601 publish timestamp, if reported by the indexer. */
             publishedAt?: string | null;
