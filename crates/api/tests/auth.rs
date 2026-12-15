@@ -385,6 +385,97 @@ async fn session_lasts_thirty_days() {
 }
 
 #[tokio::test]
+async fn session_days_setting_applies_at_restart_and_refuses_bad_values() {
+    let mut app = App::new(None).await;
+    app.seed_user().await;
+    let signed_in = app.sign_in(PASSWORD).await;
+    let pair = signed_in.session_pair().to_owned();
+
+    let reply = app.get("/api/v1/settings/auth", Some(&pair)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.body["sessionDays"], 30);
+
+    for bad in [0, -1, 3651] {
+        let reply = app
+            .put(
+                "/api/v1/settings/auth",
+                json!({ "sessionDays": bad }),
+                Some(&pair),
+            )
+            .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{bad}: {}",
+            reply.body
+        );
+        assert_eq!(reply.body["code"], "validation");
+    }
+    let reply = app.get("/api/v1/settings/auth", Some(&pair)).await;
+    assert_eq!(reply.body["sessionDays"], 30);
+
+    let reply = app
+        .put(
+            "/api/v1/settings/auth",
+            json!({ "sessionDays": 7 }),
+            Some(&pair),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.body["sessionDays"], 7);
+
+    // The running auth instance keeps its startup value until a restart.
+    let signed_in = app.sign_in(PASSWORD).await;
+    assert!(
+        signed_in.session_cookie().contains("Max-Age=2592000"),
+        "{}",
+        signed_in.session_cookie()
+    );
+
+    app.state = AppState::new(app.state.db.clone(), "test secret", None)
+        .await
+        .unwrap();
+    app.router = router(app.state.clone());
+    let signed_in = app.sign_in(PASSWORD).await;
+    let cookie = signed_in.session_cookie();
+    assert!(cookie.contains("Max-Age=604800"), "{cookie}");
+    let sessions = session::Entity::find().all(&app.state.db).await.unwrap();
+    assert!(
+        sessions.iter().any(|row| {
+            let lifetime = row.expires_at - row.created_at;
+            matches!(lifetime.num_days(), 6 | 7)
+        }),
+        "no session with the configured lifetime"
+    );
+
+    // An environment override wins and refuses changes.
+    app.state.settings_overrides = db::settings::Overrides::from_vars([(
+        "UNSEENARR_SETTING_AUTH_SESSION_DAYS".to_owned(),
+        "9".to_owned(),
+    )]);
+    app.router = router(app.state.clone());
+    let reply = app.get("/api/v1/settings/auth", Some(&pair)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.body["sessionDays"], 9);
+    assert_eq!(reply.body["overridden"], json!(["sessionDays"]));
+    let reply = app
+        .put(
+            "/api/v1/settings/auth",
+            json!({ "sessionDays": 7 }),
+            Some(&pair),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
+    assert_eq!(reply.body["code"], "setting_overridden");
+    assert!(
+        reply.body["detail"]
+            .as_str()
+            .unwrap()
+            .contains("UNSEENARR_SETTING_AUTH_SESSION_DAYS")
+    );
+}
+
+#[tokio::test]
 async fn session_read_without_a_cookie_returns_no_session() {
     let app = App::new(None).await;
     app.seed_user().await;

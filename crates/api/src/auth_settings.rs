@@ -1,10 +1,13 @@
 //! The `auth.require_two_factor` setting (docs/10-configuration.md,
 //! docs/11-security.md, #325): who must have a second factor before the API
 //! answers. A second factor is an enrolled authenticator app or a passkey.
+//! The `auth.session_days` setting (#318) sets the sliding session lifetime
+//! and is read once at startup when the auth instance is built.
 
 use axum::Json;
 use axum::extract::State;
-use db::settings::set_string;
+use better_auth::seaorm::sea_orm::DbErr;
+use db::settings::{set_i64, set_string};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -15,6 +18,53 @@ use crate::error::Problem;
 
 /// Setting key in the `settings` table.
 pub const REQUIRE_TWO_FACTOR_KEY: &str = "auth.require_two_factor";
+/// Setting key for the sliding session lifetime, in days.
+pub const SESSION_DAYS_KEY: &str = "auth.session_days";
+/// Default session lifetime in days.
+pub const DEFAULT_SESSION_DAYS: i64 = 30;
+/// Longest accepted session lifetime in days.
+pub const MAX_SESSION_DAYS: i64 = 3650;
+
+fn valid_session_days(days: i64) -> bool {
+    (1..=MAX_SESSION_DAYS).contains(&days)
+}
+
+fn parse_session_days(raw: &str) -> Option<i64> {
+    raw.trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|&days| valid_session_days(days))
+}
+
+/// Resolves `auth.session_days` from `UNSEENARR_SETTING_AUTH_SESSION_DAYS`,
+/// the `settings` table, or [`DEFAULT_SESSION_DAYS`]. Invalid values fall back
+/// to the default with a warning.
+pub async fn load_session_days(
+    db: &db::DatabaseConnection,
+    overrides: &db::settings::Overrides,
+) -> Result<i64, DbErr> {
+    if let Some(raw) = overrides.get(SESSION_DAYS_KEY) {
+        let parsed = parse_session_days(raw.expose());
+        if parsed.is_none() {
+            tracing::warn!(
+                key = SESSION_DAYS_KEY,
+                "invalid auth.session_days override, using default"
+            );
+        }
+        return Ok(parsed.unwrap_or(DEFAULT_SESSION_DAYS));
+    }
+    match db::settings::get_i64(db, SESSION_DAYS_KEY).await? {
+        Some(days) if valid_session_days(days) => Ok(days),
+        Some(_) => {
+            tracing::warn!(
+                key = SESSION_DAYS_KEY,
+                "auth.session_days out of range, using default"
+            );
+            Ok(DEFAULT_SESSION_DAYS)
+        }
+        None => Ok(DEFAULT_SESSION_DAYS),
+    }
+}
 
 /// Who must have a second factor. `Off` is the default, so existing installs
 /// keep working until an Owner turns enforcement on.
@@ -108,6 +158,8 @@ pub async fn required(state: &AppState, caller: &Caller) -> Result<bool, Problem
 pub struct AuthSettings {
     /// `off`, `owners` or `all`: who must have a second factor.
     require_two_factor: String,
+    /// Days a session lasts, sliding. A change applies after a restart.
+    session_days: i64,
     /// Fields set by an environment variable (`UNSEENARR_SETTING_...`). They
     /// are read-only: a change is refused with 409 `setting_overridden`.
     overridden: Vec<&'static str>,
@@ -119,19 +171,34 @@ pub struct AuthSettings {
 pub struct AuthSettingsPatch {
     /// `off`, `owners` or `all`.
     require_two_factor: Option<String>,
+    /// Session lifetime in days (1 to 3650). Applies after a restart.
+    session_days: Option<i64>,
 }
 
-const FIELDS: [(&str, &str); 1] = [("requireTwoFactor", REQUIRE_TWO_FACTOR_KEY)];
+const FIELDS: [(&str, &str); 2] = [
+    ("requireTwoFactor", REQUIRE_TWO_FACTOR_KEY),
+    ("sessionDays", SESSION_DAYS_KEY),
+];
 
 fn overridden(key: &str) -> Problem {
     let mut problem = Problem::conflict("setting_overridden", "The environment sets this setting");
-    problem.detail = Some(format!("Change {} in the environment instead.", key));
+    problem.detail = Some(format!(
+        "Change {} in the environment instead.",
+        db::settings::Overrides::var_name(key)
+    ));
     problem
+}
+
+async fn effective_session_days(state: &AppState) -> Result<i64, Problem> {
+    load_session_days(&state.db, &state.settings_overrides)
+        .await
+        .map_err(failed)
 }
 
 async fn current(state: &AppState) -> Result<AuthSettings, Problem> {
     Ok(AuthSettings {
         require_two_factor: effective(state).await?.as_str().to_owned(),
+        session_days: effective_session_days(state).await?,
         overridden: FIELDS
             .iter()
             .filter(|(_, key)| state.settings_overrides.contains(key))
@@ -183,6 +250,17 @@ pub async fn update_auth(
     {
         return Err(overridden(REQUIRE_TWO_FACTOR_KEY));
     }
+    if body.session_days.is_some() && state.settings_overrides.contains(SESSION_DAYS_KEY) {
+        return Err(overridden(SESSION_DAYS_KEY));
+    }
+    if let Some(value) = body.session_days
+        && !valid_session_days(value)
+    {
+        return Err(Problem::validation(
+            "sessionDays",
+            "must be between 1 and 3650",
+        ));
+    }
 
     let before = current(&state).await?;
     if let Some(value) = &body.require_two_factor {
@@ -193,13 +271,20 @@ pub async fn update_auth(
             .await
             .map_err(failed)?;
     }
+    if let Some(value) = body.session_days {
+        set_i64(&state.db, SESSION_DAYS_KEY, value)
+            .await
+            .map_err(failed)?;
+    }
     let after = current(&state).await?;
 
-    let changes = Changes::new().field(
-        "requireTwoFactor",
-        before.require_two_factor.clone(),
-        after.require_two_factor.clone(),
-    );
+    let changes = Changes::new()
+        .field(
+            "requireTwoFactor",
+            before.require_two_factor.clone(),
+            after.require_two_factor.clone(),
+        )
+        .field("sessionDays", before.session_days, after.session_days);
     let event = Event::new("setting.updated")
         .target("setting", "auth")
         .data(changes.into_data());
@@ -210,6 +295,51 @@ pub async fn update_auth(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_days_parsing_accepts_only_days_in_range() {
+        assert_eq!(parse_session_days("1"), Some(1));
+        assert_eq!(parse_session_days(" 30 "), Some(DEFAULT_SESSION_DAYS));
+        assert_eq!(parse_session_days("3650"), Some(MAX_SESSION_DAYS));
+        for bad in ["0", "-1", "3651", "", "abc", "1.5"] {
+            assert_eq!(parse_session_days(bad), None, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn session_days_resolution_prefers_the_override_and_falls_back() {
+        use db::settings::{Overrides, set_i64};
+
+        let (db, _dir) = db::testing::temp_db().await;
+        let none = Overrides::default();
+        assert_eq!(
+            load_session_days(&db, &none).await.unwrap(),
+            DEFAULT_SESSION_DAYS
+        );
+
+        set_i64(&db, SESSION_DAYS_KEY, 7).await.unwrap();
+        assert_eq!(load_session_days(&db, &none).await.unwrap(), 7);
+
+        let overridden =
+            Overrides::from_vars([(Overrides::var_name(SESSION_DAYS_KEY), "12".to_owned())]);
+        assert_eq!(load_session_days(&db, &overridden).await.unwrap(), 12);
+
+        for invalid in [0, -1, MAX_SESSION_DAYS + 1] {
+            set_i64(&db, SESSION_DAYS_KEY, invalid).await.unwrap();
+            assert_eq!(
+                load_session_days(&db, &none).await.unwrap(),
+                DEFAULT_SESSION_DAYS,
+                "{invalid}"
+            );
+        }
+
+        let invalid_override =
+            Overrides::from_vars([(Overrides::var_name(SESSION_DAYS_KEY), "0".to_owned())]);
+        assert_eq!(
+            load_session_days(&db, &invalid_override).await.unwrap(),
+            DEFAULT_SESSION_DAYS
+        );
+    }
 
     #[test]
     fn parse_and_applies_to() {
