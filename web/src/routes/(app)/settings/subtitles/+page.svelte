@@ -121,6 +121,11 @@
 		<p class="mt-4 text-destructive">{settings.error.message}</p>
 	{:else}
 		{@const current = settings.data}
+		{@const storedApiKey = current.hasApiKey && !current.overridden.includes('apiKey')}
+		{@const storedCredentials =
+			current.hasCredentials &&
+			!current.overridden.includes('username') &&
+			!current.overridden.includes('password')}
 		<form
 			class="mt-4 grid max-w-xl gap-4"
 			onsubmit={(event) => {
@@ -208,7 +213,7 @@
 						<p class="text-xs text-destructive">
 							The stored API key cannot be read. Enter it again.
 						</p>
-					{:else if current.hasApiKey}
+					{:else if storedApiKey}
 						<p class="text-xs text-muted-foreground">
 							A key is stored. Enter a new one to replace it, or leave the field empty to keep it.
 						</p>
@@ -241,17 +246,17 @@
 					{#if current.overridden.includes('password')}
 						<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
 					{/if}
-					{#if current.hasCredentials}
+					{#if storedCredentials}
 						<p class="text-xs text-muted-foreground">
 							A username and password are stored. Enter new ones to replace them, or leave the
 							fields empty to keep them.
 						</p>
 					{/if}
 				</div>
-				{#if current.hasApiKey || current.hasCredentials}
+				{#if storedApiKey || storedCredentials}
 					<div class="flex flex-wrap gap-2">
-						{#if current.hasApiKey}<Badge variant="secondary">API key stored</Badge>{/if}
-						{#if current.hasCredentials}<Badge variant="secondary">Credentials stored</Badge>{/if}
+						{#if storedApiKey}<Badge variant="secondary">API key stored</Badge>{/if}
+						{#if storedCredentials}<Badge variant="secondary">Credentials stored</Badge>{/if}
 					</div>
 				{/if}
 			</fieldset>
