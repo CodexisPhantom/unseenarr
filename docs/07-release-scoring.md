@@ -51,7 +51,9 @@ Bluray-1080p up (no limit). Sizes are megabytes of 1024 x 1024 bytes per
 minute. The check lives in `core` (`SizeLimits::check`); using it in
 rejection and scoring is a separate issue. The API validates a change: the
 minimum is 0 or more, the maximum is above 0 and not below the minimum, and
-the preferred size lies between them.
+the preferred size lies between them. A change that fails validation is
+refused with a 422 and nothing is stored; instance import skips a
+definition whose limits fail validation instead of storing it.
 
 ## Quality profile
 
