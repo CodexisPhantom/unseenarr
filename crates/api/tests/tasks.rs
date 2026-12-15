@@ -539,6 +539,18 @@ async fn run_now_during_shutdown_returns_503() {
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["code"], "shutting_down");
+
+    // A name that was never a task is still a 404, not a 503: shutdown
+    // does not turn an unknown task into a known one.
+    let (status, body) = send(
+        &router,
+        Method::POST,
+        "/api/v1/tasks/test.no_such_task/run",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -567,4 +579,163 @@ async fn shutdown_wakes_a_sleeping_loop_without_failing_its_last_run() {
         .unwrap();
     assert_eq!(row.last_status.as_deref(), Some("ok"));
     assert_eq!(row.last_error, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handler_that_panics_when_built_fails_the_run_and_the_loop_continues() {
+    let (state, _dir) = temp_state().await;
+    let builds = Arc::new(AtomicUsize::new(0));
+    let counter = builds.clone();
+    // Panics when the future is built, not when it runs: building it
+    // inside the spawned run keeps the panic a recorded failure instead
+    // of ending the loop.
+    let panicking: TaskHandler = Arc::new(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+        panic!("boom while building the run")
+    });
+    let task = Task::new("test.panicking_build", Interval::Fixed(1), panicking);
+    let scheduler = Scheduler::with_tasks(state.clone(), vec![task])
+        .await
+        .unwrap();
+    let state = state.with_scheduler(scheduler.clone());
+    scheduler.spawn();
+
+    let row = wait_for_status(&state, "test.panicking_build", "failed").await;
+    let error = row.last_error.unwrap_or_default();
+    assert!(error.contains("task panicked"), "unexpected error: {error}");
+
+    // The loop runs the task again after the interval instead of dying.
+    wait_until("the loop to build a second run", || {
+        builds.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(5), scheduler.shutdown())
+        .await
+        .expect("shutdown drains the loop promptly");
+    let row = db::tasks::find(&state.db, "test.panicking_build")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.last_status.as_deref(), Some("failed"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_shutdown_calls_both_wait_for_the_drain() {
+    let (state, _dir) = temp_state().await;
+    let task = Task::new(
+        "test.concurrent_shutdown",
+        Interval::Fixed(3600),
+        handler(|| async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok(None)
+        }),
+    );
+    let scheduler = Scheduler::with_tasks(state.clone(), vec![task])
+        .await
+        .unwrap();
+    let state = state.with_scheduler(scheduler.clone());
+    scheduler.spawn();
+    wait_for_status(&state, "test.concurrent_shutdown", "running").await;
+
+    let first = {
+        let scheduler = scheduler.clone();
+        tokio::spawn(async move { scheduler.shutdown().await })
+    };
+    let second = {
+        let scheduler = scheduler.clone();
+        tokio::spawn(async move { scheduler.shutdown().await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .expect("second shutdown call drains promptly")
+        .unwrap();
+    // The second call returning must mean the drain is done, not that it
+    // found an empty handle set while the first caller was still working.
+    let row = db::tasks::find(&state.db, "test.concurrent_shutdown")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.last_status.as_deref(), Some("failed"));
+    assert_eq!(row.last_error.as_deref(), Some("Interrupted by shutdown."));
+    first.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_with_a_tiny_grace_aborts_and_marks_the_run_failed() {
+    let (state, _dir) = temp_state().await;
+    let task = Task::new(
+        "test.tiny_grace",
+        Interval::Fixed(3600),
+        handler(|| async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok(None)
+        }),
+    );
+    let scheduler = Scheduler::with_tasks(state.clone(), vec![task])
+        .await
+        .unwrap();
+    let state = state.with_scheduler(scheduler.clone());
+    scheduler.spawn();
+    wait_for_status(&state, "test.tiny_grace", "running").await;
+
+    // A grace too small for the interrupted run to record its own result
+    // forces the abort path; the sweep then owns the row. The sweep uses
+    // the shutdown wording, so the outcome is the same either way.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        scheduler.shutdown_with_grace(Duration::from_millis(1)),
+    )
+    .await
+    .expect("shutdown returns despite the tiny grace");
+
+    let row = db::tasks::find(&state.db, "test.tiny_grace")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.last_status.as_deref(), Some("failed"));
+    assert_eq!(row.last_error.as_deref(), Some("Interrupted by shutdown."));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_run_now_triggers_keep_working() {
+    let (state, _dir) = temp_state().await;
+    let runs = Arc::new(AtomicUsize::new(0));
+    let counter = runs.clone();
+    let task = Task::new(
+        "test.repeat_trigger",
+        Interval::Fixed(3600),
+        handler(move || {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            }
+        }),
+    );
+    let scheduler = Scheduler::with_tasks(state.clone(), vec![task])
+        .await
+        .unwrap();
+    let state = state.with_scheduler(scheduler.clone());
+
+    // Each trigger reaps the handles of runs that already finished; none
+    // of them may disturb the run it just spawned or the ones after it.
+    // The per-task lock is released just after the row is marked `ok`,
+    // so a trigger can still meet `Running` for a moment and retries.
+    for expected in 1..=10usize {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match scheduler.trigger("test.repeat_trigger").await {
+                Ok(()) => break,
+                Err(TriggerError::Running) => {
+                    assert!(Instant::now() < deadline, "trigger stayed Running");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("trigger failed: {error:?}"),
+            }
+        }
+        wait_for_status(&state, "test.repeat_trigger", "ok").await;
+        assert_eq!(runs.load(Ordering::SeqCst), expected);
+    }
+    scheduler.shutdown().await;
 }
