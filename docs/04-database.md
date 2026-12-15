@@ -8,10 +8,14 @@ implementation migration creates. Usenet tables come with their milestone.
 
 ## Rules
 
-- SQLite, one file, WAL mode, `foreign_keys = ON`.
+- SQLite, one file, WAL mode, `foreign_keys = ON`, busy timeout 5 seconds.
 - SeaORM 2 entities in `crates/db`. Schema changes are versioned migrations
   with `sea-orm-migration`, run at startup. No automatic schema sync outside
   local development.
+- Each migration implements `down` and runs in a transaction. A rebuild
+  migration that needs `foreign_keys = OFF` manages its own transaction,
+  turns foreign keys back on when it fails, and checks `PRAGMA foreign_key_check`
+  before reporting success.
 - Auth tables and app tables are migrated together by our migrator.
 - Primary keys of app tables: `INTEGER PRIMARY KEY`. The compat API needs
   integer ids.
