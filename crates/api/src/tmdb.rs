@@ -144,7 +144,9 @@ pub async fn tv_client(state: &AppState) -> Result<Box<dyn TvMetadataProvider>, 
 /// whose `metadata_provider` is `numbering`. A refresh asks this provider
 /// only, never the ordered fallback chain `tv_client` builds, so a show
 /// keeps its numbering for life (docs/03-domain-model.md). A numbering
-/// provider with no key configured is `provider_not_configured`.
+/// provider with no key configured fails with that provider's own
+/// not-configured problem; an unknown numbering name is
+/// `provider_not_configured`.
 pub async fn tv_numbering_client(
     state: &AppState,
     numbering: &str,

@@ -819,6 +819,27 @@ fn new_show(metadata: db::shows::Metadata, root_folder_id: i32) -> NewShow {
     }
 }
 
+#[test]
+fn numbering_provider_follows_the_episodes_not_the_requested_id() {
+    // TMDB episodes carry TMDB ids, whatever id kind was asked with: a
+    // fetch by TVDB id answered through TMDB still numbers by TMDB.
+    let tmdb = metadata(3001, "TMDB Show");
+    assert_eq!(tmdb.numbering_provider("tvdb"), "tmdb");
+    assert_eq!(tmdb.numbering_provider("tmdb"), "tmdb");
+
+    // TVDB episodes carry no TMDB id.
+    let mut tvdb = metadata(3002, "TVDB Show");
+    tvdb.seasons[0].episodes[0].tmdb_id = 0;
+    assert_eq!(tvdb.numbering_provider("tvdb"), "tvdb");
+    assert_eq!(tvdb.numbering_provider("tmdb"), "tvdb");
+
+    // With no episodes to tell, the requested provider stands.
+    let mut empty = metadata(3003, "Empty Show");
+    empty.seasons.clear();
+    assert_eq!(empty.numbering_provider("tvdb"), "tvdb");
+    assert_eq!(empty.numbering_provider("tmdb"), "tmdb");
+}
+
 #[tokio::test]
 async fn create_stores_the_series_type_and_season_folder_it_is_given() {
     let (db, _dir) = temp_db().await;

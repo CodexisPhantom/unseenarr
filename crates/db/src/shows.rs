@@ -1023,6 +1023,26 @@ impl Metadata {
         }
         Ok(meta)
     }
+
+    /// The provider whose numbering this metadata carries. A fetch by
+    /// TVDB id can be answered by TMDB (its client resolves TVDB ids),
+    /// so the id kind the caller asked with does not always name the
+    /// numbering that was stored. The episodes do: a TMDB-sourced
+    /// episode carries a TMDB id and a TVDB-sourced one never does (the
+    /// same marker [`Metadata::assemble`] derives absolute numbers
+    /// from). With no episodes to tell, `requested` stands.
+    pub fn numbering_provider<'a>(&self, requested: &'a str) -> &'a str {
+        let mut any_episode = false;
+        for season in &self.seasons {
+            for episode in &season.episodes {
+                any_episode = true;
+                if episode.tmdb_id != 0 {
+                    return "tmdb";
+                }
+            }
+        }
+        if any_episode { "tvdb" } else { requested }
+    }
 }
 
 fn new_season_monitored(monitor_new_items: &str, season_number: i32) -> bool {

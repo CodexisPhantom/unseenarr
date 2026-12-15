@@ -1203,11 +1203,16 @@ pub async fn adopt_shows(
             }
         };
         let known = known_episodes(&metadata);
-        let metadata_provider = if item.tmdb_id.filter(|id| *id > 0).is_some() {
-            "tmdb"
-        } else {
-            "tvdb"
-        };
+        // The fetch can be answered by the other provider (a TVDB id
+        // resolved through TMDB), so record the numbering the fetched
+        // episodes carry; a refresh asks that provider only.
+        let metadata_provider = metadata
+            .numbering_provider(if item.tmdb_id.filter(|id| *id > 0).is_some() {
+                "tmdb"
+            } else {
+                "tvdb"
+            })
+            .to_owned();
         let mut stored = Vec::new();
         let mut unmatched_file_count = 0usize;
         for file in &files {
@@ -1245,7 +1250,7 @@ pub async fn adopt_shows(
             &state.db,
             db::shows::NewShow {
                 metadata,
-                metadata_provider: metadata_provider.to_owned(),
+                metadata_provider,
                 root_folder_id: body.root_folder_id,
                 folder_name: item.folder_name.clone(),
                 // Adoption keeps the file layout it found on disk; the

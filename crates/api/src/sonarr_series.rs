@@ -798,11 +798,15 @@ pub async fn create_series(
     } else {
         Vec::new()
     };
+    // The fetch by TVDB id can be answered by TMDB when no TVDB key is
+    // set; record the provider the fetched episodes came from, as a
+    // refresh asks the numbering provider only.
+    let metadata_provider = metadata.numbering_provider("tvdb").to_owned();
     let created = db::shows::create_with_season_flags(
         &state.db,
         db::shows::NewShow {
             metadata,
-            metadata_provider: "tvdb".to_owned(),
+            metadata_provider,
             root_folder_id: folder.id,
             folder_name,
             season_folder: add.season_folder,

@@ -578,6 +578,10 @@ pub async fn create_show(
         }
         Err(error) => return Err(show_error(error)),
     };
+    // A fetch by TVDB id can be answered by TMDB, so the numbering
+    // provider is the one the fetched episodes came from, not the id
+    // kind asked with: a refresh later asks that provider only.
+    let metadata_provider = metadata.numbering_provider(metadata_provider).to_owned();
     let series_facts = unseenarr_core::naming::SeriesFacts {
         title: metadata.title.clone(),
         imdb_id: metadata.imdb_id.clone(),
@@ -590,7 +594,7 @@ pub async fn create_show(
         &state.db,
         StoredNew {
             metadata,
-            metadata_provider: metadata_provider.to_owned(),
+            metadata_provider,
             root_folder_id: root.id,
             folder_name,
             season_folder: body.season_folder,
