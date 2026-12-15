@@ -198,14 +198,17 @@ apply one change to many items. The body carries `ids` (positive ids;
 duplicates are ignored) plus any of the fields below. Validation runs
 first, then the change is one transaction: every item changes or none
 does. An unknown, missing or out-of-scope id answers 404 and changes
-nothing, as do a bad `minimumAvailability` or `monitorNewItems`, unknown
-tag or profile ids, and a profile of the wrong media kind. The response
-is the changed items in the order of `ids`. One `movie.updated` or
+nothing, as do a bad `minimumAvailability`, `monitorNewItems` or
+`seriesType`, unknown tag or profile ids, and a profile of the wrong media
+kind. The response is the changed items in the order of `ids`. One
+`movie.updated` or
 `show.updated` audit event is recorded per item, and one change event is
 published per item.
 
 - `monitored`: the stored value on every item.
-- Movies: `minimumAvailability`. Shows: `monitorNewItems` (`all` or `none`).
+- Movies: `minimumAvailability`. Shows: `monitorNewItems` (`all` or
+  `none`), `seriesType` (`standard`, `daily` or `anime`) and
+  `seasonFolder`.
 - Tags: `tags` replaces the whole tag set on every item and cannot be
   combined with `addTags` or `removeTags`. `addTags` and `removeTags` add
   or remove tag ids on every item. An id in both lists is removed.

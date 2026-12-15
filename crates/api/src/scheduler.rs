@@ -234,12 +234,33 @@ impl Scheduler {
                     .await;
                 }
                 if !shows.is_empty() {
-                    let provider = crate::tmdb::tv_client(&state)
-                        .await
-                        .map_err(|problem| problem.title)?;
-                    for show in shows {
+                    // A refresh asks the show's numbering provider only, so
+                    // each provider is built once, on first use, and a
+                    // provider with no key fails only its own shows.
+                    let mut numbering_providers: std::collections::HashMap<
+                        String,
+                        Result<Arc<dyn unseenarr_core::metadata::TvMetadataProvider>, String>,
+                    > = std::collections::HashMap::new();
+                    for show in &shows {
+                        if !numbering_providers.contains_key(&show.metadata_provider) {
+                            let built =
+                                crate::tmdb::tv_numbering_client(&state, &show.metadata_provider)
+                                    .await
+                                    .map_err(|problem| problem.title);
+                            numbering_providers.insert(show.metadata_provider.clone(), built);
+                        }
+                        let provider = match &numbering_providers[&show.metadata_provider] {
+                            Ok(provider) => provider,
+                            Err(title) => {
+                                failed += 1;
+                                if first_error.is_none() {
+                                    first_error = Some(title.clone());
+                                }
+                                continue;
+                            }
+                        };
                         if let Err(error) =
-                            db::shows::refresh(&state.db, provider.as_ref(), show.id).await
+                            db::shows::refresh(&state.db, &**provider, show.id).await
                         {
                             failed += 1;
                             if first_error.is_none() {

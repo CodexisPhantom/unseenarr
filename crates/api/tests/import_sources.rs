@@ -1150,7 +1150,14 @@ async fn add_sonarr_source(app: &App, name: &str, sonarr: &MockServer, target: O
 async fn a_sonarr_run_imports_an_instance_and_a_second_run_creates_nothing() {
     let (app, _tmdb) = app().await;
     let sonarr = MockServer::start().await;
-    FakeSonarr::new().mount(&sonarr, 2).await;
+    // The imported show is an anime series in this run, so its stored
+    // series type proves the source value is carried over.
+    let mut series_body: Value = serde_json::from_str(SONARR_SERIES).unwrap();
+    series_body[0]["seriesType"] = json!("anime");
+    FakeSonarr::new()
+        .with("series", series_body)
+        .mount(&sonarr, 2)
+        .await;
     let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
 
     let first = import(&app, id, "run").await;
@@ -1167,6 +1174,7 @@ async fn a_sonarr_run_imports_an_instance_and_a_second_run_creates_nothing() {
     assert_eq!(shows[0].tvdb_id, Some(280619));
     assert_eq!(shows[0].tmdb_id, Some(63639));
     assert_eq!(shows[0].folder_name, "The Expanse");
+    assert_eq!(shows[0].series_type, "anime");
     let episodes = db::shows::episodes_of(&app.state.db, shows[0].id)
         .await
         .unwrap();

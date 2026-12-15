@@ -14986,6 +14986,10 @@
             "type": "boolean",
             "description": "Episode files sit in season folders. Default `true`."
           },
+          "seriesType": {
+            "type": "string",
+            "description": "`standard`, `daily` or `anime`: how release names are matched to\nepisodes. Defaults to `standard`."
+          },
           "tags": {
             "type": "array",
             "items": {
@@ -17353,6 +17357,13 @@
             },
             "description": "Sets the monitored flag of each named season (and all its episodes)\non every show that has that season. A repeated season number keeps\nits last flag."
           },
+          "seriesType": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`standard`, `daily` or `anime`, set on every show."
+          },
           "tags": {
             "type": [
               "array",
@@ -17474,6 +17485,13 @@
               "boolean",
               "null"
             ]
+          },
+          "seriesType": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`standard`, `daily` or `anime`."
           },
           "tags": {
             "type": [

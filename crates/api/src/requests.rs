@@ -1096,20 +1096,27 @@ async fn add_show(
         Ok(folder) => folder,
         Err(problem) => return AddResult::Failed(problem_reason(&problem)),
     };
+    // As on `POST /shows`, record the numbering the fetched episodes
+    // carry (a TVDB-id fetch can be answered by TMDB).
+    let metadata_provider = metadata
+        .numbering_provider(if row.tmdb_id.is_some() {
+            "tmdb"
+        } else {
+            "tvdb"
+        })
+        .to_owned();
     match db::shows::create(
         &state.db,
         db::shows::NewShow {
             metadata,
-            metadata_provider: if row.tmdb_id.is_some() {
-                "tmdb"
-            } else {
-                "tvdb"
-            }
-            .to_owned(),
+            metadata_provider,
             root_folder_id,
             folder_name,
             // The `POST /shows` default: episode files sit in season folders.
             season_folder: true,
+            // The `POST /shows` default series type; a request carries
+            // no series type choice.
+            series_type: "standard".to_owned(),
             monitored: true,
             monitor_new_items: "all".to_owned(),
             monitor_option: "all".to_owned(),

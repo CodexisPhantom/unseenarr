@@ -72,6 +72,7 @@ async fn create_show(db: &DatabaseConnection, client: &TmdbClient) -> shows::Mod
             root_folder_id,
             folder_name: "Test Show (2020)".into(),
             season_folder: true,
+            series_type: "standard".into(),
             monitored: true,
             monitor_new_items: "all".into(),
             monitor_option: "all".into(),
@@ -137,6 +138,7 @@ async fn create_with_future_monitors_only_unaired_episodes() {
             root_folder_id: root_folder(&db).await,
             folder_name: "Test Show (2020)".into(),
             season_folder: true,
+            series_type: "standard".into(),
             monitored: true,
             monitor_new_items: "all".into(),
             monitor_option: "future".into(),
@@ -265,6 +267,7 @@ async fn create_show_from_tvdb_stores_both_ids() {
             root_folder_id,
             folder_name: "Harbour Lights".into(),
             season_folder: true,
+            series_type: "standard".into(),
             monitored: true,
             monitor_new_items: "all".into(),
             monitor_option: "all".into(),
@@ -342,6 +345,7 @@ async fn tvdb_episodes_without_absolute_numbers_stay_unnumbered() {
             root_folder_id: root_folder(&db).await,
             folder_name: "Harbour Lights".into(),
             season_folder: true,
+            series_type: "standard".into(),
             monitored: true,
             monitor_new_items: "all".into(),
             monitor_option: "all".into(),
@@ -375,6 +379,7 @@ async fn update_with_seasons_rolls_back_everything_on_an_unknown_season() {
         db::shows::Patch {
             monitored: Some(false),
             season_folder: None,
+            series_type: None,
             monitor_new_items: Some("none".to_owned()),
             tags: None,
             primary_profile_id: None,
@@ -398,6 +403,7 @@ async fn update_with_seasons_rolls_back_everything_on_an_unknown_season() {
         db::shows::Patch {
             monitored: Some(false),
             season_folder: None,
+            series_type: None,
             monitor_new_items: Some("none".to_owned()),
             tags: None,
             primary_profile_id: None,
@@ -454,6 +460,7 @@ async fn create_with_episode_files_stores_the_show_and_its_files_together() {
             root_folder_id: root_folder(&db).await,
             folder_name: "Test Show".into(),
             season_folder: false,
+            series_type: "standard".into(),
             monitored: true,
             monitor_new_items: "all".into(),
             monitor_option: "all".into(),
@@ -494,6 +501,7 @@ async fn create_with_episode_files_rolls_back_for_an_unknown_episode() {
             root_folder_id: root_folder(&db).await,
             folder_name: "Test Show".into(),
             season_folder: true,
+            series_type: "standard".into(),
             monitored: true,
             monitor_new_items: "all".into(),
             monitor_option: "all".into(),
@@ -539,6 +547,7 @@ async fn create_with_episode_files_rolls_back_when_unmonitoring_covered_episodes
             root_folder_id: root_folder(&db).await,
             folder_name: "Test Show".into(),
             season_folder: true,
+            series_type: "standard".into(),
             monitored: true,
             monitor_new_items: "all".into(),
             monitor_option: "missing".into(),
@@ -597,6 +606,7 @@ async fn show_profiles_and_tags_follow_the_movie_rules() {
             root_folder_id: root_folder(&db).await,
             folder_name: "Test Show (2020)".into(),
             season_folder: true,
+            series_type: "standard".into(),
             monitored: true,
             monitor_new_items: "all".into(),
             monitor_option: "all".into(),
@@ -658,6 +668,7 @@ async fn show_profiles_and_tags_follow_the_movie_rules() {
         db::shows::Patch {
             monitored: None,
             season_folder: None,
+            series_type: None,
             monitor_new_items: None,
             tags: None,
             primary_profile_id: Some(default_link),
@@ -689,6 +700,7 @@ async fn show_profiles_and_tags_follow_the_movie_rules() {
         db::shows::Patch {
             monitored: None,
             season_folder: None,
+            series_type: None,
             monitor_new_items: None,
             tags: Some(vec![tag.id]),
             primary_profile_id: None,
@@ -704,6 +716,7 @@ async fn show_profiles_and_tags_follow_the_movie_rules() {
             db::shows::Patch {
                 monitored: None,
                 season_folder: None,
+                series_type: None,
                 monitor_new_items: None,
                 tags: Some(vec![999_999]),
                 primary_profile_id: None,
@@ -729,6 +742,7 @@ async fn a_patch_changes_the_season_folder_choice_and_nothing_else() {
         db::shows::Patch {
             monitored: None,
             season_folder: Some(false),
+            series_type: None,
             monitor_new_items: None,
             tags: None,
             primary_profile_id: None,
@@ -746,6 +760,7 @@ async fn a_patch_changes_the_season_folder_choice_and_nothing_else() {
         db::shows::Patch {
             monitored: Some(false),
             season_folder: None,
+            series_type: None,
             monitor_new_items: None,
             tags: None,
             primary_profile_id: None,
@@ -755,4 +770,143 @@ async fn a_patch_changes_the_season_folder_choice_and_nothing_else() {
     .unwrap();
     assert!(!updated.season_folder);
     assert!(!updated.monitored);
+}
+
+fn metadata(tmdb_id: i32, title: &str) -> db::shows::Metadata {
+    db::shows::Metadata {
+        tmdb_id,
+        tvdb_id: None,
+        imdb_id: None,
+        title: title.into(),
+        original_title: None,
+        sort_title: title.to_lowercase(),
+        year: 2020,
+        overview: None,
+        runtime: Some(45),
+        status: "continuing".into(),
+        network: None,
+        poster_path: None,
+        seasons: vec![db::shows::SeasonMetadata {
+            season_number: 1,
+            episodes: vec![db::shows::EpisodeMetadata {
+                tmdb_id: tmdb_id * 100 + 1,
+                tvdb_id: None,
+                episode_number: 1,
+                absolute_number: None,
+                title: "Pilot".into(),
+                overview: None,
+                air_date: Some("2020-01-01".into()),
+                air_date_utc: None,
+                runtime: Some(45),
+            }],
+        }],
+    }
+}
+
+fn new_show(metadata: db::shows::Metadata, root_folder_id: i32) -> NewShow {
+    NewShow {
+        metadata,
+        metadata_provider: "tmdb".into(),
+        root_folder_id,
+        folder_name: "Show (2020)".into(),
+        monitored: true,
+        monitor_new_items: "all".into(),
+        monitor_option: "all".into(),
+        quality_profile_ids: Vec::new(),
+        tag_ids: Vec::new(),
+        series_type: "standard".into(),
+        season_folder: true,
+    }
+}
+
+#[test]
+fn numbering_provider_follows_the_episodes_not_the_requested_id() {
+    // TMDB episodes carry TMDB ids, whatever id kind was asked with: a
+    // fetch by TVDB id answered through TMDB still numbers by TMDB.
+    let tmdb = metadata(3001, "TMDB Show");
+    assert_eq!(tmdb.numbering_provider("tvdb"), "tmdb");
+    assert_eq!(tmdb.numbering_provider("tmdb"), "tmdb");
+
+    // TVDB episodes carry no TMDB id.
+    let mut tvdb = metadata(3002, "TVDB Show");
+    tvdb.seasons[0].episodes[0].tmdb_id = 0;
+    assert_eq!(tvdb.numbering_provider("tvdb"), "tvdb");
+    assert_eq!(tvdb.numbering_provider("tmdb"), "tvdb");
+
+    // With no episodes to tell, the requested provider stands.
+    let mut empty = metadata(3003, "Empty Show");
+    empty.seasons.clear();
+    assert_eq!(empty.numbering_provider("tvdb"), "tvdb");
+    assert_eq!(empty.numbering_provider("tmdb"), "tmdb");
+}
+
+#[tokio::test]
+async fn create_stores_the_series_type_and_season_folder_it_is_given() {
+    let (db, _dir) = temp_db().await;
+    let root = root_folder(&db).await;
+
+    let mut daily = new_show(metadata(2001, "Daily Show"), root);
+    daily.series_type = "daily".into();
+    daily.season_folder = false;
+    let daily = db::shows::create(&db, daily).await.unwrap();
+    assert_eq!(daily.series_type, "daily");
+    assert!(!daily.season_folder);
+
+    let mut anime = new_show(metadata(2002, "Anime Show"), root);
+    anime.series_type = "anime".into();
+    let anime = db::shows::create(&db, anime).await.unwrap();
+    assert_eq!(anime.series_type, "anime");
+    assert!(anime.season_folder);
+    let stored = db::shows::find(&db, anime.id).await.unwrap().unwrap();
+    assert_eq!(stored.series_type, "anime");
+}
+
+#[tokio::test]
+async fn patch_and_bulk_patch_change_the_series_type_and_season_folder() {
+    let (db, _dir) = temp_db().await;
+    let root = root_folder(&db).await;
+    let show = db::shows::create(&db, new_show(metadata(2003, "Patch Show"), root))
+        .await
+        .unwrap();
+    assert_eq!(show.series_type, "standard");
+    assert!(show.season_folder);
+
+    // An empty patch keeps the stored values.
+    let kept = db::shows::update(&db, show.id, db::shows::Patch::default())
+        .await
+        .unwrap();
+    assert_eq!(kept.series_type, "standard");
+    assert!(kept.season_folder);
+
+    let patched = db::shows::update(
+        &db,
+        show.id,
+        db::shows::Patch {
+            series_type: Some("anime".into()),
+            season_folder: Some(false),
+            ..db::shows::Patch::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(patched.series_type, "anime");
+    assert!(!patched.season_folder);
+
+    let bulk = db::shows::bulk_update(
+        &db,
+        &[show.id],
+        &db::shows::BulkPatch {
+            series_type: Some("daily".into()),
+            season_folder: Some(true),
+            ..db::shows::BulkPatch::default()
+        },
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(bulk[0].series_type, "daily");
+    assert!(bulk[0].season_folder);
+    let stored = db::shows::find(&db, show.id).await.unwrap().unwrap();
+    assert_eq!(stored.series_type, "daily");
+    assert!(stored.season_folder);
 }

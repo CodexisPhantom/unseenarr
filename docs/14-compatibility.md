@@ -60,7 +60,7 @@ movies:
 | Root folders | `GET /rootfolder` | Root folder with the same path (path mapping if mounts differ) |
 | Quality profiles | `GET /qualityprofile` | Show quality profile; Sonarr quality ids are translated to Unseenarr's, and custom format scores are not imported |
 | Tags | `GET /tag` | Tag, matched by label |
-| Series | `GET /series` plus `GET /episode?seriesId=` with its episode files | Show matched by TMDB id, else TVDB id, with seasons, episodes and episode files adopted in place; the source's monitored flags are kept |
+| Series | `GET /series` plus `GET /episode?seriesId=` with its episode files | Show matched by TMDB id, else TVDB id, with seasons, episodes and episode files adopted in place; the source's monitored flags and series type are kept |
 | Indexers | `GET /indexer` | Torznab indexers only; secrets are masked upstream, so entries arrive disabled; TV categories are kept |
 | Download clients | `GET /downloadclient` | qBittorrent only (`tvCategory`); password must be re-entered |
 
@@ -332,18 +332,15 @@ Notes:
 - Sonarr v4 has no language profiles and Seerr tolerates the failure of
   `GET /languageprofile`. Draft answer: return an empty list.
 - Seerr sends `monitorNewItems` and `seriesType` (`standard`, `daily`,
-  `anime`) on `POST /series`. `monitorNewItems` and `seasonFolder` are
-  stored on the show; `seriesType` is accepted and ignored, so a series
-  added through the compat API keeps the stored series type (`standard`)
-  until the shows layer learns to set it.
+  `anime`) on `POST /series`. `monitorNewItems`, `seriesType` and
+  `seasonFolder` are stored on the show.
 - `/series` with a `PUT` body carries the whole resource. Seerr changes only
   `monitored`, `tags` and the season list; Unseenarr applies `monitored`,
-  `monitorNewItems`, `seasonFolder` and the season list (each season flag
-  cascades to its episodes). `qualityProfileId`, `tags` and `seriesType`
-  are accepted and ignored: a show has no quality profile or tags in
-  Unseenarr, so series resources read back `qualityProfileId: 0` and
-  `tags: []`. The show change and the season list are stored in one
-  transaction. A season number the series does not have returns a `400`
+  `monitorNewItems`, `seriesType`, `seasonFolder` and the season list
+  (each season flag cascades to its episodes). `qualityProfileId` and
+  `tags` are accepted and ignored on a single update: series resources
+  read back the stored values. The show change and the season list are
+  stored in one transaction. A season number the series does not have returns a `400`
   validation array on `seasons` and changes nothing.
 - `POST /series`: unless `addOptions.monitor` is sent, the `seasons` list
   decides which seasons and episodes start out monitored (an explicit
@@ -619,9 +616,9 @@ are written with their M6 issues.
   follows `applyTags` (`add`, `remove` or `replace`; absent means
   `replace`). `rootFolderPath`, `moveFiles`, `deleteFiles` and
   `addImportExclusion` on the editor resource are accepted and ignored,
-  as are `language`, `seriesType` and
-  `addImportListExclusion` on the series editor. `seasonFolder` is
-  applied on the editor too, as on `PUT /series`. The upstream bulk
+  as are `language` and `addImportListExclusion` on the series editor;
+  `seriesType` and `seasonFolder` there are set on every series, as on
+  `PUT /series`. The upstream bulk
   deletes (`DELETE /movie/editor`, `DELETE /series/editor`) are not
   implemented.
 - `POST /seasonpass` (#354) sets the monitored flag of each listed series

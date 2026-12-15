@@ -773,14 +773,16 @@ impl SeriesRequest {
 
 /// The body of `PUT /series/editor`. A client sends the fields it knows, so
 /// everything is optional and anything else is ignored. `language`,
-/// `seriesType`, `rootFolderPath`, `moveFiles`,
-/// `deleteFiles` and `addImportListExclusion` ride along in the upstream
-/// resource; the API layer accepts and ignores them (docs/14).
+/// `rootFolderPath`, `moveFiles`, `deleteFiles` and
+/// `addImportListExclusion` ride along in the upstream resource; the API
+/// layer accepts and ignores them (docs/14). `seriesType` and
+/// `seasonFolder` are carried through like the other show fields.
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SeriesEditorRequest {
     pub series_ids: Option<Vec<i32>>,
     pub monitored: Option<bool>,
+    pub series_type: Option<SeriesTypes>,
     pub season_folder: Option<bool>,
     pub monitor_new_items: Option<NewItemMonitorTypes>,
     pub quality_profile_id: Option<i32>,
@@ -796,6 +798,7 @@ pub struct UpdateSeriesEditor {
     pub series_ids: Vec<i32>,
     pub quality_profile_id: Option<i32>,
     pub monitored: Option<bool>,
+    pub series_type: Option<SeriesTypes>,
     pub season_folder: Option<bool>,
     pub monitor_new_items: Option<NewItemMonitorTypes>,
     /// Replaces the whole tag set.
@@ -827,6 +830,7 @@ impl SeriesEditorRequest {
             series_ids,
             quality_profile_id: self.quality_profile_id.filter(|id| *id > 0),
             monitored: self.monitored,
+            series_type: self.series_type,
             season_folder: self.season_folder,
             monitor_new_items: self.monitor_new_items,
             tags,
@@ -2010,7 +2014,7 @@ mod tests {
     #[test]
     fn a_series_editor_and_seasonpass_body_are_read() {
         let editor = serde_json::from_str::<SeriesEditorRequest>(
-            r#"{"seriesIds": [1, 0, 2], "monitored": true, "monitorNewItems": "none", "tags": [3], "applyTags": "add", "rootFolderPath": "/elsewhere"}"#,
+            r#"{"seriesIds": [1, 0, 2], "monitored": true, "monitorNewItems": "none", "seriesType": "anime", "seasonFolder": false, "tags": [3], "applyTags": "add", "rootFolderPath": "/elsewhere"}"#,
         )
         .unwrap()
         .into_editor()
@@ -2018,6 +2022,8 @@ mod tests {
         assert_eq!(editor.series_ids, [1, 2]);
         assert_eq!(editor.monitored, Some(true));
         assert_eq!(editor.monitor_new_items, Some(NewItemMonitorTypes::None));
+        assert_eq!(editor.series_type, Some(SeriesTypes::Anime));
+        assert_eq!(editor.season_folder, Some(false));
         assert_eq!(editor.tags, None);
         assert_eq!(editor.add_tags, [3]);
         assert_eq!(

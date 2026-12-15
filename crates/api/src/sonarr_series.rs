@@ -6,8 +6,8 @@
 //! Writes mirror the native `shows` handlers and the Radarr compat movie
 //! writes. The resource shows the show's primary quality profile, tags
 //! and aliases. On a request, `qualityProfileId` is honoured when it
-//! names a show quality profile and `tags` replace the stored tag set;
-//! `seriesType` and `seasonFolder` keep the stored defaults. The
+//! names a show quality profile, `tags` replace the stored tag set, and
+//! `seriesType` and `seasonFolder` are stored on the show. The
 //! episode search behind `addOptions.searchForMissingEpisodes` awaits the
 //! compat command work (#79): the add still succeeds and the search is
 //! skipped with a `warn` log line.
@@ -658,10 +658,11 @@ pub async fn lookup_series(
 /// `POST /sonarr/api/v3/series` (`library:add`).
 ///
 /// Seerr sends the TVDB id (no TMDB id), a quality profile id, a root folder
-/// path, the season list and `addOptions`. The profile id, tags, series type
-/// and season folder flag are accepted and ignored (see the module note);
-/// unless `addOptions.monitor` is sent, the season list decides which
-/// seasons and episodes start out monitored.
+/// path, the season list and `addOptions`. The series type and season
+/// folder flag are stored on the new show; the profile id counts only when
+/// it names a show quality profile (see the module note). Unless
+/// `addOptions.monitor` is sent, the season list decides which seasons and
+/// episodes start out monitored.
 pub async fn create_series(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
@@ -797,14 +798,19 @@ pub async fn create_series(
     } else {
         Vec::new()
     };
+    // The fetch by TVDB id can be answered by TMDB when no TVDB key is
+    // set; record the provider the fetched episodes came from, as a
+    // refresh asks the numbering provider only.
+    let metadata_provider = metadata.numbering_provider("tvdb").to_owned();
     let created = db::shows::create_with_season_flags(
         &state.db,
         db::shows::NewShow {
             metadata,
-            metadata_provider: "tvdb".to_owned(),
+            metadata_provider,
             root_folder_id: folder.id,
             folder_name,
             season_folder: add.season_folder,
+            series_type: add.series_type.wire().to_owned(),
             monitored: add.monitored,
             monitor_new_items: add.monitor_new_items.wire().to_owned(),
             monitor_option,
@@ -858,9 +864,9 @@ pub async fn create_series(
 /// `PUT /sonarr/api/v3/series` (`library:edit`).
 ///
 /// The body carries the whole series resource. Applied here: `monitored`,
-/// `monitorNewItems` and the season list (each season flag cascades to its
-/// episodes). `qualityProfileId`, `tags` and `seriesType` are accepted
-/// and ignored (see the module note); `seasonFolder` is applied.
+/// `monitorNewItems`, `seriesType`, `seasonFolder` and the season list
+/// (each season flag cascades to its episodes). `qualityProfileId` and
+/// `tags` are accepted and ignored (see the module note).
 pub async fn update_series(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
@@ -898,6 +904,7 @@ pub async fn update_series(
         }
     }
     let before_monitored = show.monitored;
+    let before_series_type = show.series_type.clone();
     let before_monitor_new_items = show.monitor_new_items.clone();
     // Show patch and season flags share one transaction: a failure midway
     // (for example a season deleted since the check above) rolls both
@@ -915,6 +922,7 @@ pub async fn update_series(
         update.id,
         db::shows::Patch {
             monitored: update.monitored,
+            series_type: update.series_type.map(|value| value.wire().to_owned()),
             season_folder: update.season_folder,
             monitor_new_items: update
                 .monitor_new_items
@@ -952,6 +960,7 @@ pub async fn update_series(
                 &before_monitor_new_items,
                 &updated.monitor_new_items,
             )
+            .field("seriesType", &before_series_type, &updated.series_type)
             .into_data(),
     );
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
@@ -966,10 +975,10 @@ pub async fn update_series(
 /// (an attach needs `library:add` in the series' library, as in the native
 /// profile routes). `tags` follows `applyTags` (`add`, `remove` or
 /// `replace`, default `replace`) instead of the single update's
-/// accepted-and-ignored tags. `seasonFolder` is applied, as on
-/// `PUT /series`. `rootFolderPath`, `language`, `seriesType`,
+/// accepted-and-ignored tags. `seriesType` and `seasonFolder` are set on
+/// every series, as on `PUT /series`. `rootFolderPath`, `language`,
 /// `moveFiles`, `deleteFiles` and `addImportListExclusion`
-/// are accepted and ignored, as on `PUT /series`; the root folder is set
+/// are accepted and ignored; the root folder is set
 /// at add time (docs/14). Every id must name a series in scope; one
 /// missing or out-of-scope id refuses the whole request and changes
 /// nothing.
@@ -1025,6 +1034,7 @@ pub async fn bulk_update_series(
     let mut library_ids: Vec<i32> = Vec::with_capacity(shows.len());
     struct SeriesBefore {
         monitored: bool,
+        series_type: String,
         monitor_new_items: String,
         tags: Vec<i32>,
         quality_profile_id: Option<i32>,
@@ -1056,6 +1066,7 @@ pub async fn bulk_update_series(
             .map(|link| link.quality_profile_id);
         before.push(SeriesBefore {
             monitored: show.monitored,
+            series_type: show.series_type.clone(),
             monitor_new_items: show.monitor_new_items.clone(),
             tags: db::shows::tag_ids_of(&state.db, show.id)
                 .await
@@ -1070,6 +1081,7 @@ pub async fn bulk_update_series(
         &ids,
         &db::shows::BulkPatch {
             monitored: update.monitored,
+            series_type: update.series_type.map(|value| value.wire().to_owned()),
             season_folder: update.season_folder,
             monitor_new_items: update
                 .monitor_new_items
@@ -1116,6 +1128,7 @@ pub async fn bulk_update_series(
                 .field("monitorNewItems", before_new_items, &show.monitor_new_items)
                 .field("tags", before_tags, &after_tags)
                 .field("qualityProfileId", before_quality, after_quality)
+                .field("seriesType", &before.series_type, &show.series_type)
                 .into_data(),
         );
         record(&state, &actor, &ip, event).await;

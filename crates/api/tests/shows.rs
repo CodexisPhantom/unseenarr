@@ -378,6 +378,29 @@ async fn adding_a_show_fetches_metadata_and_names_the_folder() {
 }
 
 #[tokio::test]
+async fn adding_a_show_stores_series_type_and_season_folder() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let mut body = add_body(&lib);
+    body["seriesType"] = json!("anime");
+    body["seasonFolder"] = json!(false);
+
+    let (status, show) = lib.app.owner(Method::POST, SHOWS, Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{show}");
+    assert_eq!(show["seriesType"], "anime");
+    assert_eq!(show["seasonFolder"], false);
+
+    let (status, one) = lib
+        .app
+        .owner(Method::GET, &format!("{SHOWS}/{}", show["id"]), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(one["seriesType"], "anime");
+    assert_eq!(one["seasonFolder"], false);
+}
+
+#[tokio::test]
 async fn monitor_option_all_monitors_everything_but_specials() {
     let server = MockServer::start().await;
     tmdb_show(&server).await;
@@ -472,6 +495,7 @@ async fn add_rejects_bad_input_without_calling_tmdb() {
         ("rootFolderId", json!({ "rootFolderId": 9999 })),
         ("monitorOption", json!({ "monitorOption": "sometimes" })),
         ("monitorNewItems", json!({ "monitorNewItems": "sometimes" })),
+        ("seriesType", json!({ "seriesType": "miniseries" })),
     ] {
         let mut request = add_body(&lib);
         request
@@ -577,7 +601,7 @@ async fn patching_an_episode_changes_only_that_episode() {
 }
 
 #[tokio::test]
-async fn patching_a_show_changes_monitored_and_monitor_new_items() {
+async fn patching_a_show_changes_monitored_series_type_and_season_folder() {
     let server = MockServer::start().await;
     tmdb_show(&server).await;
     let lib = library(&server).await;
@@ -589,22 +613,27 @@ async fn patching_a_show_changes_monitored_and_monitor_new_items() {
         .owner(
             Method::PATCH,
             &path,
-            Some(json!({ "monitored": false, "monitorNewItems": "none" })),
+            Some(json!({
+                "monitored": false,
+                "seriesType": "daily",
+                "seasonFolder": false,
+                "monitorNewItems": "none"
+            })),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{patched}");
     assert_eq!(patched["monitored"], false);
+    assert_eq!(patched["seriesType"], "daily");
+    assert_eq!(patched["seasonFolder"], false);
     assert_eq!(patched["monitorNewItems"], "none");
 
-    let (status, reply) = lib
-        .app
-        .owner(
-            Method::PATCH,
-            &path,
-            Some(json!({ "monitorNewItems": "sometimes" })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    for body in [
+        json!({ "monitorNewItems": "sometimes" }),
+        json!({ "seriesType": "sometimes" }),
+    ] {
+        let (status, reply) = lib.app.owner(Method::PATCH, &path, Some(body)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    }
     let (status, _) = lib
         .app
         .owner(Method::PATCH, &format!("{SHOWS}/999"), Some(json!({})))

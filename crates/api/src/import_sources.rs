@@ -2079,6 +2079,7 @@ impl SonarrRun<'_> {
             root_folder_id: root_id,
             folder_name: folder_name.clone(),
             season_folder: series.season_folder,
+            series_type: series.series_type.wire().to_owned(),
             monitored: series.monitored,
             monitor_new_items: match series.monitor_new_items {
                 arr_compat::sonarr::dto::NewItemMonitorTypes::All => "all",
