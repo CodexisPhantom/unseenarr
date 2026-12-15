@@ -1780,6 +1780,24 @@ pub async fn refresh(
         .exec(&txn)
         .await?;
 
+    // The provider ids the answer itself assigns, to any episode. A
+    // stored id is kept only when the answer omits it outright: keeping
+    // an id the answer gave to another episode would either mislabel
+    // this row or break the unique index when that episode is stored.
+    let claimed_tmdb: std::collections::HashSet<i32> = meta
+        .seasons
+        .iter()
+        .flat_map(|season| &season.episodes)
+        .map(|episode| episode.tmdb_id)
+        .filter(|value| *value != 0)
+        .collect();
+    let claimed_tvdb: std::collections::HashSet<i32> = meta
+        .seasons
+        .iter()
+        .flat_map(|season| &season.episodes)
+        .filter_map(|episode| episode.tvdb_id)
+        .collect();
+
     for season in &meta.seasons {
         let season_monitored = match season_flags.get(&season.season_number) {
             Some(monitored) => *monitored,
@@ -1809,11 +1827,13 @@ pub async fn refresh(
                     row.air_date_utc = Set(episode.air_date_utc.clone());
                     row.runtime = Set(episode.runtime);
                     row.tmdb_id = Set(if episode.tmdb_id == 0 {
-                        kept_tmdb
+                        kept_tmdb.filter(|value| !claimed_tmdb.contains(value))
                     } else {
                         Some(episode.tmdb_id)
                     });
-                    row.tvdb_id = Set(episode.tvdb_id.or(kept_tvdb));
+                    row.tvdb_id = Set(episode
+                        .tvdb_id
+                        .or_else(|| kept_tvdb.filter(|value| !claimed_tvdb.contains(value))));
                     row.updated_at = Set(now.clone());
                     row.update(&txn).await?;
                 }
@@ -1833,8 +1853,11 @@ pub async fn refresh(
         .from(downloads::Entity)
         .and_where(downloads::Column::State.is_not_in(FINAL_STATES.iter().copied()))
         .to_owned();
-    let gone: Vec<i32> = stored.values().map(|episode| episode.id).collect();
-    for episode_id in gone {
+    let gone: Vec<(i32, Option<i32>, Option<i32>)> = stored
+        .values()
+        .map(|episode| (episode.id, episode.tmdb_id, episode.tvdb_id))
+        .collect();
+    for (episode_id, kept_tmdb, kept_tvdb) in gone {
         let has_file = episode_file_episodes::Entity::find()
             .filter(episode_file_episodes::Column::EpisodeId.eq(episode_id))
             .one(&txn)
@@ -1847,8 +1870,13 @@ pub async fn refresh(
             .await?
             .is_some();
         if has_file || has_download {
+            // The row stays for its file or download, so its provider
+            // ids stay too (cleared above, restored here) unless the
+            // answer assigned them to another episode.
             episodes::ActiveModel {
                 id: Set(episode_id),
+                tmdb_id: Set(kept_tmdb.filter(|value| !claimed_tmdb.contains(value))),
+                tvdb_id: Set(kept_tvdb.filter(|value| !claimed_tvdb.contains(value))),
                 monitored: Set(false),
                 updated_at: Set(now.clone()),
                 ..Default::default()
@@ -2008,11 +2036,11 @@ mod tests {
             }
         }
 
-        fn season(title: &str, tvdb_id: Option<i32>) -> SeasonDetails {
+        fn season(title: &str, tvdb_id: Option<i32>, tmdb_id: i32) -> SeasonDetails {
             SeasonDetails {
                 season_number: 1,
                 episodes: vec![EpisodeDetails {
-                    tmdb_id: 101,
+                    tmdb_id,
                     tvdb_id,
                     absolute_number: None,
                     episode_number: 1,
@@ -2049,17 +2077,74 @@ mod tests {
 
         async fn season(&self, _: i32, _: i32) -> Result<SeasonDetails, MetadataError> {
             self.note("season");
-            Ok(Self::season("tmdb episode", None))
+            Ok(Self::season("tmdb episode", None, 101))
         }
 
         async fn show_details_by_tvdb_id(&self, _: i32) -> Result<ShowDetails, MetadataError> {
             self.note("show_details_by_tvdb_id");
-            Ok(Self::details())
+            // Like the TVDB client, this answer names no TMDB ids: the
+            // show summary's is 0 and its episodes carry none.
+            let mut details = Self::details();
+            details.summary.tmdb_id = 0;
+            Ok(details)
         }
 
         async fn season_by_tvdb_id(&self, _: i32, _: i32) -> Result<SeasonDetails, MetadataError> {
             self.note("season_by_tvdb_id");
-            Ok(Self::season("tvdb episode", Some(201)))
+            Ok(Self::season("tvdb episode", Some(201), 0))
+        }
+    }
+
+    /// A TMDB answer where episode 1 carries no TMDB id and episode 2
+    /// carries the id episode 1 used to have (the provider renumbered
+    /// the season), so keeping episode 1's old id would collide with
+    /// episode 2's.
+    struct ClaimingProvider;
+
+    #[async_trait::async_trait]
+    impl TvMetadataProvider for ClaimingProvider {
+        async fn search_shows(&self, _: &str) -> Result<Vec<ShowSummary>, MetadataError> {
+            Ok(Vec::new())
+        }
+
+        async fn find_shows_by_imdb_id(&self, _: &str) -> Result<Vec<ShowSummary>, MetadataError> {
+            Ok(Vec::new())
+        }
+
+        async fn find_shows_by_tvdb_id(&self, _: i32) -> Result<Vec<ShowSummary>, MetadataError> {
+            Ok(Vec::new())
+        }
+
+        async fn show_details(&self, _: i32) -> Result<ShowDetails, MetadataError> {
+            Ok(NumberingProvider::details())
+        }
+
+        async fn season(&self, _: i32, _: i32) -> Result<SeasonDetails, MetadataError> {
+            Ok(SeasonDetails {
+                season_number: 1,
+                episodes: vec![
+                    EpisodeDetails {
+                        tmdb_id: 0,
+                        tvdb_id: None,
+                        absolute_number: Some(1),
+                        episode_number: 1,
+                        title: "renumbered first".into(),
+                        overview: String::new(),
+                        air_date: Some("2020-01-02".into()),
+                        runtime_minutes: None,
+                    },
+                    EpisodeDetails {
+                        tmdb_id: 101,
+                        tvdb_id: Some(201),
+                        absolute_number: Some(2),
+                        episode_number: 2,
+                        title: "renumbered second".into(),
+                        overview: String::new(),
+                        air_date: Some("2020-01-03".into()),
+                        runtime_minutes: None,
+                    },
+                ],
+            })
         }
     }
 
@@ -2554,6 +2639,20 @@ mod tests {
         let tvdb_show = show_with_provider(&db, "tvdb", Some(5), Some(10), root).await;
         season(&db, tvdb_show, 1, true).await;
         let stored_episode = episode(&db, tvdb_show, 1, 1, true).await;
+        // The episode's TMDB id and the show's IMDb id are stored, but
+        // the TVDB answer carries neither kind of id.
+        let row = episodes_by_ids(&db, &[stored_episode])
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut row: episodes::ActiveModel = row.into();
+        row.tmdb_id = Set(Some(99));
+        row.update(&db).await.unwrap();
+        let row = find(&db, tvdb_show).await.unwrap().unwrap();
+        let mut row: shows::ActiveModel = row.into();
+        row.imdb_id = Set(Some("tt9".into()));
+        row.update(&db).await.unwrap();
         let provider = NumberingProvider {
             calls: std::sync::Mutex::new(Vec::new()),
         };
@@ -2565,11 +2664,15 @@ mod tests {
             ["show_details_by_tvdb_id", "season_by_tvdb_id"]
         );
         assert_eq!(refreshed.tvdb_id, Some(5));
+        // Kept, not erased: the TVDB answer named no TMDB or IMDb id.
+        assert_eq!(refreshed.tmdb_id, Some(10));
+        assert_eq!(refreshed.imdb_id.as_deref(), Some("tt9"));
         let episodes = episodes_of(&db, tvdb_show).await.unwrap();
         assert_eq!(episodes.len(), 1);
         assert_eq!(episodes[0].id, stored_episode);
         assert_eq!(episodes[0].title, "tvdb episode");
         assert_eq!(episodes[0].tvdb_id, Some(201));
+        assert_eq!(episodes[0].tmdb_id, Some(99));
     }
 
     #[tokio::test]
@@ -2622,6 +2725,81 @@ mod tests {
             Err(ShowError::NoNumberingId)
         ));
         assert!(provider.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn refresh_keeps_the_ids_of_a_dropped_episode_its_file_keeps() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        // Numbered by TMDB. The refresh provider lists no seasons, so
+        // it drops this episode; its file keeps the row (unmonitored).
+        let id = show(&db, None, Some(10), "alpha", root).await;
+        season(&db, id, 1, true).await;
+        let episode_id = episode(&db, id, 1, 1, true).await;
+        let row = episodes_by_ids(&db, &[episode_id])
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut row: episodes::ActiveModel = row.into();
+        row.tmdb_id = Set(Some(101));
+        row.tvdb_id = Set(Some(99));
+        row.update(&db).await.unwrap();
+        let row = find(&db, id).await.unwrap().unwrap();
+        let mut row: shows::ActiveModel = row.into();
+        row.tvdb_id = Set(Some(7));
+        row.imdb_id = Set(Some("tt9".into()));
+        row.update(&db).await.unwrap();
+        let file_id = file(&db, id, "S01E01.mkv").await;
+        link_file(&db, file_id, episode_id).await;
+
+        let refreshed = refresh(&db, &RefreshProvider, id).await.unwrap();
+
+        assert_eq!(refreshed.tvdb_id, Some(7));
+        assert_eq!(refreshed.imdb_id.as_deref(), Some("tt9"));
+        let episodes = episodes_of(&db, id).await.unwrap();
+        assert_eq!(episodes.len(), 1);
+        assert_eq!(episodes[0].id, episode_id);
+        assert!(!episodes[0].monitored);
+        // Cleared on the way through by the renumber guard, then
+        // restored because the row stayed.
+        assert_eq!(episodes[0].tmdb_id, Some(101));
+        assert_eq!(episodes[0].tvdb_id, Some(99));
+    }
+
+    #[tokio::test]
+    async fn refresh_does_not_keep_an_id_the_answer_gave_to_another_episode() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let id = show_with_provider(&db, "tmdb", Some(7), Some(10), root).await;
+        season(&db, id, 1, true).await;
+        let first = episode(&db, id, 1, 1, true).await;
+        let second = episode(&db, id, 1, 2, true).await;
+        for (episode_id, tmdb_id, tvdb_id) in [(first, 101, 99), (second, 202, 98)] {
+            let row = episodes_by_ids(&db, &[episode_id])
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            let mut row: episodes::ActiveModel = row.into();
+            row.tmdb_id = Set(Some(tmdb_id));
+            row.tvdb_id = Set(Some(tvdb_id));
+            row.update(&db).await.unwrap();
+        }
+
+        refresh(&db, &ClaimingProvider, id).await.unwrap();
+
+        let episodes = episodes_of(&db, id).await.unwrap();
+        assert_eq!(episodes.len(), 2);
+        // Episode 1's old TMDB id now belongs to episode 2, so it is
+        // not kept (keeping it would break the unique index); its
+        // TVDB id, which the answer omits outright, stays.
+        assert_eq!(episodes[0].id, first);
+        assert_eq!(episodes[0].tmdb_id, None);
+        assert_eq!(episodes[0].tvdb_id, Some(99));
+        assert_eq!(episodes[1].id, second);
+        assert_eq!(episodes[1].tmdb_id, Some(101));
+        assert_eq!(episodes[1].tvdb_id, Some(201));
     }
 
     #[tokio::test]
