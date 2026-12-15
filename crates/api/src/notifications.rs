@@ -63,8 +63,10 @@ pub struct NotificationTarget {
     has_url: bool,
     /// A URL is stored but cannot be decrypted: enter it again.
     url_must_be_reentered: bool,
-    /// `grabbed`, `imported` and `failed`. The `radarr_webhook` and
-    /// `sonarr_webhook` kinds only send `grabbed` and `imported`.
+    /// `grabbed`, `imported`, `failed` and the request events
+    /// `request_created`, `request_approved`, `request_denied` and
+    /// `request_fulfilled`. The `radarr_webhook` and `sonarr_webhook`
+    /// kinds only send `grabbed` and `imported`.
     events: Vec<String>,
     enabled: bool,
     created_at: String,
@@ -88,9 +90,10 @@ pub struct NewNotificationTarget {
     kind: String,
     /// Stored encrypted and never returned.
     url: String,
-    /// At least one of `grabbed`, `imported` and `failed`. The
-    /// `radarr_webhook` and `sonarr_webhook` kinds only send `grabbed`
-    /// and `imported`, so `failed` is rejected for them.
+    /// At least one of `grabbed`, `imported`, `failed` and the request
+    /// events in [`db::notifications::EVENTS`]. The `radarr_webhook` and
+    /// `sonarr_webhook` kinds only send `grabbed` and `imported`, so the
+    /// other events are rejected for them.
     events: Vec<String>,
     #[serde(default = "default_true")]
     enabled: bool,
@@ -205,15 +208,20 @@ fn is_arr_kind(kind: &str) -> bool {
 }
 
 /// Validates the events for one kind. The arr-shaped kinds have no
-/// `failed` payload shape, so selecting `failed` for one is refused
-/// instead of being stored and then silently dropped at delivery.
+/// payload shape for `failed` or the request events, so selecting any
+/// of those for one is refused instead of being stored and then
+/// silently dropped at delivery.
 fn checked_kind_events(kind: &str, events: &[String]) -> Result<Vec<String>, Problem> {
     let ordered = checked_events(events)?;
-    if is_arr_kind(kind) && ordered.iter().any(|event| event == "failed") {
+    if is_arr_kind(kind)
+        && let Some(event) = ordered
+            .iter()
+            .find(|event| !matches!(event.as_str(), "grabbed" | "imported"))
+    {
         return Err(Problem::validation(
             "events",
             &format!(
-                "`failed` is not supported for `{kind}` targets; they only send `grabbed` and `imported`"
+                "`{event}` is not supported for `{kind}` targets; they only send `grabbed` and `imported`"
             ),
         ));
     }
@@ -649,13 +657,17 @@ pub async fn notify(state: &AppState, event: &str, mut payload: Value) {
 }
 
 fn discord_content(event: &str, payload: &Value) -> String {
-    let title = ["movieTitle", "releaseTitle"]
+    let title = ["movieTitle", "releaseTitle", "title"]
         .iter()
         .find_map(|key| payload.get(key).and_then(Value::as_str))
         .unwrap_or("a movie");
     match event {
         "grabbed" => format!("Grabbed {title}"),
         "imported" => format!("Imported {title}"),
+        "request_created" => format!("Requested {title}"),
+        "request_approved" => format!("Approved request for {title}"),
+        "request_denied" => format!("Denied request for {title}"),
+        "request_fulfilled" => format!("Fulfilled request for {title}"),
         "test" => "Test notification".to_owned(),
         "failed" => match payload.get("message").and_then(Value::as_str) {
             Some(message) if !message.is_empty() => format!("Failed {title}: {message}"),
@@ -1470,11 +1482,26 @@ mod tests {
             assert_eq!(error.errors[0].field, "events");
             assert!(error.errors[0].message.contains("`failed`"), "{error:?}");
             assert!(error.errors[0].message.contains(kind), "{error:?}");
+            // The request events are dropped for arr kinds too, so
+            // selecting one is refused the same way.
+            let error =
+                checked_kind_events(kind, &events(&["grabbed", "request_created"])).unwrap_err();
+            assert_eq!(error.status, 422);
+            assert!(
+                error.errors[0].message.contains("`request_created`"),
+                "{error:?}"
+            );
+            assert!(error.errors[0].message.contains(kind), "{error:?}");
         }
         for kind in [WEBHOOK, DISCORD] {
             assert_eq!(
                 checked_kind_events(kind, &events(&["failed"])).unwrap(),
                 ["failed"]
+            );
+            assert_eq!(
+                checked_kind_events(kind, &events(&["request_created", "request_fulfilled"]))
+                    .unwrap(),
+                ["request_created", "request_fulfilled"]
             );
         }
     }

@@ -979,6 +979,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/me/requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The caller's own requests, newest first. */
+        get: operations["list_my_requests"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/metrics": {
         parameters: {
             query?: never;
@@ -1569,6 +1586,156 @@ export interface paths {
          *     movie, and records the download as `queued`.
          */
         post: operations["grab_release"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The approver inbox: the requests of the libraries the caller holds
+         *     `requests:approve` for, `pending` first.
+         */
+        get: operations["list_requests"];
+        put?: never;
+        /**
+         * Creates a `pending` request for a movie or a show that is not in the
+         *     library yet. Title, year and ids are copied from the provider now; the
+         *     add at fulfilment re-reads the provider item.
+         */
+        post: operations["create_request"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/requests/lookup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Finds movies or shows on the metadata providers for a requester, who
+         *     holds `requests:create` but needs no `library:add`. The `targetKind`
+         *     query parameter picks the form; an id that matches nothing gives an
+         *     empty list, as on the `library:add` lookup routes.
+         */
+        get: operations["lookup_request_target"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/requests/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * One request, visible to its requester and to holders of
+         *     `requests:approve` in its library. Everyone else gets a 404: the
+         *     handler checks visibility because both audiences must reach the route
+         *     (docs/05-api.md).
+         */
+        get: operations["get_request"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/requests/{id}/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Approves a `pending` request and fulfils it through the normal add,
+         *     under the approver's `library:add` at this moment. The response is the
+         *     fulfilled request, or the `failed` one with its reason.
+         */
+        post: operations["approve_request"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/requests/{id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancels the caller's own `pending` request. Another user's request,
+         *     or one outside the caller's libraries, answers 404.
+         */
+        post: operations["cancel_request"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/requests/{id}/deny": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Denies a `pending` request, with an optional reason the requester can
+         *     read.
+         */
+        post: operations["deny_request"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/requests/{id}/retry-fulfilment": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Re-runs fulfilment for a `failed` request, under the retrying
+         *     approver's `library:add` now.
+         */
+        post: operations["retry_fulfilment"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2876,6 +3043,10 @@ export interface components {
         };
         /** @enum {string} */
         DatabaseStatus: "ok" | "error";
+        DenyRequest: {
+            /** @description Optional reason the requester can read on the request. */
+            reason?: string | null;
+        };
         DirectGrants: {
             /** @description Replaces the direct grants (all libraries). */
             permissions?: components["schemas"]["Permission"][];
@@ -3430,6 +3601,54 @@ export interface components {
              */
             twoFactorRequired: boolean;
         };
+        /**
+         * @description A request as the API writes it: the stored snapshot plus its state and
+         *     decision trail.
+         */
+        MediaRequest: {
+            createdAt: string;
+            decidedAt?: string | null;
+            decidedBy?: string | null;
+            decidedByName?: string | null;
+            denyReason?: string | null;
+            expiresAt?: string | null;
+            failureReason?: string | null;
+            /** Format: int32 */
+            id: number;
+            /** Format: int32 */
+            libraryId: number;
+            message?: string | null;
+            /** Format: int32 */
+            movieId?: number | null;
+            /** Format: int32 */
+            qualityProfileId?: number | null;
+            /**
+             * @description The chosen profile's name at creation, kept even when the profile
+             *     is deleted later (fulfilment then falls back to the add defaults).
+             */
+            qualityProfileName?: string | null;
+            requesterId?: string | null;
+            requesterName: string;
+            /** Format: int32 */
+            rootFolderId?: number | null;
+            /** Format: int32 */
+            showId?: number | null;
+            /**
+             * @description `pending`, `approved`, `denied`, `cancelled`, `expired`,
+             *     `fulfilled` or `failed`.
+             */
+            state: string;
+            /** @description `movie` or `show`. */
+            targetKind: string;
+            title: string;
+            /** Format: int32 */
+            tmdbId?: number | null;
+            /** Format: int32 */
+            tvdbId?: number | null;
+            updatedAt: string;
+            /** Format: int32 */
+            year?: number | null;
+        };
         /** @description A movie of the collection that is not in the library. */
         MissingMovie: {
             overview?: string | null;
@@ -3767,6 +3986,31 @@ export interface components {
             items: components["schemas"]["LanguageItem"][];
             name: string;
         };
+        NewMediaRequest: {
+            /** @description Optional message for the approver. */
+            message?: string | null;
+            /**
+             * Format: int32
+             * @description Optional quality profile of the target kind. Without one, the add
+             *     defaults apply at fulfilment.
+             */
+            qualityProfileId?: number | null;
+            /** Format: int32 */
+            rootFolderId: number;
+            /** @description `movie` or `show`. */
+            targetKind: string;
+            /**
+             * Format: int32
+             * @description Required for a movie. For a show, `tmdbId` or `tvdbId` (or both)
+             *     is required.
+             */
+            tmdbId?: number | null;
+            /**
+             * Format: int32
+             * @description Shows only.
+             */
+            tvdbId?: number | null;
+        };
         NewMovie: {
             minimumAvailability?: string;
             monitored?: boolean;
@@ -3792,9 +4036,10 @@ export interface components {
         NewNotificationTarget: {
             enabled?: boolean;
             /**
-             * @description At least one of `grabbed`, `imported` and `failed`. The
-             *     `radarr_webhook` and `sonarr_webhook` kinds only send `grabbed`
-             *     and `imported`, so `failed` is rejected for them.
+             * @description At least one of `grabbed`, `imported`, `failed` and the request
+             *     events in [`db::notifications::EVENTS`]. The `radarr_webhook` and
+             *     `sonarr_webhook` kinds only send `grabbed` and `imported`, so the
+             *     other events are rejected for them.
              */
             events: string[];
             /**
@@ -3942,8 +4187,10 @@ export interface components {
             createdAt: string;
             enabled: boolean;
             /**
-             * @description `grabbed`, `imported` and `failed`. The `radarr_webhook` and
-             *     `sonarr_webhook` kinds only send `grabbed` and `imported`.
+             * @description `grabbed`, `imported`, `failed` and the request events
+             *     `request_created`, `request_approved`, `request_denied` and
+             *     `request_fulfilled`. The `radarr_webhook` and `sonarr_webhook`
+             *     kinds only send `grabbed` and `imported`.
              */
             events: string[];
             /** @description The URL itself is never returned. */
@@ -4381,6 +4628,32 @@ export interface components {
             rootFolders: components["schemas"]["Counts"];
             series: components["schemas"]["Counts"];
             tags: components["schemas"]["Counts"];
+        };
+        /**
+         * @description One provider match in a requester lookup. Movies fill `releaseDate`,
+         *     shows fill `firstAirDate` and may carry `tvdbId` alongside `tmdbId`.
+         */
+        RequestLookupItem: {
+            /** @description `YYYY-MM-DD`, shows only. */
+            firstAirDate?: string | null;
+            imdbId?: string | null;
+            originalTitle: string;
+            overview: string;
+            /** @description Path on the provider's image host; the browser loads the image. */
+            posterPath?: string | null;
+            /** @description `YYYY-MM-DD`, movies only. */
+            releaseDate?: string | null;
+            /** @description `continuing`, `ended` or `upcoming`, shows only. */
+            status?: string | null;
+            /** @description `movie` or `show`. */
+            targetKind: string;
+            title: string;
+            /** Format: int32 */
+            tmdbId: number;
+            /** Format: int32 */
+            tvdbId?: number | null;
+            /** Format: int32 */
+            year?: number | null;
         };
         /** @description What one disk rescan did. */
         RescanSummary: {
@@ -8238,6 +8511,35 @@ export interface operations {
             };
         };
     };
+    list_my_requests: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The caller's own requests */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaRequest"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     get_metrics: {
         parameters: {
             query?: never;
@@ -10011,6 +10313,410 @@ export interface operations {
             };
             /** @description The download client did not accept the release */
             502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_requests: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The approver inbox */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaRequest"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    create_request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewMediaRequest"];
+            };
+        };
+        responses: {
+            /** @description The new pending request */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaRequest"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The root folder sits outside the caller's libraries */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The title is already in the library (`already_in_library`), an open request for it exists (`request_already_open`) or the per-user open limit is reached (`request_limit_reached`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The metadata provider failed */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    lookup_request_target: {
+        parameters: {
+            query?: {
+                /** @description Text to search for, `tmdb:123`, `tvdb:123` or `imdb:tt0133093`. */
+                term?: string;
+                /** @description `movie` or `show`. */
+                targetKind?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The matches */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RequestLookupItem"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No metadata provider is configured */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The term is empty or malformed, or `targetKind` is not `movie` or `show` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The metadata provider failed */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Request id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The request */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaRequest"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such request, or one outside the caller's visibility */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    approve_request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Request id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The fulfilled or failed request */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaRequest"];
+                };
+            };
+            /** @description Permission denied, or the requester approving their own request */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such request, or one outside the caller's libraries */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The request is not `pending` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    cancel_request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Request id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The cancelled request */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaRequest"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such request, or one the caller may not act on */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The request is not `pending` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deny_request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Request id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DenyRequest"];
+            };
+        };
+        responses: {
+            /** @description The denied request */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaRequest"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such request, or one outside the caller's libraries */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The request is not `pending` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    retry_fulfilment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Request id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The fulfilled or failed request */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaRequest"];
+                };
+            };
+            /** @description Permission denied, or the requester retrying their own request */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such request, or one outside the caller's libraries */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The request is not `failed` */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

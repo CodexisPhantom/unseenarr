@@ -22,7 +22,10 @@ use crate::error::Problem;
 /// One event published on the bus. `permission` is checked against the
 /// recipient's live grants when the event is sent; `library_id` additionally
 /// restricts delivery to recipients who hold `permission` in that library;
-/// `target_user` limits an event to one user.
+/// `target_user` limits an event to one user. With
+/// `target_user_or_permission` the two are alternatives instead: the named
+/// user receives the event without the permission, as do its holders (the
+/// `request.updated` audience: the requester, and approvers of the library).
 #[derive(Debug, Clone)]
 pub struct AppEvent {
     pub kind: String,
@@ -30,6 +33,7 @@ pub struct AppEvent {
     pub permission: Option<Permission>,
     pub library_id: Option<i32>,
     pub target_user: Option<String>,
+    pub target_user_or_permission: bool,
     pub target_api_key: Option<i32>,
 }
 
@@ -220,7 +224,12 @@ pub fn filtered(
                         }
                         continue;
                     }
-                    if let Some(target) = &event.target_user
+                    let is_target = event
+                        .target_user
+                        .as_deref()
+                        .is_some_and(|target| target == state.user_id);
+                    if !event.target_user_or_permission
+                        && let Some(target) = &event.target_user
                         && target != &state.user_id
                     {
                         continue;
@@ -232,20 +241,29 @@ pub fn filtered(
                         let Some(permissions) = &state.permissions else {
                             continue;
                         };
-                        let allowed = match event.library_id {
+                        let mut allowed = match event.library_id {
                             Some(library_id) => {
                                 permissions.allows_in_library(permission, library_id)
                             }
                             None => permissions.has(permission),
                         };
-                        if !allowed {
-                            continue;
-                        }
-                        if let Some(key) = state.key_permissions().await
+                        if allowed
+                            && let Some(key) = state.key_permissions().await
                             && !key.contains(permission.as_str())
                         {
+                            allowed = false;
+                        }
+                        // The named user still receives an either/or event
+                        // without the permission (and an API key narrowed
+                        // away from it); everyone else needs the permission.
+                        if !allowed && !(event.target_user_or_permission && is_target) {
                             continue;
                         }
+                    } else if event.target_user_or_permission
+                        && event.target_user.is_some()
+                        && !is_target
+                    {
+                        continue;
                     }
                     match Event::default()
                         .event(event.kind.as_str())

@@ -194,6 +194,7 @@ async fn revoke(
         permission: None,
         library_id: None,
         target_user: None,
+        target_user_or_permission: false,
         target_api_key: Some(key.id),
     });
     let event = Event::new("api_key.revoked")
