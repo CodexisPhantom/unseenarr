@@ -181,8 +181,11 @@ Under Settings, Indexers, add an indexer:
   `http://prowlarr:9696/1/api`, with Prowlarr's API key.
 - Newznab: the feed URL and API key, for Usenet indexers.
 
-Save, then Test. The test reads the indexer's capabilities and one result
-feed. A failed test means the URL, the key, or the feed kind is wrong.
+Set the movie categories, such as 2000, and the TV categories, such as
+5000. Empty TV categories use the movie categories for shows. Tags limit
+the indexer to movies and shows that share a tag. Save, then Test. The test
+reads the indexer's capabilities and one result feed. A failed test means
+the URL, the key, or the feed kind is wrong.
 
 Indexer traffic can go through one proxy. Set it under Settings, Proxy.
 The proxy applies to indexer traffic only, never to TMDB, download

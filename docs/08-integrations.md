@@ -51,7 +51,7 @@ Season episodes follow `links.next` page by page, at most 21 pages.
 
 | | |
 |---|---|
-| Endpoints | `?t=caps`, `?t=movie&imdbid=&tmdbid=&q=`, `?t=search&q=`, RSS: `?t=movie` without query |
+| Endpoints | `?t=caps`, `?t=movie&imdbid=&tmdbid=&q=`, `?t=tvsearch&tvdbid=&imdbid=&tmdbid=&season=&ep=&q=`, `?t=search&q=`, RSS: `?t=movie` without query |
 | Auth | `apikey` query parameter |
 | Rate limits | Per indexer; `minimum_delay_seconds` (default 0, at most 86400 with the indexer) spaces requests to that indexer and floors the back-off wait; back off on 429 and 5xx |
 | Failure | Skip the indexer for this search, record the error, and back it off (see below); a failing indexer never fails the whole search |
@@ -61,6 +61,26 @@ Use only the search modes and parameters that `caps` advertises.
 
 Implementation notes (`torznab.rs`):
 
+- Capability fallback: a mode counts only when `available="yes"`. Every
+  search and RSS call reads `t=caps` first. Movie search tries `imdbid`,
+  then `tmdbid`, then `q` with `year` only when the mode supports it. A
+  `movie-search` mode that cannot serve the query falls back to `search`
+  with the title and year in `q`. TV search tries `tvdbid`, then `imdbid`,
+  then `tmdbid`, then `q`; `season` and `ep` go only to a mode that
+  advertises them. A `tv-search` mode with `q` but neither `season` nor
+  `ep` gets the `SxxExx` or `Sxx` token in `q`; without a `tv-search` mode
+  the plain `search` mode gets the token. RSS uses `movie` when advertised,
+  else `search`. A query no advertised mode can serve fails with
+  `Unsupported` and does not back the indexer off.
+- Categories: `categories` goes in the comma-separated `cat` parameter
+  when non-empty. An empty list sends no `cat`, which searches every
+  category. TV search uses `tv_categories` when non-empty and falls back
+  to `categories` when it is empty. RSS fetches with the deduplicated union
+  of `categories` and `tv_categories`, so a feed that serves movies and
+  shows requests both category sets. Configured ids are sent as given and
+  are not filtered against the caps category list.
+- Duplicate GUIDs: when a feed repeats a GUID, the first item wins and
+  later copies are dropped.
 - Derives indexer flags as Radarr does. A `downloadvolumefactor` of 0 names
   `G_Freeleech` (1), 0.25 names `G_Freeleech75` (256), 0.5 names
   `G_Halfleech` (2) and 0.75 names `G_Freeleech25` (512). An
@@ -208,7 +228,7 @@ overwrites local edits.
 
 | | |
 |---|---|
-| Endpoints | `?t=caps`, `?t=movie&imdbid=&tmdbid=&q=&extended=1`, `?t=search&q=&extended=1`, RSS: `?t=movie&extended=1` without query |
+| Endpoints | `?t=caps`, `?t=movie&imdbid=&tmdbid=&q=&extended=1`, `?t=tvsearch&tvdbid=&imdbid=&tmdbid=&season=&ep=&q=&extended=1`, `?t=search&q=&extended=1`, RSS: `?t=movie&extended=1` without query |
 | Auth | `apikey` query parameter |
 | Rate limits | Per indexer; back off on HTTP 429 and XML error codes 429, 500 and 501 (honoring `Retry-After` when present), through the same per-indexer back-off and `minimum_delay_seconds` spacing as Torznab above |
 | Failure | Skip the indexer for this search and back it off on retryable failures; XML codes 100–109 or HTTP 401/403 map to `ApiKey` and do not back the indexer off |
@@ -216,9 +236,13 @@ overwrites local edits.
 
 Implementation notes (`newznab.rs`):
 
-- Same capability-first rules as Torznab: use only modes and parameters `caps`
-  advertises, preferring `imdbid` (without `tt`), then `tmdbid`, then title
-  search. Passes `extended=1` so indexers include `newznab:attr` metadata.
+- Same capability fallback, category selection and duplicate GUID rules as
+  Torznab above. Passes `extended=1` on every search and RSS request so
+  indexers include `newznab:attr` metadata. Movie search prefers `imdbid`
+  without `tt`, then `tmdbid`, then title search. TV search sends
+  `t=tvsearch` with `tvdbid`, `imdbid`, `tmdbid`, `season` and `ep` only
+  when the advertised `tv-search` mode supports them, and uses the same
+  title fallback as Torznab when no id or TV mode is available.
 - Picks the `application/x-nzb` `<enclosure>` (falling back to an untyped
   enclosure, then `<link>`) and ignores non-NZB attachments such as cover
   images. Items without an NZB address are skipped.

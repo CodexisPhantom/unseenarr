@@ -391,7 +391,7 @@ their meaning: each new column defaults to the movie value.
 | `quality_definitions` | Add `media_kind` default `movie`. The key becomes PK(`media_kind`, `quality_id`). The `show` rows are seeded from Sonarr's defaults |
 | `custom_formats` | Add `media_kind` default `movie`. Replace unique(`name`) with unique(`media_kind`, `name`). A profile scores only formats of its own kind |
 | `trash_guide_items` | Add `media_kind` default `movie`. The TRaSH data for Sonarr loads as `show` |
-| `indexers` | Add `tv_categories` json default `[]`: the Torznab categories for shows, for example 5000. TV search uses `tv_categories` when it is set and falls back to `categories` when it is empty |
+| `indexers` | Add `tv_categories` json default `[]`: the Torznab or Newznab categories for shows, for example 5000. TV search uses `tv_categories` when it is set and falls back to `categories` when it is empty; RSS sync requests the deduplicated union of both lists |
 | `downloads` | `movie_id` becomes nullable. Add `show_id` int null FK cascade and `show_profile_id` int null FK set null. Check: exactly one of `movie_id` and `show_id` is set. Add index(`show_id`). The episodes of a download are in `download_episodes`: one row for an episode release, many for a multi-episode release or a season pack |
 | `blocklist` | `movie_id` becomes nullable. Add `show_id` int null FK cascade. Check: exactly one of the two is set. Add index(`show_id`) |
 | `history` | Add `show_id` int null FK set null and `episode_id` int null FK set null. Add index(`show_id`, `created_at`) |
