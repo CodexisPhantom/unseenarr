@@ -110,6 +110,30 @@ jobs:
           tool: cargo-nextest
       - run: cargo nextest run -p core --profile ci
 
+  # The release workflow only runs on a version tag, so nothing exercised
+  # it before release day. Lint both workflows and run the release
+  # workflow's digest checks against a stubbed docker (docs/12-testing.md).
+  workflows:
+    name: Workflows
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # actionlint is not in install-action's tool manifest and its
+      # cargo-binstall fallback has no actionlint binary, so fetch the
+      # pinned release tarball instead and verify its sha256 (the digest
+      # the actionlint v1.7.12 release publishes for this asset).
+      - name: Install actionlint
+        run: |
+          tarball=actionlint_1.7.12_linux_amd64.tar.gz
+          curl --fail --silent --show-error --location \
+            "https://github.com/rhysd/actionlint/releases/download/v1.7.12/$tarball" \
+            --output "$RUNNER_TEMP/$tarball"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/$tarball" | sha256sum --check
+          tar xf "$RUNNER_TEMP/$tarball" --directory "$RUNNER_TEMP" actionlint
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - run: actionlint
+      - run: python3 scripts/test_release_workflow.py
+
   # Builds the image on every PR and push. No path filter: the Dockerfile
   # reads crates/, Cargo.lock and web/, so most changes can break it.
   # The load step puts the image in the local daemon for the scan.

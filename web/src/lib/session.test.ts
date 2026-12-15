@@ -35,6 +35,21 @@ describe('session', () => {
 		expect(session.canAny([])).toBe(false);
 	});
 
+	it('checks scoped permissions against the selected library', () => {
+		session.me = {
+			...me(['search:run']),
+			scopedPermissions: [{ permission: 'search:run', libraryIds: [2] }]
+		};
+
+		expect(session.can('search:run')).toBe(true);
+		expect(session.canInLibrary('search:run', 2)).toBe(true);
+		expect(session.canInLibrary('search:run', 1)).toBe(false);
+		expect(session.canInLibrary('library:add', 2)).toBe(false);
+
+		session.me = me(['search:run']);
+		expect(session.canInLibrary('search:run', 1)).toBe(true);
+	});
+
 	it('reloads /me on load()', async () => {
 		const updated = me(['library:read', 'queue:read']);
 		vi.spyOn(api, 'GET').mockResolvedValue({

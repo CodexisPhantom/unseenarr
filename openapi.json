@@ -3850,6 +3850,38 @@
         "x-permission": "authenticated"
       }
     },
+    "/api/v1/metrics": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Scrapes the metrics surface: request and task counters and histograms\nfrom memory, queue depth and the database ping read live.",
+        "operationId": "get_metrics",
+        "responses": {
+          "200": {
+            "description": "Prometheus text exposition of the in-process metrics",
+            "content": {
+              "text/plain; version=0.0.4; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing `system:metrics`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "system:metrics"
+      }
+    },
     "/api/v1/movies": {
       "get": {
         "tags": [
@@ -5281,8 +5313,8 @@
             }
           }
         },
-        "x-owner-only": true,
-        "x-permission": "authenticated"
+        "x-permission": "authenticated",
+        "x-owner-only": true
       }
     },
     "/api/v1/permissions": {
@@ -7221,6 +7253,98 @@
           },
           "422": {
             "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      }
+    },
+    "/api/v1/settings/notifications/delivery": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Reads the notification delivery schedule and retry limits.",
+        "operationId": "get_notification_delivery_settings",
+        "responses": {
+          "200": {
+            "description": "Notification delivery settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationDeliverySettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:read"
+      },
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Changes the notification delivery schedule and retry limits.",
+        "operationId": "update_notification_delivery_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NotificationDeliverySettingsPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Notification delivery settings after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationDeliverySettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The environment sets this setting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A value is out of range",
             "content": {
               "application/json": {
                 "schema": {
@@ -11829,11 +11953,53 @@
         "type": "object",
         "required": [
           "version",
-          "database"
+          "database",
+          "status",
+          "startedAt",
+          "uptimeSeconds",
+          "scheduler"
         ],
         "properties": {
           "database": {
             "$ref": "#/components/schemas/DatabaseStatus"
+          },
+          "databaseLatencyMs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How long the database ping took, in milliseconds. `null` when the\nping failed.",
+            "minimum": 0
+          },
+          "scheduler": {
+            "type": "string",
+            "description": "Whether the scheduler that runs the background tasks is attached.\n`200` does not depend on it: a state built without one (tests) is\nstill healthy as an HTTP server."
+          },
+          "startedAt": {
+            "type": "string",
+            "description": "When this process created its state, UTC ISO 8601. An orchestrator\nreads a restart from the value changing."
+          },
+          "status": {
+            "type": "string",
+            "description": "`\"ok\"` when the database answered, `\"error\"` otherwise. Mirrors the\nHTTP status: 200 for `\"ok\"`, 503 for `\"error\"`."
+          },
+          "tasks": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskCounts",
+                "description": "Scheduled-task rows by last status. `null` when the counts could not\nbe read; the health status does not depend on them."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "uptimeSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Seconds since `started_at`.",
+            "minimum": 0
           },
           "version": {
             "type": "string",
@@ -13796,7 +13962,7 @@
           },
           "searchOnAdd": {
             "type": "boolean",
-            "description": "Search for the movie at once after adding it. Default `false`."
+            "description": "Search for the movie at once after adding it. Default `false`.\nNeeds `search:run` in the root folder's library: without it the\nmovie is added without searching. The compat API's `searchForMovie`\nbehaves the same way."
           },
           "tags": {
             "type": "array",
@@ -13839,7 +14005,7 @@
             "items": {
               "type": "string"
             },
-            "description": "At least one of `grabbed`, `imported` and `failed`."
+            "description": "At least one of `grabbed`, `imported` and `failed`. The\n`radarr_webhook` and `sonarr_webhook` kinds only send `grabbed`\nand `imported`, so `failed` is rejected for them."
           },
           "kind": {
             "type": "string",
@@ -14125,6 +14291,65 @@
           }
         }
       },
+      "NotificationDeliverySettings": {
+        "type": "object",
+        "required": [
+          "deliveryIntervalSeconds",
+          "maxAttempts",
+          "retrySeconds",
+          "overridden"
+        ],
+        "properties": {
+          "deliveryIntervalSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Seconds between scheduled notification delivery runs (1 to 86400)."
+          },
+          "maxAttempts": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Failed sends before a delivery is dropped (1 to 100)."
+          },
+          "overridden": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Fields set by environment variables; they are read-only."
+          },
+          "retrySeconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Base retry wait in seconds, multiplied by the number of attempts (1 to 86400)."
+          }
+        }
+      },
+      "NotificationDeliverySettingsPatch": {
+        "type": "object",
+        "properties": {
+          "deliveryIntervalSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "maxAttempts": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "retrySeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          }
+        }
+      },
       "NotificationTarget": {
         "type": "object",
         "required": [
@@ -14289,6 +14514,7 @@
           "system:backup",
           "system:tasks",
           "system:audit",
+          "system:metrics",
           "requests:create",
           "requests:approve"
         ]
@@ -16901,6 +17127,41 @@
           "label": {
             "type": "string",
             "description": "Lower case letters, digits and `-`. Upper case is lowered."
+          }
+        }
+      },
+      "TaskCounts": {
+        "type": "object",
+        "required": [
+          "registered",
+          "running",
+          "ok",
+          "failed"
+        ],
+        "properties": {
+          "failed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Tasks whose last run failed.",
+            "minimum": 0
+          },
+          "ok": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Tasks whose last run succeeded.",
+            "minimum": 0
+          },
+          "registered": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Registered task rows.",
+            "minimum": 0
+          },
+          "running": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Tasks whose last run is still going.",
+            "minimum": 0
           }
         }
       },

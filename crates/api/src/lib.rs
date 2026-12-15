@@ -29,6 +29,7 @@ mod library;
 pub mod logs;
 mod lookup;
 mod me;
+mod metrics;
 pub mod missing_search;
 mod movies;
 mod naming_settings;
@@ -131,6 +132,8 @@ pub struct AppState {
     pub(crate) import_runs: import_sources::RunSet,
     /// UTC ISO 8601 timestamp recorded when the server state was created.
     pub started_at: String,
+    /// In-process request, task and queue metrics (issue #382, `crate::metrics`).
+    pub metrics: metrics::Metrics,
     /// The background task runner, when this state serves the application.
     pub scheduler: Option<Arc<scheduler::Scheduler>>,
     /// Where the TRaSH guide data is downloaded from. Tests point this at a mock.
@@ -393,6 +396,7 @@ impl AppState {
             import_in_flight: Arc::default(),
             import_runs: import_sources::RunSet::default(),
             started_at: db::now(),
+            metrics: metrics::Metrics::new(),
             scheduler: None,
             trash_source: unseenarr_core::trash::Source::default(),
             trash_sync: Arc::new(tokio::sync::Mutex::new(())),
@@ -496,6 +500,7 @@ pub fn routes() -> ApiRouter {
         .require(Permission::SystemLogs, routes!(logs::list))
         .require(Permission::SystemLogs, routes!(logs::download))
         .require(Permission::SystemTasks, routes!(tasks::list, tasks::run))
+        .require(Permission::SystemMetrics, routes!(metrics::endpoint))
         .require(
             Permission::SystemBackup,
             routes!(backups::list, backups::create),
@@ -777,11 +782,16 @@ pub fn routes() -> ApiRouter {
             routes!(notifications::list_targets),
         )
         .require(
+            Permission::SettingsRead,
+            routes!(notifications::get_delivery_settings),
+        )
+        .require(
             Permission::SettingsManage,
             routes!(
                 notifications::create_target,
                 notifications::update_target,
-                notifications::delete_target
+                notifications::delete_target,
+                notifications::update_delivery_settings
             ),
         )
         .require(
@@ -973,7 +983,12 @@ pub fn router(state: AppState) -> Router {
             setup::gate,
         ))
         .with_state(state.clone());
-    if base_path.is_empty() {
+    // Request tracing and metrics wrap the whole app (issue #382): every
+    // surface, the setup gate's 503s included, is counted and gets an
+    // `x-request-id`. Cloned here because the root-health branch below
+    // moves `state`.
+    let trace_state = state.clone();
+    let app = if base_path.is_empty() {
         app
     } else if "/api/v1/health".starts_with(base_path.as_str()) {
         // A degenerate prefix such as "/api" would overlap the root health
@@ -989,5 +1004,9 @@ pub fn router(state: AppState) -> Router {
             .route("/api/v1/health", axum::routing::get(health::health))
             .with_state(state);
         Router::new().nest(&base_path, app).merge(root_health)
-    }
+    };
+    app.layer(axum::middleware::from_fn_with_state(
+        trace_state,
+        metrics::trace_requests,
+    ))
 }

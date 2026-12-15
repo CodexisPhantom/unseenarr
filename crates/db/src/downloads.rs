@@ -1,11 +1,11 @@
 //! Active downloads and release blocklist (docs/04-database.md,
 //! docs/06-state-machines.md).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait,
-    QueryFilter, QueryOrder, Set, SqlErr, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr,
+    EntityTrait, QueryFilter, QueryOrder, Set, SqlErr, Statement, TransactionTrait,
 };
 
 use crate::entities::{blocklist, download_clients, download_episodes, downloads, movies, shows};
@@ -56,6 +56,44 @@ pub async fn has_active_for_episodes(
         .one(db)
         .await?
         .is_some())
+}
+
+/// Downloads per state, every [`DownloadState`] present even at zero. The
+/// metrics scrape derives the per-state breakdown and the in-progress
+/// queue depth from this (docs/13-deployment.md, "Metrics").
+pub async fn state_counts(db: &DatabaseConnection) -> Result<BTreeMap<String, u64>, DbErr> {
+    use DownloadState as S;
+    const STATES: [DownloadState; 9] = [
+        S::Queued,
+        S::Downloading,
+        S::Paused,
+        S::Completed,
+        S::Importing,
+        S::ImportFailed,
+        S::Imported,
+        S::Failed,
+        S::Removed,
+    ];
+    let mut counts: BTreeMap<String, u64> = STATES
+        .into_iter()
+        .map(|state| (state.as_str().to_owned(), 0))
+        .collect();
+    // One grouped query instead of one COUNT per state keeps a scrape to a
+    // single read and gives a consistent snapshot.
+    let rows = db
+        .query_all_raw(Statement::from_string(
+            db.get_database_backend(),
+            "SELECT state, COUNT(*) AS count FROM downloads GROUP BY state".to_owned(),
+        ))
+        .await?;
+    for row in rows {
+        let state: String = row.try_get("", "state")?;
+        let count: i64 = row.try_get("", "count")?;
+        if let Some(slot) = counts.get_mut(&state) {
+            *slot = u64::try_from(count).unwrap_or(0);
+        }
+    }
+    Ok(counts)
 }
 
 /// An active download row enriched with its title/year, root folder and
@@ -1483,5 +1521,43 @@ mod tests {
             .expect("completed -> importing moves");
         assert_eq!(after.state, "importing");
         assert!(after.completed_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn state_counts_reports_every_state_including_zeroes() {
+        let (db, _dir) = temp_db().await;
+        let movie_id = seed_movie(&db).await;
+        for (client_id, state) in [
+            ("counts-1", "queued"),
+            ("counts-2", "queued"),
+            ("counts-3", "imported"),
+            ("counts-4", "bogus"),
+        ] {
+            create(
+                &db,
+                NewDownload {
+                    movie_id,
+                    movie_profile_id: None,
+                    indexer_id: None,
+                    download_client_id: None,
+                    client_download_id: client_id.into(),
+                    release_title: "The.Matrix.1999.1080p".into(),
+                    quality_id: 7,
+                    custom_format_score: 0,
+                    size: 1,
+                    state: state.into(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let counts = state_counts(&db).await.unwrap();
+        assert_eq!(counts.len(), 9, "{counts:?}");
+        assert_eq!(counts["queued"], 2);
+        assert_eq!(counts["imported"], 1);
+        assert_eq!(counts["downloading"], 0);
+        assert_eq!(counts["failed"], 0);
+        // An unknown stored string cannot add an unbounded metric label.
+        assert!(!counts.contains_key("bogus"), "{counts:?}");
     }
 }

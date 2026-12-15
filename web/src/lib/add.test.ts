@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { configsFailed, loadChoices, lookupYear, pickId, saveChoices, type MovieLookup } from './add.js';
+import {
+	configsFailed,
+	effectiveSearchOnAdd,
+	loadChoices,
+	lookupYear,
+	pickId,
+	saveChoices,
+	type MovieLookup
+} from './add.js';
 
 function memory(initial?: string) {
 	const data = new Map<string, string>();
@@ -65,6 +73,19 @@ describe('configsFailed', () => {
 	it('is false while nothing failed', () => {
 		expect(configsFailed('movie', false, false)).toBe(false);
 		expect(configsFailed('show', false, false)).toBe(false);
+	});
+});
+
+describe('effectiveSearchOnAdd', () => {
+	it('is true only when monitored, requested and allowed to search', () => {
+		expect(effectiveSearchOnAdd(true, true, true)).toBe(true);
+	});
+	it('is false without `search:run`, even when requested', () => {
+		expect(effectiveSearchOnAdd(true, true, false)).toBe(false);
+	});
+	it('is false for an unmonitored movie or an unrequested search', () => {
+		expect(effectiveSearchOnAdd(false, true, true)).toBe(false);
+		expect(effectiveSearchOnAdd(true, false, true)).toBe(false);
 	});
 });
 

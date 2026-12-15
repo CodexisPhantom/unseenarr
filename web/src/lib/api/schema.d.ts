@@ -979,6 +979,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/metrics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Scrapes the metrics surface: request and task counters and histograms
+         *     from memory, queue depth and the database ping read live.
+         */
+        get: operations["get_metrics"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/movies": {
         parameters: {
             query?: never;
@@ -1763,6 +1783,24 @@ export interface paths {
         put?: never;
         /** Adds a notification target. The URL is stored encrypted. */
         post: operations["create_target"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/settings/notifications/delivery": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Reads the notification delivery schedule and retry limits. */
+        get: operations["get_notification_delivery_settings"];
+        /** Changes the notification delivery schedule and retry limits. */
+        put: operations["update_notification_delivery_settings"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3019,6 +3057,34 @@ export interface components {
         };
         Health: {
             database: components["schemas"]["DatabaseStatus"];
+            /**
+             * Format: int64
+             * @description How long the database ping took, in milliseconds. `null` when the
+             *     ping failed.
+             */
+            databaseLatencyMs?: number | null;
+            /**
+             * @description Whether the scheduler that runs the background tasks is attached.
+             *     `200` does not depend on it: a state built without one (tests) is
+             *     still healthy as an HTTP server.
+             */
+            scheduler: string;
+            /**
+             * @description When this process created its state, UTC ISO 8601. An orchestrator
+             *     reads a restart from the value changing.
+             */
+            startedAt: string;
+            /**
+             * @description `"ok"` when the database answered, `"error"` otherwise. Mirrors the
+             *     HTTP status: 200 for `"ok"`, 503 for `"error"`.
+             */
+            status: string;
+            tasks?: components["schemas"]["TaskCounts"] | null;
+            /**
+             * Format: int64
+             * @description Seconds since `started_at`.
+             */
+            uptimeSeconds: number;
             /** @description Version of the running binary. */
             version: string;
         };
@@ -3708,7 +3774,12 @@ export interface components {
             qualityProfileIds: number[];
             /** Format: int32 */
             rootFolderId: number;
-            /** @description Search for the movie at once after adding it. Default `false`. */
+            /**
+             * @description Search for the movie at once after adding it. Default `false`.
+             *     Needs `search:run` in the root folder's library: without it the
+             *     movie is added without searching. The compat API's `searchForMovie`
+             *     behaves the same way.
+             */
             searchOnAdd?: boolean;
             tags?: number[];
             /** Format: int32 */
@@ -3720,7 +3791,11 @@ export interface components {
         };
         NewNotificationTarget: {
             enabled?: boolean;
-            /** @description At least one of `grabbed`, `imported` and `failed`. */
+            /**
+             * @description At least one of `grabbed`, `imported` and `failed`. The
+             *     `radarr_webhook` and `sonarr_webhook` kinds only send `grabbed`
+             *     and `imported`, so `failed` is rejected for them.
+             */
             events: string[];
             /**
              * @description `webhook`, `discord`, `radarr_webhook` or `sonarr_webhook`.
@@ -3836,6 +3911,33 @@ export interface components {
             roleAssignments?: components["schemas"]["RoleAssignment"][] | null;
             roleIds?: number[];
         };
+        NotificationDeliverySettings: {
+            /**
+             * Format: int64
+             * @description Seconds between scheduled notification delivery runs (1 to 86400).
+             */
+            deliveryIntervalSeconds: number;
+            /**
+             * Format: int64
+             * @description Failed sends before a delivery is dropped (1 to 100).
+             */
+            maxAttempts: number;
+            /** @description Fields set by environment variables; they are read-only. */
+            overridden: string[];
+            /**
+             * Format: int64
+             * @description Base retry wait in seconds, multiplied by the number of attempts (1 to 86400).
+             */
+            retrySeconds: number;
+        };
+        NotificationDeliverySettingsPatch: {
+            /** Format: int64 */
+            deliveryIntervalSeconds?: number | null;
+            /** Format: int64 */
+            maxAttempts?: number | null;
+            /** Format: int64 */
+            retrySeconds?: number | null;
+        };
         NotificationTarget: {
             createdAt: string;
             enabled: boolean;
@@ -3879,7 +3981,7 @@ export interface components {
          * @description One entry of the permission catalog, `resource:action`.
          * @enum {string}
          */
-        Permission: "library:read" | "library:add" | "library:edit" | "library:delete" | "search:run" | "release:grab" | "queue:read" | "queue:manage" | "import:run" | "subtitles:manage" | "indexers:read" | "indexers:manage" | "clients:read" | "clients:manage" | "profiles:read" | "profiles:manage" | "settings:read" | "settings:manage" | "users:manage" | "roles:manage" | "apikeys:manage" | "system:logs" | "system:backup" | "system:tasks" | "system:audit" | "requests:create" | "requests:approve";
+        Permission: "library:read" | "library:add" | "library:edit" | "library:delete" | "search:run" | "release:grab" | "queue:read" | "queue:manage" | "import:run" | "subtitles:manage" | "indexers:read" | "indexers:manage" | "clients:read" | "clients:manage" | "profiles:read" | "profiles:manage" | "settings:read" | "settings:manage" | "users:manage" | "roles:manage" | "apikeys:manage" | "system:logs" | "system:backup" | "system:tasks" | "system:audit" | "system:metrics" | "requests:create" | "requests:approve";
         Problem: {
             /** @description Stable machine-readable string. Clients switch on this. */
             code: string;
@@ -4877,6 +4979,28 @@ export interface components {
         TagBody: {
             /** @description Lower case letters, digits and `-`. Upper case is lowered. */
             label: string;
+        };
+        TaskCounts: {
+            /**
+             * Format: int64
+             * @description Tasks whose last run failed.
+             */
+            failed: number;
+            /**
+             * Format: int64
+             * @description Tasks whose last run succeeded.
+             */
+            ok: number;
+            /**
+             * Format: int64
+             * @description Registered task rows.
+             */
+            registered: number;
+            /**
+             * Format: int64
+             * @description Tasks whose last run is still going.
+             */
+            running: number;
         };
         TaskStatus: {
             /** Format: int64 */
@@ -8114,6 +8238,35 @@ export interface operations {
             };
         };
     };
+    get_metrics: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Prometheus text exposition of the in-process metrics */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; version=0.0.4; charset=utf-8": string;
+                };
+            };
+            /** @description Missing `system:metrics` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     list_movies: {
         parameters: {
             query?: never;
@@ -10755,6 +10908,86 @@ export interface operations {
                 };
             };
             /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_notification_delivery_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Notification delivery settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationDeliverySettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_notification_delivery_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NotificationDeliverySettingsPatch"];
+            };
+        };
+        responses: {
+            /** @description Notification delivery settings after the change */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationDeliverySettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The environment sets this setting */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A value is out of range */
             422: {
                 headers: {
                     [name: string]: unknown;

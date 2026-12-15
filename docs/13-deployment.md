@@ -274,14 +274,23 @@ Published to two registries with the same tags (`latest`, `x.y.z`, `x.y`):
 - GitHub Container Registry: `ghcr.io/codexisphantom/unseenarr`
 - Docker Hub: `codexisphantom/unseenarr`
 
+Each tag is a multi-arch image index with `linux/amd64` and `linux/arm64`
+variants under the same tag. A host pulls the variant for its platform
+from that tag: amd64 on an x86 host, arm64 on an ARM host such as a
+Raspberry Pi or an ARM NAS.
+
 The image must contain the OpenSSL 3 and ICU 78 shared libraries: the
 binary links both (ADR 0006).
 
-A release tag builds the image once. The build attaches an SBOM and a
-provenance attestation to the image index, and both registries receive the
-same digest. The release workflow then scans that digest with Trivy and
-fails the release on a fixable HIGH or CRITICAL advisory, before signing
-the digest with cosign in both registries. Signing is keyless, so no
+A release tag builds both platforms in one multi-platform build. The build
+attaches an SBOM and a provenance attestation to the image index, and both
+registries receive the same index digest; the workflow checks that both
+registries hold that digest and that the index lists both platforms. The
+release workflow then scans each platform image by its own digest with
+Trivy (scanning the index alone would cover only the scanner's platform)
+and fails the release on a fixable HIGH or CRITICAL advisory, before
+signing the index digest and both platform digests with cosign in both
+registries. Signing is keyless, so no
 signing key sits in repository secrets. A release that fails the scan has
 already pushed the bad tags, so delete those tags by hand after a failed
 scan before tagging again.
@@ -324,6 +333,21 @@ no systemd unit yet.
 ## Logging
 
 Structured logs on stdout (`UNSEENARR_LOG_FORMAT`). Secrets are never logged.
+Every request except the SSE stream logs one completion line: `info` below a
+5xx, `error` for a 5xx, and `debug` for the health probe, which runs often.
+A 4xx stays at `info` so a client error never reads as a server fault. The
+line carries the correlation id `request_id`,
+the method, the path, the status and `duration_ms`. The id is returned in
+the `x-request-id` response header, and an inbound `x-request-id` is reused
+when it is 1 to 128 characters from `A-Z`, `a-z`, `0-9`, `-`, `_`, `.` or
+`:`, so a reverse proxy or a client can choose the id and find the matching
+lines. The completion line logs the path, never the query string: it may
+carry an API key in `?apikey=` ([11-security.md](11-security.md)).
+
+That is the whole tracing surface. There is no distributed tracing collector
+and no exported span: a bug report needs the correlation id plus the logs.
+Set `UNSEENARR_LOG_FORMAT=json` (the files in `/config/logs` are JSONL in
+either case) to filter by `request_id`, `task` or `level` in a log viewer.
 Unimplemented compat endpoints log at `warn` with method and path.
 Logs are also written to daily files in `/config/logs`, kept for
 `logs.retention_days` (default 14). Expired files are pruned at startup
@@ -343,15 +367,108 @@ that many days daily and on change.
 
 ## Health
 
-`GET /api/v1/health` returns 200 with version and database status. Public.
-With a sub-path `UNSEENARR_BASE_URL` it also answers at that root path, while
-every other route serves only under the prefix.
+`GET /api/v1/health` returns 200 when the database answers and 503 when the
+ping fails. It is public. With a sub-path `UNSEENARR_BASE_URL` it also
+answers at that root path, while every other route serves only under the
+prefix. The endpoint is meant for an orchestrator, not for alerting on the
+application itself; use [Metrics](#metrics) for that.
 
-The Docker image declares it as `HEALTHCHECK` via `/healthcheck.sh`, which
-derives the host and port from `UNSEENARR_BIND` (default `0.0.0.0:7979`; a
+The body carries:
+
+| Field | Meaning |
+|---|---|
+| `version` | Version of the running binary |
+| `status` | `ok` for 200, `error` for 503; mirrors `database` |
+| `database` | `ok` when the ping answered, `error` otherwise |
+| `databaseLatencyMs` | Ping duration in milliseconds; `null` when it failed |
+| `startedAt` | UTC ISO 8601 timestamp of process start; it changes on restart |
+| `uptimeSeconds` | Seconds since `startedAt` |
+| `tasks` | Rows of the task table by last status: `registered`, `running`, `ok`, `failed`; `null` when the table cannot be read |
+| `scheduler` | `running` when the background scheduler is attached, `unavailable` otherwise (tests, a library build) |
+
+The task counts and the scheduler field are informational: a state built
+without a scheduler is still a healthy HTTP server, so the status code does
+not depend on them. A failed read of the task table logs a warning and
+leaves `tasks` null.
+
+The Docker image declares the endpoint as `HEALTHCHECK` via `/healthcheck.sh`,
+which derives the host and port from `UNSEENARR_BIND` (default `0.0.0.0:7979`; a
 wildcard bind host is probed as `localhost`). A custom bind port or a sub-path
 base URL therefore does not mark a correctly running container unhealthy.
 Map the published port to the bind port when `UNSEENARR_BIND` changes.
+
+## Metrics
+
+`GET /api/v1/metrics` serves the Prometheus text exposition format
+(`text/plain; version=0.0.4`) to a caller holding `system:metrics`. A session
+cookie works, and so does an API key, including the `?apikey=` query
+parameter a scraper can send ([15-permissions.md](15-permissions.md)).
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `unseenarr_build_info` | gauge | `version` | Constant `1`, carrying the running version |
+| `unseenarr_database_up` | gauge | — | `1` when the ping of this scrape answered, `0` otherwise |
+| `unseenarr_uptime_seconds` | gauge | — | Seconds since the process started |
+| `unseenarr_http_requests_in_flight` | gauge | — | Requests whose handler is running right now; a scrape sees itself |
+| `unseenarr_http_requests_total` | counter | `method`, `status` | Requests served. `method` is one of `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS` or `OTHER` |
+| `unseenarr_http_request_duration_seconds` | histogram | — | Request latency, buckets from 5 ms to 10 s plus `+Inf` |
+| `unseenarr_task_runs_total` | counter | `task`, `outcome` | Scheduled task runs, manual "run now" included; `outcome` is `ok` or `failed`, and a panic counts as failed |
+| `unseenarr_task_run_duration_seconds` | histogram | — | Task run duration, same buckets |
+| `unseenarr_queue_depth` | gauge | — | Downloads still in progress; `imported`, `failed` and `removed` are excluded |
+| `unseenarr_downloads_by_state` | gauge | `state` | Download rows per state, terminal states included |
+
+An actual SSE response (`text/event-stream`) is left out of the request
+counter and histogram: its connection lifetime is not request latency.
+Failed requests to `/api/v1/events` (a 401, for example) are counted and
+logged like any other request. Labels are deliberately bounded (no ids,
+paths or titles), so a scrape cannot blow up the series count; the latency
+histograms are global, not per route.
+
+The registry is in the process and resets on restart. A counter is therefore
+only comparable with itself since the last start; alert on `rate()` or
+`increase()`, never on an absolute counter value. Each scrape pings the
+database and reads queue counts. If the ping or count query fails after
+authentication, the scrape still returns the in-memory metrics and
+`unseenarr_database_up`; queue metric samples are omitted until counts can be
+read again. Authentication itself reads the database, so during a full
+outage the scrape fails and Prometheus records `up == 0` rather than receiving
+`unseenarr_database_up 0`; alert on both.
+
+Scrape it with Prometheus (or any compatible agent):
+
+```yaml
+scrape_configs:
+  - job_name: unseenarr
+    metrics_path: /api/v1/metrics
+    params:
+      apikey: ["<an API key holding system:metrics>"]
+    static_configs:
+      - targets: ["unseenarr:7979"]
+```
+
+With a sub-path `UNSEENARR_BASE_URL`, prefix `metrics_path` with it.
+`?apikey=` is convenient for scrapers that cannot send a header, but reverse
+proxy access logs may record full URLs; use `X-Api-Key` when the scraper
+supports headers and keep scrape traffic on a trusted network
+([11-security.md](11-security.md)). Example rules that cover what logs alone
+could not alert on:
+
+```yaml
+groups:
+  - name: unseenarr
+    rules:
+      - alert: UnseenarrDatabaseDown
+        expr: up == 0 or unseenarr_database_up == 0
+        for: 2m
+      - alert: UnseenarrTaskFailing
+        expr: increase(unseenarr_task_runs_total{outcome="failed"}[1h]) > 0
+      - alert: UnseenarrImportStuck
+        expr: unseenarr_downloads_by_state{state="importing"} > 0
+        for: 1h
+      - alert: UnseenarrLatency
+        expr: histogram_quantile(0.95, sum(rate(unseenarr_http_request_duration_seconds_bucket[5m])) by (le)) > 2
+        for: 10m
+```
 
 ## Backup and restore
 
@@ -401,13 +518,10 @@ Map the published port to the bind port when `UNSEENARR_BIND` changes.
 ## Decisions (2026-11-15)
 
 - Port 7979 ([10-configuration.md](10-configuration.md)).
-- Release signing: cosign keyless signatures on the image digest in both
-  registries, with SBOM and provenance attestations from the build. The
-  scan runs before signing and can stop a release.
+- Release signing: cosign keyless signatures on the image index digest
+  and both platform image digests in both registries, with SBOM and
+  provenance attestations from the build. The scan of both platform
+  images runs before signing and can stop a release.
 - Registries: Docker Hub and GitHub Container Registry.
 - Non-Docker installs: not for now.
 - Log access through `system:logs`: yes, in V1.
-
-## Open questions
-
-- Multi-arch images (amd64 and arm64) from the first release, or later.

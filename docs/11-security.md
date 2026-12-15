@@ -170,7 +170,7 @@ In order:
 |---|---|
 | User passwords | Argon2id hash (auth library, see Passwords) |
 | Unseenarr API keys | SHA-256 hash; shown once at creation; a short prefix is stored for display |
-| Indexer keys, download client passwords, TMDB key, proxy credentials, import source keys, Trakt client id (design, ADR 0014) | In SQLite, encrypted (ADR 0011) |
+| Indexer keys (including keys of indexers imported from Prowlarr), download client passwords, TMDB key, proxy credentials, import source keys, notification target URLs, Trakt client id (design, ADR 0014) | In SQLite, encrypted (ADR 0011) |
 
 Encryption of integration secrets:
 
@@ -299,7 +299,13 @@ in URLs can end up in proxy logs. Document this for users.
 
 - One port. No other listener.
 - `/api/v1/health` is the only unauthenticated endpoint after setup, besides
-  login and static UI files.
+  login and static UI files. Its body is limited to the version, database
+  status and ping latency, process start time and uptime, whether the
+  scheduler is attached and aggregate scheduled-task counts. It carries no
+  task names, errors, library data or secrets; expose it only where that
+  metadata is acceptable.
+- `/api/v1/metrics` needs `system:metrics` and exposes counters, histograms and
+  queue counts, never ids, paths, titles or credentials.
 - While no user exists, only the setup page and its endpoint work. Run first
   setup before exposing the server.
 

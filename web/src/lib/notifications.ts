@@ -34,6 +34,19 @@ export function isNotificationEvent(value: string): value is NotificationEvent {
   return value === 'grabbed' || value === 'imported' || value === 'failed';
 }
 
+/** Whether the kind uses the Radarr/Sonarr webhook payload shapes. */
+export function isArrKind(kind: NotificationKind): boolean {
+  return kind === 'radarr_webhook' || kind === 'sonarr_webhook';
+}
+
+/** Arr-format kinds cannot carry the Failed event. */
+export function eventsForKind(
+  kind: NotificationKind,
+  events: NotificationEvent[]
+): NotificationEvent[] {
+  return isArrKind(kind) ? events.filter((event) => event !== 'failed') : events;
+}
+
 export function kindLabel(kind: string): string {
   return NOTIFICATION_KINDS.find((option) => option.value === kind)?.label ?? kind;
 }
@@ -101,6 +114,8 @@ export function draftProblem(draft: Draft, editing: boolean): string {
   if (!editing && url === '') return 'Enter the URL.';
   if (url !== '' && !/^https?:\/\//.test(url)) return 'The URL must start with http:// or https://.';
   if (draft.events.length === 0) return 'Select at least one event.';
+  if (isArrKind(draft.kind) && draft.events.includes('failed'))
+    return `${kindLabel(draft.kind)} targets cannot receive Failed events. Uncheck Failed.`;
   return '';
 }
 
