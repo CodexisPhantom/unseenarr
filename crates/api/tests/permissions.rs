@@ -1056,6 +1056,43 @@ fn app_router_passes_route_coverage() {
                 "/api/v1/blocklist/{id}",
                 Permission::QueueManage
             ),
+            profiles(
+                Method::GET,
+                "/api/v1/requests/lookup",
+                Permission::RequestsCreate
+            ),
+            profiles(Method::POST, "/api/v1/requests", Permission::RequestsCreate),
+            profiles(
+                Method::GET,
+                "/api/v1/me/requests",
+                Permission::RequestsCreate
+            ),
+            profiles(Method::GET, "/api/v1/requests", Permission::RequestsApprove),
+            RouteEntry {
+                method: Method::GET,
+                path: "/api/v1/requests/{id}".to_owned(),
+                access: Some(Access::Authenticated),
+            },
+            profiles(
+                Method::POST,
+                "/api/v1/requests/{id}/cancel",
+                Permission::RequestsCreate
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/requests/{id}/deny",
+                Permission::RequestsApprove
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/requests/{id}/approve",
+                Permission::RequestsApprove
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/requests/{id}/retry-fulfilment",
+                Permission::RequestsApprove
+            ),
         ]
     );
 

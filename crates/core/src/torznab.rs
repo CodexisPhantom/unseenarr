@@ -12,10 +12,9 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use reqwest::Method;
 use reqwest::StatusCode;
-use reqwest::header::RETRY_AFTER;
 use roxmltree::{Document, Node};
 
-use crate::http::{OutboundClient, UrlError};
+use crate::http::{OutboundClient, RequestPacer, UrlError};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum TorznabError {
@@ -25,10 +24,24 @@ pub enum TorznabError {
     /// or HTTP 401 and 403).
     ApiKey,
     /// The indexer answered with an `<error>` element.
-    Indexer { code: u32, description: String },
-    /// HTTP 429. The caller backs off for `retry_after`, when the indexer
-    /// said how long.
+    Indexer {
+        code: u32,
+        description: String,
+        retry_after: Option<Duration>,
+    },
+    /// HTTP 429, or an `<error>` element with code 429. The caller backs
+    /// off for `retry_after`, when the indexer said how long.
     RateLimited { retry_after: Option<Duration> },
+    /// A non-success HTTP response without a more specific protocol error.
+    HttpStatus {
+        status: u16,
+        description: String,
+        retry_after: Option<Duration>,
+    },
+    /// The indexer's advertised capabilities cannot serve this request
+    /// (no search mode for it, or a missing required query field). This is
+    /// a configuration gap, not a failure of the indexer.
+    Unsupported(String),
     /// No answer, or an answer that is not Torznab.
     Unavailable(String),
 }
@@ -38,9 +51,9 @@ impl fmt::Display for TorznabError {
         match self {
             Self::Url(error) => write!(f, "{error}"),
             Self::ApiKey => f.write_str("the indexer refused the API key"),
-            Self::Indexer { code, description } => {
-                write!(f, "the indexer answered error {code}: {description}")
-            }
+            Self::Indexer {
+                code, description, ..
+            } => write!(f, "the indexer answered error {code}: {description}"),
             Self::RateLimited {
                 retry_after: Some(wait),
             } => write!(
@@ -49,6 +62,12 @@ impl fmt::Display for TorznabError {
                 wait.as_secs()
             ),
             Self::RateLimited { retry_after: None } => f.write_str("the indexer is rate limiting"),
+            Self::HttpStatus {
+                status,
+                description,
+                ..
+            } => write!(f, "the indexer answered HTTP {status}: {description}"),
+            Self::Unsupported(reason) => f.write_str(reason),
             Self::Unavailable(reason) => write!(f, "the indexer is not available: {reason}"),
         }
     }
@@ -142,6 +161,8 @@ pub struct TorznabClient {
     http: OutboundClient,
     base_url: String,
     api_key: String,
+    min_delay: Duration,
+    pacer: RequestPacer,
 }
 
 // No derive: the key must not reach a log line.
@@ -174,8 +195,9 @@ fn snippet(body: &str) -> String {
         .collect()
 }
 
-/// The error of an `<error code= description=/>` document.
-fn error_element(root: Node) -> Option<TorznabError> {
+/// The error of an `<error code= description=/>` document. `retry_after`
+/// is the response header, when the answer came over HTTP.
+fn error_element(root: Node, retry_after: Option<Duration>) -> Option<TorznabError> {
     if root.tag_name().name() != "error" {
         return None;
     }
@@ -183,13 +205,14 @@ fn error_element(root: Node) -> Option<TorznabError> {
         .attribute("code")
         .and_then(|code| code.parse().ok())
         .unwrap_or(900);
-    Some(if (100..110).contains(&code) {
-        TorznabError::ApiKey
-    } else {
-        TorznabError::Indexer {
+    Some(match code {
+        100..110 => TorznabError::ApiKey,
+        429 => TorznabError::RateLimited { retry_after },
+        _ => TorznabError::Indexer {
             code,
             description: root.attribute("description").unwrap_or_default().to_owned(),
-        }
+            retry_after,
+        },
     })
 }
 
@@ -217,7 +240,7 @@ fn mode(searching: Node, name: &str) -> Option<SearchMode> {
 pub fn parse_caps(xml: &str) -> Result<Caps, TorznabError> {
     let document = parse_document(xml)?;
     let root = document.root_element();
-    if let Some(error) = error_element(root) {
+    if let Some(error) = error_element(root, None) {
         return Err(error);
     }
     if root.tag_name().name() != "caps" {
@@ -370,7 +393,7 @@ fn release(item: Node) -> Option<Release> {
 pub fn parse_feed(xml: &str) -> Result<Vec<Release>, TorznabError> {
     let document = parse_document(xml)?;
     let root = document.root_element();
-    if let Some(error) = error_element(root) {
+    if let Some(error) = error_element(root, None) {
         return Err(error);
     }
     if root.tag_name().name() != "rss" {
@@ -425,7 +448,7 @@ pub fn movie_params(caps: &Caps, query: &MovieQuery) -> Result<Params, TorznabEr
     if params.is_empty() {
         let supports_text = caps.search.as_ref().is_some_and(|mode| mode.supports("q"));
         if !supports_text || title.is_empty() {
-            return Err(TorznabError::Unavailable(
+            return Err(TorznabError::Unsupported(
                 "the indexer cannot search for this movie".to_owned(),
             ));
         }
@@ -503,7 +526,7 @@ pub fn tv_params(caps: &Caps, query: &TvQuery) -> Result<Params, TorznabError> {
     if params.is_empty() {
         let supports_text = caps.search.as_ref().is_some_and(|mode| mode.supports("q"));
         if !supports_text || title.is_empty() {
-            return Err(TorznabError::Unavailable(
+            return Err(TorznabError::Unsupported(
                 "the indexer cannot search for this show".to_owned(),
             ));
         }
@@ -521,7 +544,7 @@ pub fn feed_params(caps: &Caps, category_ids: &[i32]) -> Result<Params, TorznabE
         (Some(_), _) => "movie",
         (None, Some(_)) => "search",
         (None, None) => {
-            return Err(TorznabError::Unavailable(
+            return Err(TorznabError::Unsupported(
                 "the indexer advertises no search".to_owned(),
             ));
         }
@@ -539,7 +562,18 @@ impl TorznabClient {
             http,
             base_url: base_url.to_owned(),
             api_key: api_key.to_owned(),
+            min_delay: Duration::ZERO,
+            pacer: RequestPacer::default(),
         }
+    }
+
+    /// Sets the minimum delay between requests made through this client.
+    /// `pacer` shares the last request time with the other clients for the
+    /// same indexer (issue #336), so caps, search and RSS calls are spaced.
+    pub fn with_min_delay(mut self, delay: Duration, pacer: RequestPacer) -> Self {
+        self.min_delay = delay;
+        self.pacer = pacer;
+        self
     }
 
     /// Replaces the configured key wherever the indexer echoed it back. The key
@@ -551,9 +585,23 @@ impl TorznabClient {
         }
         let redact = |text: String| text.replace(self.api_key.as_str(), "[redacted]");
         match error {
-            TorznabError::Indexer { code, description } => TorznabError::Indexer {
+            TorznabError::Indexer {
+                code,
+                description,
+                retry_after,
+            } => TorznabError::Indexer {
                 code,
                 description: redact(description),
+                retry_after,
+            },
+            TorznabError::HttpStatus {
+                status,
+                description,
+                retry_after,
+            } => TorznabError::HttpStatus {
+                status,
+                description: redact(description),
+                retry_after,
             },
             TorznabError::Unavailable(reason) => TorznabError::Unavailable(redact(reason)),
             other => other,
@@ -561,39 +609,44 @@ impl TorznabClient {
     }
 
     async fn get(&self, params: &[(&'static str, String)]) -> Result<String, TorznabError> {
-        let response = self
+        let request = self
             .http
             .request(Method::GET, &self.base_url)?
             .query(&[("apikey", self.api_key.as_str())])
-            .query(params)
+            .query(params);
+        self.pacer.wait(self.min_delay).await;
+        let response = request
             .send()
             .await
             .map_err(|error| self.scrub_key(unavailable(error)))?;
         let status = response.status();
-        let retry_after = response
-            .headers()
-            .get(RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.trim().parse().ok())
-            .map(Duration::from_secs);
+        let retry_after = crate::http::retry_after(response.headers());
         let body = response
             .text()
             .await
             .map_err(|error| self.scrub_key(unavailable(error)))?;
         // Indexers put the error element on 200 and on 4xx alike.
         if let Ok(document) = Document::parse(&body)
-            && let Some(error) = error_element(document.root_element())
+            && let Some(error) = error_element(document.root_element(), retry_after)
         {
+            if status.is_server_error() && !matches!(&error, TorznabError::RateLimited { .. }) {
+                return Err(self.scrub_key(TorznabError::HttpStatus {
+                    status: status.as_u16(),
+                    description: error.to_string(),
+                    retry_after,
+                }));
+            }
             return Err(self.scrub_key(error));
         }
         match status {
             StatusCode::TOO_MANY_REQUESTS => Err(TorznabError::RateLimited { retry_after }),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(TorznabError::ApiKey),
             status if status.is_success() => Ok(body),
-            status => Err(self.scrub_key(TorznabError::Unavailable(format!(
-                "answered HTTP {status}: {}",
-                snippet(&body)
-            )))),
+            status => Err(self.scrub_key(TorznabError::HttpStatus {
+                status: status.as_u16(),
+                description: snippet(&body),
+                retry_after,
+            })),
         }
     }
 

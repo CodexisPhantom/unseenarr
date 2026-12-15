@@ -266,6 +266,70 @@ async fn bad_limits_and_unknown_qualities_are_refused() {
 }
 
 #[tokio::test]
+async fn a_single_field_patch_that_breaks_the_stored_limits_is_refused() {
+    let app = App::new().await;
+    let path = one(&BLURAY_1080P.to_string());
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &path,
+            Some(json!({ "minSize": 20.0, "preferredSize": 60.0, "maxSize": 120.0 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    // Each body is valid on its own but invalid against the stored
+    // counterparts it merges with: the minimum above the preferred size,
+    // the maximum below it, a preferred size below the minimum, a maximum
+    // below the minimum, a minimum above the maximum, and a preferred
+    // size above the maximum.
+    for (body, field) in [
+        (json!({ "minSize": 70.0 }), "preferredSize"),
+        (json!({ "maxSize": 50.0 }), "preferredSize"),
+        (json!({ "preferredSize": 10.0 }), "preferredSize"),
+        (json!({ "maxSize": 10.0 }), "maxSize"),
+        (json!({ "minSize": 130.0 }), "maxSize"),
+        (json!({ "preferredSize": 130.0 }), "preferredSize"),
+    ] {
+        let (status, reply) = app.owner(Method::PATCH, &path, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {reply}");
+        assert_eq!(reply["errors"][0]["field"], field, "{body}: {reply}");
+    }
+    // Nothing was stored.
+    let (_, list) = app.owner(Method::GET, PATH, None).await;
+    let stored = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["qualityId"] == BLURAY_1080P)
+        .unwrap();
+    assert_eq!(stored["minSize"], 20.0);
+    assert_eq!(stored["preferredSize"], 60.0);
+    assert_eq!(stored["maxSize"], 120.0);
+
+    // A minimum equal to the preferred size lies between the limits.
+    let (status, reply) = app
+        .owner(Method::PATCH, &path, Some(json!({ "minSize": 60.0 })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["minSize"], 60.0);
+
+    // Validation runs on the merged values after a `null` clears a size:
+    // a minimum above the former preferred size is accepted once the
+    // preferred size is cleared in the same request.
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &path,
+            Some(json!({ "minSize": 70.0, "preferredSize": null })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["minSize"], 70.0);
+    assert_eq!(reply["preferredSize"], Value::Null);
+}
+
+#[tokio::test]
 async fn reading_needs_profiles_read_and_writing_needs_profiles_manage() {
     let app = App::new().await;
     let (_, reader, _) = app.member("reader@example.com", &["profiles:read"]).await;

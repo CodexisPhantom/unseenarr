@@ -195,6 +195,7 @@ async fn add_indexer(state: &AppState, server: &MockServer) {
             categories: json!([]),
             priority: 25,
             use_proxy: false,
+            minimum_delay_seconds: 0,
             enabled: true,
             tags: Vec::new(),
         },
@@ -1107,4 +1108,58 @@ async fn with_rename_episodes_off_an_imported_episode_keeps_its_original_name() 
             "Season 1/Example.Show.S01E03.1080p.WEBDL.x264-GRP.mkv",
         ]
     );
+}
+
+#[tokio::test]
+async fn a_rate_limited_indexer_is_skipped_on_the_next_tv_search() {
+    let torznab = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "120"))
+        .expect(1)
+        .mount(&torznab)
+        .await;
+
+    let app = App::new().await;
+    let (_show_id, episode_ids) = seed_show(&app.state, "/shows-limited").await;
+    add_indexer(&app.state, &torznab).await;
+    let episode_id = episode_ids[0];
+
+    async fn search(app: &App, episode_id: i32) -> Value {
+        let (status, reply) = app
+            .owner(
+                Method::GET,
+                &format!("/api/v1/episodes/{episode_id}/releases"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        reply
+    }
+
+    let reply = search(&app, episode_id).await;
+    assert_eq!(reply["releases"], json!([]));
+    let errors = reply["indexerErrors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{reply}");
+    assert!(
+        errors[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("rate limiting")
+    );
+    assert_eq!(errors[0]["consecutiveFailures"], 1);
+    assert!(!errors[0]["backoffUntil"].as_str().unwrap().is_empty());
+
+    // The next search skips the indexer without hitting it again.
+    let reply = search(&app, episode_id).await;
+    let errors = reply["indexerErrors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{reply}");
+    assert!(
+        errors[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("backed off"),
+        "{reply}"
+    );
+    assert_eq!(errors[0]["consecutiveFailures"], 1);
+    torznab.verify().await;
 }

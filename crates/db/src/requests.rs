@@ -3,10 +3,10 @@
 //! expiry transition the scheduled task runs. Creating and deciding
 //! requests belongs to the endpoints of #396.
 
-use sea_orm::sea_query::OnConflict;
+use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
-    ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, Set,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, Set, SqlErr, Statement,
 };
 use unseenarr_core::request::State;
 
@@ -151,6 +151,312 @@ pub async fn find(
     id: i32,
 ) -> Result<Option<media_requests::Model>, DbErr> {
     media_requests::Entity::find_by_id(id).one(db).await
+}
+
+/// What a caller creates a request with. Title, year and ids are the
+/// snapshot the endpoint copied from the provider lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewRequest {
+    pub target_kind: String,
+    pub tmdb_id: Option<i32>,
+    pub tvdb_id: Option<i32>,
+    pub title: String,
+    pub year: Option<i32>,
+    pub library_id: i32,
+    pub root_folder_id: Option<i32>,
+    pub quality_profile_id: Option<i32>,
+    pub quality_profile_name: Option<String>,
+    pub message: Option<String>,
+    pub requester_id: Option<String>,
+    pub requester_name: String,
+    pub expires_at: Option<String>,
+}
+
+/// Why creating a request failed.
+#[derive(Debug)]
+pub enum RequestError {
+    /// An open request for the same title in the same library exists (the
+    /// partial unique indexes refused the insert).
+    AlreadyOpen,
+    /// The requester already holds `max_open_per_user` open requests in
+    /// this library (the insert's own count refused the row).
+    LimitReached,
+    Db(DbErr),
+}
+
+impl From<DbErr> for RequestError {
+    fn from(error: DbErr) -> Self {
+        match error.sql_err() {
+            Some(SqlErr::UniqueConstraintViolation(_)) => Self::AlreadyOpen,
+            _ => Self::Db(error),
+        }
+    }
+}
+
+/// Inserts a `pending` request, refusing it when the requester already
+/// holds `max_open_per_user` open requests in the library (`0` is
+/// unlimited). The count and the insert are one statement, so two
+/// creations racing for the last open slot cannot both pass a
+/// check-then-insert sequence.
+pub async fn create(
+    db: &DatabaseConnection,
+    new: NewRequest,
+    max_open_per_user: i64,
+) -> Result<media_requests::Model, RequestError> {
+    let now = crate::now();
+    let values: Vec<sea_orm::Value> = vec![
+        new.target_kind.into(),
+        new.tmdb_id.into(),
+        new.tvdb_id.into(),
+        new.title.into(),
+        new.year.into(),
+        new.library_id.into(),
+        new.root_folder_id.into(),
+        new.quality_profile_id.into(),
+        new.quality_profile_name.into(),
+        new.message.into(),
+        new.requester_id.clone().into(),
+        new.requester_name.into(),
+        new.expires_at.into(),
+        now.clone().into(),
+        now.into(),
+        max_open_per_user.into(),
+        new.requester_id.into(),
+        new.library_id.into(),
+        max_open_per_user.into(),
+    ];
+    let inserted = db
+        .query_one_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "INSERT INTO media_requests (\
+                target_kind, tmdb_id, tvdb_id, title, year, library_id, \
+                root_folder_id, quality_profile_id, quality_profile_name, \
+                message, requester_id, requester_name, state, expires_at, \
+                created_at, updated_at) \
+             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ? \
+             WHERE ? <= 0 OR (\
+                SELECT COUNT(*) FROM media_requests \
+                WHERE requester_id = ? AND library_id = ? \
+                  AND state IN ('pending', 'approved', 'failed')) < ? \
+             RETURNING id",
+            values,
+        ))
+        .await?;
+    let Some(inserted) = inserted else {
+        return Err(RequestError::LimitReached);
+    };
+    let id: i32 = inserted.try_get("", "id")?;
+    find(db, id)
+        .await?
+        .ok_or_else(|| RequestError::Db(DbErr::Custom("request insert returned no row".into())))
+}
+
+/// An open request for the same title in `library_id`, if one exists. A
+/// show matches on either id it carries, so a request by TMDB id blocks a
+/// later one by the TVDB id the lookup revealed, and the other way round.
+pub async fn open_for_target(
+    db: &DatabaseConnection,
+    target_kind: &str,
+    tmdb_id: Option<i32>,
+    tvdb_id: Option<i32>,
+    library_id: i32,
+) -> Result<Option<media_requests::Model>, DbErr> {
+    let mut open: Option<Condition> = None;
+    for state in State::OPEN {
+        let condition = media_requests::Column::State.eq(state.as_str());
+        open = Some(match open {
+            Some(existing) => existing.add(condition),
+            None => Condition::any().add(condition),
+        });
+    }
+    let mut title: Option<Condition> = None;
+    if let Some(tmdb_id) = tmdb_id {
+        title = Some(match title {
+            Some(existing) => existing.add(media_requests::Column::TmdbId.eq(tmdb_id)),
+            None => Condition::any().add(media_requests::Column::TmdbId.eq(tmdb_id)),
+        });
+    }
+    if let Some(tvdb_id) = tvdb_id {
+        title = Some(match title {
+            Some(existing) => existing.add(media_requests::Column::TvdbId.eq(tvdb_id)),
+            None => Condition::any().add(media_requests::Column::TvdbId.eq(tvdb_id)),
+        });
+    }
+    let Some(title) = title else {
+        return Ok(None);
+    };
+    media_requests::Entity::find()
+        .filter(media_requests::Column::TargetKind.eq(target_kind))
+        .filter(media_requests::Column::LibraryId.eq(library_id))
+        .filter(open.expect("there is always an open state"))
+        .filter(title)
+        .one(db)
+        .await
+}
+
+/// The caller's own requests, newest first.
+pub async fn list_for_user(
+    db: &DatabaseConnection,
+    user_id: &str,
+) -> Result<Vec<media_requests::Model>, DbErr> {
+    media_requests::Entity::find()
+        .filter(media_requests::Column::RequesterId.eq(user_id))
+        .order_by_desc(media_requests::Column::CreatedAt)
+        .order_by_desc(media_requests::Column::Id)
+        .all(db)
+        .await
+}
+
+fn inbox_rank(state: &str) -> u8 {
+    match State::parse(state) {
+        Some(State::Pending) => 0,
+        Some(State::Approved) => 1,
+        Some(State::Failed) => 2,
+        _ => 3,
+    }
+}
+
+/// The approver inbox: requests of `library_ids` (`None` means every
+/// library), `pending` first, then by state rank, newest first within a
+/// rank.
+pub async fn list_for_libraries(
+    db: &DatabaseConnection,
+    library_ids: Option<&[i32]>,
+) -> Result<Vec<media_requests::Model>, DbErr> {
+    if let Some(ids) = library_ids
+        && ids.is_empty()
+    {
+        return Ok(Vec::new());
+    }
+    let mut query = media_requests::Entity::find();
+    if let Some(ids) = library_ids {
+        query = query.filter(media_requests::Column::LibraryId.is_in(ids.iter().copied()));
+    }
+    let mut rows = query.all(db).await?;
+    rows.sort_by(|left, right| {
+        inbox_rank(&left.state)
+            .cmp(&inbox_rank(&right.state))
+            .then_with(|| right.created_at.cmp(&left.created_at))
+            .then_with(|| right.id.cmp(&left.id))
+    });
+    Ok(rows)
+}
+
+/// One conditional state change: the update repeats the expected state, so
+/// a request decided between the read and the update is left alone.
+/// Returns whether the row changed.
+async fn transition(
+    db: &DatabaseConnection,
+    id: i32,
+    from: State,
+    to: State,
+    extra: &[(media_requests::Column, sea_orm::sea_query::Value)],
+) -> Result<bool, DbErr> {
+    let mut update = media_requests::Entity::update_many()
+        .col_expr(media_requests::Column::State, Expr::value(to.as_str()))
+        .col_expr(media_requests::Column::UpdatedAt, Expr::value(crate::now()));
+    for (column, value) in extra {
+        update = update.col_expr(*column, Expr::value(value.clone()));
+    }
+    let changed = update
+        .filter(media_requests::Column::Id.eq(id))
+        .filter(media_requests::Column::State.eq(from.as_str()))
+        .exec(db)
+        .await?;
+    Ok(changed.rows_affected == 1)
+}
+
+fn decided(by: &str, by_name: &str) -> [(media_requests::Column, sea_orm::sea_query::Value); 3] {
+    let now = crate::now();
+    [
+        (media_requests::Column::DecidedBy, by.to_owned().into()),
+        (
+            media_requests::Column::DecidedByName,
+            by_name.to_owned().into(),
+        ),
+        (media_requests::Column::DecidedAt, now.into()),
+    ]
+}
+
+/// Moves a request out of `from` into `approved`, recording who decided.
+pub async fn mark_approved(
+    db: &DatabaseConnection,
+    id: i32,
+    from: State,
+    decided_by: &str,
+    decided_by_name: &str,
+) -> Result<bool, DbErr> {
+    transition(
+        db,
+        id,
+        from,
+        State::Approved,
+        &decided(decided_by, decided_by_name),
+    )
+    .await
+}
+
+/// Moves a `pending` request to `denied`, recording who decided and the
+/// optional reason.
+pub async fn mark_denied(
+    db: &DatabaseConnection,
+    id: i32,
+    decided_by: &str,
+    decided_by_name: &str,
+    reason: Option<&str>,
+) -> Result<bool, DbErr> {
+    let mut extra = decided(decided_by, decided_by_name).to_vec();
+    extra.push((
+        media_requests::Column::DenyReason,
+        reason.map(str::to_owned).into(),
+    ));
+    transition(db, id, State::Pending, State::Denied, &extra).await
+}
+
+/// Moves a `pending` request to `cancelled`.
+pub async fn mark_cancelled(db: &DatabaseConnection, id: i32) -> Result<bool, DbErr> {
+    transition(db, id, State::Pending, State::Cancelled, &[]).await
+}
+
+/// Moves an `approved` request to `fulfilled`, linked to the movie or show
+/// the add produced (or that already held the title). Clears any earlier
+/// failure reason.
+pub async fn mark_fulfilled(
+    db: &DatabaseConnection,
+    id: i32,
+    movie_id: Option<i32>,
+    show_id: Option<i32>,
+) -> Result<bool, DbErr> {
+    transition(
+        db,
+        id,
+        State::Approved,
+        State::Fulfilled,
+        &[
+            (media_requests::Column::MovieId, movie_id.into()),
+            (media_requests::Column::ShowId, show_id.into()),
+            (
+                media_requests::Column::FailureReason,
+                Option::<String>::None.into(),
+            ),
+        ],
+    )
+    .await
+}
+
+/// Moves an `approved` request to `failed` with the reason named.
+pub async fn mark_failed(db: &DatabaseConnection, id: i32, reason: &str) -> Result<bool, DbErr> {
+    transition(
+        db,
+        id,
+        State::Approved,
+        State::Failed,
+        &[(
+            media_requests::Column::FailureReason,
+            Some(reason.to_owned()).into(),
+        )],
+    )
+    .await
 }
 
 /// Moves every due `pending` request to `expired` and returns the rows
@@ -568,6 +874,43 @@ mod tests {
             count_open(&db, "someone-else", library_id).await.unwrap(),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn create_refuses_past_the_open_limit_inside_the_insert_itself() {
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "fan").await;
+        let library_id = crate::libraries::default_id(&db).await.unwrap().unwrap();
+        let new = |tmdb_id: i32| NewRequest {
+            target_kind: "movie".to_owned(),
+            tmdb_id: Some(tmdb_id),
+            tvdb_id: None,
+            title: format!("Movie {tmdb_id}"),
+            year: None,
+            library_id,
+            root_folder_id: None,
+            quality_profile_id: None,
+            quality_profile_name: None,
+            message: None,
+            requester_id: Some("fan".to_owned()),
+            requester_name: "Fan".to_owned(),
+            expires_at: None,
+        };
+
+        let first = create(&db, new(61), 1).await.unwrap();
+        assert_eq!(first.state, State::Pending.as_str());
+        assert!(matches!(
+            create(&db, new(62), 1).await.unwrap_err(),
+            RequestError::LimitReached
+        ));
+        // Zero is unlimited, as everywhere the limit is read.
+        create(&db, new(62), 0).await.unwrap();
+        assert_eq!(count_open(&db, "fan", library_id).await.unwrap(), 2);
+        // The one-open-per-title indexes still refuse a duplicate.
+        assert!(matches!(
+            create(&db, new(61), 0).await.unwrap_err(),
+            RequestError::AlreadyOpen
+        ));
     }
 
     #[tokio::test]

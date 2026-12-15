@@ -26,6 +26,16 @@ pub struct Model {
     pub rss_last_seen_guid: Option<String>,
     /// Publish timestamp of that item, as an ISO 8601 string.
     pub rss_last_seen_at: Option<String>,
+    /// Consecutive retryable failures since the last success (issue #336).
+    /// Search and RSS skip the indexer while `backoff_until` is in the
+    /// future; a success resets both fields to 0 and null.
+    pub consecutive_failures: i32,
+    /// ISO 8601 timestamp until which the indexer is backed off, or null
+    /// when it may be used at once.
+    pub backoff_until: Option<String>,
+    /// Minimum seconds between requests to this indexer, and a floor under
+    /// every back-off wait (issue #336). Zero adds no spacing or extra floor.
+    pub minimum_delay_seconds: i32,
 }
 
 // Manual `Debug`: the derived one would print the stored API key (ADR 0011).
@@ -45,6 +55,9 @@ impl fmt::Debug for Model {
             .field("created_at", &self.created_at)
             .field("rss_last_seen_guid", &self.rss_last_seen_guid)
             .field("rss_last_seen_at", &self.rss_last_seen_at)
+            .field("consecutive_failures", &self.consecutive_failures)
+            .field("backoff_until", &self.backoff_until)
+            .field("minimum_delay_seconds", &self.minimum_delay_seconds)
             .finish()
     }
 }

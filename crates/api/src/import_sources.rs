@@ -32,6 +32,7 @@ use unseenarr_core::custom_format::{
 };
 use unseenarr_core::metadata::{CollectionRef, MetadataProvider};
 use unseenarr_core::profile::{self, Item};
+use unseenarr_core::quality::SizeLimits;
 use utoipa::ToSchema;
 
 use crate::AppState;
@@ -1059,6 +1060,8 @@ impl Run<'_> {
 
     /// Applies the source's global size limits to the rows it lists. A quality
     /// the library does not have is skipped: the qualities are ours, not its.
+    /// A definition whose limits fail validation is skipped too, as with a
+    /// change through the API (docs/07-release-scoring.md).
     async fn quality_definitions(
         &mut self,
         remote: &[QualityDefinitionResource],
@@ -1078,6 +1081,15 @@ impl Run<'_> {
                 preferred_size: definition.preferred_size,
                 max_size: definition.max_size,
             };
+            let limits = SizeLimits {
+                min: values.min_size,
+                preferred: values.preferred_size,
+                max: values.max_size,
+            };
+            if limits.validate().is_err() {
+                self.report.quality_definitions.skipped += 1;
+                continue;
+            }
             if values.title == current.title
                 && values.min_size == current.min_size
                 && values.preferred_size == current.preferred_size
@@ -1140,6 +1152,7 @@ impl Run<'_> {
                         tv_categories: json!([]),
                         priority: item.priority,
                         use_proxy: false,
+                        minimum_delay_seconds: 0,
                         enabled: false,
                         tags: self.local_tags(&item.tags),
                     },
@@ -1226,6 +1239,7 @@ impl Run<'_> {
                                 tv_categories: json!([]),
                                 priority: item.priority.clamp(1, 50),
                                 use_proxy: false,
+                                minimum_delay_seconds: 0,
                                 enabled: true,
                                 tags: Vec::new(),
                             },
@@ -2202,6 +2216,7 @@ impl SonarrRun<'_> {
                         tv_categories: json!(tv_categories),
                         priority: item.priority.clamp(1, 50),
                         use_proxy: false,
+                        minimum_delay_seconds: 0,
                         enabled: false,
                         tags: self.local_tags(&item.tags),
                     },

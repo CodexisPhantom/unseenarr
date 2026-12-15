@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use api::{AppState, router};
 use axum::Router;
@@ -2278,4 +2278,246 @@ async fn indexer_caps_retention_rejects_old_usenet_in_manual_search() {
     assert_eq!(rejection_codes(usenet), ["retention_exceeded"]);
     let torrent = by_guid(&releases, "tor-bluray");
     assert_eq!(torrent["accepted"], true);
+}
+
+async fn search_movies(fx: &Fixture, movie_id: i64) -> Value {
+    let (status, reply) = fx
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{movie_id}/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    reply
+}
+
+#[tokio::test]
+async fn a_rate_limited_indexer_is_skipped_until_the_wait_passes_then_resets_on_success() {
+    use chrono::{DateTime, Utc};
+
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "120"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let indexer_id = fx
+        .add_indexer(json!({
+            "name": "Limited",
+            "url": server.uri(),
+            "apiKey": "limited-key",
+        }))
+        .await;
+
+    // First search hits the indexer once (its caps call) and backs it off
+    // for the stated 120 s.
+    let reply = search_movies(&fx, movie_id).await;
+    assert_eq!(reply["releases"], json!([]));
+    let errors = reply["indexerErrors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{reply}");
+    assert_eq!(errors[0]["indexerId"], indexer_id);
+    assert!(
+        errors[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("rate limiting")
+    );
+    assert_eq!(errors[0]["consecutiveFailures"], 1);
+    let until = errors[0]["backoffUntil"].as_str().unwrap();
+    let until_at = DateTime::parse_from_rfc3339(until)
+        .unwrap()
+        .with_timezone(&Utc);
+    assert!(until_at > Utc::now(), "{until}");
+    assert!(
+        until_at <= Utc::now() + chrono::Duration::seconds(121),
+        "{until}"
+    );
+
+    // The stored indexer carries the same back-off state.
+    let (status, indexer) = fx
+        .app
+        .owner(Method::GET, &format!("/api/v1/indexers/{indexer_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{indexer}");
+    assert_eq!(indexer["minimumDelaySeconds"], 0);
+    assert_eq!(indexer["consecutiveFailures"], 1);
+    assert_eq!(indexer["backoffUntil"], until);
+
+    // An immediate second search does not hit the indexer at all: it is
+    // skipped with the reason surfaced, and the skip is not counted as a
+    // new failure.
+    let reply = search_movies(&fx, movie_id).await;
+    assert_eq!(reply["releases"], json!([]));
+    let errors = reply["indexerErrors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{reply}");
+    assert!(
+        errors[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("backed off"),
+        "{reply}"
+    );
+    assert_eq!(errors[0]["consecutiveFailures"], 1);
+    assert_eq!(errors[0]["backoffUntil"], until);
+    server.verify().await;
+
+    // Once the wait has passed the indexer is tried again, and its
+    // success resets the back-off.
+    let mut row: indexers::ActiveModel = indexers::Entity::find_by_id(indexer_id as i32)
+        .one(&fx.app.state.db)
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    row.backoff_until = Set(Some("2000-01-01T00:00:00.000Z".into()));
+    row.update(&fx.app.state.db).await.unwrap();
+    server.reset().await;
+    mount_torznab(
+        &server,
+        "limited-key",
+        torznab_feed(&[MockItem {
+            title: "The.Matrix.1999.1080p.BluRay.x264-OK",
+            guid: "ok-1",
+            size: 8000 * MIB,
+            seeders: 30,
+            peers: 35,
+            download_url: Some("http://healthy.test/dl/1"),
+            magnet_url: None,
+            info_hash: None,
+            pub_date: None,
+        }]),
+    )
+    .await;
+
+    let reply = search_movies(&fx, movie_id).await;
+    assert_eq!(reply["indexerErrors"], json!([]), "{reply}");
+    assert_eq!(reply["releases"].as_array().unwrap().len(), 1);
+
+    let (status, indexer) = fx
+        .app
+        .owner(Method::GET, &format!("/api/v1/indexers/{indexer_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{indexer}");
+    assert_eq!(indexer["consecutiveFailures"], 0);
+    assert!(indexer["backoffUntil"].is_null(), "{indexer}");
+}
+
+#[tokio::test]
+async fn the_minimum_delay_floors_a_short_retry_after() {
+    use chrono::{DateTime, Utc};
+
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "0"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let indexer_id = fx
+        .add_indexer(json!({
+            "name": "Gentle",
+            "url": server.uri(),
+            "apiKey": "gentle-key",
+            "minimumDelaySeconds": 3600,
+        }))
+        .await;
+
+    let (status, reply) = fx
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{movie_id}/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let error = &reply["indexerErrors"][0];
+    assert_eq!(error["indexerId"], indexer_id);
+    assert_eq!(error["consecutiveFailures"], 1);
+    // Retry-After said 0 s, but the configured floor holds it for an hour.
+    let until = DateTime::parse_from_rfc3339(error["backoffUntil"].as_str().unwrap())
+        .unwrap()
+        .with_timezone(&Utc);
+    assert!(
+        until >= Utc::now() + chrono::Duration::seconds(3500),
+        "{until}"
+    );
+    assert!(
+        until <= Utc::now() + chrono::Duration::seconds(3601),
+        "{until}"
+    );
+}
+
+#[tokio::test]
+async fn a_configured_minimum_delay_spaces_the_caps_and_search_calls() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+
+    let server = MockServer::start().await;
+    mount_torznab(&server, "spaced-key", torznab_feed(&[])).await;
+    fx.add_indexer(json!({
+        "name": "Spaced",
+        "url": server.uri(),
+        "apiKey": "spaced-key",
+        "minimumDelaySeconds": 1,
+    }))
+    .await;
+
+    let started = Instant::now();
+    let reply = search_movies(&fx, movie_id).await;
+    assert_eq!(reply["indexerErrors"], json!([]), "{reply}");
+    // The caps call is followed by the movie search on the same indexer, so
+    // the configured one-second minimum delay holds the second call back.
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn a_5xx_indexer_is_backed_off() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let movie = fx.add_matrix(&[fx.hd_profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let indexer_id = fx
+        .add_indexer(json!({
+            "name": "Broken",
+            "url": server.uri(),
+            "apiKey": "broken-key",
+        }))
+        .await;
+
+    let reply = search_movies(&fx, movie_id).await;
+    assert_eq!(reply["releases"], json!([]));
+    let errors = reply["indexerErrors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{reply}");
+    assert_eq!(errors[0]["indexerId"], indexer_id);
+    assert_eq!(errors[0]["consecutiveFailures"], 1);
+    assert!(
+        !errors[0]["backoffUntil"].as_str().unwrap().is_empty(),
+        "{reply}"
+    );
+    server.verify().await;
 }

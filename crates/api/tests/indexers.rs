@@ -1,8 +1,11 @@
+use std::time::Duration;
+
 use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
+use chrono::Utc;
 
 use db::entities::{role_permissions, roles, user_roles};
 use serde_json::{Value, json};
@@ -155,6 +158,9 @@ async fn create_get_list_update_and_delete() {
     assert_eq!(reply["kind"], "torznab");
     assert_eq!(reply["priority"], 25);
     assert_eq!(reply["useProxy"], true);
+    assert_eq!(reply["minimumDelaySeconds"], 0);
+    assert_eq!(reply["consecutiveFailures"], 0);
+    assert!(reply["backoffUntil"].is_null(), "{reply}");
     assert_eq!(reply["enabled"], true);
     assert_eq!(reply["hasApiKey"], true);
     assert_eq!(reply["apiKeyMustBeReentered"], false);
@@ -164,11 +170,17 @@ async fn create_get_list_update_and_delete() {
         .owner(
             Method::PATCH,
             &path,
-            Some(json!({ "priority": 10, "categories": [2000, 2040], "enabled": false })),
+            Some(json!({
+                "priority": 10,
+                "categories": [2000, 2040],
+                "minimumDelaySeconds": 300,
+                "enabled": false
+            })),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["priority"], 10);
+    assert_eq!(reply["minimumDelaySeconds"], 300);
     assert_eq!(reply["categories"], json!([2000, 2040]));
     assert_eq!(reply["enabled"], false);
 
@@ -295,6 +307,11 @@ async fn rejects_bad_input_and_duplicate_names() {
         ("apiKey", json!({ "apiKey": " " })),
         ("priority", json!({ "priority": 0 })),
         ("priority", json!({ "priority": 51 })),
+        ("minimumDelaySeconds", json!({ "minimumDelaySeconds": -1 })),
+        (
+            "minimumDelaySeconds",
+            json!({ "minimumDelaySeconds": 86401 }),
+        ),
         ("kind", json!({ "kind": "rss" })),
         ("tags", json!({ "tags": [999] })),
     ] {
@@ -460,6 +477,54 @@ async fn the_test_button_names_a_rate_limited_indexer() {
         .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert_eq!(reply["code"], "indexer_rate_limited");
+
+    // The failed test backs the indexer off for the stated wait.
+    let (status, reply) = app.owner(Method::GET, &format!("{PATH}/{id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["consecutiveFailures"], 1);
+    assert!(
+        !reply["backoffUntil"].as_str().unwrap().is_empty(),
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn a_successful_test_clears_a_backoff() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .and(query_param("apikey", "good-key"))
+        .respond_with(xml(CAPS))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "movie"))
+        .respond_with(xml(FEED))
+        .mount(&server)
+        .await;
+    let id = indexer_at(&app, &server, "good-key").await;
+
+    // Simulate an earlier rate-limited search: a test is explicit enough
+    // to run anyway, and its success resets the back-off (issue #336).
+    db::indexers::record_failure(
+        &app.state.db,
+        id as i32,
+        Some(Duration::from_secs(120)),
+        Utc::now(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let (status, reply) = app
+        .owner(Method::POST, &format!("{PATH}/{id}/test"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (status, reply) = app.owner(Method::GET, &format!("{PATH}/{id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["consecutiveFailures"], 0);
+    assert!(reply["backoffUntil"].is_null(), "{reply}");
 }
 
 #[tokio::test]

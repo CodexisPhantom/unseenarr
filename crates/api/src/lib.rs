@@ -23,6 +23,7 @@ mod import_exclusions;
 mod import_settings;
 pub mod import_sources;
 pub mod importer;
+mod indexer_backoff;
 mod indexers;
 mod libraries;
 mod library;
@@ -145,6 +146,8 @@ pub struct AppState {
     pub trash_source: unseenarr_core::trash::Source,
     /// Serializes syncs from the scheduled task and the sync endpoint.
     pub(crate) trash_sync: Arc<tokio::sync::Mutex<()>>,
+    /// Per-indexer request pacers (issue #336).
+    pub(crate) indexer_pacers: crate::indexer_backoff::IndexerPacers,
 }
 
 impl AppState {
@@ -166,6 +169,7 @@ impl AppState {
             permission: Some(unseenarr_core::permission::Permission::LibraryRead),
             library_id,
             target_user: None,
+            target_user_or_permission: false,
             target_api_key: None,
         });
     }
@@ -188,6 +192,7 @@ impl AppState {
             permission: Some(unseenarr_core::permission::Permission::LibraryRead),
             library_id,
             target_user: None,
+            target_user_or_permission: false,
             target_api_key: None,
         });
     }
@@ -200,6 +205,7 @@ impl AppState {
             permission: None,
             library_id: None,
             target_user: Some(user_id.to_owned()),
+            target_user_or_permission: false,
             target_api_key: None,
         });
     }
@@ -222,6 +228,7 @@ impl AppState {
             permission: Some(unseenarr_core::permission::Permission::QueueRead),
             library_id,
             target_user: None,
+            target_user_or_permission: false,
             target_api_key: None,
         });
     }
@@ -244,6 +251,7 @@ impl AppState {
             permission: Some(unseenarr_core::permission::Permission::QueueRead),
             library_id,
             target_user: None,
+            target_user_or_permission: false,
             target_api_key: None,
         });
     }
@@ -301,6 +309,7 @@ impl AppState {
             permission: Some(unseenarr_core::permission::Permission::QueueRead),
             library_id,
             target_user: None,
+            target_user_or_permission: false,
             target_api_key: None,
         });
     }
@@ -338,6 +347,7 @@ impl AppState {
             permission: Some(unseenarr_core::permission::Permission::QueueRead),
             library_id,
             target_user: None,
+            target_user_or_permission: false,
             target_api_key: None,
         });
     }
@@ -350,6 +360,7 @@ impl AppState {
             permission: Some(unseenarr_core::permission::Permission::SystemTasks),
             library_id: None,
             target_user: None,
+            target_user_or_permission: false,
             target_api_key: None,
         });
     }
@@ -406,6 +417,7 @@ impl AppState {
             shutdown: shutdown::ShutdownToken::new(),
             trash_source: unseenarr_core::trash::Source::default(),
             trash_sync: Arc::new(tokio::sync::Mutex::new(())),
+            indexer_pacers: crate::indexer_backoff::IndexerPacers::default(),
         })
     }
 
@@ -888,6 +900,36 @@ pub fn routes() -> ApiRouter {
         .require(
             Permission::QueueManage,
             routes!(blocklist::list_blocklist, blocklist::remove_blocklist_item),
+        )
+        .require(
+            Permission::RequestsCreate,
+            routes!(requests::lookup_request_target),
+        )
+        .require(
+            Permission::RequestsCreate,
+            routes!(requests::create_request),
+        )
+        .require(
+            Permission::RequestsCreate,
+            routes!(requests::list_my_requests),
+        )
+        .require(
+            Permission::RequestsApprove,
+            routes!(requests::list_requests),
+        )
+        .authenticated(routes!(requests::get_request))
+        .require(
+            Permission::RequestsCreate,
+            routes!(requests::cancel_request),
+        )
+        .require(Permission::RequestsApprove, routes!(requests::deny_request))
+        .require(
+            Permission::RequestsApprove,
+            routes!(requests::approve_request),
+        )
+        .require(
+            Permission::RequestsApprove,
+            routes!(requests::retry_fulfilment),
         )
 }
 
