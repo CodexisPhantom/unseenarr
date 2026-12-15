@@ -70,13 +70,16 @@ Auth tables change only through our own migrations. See
 
 ## Release
 
-Push a version tag such as `v0.1.0`. `.github/workflows/release.yml` builds the
-image once with SBOM and provenance attestations, and pushes `x.y.z`, `x.y`
+Push a version tag such as `v0.1.0`. `.github/workflows/release.yml` builds
+the multi-arch image (`linux/amd64` and `linux/arm64`) in one build with
+SBOM and provenance attestations, and pushes `x.y.z`, `x.y`
 and `latest` to `ghcr.io/codexisphantom/unseenarr` and
 `codexisphantom/unseenarr`. A pre-release tag (`v0.2.0-rc.1`) gets only its own
-version tag. The workflow checks that both registries hold the same digest,
-scans that digest with Trivy, and fails the release on a fixable HIGH or
-CRITICAL advisory. It then signs the digest with cosign in both registries.
+version tag. The workflow checks that both registries hold the same index
+digest and that it lists both platforms, scans each platform image with
+Trivy, and fails the release on a fixable HIGH or
+CRITICAL advisory. It then signs the index digest and both platform digests
+with cosign in both registries.
 Signing needs no repository secret, since cosign uses the workflow OIDC
 token. A scan failure happens after the push, so delete the pushed tags by
 hand before tagging again. See [docs/13-deployment.md](docs/13-deployment.md).

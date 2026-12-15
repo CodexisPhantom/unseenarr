@@ -387,9 +387,24 @@ mod tests {
         assert_eq!(field(limits(5.0, Some(5.0), Some(5.0))), Ok(()));
         assert_eq!(field(limits(-1.0, None, None)), Err("minSize"));
         assert_eq!(field(limits(f64::NAN, None, None)), Err("minSize"));
+        assert_eq!(field(limits(f64::INFINITY, None, None)), Err("minSize"));
         assert_eq!(field(limits(0.0, None, Some(0.0))), Err("maxSize"));
+        assert_eq!(field(limits(0.0, None, Some(f64::NAN))), Err("maxSize"));
+        assert_eq!(
+            field(limits(0.0, None, Some(f64::INFINITY))),
+            Err("maxSize")
+        );
         assert_eq!(field(limits(10.0, None, Some(9.0))), Err("maxSize"));
         assert_eq!(field(limits(10.0, Some(9.0), None)), Err("preferredSize"));
+        assert_eq!(field(limits(0.0, Some(-1.0), None)), Err("preferredSize"));
+        assert_eq!(
+            field(limits(0.0, Some(f64::NAN), None)),
+            Err("preferredSize")
+        );
+        assert_eq!(
+            field(limits(0.0, Some(f64::INFINITY), None)),
+            Err("preferredSize")
+        );
         assert_eq!(
             field(limits(1.0, Some(11.0), Some(10.0))),
             Err("preferredSize")

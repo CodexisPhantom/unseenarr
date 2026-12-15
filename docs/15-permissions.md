@@ -244,9 +244,9 @@ The generated OpenAPI document is authoritative. This table is the plan.
 | `GET /settings/notifications`, `GET /settings/notifications/delivery` | `settings:read` |
 | `POST /settings/notifications`, `PATCH/DELETE /settings/notifications/{id}`, `POST /settings/notifications/{id}/test`, `PUT /settings/notifications/delivery` | `settings:manage` |
 | `/radarr/api/v3/*` | see [14-compatibility.md](14-compatibility.md) |
-| `POST /requests`, `GET /requests/lookup`, `POST /requests/{id}/cancel`, `GET /me/requests` | `requests:create` (planned, ADR 0013) |
-| `GET /requests`, `POST /requests/{id}/approve`, `/deny`, `/retry-fulfilment` | `requests:approve` (planned, ADR 0013) |
-| `GET /requests/{id}` | `requests:approve`, or the requester; the handler checks visibility and returns 404 outside it (planned, ADR 0013) |
+| `POST /requests`, `GET /requests/lookup`, `POST /requests/{id}/cancel`, `GET /me/requests` | `requests:create` (ADR 0013) |
+| `GET /requests`, `POST /requests/{id}/approve`, `/deny`, `/retry-fulfilment` | `requests:approve` (ADR 0013) |
+| `GET /requests/{id}` | `requests:approve`, or the requester; the handler checks visibility and returns 404 outside it (ADR 0013) |
 | `GET /import-lists`, `GET /import-lists/{id}` | `lists:read` (planned, ADR 0014) |
 | `POST /import-lists`, `PATCH /import-lists/{id}`, `POST /import-lists/{id}/sync` | `lists:manage`, plus `library:add` in every target library (planned, ADR 0014) |
 | `DELETE /import-lists/{id}`, `POST /import-lists/{id}/test` | `lists:manage` (planned, ADR 0014) |

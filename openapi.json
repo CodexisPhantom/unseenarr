@@ -3850,6 +3850,41 @@
         "x-permission": "authenticated"
       }
     },
+    "/api/v1/me/requests": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "The caller's own requests, newest first.",
+        "operationId": "list_my_requests",
+        "responses": {
+          "200": {
+            "description": "The caller's own requests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/MediaRequest"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "requests:create"
+      }
+    },
     "/api/v1/metrics": {
       "get": {
         "tags": [
@@ -6189,6 +6224,526 @@
           }
         },
         "x-permission": "release:grab"
+      }
+    },
+    "/api/v1/requests": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "The approver inbox: the requests of the libraries the caller holds\n`requests:approve` for, `pending` first.",
+        "operationId": "list_requests",
+        "responses": {
+          "200": {
+            "description": "The approver inbox",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/MediaRequest"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "requests:approve"
+      },
+      "post": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Creates a `pending` request for a movie or a show that is not in the\nlibrary yet. Title, year and ids are copied from the provider now; the\nadd at fulfilment re-reads the provider item.",
+        "operationId": "create_request",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewMediaRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The new pending request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaRequest"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The root folder sits outside the caller's libraries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The title is already in the library (`already_in_library`), an open request for it exists (`request_already_open`) or the per-user open limit is reached (`request_limit_reached`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The metadata provider failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "requests:create"
+      }
+    },
+    "/api/v1/requests/lookup": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Finds movies or shows on the metadata providers for a requester, who\nholds `requests:create` but needs no `library:add`. The `targetKind`\nquery parameter picks the form; an id that matches nothing gives an\nempty list, as on the `library:add` lookup routes.",
+        "operationId": "lookup_request_target",
+        "parameters": [
+          {
+            "name": "term",
+            "in": "query",
+            "description": "Text to search for, `tmdb:123`, `tvdb:123` or `imdb:tt0133093`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "targetKind",
+            "in": "query",
+            "description": "`movie` or `show`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The matches",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RequestLookupItem"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No metadata provider is configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The term is empty or malformed, or `targetKind` is not `movie` or `show`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The metadata provider failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "requests:create"
+      }
+    },
+    "/api/v1/requests/{id}": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "One request, visible to its requester and to holders of\n`requests:approve` in its library. Everyone else gets a 404: the\nhandler checks visibility because both audiences must reach the route\n(docs/05-api.md).",
+        "operationId": "get_request",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Request id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaRequest"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such request, or one outside the caller's visibility",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "authenticated"
+      }
+    },
+    "/api/v1/requests/{id}/approve": {
+      "post": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Approves a `pending` request and fulfils it through the normal add,\nunder the approver's `library:add` at this moment. The response is the\nfulfilled request, or the `failed` one with its reason.",
+        "operationId": "approve_request",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Request id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The fulfilled or failed request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaRequest"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied, or the requester approving their own request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such request, or one outside the caller's libraries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The request is not `pending`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "requests:approve"
+      }
+    },
+    "/api/v1/requests/{id}/cancel": {
+      "post": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Cancels the caller's own `pending` request. Another user's request,\nor one outside the caller's libraries, answers 404.",
+        "operationId": "cancel_request",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Request id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The cancelled request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaRequest"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such request, or one the caller may not act on",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The request is not `pending`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "requests:create"
+      }
+    },
+    "/api/v1/requests/{id}/deny": {
+      "post": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Denies a `pending` request, with an optional reason the requester can\nread.",
+        "operationId": "deny_request",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Request id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DenyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The denied request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaRequest"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such request, or one outside the caller's libraries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The request is not `pending`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "requests:approve"
+      }
+    },
+    "/api/v1/requests/{id}/retry-fulfilment": {
+      "post": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Re-runs fulfilment for a `failed` request, under the retrying\napprover's `library:add` now.",
+        "operationId": "retry_fulfilment",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Request id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The fulfilled or failed request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaRequest"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied, or the requester retrying their own request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such request, or one outside the caller's libraries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The request is not `failed`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "requests:approve"
       }
     },
     "/api/v1/roles": {
@@ -11467,6 +12022,18 @@
           "error"
         ]
       },
+      "DenyRequest": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional reason the requester can read on the request."
+          }
+        }
+      },
       "DirectGrants": {
         "type": "object",
         "properties": {
@@ -12952,6 +13519,154 @@
           }
         }
       },
+      "MediaRequest": {
+        "type": "object",
+        "description": "A request as the API writes it: the stored snapshot plus its state and\ndecision trail.",
+        "required": [
+          "id",
+          "targetKind",
+          "title",
+          "libraryId",
+          "requesterName",
+          "state",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "createdAt": {
+            "type": "string"
+          },
+          "decidedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decidedBy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decidedByName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "denyReason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expiresAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "failureReason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "libraryId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "movieId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "qualityProfileId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "qualityProfileName": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The chosen profile's name at creation, kept even when the profile\nis deleted later (fulfilment then falls back to the add defaults)."
+          },
+          "requesterId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requesterName": {
+            "type": "string"
+          },
+          "rootFolderId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "showId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "state": {
+            "type": "string",
+            "description": "`pending`, `approved`, `denied`, `cancelled`, `expired`,\n`fulfilled` or `failed`."
+          },
+          "targetKind": {
+            "type": "string",
+            "description": "`movie` or `show`."
+          },
+          "title": {
+            "type": "string"
+          },
+          "tmdbId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "tvdbId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "updatedAt": {
+            "type": "string"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          }
+        }
+      },
       "MissingMovie": {
         "type": "object",
         "description": "A movie of the collection that is not in the library.",
@@ -13944,6 +14659,54 @@
           }
         }
       },
+      "NewMediaRequest": {
+        "type": "object",
+        "required": [
+          "targetKind",
+          "rootFolderId"
+        ],
+        "properties": {
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional message for the approver."
+          },
+          "qualityProfileId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional quality profile of the target kind. Without one, the add\ndefaults apply at fulfilment."
+          },
+          "rootFolderId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "targetKind": {
+            "type": "string",
+            "description": "`movie` or `show`."
+          },
+          "tmdbId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Required for a movie. For a show, `tmdbId` or `tvdbId` (or both)\nis required."
+          },
+          "tvdbId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Shows only."
+          }
+        }
+      },
       "NewMovie": {
         "type": "object",
         "required": [
@@ -14015,7 +14778,7 @@
             "items": {
               "type": "string"
             },
-            "description": "At least one of `grabbed`, `imported` and `failed`. The\n`radarr_webhook` and `sonarr_webhook` kinds only send `grabbed`\nand `imported`, so `failed` is rejected for them."
+            "description": "At least one of `grabbed`, `imported`, `failed` and the request\nevents in [`db::notifications::EVENTS`]. The `radarr_webhook` and\n`sonarr_webhook` kinds only send `grabbed` and `imported`, so the\nother events are rejected for them."
           },
           "kind": {
             "type": "string",
@@ -14384,7 +15147,7 @@
             "items": {
               "type": "string"
             },
-            "description": "`grabbed`, `imported` and `failed`. The `radarr_webhook` and\n`sonarr_webhook` kinds only send `grabbed` and `imported`."
+            "description": "`grabbed`, `imported`, `failed` and the request events\n`request_created`, `request_approved`, `request_denied` and\n`request_fulfilled`. The `radarr_webhook` and `sonarr_webhook`\nkinds only send `grabbed` and `imported`."
           },
           "hasUrl": {
             "type": "boolean",
@@ -15531,6 +16294,84 @@
           },
           "tags": {
             "$ref": "#/components/schemas/Counts"
+          }
+        }
+      },
+      "RequestLookupItem": {
+        "type": "object",
+        "description": "One provider match in a requester lookup. Movies fill `releaseDate`,\nshows fill `firstAirDate` and may carry `tvdbId` alongside `tmdbId`.",
+        "required": [
+          "targetKind",
+          "tmdbId",
+          "title",
+          "originalTitle",
+          "overview"
+        ],
+        "properties": {
+          "firstAirDate": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`YYYY-MM-DD`, shows only."
+          },
+          "imdbId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "originalTitle": {
+            "type": "string"
+          },
+          "overview": {
+            "type": "string"
+          },
+          "posterPath": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Path on the provider's image host; the browser loads the image."
+          },
+          "releaseDate": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`YYYY-MM-DD`, movies only."
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`continuing`, `ended` or `upcoming`, shows only."
+          },
+          "targetKind": {
+            "type": "string",
+            "description": "`movie` or `show`."
+          },
+          "title": {
+            "type": "string"
+          },
+          "tmdbId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "tvdbId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
           }
         }
       },

@@ -24,17 +24,17 @@ pub struct LookupParams {
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MovieLookup {
-    tmdb_id: i32,
+    pub(crate) tmdb_id: i32,
     /// Known for `tmdb:` and `imdb:` lookups, not for a text search.
-    imdb_id: Option<String>,
-    title: String,
-    original_title: String,
-    year: Option<i32>,
+    pub(crate) imdb_id: Option<String>,
+    pub(crate) title: String,
+    pub(crate) original_title: String,
+    pub(crate) year: Option<i32>,
     /// `YYYY-MM-DD`.
-    release_date: Option<String>,
-    overview: String,
+    pub(crate) release_date: Option<String>,
+    pub(crate) overview: String,
     /// Path on TMDB's image host; the browser loads the image.
-    poster_path: Option<String>,
+    pub(crate) poster_path: Option<String>,
 }
 
 impl MovieLookup {
@@ -74,8 +74,18 @@ pub async fn lookup(
 ) -> Result<Json<Vec<MovieLookup>>, Problem> {
     let term = parse_term(params.term.as_deref().unwrap_or_default())
         .map_err(|error| Problem::validation("term", &error.to_string()))?;
-    let tmdb = client(&state).await?;
-    let found = match term {
+    search_movies(&state, &term).await.map(Json)
+}
+
+/// The movie search behind both lookup routes: `library:add` holders use
+/// `GET /movies/lookup`, requesters use `GET /requests/lookup`. An id that
+/// matches nothing gives an empty list.
+pub(crate) async fn search_movies(
+    state: &AppState,
+    term: &LookupTerm,
+) -> Result<Vec<MovieLookup>, Problem> {
+    let tmdb = client(state).await?;
+    let found = match term.clone() {
         LookupTerm::Text(text) => tmdb.search(&text).await.map(|movies| {
             movies
                 .into_iter()
@@ -96,8 +106,8 @@ pub async fn lookup(
         LookupTerm::Tvdb(_) => Ok(Vec::new()),
     };
     match found {
-        Ok(found) => Ok(Json(found)),
-        Err(MetadataError::NotFound) => Ok(Json(Vec::new())),
+        Ok(found) => Ok(found),
+        Err(MetadataError::NotFound) => Ok(Vec::new()),
         Err(error) => Err(provider_error(error)),
     }
 }
@@ -105,21 +115,21 @@ pub async fn lookup(
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ShowLookup {
-    tmdb_id: i32,
+    pub(crate) tmdb_id: i32,
     /// Known for `tmdb:` details and `tvdb:` lookups, not for a text search.
-    tvdb_id: Option<i32>,
+    pub(crate) tvdb_id: Option<i32>,
     /// Known for `tmdb:` details and `imdb:` lookups, not for a text search.
-    imdb_id: Option<String>,
-    title: String,
-    original_title: String,
-    year: Option<i32>,
+    pub(crate) imdb_id: Option<String>,
+    pub(crate) title: String,
+    pub(crate) original_title: String,
+    pub(crate) year: Option<i32>,
     /// `YYYY-MM-DD`.
-    first_air_date: Option<String>,
-    overview: String,
+    pub(crate) first_air_date: Option<String>,
+    pub(crate) overview: String,
     /// Path on TMDB's image host; the browser loads the image.
-    poster_path: Option<String>,
+    pub(crate) poster_path: Option<String>,
     /// `continuing`, `ended` or `upcoming`, for a `tmdb:` lookup.
-    status: Option<String>,
+    pub(crate) status: Option<String>,
 }
 
 impl ShowLookup {
@@ -171,8 +181,17 @@ pub async fn lookup_shows(
 ) -> Result<Json<Vec<ShowLookup>>, Problem> {
     let term = parse_term(params.term.as_deref().unwrap_or_default())
         .map_err(|error| Problem::validation("term", &error.to_string()))?;
-    let tv = tv_client(&state).await?;
-    let found = match term {
+    search_shows(&state, &term).await.map(Json)
+}
+
+/// The show search behind both lookup routes, as [`search_movies`] is for
+/// movies. An id that matches nothing gives an empty list.
+pub(crate) async fn search_shows(
+    state: &AppState,
+    term: &LookupTerm,
+) -> Result<Vec<ShowLookup>, Problem> {
+    let tv = tv_client(state).await?;
+    let found = match term.clone() {
         LookupTerm::Text(text) => tv.search_shows(&text).await.map(|shows| {
             shows
                 .into_iter()
@@ -203,8 +222,8 @@ pub async fn lookup_shows(
             .map(|d| vec![ShowLookup::from_details(d)]),
     };
     match found {
-        Ok(found) => Ok(Json(found)),
-        Err(MetadataError::NotFound) => Ok(Json(Vec::new())),
+        Ok(found) => Ok(found),
+        Err(MetadataError::NotFound) => Ok(Vec::new()),
         Err(error) => Err(tv_provider_error(error)),
     }
 }
