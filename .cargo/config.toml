@@ -1,3 +1,9 @@
 [env]
 # rust_icu (a dependency of better-auth) links the system ICU of this version.
 RUST_ICU_MAJOR_VERSION_NUMBER = "78"
+
+# rust-lld ships with the toolchain and links faster than the default
+# MSVC link.exe: an edit-rebuild of `cargo test -p api --no-run` (56 test
+# binaries) went from 2m03 to 1m37.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"

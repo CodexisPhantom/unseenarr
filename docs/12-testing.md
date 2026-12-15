@@ -99,11 +99,20 @@ push to `main`:
 
 | Job | Steps |
 |---|---|
-| Rust | `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo audit` (fails on any advisory outside the allowlist in `.cargo/audit.toml`); `just coverage` (all Rust tests under `cargo llvm-cov nextest`, with the minimums below); `bun install --frozen-lockfile` in `web`, then `just gen` and `git diff --exit-code` on `web/src/lib/api/schema.d.ts`. The Rust tests also compare the generated OpenAPI document with the committed `openapi.json` by value (`crates/api/tests/openapi_document.rs`), with object keys sorted, because utoipa extension key order changes between runs and a byte comparison would flake. A content change in either file fails the PR |
+| Rust | `cargo fmt --all --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings`; `cargo audit` (fails on any advisory outside the allowlist in `.cargo/audit.toml`); `just coverage` (all Rust tests under `cargo llvm-cov nextest`, with the minimums below); `bun install --frozen-lockfile` in `web`, then `just gen` and `git diff --exit-code` on `web/src/lib/api/schema.d.ts`. The Rust tests also compare the generated OpenAPI document with the committed `openapi.json` by value (`crates/api/tests/openapi_document.rs`), with object keys sorted, because utoipa extension key order changes between runs and a byte comparison would flake. A content change in either file fails the PR |
 | Web | `bun run check` (static-SPA check and `svelte-check`), `bun run lint` (Oxlint through `vp lint`), `bun run test` (Vitest with coverage), `bunx playwright install --with-deps chromium` then `bun run test:e2e` (Playwright, API stubbed), `bun run build` |
-| Core tests on Windows | `cargo nextest run -p core` |
+| Core tests on Windows | `cargo nextest run -p core --locked` |
 | Workflows | `actionlint` over both workflow files, then `python3 scripts/test_release_workflow.py`: structural checks on `release.yml` (both platforms requested, QEMU set up before buildx, the `$BUILDPLATFORM` frontend pin, scans and signing addressed by platform digest) and its digest-check shell blocks run against a stubbed `docker`. The release workflow itself only runs on a version tag, so this job is what exercises it on a pull request |
 | Docker image | Builds the image with no push on every PR and push to `main`, then scans it with Trivy. A fixable HIGH or CRITICAL advisory fails the job. No path filter: the `Dockerfile` reads `crates/`, `Cargo.lock` and `web/`, so most changes can break the build. |
+
+Cache. The Rust and Windows jobs use `Swatinem/rust-cache`, and the Docker job
+uses the GitHub Actions layer cache. GitHub allows 10 GB of caches per
+repository and evicts the oldest entries beyond that. Only runs on `main` save
+a cache; a pull request restores the one from `main`. A save per pull request
+(about 1.7 GB for the Rust job alone) once pushed the total to 10.9 GB. The
+cargo commands in CI pass `--locked`, so a stale `Cargo.lock` fails the job
+instead of being rewritten. On Windows, `.cargo/config.toml` links with
+`rust-lld`.
 
 The Rust job runs in an `ubuntu:26.04` container, because the auth library
 links OpenSSL 3 and ICU 78 (ADR 0006).

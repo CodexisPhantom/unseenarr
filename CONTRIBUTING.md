@@ -15,6 +15,9 @@ done.
   OpenSSL requirement (ADR 0006). Set `RUST_ICU_MAJOR_VERSION_NUMBER=78`. On
   Windows also set `OPENSSL_DIR` and `RUST_ICU_LINK_SEARCH_DIR`, and put both
   `bin` folders on `PATH`.
+- On Windows, `.cargo/config.toml` links with `rust-lld`, which ships with the
+  toolchain. It needs no install. Do not set `RUSTFLAGS`: it replaces the
+  `rustflags` in that file.
 
 ## Commands
 
