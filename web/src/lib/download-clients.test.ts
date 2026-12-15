@@ -17,6 +17,7 @@ const client: DownloadClient = {
   enabled: false,
   removeCompleted: false,
   priority: 10,
+  unhealthy: false,
   tags: [],
   createdAt: '2026-11-25T00:00:00.000Z'
 };

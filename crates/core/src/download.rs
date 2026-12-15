@@ -102,10 +102,10 @@ fn edges(from: DownloadState) -> &'static [DownloadState] {
     match from {
         S::Queued => &[S::Downloading, S::Failed, S::Removed],
         S::Downloading => &[S::Paused, S::Completed, S::Failed, S::Removed],
-        S::Paused => &[S::Downloading],
-        S::Completed => &[S::Importing],
-        S::Importing => &[S::Imported, S::ImportFailed],
-        S::ImportFailed => &[S::Importing],
+        S::Paused => &[S::Downloading, S::Removed],
+        S::Completed => &[S::Importing, S::Removed],
+        S::Importing => &[S::Imported, S::ImportFailed, S::Removed],
+        S::ImportFailed => &[S::Importing, S::Removed],
         S::Imported | S::Failed | S::Removed => &[],
     }
 }
@@ -192,6 +192,43 @@ impl Tracking {
     }
 }
 
+/// Consecutive unreachable polls after which a download client is unhealthy
+/// (docs/06-state-machines.md, "Retries").
+pub const UNHEALTHY_AFTER_UNREACHABLE_POLLS: u32 = 3;
+
+/// The consecutive unreachable polls of one download client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ClientHealth {
+    pub unreachable_polls: u32,
+}
+
+impl ClientHealth {
+    /// Health from the stored consecutive unreachable poll count.
+    #[must_use]
+    pub fn from_polls(unreachable_polls: u32) -> Self {
+        Self { unreachable_polls }
+    }
+
+    /// The health after one poll: a reachable answer clears the count, an
+    /// unreachable one adds to it.
+    #[must_use]
+    pub fn after_poll(self, reachable: bool) -> Self {
+        Self {
+            unreachable_polls: if reachable {
+                0
+            } else {
+                self.unreachable_polls.saturating_add(1)
+            },
+        }
+    }
+
+    /// Whether the client has missed three polls in a row.
+    #[must_use]
+    pub fn is_unhealthy(self) -> bool {
+        self.unreachable_polls >= UNHEALTHY_AFTER_UNREACHABLE_POLLS
+    }
+}
+
 /// The knobs of [`poll`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PollSettings {
@@ -219,10 +256,10 @@ pub struct Decision {
 ///    while the client is unreachable does not count as stalled);
 ///    `missing_polls` is unchanged; progress comes from tracking, speed is 0,
 ///    eta is None, error is None.
-/// 2. Missing: `missing_polls` goes up by one; `Failed` with the error "the
-///    download client no longer has this item" when the new count reaches
-///    `fail_after_missing_polls` (at least 1); otherwise the state is
-///    unchanged. `last_progress_at` is `now`.
+/// 2. Missing: `missing_polls` goes up by one; the target is `Failed` with the
+///    error "the download client no longer has this item" when the new count
+///    reaches `fail_after_missing_polls` (at least 1); otherwise the target is
+///    the current state. `last_progress_at` is `now`.
 /// 3. Present with `error: Some(reason)`: the target is `Failed` with that
 ///    reason.
 /// 4. Present and complete: the target is `Completed`.
@@ -241,10 +278,12 @@ pub struct Decision {
 /// 8. The target is guarded with [`transition`]: one poll writes one step, so
 ///    a target that needs two steps stores the first one (a `Queued` row the
 ///    client reports complete goes to `Downloading` now and `Completed` on
-///    the next poll). A refused target (a bug, or a row that is already
-///    final) keeps the current state. Progress, speed and eta in the decision
-///    always come from the observation, or from tracking, 0 and None for
-///    Unreachable/Missing.
+///    the next poll, and a `Paused` row that fails goes to `Downloading` now
+///    and `Failed` on the next poll). A refused target (a bug, or a row that
+///    is already final) keeps the current state and clears the error. The
+///    error is set only when the guarded move reaches `Failed`. Progress,
+///    speed and eta in the decision always come from the observation, or from
+///    tracking, 0 and None for Unreachable/Missing.
 /// 9. `Decision.tracking.progress` is the observed progress on Present, and
 ///    is unchanged otherwise. A Present observation resets `missing_polls`.
 #[must_use]
@@ -271,16 +310,21 @@ pub fn poll(
         Observation::Missing => {
             let missing_polls = tracking.missing_polls.saturating_add(1);
             let fail_after = settings.fail_after_missing_polls.max(1);
-            let (state, error) = if missing_polls >= fail_after {
-                (
-                    DownloadState::Failed,
-                    Some("the download client no longer has this item".to_owned()),
-                )
+            let target = if missing_polls >= fail_after {
+                DownloadState::Failed
             } else {
-                (state, None)
+                state
             };
+            let route = transition(state, target);
+            let next = match &route {
+                Ok(path) => path.first().copied().unwrap_or(state),
+                Err(_) => state,
+            };
+            let error =
+                (target == DownloadState::Failed && route.is_ok() && next == DownloadState::Failed)
+                    .then(|| "the download client no longer has this item".to_owned());
             Decision {
-                state,
+                state: next,
                 tracking: Tracking {
                     progress: tracking.progress,
                     last_progress_at: now,
@@ -303,7 +347,8 @@ pub fn poll(
             error,
         } => {
             let progress = progress.clamp(0.0, 1.0);
-            let target = if error.is_some() {
+            let observed_error = error.is_some();
+            let target = if observed_error {
                 DownloadState::Failed
             } else if *complete {
                 DownloadState::Completed
@@ -325,7 +370,15 @@ pub fn poll(
             } else {
                 target
             };
-            let error = if target == DownloadState::Failed {
+            let route = transition(state, target);
+            let next = match &route {
+                Ok(path) => path.first().copied().unwrap_or(state),
+                Err(_) => state,
+            };
+            let error = if target == DownloadState::Failed
+                && route.is_ok()
+                && next == DownloadState::Failed
+            {
                 if let Some(reason) = error {
                     Some(reason.clone())
                 } else {
@@ -337,22 +390,18 @@ pub fn poll(
             } else {
                 None
             };
-            let state = match transition(state, target) {
-                Ok(route) => route.first().copied().unwrap_or(state),
-                Err(_) => state,
-            };
             let last_progress_at = if progress != tracking.progress
                 || *paused
                 || *post_processing
                 || *complete
-                || error.is_some()
+                || observed_error
             {
                 now
             } else {
                 tracking.last_progress_at
             };
             Decision {
-                state,
+                state: next,
                 tracking: Tracking {
                     progress,
                     last_progress_at,
@@ -411,10 +460,14 @@ mod tests {
             (S::Downloading, S::Failed),
             (S::Downloading, S::Removed),
             (S::Paused, S::Downloading),
+            (S::Paused, S::Removed),
             (S::Completed, S::Importing),
+            (S::Completed, S::Removed),
             (S::Importing, S::Imported),
             (S::Importing, S::ImportFailed),
+            (S::Importing, S::Removed),
             (S::ImportFailed, S::Importing),
+            (S::ImportFailed, S::Removed),
         ];
         for (from, to) in edges {
             assert!(transition(from, to).is_ok(), "{from} -> {to}");
@@ -756,6 +809,80 @@ mod tests {
         );
         assert_eq!(decision.state, DownloadState::Downloading);
         assert_eq!(decision.error, None);
+    }
+
+    #[test]
+    fn paused_missing_steps_to_downloading_then_failed() {
+        let first = poll(
+            DownloadState::Paused,
+            &tracking(),
+            &Observation::Missing,
+            settings(),
+            2000,
+        );
+        assert_eq!(first.state, DownloadState::Paused);
+        assert_eq!(first.tracking.missing_polls, 1);
+        let second = poll(
+            DownloadState::Paused,
+            &first.tracking,
+            &Observation::Missing,
+            settings(),
+            3000,
+        );
+        assert_eq!(second.state, DownloadState::Downloading);
+        assert_eq!(second.error, None);
+        assert_eq!(second.tracking.missing_polls, 2);
+        let third = poll(
+            second.state,
+            &second.tracking,
+            &Observation::Missing,
+            settings(),
+            4000,
+        );
+        assert_eq!(third.state, DownloadState::Failed);
+        assert!(third.error.as_deref().unwrap().contains("no longer"));
+    }
+
+    #[test]
+    fn paused_client_error_steps_to_downloading_then_failed() {
+        let broken = Observation::Present {
+            progress: 0.4,
+            queued: false,
+            paused: false,
+            complete: false,
+            post_processing: false,
+            speed: 0,
+            eta: None,
+            error: Some("boom".to_owned()),
+        };
+        let first = poll(
+            DownloadState::Paused,
+            &tracking(),
+            &broken,
+            settings(),
+            2000,
+        );
+        assert_eq!(first.state, DownloadState::Downloading);
+        assert_eq!(first.error, None);
+        let second = poll(first.state, &first.tracking, &broken, settings(), 3000);
+        assert_eq!(second.state, DownloadState::Failed);
+        assert_eq!(second.error.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn client_becomes_unhealthy_after_three_unreachable_polls_and_recovers() {
+        let mut health = ClientHealth::default();
+        for expected in [1, 2] {
+            health = health.after_poll(false);
+            assert_eq!(health.unreachable_polls, expected);
+            assert!(!health.is_unhealthy());
+        }
+        health = health.after_poll(false);
+        assert_eq!(health.unreachable_polls, 3);
+        assert!(health.is_unhealthy());
+        health = health.after_poll(true);
+        assert_eq!(health.unreachable_polls, 0);
+        assert!(!health.is_unhealthy());
     }
 
     #[test]

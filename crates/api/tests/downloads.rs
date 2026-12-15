@@ -984,6 +984,130 @@ async fn imported_torrent_with_limit_not_reached_is_not_removed() {
 }
 
 #[tokio::test]
+async fn paused_missing_download_steps_through_downloading_to_failed() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    mount_qb_torrents(&server, json!([])).await;
+
+    let (movie_id, _) = app.seed_movie().await;
+    let client_id = app.qb_client(&server.uri(), true).await;
+    let id = app
+        .download(movie_id, Some(client_id), TORRENT_HASH, "paused")
+        .await;
+
+    let mut poller = Poller::new();
+    poller.poll(&app.state, 1000, 2).await.unwrap();
+    assert_eq!(app.state_of(id).await.0, "paused");
+
+    let mut poller = Poller::new();
+    poller.poll(&app.state, 2000, 2).await.unwrap();
+    let (state, error, _) = app.state_of(id).await;
+    assert_eq!(state, "downloading");
+    assert_eq!(error, None);
+
+    let mut poller = Poller::new();
+    poller.poll(&app.state, 3000, 2).await.unwrap();
+    let (state, error, _) = app.state_of(id).await;
+    assert_eq!(state, "failed");
+    assert!(error.unwrap().contains("no longer"));
+    let blocked = db::downloads::list_blocklist_for_movie(&app.state.db, movie_id)
+        .await
+        .unwrap();
+    assert_eq!(blocked.len(), 1);
+}
+
+#[tokio::test]
+async fn stall_clock_survives_a_new_poller() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    mount_qb_torrents(&server, qb_torrent(0.4, "downloading")).await;
+    db::settings::set_i64(&app.state.db, "downloads.stalled_timeout_minutes", 60)
+        .await
+        .unwrap();
+
+    let (movie_id, _) = app.seed_movie().await;
+    let client_id = app.qb_client(&server.uri(), true).await;
+    let id = app
+        .download(movie_id, Some(client_id), TORRENT_HASH, "downloading")
+        .await;
+
+    let mut poller = Poller::new();
+    poller.poll(&app.state, 0, 2).await.unwrap();
+    assert_eq!(app.state_of(id).await.0, "downloading");
+
+    let mut restarted = Poller::new();
+    restarted.poll(&app.state, 3601, 2).await.unwrap();
+    let (state, error, _) = app.state_of(id).await;
+    assert_eq!(state, "failed");
+    assert!(error.unwrap().contains("no progress"));
+}
+
+#[tokio::test]
+async fn missing_polls_survive_a_new_poller() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    mount_qb_torrents(&server, json!([])).await;
+
+    let (movie_id, _) = app.seed_movie().await;
+    let client_id = app.qb_client(&server.uri(), true).await;
+    let id = app
+        .download(movie_id, Some(client_id), TORRENT_HASH, "queued")
+        .await;
+
+    let mut poller = Poller::new();
+    poller.poll(&app.state, 1000, 2).await.unwrap();
+    assert_eq!(app.state_of(id).await.0, "queued");
+
+    let mut restarted = Poller::new();
+    restarted.poll(&app.state, 2000, 2).await.unwrap();
+    let (state, error, _) = app.state_of(id).await;
+    assert_eq!(state, "failed");
+    assert!(error.unwrap().contains("no longer"));
+}
+
+#[tokio::test]
+async fn three_unreachable_polls_mark_the_client_unhealthy_and_a_reachable_poll_clears_it() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+
+    let (movie_id, _) = app.seed_movie().await;
+    let client_id = app.qb_client(&server.uri(), true).await;
+    let id = app
+        .download(movie_id, Some(client_id), TORRENT_HASH, "downloading")
+        .await;
+
+    let mut poller = Poller::new();
+    for now in [1000, 2000, 3000] {
+        poller.poll(&app.state, now, 2).await.unwrap();
+    }
+    let client = db::download_clients::find(&app.state.db, client_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(client.model.unreachable_polls, 3);
+    assert_eq!(app.state_of(id).await.0, "downloading");
+
+    server.reset().await;
+    mount_qb_login(&server).await;
+    mount_qb_torrents(&server, qb_torrent(0.4, "downloading")).await;
+    poller.poll(&app.state, 4000, 2).await.unwrap();
+    let client = db::download_clients::find(&app.state.db, client_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(client.model.unreachable_polls, 0);
+}
+
+#[tokio::test]
 async fn failed_download_is_removed_from_client_when_blocklisted() {
     let app = App::new().await;
     let server = MockServer::start().await;
