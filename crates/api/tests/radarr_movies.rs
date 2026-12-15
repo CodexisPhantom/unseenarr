@@ -4,6 +4,7 @@
 //! and #365, docs/14-compatibility.md).
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use api::{AppState, router};
 use arr_compat::radarr::RADARR_VERSION;
@@ -30,6 +31,10 @@ const TMDB_MOVIE_603: &str = include_str!("../../../fixtures/tmdb/movie_603.json
 const TMDB_NOT_FOUND: &str = include_str!("../../../fixtures/tmdb/error_not_found.json");
 const TMDB_SEARCH_MATRIX: &str = include_str!("../../../fixtures/tmdb/search_movie.json");
 const TMDB_FIND_IMDB: &str = include_str!("../../../fixtures/tmdb/find_imdb.json");
+const JACKETT_CAPS: &str = include_str!("../../../fixtures/torznab/jackett_caps.xml");
+const EMPTY_FEED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel></channel></rss>
+"#;
 
 const NULL_OBJECTS: [&str; 2] = ["MovieResource.movieFile", "MovieResource.collection"];
 
@@ -263,7 +268,7 @@ async fn scoped_member(
     email: &str,
     permissions: &[&str],
     library_ids: &[i32],
-) -> String {
+) -> (String, String) {
     app.state.policy.admit_next_signup(email);
     let body = json!({ "name": "Member", "email": email, "password": PASSWORD });
     let response = app
@@ -332,11 +337,101 @@ async fn scoped_member(
         .await
         .unwrap();
     }
-    cookie
+    (user_id, cookie)
+}
+
+/// Adds a second scoped role to a user that already has a scoped role.
+async fn add_scoped_role(app: &App, user_id: &str, permissions: &[&str], library_ids: &[i32]) {
+    let role = roles::ActiveModel {
+        name: Set(format!("Additional scoped role of {user_id}")),
+        is_owner: Set(false),
+        created_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    for permission in permissions {
+        role_permissions::ActiveModel {
+            role_id: Set(role.id),
+            permission: Set((*permission).into()),
+        }
+        .insert(&app.state.db)
+        .await
+        .unwrap();
+    }
+    user_roles::ActiveModel {
+        user_id: Set(user_id.to_owned()),
+        role_id: Set(role.id),
+        all_libraries: Set(false),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    for library_id in library_ids {
+        user_role_libraries::ActiveModel {
+            user_id: Set(user_id.to_owned()),
+            role_id: Set(role.id),
+            library_id: Set(*library_id),
+        }
+        .insert(&app.state.db)
+        .await
+        .unwrap();
+    }
 }
 
 fn json_body(body: &str, status: u16) -> ResponseTemplate {
     ResponseTemplate::new(status).set_body_raw(body.as_bytes().to_vec(), "application/json")
+}
+
+fn xml_body(body: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200)
+        .insert_header("content-type", "application/xml")
+        .set_body_string(body)
+}
+
+async fn mount_empty_indexer(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .respond_with(xml_body(JACKETT_CAPS))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "movie"))
+        .respond_with(xml_body(EMPTY_FEED))
+        .mount(server)
+        .await;
+}
+
+async fn add_indexer(app: &App, server: &MockServer) {
+    let reply = app
+        .send(owner_post(
+            "/api/v1/indexers",
+            &app.owner,
+            json!({
+                "name": "Alpha",
+                "url": server.uri(),
+                "apiKey": "indexer-key",
+                "categories": [2000],
+            }),
+        ))
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.body);
+}
+
+async fn search_reached_indexer(server: &MockServer) -> bool {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|request| {
+            request
+                .url
+                .query()
+                .is_some_and(|query| query.contains("t=movie"))
+        })
 }
 
 struct SchemaChecker {
@@ -1422,13 +1517,12 @@ async fn post_movie_with_requests_create_only_is_forbidden_and_creates_nothing()
 }
 
 #[tokio::test]
-async fn post_movie_with_search_requested_succeeds_with_and_without_search_run() {
-    // The permission gate for the search side effect
-    // (`searchForMovie && monitored && search:run` in `create_movie`) is not
-    // observable without flakiness, so these cases only assert that creation
-    // succeeds regardless of `search:run`.
-    // `search:run` absent: the movie is still created, the search is skipped.
+async fn post_movie_search_side_effect_needs_search_run_and_still_adds() {
+    // `search:run` absent: the movie is still created and no search runs.
     let (lib, _server) = write_lib(&["library:add"]).await;
+    let indexer = MockServer::start().await;
+    mount_empty_indexer(&indexer).await;
+    add_indexer(&lib.app, &indexer).await;
     let created = lib
         .app
         .send(post_json(
@@ -1438,10 +1532,18 @@ async fn post_movie_with_search_requested_succeeds_with_and_without_search_run()
         ))
         .await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        !search_reached_indexer(&indexer).await,
+        "a search ran without `search:run`"
+    );
 
-    // `search:run` present: creation succeeds without the request waiting for
-    // or failing on the search.
+    // `search:run` present: creation succeeds and the spawned search reaches
+    // the indexer without the request waiting for it.
     let (lib, _server) = write_lib(&["library:add", "search:run"]).await;
+    let indexer = MockServer::start().await;
+    mount_empty_indexer(&indexer).await;
+    add_indexer(&lib.app, &indexer).await;
     let created = lib
         .app
         .send(post_json(
@@ -1451,9 +1553,21 @@ async fn post_movie_with_search_requested_succeeds_with_and_without_search_run()
         ))
         .await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !search_reached_indexer(&indexer).await {
+        assert!(
+            Instant::now() < deadline,
+            "search on add did not reach the indexer"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
-    // Unmonitored with `searchForMovie`: still a plain 201 create.
+    // Unmonitored with `searchForMovie`: still a plain 201 create and no
+    // search, even with `search:run`.
     let (lib, _server) = write_lib(&["library:add", "search:run"]).await;
+    let indexer = MockServer::start().await;
+    mount_empty_indexer(&indexer).await;
+    add_indexer(&lib.app, &indexer).await;
     let created = lib
         .app
         .send(post_json(
@@ -1464,6 +1578,62 @@ async fn post_movie_with_search_requested_succeeds_with_and_without_search_run()
         .await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
     assert_eq!(created.body["monitored"], false);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        !search_reached_indexer(&indexer).await,
+        "an unmonitored add searched"
+    );
+}
+
+#[tokio::test]
+async fn post_movie_skips_search_when_search_run_is_scoped_to_another_library() {
+    let (lib, _server) = write_lib(&["library:add"]).await;
+    let indexer = MockServer::start().await;
+    mount_empty_indexer(&indexer).await;
+    add_indexer(&lib.app, &indexer).await;
+
+    let default_library = db::libraries::default_id(&lib.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let other = lib
+        .app
+        .send(owner_post(
+            "/api/v1/libraries",
+            &lib.app.owner,
+            json!({ "name": "Other" }),
+        ))
+        .await;
+    assert_eq!(other.status, StatusCode::CREATED, "{:?}", other.body);
+    let other_library = other.body["id"].as_i64().unwrap() as i32;
+
+    let (user_id, cookie) = scoped_member(
+        &lib.app,
+        "scoped-search@example.com",
+        &["library:add"],
+        &[default_library],
+    )
+    .await;
+    add_scoped_role(&lib.app, &user_id, &["search:run"], &[other_library]).await;
+    let key = lib
+        .app
+        .create_key(&cookie, &["library:add", "search:run"])
+        .await;
+
+    let created = lib
+        .app
+        .send(post_json(
+            "/radarr/api/v3/movie",
+            &key,
+            seerr_add_body(&lib, true, true),
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !search_reached_indexer(&indexer).await,
+        "compat add ran a search with `search:run` scoped to another library"
+    );
 }
 
 #[tokio::test]
@@ -2076,7 +2246,7 @@ async fn compat_movie_writes_respect_library_scope() {
     std::fs::create_dir_all(&folder_b).unwrap();
 
     // Key scoped to the default library only.
-    let cookie = scoped_member(
+    let (_, cookie) = scoped_member(
         &lib.app,
         "scoped@example.com",
         &[

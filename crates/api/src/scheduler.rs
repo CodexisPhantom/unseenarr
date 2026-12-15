@@ -70,6 +70,8 @@ pub enum Interval {
         key: &'static str,
         unit_seconds: u64,
         default_seconds: u64,
+        /// Optional cap on the resolved interval.
+        max_seconds: Option<u64>,
     },
 }
 
@@ -82,6 +84,7 @@ impl Interval {
                 key,
                 unit_seconds,
                 default_seconds,
+                max_seconds,
             } => {
                 let value = if let Some(raw) = state.settings_overrides.get(key) {
                     raw.expose().trim().parse::<i64>().ok()
@@ -89,7 +92,8 @@ impl Interval {
                     db::settings::get_i64(&state.db, key).await.ok().flatten()
                 };
                 let units = value.unwrap_or(default_seconds as i64).max(1) as u64;
-                units.saturating_mul(unit_seconds).max(1)
+                let seconds = units.saturating_mul(unit_seconds).max(1);
+                max_seconds.map_or(seconds, |maximum| seconds.min(maximum.max(1)))
             }
         }
     }
@@ -366,6 +370,7 @@ impl Scheduler {
                         key: METADATA_REFRESH_KEY,
                         unit_seconds: 3600,
                         default_seconds: DEFAULT_METADATA_REFRESH_HOURS,
+                        max_seconds: None,
                     },
                     metadata,
                 ),
@@ -375,6 +380,7 @@ impl Scheduler {
                         key: crate::rss::RSS_SYNC_KEY,
                         unit_seconds: 60,
                         default_seconds: crate::rss::DEFAULT_RSS_SYNC_MINUTES,
+                        max_seconds: None,
                     },
                     rss,
                 ),
@@ -384,6 +390,7 @@ impl Scheduler {
                         key: SUBTITLE_SEARCH_KEY,
                         unit_seconds: 3600,
                         default_seconds: DEFAULT_SUBTITLE_SEARCH_HOURS,
+                        max_seconds: None,
                     },
                     subtitles,
                 ),
@@ -393,12 +400,20 @@ impl Scheduler {
                         key: crate::backups::INTERVAL_KEY,
                         unit_seconds: 3600,
                         default_seconds: 24,
+                        max_seconds: None,
                     },
                     backup,
                 ),
                 Task::new(
                     "notifications.deliver",
-                    Interval::Fixed(DELIVERY_INTERVAL_SECONDS),
+                    Interval::Setting {
+                        key: crate::notifications::DELIVERY_INTERVAL_KEY,
+                        unit_seconds: 1,
+                        default_seconds: DELIVERY_INTERVAL_SECONDS,
+                        max_seconds: Some(
+                            crate::notifications::MAX_DELIVERY_INTERVAL_SECONDS as u64,
+                        ),
+                    },
                     deliver,
                 ),
                 Task::new(
@@ -407,6 +422,7 @@ impl Scheduler {
                         key: crate::trash_guides::SYNC_INTERVAL_KEY,
                         unit_seconds: 3600,
                         default_seconds: 24,
+                        max_seconds: None,
                     },
                     trash,
                 ),
@@ -416,6 +432,7 @@ impl Scheduler {
                         key: RECYCLE_BIN_INTERVAL_KEY,
                         unit_seconds: 3600,
                         default_seconds: DEFAULT_RECYCLE_BIN_HOURS,
+                        max_seconds: None,
                     },
                     recycle,
                 ),
@@ -428,6 +445,7 @@ impl Scheduler {
                         key: crate::missing_search::MISSING_SEARCH_KEY,
                         unit_seconds: 3600,
                         default_seconds: crate::missing_search::DEFAULT_MISSING_SEARCH_HOURS,
+                        max_seconds: None,
                     },
                     missing,
                 ),
@@ -437,6 +455,7 @@ impl Scheduler {
                         key: crate::library::DISK_SCAN_INTERVAL_KEY,
                         unit_seconds: 3600,
                         default_seconds: crate::library::DEFAULT_DISK_SCAN_HOURS,
+                        max_seconds: None,
                     },
                     disk_scan,
                 ),
@@ -446,6 +465,7 @@ impl Scheduler {
                         key: crate::requests::EXPIRE_INTERVAL_KEY,
                         unit_seconds: 3600,
                         default_seconds: crate::requests::DEFAULT_EXPIRE_HOURS,
+                        max_seconds: None,
                     },
                     expire,
                 ),

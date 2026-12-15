@@ -170,7 +170,7 @@ In order:
 |---|---|
 | User passwords | Argon2id hash (auth library, see Passwords) |
 | Unseenarr API keys | SHA-256 hash; shown once at creation; a short prefix is stored for display |
-| Indexer keys, download client passwords, TMDB key, proxy credentials, import source keys, Trakt client id (design, ADR 0014) | In SQLite, encrypted (ADR 0011) |
+| Indexer keys (including keys of indexers imported from Prowlarr), download client passwords, TMDB key, proxy credentials, import source keys, notification target URLs, Trakt client id (design, ADR 0014) | In SQLite, encrypted (ADR 0011) |
 
 Encryption of integration secrets:
 

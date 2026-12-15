@@ -399,8 +399,41 @@ async fn the_built_in_tasks_are_registered() {
     assert_eq!(interval_of("history.prune"), 86400);
     assert!(interval_of("metadata.refresh") >= 3600);
     assert!(interval_of("movies.missing_search") >= 3600);
+    assert_eq!(interval_of("notifications.deliver"), 15);
     assert_eq!(interval_of("recycle_bin.cleanup"), 86400);
     assert_eq!(interval_of("requests.expire"), 86400);
     assert_eq!(interval_of("rss.sync"), 1800);
     assert!(interval_of("trash.sync") >= 3600);
+}
+
+#[tokio::test]
+async fn the_notification_delivery_interval_setting_applies() {
+    let (state, _dir) = temp_state().await;
+    db::settings::set_i64(&state.db, api::notifications::DELIVERY_INTERVAL_KEY, 60)
+        .await
+        .unwrap();
+    let _scheduler = Scheduler::new(state.clone()).await.unwrap();
+    let row = db::tasks::find(&state.db, "notifications.deliver")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.interval_seconds, 60);
+}
+
+#[tokio::test]
+async fn the_notification_delivery_interval_is_capped_at_one_day() {
+    let (state, _dir) = temp_state().await;
+    db::settings::set_i64(
+        &state.db,
+        api::notifications::DELIVERY_INTERVAL_KEY,
+        i64::MAX,
+    )
+    .await
+    .unwrap();
+    let _scheduler = Scheduler::new(state.clone()).await.unwrap();
+    let row = db::tasks::find(&state.db, "notifications.deliver")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.interval_seconds, 86_400);
 }

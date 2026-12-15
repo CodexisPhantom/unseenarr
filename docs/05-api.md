@@ -35,6 +35,7 @@ This document explains the conventions. The compat APIs are in
 | Import sources | `/import-sources`, `/import-sources/test`, `/import-sources/order`, `/import-sources/{id}/preview`, `/import-sources/{id}/run` | M6 |
 | Import exclusions | `/import-exclusions` | #355 |
 | Settings | `/settings` | M2 onward |
+| Notification targets and delivery settings | `/settings/notifications`, `/settings/notifications/{id}`, `/settings/notifications/{id}/test`, `/settings/notifications/delivery` | M11 |
 | Requests | `/requests`, `/requests/lookup`, `/me/requests` | M11 design (ADR 0013), implementation #396 |
 | Import lists | `/import-lists`, `/import-lists/{id}/test`, `/import-lists/{id}/sync` | Post-V1 design (ADR 0014) |
 
@@ -169,6 +170,27 @@ TMDB is asked before anything is stored, so a TMDB failure leaves the
 collection as it was; send the request again to retry. The scheduled check
 for new movies of a monitored collection is M5.
 
+Library-scoped callers (ADR 0012): the list omits a collection the caller
+has no visible movie in and whose default root folder is outside the
+caller's libraries, and the detail answers 404 for it. Counts cover
+visible movies only, and a default root folder that is missing or
+outside the caller's libraries hides both defaults (`rootFolderId`
+and `qualityProfileId`) in the list, the detail and the `PATCH`
+response. The detail's `missing` list is computed against every movie
+in the library across all libraries: a movie held in a library the
+caller cannot see is neither listed nor reported missing.
+
+The scheduled refresh adds the missing released or announced movies of
+each monitored collection with its defaults, and nothing else changes:
+a movie the user deleted with `addImportExclusion=true` is not re-added
+(the exclusion list in [04-database.md](04-database.md)), while one
+deleted without an exclusion is missing again and is re-added; a movie
+that leaves the TMDB collection stays in the library untouched. A
+monitored collection whose default root folder or quality profile was
+deleted (that default is set null, see [04-database.md](04-database.md)) adds
+nothing and fails the refresh with an error naming the collection until
+the defaults are set again; the other collections still refresh.
+
 ## Bulk editing
 
 `POST /movies/bulk-edit` and `POST /shows/bulk-edit` (`library:edit`, #354)
@@ -222,6 +244,11 @@ while upgrades are allowed). A grab that fails these rechecks answers 422
 and sends nothing to a download client, whatever the cached verdict was.
 The RSS sync and the automatic searches grab only freshly scored releases,
 per wanted movie profile; they go through the same rechecks.
+
+`searchOnAdd` on `POST /movies` (and `searchForMovie` in the compat API)
+runs a search only when the caller also holds `search:run` in the new
+movie's library. Without it the movie is still added and no search
+runs.
 
 ## Requests (design, ADR 0013)
 

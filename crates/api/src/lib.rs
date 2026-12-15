@@ -782,11 +782,16 @@ pub fn routes() -> ApiRouter {
             routes!(notifications::list_targets),
         )
         .require(
+            Permission::SettingsRead,
+            routes!(notifications::get_delivery_settings),
+        )
+        .require(
             Permission::SettingsManage,
             routes!(
                 notifications::create_target,
                 notifications::update_target,
-                notifications::delete_target
+                notifications::delete_target,
+                notifications::update_delivery_settings
             ),
         )
         .require(

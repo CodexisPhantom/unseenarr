@@ -1789,6 +1789,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/settings/notifications/delivery": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Reads the notification delivery schedule and retry limits. */
+        get: operations["get_notification_delivery_settings"];
+        /** Changes the notification delivery schedule and retry limits. */
+        put: operations["update_notification_delivery_settings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/settings/notifications/{id}": {
         parameters: {
             query?: never;
@@ -3756,7 +3774,12 @@ export interface components {
             qualityProfileIds: number[];
             /** Format: int32 */
             rootFolderId: number;
-            /** @description Search for the movie at once after adding it. Default `false`. */
+            /**
+             * @description Search for the movie at once after adding it. Default `false`.
+             *     Needs `search:run` in the root folder's library: without it the
+             *     movie is added without searching. The compat API's `searchForMovie`
+             *     behaves the same way.
+             */
             searchOnAdd?: boolean;
             tags?: number[];
             /** Format: int32 */
@@ -3768,7 +3791,11 @@ export interface components {
         };
         NewNotificationTarget: {
             enabled?: boolean;
-            /** @description At least one of `grabbed`, `imported` and `failed`. */
+            /**
+             * @description At least one of `grabbed`, `imported` and `failed`. The
+             *     `radarr_webhook` and `sonarr_webhook` kinds only send `grabbed`
+             *     and `imported`, so `failed` is rejected for them.
+             */
             events: string[];
             /**
              * @description `webhook`, `discord`, `radarr_webhook` or `sonarr_webhook`.
@@ -3883,6 +3910,33 @@ export interface components {
             /** @description Scoped role assignments. When provided, takes precedence over `roleIds`. */
             roleAssignments?: components["schemas"]["RoleAssignment"][] | null;
             roleIds?: number[];
+        };
+        NotificationDeliverySettings: {
+            /**
+             * Format: int64
+             * @description Seconds between scheduled notification delivery runs (1 to 86400).
+             */
+            deliveryIntervalSeconds: number;
+            /**
+             * Format: int64
+             * @description Failed sends before a delivery is dropped (1 to 100).
+             */
+            maxAttempts: number;
+            /** @description Fields set by environment variables; they are read-only. */
+            overridden: string[];
+            /**
+             * Format: int64
+             * @description Base retry wait in seconds, multiplied by the number of attempts (1 to 86400).
+             */
+            retrySeconds: number;
+        };
+        NotificationDeliverySettingsPatch: {
+            /** Format: int64 */
+            deliveryIntervalSeconds?: number | null;
+            /** Format: int64 */
+            maxAttempts?: number | null;
+            /** Format: int64 */
+            retrySeconds?: number | null;
         };
         NotificationTarget: {
             createdAt: string;
@@ -10854,6 +10908,86 @@ export interface operations {
                 };
             };
             /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_notification_delivery_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Notification delivery settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationDeliverySettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_notification_delivery_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NotificationDeliverySettingsPatch"];
+            };
+        };
+        responses: {
+            /** @description Notification delivery settings after the change */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationDeliverySettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The environment sets this setting */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A value is out of range */
             422: {
                 headers: {
                     [name: string]: unknown;

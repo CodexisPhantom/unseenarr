@@ -842,7 +842,7 @@ pub async fn create_movie(
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     state.publish_movie_changed_in_library(created.model.id, library_id);
     if add.search_for_movie && created.model.monitored {
-        if caller.has(Permission::SearchRun) {
+        if caller.allows_in_library(Permission::SearchRun, library_id) {
             let state = state.clone();
             let created = created.clone();
             tokio::spawn(async move {
@@ -857,7 +857,7 @@ pub async fn create_movie(
         } else {
             tracing::warn!(
                 movie_id = created.model.id,
-                "radarr compat movie add: search skipped, key lacks `search:run`"
+                "radarr compat movie add: search skipped, key lacks `search:run` in the movie's library"
             );
         }
     }

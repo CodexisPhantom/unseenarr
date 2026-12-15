@@ -13,6 +13,7 @@
 		createRequestBody,
 		draftOf,
 		draftProblem,
+		eventsForKind,
 		isNotificationKind,
 		kindLabel,
 		NOTIFICATION_EVENTS,
@@ -107,7 +108,9 @@
 							type="single"
 							value={draft.kind}
 							onValueChange={(value) => {
-								if (isNotificationKind(value)) draft.kind = value;
+								if (!isNotificationKind(value)) return;
+								draft.kind = value;
+								draft.events = eventsForKind(value, draft.events);
 							}}
 						>
 							<Select.Trigger id="notification-kind" class="w-full">
