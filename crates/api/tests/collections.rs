@@ -675,6 +675,62 @@ async fn monitoring_uses_the_movie_folder_template_for_the_added_movies() {
 }
 
 #[tokio::test]
+async fn refresh_uses_the_movie_folder_template_for_new_movies() {
+    let server = MockServer::start().await;
+    tmdb_collection(&server).await;
+    let lib = library(&server).await;
+    let movie = add_movie(&lib, 603).await;
+    let url = format!("{COLLECTIONS}/{}", movie["collectionId"]);
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/naming",
+            Some(json!({
+                "movieFolder": "{Movie Collection} - {Movie Title} ({Release Year}) {tmdb-{TmdbId}}"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (status, patched) = lib
+        .app
+        .owner(
+            Method::PATCH,
+            &url,
+            Some(json!({
+                "monitored": true,
+                "rootFolderId": lib.root,
+                "qualityProfileId": lib.hd,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+
+    // TMDB announces a fourth part after the collection was monitored.
+    server.reset().await;
+    tmdb_collection_with(
+        &server,
+        &[(606, "The Matrix Resurrections Part Two", "2028-04-01")],
+    )
+    .await;
+    let scheduler = Scheduler::new(lib.app.state.clone()).await.unwrap();
+    scheduler.trigger("metadata.refresh").await.unwrap();
+    wait_for_task(&lib.app.state, "metadata.refresh").await;
+
+    let (_, movies) = lib.app.owner(Method::GET, MOVIES, None).await;
+    let added = movies
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|movie| movie["tmdbId"] == 606)
+        .expect("the new movie is in the library");
+    assert_eq!(
+        added["folderName"],
+        "The Matrix Collection - The Matrix Resurrections Part Two (2028) {tmdb-606}"
+    );
+}
+
+#[tokio::test]
 async fn monitoring_needs_a_root_folder_and_a_profile_and_valid_values() {
     let server = MockServer::start().await;
     tmdb_collection(&server).await;

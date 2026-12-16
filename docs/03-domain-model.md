@@ -81,6 +81,8 @@ erDiagram
 - A monitored collection adds its missing released or announced movies
   with its defaults (root folder, quality profile, minimum
   availability), when it is switched on and on every metadata refresh.
+  Each new movie's folder name comes from the movie folder template
+  ([09-filesystem.md](09-filesystem.md#naming-templates)).
 - A movie deleted with an import exclusion is not re-added; one deleted
   without an exclusion counts as missing again and is re-added. A movie
   that leaves the TMDB collection stays in the library as it is.
