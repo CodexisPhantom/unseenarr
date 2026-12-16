@@ -67,6 +67,8 @@ src/routes/
     users/  roles/  api-keys/
     import/                 adopt folder, import from Radarr
     system/                 status, tasks, logs, audit log
+    requests/               approver inbox with approve, deny and retry
+    my-requests/            requester page with a new request form
     [...rest]/              placeholder for pages that are not built yet;
                             becomes the "not found" page
 ```

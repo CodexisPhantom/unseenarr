@@ -6426,6 +6426,38 @@
         "x-permission": "requests:create"
       }
     },
+    "/api/v1/requests/options": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "The request form's choices: root folders of the caller's libraries and\nthe quality profiles of both kinds.",
+        "operationId": "request_options",
+        "responses": {
+          "200": {
+            "description": "The root folders and quality profiles a requester may choose",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestOptions"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "requests:create"
+      }
+    },
     "/api/v1/requests/{id}": {
       "get": {
         "tags": [
@@ -16461,6 +16493,82 @@
               "null"
             ],
             "format": "int32"
+          }
+        }
+      },
+      "RequestOptions": {
+        "type": "object",
+        "description": "The choices the request form offers a caller with `requests:create`.",
+        "required": [
+          "rootFolders",
+          "qualityProfiles"
+        ],
+        "properties": {
+          "qualityProfiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RequestQualityProfile"
+            }
+          },
+          "rootFolders": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RequestRootFolder"
+            }
+          }
+        }
+      },
+      "RequestQualityProfile": {
+        "type": "object",
+        "description": "A quality profile a requester may choose, or leave out for the add\ndefaults.",
+        "required": [
+          "id",
+          "name",
+          "mediaKind"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "mediaKind": {
+            "type": "string",
+            "description": "`movie` or `show`."
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "RequestRootFolder": {
+        "type": "object",
+        "description": "A root folder a requester may choose: only folders in the libraries\nthe caller holds `requests:create` for.",
+        "required": [
+          "id",
+          "path",
+          "mediaKind",
+          "libraryId",
+          "accessible"
+        ],
+        "properties": {
+          "accessible": {
+            "type": "boolean",
+            "description": "False when the folder is missing or cannot be read right now."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "libraryId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "mediaKind": {
+            "type": "string",
+            "description": "`movie` or `show`."
+          },
+          "path": {
+            "type": "string"
           }
         }
       },

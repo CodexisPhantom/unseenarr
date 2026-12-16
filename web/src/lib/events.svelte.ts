@@ -45,6 +45,17 @@ export function showUpdatedQueryKeys(payload: ShowUpdatedEvent): QueryKey[] {
 	return queryKeys;
 }
 
+export interface RequestUpdatedEvent {
+	id: number;
+	state: string;
+}
+
+export function requestUpdatedQueryKeys(payload: RequestUpdatedEvent): QueryKey[] {
+	const queryKeys: QueryKey[] = [['my-requests'], ['requests']];
+	if (typeof payload.id === 'number') queryKeys.push(['request', payload.id]);
+	return queryKeys;
+}
+
 export interface TaskStatusEvent {
 	name: string;
 	status: string;
@@ -149,6 +160,14 @@ class Events {
 			const payload = parseJson<ShowUpdatedEvent>((event as MessageEvent).data);
 			if (!payload) return;
 			for (const queryKey of showUpdatedQueryKeys(payload)) {
+				void this.queryClient?.invalidateQueries({ queryKey });
+			}
+		});
+
+		source.addEventListener('request.updated', (event) => {
+			const payload = parseJson<RequestUpdatedEvent>((event as MessageEvent).data);
+			if (!payload) return;
+			for (const queryKey of requestUpdatedQueryKeys(payload)) {
 				void this.queryClient?.invalidateQueries({ queryKey });
 			}
 		});

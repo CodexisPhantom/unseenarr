@@ -908,6 +908,10 @@ pub fn routes() -> ApiRouter {
         )
         .require(
             Permission::RequestsCreate,
+            routes!(requests::request_options),
+        )
+        .require(
+            Permission::RequestsCreate,
             routes!(requests::lookup_request_target),
         )
         .require(
