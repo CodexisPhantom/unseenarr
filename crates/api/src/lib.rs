@@ -380,7 +380,12 @@ impl AppState {
         .map_err(|error| {
             AuthError::internal(format!("parse UNSEENARR_TRUSTED_PROXIES: {error}"))
         })?;
-        let (auth, policy) = auth::build(db.clone(), secret, base_url, &trusted_proxies).await?;
+        let settings_overrides = db::settings::Overrides::from_env();
+        let session_days = auth_settings::load_session_days(&db, &settings_overrides)
+            .await
+            .map_err(|error| AuthError::internal(format!("load auth.session_days: {error}")))?;
+        let (auth, policy) =
+            auth::build(db.clone(), secret, base_url, &trusted_proxies, session_days).await?;
         let disabled = db::users::disabled_ids(&db)
             .await
             .map_err(|error| AuthError::internal(format!("load disabled users: {error}")))?;
@@ -404,7 +409,7 @@ impl AppState {
             tvdb_cache: Arc::default(),
             opensubtitles_base_url: unseenarr_core::opensubtitles::DEFAULT_BASE_URL.to_owned(),
             subtitles_min_delay: unseenarr_core::opensubtitles::DEFAULT_MIN_DELAY,
-            settings_overrides: db::settings::Overrides::from_env(),
+            settings_overrides,
             logs_dir: std::env::temp_dir().join("unseenarr-logs-default"),
             backups_dir: std::env::temp_dir().join("unseenarr-backups-default"),
             search_cache: unseenarr_core::search::SearchCache::new(),

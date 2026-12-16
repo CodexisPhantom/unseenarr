@@ -42,13 +42,14 @@ Measured on the spike server (library defaults, http base URL, 2026-11-16):
 
 Measured on the mounted router (#30, tests in `crates/api/tests/auth.rs`):
 
-- http or no base URL: `better-auth.session_token`, with `Max-Age=2592000;
-  Path=/; HttpOnly; SameSite=Lax`.
+- http or no base URL: `better-auth.session_token`, with
+  `Max-Age=<days * 86400>; Path=/; HttpOnly; SameSite=Lax`. The default 30
+  days is `Max-Age=2592000`.
 - https base URL: `__Secure-better-auth.session_token`, with the same
   attributes and `Secure`.
-- The lifetime is a constant of 30 days until the setting
-  `auth.session_days` exists. The library moves the expiry forward at most
-  once a day.
+- The lifetime is the `auth.session_days` setting (default 30 days), read
+  at startup. A change applies after a restart. The library moves the
+  expiry forward at most once a day.
 
 ## Passwords
 

@@ -35,10 +35,6 @@ use sha2::Sha256;
 
 pub type Auth = Arc<BetterAuth<AppAuthSchema>>;
 
-/// Session lifetime, sliding. The setting `auth.session_days`
-/// (docs/10-configuration.md) replaces this constant when settings exist.
-const SESSION_DAYS: i64 = 30;
-
 /// docs/11-security.md. Set before the first user exists.
 const PASSWORD_MIN_LENGTH: usize = 10;
 
@@ -251,14 +247,16 @@ async fn assign_first_owner(tx: &impl ConnectionTrait, user_id: &str) -> AuthRes
 /// `trusted_proxies` is `UNSEENARR_TRUSTED_PROXIES`: the library then keys
 /// the rate limiter (and session IP) on the rightmost untrusted
 /// `X-Forwarded-For` entry behind those proxies, like the audit log.
+/// `session_days` is the resolved `auth.session_days` session lifetime.
 pub async fn build(
     db: DatabaseConnection,
     secret: &str,
     base_url: Option<&str>,
     trusted_proxies: &[ipnet::IpNet],
+    session_days: i64,
 ) -> AuthResult<(Auth, Policy)> {
     let mut config = AuthConfig::new(signing_key(secret))
-        .session_expires_in(chrono::Duration::days(SESSION_DAYS))
+        .session_expires_in(chrono::Duration::days(session_days))
         .password_min_length(PASSWORD_MIN_LENGTH);
     // Set explicitly: the library otherwise decides from `NODE_ENV`.
     // Parse the scheme instead of matching the raw string. A valid URL can
