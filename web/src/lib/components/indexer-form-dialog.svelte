@@ -3,6 +3,7 @@
 	import { api } from '#lib/api/client.js';
 	import FieldError from '#lib/components/field-error.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
+	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
 	import * as Dialog from '#lib/components/ui/dialog/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
@@ -21,11 +22,13 @@
 		type Indexer
 	} from '#lib/indexers.js';
 	import { applyError, problemError } from '#lib/problem-errors.js';
+	import type { Tag } from '#lib/tags.js';
 
 	let {
 		open = $bindable(false),
-		indexer
-	}: { open: boolean; indexer: Indexer | null } = $props();
+		indexer,
+		tags = []
+	}: { open: boolean; indexer: Indexer | null; tags?: readonly Tag[] } = $props();
 
 	let draft = $state<Draft>(draftOf(null));
 	let failure = $state('');
@@ -42,6 +45,12 @@
 	});
 
 	const problem = $derived(draftProblem(draft, indexer !== null));
+
+	function toggleTag(id: number, on: boolean) {
+		draft.tags = on
+			? [...draft.tags.filter((tagId) => tagId !== id), id]
+			: draft.tags.filter((tagId) => tagId !== id);
+	}
 
 	const save = createMutation(() => ({
 		mutationFn: async () => {
@@ -62,7 +71,7 @@
 		},
 		onError: (error) => {
 			const applied = applyError(error, {
-				fields: ['name', 'kind', 'url', 'apiKey', 'categories', 'tvCategories', 'priority', 'minimumDelaySeconds']
+				fields: ['name', 'kind', 'url', 'apiKey', 'categories', 'tvCategories', 'tags', 'priority', 'minimumDelaySeconds']
 			});
 			fieldErrors = applied.fields;
 			failure = applied.formError;
@@ -206,6 +215,25 @@
 					</p>
 				</div>
 			</div>
+			{#if tags.length > 0}
+				<fieldset class="grid gap-2">
+					<legend class="mb-1 text-sm font-medium">Tags</legend>
+					{#each tags as tag (tag.id)}
+						<Label class="gap-2 font-normal">
+							<Checkbox
+								checked={draft.tags.includes(tag.id)}
+								onCheckedChange={(on) => toggleTag(tag.id, on === true)}
+							/>
+							{tag.label}
+						</Label>
+					{/each}
+					<FieldError message={fieldErrors.tags} />
+					<p class="text-xs text-muted-foreground">
+						An indexer without tags is used for every movie and show. With tags, it is used only
+						for items that share a tag.
+					</p>
+				</fieldset>
+			{/if}
 			<div class="flex items-center justify-between gap-4">
 				<Label for="indexer-enabled">Enabled</Label>
 				<Switch id="indexer-enabled" bind:checked={draft.enabled} />

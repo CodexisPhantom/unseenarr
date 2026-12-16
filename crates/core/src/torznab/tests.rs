@@ -240,6 +240,37 @@ fn a_prowlarr_feed_parses_with_gmt_dates_and_size_attributes() {
 }
 
 #[test]
+fn duplicate_guids_keep_the_first_item() {
+    let xml = r#"<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+      <channel>
+        <item>
+          <title>First.Release</title>
+          <guid>same-guid</guid>
+          <link>magnet:?xt=urn:btih:aaa</link>
+        </item>
+        <item>
+          <title>Repeated.Release</title>
+          <guid>same-guid</guid>
+          <link>magnet:?xt=urn:btih:bbb</link>
+        </item>
+        <item>
+          <title>Other.Release</title>
+          <guid>other-guid</guid>
+          <link>magnet:?xt=urn:btih:ccc</link>
+        </item>
+      </channel>
+    </rss>"#;
+    let releases = parse_feed(xml).unwrap();
+    assert_eq!(
+        releases
+            .iter()
+            .map(|r| r.title.as_str())
+            .collect::<Vec<_>>(),
+        ["First.Release", "Other.Release"]
+    );
+}
+
+#[test]
 fn volume_factors_and_tags_become_indexer_flags() {
     let item = |attrs: &str| {
         parse_feed(&format!(

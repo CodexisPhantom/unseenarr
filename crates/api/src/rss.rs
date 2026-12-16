@@ -252,8 +252,18 @@ async fn fetch_feed(
     let api_key = decrypt(&state.secrets, &model.api_key).map_err(|_| {
         IndexerFailure::not_retryable("The stored API key cannot be read; enter it again")
     })?;
-    let categories: Vec<i32> = serde_json::from_value(model.categories.clone())
+    let movie_categories: Vec<i32> = serde_json::from_value(model.categories.clone())
         .map_err(|_| IndexerFailure::not_retryable("The stored categories could not be read"))?;
+    let tv_categories: Vec<i32> = serde_json::from_value(model.tv_categories.clone())
+        .map_err(|_| IndexerFailure::not_retryable("The stored categories could not be read"))?;
+    // One feed serves movies and shows, so ask for both category sets. An
+    // empty TV list adds nothing; the movie list already applies.
+    let mut categories = movie_categories;
+    for id in tv_categories {
+        if !categories.contains(&id) {
+            categories.push(id);
+        }
+    }
     let http = indexer_client(state, model.use_proxy)
         .await
         .map_err(|problem| {

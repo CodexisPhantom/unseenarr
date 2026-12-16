@@ -416,8 +416,10 @@ async fn the_test_button_reports_what_the_indexer_can_do() {
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["movieSearch"], true);
+    assert_eq!(reply["tvSearch"], true);
     assert_eq!(reply["imdbId"], true);
     assert_eq!(reply["tmdbId"], true);
+    assert_eq!(reply["tvdbId"], true);
     assert!(
         reply["categories"]
             .as_array()
@@ -678,9 +680,11 @@ async fn newznab_test_reports_caps_and_maps_error_responses() {
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["movieSearch"], true);
+    assert_eq!(reply["tvSearch"], true);
     assert_eq!(reply["textSearch"], true);
     assert_eq!(reply["imdbId"], true);
     assert_eq!(reply["tmdbId"], true);
+    assert_eq!(reply["tvdbId"], true);
     assert!(
         reply["categories"]
             .as_array()

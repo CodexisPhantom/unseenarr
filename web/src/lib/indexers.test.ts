@@ -80,6 +80,7 @@ describe('draftOf', () => {
       apiKey: '',
       categories: '2000, 2040',
       tvCategories: '5000',
+      tags: [],
       priority: '10',
       minimumDelaySeconds: '0',
       enabled: false
@@ -91,6 +92,7 @@ describe('draftOf', () => {
       apiKey: '',
       categories: '2000, 2040',
       tvCategories: '5000',
+      tags: [],
       priority: '15',
       minimumDelaySeconds: '0',
       enabled: true
@@ -166,6 +168,7 @@ describe('requestBody and createRequestBody', () => {
       apiKey: 'nzb-token',
       categories: [2000, 2040],
       tvCategories: [5000],
+      tags: [],
       priority: 15,
       minimumDelaySeconds: 0,
       enabled: true
@@ -177,15 +180,23 @@ describe('testSummary', () => {
   it('lists the search modes and counts the categories', () => {
     const result = {
       movieSearch: true,
+      tvSearch: true,
       textSearch: false,
       imdbId: true,
       tmdbId: false,
+      tvdbId: false,
       categories: [{ id: 2000, name: 'Movies' }]
     };
-    expect(testSummary(result)).toBe('Connected. movie search, IMDb id; 1 category.');
-    expect(testSummary({ ...result, movieSearch: false, imdbId: false, categories: [] })).toBe(
-      'Connected. No search mode; 0 categories.'
-    );
+    expect(testSummary(result)).toBe('Connected. movie search, TV search, IMDb id; 1 category.');
+    expect(
+      testSummary({
+        ...result,
+        movieSearch: false,
+        tvSearch: false,
+        imdbId: false,
+        categories: []
+      })
+    ).toBe('Connected. No search mode; 0 categories.');
   });
 });
 
@@ -197,5 +208,15 @@ describe('tv categories', () => {
     );
     expect(requestBody(draft).tvCategories).toEqual([5000]);
     expect(requestBody({ ...draft, tvCategories: '' }).tvCategories).toEqual([]);
+  });
+});
+
+describe('tags', () => {
+  it('copies the indexer tags and sends the selected ones', () => {
+    const tagged: Indexer = { ...indexer, tags: [4, 9] };
+    const draft = draftOf(tagged);
+    expect(draft.tags).toEqual([4, 9]);
+    expect(requestBody(draft).tags).toEqual([4, 9]);
+    expect(requestBody({ ...draft, tags: [9] }).tags).toEqual([9]);
   });
 });

@@ -704,7 +704,8 @@ async fn a_prowlarr_run_imports_indexers_and_a_second_run_creates_nothing() {
     let renamed = by_name("Example Tracker (Prowlarr)");
     assert_eq!(renamed.model.kind, "torznab");
     assert_eq!(renamed.model.url, format!("{}/1/api", server.uri()));
-    assert_eq!(renamed.model.categories, json!([2000, 5000]));
+    assert_eq!(renamed.model.categories, json!([2000]));
+    assert_eq!(renamed.model.tv_categories, json!([5000]));
     assert_eq!(renamed.model.priority, 25);
     assert!(renamed.model.enabled);
     assert!(!renamed.model.use_proxy);
@@ -718,11 +719,14 @@ async fn a_prowlarr_run_imports_indexers_and_a_second_run_creates_nothing() {
     let geek = by_name("NZBgeek");
     assert_eq!(geek.model.kind, "newznab");
     assert_eq!(geek.model.url, format!("{}/2/api", server.uri()));
-    assert_eq!(geek.model.categories, json!([5030, 5040]));
+    assert_eq!(geek.model.categories, json!([]));
+    assert_eq!(geek.model.tv_categories, json!([5030, 5040]));
     assert_eq!(geek.model.priority, 30);
     let rss = by_name("Torrent RSS");
     assert_eq!(rss.model.kind, "torznab");
     assert_eq!(rss.model.url, format!("{}/3/api", server.uri()));
+    assert_eq!(rss.model.categories, json!([2000, 2040]));
+    assert_eq!(rss.model.tv_categories, json!([]));
     assert_eq!(rss.model.priority, 1);
 
     assert_eq!(
@@ -1169,6 +1173,13 @@ async fn a_sonarr_run_imports_an_instance_and_a_second_run_creates_nothing() {
     assert_eq!(created(&first, "downloadClients"), 1, "{first}");
     assert_eq!(first["downloadClients"]["skipped"], 1, "{first}");
 
+    let indexers = db::indexers::list(&app.state.db).await.unwrap();
+    let imported = indexers
+        .iter()
+        .find(|row| row.model.name == "Prowlarr Torznab")
+        .expect("the imported Sonarr indexer");
+    assert_eq!(imported.model.categories, json!([2000, 2040]));
+    assert_eq!(imported.model.tv_categories, json!([5000, 5040]));
     let shows = db::shows::list(&app.state.db).await.unwrap();
     assert_eq!(shows.len(), 1, "{first}");
     assert_eq!(shows[0].tvdb_id, Some(280619));

@@ -48,7 +48,9 @@ per torrent indexer and one Newznab indexer per usenet indexer, each at
 `<prowlarr>/<indexerId>/api` with the import source's Prowlarr API key.
 The original definition is not rebuilt: Prowlarr masks the indexer's key
 and Cardigann definitions sign in with a login Unseenarr does not model.
-Imported entries arrive enabled and are safe to re-run.
+Prowlarr reports one category list; ids 5000 to 5999 become the indexer's
+TV categories and the rest become its movie categories. Imported entries
+arrive enabled and are safe to re-run.
 A Prowlarr source has no quality definitions and imports the `indexers`
 group only; it is ordered and listed with the Radarr sources.
 
@@ -61,7 +63,7 @@ movies:
 | Quality profiles | `GET /qualityprofile` | Show quality profile; Sonarr quality ids are translated to Unseenarr's, and custom format scores are not imported |
 | Tags | `GET /tag` | Tag, matched by label |
 | Series | `GET /series` plus `GET /episode?seriesId=` with its episode files | Show matched by TMDB id, else TVDB id, with seasons, episodes and episode files adopted in place; the source's monitored flags and series type are kept |
-| Indexers | `GET /indexer` | Torznab indexers only; secrets are masked upstream, so entries arrive disabled; TV categories are kept |
+| Indexers | `GET /indexer` | Torznab indexers only; secrets are masked upstream, so entries arrive disabled; movie and TV categories are kept |
 | Download clients | `GET /downloadclient` | qBittorrent only (`tvCategory`); password must be re-entered |
 
 The page is `/import/sonarr`, with the same shape as the Radarr page: saved
