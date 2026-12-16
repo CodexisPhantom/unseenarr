@@ -1,6 +1,7 @@
 //! SQLite connection, migrations and entities.
 
 use std::path::Path;
+use std::time::Duration;
 
 use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sea_orm::{ConnectionTrait, DbErr, RuntimeErr, SqlxSqliteConnector, Statement};
@@ -68,6 +69,10 @@ pub async fn sqlite_version(db: &DatabaseConnection) -> Result<String, DbErr> {
 
 const DATABASE_FILE: &str = "unseenarr.db";
 
+/// How long a connection waits for a lock held by another writer before
+/// SQLite returns `SQLITE_BUSY`.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The schema version this build supports: the number of migrations it
 /// knows, in application order. A database records the migrations it has
 /// applied in its `seaql_migrations` table, so every backup (a copy of the
@@ -134,7 +139,10 @@ pub async fn applied_schema_version(db: &DatabaseConnection) -> Result<u32, DbEr
 /// SQLite.
 pub async fn file_schema_version(path: &Path) -> Result<u32, DbErr> {
     let to_err = |error: sea_orm::sqlx::Error| DbErr::Conn(RuntimeErr::SqlxError(error.into()));
-    let options = SqliteConnectOptions::new().filename(path).read_only(true);
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .busy_timeout(BUSY_TIMEOUT);
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(options)
@@ -198,16 +206,31 @@ pub async fn connect(data_dir: &Path) -> Result<DatabaseConnection, DbErr> {
     }
     migration::Migrator::up(&db, None).await?;
     profiles::seed_defaults(&db).await?;
-    Ok(db)
+    db.close().await?;
+    open_pool(data_dir, None).await
 }
 
+/// Opens a pool with a single connection. Migrations that switch foreign keys
+/// off run raw transactions, which must stay on the same connection.
 async fn open(data_dir: &Path) -> Result<DatabaseConnection, DbErr> {
+    open_pool(data_dir, Some(1)).await
+}
+
+async fn open_pool(
+    data_dir: &Path,
+    max_connections: Option<u32>,
+) -> Result<DatabaseConnection, DbErr> {
     let options = SqliteConnectOptions::new()
         .filename(data_dir.join(DATABASE_FILE))
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
-        .foreign_keys(true);
-    let pool = SqlitePoolOptions::new()
+        .foreign_keys(true)
+        .busy_timeout(BUSY_TIMEOUT);
+    let mut pool_options = SqlitePoolOptions::new();
+    if let Some(max) = max_connections {
+        pool_options = pool_options.max_connections(max);
+    }
+    let pool = pool_options
         .connect_with(options)
         .await
         .map_err(|error| DbErr::Conn(RuntimeErr::SqlxError(error.into())))?;
@@ -235,7 +258,10 @@ pub async fn vacuum_into(db: &DatabaseConnection, destination: &Path) -> Result<
 /// or read as SQLite.
 pub async fn check_file(path: &Path) -> Result<bool, DbErr> {
     let to_err = |error: sea_orm::sqlx::Error| DbErr::Conn(RuntimeErr::SqlxError(error.into()));
-    let options = SqliteConnectOptions::new().filename(path).read_only(true);
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .busy_timeout(BUSY_TIMEOUT);
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(options)
@@ -1281,5 +1307,413 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(mapped(db).await, 0);
+    }
+
+    async fn table_columns(db: &DatabaseConnection, table: &str) -> Vec<String> {
+        db.query_all_raw(Statement::from_string(
+            db.get_database_backend(),
+            format!(r#"PRAGMA table_info("{table}")"#),
+        ))
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.try_get::<String>("", "name").unwrap())
+        .collect()
+    }
+
+    async fn user_columns(db: &DatabaseConnection) -> Vec<String> {
+        table_columns(db, "user").await
+    }
+
+    #[tokio::test]
+    async fn sqlite_connections_wait_for_a_busy_writer() {
+        let (db, _dir) = testing::temp_db().await;
+        let waited_ms: i64 = db
+            .query_one_raw(Statement::from_string(
+                db.get_database_backend(),
+                "PRAGMA busy_timeout",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get_by_index(0)
+            .unwrap();
+        assert_eq!(waited_ms, BUSY_TIMEOUT.as_millis() as i64);
+    }
+
+    #[tokio::test]
+    async fn a_failed_migration_rolls_back_and_can_be_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
+
+        // This table lacks the columns m0002 needs, so the migration fails
+        // after it adds the `disabled` column.
+        db.execute_unprepared("CREATE TABLE roles (bogus integer)")
+            .await
+            .unwrap();
+        assert!(migration::Migrator::up(&db, None).await.is_err());
+        assert_eq!(applied_schema_version(&db).await.unwrap(), 1);
+        assert!(!user_columns(&db).await.contains(&"disabled".to_owned()));
+
+        db.execute_unprepared("DROP TABLE roles").await.unwrap();
+        migration::Migrator::up(&db, None).await.unwrap();
+        assert_eq!(
+            applied_schema_version(&db).await.unwrap(),
+            current_schema_version()
+        );
+        assert!(user_columns(&db).await.contains(&"disabled".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn a_failed_rebuild_restores_the_connection_and_can_be_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        migration::Migrator::up(&db, Some(14)).await.unwrap();
+
+        // The pre-existing table lacks `library_id`, so m0015 fails after it
+        // has rebuilt `root_folders` and added `all_libraries`.
+        db.execute_unprepared("CREATE TABLE user_role_libraries (bogus integer)")
+            .await
+            .unwrap();
+        assert!(migration::Migrator::up(&db, Some(1)).await.is_err());
+
+        let foreign_keys: i64 = db
+            .query_one_raw(Statement::from_string(
+                db.get_database_backend(),
+                "PRAGMA foreign_keys",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get_by_index(0)
+            .unwrap();
+        assert_eq!(foreign_keys, 1);
+        let tables = tables(&db).await;
+        assert!(!tables.contains(&"libraries".to_owned()));
+        assert!(!tables.contains(&"root_folders_new".to_owned()));
+        assert_eq!(applied_schema_version(&db).await.unwrap(), 14);
+
+        db.execute_unprepared("DROP TABLE user_role_libraries")
+            .await
+            .unwrap();
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        assert_eq!(applied_schema_version(&db).await.unwrap(), 15);
+    }
+
+    #[tokio::test]
+    async fn a_rebuild_foreign_key_violation_rolls_back_before_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        migration::Migrator::up(&db, Some(14)).await.unwrap();
+        testing::insert_user(&db, "u1").await;
+
+        db.execute_unprepared("PRAGMA foreign_keys = OFF")
+            .await
+            .unwrap();
+        db.execute_unprepared("INSERT INTO user_roles (user_id, role_id) VALUES ('u1', 999999)")
+            .await
+            .unwrap();
+        db.execute_unprepared("PRAGMA foreign_keys = ON")
+            .await
+            .unwrap();
+
+        assert!(migration::Migrator::up(&db, Some(1)).await.is_err());
+        assert_eq!(applied_schema_version(&db).await.unwrap(), 14);
+        assert!(!tables(&db).await.contains(&"libraries".to_owned()));
+        assert!(foreign_keys_on(&db).await);
+
+        db.execute_unprepared("DELETE FROM user_roles WHERE role_id = 999999")
+            .await
+            .unwrap();
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        assert_eq!(applied_schema_version(&db).await.unwrap(), 15);
+        assert!(foreign_keys_on(&db).await);
+        assert_eq!(foreign_key_violations(&db).await, 0);
+    }
+
+    #[tokio::test]
+    async fn every_migration_rolls_back_and_reapplies() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        migration::Migrator::up(&db, None).await.unwrap();
+
+        migration::Migrator::down(&db, None).await.unwrap();
+        let remaining = tables(&db).await;
+        assert!(
+            remaining
+                .iter()
+                .all(|table| table == "seaql_migrations" || table == "sqlite_sequence"),
+            "{remaining:?}"
+        );
+        assert!(remaining.iter().any(|table| table == "seaql_migrations"));
+        assert_eq!(applied_schema_version(&db).await.unwrap(), 0);
+
+        migration::Migrator::up(&db, None).await.unwrap();
+        assert_eq!(
+            applied_schema_version(&db).await.unwrap(),
+            current_schema_version()
+        );
+        let violations = db
+            .query_all_raw(Statement::from_string(
+                db.get_database_backend(),
+                "PRAGMA foreign_key_check",
+            ))
+            .await
+            .unwrap();
+        assert!(violations.is_empty());
+    }
+
+    async fn foreign_keys_on(db: &DatabaseConnection) -> bool {
+        db.query_one_raw(Statement::from_string(
+            db.get_database_backend(),
+            "PRAGMA foreign_keys",
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get_by_index::<i64>(0)
+        .unwrap()
+            == 1
+    }
+
+    async fn foreign_key_violations(db: &DatabaseConnection) -> usize {
+        db.query_all_raw(Statement::from_string(
+            db.get_database_backend(),
+            "PRAGMA foreign_key_check",
+        ))
+        .await
+        .unwrap()
+        .len()
+    }
+
+    #[tokio::test]
+    async fn rebuild_downs_keep_movie_rows_and_clean_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        migration::Migrator::up(&db, Some(35)).await.unwrap();
+        db.execute_unprepared(
+            "INSERT INTO root_folders (id, path, library_id, created_at, media_kind) \
+             VALUES (1, '/movies', 1, '2026-01-01T00:00:00.000Z', 'movie'); \
+             INSERT INTO movies (id, tmdb_id, title, sort_title, year, status, root_folder_id, \
+                 folder_name, monitored, minimum_availability, added_at, updated_at) \
+             VALUES (1, 603, 'The Matrix', 'matrix', 1999, 'released', 1, 'The Matrix (1999)', \
+                 1, 'released', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'); \
+             INSERT INTO movie_files (id, movie_id, relative_path, size, quality_id, added_at) \
+             VALUES (1, 1, 'The Matrix.mkv', 1, 7, '2026-01-01T00:00:00.000Z'); \
+             INSERT INTO blocklist (id, movie_id, release_title, release_title_normalized, reason, created_at) \
+             VALUES (1, 1, 'The.Matrix.1999.1080p.BluRay', 'the matrix 1999 1080p bluray', \
+                 'stalled', '2026-01-01T00:00:00.000Z'); \
+             INSERT INTO subtitles (id, movie_file_id, language, kind, relative_path, added_at) \
+             VALUES (1, 1, 'en', 'normal', 'The Matrix.en.srt', '2026-01-01T00:00:00.000Z'); \
+             INSERT INTO history (movie_id, event, data, created_at) \
+             VALUES (1, 'grabbed', '{}', '2026-01-01T00:00:00.000Z')",
+        )
+        .await
+        .unwrap();
+
+        // m0035 down keeps the movie blocklist, subtitle and history rows.
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        assert!(
+            !table_columns(&db, "blocklist")
+                .await
+                .contains(&"show_id".to_owned())
+        );
+        assert!(
+            !table_columns(&db, "subtitles")
+                .await
+                .contains(&"episode_file_id".to_owned())
+        );
+        assert!(
+            !table_columns(&db, "history")
+                .await
+                .contains(&"show_id".to_owned())
+        );
+        let blocklisted: i64 = db
+            .query_one_raw(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT count(*) AS n FROM blocklist WHERE id = 1 AND movie_id = 1",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "n")
+            .unwrap();
+        assert_eq!(blocklisted, 1);
+        let subtitled: i64 = db
+            .query_one_raw(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT count(*) AS n FROM subtitles WHERE id = 1 AND movie_file_id = 1",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "n")
+            .unwrap();
+        assert_eq!(subtitled, 1);
+        assert!(foreign_keys_on(&db).await);
+        assert_eq!(foreign_key_violations(&db).await, 0);
+
+        db.execute_unprepared(
+            "INSERT INTO quality_profiles (name, media_kind, upgrade_allowed, cutoff_quality_id, \
+                 items, created_at, updated_at) \
+             VALUES ('Movie HD', 'movie', 1, 7, '[]', \
+                 '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'); \
+             INSERT INTO custom_formats (name, media_kind, include_when_renaming, specifications, \
+                 created_at, updated_at) \
+             VALUES ('Movie CF', 'movie', 0, '[]', \
+                 '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'); \
+             INSERT INTO quality_profile_custom_formats (quality_profile_id, custom_format_id, score) \
+             SELECT qp.id, cf.id, 10 FROM quality_profiles qp, custom_formats cf \
+             WHERE qp.name = 'Movie HD' AND cf.name = 'Movie CF'; \
+             INSERT INTO trash_guide_items (kind, media_kind, trash_id, name, data, guide_commit, updated_at) \
+             VALUES ('custom_format', 'movie', 't1', 'TRaSH CF', '{}', 'abc', \
+                 '2026-01-01T00:00:00.000Z'); \
+             INSERT INTO media_requests (target_kind, tvdb_id, title, library_id, quality_profile_id, \
+                 quality_profile_name, requester_name, state, created_at, updated_at) \
+             SELECT 'show', 1234, 'A Show', 1, id, 'Any', 'Requester', 'pending', \
+                 '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z' \
+             FROM quality_profiles WHERE media_kind = 'show' AND name = 'Any'",
+        )
+        .await
+        .unwrap();
+
+        // m0032 down keeps movie profiles, formats and definitions, drops the
+        // seeded show profile, and clears requests that named it.
+        migration::Migrator::down(&db, Some(3)).await.unwrap();
+        assert!(
+            !table_columns(&db, "quality_profiles")
+                .await
+                .contains(&"media_kind".to_owned())
+        );
+        let profile_count: i64 = db
+            .query_one_raw(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT count(*) AS n FROM quality_profiles WHERE name = 'Movie HD'",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "n")
+            .unwrap();
+        assert_eq!(profile_count, 1);
+        let show_profiles: i64 = db
+            .query_one_raw(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT count(*) AS n FROM quality_profiles WHERE name = 'Any'",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "n")
+            .unwrap();
+        assert_eq!(show_profiles, 0);
+        let links: i64 = db
+            .query_one_raw(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT count(*) AS n FROM quality_profile_custom_formats",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "n")
+            .unwrap();
+        assert_eq!(links, 1);
+        let request = db
+            .query_one_raw(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT quality_profile_id AS p, quality_profile_name AS n FROM media_requests",
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.try_get::<Option<i32>>("", "p").unwrap(), None);
+        assert_eq!(request.try_get::<String>("", "n").unwrap(), "Any");
+        assert!(foreign_keys_on(&db).await);
+        assert_eq!(foreign_key_violations(&db).await, 0);
+
+        // Roll back through m0027 and m0020: the blocklist row keeps its
+        // title, the movie stays, and the normalized key column is gone.
+        migration::Migrator::down(&db, Some(12)).await.unwrap();
+        assert!(
+            !table_columns(&db, "blocklist")
+                .await
+                .contains(&"release_title_normalized".to_owned())
+        );
+        let blocklisted: i64 = db
+            .query_one_raw(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT count(*) AS n FROM blocklist \
+                 WHERE id = 1 AND release_title = 'The.Matrix.1999.1080p.BluRay'",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "n")
+            .unwrap();
+        assert_eq!(blocklisted, 1);
+        let movie: i64 = db
+            .query_one_raw(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT count(*) AS n FROM movies WHERE id = 1 AND title = 'The Matrix'",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "n")
+            .unwrap();
+        assert_eq!(movie, 1);
+        assert!(foreign_keys_on(&db).await);
+        assert_eq!(foreign_key_violations(&db).await, 0);
+
+        // m0015 down restores the old root_folders shape and keeps its row,
+        // which the movie still references.
+        migration::Migrator::down(&db, Some(5)).await.unwrap();
+        assert!(
+            !table_columns(&db, "root_folders")
+                .await
+                .contains(&"library_id".to_owned())
+        );
+        assert!(
+            !table_columns(&db, "user_roles")
+                .await
+                .contains(&"all_libraries".to_owned())
+        );
+        let folder: i64 = db
+            .query_one_raw(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT count(*) AS n FROM root_folders WHERE id = 1 AND path = '/movies'",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "n")
+            .unwrap();
+        assert_eq!(folder, 1);
+        assert!(foreign_keys_on(&db).await);
+        assert_eq!(foreign_key_violations(&db).await, 0);
+    }
+
+    #[tokio::test]
+    async fn partially_created_objects_do_not_fail_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        migration::Migrator::up(&db, Some(21)).await.unwrap();
+
+        // Simulate a retry against objects left by a partial older run.
+        db.execute_unprepared(
+            "CREATE TABLE scheduled_tasks (name text PRIMARY KEY, \
+                 interval_seconds integer NOT NULL, last_run_at text, last_status text, \
+                 last_error text); \
+             ALTER TABLE indexers ADD COLUMN rss_last_seen_guid text;",
+        )
+        .await
+        .unwrap();
+
+        migration::Migrator::up(&db, Some(2)).await.unwrap();
+        assert_eq!(applied_schema_version(&db).await.unwrap(), 23);
+        let columns = table_columns(&db, "indexers").await;
+        assert!(columns.contains(&"rss_last_seen_guid".to_owned()));
+        assert!(columns.contains(&"rss_last_seen_at".to_owned()));
     }
 }

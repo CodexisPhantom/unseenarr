@@ -10,10 +10,13 @@ runs on the application's SeaORM 2 entities.
 
 ## Decision
 
-SQLite in WAL mode, accessed through SeaORM 2 (stable 2.0.x; the auth
-library requires `^2.0.0-rc.37`). Schema changes are explicit, versioned
-migrations with `sea-orm-migration`, run at startup. No automatic schema
-sync outside local development. Auth and app tables share one migrator.
+SQLite in WAL mode with a 5 second busy timeout, accessed through SeaORM 2
+(stable 2.0.x; the auth library requires `^2.0.0-rc.37`). Schema changes are
+explicit, versioned migrations with `sea-orm-migration`, run at startup.
+Each migration implements `down` and runs in a transaction. A rebuild
+migration that switches foreign keys off manages its own transaction and
+restores the connection when it fails. No automatic schema sync outside
+local development. Auth and app tables share one migrator.
 
 ## Consequences
 

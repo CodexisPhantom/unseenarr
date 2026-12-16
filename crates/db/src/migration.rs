@@ -1,4 +1,5 @@
-//! Versioned migrations. Never edit a released migration; add a new one.
+//! Versioned migrations. Never change the schema a released migration creates;
+//! add a new one.
 
 use sea_orm::{DatabaseBackend, Statement};
 use sea_orm_migration::prelude::*;
@@ -53,6 +54,81 @@ impl MigratorTrait for Migrator {
     }
 }
 
+async fn execute_sql(manager: &SchemaManager<'_>, sql: &str) -> Result<(), DbErr> {
+    manager.get_connection().execute_unprepared(sql).await?;
+    Ok(())
+}
+
+async fn add_column_if_missing(
+    manager: &SchemaManager<'_>,
+    table: &str,
+    column: &str,
+    alter_sql: &str,
+) -> Result<(), DbErr> {
+    if !manager.has_column(table, column).await? {
+        execute_sql(manager, alter_sql).await?;
+    }
+    Ok(())
+}
+
+async fn drop_column_if_exists(
+    manager: &SchemaManager<'_>,
+    table: &str,
+    column: &str,
+) -> Result<(), DbErr> {
+    if manager.has_column(table, column).await? {
+        let sql = format!(r#"ALTER TABLE "{table}" DROP COLUMN "{column}""#);
+        execute_sql(manager, &sql).await?;
+    }
+    Ok(())
+}
+
+/// Runs a rebuild script with foreign keys disabled and checks the result
+/// before committing. A failure rolls back and restores foreign-key checks.
+async fn run_rebuild(manager: &SchemaManager<'_>, sql: &str, migration: &str) -> Result<(), DbErr> {
+    let db = manager.get_connection();
+    db.execute_unprepared("PRAGMA foreign_keys = OFF").await?;
+    let result: Result<(), DbErr> = async {
+        db.execute_unprepared("BEGIN").await?;
+        let body = sql
+            .lines()
+            .filter(|line| {
+                !matches!(
+                    line.trim(),
+                    "PRAGMA foreign_keys = OFF;"
+                        | "BEGIN;"
+                        | "COMMIT;"
+                        | "PRAGMA foreign_keys = ON;"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        db.execute_unprepared(&body).await?;
+        let violations = db
+            .query_all_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "PRAGMA foreign_key_check",
+            ))
+            .await?;
+        if !violations.is_empty() {
+            return Err(DbErr::Migration(format!(
+                "{migration} left {} foreign key violations",
+                violations.len()
+            )));
+        }
+        db.execute_unprepared("COMMIT").await?;
+        Ok(())
+    }
+    .await;
+    if let Err(error) = result {
+        let _ = db.execute_unprepared("ROLLBACK").await;
+        let _ = db.execute_unprepared("PRAGMA foreign_keys = ON").await;
+        return Err(error);
+    }
+    db.execute_unprepared("PRAGMA foreign_keys = ON").await?;
+    Ok(())
+}
+
 struct M0001Init;
 
 impl MigrationName for M0001Init {
@@ -61,13 +137,30 @@ impl MigrationName for M0001Init {
     }
 }
 
+const M0001_DOWN: &str = r#"
+DROP TABLE IF EXISTS "settings";
+DROP TABLE IF EXISTS "passkey";
+DROP TABLE IF EXISTS "twoFactor";
+DROP TABLE IF EXISTS "verification";
+DROP TABLE IF EXISTS "account";
+DROP TABLE IF EXISTS "session";
+DROP TABLE IF EXISTS "user";
+"#;
+
 #[async_trait::async_trait]
 impl MigrationTrait for M0001Init {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        crate::auth_schema::create_auth_tables(manager.get_connection()).await?;
+        if !manager.has_table("user").await? {
+            crate::auth_schema::create_auth_tables(manager.get_connection()).await?;
+        }
         manager
             .create_table(
                 Table::create()
+                    .if_not_exists()
                     .table(Alias::new("settings"))
                     .col(
                         ColumnDef::new(Alias::new("key"))
@@ -80,6 +173,10 @@ impl MigrationTrait for M0001Init {
                     .to_owned(),
             )
             .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(manager, M0001_DOWN).await
     }
 }
 
@@ -97,9 +194,7 @@ impl MigrationName for M0002AccessControl {
 /// `user.disabled` is our column on a table of the auth library. It has a
 /// default, so the library's own inserts, which do not name it, still work.
 const M0002_UP: &str = r#"
-ALTER TABLE "user" ADD COLUMN disabled boolean NOT NULL DEFAULT FALSE;
-
-CREATE TABLE roles (
+CREATE TABLE IF NOT EXISTS roles (
     id integer PRIMARY KEY AUTOINCREMENT,
     name text NOT NULL UNIQUE,
     description text,
@@ -108,40 +203,59 @@ CREATE TABLE roles (
     updated_at text NOT NULL
 );
 -- At most one row can be the Owner role.
-CREATE UNIQUE INDEX roles_single_owner ON roles (is_owner) WHERE is_owner = 1;
+CREATE UNIQUE INDEX IF NOT EXISTS roles_single_owner ON roles (is_owner) WHERE is_owner = 1;
 
-CREATE TABLE role_permissions (
+CREATE TABLE IF NOT EXISTS role_permissions (
     role_id integer NOT NULL REFERENCES roles (id) ON DELETE CASCADE,
     permission text NOT NULL,
     PRIMARY KEY (role_id, permission)
 );
 
-CREATE TABLE user_roles (
+CREATE TABLE IF NOT EXISTS user_roles (
     user_id text NOT NULL REFERENCES "user" (id) ON DELETE CASCADE,
     role_id integer NOT NULL REFERENCES roles (id) ON DELETE CASCADE,
     PRIMARY KEY (user_id, role_id)
 );
-CREATE INDEX user_roles_role_id_idx ON user_roles (role_id);
+CREATE INDEX IF NOT EXISTS user_roles_role_id_idx ON user_roles (role_id);
 
-CREATE TABLE user_permissions (
+CREATE TABLE IF NOT EXISTS user_permissions (
     user_id text NOT NULL REFERENCES "user" (id) ON DELETE CASCADE,
     permission text NOT NULL,
     PRIMARY KEY (user_id, permission)
 );
 
-INSERT INTO roles (name, description, is_owner, created_at, updated_at)
+INSERT OR IGNORE INTO roles (name, description, is_owner, created_at, updated_at)
 VALUES ('Owner', 'Every permission. Built in.', TRUE,
         strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
 "#;
 
+const M0002_DOWN: &str = r#"
+DROP TABLE IF EXISTS role_permissions;
+DROP TABLE IF EXISTS user_roles;
+DROP TABLE IF EXISTS user_permissions;
+DROP TABLE IF EXISTS roles;
+"#;
+
 #[async_trait::async_trait]
 impl MigrationTrait for M0002AccessControl {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0002_UP)
-            .await?;
-        Ok(())
+        add_column_if_missing(
+            manager,
+            "user",
+            "disabled",
+            r#"ALTER TABLE "user" ADD COLUMN disabled boolean NOT NULL DEFAULT FALSE"#,
+        )
+        .await?;
+        execute_sql(manager, M0002_UP).await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(manager, M0002_DOWN).await?;
+        drop_column_if_exists(manager, "user", "disabled").await
     }
 }
 
@@ -156,7 +270,7 @@ impl MigrationName for M0003ApiKeys {
 /// API keys (docs/04-database.md). Only the SHA-256 of a key is stored. A
 /// revoked key keeps its row, so the audit log can still name it.
 const M0003_UP: &str = r#"
-CREATE TABLE api_keys (
+CREATE TABLE IF NOT EXISTS api_keys (
     id integer PRIMARY KEY AUTOINCREMENT,
     user_id text NOT NULL REFERENCES "user" (id) ON DELETE CASCADE,
     name text NOT NULL,
@@ -166,23 +280,32 @@ CREATE TABLE api_keys (
     created_at text NOT NULL,
     revoked_at text
 );
-CREATE INDEX api_keys_user_id_idx ON api_keys (user_id);
+CREATE INDEX IF NOT EXISTS api_keys_user_id_idx ON api_keys (user_id);
 
-CREATE TABLE api_key_permissions (
+CREATE TABLE IF NOT EXISTS api_key_permissions (
     api_key_id integer NOT NULL REFERENCES api_keys (id) ON DELETE CASCADE,
     permission text NOT NULL,
     PRIMARY KEY (api_key_id, permission)
 );
 "#;
 
+const M0003_DOWN: &str = r#"
+DROP TABLE IF EXISTS api_key_permissions;
+DROP TABLE IF EXISTS api_keys;
+"#;
+
 #[async_trait::async_trait]
 impl MigrationTrait for M0003ApiKeys {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0003_UP)
-            .await?;
-        Ok(())
+        execute_sql(manager, M0003_UP).await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(manager, M0003_DOWN).await
     }
 }
 
@@ -202,13 +325,13 @@ impl MigrationName for M0004Movies {
 /// most one primary (ADR 0010). A file with `movie_profile_id` set is the
 /// managed file of that profile; a file without is unmanaged.
 const M0004_UP: &str = r#"
-CREATE TABLE root_folders (
+CREATE TABLE IF NOT EXISTS root_folders (
     id integer PRIMARY KEY AUTOINCREMENT,
     path text NOT NULL UNIQUE,
     created_at text NOT NULL
 );
 
-CREATE TABLE quality_profiles (
+CREATE TABLE IF NOT EXISTS quality_profiles (
     id integer PRIMARY KEY AUTOINCREMENT,
     name text NOT NULL UNIQUE,
     upgrade_allowed boolean NOT NULL,
@@ -223,12 +346,12 @@ CREATE TABLE quality_profiles (
     updated_at text NOT NULL
 );
 
-CREATE TABLE tags (
+CREATE TABLE IF NOT EXISTS tags (
     id integer PRIMARY KEY AUTOINCREMENT,
     label text NOT NULL UNIQUE
 );
 
-CREATE TABLE movies (
+CREATE TABLE IF NOT EXISTS movies (
     id integer PRIMARY KEY AUTOINCREMENT,
     tmdb_id integer NOT NULL UNIQUE,
     imdb_id text,
@@ -250,9 +373,9 @@ CREATE TABLE movies (
     added_at text NOT NULL,
     updated_at text NOT NULL
 );
-CREATE INDEX movies_root_folder_id_idx ON movies (root_folder_id);
+CREATE INDEX IF NOT EXISTS movies_root_folder_id_idx ON movies (root_folder_id);
 
-CREATE TABLE movie_profiles (
+CREATE TABLE IF NOT EXISTS movie_profiles (
     id integer PRIMARY KEY AUTOINCREMENT,
     movie_id integer NOT NULL REFERENCES movies (id) ON DELETE CASCADE,
     quality_profile_id integer NOT NULL REFERENCES quality_profiles (id),
@@ -261,17 +384,17 @@ CREATE TABLE movie_profiles (
     UNIQUE (movie_id, quality_profile_id)
 );
 -- At most one primary profile per movie.
-CREATE UNIQUE INDEX movie_profiles_single_primary ON movie_profiles (movie_id) WHERE is_primary = 1;
-CREATE INDEX movie_profiles_quality_profile_id_idx ON movie_profiles (quality_profile_id);
+CREATE UNIQUE INDEX IF NOT EXISTS movie_profiles_single_primary ON movie_profiles (movie_id) WHERE is_primary = 1;
+CREATE INDEX IF NOT EXISTS movie_profiles_quality_profile_id_idx ON movie_profiles (quality_profile_id);
 
-CREATE TABLE movie_tags (
+CREATE TABLE IF NOT EXISTS movie_tags (
     movie_id integer NOT NULL REFERENCES movies (id) ON DELETE CASCADE,
     tag_id integer NOT NULL REFERENCES tags (id) ON DELETE CASCADE,
     PRIMARY KEY (movie_id, tag_id)
 );
-CREATE INDEX movie_tags_tag_id_idx ON movie_tags (tag_id);
+CREATE INDEX IF NOT EXISTS movie_tags_tag_id_idx ON movie_tags (tag_id);
 
-CREATE TABLE movie_files (
+CREATE TABLE IF NOT EXISTS movie_files (
     id integer PRIMARY KEY AUTOINCREMENT,
     movie_id integer NOT NULL REFERENCES movies (id) ON DELETE CASCADE,
     relative_path text NOT NULL,
@@ -288,14 +411,28 @@ CREATE TABLE movie_files (
 );
 "#;
 
+const M0004_DOWN: &str = r#"
+DROP TABLE IF EXISTS movie_files;
+DROP TABLE IF EXISTS movie_tags;
+DROP TABLE IF EXISTS movie_profiles;
+DROP TABLE IF EXISTS movies;
+DROP TABLE IF EXISTS tags;
+DROP TABLE IF EXISTS quality_profiles;
+DROP TABLE IF EXISTS root_folders;
+"#;
+
 #[async_trait::async_trait]
 impl MigrationTrait for M0004Movies {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0004_UP)
-            .await?;
-        Ok(())
+        execute_sql(manager, M0004_UP).await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(manager, M0004_DOWN).await
     }
 }
 
@@ -312,7 +449,7 @@ impl MigrationName for M0005AuditLog {
 /// or key is deleted; `actor_name` was copied at write time, so the row still
 /// says who acted.
 const M0005_UP: &str = r#"
-CREATE TABLE audit_log (
+CREATE TABLE IF NOT EXISTS audit_log (
     id integer PRIMARY KEY AUTOINCREMENT,
     created_at text NOT NULL,
     actor_user_id text REFERENCES "user" (id) ON DELETE SET NULL,
@@ -324,19 +461,23 @@ CREATE TABLE audit_log (
     data json,
     ip_address text
 );
-CREATE INDEX audit_log_created_at_idx ON audit_log (created_at);
-CREATE INDEX audit_log_actor_user_id_idx ON audit_log (actor_user_id);
-CREATE INDEX audit_log_target_idx ON audit_log (target_kind, target_id);
+CREATE INDEX IF NOT EXISTS audit_log_created_at_idx ON audit_log (created_at);
+CREATE INDEX IF NOT EXISTS audit_log_actor_user_id_idx ON audit_log (actor_user_id);
+CREATE INDEX IF NOT EXISTS audit_log_target_idx ON audit_log (target_kind, target_id);
 "#;
 
 #[async_trait::async_trait]
 impl MigrationTrait for M0005AuditLog {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0005_UP)
-            .await?;
-        Ok(())
+        execute_sql(manager, M0005_UP).await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(manager, "DROP TABLE IF EXISTS audit_log").await
     }
 }
 
@@ -351,7 +492,7 @@ impl MigrationName for M0006Indexers {
 /// Indexers and their tags (docs/04-database.md, "Integration tables").
 /// `api_key` holds the encrypted form (ADR 0011).
 const M0006_UP: &str = r#"
-CREATE TABLE indexers (
+CREATE TABLE IF NOT EXISTS indexers (
     id integer PRIMARY KEY AUTOINCREMENT,
     name text NOT NULL UNIQUE,
     kind text NOT NULL,
@@ -364,22 +505,30 @@ CREATE TABLE indexers (
     created_at text NOT NULL
 );
 
-CREATE TABLE indexer_tags (
+CREATE TABLE IF NOT EXISTS indexer_tags (
     indexer_id integer NOT NULL REFERENCES indexers (id) ON DELETE CASCADE,
     tag_id integer NOT NULL REFERENCES tags (id) ON DELETE CASCADE,
     PRIMARY KEY (indexer_id, tag_id)
 );
-CREATE INDEX indexer_tags_tag_id_idx ON indexer_tags (tag_id);
+CREATE INDEX IF NOT EXISTS indexer_tags_tag_id_idx ON indexer_tags (tag_id);
 "#;
 
 #[async_trait::async_trait]
 impl MigrationTrait for M0006Indexers {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0006_UP)
-            .await?;
-        Ok(())
+        execute_sql(manager, M0006_UP).await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(
+            manager,
+            "DROP TABLE IF EXISTS indexer_tags; DROP TABLE IF EXISTS indexers",
+        )
+        .await
     }
 }
 
@@ -396,7 +545,7 @@ impl MigrationName for M0007DownloadClients {
 /// and `local_path` are the client's remote path mapping: both set or both
 /// null.
 const M0007_UP: &str = r#"
-CREATE TABLE download_clients (
+CREATE TABLE IF NOT EXISTS download_clients (
     id integer PRIMARY KEY AUTOINCREMENT,
     name text NOT NULL UNIQUE,
     kind text NOT NULL,
@@ -412,22 +561,30 @@ CREATE TABLE download_clients (
     CHECK ((remote_path IS NULL) = (local_path IS NULL))
 );
 
-CREATE TABLE download_client_tags (
+CREATE TABLE IF NOT EXISTS download_client_tags (
     download_client_id integer NOT NULL REFERENCES download_clients (id) ON DELETE CASCADE,
     tag_id integer NOT NULL REFERENCES tags (id) ON DELETE CASCADE,
     PRIMARY KEY (download_client_id, tag_id)
 );
-CREATE INDEX download_client_tags_tag_id_idx ON download_client_tags (tag_id);
+CREATE INDEX IF NOT EXISTS download_client_tags_tag_id_idx ON download_client_tags (tag_id);
 "#;
 
 #[async_trait::async_trait]
 impl MigrationTrait for M0007DownloadClients {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0007_UP)
-            .await?;
-        Ok(())
+        execute_sql(manager, M0007_UP).await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(
+            manager,
+            "DROP TABLE IF EXISTS download_client_tags; DROP TABLE IF EXISTS download_clients",
+        )
+        .await
     }
 }
 
@@ -441,16 +598,24 @@ impl MigrationName for M0008DownloadClientApiKey {
 
 /// The API key of qBittorrent 5.2 or later, as an alternative to the user
 /// name and password. Encrypted like the password (ADR 0011).
-const M0008_UP: &str = "ALTER TABLE download_clients ADD COLUMN api_key text;";
-
 #[async_trait::async_trait]
 impl MigrationTrait for M0008DownloadClientApiKey {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0008_UP)
-            .await?;
-        Ok(())
+        add_column_if_missing(
+            manager,
+            "download_clients",
+            "api_key",
+            "ALTER TABLE download_clients ADD COLUMN api_key text",
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "download_clients", "api_key").await
     }
 }
 
@@ -467,7 +632,7 @@ impl MigrationName for M0009QualityDefinitions {
 /// the same values as `Quality.DefaultQualityDefinitions` in its source). A
 /// null `max_size` is no limit; a null `preferred_size` is no preference.
 const M0009_UP: &str = r#"
-CREATE TABLE quality_definitions (
+CREATE TABLE IF NOT EXISTS quality_definitions (
     quality_id integer PRIMARY KEY,
     title text NOT NULL,
     min_size real NOT NULL,
@@ -475,7 +640,7 @@ CREATE TABLE quality_definitions (
     max_size real
 );
 
-INSERT INTO quality_definitions (quality_id, title, min_size, preferred_size, max_size) VALUES
+INSERT OR IGNORE INTO quality_definitions (quality_id, title, min_size, preferred_size, max_size) VALUES
     (0, 'Unknown', 0, 95, 100),
     (24, 'WORKPRINT', 0, 95, 100),
     (25, 'CAM', 0, 95, 100),
@@ -510,12 +675,16 @@ INSERT INTO quality_definitions (quality_id, title, min_size, preferred_size, ma
 
 #[async_trait::async_trait]
 impl MigrationTrait for M0009QualityDefinitions {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0009_UP)
-            .await?;
-        Ok(())
+        execute_sql(manager, M0009_UP).await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(manager, "DROP TABLE IF EXISTS quality_definitions").await
     }
 }
 
@@ -531,7 +700,7 @@ impl MigrationName for M0010Subtitles {
 /// has at most one language profile; a profile that a movie uses cannot be
 /// deleted. A file has at most one subtitle per language and kind.
 const M0010_UP: &str = r#"
-CREATE TABLE language_profiles (
+CREATE TABLE IF NOT EXISTS language_profiles (
     id integer PRIMARY KEY AUTOINCREMENT,
     name text NOT NULL UNIQUE,
     items json NOT NULL,
@@ -540,11 +709,7 @@ CREATE TABLE language_profiles (
     updated_at text NOT NULL
 );
 
-ALTER TABLE movies ADD COLUMN language_profile_id integer
-    REFERENCES language_profiles (id) ON DELETE RESTRICT;
-CREATE INDEX movies_language_profile_id_idx ON movies (language_profile_id);
-
-CREATE TABLE subtitles (
+CREATE TABLE IF NOT EXISTS subtitles (
     id integer PRIMARY KEY AUTOINCREMENT,
     movie_file_id integer NOT NULL REFERENCES movie_files (id) ON DELETE CASCADE,
     language text NOT NULL,
@@ -556,17 +721,40 @@ CREATE TABLE subtitles (
     added_at text NOT NULL,
     UNIQUE (movie_file_id, language, kind)
 );
-CREATE INDEX subtitles_movie_file_id_idx ON subtitles (movie_file_id);
+CREATE INDEX IF NOT EXISTS subtitles_movie_file_id_idx ON subtitles (movie_file_id);
+"#;
+
+const M0010_DOWN: &str = r#"
+DROP TABLE IF EXISTS subtitles;
+DROP INDEX IF EXISTS movies_language_profile_id_idx;
 "#;
 
 #[async_trait::async_trait]
 impl MigrationTrait for M0010Subtitles {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0010_UP)
-            .await?;
-        Ok(())
+        execute_sql(manager, M0010_UP).await?;
+        add_column_if_missing(
+            manager,
+            "movies",
+            "language_profile_id",
+            "ALTER TABLE movies ADD COLUMN language_profile_id integer REFERENCES language_profiles (id) ON DELETE RESTRICT",
+        )
+        .await?;
+        execute_sql(
+            manager,
+            "CREATE INDEX IF NOT EXISTS movies_language_profile_id_idx ON movies (language_profile_id)",
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(manager, M0010_DOWN).await?;
+        drop_column_if_exists(manager, "movies", "language_profile_id").await?;
+        execute_sql(manager, "DROP TABLE IF EXISTS language_profiles").await
     }
 }
 
@@ -583,7 +771,7 @@ impl MigrationName for M0011Collections {
 /// leaves the row, and deleting a root folder or quality profile clears the
 /// defaults of the collection.
 const M0011_UP: &str = r#"
-CREATE TABLE collections (
+CREATE TABLE IF NOT EXISTS collections (
     id integer PRIMARY KEY AUTOINCREMENT,
     tmdb_id integer NOT NULL UNIQUE,
     title text NOT NULL,
@@ -597,19 +785,34 @@ CREATE TABLE collections (
     added_at text NOT NULL,
     updated_at text NOT NULL
 );
-
-ALTER TABLE movies ADD COLUMN collection_id integer REFERENCES collections (id) ON DELETE SET NULL;
-CREATE INDEX movies_collection_id_idx ON movies (collection_id);
 "#;
 
 #[async_trait::async_trait]
 impl MigrationTrait for M0011Collections {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0011_UP)
-            .await?;
-        Ok(())
+        execute_sql(manager, M0011_UP).await?;
+        add_column_if_missing(
+            manager,
+            "movies",
+            "collection_id",
+            "ALTER TABLE movies ADD COLUMN collection_id integer REFERENCES collections (id) ON DELETE SET NULL",
+        )
+        .await?;
+        execute_sql(
+            manager,
+            "CREATE INDEX IF NOT EXISTS movies_collection_id_idx ON movies (collection_id)",
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(manager, "DROP INDEX IF EXISTS movies_collection_id_idx").await?;
+        drop_column_if_exists(manager, "movies", "collection_id").await?;
+        execute_sql(manager, "DROP TABLE IF EXISTS collections").await
     }
 }
 
@@ -618,7 +821,7 @@ impl MigrationTrait for M0011Collections {
 /// with no id are allowed. Deleting a format or a profile deletes its link
 /// rows.
 const M0012_UP: &str = r#"
-CREATE TABLE custom_formats (
+CREATE TABLE IF NOT EXISTS custom_formats (
     id integer PRIMARY KEY AUTOINCREMENT,
     name text NOT NULL UNIQUE,
     include_when_renaming boolean NOT NULL DEFAULT FALSE,
@@ -628,7 +831,7 @@ CREATE TABLE custom_formats (
     created_at text NOT NULL,
     updated_at text NOT NULL
 );
-CREATE TABLE quality_profile_custom_formats (
+CREATE TABLE IF NOT EXISTS quality_profile_custom_formats (
     quality_profile_id integer NOT NULL REFERENCES quality_profiles (id) ON DELETE CASCADE,
     custom_format_id integer NOT NULL REFERENCES custom_formats (id) ON DELETE CASCADE,
     score integer NOT NULL,
@@ -646,12 +849,20 @@ impl MigrationName for M0012CustomFormats {
 
 #[async_trait::async_trait]
 impl MigrationTrait for M0012CustomFormats {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0012_UP)
-            .await?;
-        Ok(())
+        execute_sql(manager, M0012_UP).await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(
+            manager,
+            "DROP TABLE IF EXISTS quality_profile_custom_formats; DROP TABLE IF EXISTS custom_formats",
+        )
+        .await
     }
 }
 
@@ -702,18 +913,28 @@ CREATE INDEX IF NOT EXISTS passkey_credentialID_idx ON passkey ("credentialID");
 
 #[async_trait::async_trait]
 impl MigrationTrait for M0013AuthTwoFactorPasskeys {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        if !manager.has_column("user", "twoFactorEnabled").await? {
-            manager
-                .get_connection()
-                .execute_unprepared(r#"ALTER TABLE "user" ADD COLUMN "twoFactorEnabled" integer;"#)
-                .await?;
-        }
-        manager
-            .get_connection()
-            .execute_unprepared(M0013_UP)
-            .await?;
-        Ok(())
+        add_column_if_missing(
+            manager,
+            "user",
+            "twoFactorEnabled",
+            r#"ALTER TABLE "user" ADD COLUMN "twoFactorEnabled" integer;"#,
+        )
+        .await?;
+        execute_sql(manager, M0013_UP).await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "user", "twoFactorEnabled").await?;
+        execute_sql(
+            manager,
+            "DROP TABLE IF EXISTS passkey; DROP TABLE IF EXISTS \"twoFactor\"",
+        )
+        .await
     }
 }
 
@@ -728,7 +949,7 @@ impl MigrationName for M0014DownloadsAndBlocklist {
 /// Active and historical download tracking plus release blocklist
 /// (docs/04-database.md, "Search and download tables").
 const M0014_UP: &str = r#"
-CREATE TABLE downloads (
+CREATE TABLE IF NOT EXISTS downloads (
     id integer PRIMARY KEY AUTOINCREMENT,
     movie_id integer NOT NULL REFERENCES movies (id) ON DELETE CASCADE,
     movie_profile_id integer REFERENCES movie_profiles (id) ON DELETE SET NULL,
@@ -747,10 +968,10 @@ CREATE TABLE downloads (
     imported_at text,
     UNIQUE (download_client_id, client_download_id)
 );
-CREATE INDEX downloads_state_idx ON downloads (state);
-CREATE INDEX downloads_movie_id_idx ON downloads (movie_id);
+CREATE INDEX IF NOT EXISTS downloads_state_idx ON downloads (state);
+CREATE INDEX IF NOT EXISTS downloads_movie_id_idx ON downloads (movie_id);
 
-CREATE TABLE blocklist (
+CREATE TABLE IF NOT EXISTS blocklist (
     id integer PRIMARY KEY AUTOINCREMENT,
     movie_id integer NOT NULL REFERENCES movies (id) ON DELETE CASCADE,
     release_title text NOT NULL,
@@ -758,17 +979,25 @@ CREATE TABLE blocklist (
     reason text NOT NULL,
     created_at text NOT NULL
 );
-CREATE INDEX blocklist_movie_id_idx ON blocklist (movie_id);
+CREATE INDEX IF NOT EXISTS blocklist_movie_id_idx ON blocklist (movie_id);
 "#;
 
 #[async_trait::async_trait]
 impl MigrationTrait for M0014DownloadsAndBlocklist {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0014_UP)
-            .await?;
-        Ok(())
+        execute_sql(manager, M0014_UP).await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(
+            manager,
+            "DROP TABLE IF EXISTS blocklist; DROP TABLE IF EXISTS downloads",
+        )
+        .await
     }
 }
 
@@ -790,18 +1019,19 @@ const M0015_UP: &str = r#"
 PRAGMA foreign_keys = OFF;
 BEGIN;
 
-CREATE TABLE libraries (
+CREATE TABLE IF NOT EXISTS libraries (
     id integer PRIMARY KEY AUTOINCREMENT,
     name text NOT NULL UNIQUE,
     created_at text NOT NULL,
     updated_at text NOT NULL
 );
 
-INSERT INTO libraries (name, created_at, updated_at)
+INSERT OR IGNORE INTO libraries (name, created_at, updated_at)
 VALUES ('Default',
         strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
         strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
 
+DROP TABLE IF EXISTS root_folders_new;
 CREATE TABLE root_folders_new (
     id integer PRIMARY KEY AUTOINCREMENT,
     path text NOT NULL UNIQUE,
@@ -812,29 +1042,56 @@ INSERT INTO root_folders_new (id, path, library_id, created_at)
 SELECT id, path, 1, created_at FROM root_folders;
 DROP TABLE root_folders;
 ALTER TABLE root_folders_new RENAME TO root_folders;
-CREATE INDEX root_folders_library_id_idx ON root_folders (library_id);
+CREATE INDEX IF NOT EXISTS root_folders_library_id_idx ON root_folders (library_id);
 
 ALTER TABLE user_roles ADD COLUMN all_libraries boolean NOT NULL DEFAULT TRUE;
 
-CREATE TABLE user_role_libraries (
+CREATE TABLE IF NOT EXISTS user_role_libraries (
     user_id text NOT NULL,
     role_id integer NOT NULL,
     library_id integer NOT NULL REFERENCES libraries (id) ON DELETE CASCADE,
     PRIMARY KEY (user_id, role_id, library_id),
     FOREIGN KEY (user_id, role_id) REFERENCES user_roles (user_id, role_id) ON DELETE CASCADE
 );
-CREATE INDEX user_role_libraries_library_id_idx ON user_role_libraries (library_id);
+CREATE INDEX IF NOT EXISTS user_role_libraries_library_id_idx ON user_role_libraries (library_id);
 
 ALTER TABLE user_permissions ADD COLUMN all_libraries boolean NOT NULL DEFAULT TRUE;
 
-CREATE TABLE user_permission_libraries (
+CREATE TABLE IF NOT EXISTS user_permission_libraries (
     user_id text NOT NULL,
     permission text NOT NULL,
     library_id integer NOT NULL REFERENCES libraries (id) ON DELETE CASCADE,
     PRIMARY KEY (user_id, permission, library_id),
     FOREIGN KEY (user_id, permission) REFERENCES user_permissions (user_id, permission) ON DELETE CASCADE
 );
-CREATE INDEX user_permission_libraries_library_id_idx ON user_permission_libraries (library_id);
+CREATE INDEX IF NOT EXISTS user_permission_libraries_library_id_idx ON user_permission_libraries (library_id);
+
+COMMIT;
+PRAGMA foreign_keys = ON;
+"#;
+
+const M0015_DOWN: &str = r#"
+PRAGMA foreign_keys = OFF;
+BEGIN;
+
+DROP TABLE IF EXISTS user_role_libraries;
+DROP TABLE IF EXISTS user_permission_libraries;
+
+DROP TABLE IF EXISTS root_folders_new;
+CREATE TABLE root_folders_new (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    path text NOT NULL UNIQUE,
+    created_at text NOT NULL
+);
+INSERT INTO root_folders_new (id, path, created_at)
+SELECT id, path, created_at FROM root_folders;
+DROP TABLE root_folders;
+ALTER TABLE root_folders_new RENAME TO root_folders;
+
+ALTER TABLE user_roles DROP COLUMN all_libraries;
+ALTER TABLE user_permissions DROP COLUMN all_libraries;
+
+DROP TABLE libraries;
 
 COMMIT;
 PRAGMA foreign_keys = ON;
@@ -842,12 +1099,16 @@ PRAGMA foreign_keys = ON;
 
 #[async_trait::async_trait]
 impl MigrationTrait for M0015Libraries {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(false)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0015_UP)
-            .await?;
-        Ok(())
+        run_rebuild(manager, M0015_UP, "m0015_libraries").await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        run_rebuild(manager, M0015_DOWN, "m0015_libraries").await
     }
 }
 
@@ -866,7 +1127,7 @@ const M0016_UP: &str = r#"
 PRAGMA foreign_keys = OFF;
 BEGIN;
 
-CREATE TABLE shows (
+CREATE TABLE IF NOT EXISTS shows (
     id integer PRIMARY KEY AUTOINCREMENT,
     tvdb_id integer UNIQUE,
     tmdb_id integer UNIQUE,
@@ -892,16 +1153,16 @@ CREATE TABLE shows (
     updated_at text NOT NULL,
     CHECK (tvdb_id IS NOT NULL OR tmdb_id IS NOT NULL)
 );
-CREATE INDEX shows_root_folder_id_idx ON shows (root_folder_id);
+CREATE INDEX IF NOT EXISTS shows_root_folder_id_idx ON shows (root_folder_id);
 
-CREATE TABLE seasons (
+CREATE TABLE IF NOT EXISTS seasons (
     show_id integer NOT NULL REFERENCES shows (id) ON DELETE CASCADE,
     season_number integer NOT NULL,
     monitored boolean NOT NULL,
     PRIMARY KEY (show_id, season_number)
 );
 
-CREATE TABLE episodes (
+CREATE TABLE IF NOT EXISTS episodes (
     id integer PRIMARY KEY AUTOINCREMENT,
     show_id integer NOT NULL,
     season_number integer NOT NULL,
@@ -920,10 +1181,10 @@ CREATE TABLE episodes (
     UNIQUE (show_id, season_number, episode_number),
     FOREIGN KEY (show_id, season_number) REFERENCES seasons (show_id, season_number) ON DELETE CASCADE
 );
-CREATE INDEX episodes_air_date_idx ON episodes (air_date);
-CREATE INDEX episodes_show_id_absolute_number_idx ON episodes (show_id, absolute_number);
+CREATE INDEX IF NOT EXISTS episodes_air_date_idx ON episodes (air_date);
+CREATE INDEX IF NOT EXISTS episodes_show_id_absolute_number_idx ON episodes (show_id, absolute_number);
 
-CREATE TABLE episode_files (
+CREATE TABLE IF NOT EXISTS episode_files (
     id integer PRIMARY KEY AUTOINCREMENT,
     show_id integer NOT NULL REFERENCES shows (id) ON DELETE CASCADE,
     relative_path text NOT NULL,
@@ -937,13 +1198,14 @@ CREATE TABLE episode_files (
     UNIQUE (show_id, relative_path)
 );
 
-CREATE TABLE episode_file_episodes (
+CREATE TABLE IF NOT EXISTS episode_file_episodes (
     episode_file_id integer NOT NULL REFERENCES episode_files (id) ON DELETE CASCADE,
     episode_id integer NOT NULL REFERENCES episodes (id) ON DELETE CASCADE,
     PRIMARY KEY (episode_file_id, episode_id)
 );
-CREATE INDEX episode_file_episodes_episode_id_idx ON episode_file_episodes (episode_id);
+CREATE INDEX IF NOT EXISTS episode_file_episodes_episode_id_idx ON episode_file_episodes (episode_id);
 
+DROP TABLE IF EXISTS downloads_new;
 CREATE TABLE downloads_new (
     id integer PRIMARY KEY AUTOINCREMENT,
     movie_id integer REFERENCES movies (id) ON DELETE CASCADE,
@@ -975,16 +1237,63 @@ SELECT id, movie_id, movie_profile_id, indexer_id, download_client_id,
 FROM downloads;
 DROP TABLE downloads;
 ALTER TABLE downloads_new RENAME TO downloads;
-CREATE INDEX downloads_state_idx ON downloads (state);
-CREATE INDEX downloads_movie_id_idx ON downloads (movie_id);
-CREATE INDEX downloads_show_id_idx ON downloads (show_id);
+CREATE INDEX IF NOT EXISTS downloads_state_idx ON downloads (state);
+CREATE INDEX IF NOT EXISTS downloads_movie_id_idx ON downloads (movie_id);
+CREATE INDEX IF NOT EXISTS downloads_show_id_idx ON downloads (show_id);
 
-CREATE TABLE download_episodes (
+CREATE TABLE IF NOT EXISTS download_episodes (
     download_id integer NOT NULL REFERENCES downloads (id) ON DELETE CASCADE,
     episode_id integer NOT NULL REFERENCES episodes (id) ON DELETE CASCADE,
     PRIMARY KEY (download_id, episode_id)
 );
-CREATE INDEX download_episodes_episode_id_idx ON download_episodes (episode_id);
+CREATE INDEX IF NOT EXISTS download_episodes_episode_id_idx ON download_episodes (episode_id);
+
+COMMIT;
+PRAGMA foreign_keys = ON;
+"#;
+
+const M0016_DOWN: &str = r#"
+PRAGMA foreign_keys = OFF;
+BEGIN;
+
+DROP TABLE IF EXISTS downloads_old;
+CREATE TABLE downloads_old (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    movie_id integer NOT NULL REFERENCES movies (id) ON DELETE CASCADE,
+    movie_profile_id integer REFERENCES movie_profiles (id) ON DELETE SET NULL,
+    indexer_id integer REFERENCES indexers (id) ON DELETE SET NULL,
+    download_client_id integer REFERENCES download_clients (id) ON DELETE SET NULL,
+    client_download_id text NOT NULL,
+    release_title text NOT NULL,
+    quality_id integer NOT NULL,
+    custom_format_score integer NOT NULL DEFAULT 0,
+    size integer NOT NULL,
+    state text NOT NULL,
+    error text,
+    attempts integer NOT NULL DEFAULT 0,
+    grabbed_at text NOT NULL,
+    completed_at text,
+    imported_at text,
+    UNIQUE (download_client_id, client_download_id)
+);
+INSERT INTO downloads_old (id, movie_id, movie_profile_id, indexer_id, download_client_id,
+    client_download_id, release_title, quality_id, custom_format_score, size, state, error,
+    attempts, grabbed_at, completed_at, imported_at)
+SELECT id, movie_id, movie_profile_id, indexer_id, download_client_id,
+    client_download_id, release_title, quality_id, custom_format_score, size, state, error,
+    attempts, grabbed_at, completed_at, imported_at
+FROM downloads WHERE movie_id IS NOT NULL;
+DROP TABLE downloads;
+ALTER TABLE downloads_old RENAME TO downloads;
+CREATE INDEX IF NOT EXISTS downloads_state_idx ON downloads (state);
+CREATE INDEX IF NOT EXISTS downloads_movie_id_idx ON downloads (movie_id);
+
+DROP TABLE IF EXISTS download_episodes;
+DROP TABLE IF EXISTS episode_file_episodes;
+DROP TABLE IF EXISTS episode_files;
+DROP TABLE IF EXISTS episodes;
+DROP TABLE IF EXISTS seasons;
+DROP TABLE IF EXISTS shows;
 
 COMMIT;
 PRAGMA foreign_keys = ON;
@@ -992,28 +1301,16 @@ PRAGMA foreign_keys = ON;
 
 #[async_trait::async_trait]
 impl MigrationTrait for M0016TvShows {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(false)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        let db = manager.get_connection();
-        if let Err(error) = db.execute_unprepared(M0016_UP).await {
-            // The script switches foreign keys off and opens a transaction: undo both
-            // so the connection goes back to the pool in its normal state.
-            let _ = db.execute_unprepared("ROLLBACK").await;
-            let _ = db.execute_unprepared("PRAGMA foreign_keys = ON").await;
-            return Err(error);
-        }
-        let violations = db
-            .query_all_raw(Statement::from_string(
-                DatabaseBackend::Sqlite,
-                "PRAGMA foreign_key_check",
-            ))
-            .await?;
-        if !violations.is_empty() {
-            return Err(DbErr::Migration(format!(
-                "m0016_tv_shows left {} foreign key violations",
-                violations.len()
-            )));
-        }
-        Ok(())
+        run_rebuild(manager, M0016_UP, "m0016_tv_shows").await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        run_rebuild(manager, M0016_DOWN, "m0016_tv_shows").await
     }
 }
 
@@ -1028,24 +1325,28 @@ impl MigrationName for M0017History {
 /// The activity trail (docs/04-database.md, "Core tables"): one row per event,
 /// with the event specific payload as JSON.
 const M0017_UP: &str = r#"
-CREATE TABLE history (
+CREATE TABLE IF NOT EXISTS history (
     id integer PRIMARY KEY AUTOINCREMENT,
     movie_id integer REFERENCES movies (id) ON DELETE SET NULL,
     event text NOT NULL,
     data text NOT NULL,
     created_at text NOT NULL
 );
-CREATE INDEX history_movie_id_created_at_idx ON history (movie_id, created_at);
+CREATE INDEX IF NOT EXISTS history_movie_id_created_at_idx ON history (movie_id, created_at);
 "#;
 
 #[async_trait::async_trait]
 impl MigrationTrait for M0017History {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0017_UP)
-            .await?;
-        Ok(())
+        execute_sql(manager, M0017_UP).await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(manager, "DROP TABLE IF EXISTS history").await
     }
 }
 
@@ -1061,7 +1362,7 @@ impl MigrationName for M0018ImportSources {
 /// (docs/04-database.md, "System tables"). A path mapping translates the
 /// source's paths, like a download client's remote path mapping.
 const M0018_UP: &str = r#"
-CREATE TABLE import_sources (
+CREATE TABLE IF NOT EXISTS import_sources (
     id integer PRIMARY KEY AUTOINCREMENT,
     kind text NOT NULL CHECK (kind IN ('radarr')),
     name text NOT NULL,
@@ -1076,7 +1377,7 @@ CREATE TABLE import_sources (
     CHECK ((remote_path IS NULL) = (local_path IS NULL))
 );
 
-CREATE TABLE import_map (
+CREATE TABLE IF NOT EXISTS import_map (
     source_id integer NOT NULL REFERENCES import_sources (id) ON DELETE CASCADE,
     resource text NOT NULL,
     source_resource_id integer NOT NULL,
@@ -1087,12 +1388,20 @@ CREATE TABLE import_map (
 
 #[async_trait::async_trait]
 impl MigrationTrait for M0018ImportSources {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0018_UP)
-            .await?;
-        Ok(())
+        execute_sql(manager, M0018_UP).await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(
+            manager,
+            "DROP TABLE IF EXISTS import_map; DROP TABLE IF EXISTS import_sources",
+        )
+        .await
     }
 }
 
@@ -1107,21 +1416,41 @@ impl MigrationName for M0019ImportSourceOrderAndOptions {
 /// The position orders the sources, `resources` is a JSON array of the
 /// groups to import (NULL means all), and `import_quality_definitions`
 /// applies the source's global size limits.
-const M0019_UP: &str = r#"
-ALTER TABLE import_sources ADD COLUMN position integer NOT NULL DEFAULT 0;
-ALTER TABLE import_sources ADD COLUMN resources text;
-ALTER TABLE import_sources ADD COLUMN import_quality_definitions integer NOT NULL DEFAULT 0;
-UPDATE import_sources SET position = id;
-"#;
-
 #[async_trait::async_trait]
 impl MigrationTrait for M0019ImportSourceOrderAndOptions {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0019_UP)
-            .await?;
-        Ok(())
+        add_column_if_missing(
+            manager,
+            "import_sources",
+            "position",
+            "ALTER TABLE import_sources ADD COLUMN position integer NOT NULL DEFAULT 0",
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "import_sources",
+            "resources",
+            "ALTER TABLE import_sources ADD COLUMN resources text",
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "import_sources",
+            "import_quality_definitions",
+            "ALTER TABLE import_sources ADD COLUMN import_quality_definitions integer NOT NULL DEFAULT 0",
+        )
+        .await?;
+        execute_sql(manager, "UPDATE import_sources SET position = id").await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "import_sources", "resources").await?;
+        drop_column_if_exists(manager, "import_sources", "import_quality_definitions").await?;
+        drop_column_if_exists(manager, "import_sources", "position").await
     }
 }
 
@@ -1141,6 +1470,7 @@ const M0020_UP: &str = r#"
 PRAGMA foreign_keys = OFF;
 BEGIN;
 
+DROP TABLE IF EXISTS import_sources_new;
 CREATE TABLE import_sources_new (
     id integer PRIMARY KEY AUTOINCREMENT,
     kind text NOT NULL CHECK (kind IN ('radarr', 'prowlarr')),
@@ -1172,14 +1502,57 @@ COMMIT;
 PRAGMA foreign_keys = ON;
 "#;
 
+const M0020_DOWN: &str = r#"
+PRAGMA foreign_keys = OFF;
+BEGIN;
+
+DROP TABLE IF EXISTS import_sources_new;
+CREATE TABLE import_sources_new (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    kind text NOT NULL CHECK (kind IN ('radarr')),
+    name text NOT NULL,
+    url text NOT NULL UNIQUE,
+    api_key text NOT NULL,
+    target_quality_profile_id integer REFERENCES quality_profiles (id) ON DELETE SET NULL,
+    remote_path text,
+    local_path text,
+    last_import_at text,
+    created_at text NOT NULL,
+    updated_at text NOT NULL,
+    position integer NOT NULL DEFAULT 0,
+    resources text,
+    import_quality_definitions integer NOT NULL DEFAULT 0,
+    CHECK ((remote_path IS NULL) = (local_path IS NULL))
+);
+DELETE FROM import_map
+WHERE source_id IN (SELECT id FROM import_sources WHERE kind <> 'radarr');
+DELETE FROM import_sources WHERE kind <> 'radarr';
+INSERT INTO import_sources_new (id, kind, name, url, api_key, target_quality_profile_id,
+                                remote_path, local_path, last_import_at, created_at, updated_at,
+                                position, resources, import_quality_definitions)
+SELECT id, kind, name, url, api_key, target_quality_profile_id,
+       remote_path, local_path, last_import_at, created_at, updated_at,
+       position, resources, import_quality_definitions
+FROM import_sources;
+DROP TABLE import_sources;
+ALTER TABLE import_sources_new RENAME TO import_sources;
+
+COMMIT;
+PRAGMA foreign_keys = ON;
+"#;
+
 #[async_trait::async_trait]
 impl MigrationTrait for M0020ProwlarrImportSources {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(false)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0020_UP)
-            .await?;
-        Ok(())
+        run_rebuild(manager, M0020_UP, "m0020_prowlarr_import_sources").await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        run_rebuild(manager, M0020_DOWN, "m0020_prowlarr_import_sources").await
     }
 }
 
@@ -1193,12 +1566,22 @@ impl MigrationName for M0021DownloadContentPath {
 
 #[async_trait::async_trait]
 impl MigrationTrait for M0021DownloadContentPath {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared("ALTER TABLE downloads ADD COLUMN content_path text;")
-            .await?;
-        Ok(())
+        add_column_if_missing(
+            manager,
+            "downloads",
+            "content_path",
+            "ALTER TABLE downloads ADD COLUMN content_path text",
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "downloads", "content_path").await
     }
 }
 
@@ -1212,7 +1595,7 @@ impl MigrationName for M0022ScheduledTasks {
 
 /// The scheduler's last result per task (docs/04-database.md).
 const M0022_UP: &str = r#"
-CREATE TABLE scheduled_tasks (
+CREATE TABLE IF NOT EXISTS scheduled_tasks (
     name text PRIMARY KEY,
     interval_seconds integer NOT NULL,
     last_run_at text,
@@ -1223,12 +1606,16 @@ CREATE TABLE scheduled_tasks (
 
 #[async_trait::async_trait]
 impl MigrationTrait for M0022ScheduledTasks {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0022_UP)
-            .await?;
-        Ok(())
+        execute_sql(manager, M0022_UP).await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(manager, "DROP TABLE IF EXISTS scheduled_tasks").await
     }
 }
 
@@ -1242,19 +1629,32 @@ impl MigrationName for M0023IndexerRssLastSeen {
 
 /// The newest item of an indexer's RSS feed, so the next sync sees only newer
 /// items (issue #68).
-const M0023_UP: &str = r#"
-ALTER TABLE indexers ADD COLUMN rss_last_seen_guid text;
-ALTER TABLE indexers ADD COLUMN rss_last_seen_at text;
-"#;
-
 #[async_trait::async_trait]
 impl MigrationTrait for M0023IndexerRssLastSeen {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0023_UP)
-            .await?;
-        Ok(())
+        add_column_if_missing(
+            manager,
+            "indexers",
+            "rss_last_seen_guid",
+            "ALTER TABLE indexers ADD COLUMN rss_last_seen_guid text",
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "indexers",
+            "rss_last_seen_at",
+            "ALTER TABLE indexers ADD COLUMN rss_last_seen_at text",
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "indexers", "rss_last_seen_at").await?;
+        drop_column_if_exists(manager, "indexers", "rss_last_seen_guid").await
     }
 }
 
@@ -1268,7 +1668,7 @@ impl MigrationName for M0024Notifications {
 
 /// Notification targets and their delivery queue (docs/04-database.md).
 const M0024_UP: &str = r#"
-CREATE TABLE notification_targets (
+CREATE TABLE IF NOT EXISTS notification_targets (
     id integer PRIMARY KEY AUTOINCREMENT,
     name text NOT NULL,
     kind text NOT NULL,
@@ -1277,9 +1677,9 @@ CREATE TABLE notification_targets (
     enabled integer NOT NULL DEFAULT 1,
     created_at text NOT NULL
 );
-CREATE UNIQUE INDEX notification_targets_name_idx ON notification_targets (name);
+CREATE UNIQUE INDEX IF NOT EXISTS notification_targets_name_idx ON notification_targets (name);
 
-CREATE TABLE notification_deliveries (
+CREATE TABLE IF NOT EXISTS notification_deliveries (
     id integer PRIMARY KEY AUTOINCREMENT,
     target_id integer NOT NULL REFERENCES notification_targets (id) ON DELETE CASCADE,
     event text NOT NULL,
@@ -1289,17 +1689,25 @@ CREATE TABLE notification_deliveries (
     last_error text,
     created_at text NOT NULL
 );
-CREATE INDEX notification_deliveries_due_idx ON notification_deliveries (next_attempt_at);
+CREATE INDEX IF NOT EXISTS notification_deliveries_due_idx ON notification_deliveries (next_attempt_at);
 "#;
 
 #[async_trait::async_trait]
 impl MigrationTrait for M0024Notifications {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0024_UP)
-            .await?;
-        Ok(())
+        execute_sql(manager, M0024_UP).await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(
+            manager,
+            "DROP TABLE IF EXISTS notification_deliveries; DROP TABLE IF EXISTS notification_targets",
+        )
+        .await
     }
 }
 
@@ -1313,7 +1721,7 @@ impl MigrationName for M0025TrashGuideItems {
 
 /// The local copy of the TRaSH guide data (docs/04-database.md).
 const M0025_UP: &str = r#"
-CREATE TABLE trash_guide_items (
+CREATE TABLE IF NOT EXISTS trash_guide_items (
     id integer PRIMARY KEY AUTOINCREMENT,
     kind text NOT NULL,
     trash_id text NOT NULL,
@@ -1327,17 +1735,21 @@ CREATE TABLE trash_guide_items (
     applied_local json,
     updated_at text NOT NULL
 );
-CREATE UNIQUE INDEX trash_guide_items_kind_trash_id ON trash_guide_items (kind, trash_id);
+CREATE UNIQUE INDEX IF NOT EXISTS trash_guide_items_kind_trash_id ON trash_guide_items (kind, trash_id);
 "#;
 
 #[async_trait::async_trait]
 impl MigrationTrait for M0025TrashGuideItems {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0025_UP)
-            .await?;
-        Ok(())
+        execute_sql(manager, M0025_UP).await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(manager, "DROP TABLE IF EXISTS trash_guide_items").await
     }
 }
 
@@ -1356,18 +1768,26 @@ DELETE FROM blocklist
 WHERE id NOT IN (
     SELECT MIN(id) FROM blocklist GROUP BY movie_id, release_title
 );
-CREATE UNIQUE INDEX blocklist_movie_id_release_title_uniq
+CREATE UNIQUE INDEX IF NOT EXISTS blocklist_movie_id_release_title_uniq
     ON blocklist (movie_id, release_title);
 "#;
 
 #[async_trait::async_trait]
 impl MigrationTrait for M0026BlocklistUniqueRelease {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0026_UP)
-            .await?;
-        Ok(())
+        execute_sql(manager, M0026_UP).await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(
+            manager,
+            "DROP INDEX IF EXISTS blocklist_movie_id_release_title_uniq",
+        )
+        .await
     }
 }
 
@@ -1387,9 +1807,7 @@ impl MigrationName for M0027BlocklistNormalizedKey {
 /// id, and the table is rebuilt so the new column is `NOT NULL` and the
 /// unique index moves to the normalized title.
 const M0027_REBUILD_UP: &str = r#"
-PRAGMA foreign_keys = OFF;
-BEGIN;
-
+DROP TABLE IF EXISTS blocklist_new;
 CREATE TABLE blocklist_new (
     id integer PRIMARY KEY AUTOINCREMENT,
     movie_id integer NOT NULL REFERENCES movies (id) ON DELETE CASCADE,
@@ -1407,6 +1825,28 @@ ALTER TABLE blocklist_new RENAME TO blocklist;
 CREATE INDEX blocklist_movie_id_idx ON blocklist (movie_id);
 CREATE UNIQUE INDEX blocklist_movie_id_release_title_normalized_uniq
     ON blocklist (movie_id, release_title_normalized);
+"#;
+
+const M0027_REBUILD_DOWN: &str = r#"
+PRAGMA foreign_keys = OFF;
+BEGIN;
+
+DROP TABLE IF EXISTS blocklist_new;
+CREATE TABLE blocklist_new (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    movie_id integer NOT NULL REFERENCES movies (id) ON DELETE CASCADE,
+    release_title text NOT NULL,
+    indexer_id integer REFERENCES indexers (id) ON DELETE SET NULL,
+    reason text NOT NULL,
+    created_at text NOT NULL
+);
+INSERT INTO blocklist_new (id, movie_id, release_title, indexer_id, reason, created_at)
+SELECT id, movie_id, release_title, indexer_id, reason, created_at FROM blocklist;
+DROP TABLE blocklist;
+ALTER TABLE blocklist_new RENAME TO blocklist;
+CREATE INDEX blocklist_movie_id_idx ON blocklist (movie_id);
+CREATE UNIQUE INDEX blocklist_movie_id_release_title_uniq
+    ON blocklist (movie_id, release_title);
 
 COMMIT;
 PRAGMA foreign_keys = ON;
@@ -1414,56 +1854,84 @@ PRAGMA foreign_keys = ON;
 
 #[async_trait::async_trait]
 impl MigrationTrait for M0027BlocklistNormalizedKey {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(false)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         let db = manager.get_connection();
-        db.execute_unprepared("ALTER TABLE blocklist ADD COLUMN release_title_normalized text")
+        db.execute_unprepared("PRAGMA foreign_keys = OFF").await?;
+        let result: Result<(), DbErr> = async {
+            db.execute_unprepared("BEGIN").await?;
+            add_column_if_missing(
+                manager,
+                "blocklist",
+                "release_title_normalized",
+                "ALTER TABLE blocklist ADD COLUMN release_title_normalized text",
+            )
             .await?;
-        let rows = db
-            .query_all_raw(Statement::from_string(
-                DatabaseBackend::Sqlite,
-                "SELECT id, movie_id, release_title FROM blocklist ORDER BY id",
-            ))
-            .await?;
-        let mut seen: std::collections::HashSet<(i32, String)> = std::collections::HashSet::new();
-        for row in &rows {
-            let id: i32 = row.try_get_by_index(0)?;
-            let movie_id: i32 = row.try_get_by_index(1)?;
-            let release_title: String = row.try_get_by_index(2)?;
-            let normalized = unseenarr_core::scoring::normalize_release_title(&release_title);
-            if seen.insert((movie_id, normalized.clone())) {
-                db.execute_raw(Statement::from_sql_and_values(
+            let rows = db
+                .query_all_raw(Statement::from_string(
                     DatabaseBackend::Sqlite,
-                    "UPDATE blocklist SET release_title_normalized = ? WHERE id = ?",
-                    [normalized.into(), id.into()],
+                    "SELECT id, movie_id, release_title FROM blocklist ORDER BY id",
                 ))
                 .await?;
-            } else {
-                db.execute_raw(Statement::from_sql_and_values(
-                    DatabaseBackend::Sqlite,
-                    "DELETE FROM blocklist WHERE id = ?",
-                    [id.into()],
-                ))
-                .await?;
+            let mut seen: std::collections::HashSet<(i32, String)> =
+                std::collections::HashSet::new();
+            for row in &rows {
+                let id: i32 = row.try_get_by_index(0)?;
+                let movie_id: i32 = row.try_get_by_index(1)?;
+                let release_title: String = row.try_get_by_index(2)?;
+                let normalized = unseenarr_core::scoring::normalize_release_title(&release_title);
+                if seen.insert((movie_id, normalized.clone())) {
+                    db.execute_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "UPDATE blocklist SET release_title_normalized = ? WHERE id = ?",
+                        [normalized.into(), id.into()],
+                    ))
+                    .await?;
+                } else {
+                    db.execute_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "DELETE FROM blocklist WHERE id = ?",
+                        [id.into()],
+                    ))
+                    .await?;
+                }
             }
+            db.execute_unprepared(M0027_REBUILD_UP).await?;
+            let violations = db
+                .query_all_raw(Statement::from_string(
+                    DatabaseBackend::Sqlite,
+                    "PRAGMA foreign_key_check",
+                ))
+                .await?;
+            if !violations.is_empty() {
+                return Err(DbErr::Migration(format!(
+                    "m0027_blocklist_normalized_key left {} foreign key violations",
+                    violations.len()
+                )));
+            }
+            db.execute_unprepared("COMMIT").await?;
+            Ok(())
         }
-        if let Err(error) = db.execute_unprepared(M0027_REBUILD_UP).await {
+        .await;
+        if let Err(error) = result {
             let _ = db.execute_unprepared("ROLLBACK").await;
             let _ = db.execute_unprepared("PRAGMA foreign_keys = ON").await;
             return Err(error);
         }
-        let violations = db
-            .query_all_raw(Statement::from_string(
-                DatabaseBackend::Sqlite,
-                "PRAGMA foreign_key_check",
-            ))
-            .await?;
-        if !violations.is_empty() {
-            return Err(DbErr::Migration(format!(
-                "m0027_blocklist_normalized_key left {} foreign key violations",
-                violations.len()
-            )));
-        }
+        db.execute_unprepared("PRAGMA foreign_keys = ON").await?;
         Ok(())
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        run_rebuild(
+            manager,
+            M0027_REBUILD_DOWN,
+            "m0027_blocklist_normalized_key",
+        )
+        .await
     }
 }
 
@@ -1479,7 +1947,7 @@ impl MigrationName for M0028RateLimitCounters {
 /// library's own `rate_limit` entity. Database storage keeps the counts
 /// across restarts and scoped to this database.
 const M0028_UP: &str = r#"
-CREATE TABLE rate_limit (
+CREATE TABLE IF NOT EXISTS rate_limit (
     id text NOT NULL PRIMARY KEY,
     key text NOT NULL UNIQUE,
     count integer NOT NULL,
@@ -1489,12 +1957,16 @@ CREATE TABLE rate_limit (
 
 #[async_trait::async_trait]
 impl MigrationTrait for M0028RateLimitCounters {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0028_UP)
-            .await?;
-        Ok(())
+        execute_sql(manager, M0028_UP).await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(manager, "DROP TABLE IF EXISTS rate_limit").await
     }
 }
 
@@ -1509,8 +1981,7 @@ impl MigrationName for M0029TrashGuideUrl {
 /// The guide page URL of a TRaSH guide item (#131). Existing rows are
 /// backfilled from the stored guide JSON, keeping only URLs on the guides
 /// site over HTTPS, matching the parser contract in `core::trash`.
-const M0029_UP: &str = r#"
-ALTER TABLE trash_guide_items ADD COLUMN trash_url text;
+const M0029_BACKFILL: &str = r#"
 UPDATE trash_guide_items
 SET trash_url = json_extract(data, '$.trash_url')
 WHERE json_extract(data, '$.trash_url') LIKE 'https://trash-guides.info/%';
@@ -1518,12 +1989,23 @@ WHERE json_extract(data, '$.trash_url') LIKE 'https://trash-guides.info/%';
 
 #[async_trait::async_trait]
 impl MigrationTrait for M0029TrashGuideUrl {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0029_UP)
-            .await?;
-        Ok(())
+        add_column_if_missing(
+            manager,
+            "trash_guide_items",
+            "trash_url",
+            "ALTER TABLE trash_guide_items ADD COLUMN trash_url text",
+        )
+        .await?;
+        execute_sql(manager, M0029_BACKFILL).await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "trash_guide_items", "trash_url").await
     }
 }
 
@@ -1540,7 +2022,7 @@ impl MigrationName for M0030ImportExclusions {
 /// id; a show has a TMDB id, a TVDB id, or both, and exclusion matches on
 /// either. The partial unique indexes keep one row per id per kind.
 const M0030_UP: &str = r#"
-CREATE TABLE import_exclusions (
+CREATE TABLE IF NOT EXISTS import_exclusions (
     id integer PRIMARY KEY AUTOINCREMENT,
     kind text NOT NULL CHECK (kind IN ('movie', 'show')),
     tmdb_id integer,
@@ -1550,11 +2032,11 @@ CREATE TABLE import_exclusions (
     CHECK (tmdb_id IS NOT NULL OR tvdb_id IS NOT NULL),
     CHECK (kind = 'show' OR tvdb_id IS NULL)
 );
-CREATE UNIQUE INDEX import_exclusions_movie_tmdb
+CREATE UNIQUE INDEX IF NOT EXISTS import_exclusions_movie_tmdb
     ON import_exclusions (tmdb_id) WHERE kind = 'movie';
-CREATE UNIQUE INDEX import_exclusions_show_tmdb
+CREATE UNIQUE INDEX IF NOT EXISTS import_exclusions_show_tmdb
     ON import_exclusions (tmdb_id) WHERE kind = 'show' AND tmdb_id IS NOT NULL;
-CREATE UNIQUE INDEX import_exclusions_show_tvdb
+CREATE UNIQUE INDEX IF NOT EXISTS import_exclusions_show_tvdb
     ON import_exclusions (tvdb_id) WHERE kind = 'show' AND tvdb_id IS NOT NULL;
 "#;
 
@@ -1574,7 +2056,7 @@ impl MigrationName for M0031Requests {
 /// `failed`. Deleting a user sets `requester_id` and `decided_by` null and
 /// keeps the copied names, like `audit_log.actor_name`.
 const M0031_UP: &str = r#"
-CREATE TABLE media_requests (
+CREATE TABLE IF NOT EXISTS media_requests (
     id integer PRIMARY KEY AUTOINCREMENT,
     target_kind text NOT NULL CHECK (target_kind IN ('movie', 'show')),
     tmdb_id integer,
@@ -1603,20 +2085,20 @@ CREATE TABLE media_requests (
     CHECK (target_kind = 'movie' OR tmdb_id IS NOT NULL OR tvdb_id IS NOT NULL),
     CHECK (movie_id IS NULL OR show_id IS NULL)
 );
-CREATE INDEX media_requests_state_idx ON media_requests (state);
-CREATE INDEX media_requests_requester_state_idx ON media_requests (requester_id, state);
-CREATE INDEX media_requests_library_state_idx ON media_requests (library_id, state);
-CREATE UNIQUE INDEX media_requests_open_movie_idx
+CREATE INDEX IF NOT EXISTS media_requests_state_idx ON media_requests (state);
+CREATE INDEX IF NOT EXISTS media_requests_requester_state_idx ON media_requests (requester_id, state);
+CREATE INDEX IF NOT EXISTS media_requests_library_state_idx ON media_requests (library_id, state);
+CREATE UNIQUE INDEX IF NOT EXISTS media_requests_open_movie_idx
     ON media_requests (tmdb_id, library_id)
     WHERE target_kind = 'movie' AND state IN ('pending', 'approved', 'failed');
-CREATE UNIQUE INDEX media_requests_open_show_tvdb_idx
+CREATE UNIQUE INDEX IF NOT EXISTS media_requests_open_show_tvdb_idx
     ON media_requests (tvdb_id, library_id)
     WHERE target_kind = 'show' AND tvdb_id IS NOT NULL AND state IN ('pending', 'approved', 'failed');
-CREATE UNIQUE INDEX media_requests_open_show_tmdb_idx
+CREATE UNIQUE INDEX IF NOT EXISTS media_requests_open_show_tmdb_idx
     ON media_requests (tmdb_id, library_id)
     WHERE target_kind = 'show' AND tmdb_id IS NOT NULL AND state IN ('pending', 'approved', 'failed');
 
-CREATE TABLE request_limits (
+CREATE TABLE IF NOT EXISTS request_limits (
     library_id integer PRIMARY KEY REFERENCES libraries (id) ON DELETE CASCADE,
     max_open_per_user integer CHECK (max_open_per_user IS NULL OR max_open_per_user >= 0),
     expiry_days integer CHECK (expiry_days IS NULL OR expiry_days >= 0)
@@ -1625,23 +2107,35 @@ CREATE TABLE request_limits (
 
 #[async_trait::async_trait]
 impl MigrationTrait for M0031Requests {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0031_UP)
-            .await?;
-        Ok(())
+        execute_sql(manager, M0031_UP).await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(
+            manager,
+            "DROP TABLE IF EXISTS request_limits; DROP TABLE IF EXISTS media_requests",
+        )
+        .await
     }
 }
 
 #[async_trait::async_trait]
 impl MigrationTrait for M0030ImportExclusions {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0030_UP)
-            .await?;
-        Ok(())
+        execute_sql(manager, M0030_UP).await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(manager, "DROP TABLE IF EXISTS import_exclusions").await
     }
 }
 
@@ -1681,7 +2175,7 @@ const M0032_UP: &str = r#"
 PRAGMA foreign_keys = OFF;
 BEGIN;
 
-CREATE TABLE show_profiles (
+CREATE TABLE IF NOT EXISTS show_profiles (
     id integer PRIMARY KEY AUTOINCREMENT,
     show_id integer NOT NULL REFERENCES shows (id) ON DELETE CASCADE,
     quality_profile_id integer NOT NULL REFERENCES quality_profiles (id),
@@ -1689,36 +2183,37 @@ CREATE TABLE show_profiles (
     created_at text NOT NULL,
     UNIQUE (show_id, quality_profile_id)
 );
-CREATE UNIQUE INDEX show_profiles_single_primary ON show_profiles (show_id) WHERE is_primary = 1;
-CREATE INDEX show_profiles_quality_profile_id_idx ON show_profiles (quality_profile_id);
+CREATE UNIQUE INDEX IF NOT EXISTS show_profiles_single_primary ON show_profiles (show_id) WHERE is_primary = 1;
+CREATE INDEX IF NOT EXISTS show_profiles_quality_profile_id_idx ON show_profiles (quality_profile_id);
 
-CREATE TABLE show_aliases (
+CREATE TABLE IF NOT EXISTS show_aliases (
     id integer PRIMARY KEY AUTOINCREMENT,
     show_id integer NOT NULL REFERENCES shows (id) ON DELETE CASCADE,
     title text NOT NULL,
     UNIQUE (show_id, title)
 );
 
-CREATE TABLE show_tags (
+CREATE TABLE IF NOT EXISTS show_tags (
     show_id integer NOT NULL REFERENCES shows (id) ON DELETE CASCADE,
     tag_id integer NOT NULL REFERENCES tags (id) ON DELETE CASCADE,
     PRIMARY KEY (show_id, tag_id)
 );
-CREATE INDEX show_tags_tag_id_idx ON show_tags (tag_id);
+CREATE INDEX IF NOT EXISTS show_tags_tag_id_idx ON show_tags (tag_id);
 
 ALTER TABLE episode_files ADD COLUMN show_profile_id integer
     REFERENCES show_profiles (id) ON DELETE SET NULL;
-CREATE INDEX episode_files_show_profile_id_idx ON episode_files (show_profile_id);
+CREATE INDEX IF NOT EXISTS episode_files_show_profile_id_idx ON episode_files (show_profile_id);
 
 ALTER TABLE downloads ADD COLUMN show_profile_id integer
     REFERENCES show_profiles (id) ON DELETE SET NULL;
-CREATE INDEX downloads_show_profile_id_idx ON downloads (show_profile_id);
+CREATE INDEX IF NOT EXISTS downloads_show_profile_id_idx ON downloads (show_profile_id);
 
 ALTER TABLE root_folders ADD COLUMN media_kind text NOT NULL DEFAULT 'movie'
     CHECK (media_kind IN ('movie', 'show'));
 
 ALTER TABLE indexers ADD COLUMN tv_categories json NOT NULL DEFAULT '[]';
 
+DROP TABLE IF EXISTS quality_profiles_new;
 CREATE TABLE quality_profiles_new (
     id integer PRIMARY KEY AUTOINCREMENT,
     name text NOT NULL,
@@ -1756,6 +2251,7 @@ WHERE p.media_kind = 'show' AND p.name = 'Any';
 -- A Trash Guide id is unique within one media kind, so the movie and
 -- show guides may carry the same id. Rows with no trash id still repeat:
 -- SQLite treats nulls as distinct in a unique constraint.
+DROP TABLE IF EXISTS custom_formats_new;
 CREATE TABLE custom_formats_new (
     id integer PRIMARY KEY AUTOINCREMENT,
     name text NOT NULL,
@@ -1774,6 +2270,7 @@ SELECT id, name, 'movie', include_when_renaming, specifications, trash_id, trash
 DROP TABLE custom_formats;
 ALTER TABLE custom_formats_new RENAME TO custom_formats;
 
+DROP TABLE IF EXISTS quality_definitions_new;
 CREATE TABLE quality_definitions_new (
     media_kind text NOT NULL DEFAULT 'movie' CHECK (media_kind IN ('movie', 'show')),
     quality_id integer NOT NULL,
@@ -1813,6 +2310,7 @@ INSERT INTO quality_definitions (media_kind, quality_id, title, min_size, prefer
     ('show', 19, 'Bluray-2160p', 35, 95, NULL),
     ('show', 31, 'Remux-2160p', 35, 95, NULL);
 
+DROP TABLE IF EXISTS trash_guide_items_new;
 CREATE TABLE trash_guide_items_new (
     id integer PRIMARY KEY AUTOINCREMENT,
     kind text NOT NULL,
@@ -1833,7 +2331,111 @@ INSERT INTO trash_guide_items_new (id, kind, media_kind, trash_id, name, descrip
 SELECT id, kind, 'movie', trash_id, name, description, trash_url, data, guide_commit, keep_in_sync, applied_at, applied_data_hash, applied_local, updated_at FROM trash_guide_items;
 DROP TABLE trash_guide_items;
 ALTER TABLE trash_guide_items_new RENAME TO trash_guide_items;
-CREATE UNIQUE INDEX trash_guide_items_kind_trash_id ON trash_guide_items (media_kind, kind, trash_id);
+CREATE UNIQUE INDEX IF NOT EXISTS trash_guide_items_kind_trash_id ON trash_guide_items (media_kind, kind, trash_id);
+
+COMMIT;
+PRAGMA foreign_keys = ON;
+"#;
+
+const M0032_DOWN: &str = r#"
+PRAGMA foreign_keys = OFF;
+BEGIN;
+
+DROP INDEX IF EXISTS episode_files_show_profile_id_idx;
+ALTER TABLE episode_files DROP COLUMN show_profile_id;
+DROP INDEX IF EXISTS downloads_show_profile_id_idx;
+ALTER TABLE downloads DROP COLUMN show_profile_id;
+
+DROP TABLE IF EXISTS show_profiles;
+DROP TABLE IF EXISTS show_aliases;
+DROP TABLE IF EXISTS show_tags;
+
+ALTER TABLE root_folders DROP COLUMN media_kind;
+ALTER TABLE indexers DROP COLUMN tv_categories;
+
+DROP TABLE IF EXISTS quality_profiles_new;
+CREATE TABLE quality_profiles_new (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    name text NOT NULL UNIQUE,
+    upgrade_allowed boolean NOT NULL,
+    cutoff_quality_id integer NOT NULL,
+    items json NOT NULL,
+    language text NOT NULL DEFAULT 'any',
+    min_format_score integer NOT NULL DEFAULT 0,
+    cutoff_format_score integer NOT NULL DEFAULT 0,
+    min_upgrade_format_score integer NOT NULL DEFAULT 1,
+    trash_id text,
+    created_at text NOT NULL,
+    updated_at text NOT NULL
+);
+INSERT INTO quality_profiles_new (id, name, upgrade_allowed, cutoff_quality_id, items, language, min_format_score, cutoff_format_score, min_upgrade_format_score, trash_id, created_at, updated_at)
+SELECT id, name, upgrade_allowed, cutoff_quality_id, items, language, min_format_score, cutoff_format_score, min_upgrade_format_score, trash_id, created_at, updated_at FROM quality_profiles WHERE media_kind = 'movie';
+DROP TABLE quality_profiles;
+ALTER TABLE quality_profiles_new RENAME TO quality_profiles;
+UPDATE collections SET quality_profile_id = NULL
+WHERE quality_profile_id IS NOT NULL
+  AND quality_profile_id NOT IN (SELECT id FROM quality_profiles);
+UPDATE import_sources SET target_quality_profile_id = NULL
+WHERE target_quality_profile_id IS NOT NULL
+  AND target_quality_profile_id NOT IN (SELECT id FROM quality_profiles);
+UPDATE media_requests SET quality_profile_id = NULL
+WHERE quality_profile_id IS NOT NULL
+  AND quality_profile_id NOT IN (SELECT id FROM quality_profiles);
+
+DROP TABLE IF EXISTS custom_formats_new;
+CREATE TABLE custom_formats_new (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    name text NOT NULL UNIQUE,
+    include_when_renaming boolean NOT NULL DEFAULT FALSE,
+    specifications json NOT NULL,
+    trash_id text UNIQUE,
+    trash_synced boolean NOT NULL DEFAULT FALSE,
+    created_at text NOT NULL,
+    updated_at text NOT NULL
+);
+INSERT INTO custom_formats_new (id, name, include_when_renaming, specifications, trash_id, trash_synced, created_at, updated_at)
+SELECT id, name, include_when_renaming, specifications, trash_id, trash_synced, created_at, updated_at FROM custom_formats WHERE media_kind = 'movie';
+DROP TABLE custom_formats;
+ALTER TABLE custom_formats_new RENAME TO custom_formats;
+
+DELETE FROM quality_profile_custom_formats
+WHERE quality_profile_id NOT IN (SELECT id FROM quality_profiles)
+   OR custom_format_id NOT IN (SELECT id FROM custom_formats);
+
+DROP TABLE IF EXISTS quality_definitions_new;
+CREATE TABLE quality_definitions_new (
+    quality_id integer PRIMARY KEY,
+    title text NOT NULL,
+    min_size real NOT NULL,
+    preferred_size real,
+    max_size real
+);
+INSERT INTO quality_definitions_new (quality_id, title, min_size, preferred_size, max_size)
+SELECT quality_id, title, min_size, preferred_size, max_size FROM quality_definitions WHERE media_kind = 'movie';
+DROP TABLE quality_definitions;
+ALTER TABLE quality_definitions_new RENAME TO quality_definitions;
+
+DROP TABLE IF EXISTS trash_guide_items_new;
+CREATE TABLE trash_guide_items_new (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    kind text NOT NULL,
+    trash_id text NOT NULL,
+    name text NOT NULL,
+    description text,
+    data json NOT NULL,
+    guide_commit text NOT NULL,
+    keep_in_sync boolean NOT NULL DEFAULT FALSE,
+    applied_at text,
+    applied_data_hash text,
+    applied_local json,
+    updated_at text NOT NULL,
+    trash_url text
+);
+INSERT INTO trash_guide_items_new (id, kind, trash_id, name, description, data, guide_commit, keep_in_sync, applied_at, applied_data_hash, applied_local, updated_at, trash_url)
+SELECT id, kind, trash_id, name, description, data, guide_commit, keep_in_sync, applied_at, applied_data_hash, applied_local, updated_at, trash_url FROM trash_guide_items WHERE media_kind = 'movie';
+DROP TABLE trash_guide_items;
+ALTER TABLE trash_guide_items_new RENAME TO trash_guide_items;
+CREATE UNIQUE INDEX IF NOT EXISTS trash_guide_items_kind_trash_id ON trash_guide_items (kind, trash_id);
 
 COMMIT;
 PRAGMA foreign_keys = ON;
@@ -1841,26 +2443,16 @@ PRAGMA foreign_keys = ON;
 
 #[async_trait::async_trait]
 impl MigrationTrait for M0032ShowProfilesAndMediaKind {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(false)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        let db = manager.get_connection();
-        if let Err(error) = db.execute_unprepared(M0032_UP).await {
-            let _ = db.execute_unprepared("ROLLBACK").await;
-            let _ = db.execute_unprepared("PRAGMA foreign_keys = ON").await;
-            return Err(error);
-        }
-        let violations = db
-            .query_all_raw(Statement::from_string(
-                DatabaseBackend::Sqlite,
-                "PRAGMA foreign_key_check",
-            ))
-            .await?;
-        if !violations.is_empty() {
-            return Err(DbErr::Migration(format!(
-                "m0032_show_profiles_and_media_kind left {} foreign key violations",
-                violations.len()
-            )));
-        }
-        Ok(())
+        run_rebuild(manager, M0032_UP, "m0032_show_profiles_and_media_kind").await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        run_rebuild(manager, M0032_DOWN, "m0032_show_profiles_and_media_kind").await
     }
 }
 
@@ -1883,12 +2475,16 @@ ALTER TABLE quality_profiles ADD COLUMN protocol_preference text
 
 #[async_trait::async_trait]
 impl MigrationTrait for M0033ProfileProtocolPreference {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0033_UP)
-            .await?;
-        Ok(())
+        add_column_if_missing(manager, "quality_profiles", "protocol_preference", M0033_UP).await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "quality_profiles", "protocol_preference").await
     }
 }
 
@@ -1910,12 +2506,16 @@ ALTER TABLE movies ADD COLUMN genres json NOT NULL DEFAULT '[]';
 
 #[async_trait::async_trait]
 impl MigrationTrait for M0034MovieGenres {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0034_UP)
-            .await?;
-        Ok(())
+        add_column_if_missing(manager, "movies", "genres", M0034_UP).await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "movies", "genres").await
     }
 }
 
@@ -1939,6 +2539,7 @@ const M0035_UP: &str = r#"
 PRAGMA foreign_keys = OFF;
 BEGIN;
 
+DROP TABLE IF EXISTS blocklist_new;
 CREATE TABLE blocklist_new (
     id integer PRIMARY KEY AUTOINCREMENT,
     movie_id integer REFERENCES movies (id) ON DELETE CASCADE,
@@ -1956,13 +2557,14 @@ SELECT id, movie_id, NULL, release_title, release_title_normalized, indexer_id, 
 FROM blocklist;
 DROP TABLE blocklist;
 ALTER TABLE blocklist_new RENAME TO blocklist;
-CREATE INDEX blocklist_movie_id_idx ON blocklist (movie_id);
-CREATE INDEX blocklist_show_id_idx ON blocklist (show_id);
-CREATE UNIQUE INDEX blocklist_movie_id_release_title_normalized_uniq
+CREATE INDEX IF NOT EXISTS blocklist_movie_id_idx ON blocklist (movie_id);
+CREATE INDEX IF NOT EXISTS blocklist_show_id_idx ON blocklist (show_id);
+CREATE UNIQUE INDEX IF NOT EXISTS blocklist_movie_id_release_title_normalized_uniq
     ON blocklist (movie_id, release_title_normalized) WHERE movie_id IS NOT NULL;
-CREATE UNIQUE INDEX blocklist_show_id_release_title_normalized_uniq
+CREATE UNIQUE INDEX IF NOT EXISTS blocklist_show_id_release_title_normalized_uniq
     ON blocklist (show_id, release_title_normalized) WHERE show_id IS NOT NULL;
 
+DROP TABLE IF EXISTS subtitles_new;
 CREATE TABLE subtitles_new (
     id integer PRIMARY KEY AUTOINCREMENT,
     movie_file_id integer REFERENCES movie_files (id) ON DELETE CASCADE,
@@ -1982,21 +2584,76 @@ SELECT id, movie_file_id, NULL, language, kind, relative_path, provider, provide
 FROM subtitles;
 DROP TABLE subtitles;
 ALTER TABLE subtitles_new RENAME TO subtitles;
-CREATE INDEX subtitles_movie_file_id_idx ON subtitles (movie_file_id);
-CREATE INDEX subtitles_episode_file_id_idx ON subtitles (episode_file_id);
-CREATE UNIQUE INDEX subtitles_movie_file_language_kind_uniq
+CREATE INDEX IF NOT EXISTS subtitles_movie_file_id_idx ON subtitles (movie_file_id);
+CREATE INDEX IF NOT EXISTS subtitles_episode_file_id_idx ON subtitles (episode_file_id);
+CREATE UNIQUE INDEX IF NOT EXISTS subtitles_movie_file_language_kind_uniq
     ON subtitles (movie_file_id, language, kind) WHERE movie_file_id IS NOT NULL;
-CREATE UNIQUE INDEX subtitles_episode_file_language_kind_uniq
+CREATE UNIQUE INDEX IF NOT EXISTS subtitles_episode_file_language_kind_uniq
     ON subtitles (episode_file_id, language, kind) WHERE episode_file_id IS NOT NULL;
 
 ALTER TABLE history ADD COLUMN show_id integer REFERENCES shows (id) ON DELETE SET NULL;
 ALTER TABLE history ADD COLUMN episode_id integer REFERENCES episodes (id) ON DELETE SET NULL;
-CREATE INDEX history_show_id_created_at_idx ON history (show_id, created_at);
-CREATE INDEX history_episode_id_idx ON history (episode_id);
+CREATE INDEX IF NOT EXISTS history_show_id_created_at_idx ON history (show_id, created_at);
+CREATE INDEX IF NOT EXISTS history_episode_id_idx ON history (episode_id);
 
 ALTER TABLE shows ADD COLUMN language_profile_id integer
     REFERENCES language_profiles (id) ON DELETE RESTRICT;
-CREATE INDEX shows_language_profile_id_idx ON shows (language_profile_id);
+CREATE INDEX IF NOT EXISTS shows_language_profile_id_idx ON shows (language_profile_id);
+
+COMMIT;
+PRAGMA foreign_keys = ON;
+"#;
+
+const M0035_DOWN: &str = r#"
+PRAGMA foreign_keys = OFF;
+BEGIN;
+
+DROP TABLE IF EXISTS blocklist_new;
+CREATE TABLE blocklist_new (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    movie_id integer NOT NULL REFERENCES movies (id) ON DELETE CASCADE,
+    release_title text NOT NULL,
+    release_title_normalized text NOT NULL,
+    indexer_id integer REFERENCES indexers (id) ON DELETE SET NULL,
+    reason text NOT NULL,
+    created_at text NOT NULL
+);
+INSERT INTO blocklist_new (id, movie_id, release_title, release_title_normalized, indexer_id, reason, created_at)
+SELECT id, movie_id, release_title, release_title_normalized, indexer_id, reason, created_at
+FROM blocklist WHERE movie_id IS NOT NULL;
+DROP TABLE blocklist;
+ALTER TABLE blocklist_new RENAME TO blocklist;
+CREATE INDEX blocklist_movie_id_idx ON blocklist (movie_id);
+CREATE UNIQUE INDEX blocklist_movie_id_release_title_normalized_uniq
+    ON blocklist (movie_id, release_title_normalized);
+
+DROP TABLE IF EXISTS subtitles_new;
+CREATE TABLE subtitles_new (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    movie_file_id integer NOT NULL REFERENCES movie_files (id) ON DELETE CASCADE,
+    language text NOT NULL,
+    kind text NOT NULL CHECK (kind IN ('normal', 'hi', 'forced')),
+    relative_path text NOT NULL,
+    provider text,
+    provider_id text,
+    score integer,
+    added_at text NOT NULL,
+    UNIQUE (movie_file_id, language, kind)
+);
+INSERT INTO subtitles_new (id, movie_file_id, language, kind, relative_path, provider, provider_id, score, added_at)
+SELECT id, movie_file_id, language, kind, relative_path, provider, provider_id, score, added_at
+FROM subtitles WHERE movie_file_id IS NOT NULL;
+DROP TABLE subtitles;
+ALTER TABLE subtitles_new RENAME TO subtitles;
+CREATE INDEX subtitles_movie_file_id_idx ON subtitles (movie_file_id);
+
+DROP INDEX IF EXISTS history_show_id_created_at_idx;
+DROP INDEX IF EXISTS history_episode_id_idx;
+ALTER TABLE history DROP COLUMN show_id;
+ALTER TABLE history DROP COLUMN episode_id;
+
+DROP INDEX IF EXISTS shows_language_profile_id_idx;
+ALTER TABLE shows DROP COLUMN language_profile_id;
 
 COMMIT;
 PRAGMA foreign_keys = ON;
@@ -2004,26 +2661,16 @@ PRAGMA foreign_keys = ON;
 
 #[async_trait::async_trait]
 impl MigrationTrait for M0035ShowTargets {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(false)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        let db = manager.get_connection();
-        if let Err(error) = db.execute_unprepared(M0035_UP).await {
-            let _ = db.execute_unprepared("ROLLBACK").await;
-            let _ = db.execute_unprepared("PRAGMA foreign_keys = ON").await;
-            return Err(error);
-        }
-        let violations = db
-            .query_all_raw(Statement::from_string(
-                DatabaseBackend::Sqlite,
-                "PRAGMA foreign_key_check",
-            ))
-            .await?;
-        if !violations.is_empty() {
-            return Err(DbErr::Migration(format!(
-                "m0035_show_targets left {} foreign key violations",
-                violations.len()
-            )));
-        }
-        Ok(())
+        run_rebuild(manager, M0035_UP, "m0035_show_targets").await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        run_rebuild(manager, M0035_DOWN, "m0035_show_targets").await
     }
 }
 
@@ -2046,12 +2693,16 @@ ALTER TABLE movies ADD COLUMN original_language text;
 
 #[async_trait::async_trait]
 impl MigrationTrait for M0037MovieOriginalLanguage {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0037_UP)
-            .await?;
-        Ok(())
+        add_column_if_missing(manager, "movies", "original_language", M0037_UP).await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "movies", "original_language").await
     }
 }
 
@@ -2072,12 +2723,16 @@ ALTER TABLE download_clients ADD COLUMN priority integer NOT NULL DEFAULT 25;
 
 #[async_trait::async_trait]
 impl MigrationTrait for M0036DownloadClientPriority {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0036_UP)
-            .await?;
-        Ok(())
+        add_column_if_missing(manager, "download_clients", "priority", M0036_UP).await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "download_clients", "priority").await
     }
 }
 
@@ -2096,6 +2751,7 @@ const M0038_UP: &str = r#"
 PRAGMA foreign_keys = OFF;
 BEGIN;
 
+DROP TABLE IF EXISTS import_sources_new;
 CREATE TABLE import_sources_new (
     id integer PRIMARY KEY AUTOINCREMENT,
     kind text NOT NULL CHECK (kind IN ('radarr', 'prowlarr', 'sonarr')),
@@ -2127,14 +2783,57 @@ COMMIT;
 PRAGMA foreign_keys = ON;
 "#;
 
+const M0038_DOWN: &str = r#"
+PRAGMA foreign_keys = OFF;
+BEGIN;
+
+DROP TABLE IF EXISTS import_sources_new;
+CREATE TABLE import_sources_new (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    kind text NOT NULL CHECK (kind IN ('radarr', 'prowlarr')),
+    name text NOT NULL,
+    url text NOT NULL UNIQUE,
+    api_key text NOT NULL,
+    target_quality_profile_id integer REFERENCES quality_profiles (id) ON DELETE SET NULL,
+    remote_path text,
+    local_path text,
+    last_import_at text,
+    created_at text NOT NULL,
+    updated_at text NOT NULL,
+    position integer NOT NULL DEFAULT 0,
+    resources text,
+    import_quality_definitions integer NOT NULL DEFAULT 0,
+    CHECK ((remote_path IS NULL) = (local_path IS NULL))
+);
+DELETE FROM import_map
+WHERE source_id IN (SELECT id FROM import_sources WHERE kind NOT IN ('radarr', 'prowlarr'));
+DELETE FROM import_sources WHERE kind NOT IN ('radarr', 'prowlarr');
+INSERT INTO import_sources_new (id, kind, name, url, api_key, target_quality_profile_id,
+                                remote_path, local_path, last_import_at, created_at, updated_at,
+                                position, resources, import_quality_definitions)
+SELECT id, kind, name, url, api_key, target_quality_profile_id,
+       remote_path, local_path, last_import_at, created_at, updated_at,
+       position, resources, import_quality_definitions
+FROM import_sources;
+DROP TABLE import_sources;
+ALTER TABLE import_sources_new RENAME TO import_sources;
+
+COMMIT;
+PRAGMA foreign_keys = ON;
+"#;
+
 #[async_trait::async_trait]
 impl MigrationTrait for M0038SonarrImportSources {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(false)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0038_UP)
-            .await?;
-        Ok(())
+        run_rebuild(manager, M0038_UP, "m0038_sonarr_import_sources").await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        run_rebuild(manager, M0038_DOWN, "m0038_sonarr_import_sources").await
     }
 }
 
@@ -2151,20 +2850,40 @@ impl MigrationName for M0039IndexerBackoff {
 /// until which search and RSS skip the indexer, and a configurable
 /// minimum delay between requests (which also floors every back-off
 /// wait). Existing indexers start usable at once, with no delay.
-const M0039_UP: &str = r#"
-ALTER TABLE indexers ADD COLUMN consecutive_failures integer NOT NULL DEFAULT 0;
-ALTER TABLE indexers ADD COLUMN backoff_until text;
-ALTER TABLE indexers ADD COLUMN minimum_delay_seconds integer NOT NULL DEFAULT 0;
-"#;
-
 #[async_trait::async_trait]
 impl MigrationTrait for M0039IndexerBackoff {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0039_UP)
-            .await?;
-        Ok(())
+        add_column_if_missing(
+            manager,
+            "indexers",
+            "consecutive_failures",
+            "ALTER TABLE indexers ADD COLUMN consecutive_failures integer NOT NULL DEFAULT 0",
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "indexers",
+            "backoff_until",
+            "ALTER TABLE indexers ADD COLUMN backoff_until text",
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "indexers",
+            "minimum_delay_seconds",
+            "ALTER TABLE indexers ADD COLUMN minimum_delay_seconds integer NOT NULL DEFAULT 0",
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "indexers", "minimum_delay_seconds").await?;
+        drop_column_if_exists(manager, "indexers", "backoff_until").await?;
+        drop_column_if_exists(manager, "indexers", "consecutive_failures").await
     }
 }
 
@@ -2180,20 +2899,47 @@ impl MigrationName for M0040DownloadPollTracking {
 /// docs/06-state-machines.md, "Retries"). Existing download rows start
 /// untracked (`last_progress_at` null), so their first poll starts a fresh
 /// stall clock; existing clients start healthy with no missed polls.
-const M0040_UP: &str = r#"
-ALTER TABLE downloads ADD COLUMN tracked_progress real NOT NULL DEFAULT 0;
-ALTER TABLE downloads ADD COLUMN last_progress_at integer;
-ALTER TABLE downloads ADD COLUMN missing_polls integer NOT NULL DEFAULT 0;
-ALTER TABLE download_clients ADD COLUMN unreachable_polls integer NOT NULL DEFAULT 0;
-"#;
-
 #[async_trait::async_trait]
 impl MigrationTrait for M0040DownloadPollTracking {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0040_UP)
-            .await?;
-        Ok(())
+        add_column_if_missing(
+            manager,
+            "downloads",
+            "tracked_progress",
+            "ALTER TABLE downloads ADD COLUMN tracked_progress real NOT NULL DEFAULT 0",
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "downloads",
+            "last_progress_at",
+            "ALTER TABLE downloads ADD COLUMN last_progress_at integer",
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "downloads",
+            "missing_polls",
+            "ALTER TABLE downloads ADD COLUMN missing_polls integer NOT NULL DEFAULT 0",
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "download_clients",
+            "unreachable_polls",
+            "ALTER TABLE download_clients ADD COLUMN unreachable_polls integer NOT NULL DEFAULT 0",
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "download_clients", "unreachable_polls").await?;
+        drop_column_if_exists(manager, "downloads", "missing_polls").await?;
+        drop_column_if_exists(manager, "downloads", "last_progress_at").await?;
+        drop_column_if_exists(manager, "downloads", "tracked_progress").await
     }
 }
