@@ -1058,6 +1058,11 @@ fn app_router_passes_route_coverage() {
             ),
             profiles(
                 Method::GET,
+                "/api/v1/requests/options",
+                Permission::RequestsCreate
+            ),
+            profiles(
+                Method::GET,
                 "/api/v1/requests/lookup",
                 Permission::RequestsCreate
             ),

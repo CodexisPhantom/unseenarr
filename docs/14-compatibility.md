@@ -11,7 +11,7 @@ Status: reviewed (2026-11-16). Scope decision: ADR 0008.
 | Adopt an existing library in place | Radarr | Sonarr (M8) |
 | Default naming equals upstream defaults | Yes | TV |
 | Template tokens accepted | See [09-filesystem.md](09-filesystem.md) | TV tokens |
-| Names rendered from a template | Same as Radarr, except `{Release Group}` without a group (`Unseenarr`, not `Radarr`), Windows-unsafe characters and device names (replaced on every platform), and the `:` token options (refused) | TV |
+| Names rendered from a template | Same as Radarr, except `{Release Group}` without a group (`Unseenarr`, not `Radarr`), `{MediaInfo ...}` read from the release name (files are not probed), Windows-unsafe characters and device names (replaced on every platform), and the `:` token options (refused) | TV |
 | Hardlink behaviour | Same | Same |
 | qBittorrent category convention | Category per client, reused on import | Same |
 
@@ -48,7 +48,9 @@ per torrent indexer and one Newznab indexer per usenet indexer, each at
 `<prowlarr>/<indexerId>/api` with the import source's Prowlarr API key.
 The original definition is not rebuilt: Prowlarr masks the indexer's key
 and Cardigann definitions sign in with a login Unseenarr does not model.
-Imported entries arrive enabled and are safe to re-run.
+Prowlarr reports one category list; ids 5000 to 5999 become the indexer's
+TV categories and the rest become its movie categories. Imported entries
+arrive enabled and are safe to re-run.
 A Prowlarr source has no quality definitions and imports the `indexers`
 group only; it is ordered and listed with the Radarr sources.
 
@@ -61,7 +63,7 @@ movies:
 | Quality profiles | `GET /qualityprofile` | Show quality profile; Sonarr quality ids are translated to Unseenarr's, and custom format scores are not imported |
 | Tags | `GET /tag` | Tag, matched by label |
 | Series | `GET /series` plus `GET /episode?seriesId=` with its episode files | Show matched by TMDB id, else TVDB id, with seasons, episodes and episode files adopted in place; the source's monitored flags and series type are kept |
-| Indexers | `GET /indexer` | Torznab indexers only; secrets are masked upstream, so entries arrive disabled; TV categories are kept |
+| Indexers | `GET /indexer` | Torznab indexers only; secrets are masked upstream, so entries arrive disabled; movie and TV categories are kept |
 | Download clients | `GET /downloadclient` | qBittorrent only (`tvCategory`); password must be re-entered |
 
 The page is `/import/sonarr`, with the same shape as the Radarr page: saved
@@ -312,6 +314,7 @@ Every call Seerr makes to Sonarr is in the table. Paths shared with Radarr
 | `POST /seasonpass` | #354 | Bulk season monitoring tools | `library:edit` |
 | `DELETE /series/{id}?deleteFiles=true&addImportExclusion=false` | M8 | Seerr remove | `library:delete` |
 | `GET /episode?seriesId=` | M8 | Seerr, after a series update | `library:read` |
+| `GET /episode/{id}` | #367 | Tools that use the upstream form | `library:read` |
 | `PUT /episode/monitor` | M8 | Seerr, re-monitor requested seasons | `library:edit` |
 | `POST /command` (`MissingEpisodeSearch`, `seriesId`) | Not implemented (501, #79) | Seerr | `search:run` |
 | `GET /languageprofile` | Stub | Seerr settings page | `profiles:read` |
@@ -330,10 +333,37 @@ Notes:
   `search:run`. Same decided answer as `POST /movie` above: the add succeeds
   and the search is skipped with a `warn` log line.
 - Sonarr v4 has no language profiles and Seerr tolerates the failure of
-  `GET /languageprofile`. Draft answer: return an empty list.
+  `GET /languageprofile`. Draft answer: return an empty list, and series
+  resources report `languageProfileId: 0` while no language profile exists.
 - Seerr sends `monitorNewItems` and `seriesType` (`standard`, `daily`,
   `anime`) on `POST /series`. `monitorNewItems`, `seriesType` and
   `seasonFolder` are stored on the show.
+- A series resource reports the show's primary show profile as
+  `qualityProfileId`, its `show_tags` ids as `tags`, its `show_aliases`
+  titles as `alternateTitles`, and `0` for `languageProfileId` while
+  `/languageprofile` is an empty stub. `originalLanguage` stays
+  `{ id: 0, name: "Unknown" }` because show metadata stores no original
+  language, and `alternateTitles` stays empty until an alias is stored.
+  `POST /series` stores `qualityProfileId` when it names a show quality
+  profile (the store still attaches a show's profiles and tags; see
+  [05-api.md](05-api.md)).
+- `GET /episode` needs a positive `seriesId` (`400` otherwise).
+  `seasonNumber`, a comma-separated `episodeIds` list and `episodeFileId`
+  narrow the list; `includeEpisodeFile` and `includeSeries` default to
+  false, as Seerr's light list expects, and `includeImages` is accepted and
+  ignored because episode images are not stored. `GET /episode/{id}`
+  returns one episode with its managed episode file embedded and
+  `series: null`.
+- A Sonarr `QualityProfileResource` lists every show custom format in
+  `formatItems` with this profile's score (`0` when unassigned), as Radarr
+  profiles do. An episode file's `customFormats` are the show custom
+  formats matched by its scene name (or file name when no scene name is
+  stored) under the show's primary profile, and `customFormatScore` is
+  their sum. `releaseType` is `singleEpisode` for a file linked to one
+  episode and `multiEpisode` for a file linked to two or more.
+  `qualityCutoffNotMet` is true when the file quality ranks below the
+  primary profile's cutoff quality or its custom format score is below
+  `cutoffFormatScore`.
 - `/series` with a `PUT` body carries the whole resource. Seerr changes only
   `monitored`, `tags` and the season list; Unseenarr applies `monitored`,
   `monitorNewItems`, `seriesType`, `seasonFolder` and the season list
@@ -391,8 +421,9 @@ Notes:
   are not stored); `GET /wanted/missing` pages episodes without a file
   (`monitored=true` means episode and series monitored, false the rest,
   as upstream filters them; default sort `airDateUtc`). A `tags` filter
-  on calendar, wanted or the feed matches nothing: shows carry no tags
-  in Unseenarr. `GET /history` follows the Radarr history rules above
+  on calendar or the feed matches nothing, and `wanted/missing` ignores
+  the parameter: these dashboard reads do not filter shows by their tags.
+  `GET /history` follows the Radarr history rules above
   (show rows; episode and series ids from the payload, then from the
   download and its episodes, else 0; `includeEpisode`/`includeSeries`
   embed them; `seriesIds`, `episodeId`, `eventType` and `downloadId`
@@ -465,10 +496,10 @@ null handling and enum conversion cannot be read off them.
 - `dateAdded` and `airDateUtc` are upstream `DateTime` values; Unseenarr
   sends the stored timestamp string.
 - `downloadClientType` only special-cases `qbittorrent` to `qBittorrent`
-  and `sabnzbd` to `SABnzbd`; `releaseGroup`, `languages`,
-  `indexerFlags` and custom format names default to empty (not stored);
-`mediaInfo` defaults (`0`, `""`, `[]`) until the file is probed, and
-`height`/`width` are always `0` (not probed). Live payloads also default
+  and `sabnzbd` to `SABnzbd`; `releaseGroup`, `indexerFlags` and custom
+  format names default to empty (not stored); `languages` come from the
+  stored file; `mediaInfo` defaults (`0`, `""`, `[]`) because files are not
+  probed, and `height`/`width` are always `0` (not probed). Live payloads also default
 what is not loaded: movie `genres` are the stored labels (empty for movies
 added before they were stored), Sonarr `tags` are always `[]`
 today, `originalLanguage` is `{id: 0, name: "Unknown"}` (no language is
@@ -582,6 +613,26 @@ Rules the contract test (`crates/arr-compat/tests/schema.rs`) checks:
 `qualityProfileId`, `hasFile` and `movieFile` describe the primary movie
 profile. Other profiles and unmanaged files are not visible through the
 compat API in V1.
+
+### Root folder resources
+
+`GET /rootfolder` on both mounts reads the `root_folders` rows in the
+caller's `settings:read` scope:
+
+| Field | Source |
+|---|---|
+| `id`, `path` | `root_folders.id`, `root_folders.path` |
+| `accessible` | true when the folder is readable as a directory |
+| `freeSpace` | bytes available to the server on the folder's filesystem (`fs4` available space), null when inaccessible or the query fails |
+| `totalSpace` | Sonarr only: total bytes of that filesystem (`fs4` total space), null when inaccessible or the query fails |
+| `unmappedFolders` | direct subdirectories on disk whose name matches no stored folder name, compared without regard to case and sorted by name; `name`, `path` (root joined with name), `relativePath` (name). On the Radarr mount the stored names are `movies.folder_name`; on the Sonarr mount they are `shows.folder_name` |
+
+A folder that cannot be read does not fail the whole response. It is
+listed with `accessible: false`, null space values and an empty
+`unmappedFolders` list. A database failure returns `500`. The Sonarr
+`/health` and `/diskspace` reads use the same show folder names for
+`unmappedFolders`; `/diskspace` reports zero space for an inaccessible
+folder.
 
 Quality profile, root folder, tag and queue resources: full mapping tables
 are written with their M6 issues.

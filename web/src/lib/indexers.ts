@@ -33,6 +33,8 @@ export interface Draft {
   categories: string;
   /** Torznab category ids for shows. Empty: TV search uses `categories`. */
   tvCategories: string;
+  /** Tag ids. Empty: the indexer serves every movie and show. */
+  tags: number[];
   priority: string;
   /** Minimum seconds between requests to this indexer (and floor on the back-off wait). */
   minimumDelaySeconds: string;
@@ -48,6 +50,7 @@ export function draftOf(indexer: Indexer | null): Draft {
     apiKey: '',
     categories: indexer?.categories.join(', ') ?? '2000',
     tvCategories: indexer?.tvCategories.join(', ') ?? '',
+    tags: [...(indexer?.tags ?? [])],
     priority: String(indexer?.priority ?? 25),
     minimumDelaySeconds: String(indexer?.minimumDelaySeconds ?? 0),
     enabled: indexer?.enabled ?? true
@@ -102,6 +105,7 @@ export function requestBody(draft: Draft) {
     apiKey: apiKey ? apiKey : undefined,
     categories: parseCategories(draft.categories) ?? [],
     tvCategories: parseCategories(draft.tvCategories) ?? [],
+    tags: draft.tags,
     priority: Number(draft.priority),
     minimumDelaySeconds: Number(draft.minimumDelaySeconds),
     enabled: draft.enabled
@@ -121,9 +125,11 @@ export function createRequestBody(draft: Draft) {
 export function testSummary(result: IndexerTestResult): string {
   const searches = [
     result.movieSearch && 'movie search',
+    result.tvSearch && 'TV search',
     result.textSearch && 'text search',
     result.imdbId && 'IMDb id',
-    result.tmdbId && 'TMDB id'
+    result.tmdbId && 'TMDB id',
+    result.tvdbId && 'TVDB id'
   ].filter(Boolean);
   const count = result.categories.length;
   return `Connected. ${searches.length ? searches.join(', ') : 'No search mode'}; ${count} ${

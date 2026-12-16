@@ -1642,6 +1642,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/requests/options": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The request form's choices: root folders of the caller's libraries and
+         *     the quality profiles of both kinds.
+         */
+        get: operations["request_options"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/requests/{id}": {
         parameters: {
             query?: never;
@@ -3484,6 +3504,10 @@ export interface components {
             textSearch: boolean;
             /** @description Movie search accepts a TMDB id. */
             tmdbId: boolean;
+            /** @description The indexer advertises TV search. */
+            tvSearch: boolean;
+            /** @description TV search accepts a TVDB id. */
+            tvdbId: boolean;
         };
         /** @description One wanted subtitle. */
         LanguageItem: {
@@ -4710,6 +4734,37 @@ export interface components {
             /** Format: int32 */
             year?: number | null;
         };
+        /** @description The choices the request form offers a caller with `requests:create`. */
+        RequestOptions: {
+            qualityProfiles: components["schemas"]["RequestQualityProfile"][];
+            rootFolders: components["schemas"]["RequestRootFolder"][];
+        };
+        /**
+         * @description A quality profile a requester may choose, or leave out for the add
+         *     defaults.
+         */
+        RequestQualityProfile: {
+            /** Format: int32 */
+            id: number;
+            /** @description `movie` or `show`. */
+            mediaKind: string;
+            name: string;
+        };
+        /**
+         * @description A root folder a requester may choose: only folders in the libraries
+         *     the caller holds `requests:create` for.
+         */
+        RequestRootFolder: {
+            /** @description False when the folder is missing or cannot be read right now. */
+            accessible: boolean;
+            /** Format: int32 */
+            id: number;
+            /** Format: int32 */
+            libraryId: number;
+            /** @description `movie` or `show`. */
+            mediaKind: string;
+            path: string;
+        };
         /** @description What one disk rescan did. */
         RescanSummary: {
             /**
@@ -5421,7 +5476,7 @@ export interface components {
             /** Format: int32 */
             leechers?: number | null;
             proper: boolean;
-            /** @description Download protocol (`torrent`). */
+            /** @description Download protocol (`torrent` or `usenet`). */
             protocol: string;
             /** @description UTC ISO 8601 publish timestamp, if reported by the indexer. */
             publishedAt?: string | null;
@@ -10536,6 +10591,35 @@ export interface operations {
             };
             /** @description The metadata provider failed */
             502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    request_options: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The root folders and quality profiles a requester may choose */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RequestOptions"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };

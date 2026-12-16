@@ -36,7 +36,7 @@ This document explains the conventions. The compat APIs are in
 | Import exclusions | `/import-exclusions` | #355 |
 | Settings | `/settings` | M2 onward |
 | Notification targets and delivery settings | `/settings/notifications`, `/settings/notifications/{id}`, `/settings/notifications/{id}/test`, `/settings/notifications/delivery` | M11 |
-| Requests | `/requests`, `/requests/lookup`, `/me/requests` | M11 design (ADR 0013), implementation #396 |
+| Requests | `/requests`, `/requests/options`, `/requests/lookup`, `/me/requests` | M11 design (ADR 0013), implementation #396 |
 | Import lists | `/import-lists`, `/import-lists/{id}/test`, `/import-lists/{id}/sync` | Post-V1 design (ADR 0014) |
 
 ## Conventions
@@ -282,6 +282,7 @@ landed with #395; these routes with #396 (see
 
 | Route | Permission | Behaviour |
 |---|---|---|
+| `GET /requests/options` | `requests:create` | Root folders of the caller's libraries and quality profiles of both kinds, for the request form |
 | `GET /requests/lookup` | `requests:create` | Provider lookup for requesters, movie and show forms; a requester needs no `library:add` |
 | `POST /requests` | `requests:create` | Creates a `pending` request (201). Body: `targetKind`, `tmdbId` and/or `tvdbId`, `rootFolderId`, optional `qualityProfileId`, optional `message`. The root folder must sit in a library the caller holds `requests:create` for |
 | `GET /me/requests` | `requests:create` | The caller's own requests, newest first |

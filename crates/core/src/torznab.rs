@@ -6,6 +6,7 @@
 //! otherwise by text. The API key travels in the `apikey` query parameter, so
 //! no error text may carry the request URL.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::time::Duration;
 
@@ -389,7 +390,8 @@ fn release(item: Node) -> Option<Release> {
 }
 
 /// Parses a search or feed answer. An item without a title or without any
-/// download address is skipped, because it cannot be grabbed.
+/// download address is skipped, because it cannot be grabbed. Repeated GUIDs
+/// keep the first item and drop the later copies.
 pub fn parse_feed(xml: &str) -> Result<Vec<Release>, TorznabError> {
     let document = parse_document(xml)?;
     let root = document.root_element();
@@ -399,10 +401,12 @@ pub fn parse_feed(xml: &str) -> Result<Vec<Release>, TorznabError> {
     if root.tag_name().name() != "rss" {
         return Err(not_torznab());
     }
+    let mut seen = HashSet::new();
     Ok(root
         .descendants()
         .filter(|n| n.has_tag_name("item"))
         .filter_map(release)
+        .filter(|item| seen.insert(item.guid.clone()))
         .collect())
 }
 

@@ -306,6 +306,27 @@ fn codec_audio_and_hdr_tags() {
 }
 
 #[test]
+fn audio_channels_are_read_from_tags() {
+    for (name, expected) in [
+        (
+            "Some.Movie.2020.1080p.BluRay.DDP5.1.x264-GROUP",
+            Some("5.1"),
+        ),
+        (
+            "Some.Movie.2020.1080p.BluRay.AAC2.0.x264-GROUP",
+            Some("2.0"),
+        ),
+        (
+            "Some.Movie.2020.1080p.BluRay.TrueHD.7.1.Atmos-GROUP",
+            Some("7.1"),
+        ),
+        ("Some.Movie.2020.1080p.BluRay.x264-GROUP", None),
+    ] {
+        assert_eq!(parse(name).audio_channels.as_deref(), expected, "{name}");
+    }
+}
+
+#[test]
 fn edition_tags() {
     let cases = [
         ("Directors.Cut", Some("Directors Cut")),

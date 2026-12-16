@@ -23,6 +23,16 @@
 		}
 	}));
 
+	const tags = createQuery(() => ({
+		queryKey: ['tags'],
+		enabled: read,
+		queryFn: async () => {
+			const { data, error } = await api.GET('/api/v1/tags');
+			if (!data) throw new Error(error?.detail ?? 'The tags could not be loaded.');
+			return data;
+		}
+	}));
+
 	let editing = $state<Indexer | null>(null);
 	let formOpen = $state(false);
 	let removing = $state<Indexer | null>(null);
@@ -99,6 +109,7 @@
 					<Table.Head>URL</Table.Head>
 					<Table.Head>Categories</Table.Head>
 					<Table.Head>TV categories</Table.Head>
+					<Table.Head>Tags</Table.Head>
 					<Table.Head>Priority</Table.Head>
 					{#if manage}<Table.Head class="text-end">Actions</Table.Head>{/if}
 				</Table.Row>
@@ -137,6 +148,11 @@
 						<Table.Cell class="font-mono text-xs">{indexer.url}</Table.Cell>
 						<Table.Cell class="font-mono text-xs">{indexer.categories.join(', ')}</Table.Cell>
 						<Table.Cell class="font-mono text-xs">{indexer.tvCategories.join(', ')}</Table.Cell>
+						<Table.Cell class="text-xs">
+							{indexer.tags
+								.map((tagId) => tags.data?.find((tag) => tag.id === tagId)?.label ?? `#${tagId}`)
+								.join(', ')}
+						</Table.Cell>
 						<Table.Cell>{indexer.priority}</Table.Cell>
 						{#if manage}
 							<Table.Cell class="space-x-2 text-end">
@@ -161,7 +177,7 @@
 	{/if}
 
 	{#if manage}
-		<IndexerFormDialog bind:open={formOpen} indexer={editing} />
+		<IndexerFormDialog bind:open={formOpen} indexer={editing} tags={tags.data ?? []} />
 	{/if}
 
 	<AlertDialog.Root open={removing !== null} onOpenChange={(open) => !open && (removing = null)}>

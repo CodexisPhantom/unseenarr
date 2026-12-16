@@ -248,7 +248,7 @@ The generated OpenAPI document is authoritative. This table is the plan.
 | `GET /settings/notifications`, `GET /settings/notifications/delivery` | `settings:read` |
 | `POST /settings/notifications`, `PATCH/DELETE /settings/notifications/{id}`, `POST /settings/notifications/{id}/test`, `PUT /settings/notifications/delivery` | `settings:manage` |
 | `/radarr/api/v3/*` | see [14-compatibility.md](14-compatibility.md) |
-| `POST /requests`, `GET /requests/lookup`, `POST /requests/{id}/cancel`, `GET /me/requests` | `requests:create` (ADR 0013) |
+| `POST /requests`, `GET /requests/options`, `GET /requests/lookup`, `POST /requests/{id}/cancel`, `GET /me/requests` | `requests:create` (ADR 0013) |
 | `GET /requests`, `POST /requests/{id}/approve`, `/deny`, `/retry-fulfilment` | `requests:approve` (ADR 0013) |
 | `GET /requests/{id}` | `requests:approve`, or the requester; the handler checks visibility and returns 404 outside it (ADR 0013) |
 | `GET /import-lists`, `GET /import-lists/{id}` | `lists:read` (planned, ADR 0014) |

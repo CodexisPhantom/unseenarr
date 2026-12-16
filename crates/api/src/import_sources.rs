@@ -1227,6 +1227,13 @@ impl Run<'_> {
                             item.name
                         ));
                     }
+                    // Prowlarr reports one category list. Split the TV range
+                    // (5000 to 5999) out so TV search gets its own categories
+                    // and movie search stays on the rest.
+                    let (tv_categories, categories): (Vec<i32>, Vec<i32>) = item
+                        .categories()
+                        .into_iter()
+                        .partition(|id| (5000..6000).contains(id));
                     let id = if self.apply {
                         indexers::create(
                             &self.state.db,
@@ -1235,8 +1242,8 @@ impl Run<'_> {
                                 kind: kind.to_owned(),
                                 url,
                                 api_key: self.source.api_key.clone(),
-                                categories: json!(item.categories()),
-                                tv_categories: json!([]),
+                                categories: json!(categories),
+                                tv_categories: json!(tv_categories),
                                 priority: item.priority.clamp(1, 50),
                                 use_proxy: false,
                                 minimum_delay_seconds: 0,
@@ -2201,9 +2208,10 @@ impl SonarrRun<'_> {
                 self.remember(store::INDEXER, item.id, id).await?;
                 continue;
             }
+            let categories = field_ints(&item.fields, "categories");
             let mut tv_categories = field_ints(&item.fields, "tvCategories");
             if tv_categories.is_empty() {
-                tv_categories = field_ints(&item.fields, "categories");
+                tv_categories = categories.clone();
             }
             let id = if self.apply {
                 indexers::create(
@@ -2213,7 +2221,7 @@ impl SonarrRun<'_> {
                         kind: "torznab".to_owned(),
                         url,
                         api_key: String::new(),
-                        categories: json!([]),
+                        categories: json!(categories),
                         tv_categories: json!(tv_categories),
                         priority: item.priority.clamp(1, 50),
                         use_proxy: false,

@@ -19,6 +19,7 @@ use crate::access::{Caller, RequestsApprove, RequestsCreate, Require};
 use crate::audit::{Actor, ClientIp, Event, record};
 use crate::error::Problem;
 use crate::notifications::notify;
+use crate::root_folders::load_all_for_caller;
 use crate::tmdb::{client, provider_error, tv_client, tv_provider_error};
 
 /// The name of the expiry task in `scheduled_tasks`.
@@ -307,6 +308,84 @@ pub async fn lookup_request_target(
         }
     };
     Ok(Json(items))
+}
+
+/// A root folder a requester may choose: only folders in the libraries
+/// the caller holds `requests:create` for.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestRootFolder {
+    id: i32,
+    path: String,
+    /// `movie` or `show`.
+    media_kind: String,
+    library_id: i32,
+    /// False when the folder is missing or cannot be read right now.
+    accessible: bool,
+}
+
+/// A quality profile a requester may choose, or leave out for the add
+/// defaults.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestQualityProfile {
+    id: i32,
+    name: String,
+    /// `movie` or `show`.
+    media_kind: String,
+}
+
+/// The choices the request form offers a caller with `requests:create`.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestOptions {
+    root_folders: Vec<RequestRootFolder>,
+    quality_profiles: Vec<RequestQualityProfile>,
+}
+
+/// The request form's choices: root folders of the caller's libraries and
+/// the quality profiles of both kinds.
+#[utoipa::path(
+    get,
+    path = "/api/v1/requests/options",
+    tag = "requests",
+    responses(
+        (status = 200, description = "The root folders and quality profiles a requester may choose", body = RequestOptions),
+        (status = 403, description = "Permission denied", body = Problem),
+    )
+)]
+pub async fn request_options(
+    caller: Require<RequestsCreate>,
+    State(state): State<AppState>,
+) -> Result<Json<RequestOptions>, Problem> {
+    let folders = load_all_for_caller(&state, &caller, Permission::RequestsCreate)
+        .await
+        .map_err(failed)?;
+    let root_folders = folders
+        .into_iter()
+        .map(|folder| RequestRootFolder {
+            id: folder.id,
+            path: folder.path,
+            media_kind: folder.media_kind,
+            library_id: folder.library_id,
+            accessible: folder.accessible,
+        })
+        .collect();
+    let mut quality_profiles = Vec::new();
+    for kind in [db::profiles::MOVIE, db::profiles::SHOW] {
+        let rows = db::profiles::list_for_kind(&state.db, kind)
+            .await
+            .map_err(failed)?;
+        quality_profiles.extend(rows.into_iter().map(|profile| RequestQualityProfile {
+            id: profile.id,
+            name: profile.name,
+            media_kind: profile.media_kind,
+        }));
+    }
+    Ok(Json(RequestOptions {
+        root_folders,
+        quality_profiles,
+    }))
 }
 
 #[derive(Deserialize, ToSchema)]

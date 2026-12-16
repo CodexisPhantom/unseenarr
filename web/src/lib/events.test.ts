@@ -6,6 +6,7 @@ import {
 	events,
 	eventsUrl,
 	movieUpdatedQueryKeys,
+	requestUpdatedQueryKeys,
 	showUpdatedQueryKeys
 } from './events.svelte.js';
 import { session } from './session.svelte.js';
@@ -147,6 +148,11 @@ describe('events', () => {
 		expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['shows'] });
 		expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['show', 7] });
 
+		source.emitEvent('request.updated', { id: 9, state: 'pending' });
+		expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['my-requests'] });
+		expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['requests'] });
+		expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['request', 9] });
+
 		source.emitEvent('task.status', { name: 'rss_sync', status: 'running' });
 		expect(invalidateQueries).toHaveBeenLastCalledWith({ queryKey: ['tasks'] });
 
@@ -156,6 +162,14 @@ describe('events', () => {
 
 	it('maps a movie update to its movie query key', () => {
 		expect(movieUpdatedQueryKeys({ id: 42 })).toEqual([['movies'], ['movie', 42]]);
+	});
+
+	it('maps a request update to the request lists and detail key', () => {
+		expect(requestUpdatedQueryKeys({ id: 9, state: 'pending' })).toEqual([
+			['my-requests'],
+			['requests'],
+			['request', 9]
+		]);
 	});
 
 	it('maps a show update to its show query key', () => {
