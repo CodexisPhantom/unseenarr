@@ -2899,20 +2899,47 @@ impl MigrationName for M0040DownloadPollTracking {
 /// docs/06-state-machines.md, "Retries"). Existing download rows start
 /// untracked (`last_progress_at` null), so their first poll starts a fresh
 /// stall clock; existing clients start healthy with no missed polls.
-const M0040_UP: &str = r#"
-ALTER TABLE downloads ADD COLUMN tracked_progress real NOT NULL DEFAULT 0;
-ALTER TABLE downloads ADD COLUMN last_progress_at integer;
-ALTER TABLE downloads ADD COLUMN missing_polls integer NOT NULL DEFAULT 0;
-ALTER TABLE download_clients ADD COLUMN unreachable_polls integer NOT NULL DEFAULT 0;
-"#;
-
 #[async_trait::async_trait]
 impl MigrationTrait for M0040DownloadPollTracking {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(M0040_UP)
-            .await?;
-        Ok(())
+        add_column_if_missing(
+            manager,
+            "downloads",
+            "tracked_progress",
+            "ALTER TABLE downloads ADD COLUMN tracked_progress real NOT NULL DEFAULT 0",
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "downloads",
+            "last_progress_at",
+            "ALTER TABLE downloads ADD COLUMN last_progress_at integer",
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "downloads",
+            "missing_polls",
+            "ALTER TABLE downloads ADD COLUMN missing_polls integer NOT NULL DEFAULT 0",
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "download_clients",
+            "unreachable_polls",
+            "ALTER TABLE download_clients ADD COLUMN unreachable_polls integer NOT NULL DEFAULT 0",
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "download_clients", "unreachable_polls").await?;
+        drop_column_if_exists(manager, "downloads", "missing_polls").await?;
+        drop_column_if_exists(manager, "downloads", "last_progress_at").await?;
+        drop_column_if_exists(manager, "downloads", "tracked_progress").await
     }
 }
