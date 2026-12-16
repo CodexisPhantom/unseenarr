@@ -582,6 +582,7 @@ mod tests {
                 remove_completed: false,
                 priority,
                 enabled,
+                unreachable_polls: 0,
                 created_at: "2026-01-01T00:00:00Z".into(),
             },
             tags,

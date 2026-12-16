@@ -3113,6 +3113,11 @@ export interface components {
              *     movies that share a tag (docs/04-database.md).
              */
             tags: number[];
+            /**
+             * @description True after three consecutive unreachable polls; a reachable poll
+             *     clears it.
+             */
+            unhealthy: boolean;
             /** @description The address, for example `http://qbittorrent:8080` or `http://sabnzbd:8080`. */
             url: string;
             username?: string | null;
@@ -10188,7 +10193,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The stored client credentials cannot be read */
+            /** @description A download import is in progress, or the stored client credentials cannot be read */
             409: {
                 headers: {
                     [name: string]: unknown;

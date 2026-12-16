@@ -180,6 +180,7 @@ async fn create_list_update_and_delete() {
     assert_eq!(beta["hasPassword"], true);
     assert_eq!(beta["passwordMustBeReentered"], false);
     assert_eq!(beta["enabled"], true);
+    assert_eq!(beta["unhealthy"], false);
     assert_eq!(beta["remotePath"], Value::Null);
 
     let path = format!("{PATH}/{id}");
@@ -215,6 +216,20 @@ async fn create_list_update_and_delete() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (status, _) = app.owner(Method::DELETE, &path, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn list_reports_unhealthy_after_three_unreachable_polls() {
+    let app = App::new().await;
+    let id = create(&app, "Alpha").await;
+    let (_, listed) = app.owner(Method::GET, PATH, None).await;
+    assert_eq!(listed[0]["unhealthy"], false);
+
+    db::download_clients::set_unreachable_polls(&app.state.db, id as i32, 3)
+        .await
+        .unwrap();
+    let (_, listed) = app.owner(Method::GET, PATH, None).await;
+    assert_eq!(listed[0]["unhealthy"], true);
 }
 
 #[tokio::test]

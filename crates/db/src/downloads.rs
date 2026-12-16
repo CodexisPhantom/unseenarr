@@ -9,7 +9,7 @@ use sea_orm::{
 };
 
 use crate::entities::{blocklist, download_clients, download_episodes, downloads, movies, shows};
-use unseenarr_core::download::{DownloadState, transition};
+use unseenarr_core::download::{DownloadState, Tracking, transition};
 
 /// Terminal download states that no longer belong in the active queue.
 pub const FINAL_STATES: &[&str] = &["imported", "failed", "removed"];
@@ -100,7 +100,7 @@ pub async fn state_counts(db: &DatabaseConnection) -> Result<BTreeMap<String, u6
 /// client name. Exactly one of `movie_id` and `show_id` is set; a show
 /// download carries the episodes it covers in `episode_ids` (one for a
 /// single episode, many for a pack).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct QueuedDownload {
     pub download: downloads::Model,
     pub movie_id: Option<i32>,
@@ -492,12 +492,22 @@ pub async fn mark_removed(
     let Some(existing) = downloads::Entity::find_by_id(id).one(&txn).await? else {
         return Ok(None);
     };
-    if is_final_state(&existing.state) {
+    let Some(current) = DownloadState::parse(&existing.state) else {
+        return Err(DbErr::Custom(format!(
+            "download {id} has an unreadable state"
+        )));
+    };
+    let next = DownloadState::Removed;
+    let Ok(path) = transition(current, next) else {
+        return Ok(None);
+    };
+    // One write is one step.
+    if path.len() != 1 {
         return Ok(None);
     }
 
     let mut active: downloads::ActiveModel = existing.clone().into();
-    active.state = Set("removed".to_owned());
+    active.state = Set(next.as_str().to_owned());
     active.update(&txn).await?;
 
     if add_to_blocklist {
@@ -656,6 +666,26 @@ pub async fn set_content_path(
         active.content_path = Set(Some(content_path.to_owned()));
         active.update(db).await?;
     }
+    Ok(())
+}
+
+/// Stores one poll's tracking on the download row so the stall clock and
+/// the missing-poll count survive a restart (docs/06-state-machines.md,
+/// "Restart"). Rows that are gone are ignored.
+pub async fn set_tracking(
+    db: &DatabaseConnection,
+    id: i32,
+    tracking: &Tracking,
+) -> Result<(), DbErr> {
+    let Some(existing) = downloads::Entity::find_by_id(id).one(db).await? else {
+        return Ok(());
+    };
+    let missing_polls = i32::try_from(tracking.missing_polls).unwrap_or(i32::MAX);
+    let mut active: downloads::ActiveModel = existing.into();
+    active.tracked_progress = Set(tracking.progress);
+    active.last_progress_at = Set(Some(tracking.last_progress_at));
+    active.missing_polls = Set(missing_polls);
+    active.update(db).await?;
     Ok(())
 }
 
@@ -1521,6 +1551,81 @@ mod tests {
             .expect("completed -> importing moves");
         assert_eq!(after.state, "importing");
         assert!(after.completed_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn set_tracking_stores_poll_state_on_the_download() {
+        let (db, _dir) = temp_db().await;
+        let movie_id = seed_movie(&db).await;
+        let download = create(
+            &db,
+            NewDownload {
+                movie_id,
+                movie_profile_id: None,
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "hash-tracking".into(),
+                release_title: "The.Matrix.1999.1080p.BluRay".into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 10_000_000_000,
+                state: "queued".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(download.last_progress_at, None);
+        assert_eq!(download.tracked_progress, 0.0);
+        assert_eq!(download.missing_polls, 0);
+
+        let tracking = Tracking {
+            progress: 0.42,
+            last_progress_at: 1234,
+            missing_polls: 2,
+        };
+        set_tracking(&db, download.id, &tracking).await.unwrap();
+        let stored = find(&db, download.id).await.unwrap().unwrap();
+        assert_eq!(stored.tracked_progress, 0.42);
+        assert_eq!(stored.last_progress_at, Some(1234));
+        assert_eq!(stored.missing_polls, 2);
+    }
+
+    #[tokio::test]
+    async fn mark_removed_follows_the_state_machine() {
+        let (db, _dir) = temp_db().await;
+        let movie_id = seed_movie(&db).await;
+        let paused = create(
+            &db,
+            NewDownload {
+                movie_id,
+                movie_profile_id: None,
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "hash-paused-remove".into(),
+                release_title: "The.Matrix.1999.1080p.BluRay".into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 10_000_000_000,
+                state: "paused".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let removed = mark_removed(&db, paused.id, false, "Removed from queue")
+            .await
+            .unwrap()
+            .expect("paused -> removed moves");
+        assert_eq!(removed.state, "paused");
+        assert_eq!(
+            find(&db, paused.id).await.unwrap().unwrap().state,
+            "removed"
+        );
+        assert!(
+            mark_removed(&db, paused.id, false, "Removed from queue")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

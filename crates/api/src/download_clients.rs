@@ -9,6 +9,7 @@ use db::download_clients::{Client as Stored, ClientError, Values};
 use db::secret::{Secret, decrypt, encrypt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use unseenarr_core::download::ClientHealth;
 use unseenarr_core::http::check_url_text;
 use unseenarr_core::qbittorrent::{QbAuth, QbClient, QbError};
 use unseenarr_core::sabnzbd::{SabClient, SabError};
@@ -59,6 +60,9 @@ pub struct DownloadClient {
     remove_completed: bool,
     /// 1 to 50. The lower number wins when several clients serve a movie.
     priority: i32,
+    /// True after three consecutive unreachable polls; a reachable poll
+    /// clears it.
+    unhealthy: bool,
     /// A client without tags serves every movie; one with tags serves the
     /// movies that share a tag (docs/04-database.md).
     tags: Vec<i32>,
@@ -176,6 +180,8 @@ fn response(state: &AppState, stored: Stored) -> DownloadClient {
         enabled: model.enabled,
         remove_completed: model.remove_completed,
         priority: model.priority,
+        unhealthy: ClientHealth::from_polls(u32::try_from(model.unreachable_polls).unwrap_or(0))
+            .is_unhealthy(),
         tags: stored.tags,
         created_at: model.created_at,
     }

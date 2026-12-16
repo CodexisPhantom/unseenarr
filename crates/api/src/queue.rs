@@ -334,7 +334,7 @@ pub(crate) async fn active_queue_items(
         (status = 204, description = "Removed from queue"),
         (status = 403, description = "Permission denied", body = Problem),
         (status = 404, description = "No such active download", body = Problem),
-        (status = 409, description = "The stored client credentials cannot be read", body = Problem),
+        (status = 409, description = "A download import is in progress, or the stored client credentials cannot be read", body = Problem),
         (status = 502, description = "The download client refused or failed the delete", body = Problem),
     )
 )]
@@ -373,33 +373,7 @@ pub async fn remove_queue_item(
     let library_id =
         ensure_root_folder_access(&state, &caller, Permission::QueueManage, root_folder_id).await?;
 
-    if query.remove_from_client
-        && let Some(client_id) = existing.download_client_id
-        && let Some(stored_client) = db::download_clients::find(&state.db, client_id)
-            .await
-            .map_err(failed)?
-    {
-        let model = stored_client.model;
-        let ids = [existing.client_download_id.clone()];
-        match connect(&state, &model)? {
-            ConnectedClient::Qbittorrent(qb) => {
-                qb.delete(&model.category, &ids, true, |_| true)
-                    .await
-                    .map_err(qb_error)?;
-            }
-            ConnectedClient::Sabnzbd(sab) => {
-                sab.delete(&model.category, &ids, true)
-                    .await
-                    .map_err(sab_error)?;
-            }
-        }
-    }
-
-    let previous =
-        db::downloads::mark_removed(&state.db, id, query.blocklist, "Removed from queue")
-            .await
-            .map_err(failed)?
-            .ok_or_else(Problem::not_found)?;
+    let previous = remove_download(&state, id, query.remove_from_client, query.blocklist).await?;
 
     // A blocklisting from the queue belongs in the history trail too.
     if query.blocklist
@@ -452,6 +426,55 @@ pub async fn remove_queue_item(
     state.publish_download_state_changed_in_library(id, &previous.state, "removed", library_id);
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Removes one non-final download from the queue. The import claim keeps a
+/// concurrent importer from claiming the row while the client delete runs;
+/// the state machine records the `Removed` move after the client answers.
+async fn remove_download(
+    state: &AppState,
+    id: i32,
+    remove_from_client: bool,
+    add_to_blocklist: bool,
+) -> Result<db::entities::downloads::Model, Problem> {
+    let _claim = crate::importer::ImportClaim::try_new(state, id).ok_or_else(|| {
+        Problem::conflict(
+            "import_in_progress",
+            "A download import is already in progress",
+        )
+    })?;
+    let existing = db::downloads::find(&state.db, id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)?;
+    if db::downloads::is_final_state(&existing.state) {
+        return Err(Problem::not_found());
+    }
+    if remove_from_client
+        && let Some(client_id) = existing.download_client_id
+        && let Some(stored_client) = db::download_clients::find(&state.db, client_id)
+            .await
+            .map_err(failed)?
+    {
+        let model = stored_client.model;
+        let ids = [existing.client_download_id.clone()];
+        match connect(state, &model)? {
+            ConnectedClient::Qbittorrent(qb) => {
+                qb.delete(&model.category, &ids, true, |_| true)
+                    .await
+                    .map_err(qb_error)?;
+            }
+            ConnectedClient::Sabnzbd(sab) => {
+                sab.delete(&model.category, &ids, true)
+                    .await
+                    .map_err(sab_error)?;
+            }
+        }
+    }
+    db::downloads::mark_removed(&state.db, id, add_to_blocklist, "Removed from queue")
+        .await
+        .map_err(failed)?
+        .ok_or_else(Problem::not_found)
 }
 
 /// What a manual import retry did.
@@ -680,7 +703,7 @@ pub async fn match_queue_item(
 
 #[cfg(test)]
 mod tests {
-    use super::{map_sab_state, sab_post_processing};
+    use super::{map_sab_state, remove_download, sab_post_processing};
 
     #[test]
     fn every_sab_post_processing_status_stays_downloading() {
@@ -708,5 +731,15 @@ mod tests {
         assert_eq!(map_sab_state("Completed"), None);
         assert!(!sab_post_processing("Completed"));
         assert!(!sab_post_processing(""));
+    }
+
+    #[tokio::test]
+    async fn remove_refuses_while_an_import_is_in_progress() {
+        let (db, _dir) = db::testing::temp_db().await;
+        let state = crate::AppState::new(db, "test secret", None).await.unwrap();
+        let _held = crate::importer::ImportClaim::try_new(&state, 7).unwrap();
+        let problem = remove_download(&state, 7, false, false).await.unwrap_err();
+        assert_eq!(problem.status, 409);
+        assert_eq!(problem.code, "import_in_progress");
     }
 }
