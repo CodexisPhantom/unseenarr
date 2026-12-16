@@ -2859,11 +2859,21 @@ export interface components {
             overridden: string[];
             /** @description `off`, `owners` or `all`: who must have a second factor. */
             requireTwoFactor: string;
+            /**
+             * Format: int64
+             * @description Days a session lasts, sliding. A change applies after a restart.
+             */
+            sessionDays: number;
         };
         /** @description A field that is absent keeps the stored value. */
         AuthSettingsPatch: {
             /** @description `off`, `owners` or `all`. */
             requireTwoFactor?: string | null;
+            /**
+             * Format: int64
+             * @description Session lifetime in days (1 to 3650). Applies after a restart.
+             */
+            sessionDays?: number | null;
         };
         /** @description One backup file. */
         BackupInfo: {
