@@ -83,28 +83,49 @@ async fn drop_column_if_exists(
     Ok(())
 }
 
-/// Runs a rebuild script that switches foreign keys off and manages its own
-/// transaction. A failure rolls back and turns foreign keys back on so the
-/// connection returns to the pool usable.
+/// Runs a rebuild script with foreign keys disabled and checks the result
+/// before committing. A failure rolls back and restores foreign-key checks.
 async fn run_rebuild(manager: &SchemaManager<'_>, sql: &str, migration: &str) -> Result<(), DbErr> {
     let db = manager.get_connection();
-    if let Err(error) = db.execute_unprepared(sql).await {
+    db.execute_unprepared("PRAGMA foreign_keys = OFF").await?;
+    let result: Result<(), DbErr> = async {
+        db.execute_unprepared("BEGIN").await?;
+        let body = sql
+            .lines()
+            .filter(|line| {
+                !matches!(
+                    line.trim(),
+                    "PRAGMA foreign_keys = OFF;"
+                        | "BEGIN;"
+                        | "COMMIT;"
+                        | "PRAGMA foreign_keys = ON;"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        db.execute_unprepared(&body).await?;
+        let violations = db
+            .query_all_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "PRAGMA foreign_key_check",
+            ))
+            .await?;
+        if !violations.is_empty() {
+            return Err(DbErr::Migration(format!(
+                "{migration} left {} foreign key violations",
+                violations.len()
+            )));
+        }
+        db.execute_unprepared("COMMIT").await?;
+        Ok(())
+    }
+    .await;
+    if let Err(error) = result {
         let _ = db.execute_unprepared("ROLLBACK").await;
         let _ = db.execute_unprepared("PRAGMA foreign_keys = ON").await;
         return Err(error);
     }
-    let violations = db
-        .query_all_raw(Statement::from_string(
-            DatabaseBackend::Sqlite,
-            "PRAGMA foreign_key_check",
-        ))
-        .await?;
-    if !violations.is_empty() {
-        return Err(DbErr::Migration(format!(
-            "{migration} left {} foreign key violations",
-            violations.len()
-        )));
-    }
+    db.execute_unprepared("PRAGMA foreign_keys = ON").await?;
     Ok(())
 }
 

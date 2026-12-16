@@ -1402,6 +1402,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rebuild_foreign_key_violation_rolls_back_before_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        migration::Migrator::up(&db, Some(14)).await.unwrap();
+        testing::insert_user(&db, "u1").await;
+
+        db.execute_unprepared("PRAGMA foreign_keys = OFF")
+            .await
+            .unwrap();
+        db.execute_unprepared("INSERT INTO user_roles (user_id, role_id) VALUES ('u1', 999999)")
+            .await
+            .unwrap();
+        db.execute_unprepared("PRAGMA foreign_keys = ON")
+            .await
+            .unwrap();
+
+        assert!(migration::Migrator::up(&db, Some(1)).await.is_err());
+        assert_eq!(applied_schema_version(&db).await.unwrap(), 14);
+        assert!(!tables(&db).await.contains(&"libraries".to_owned()));
+        assert!(foreign_keys_on(&db).await);
+
+        db.execute_unprepared("DELETE FROM user_roles WHERE role_id = 999999")
+            .await
+            .unwrap();
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        assert_eq!(applied_schema_version(&db).await.unwrap(), 15);
+        assert!(foreign_keys_on(&db).await);
+        assert_eq!(foreign_key_violations(&db).await, 0);
+    }
+
+    #[tokio::test]
     async fn every_migration_rolls_back_and_reapplies() {
         let dir = tempfile::tempdir().unwrap();
         let db = open(dir.path()).await.unwrap();
