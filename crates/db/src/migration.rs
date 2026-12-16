@@ -48,6 +48,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0037MovieOriginalLanguage),
             Box::new(M0038SonarrImportSources),
             Box::new(M0039IndexerBackoff),
+            Box::new(M0040DownloadPollTracking),
         ]
     }
 }
@@ -2162,6 +2163,36 @@ impl MigrationTrait for M0039IndexerBackoff {
         manager
             .get_connection()
             .execute_unprepared(M0039_UP)
+            .await?;
+        Ok(())
+    }
+}
+
+struct M0040DownloadPollTracking;
+
+impl MigrationName for M0040DownloadPollTracking {
+    fn name(&self) -> &str {
+        "m0040_download_poll_tracking"
+    }
+}
+
+/// Persisted poll tracking for downloads and download clients (issue #332,
+/// docs/06-state-machines.md, "Retries"). Existing download rows start
+/// untracked (`last_progress_at` null), so their first poll starts a fresh
+/// stall clock; existing clients start healthy with no missed polls.
+const M0040_UP: &str = r#"
+ALTER TABLE downloads ADD COLUMN tracked_progress real NOT NULL DEFAULT 0;
+ALTER TABLE downloads ADD COLUMN last_progress_at integer;
+ALTER TABLE downloads ADD COLUMN missing_polls integer NOT NULL DEFAULT 0;
+ALTER TABLE download_clients ADD COLUMN unreachable_polls integer NOT NULL DEFAULT 0;
+"#;
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0040DownloadPollTracking {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .get_connection()
+            .execute_unprepared(M0040_UP)
             .await?;
         Ok(())
     }

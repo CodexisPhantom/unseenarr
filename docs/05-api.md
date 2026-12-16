@@ -132,6 +132,24 @@ this list under the queue. Rows are scoped per library like the queue: a
 caller limited to some libraries only sees rows of movies and shows in
 those libraries.
 
+## Queue
+
+`GET /api/v1/queue` (`queue:read`) lists downloads outside the final states
+(`imported`, `failed`, `removed`), newest grabbed first, with live progress,
+speed and ETA from the client. Rows are scoped to the caller's libraries.
+
+`DELETE /api/v1/queue/{id}` (`queue:manage`, scoped to the download's
+library) removes one active download. `removeFromClient` defaults to true and
+deletes the item and its files from the download client. `blocklist` defaults
+to false and adds the release to the blocklist of its movie or show. The two
+options are independent: `blocklist=true` adds the entry even when
+`removeFromClient=false`, and a removal does not start a search. The blocklist
+entry uses the same key as scoring: the row's movie or show and its normalized
+release title. The download moves to `Removed` through the state machine. A
+removal while an import is in progress answers 409 `import_in_progress` and
+changes nothing; a missing or final row answers 404; a failure to delete from
+the client answers 502 and leaves the row unchanged.
+
 ## Permissions per route
 
 Each route declares one access rule through `ApiRouter` (`require`,

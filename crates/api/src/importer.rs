@@ -434,33 +434,46 @@ pub async fn run_pending(state: &AppState) -> Summary {
         let Some(_claim) = ImportClaim::try_new(state, row.download.id) else {
             continue;
         };
+        // A queue removal can land between list_active and the claim. Reload the
+        // row under the claim so a removed row is never imported.
+        let current = match db::downloads::find(&state.db, row.download.id).await {
+            Ok(Some(current)) => current,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(download = row.download.id, %error, "could not reload download");
+                continue;
+            }
+        };
+        if !matches!(current.state.as_str(), "completed" | "importing") {
+            continue;
+        }
         let library_id = db::root_folders::find(&state.db, row.root_folder_id)
             .await
             .ok()
             .flatten()
             .map(|folder| folder.library_id);
-        if row.download.state == "completed" {
-            let before = row.download.state.clone();
+        if current.state == "completed" {
+            let before = current.state.clone();
             match db::downloads::advance(
                 &state.db,
-                row.download.id,
+                current.id,
                 unseenarr_core::download::DownloadState::Importing,
                 None,
             )
             .await
             {
                 Ok(Some((_, after))) => {
-                    publish_state(state, row.download.id, &before, &after.state, library_id);
+                    publish_state(state, current.id, &before, &after.state, library_id);
                 }
                 Ok(None) => continue,
                 Err(error) => {
-                    tracing::warn!(download = row.download.id, %error, "could not start import");
+                    tracing::warn!(download = current.id, %error, "could not start import");
                     continue;
                 }
             }
         }
 
-        if attempt(state, &plan, &row.download, &row.title, library_id).await {
+        if attempt(state, &plan, &current, &row.title, library_id).await {
             summary.imported += 1;
         } else {
             summary.failed += 1;

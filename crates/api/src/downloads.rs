@@ -9,7 +9,9 @@ use std::collections::{HashMap, HashSet};
 
 use better_auth::seaorm::sea_orm::DbErr;
 use db::entities::download_clients;
-use unseenarr_core::download::{DownloadState, Observation, PollSettings, Tracking, poll};
+use unseenarr_core::download::{
+    ClientHealth, DownloadState, Observation, PollSettings, Tracking, poll,
+};
 
 use crate::AppState;
 use crate::download_clients::{ConnectedClient, connect};
@@ -20,18 +22,16 @@ const STALLED_KEY: &str = "downloads.stalled_timeout_minutes";
 /// Default stall limit, in minutes (docs/06-state-machines.md).
 const DEFAULT_STALLED_MINUTES: i64 = 360;
 
-/// One poll of one client per active download, keyed by download id.
-pub struct Poller {
-    tracking: HashMap<i32, Tracking>,
-}
+/// Polls the active downloads against their clients. The tracking lives in
+/// the database, so a new poller continues after a restart.
+#[derive(Default)]
+pub struct Poller;
 
 impl Poller {
     /// A poller that has not seen any download yet.
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            tracking: HashMap::new(),
-        }
+        Self
     }
 
     /// Polls each enabled client once. `fail_after_missing_polls` is 1 at
@@ -89,6 +89,25 @@ impl Poller {
         for (client, items) in by_client.values() {
             let keys: HashSet<String> = items.iter().map(|(_, key)| key.clone()).collect();
             let observed = observe(state, client, &keys).await;
+            let previous_health =
+                ClientHealth::from_polls(u32::try_from(client.unreachable_polls).unwrap_or(0));
+            let health = previous_health.after_poll(observed.is_some());
+            let unreachable_polls = i32::try_from(health.unreachable_polls).unwrap_or(i32::MAX);
+            if unreachable_polls != client.unreachable_polls {
+                db::download_clients::set_unreachable_polls(
+                    &state.db,
+                    client.id,
+                    unreachable_polls,
+                )
+                .await?;
+                if health.is_unhealthy() && !previous_health.is_unhealthy() {
+                    tracing::warn!(
+                        client_id = client.id,
+                        client = %client.name,
+                        "download client marked unhealthy after three unreachable polls"
+                    );
+                }
+            }
             for (index, key) in items {
                 let (row, current) = &kept[*index];
                 let (observation, content_path): (Observation, Option<String>) = match &observed {
@@ -107,12 +126,25 @@ impl Poller {
                     Observation::Present { progress, .. } => *progress,
                     Observation::Missing | Observation::Unreachable => 0.0,
                 };
-                let tracking = *self
-                    .tracking
-                    .entry(row.download.id)
-                    .or_insert_with(|| Tracking::new(seen_progress, now));
+                let tracking = match row.download.last_progress_at {
+                    Some(last_progress_at) => Tracking {
+                        progress: row.download.tracked_progress,
+                        last_progress_at,
+                        missing_polls: u32::try_from(row.download.missing_polls.max(0))
+                            .unwrap_or(0),
+                    },
+                    None => Tracking::new(seen_progress, now),
+                };
                 let decision = poll(*current, &tracking, &observation, settings, now);
-                self.tracking.insert(row.download.id, decision.tracking);
+                let stored_missing =
+                    i32::try_from(decision.tracking.missing_polls).unwrap_or(i32::MAX);
+                if row.download.last_progress_at != Some(decision.tracking.last_progress_at)
+                    || row.download.tracked_progress != decision.tracking.progress
+                    || row.download.missing_polls != stored_missing
+                {
+                    db::downloads::set_tracking(&state.db, row.download.id, &decision.tracking)
+                        .await?;
+                }
                 let library = folder_library.get(&row.root_folder_id).copied();
                 if decision.state != *current {
                     let reason = decision
@@ -329,20 +361,12 @@ impl Poller {
             }
         }
 
-        let seen: HashSet<i32> = kept.iter().map(|(row, _)| row.download.id).collect();
-        self.tracking.retain(|id, _| seen.contains(id));
         remove_completed(state).await;
         Ok(Summary {
             active,
             changed,
             failed,
         })
-    }
-}
-
-impl Default for Poller {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

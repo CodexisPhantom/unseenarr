@@ -501,6 +501,51 @@ async fn delete_queue_item_can_skip_client_and_blocklist() {
 }
 
 #[tokio::test]
+async fn delete_queue_item_removes_a_failed_import_and_blocklists() {
+    let app = App::new().await;
+    let movie_id = app.seed_movie().await;
+    let download = db::downloads::create(
+        &app.state.db,
+        NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "failed-import-remove".into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 10_000_000_000,
+            state: "importFailed".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let (status, body) = app
+        .owner(
+            Method::DELETE,
+            &format!(
+                "/api/v1/queue/{}?removeFromClient=false&blocklist=true",
+                download.id
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let stored = db::downloads::find(&app.state.db, download.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, "removed");
+    let blocked = db::downloads::list_blocklist_for_movie(&app.state.db, movie_id)
+        .await
+        .unwrap();
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0].release_title, "The.Matrix.1999.1080p.BluRay");
+}
+
+#[tokio::test]
 async fn retry_imports_a_download_after_its_source_path_appears() {
     let app = App::new().await;
     let library = tempfile::tempdir().unwrap();

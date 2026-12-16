@@ -24,6 +24,8 @@ pub struct Model {
     /// 1 to 50. The lower number wins when several clients serve a movie.
     pub priority: i32,
     pub enabled: bool,
+    /// Consecutive polls that could not reach the client.
+    pub unreachable_polls: i32,
     pub created_at: String,
 }
 
@@ -45,6 +47,7 @@ impl fmt::Debug for Model {
             .field("remove_completed", &self.remove_completed)
             .field("priority", &self.priority)
             .field("enabled", &self.enabled)
+            .field("unreachable_polls", &self.unreachable_polls)
             .field("created_at", &self.created_at)
             .finish()
     }

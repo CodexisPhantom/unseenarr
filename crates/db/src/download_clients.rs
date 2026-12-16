@@ -226,6 +226,25 @@ pub async fn update(
     find(db, id).await?.ok_or(ClientError::NotFound)
 }
 
+/// Stores the client's consecutive unreachable poll count. Rows that are
+/// gone are ignored.
+pub async fn set_unreachable_polls(
+    db: &DatabaseConnection,
+    id: i32,
+    unreachable_polls: i32,
+) -> Result<(), DbErr> {
+    let Some(existing) = download_clients::Entity::find_by_id(id).one(db).await? else {
+        return Ok(());
+    };
+    if existing.unreachable_polls == unreachable_polls {
+        return Ok(());
+    }
+    let mut active: download_clients::ActiveModel = existing.into();
+    active.unreachable_polls = Set(unreachable_polls);
+    active.update(db).await?;
+    Ok(())
+}
+
 pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<(), ClientError> {
     if download_clients::Entity::delete_by_id(id)
         .exec(db)
@@ -332,6 +351,37 @@ mod tests {
         ));
         let links = download_client_tags::Entity::find().all(&db).await.unwrap();
         assert!(links.is_empty(), "tag links are deleted with the client");
+    }
+
+    #[tokio::test]
+    async fn set_unreachable_polls_persists_the_count() {
+        let (db, _dir) = temp_db().await;
+        let created = create(&db, values("Polls")).await.unwrap();
+        assert_eq!(created.model.unreachable_polls, 0);
+        set_unreachable_polls(&db, created.model.id, 3)
+            .await
+            .unwrap();
+        assert_eq!(
+            find(&db, created.model.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .model
+                .unreachable_polls,
+            3
+        );
+        set_unreachable_polls(&db, created.model.id, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            find(&db, created.model.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .model
+                .unreachable_polls,
+            0
+        );
     }
 
     #[tokio::test]

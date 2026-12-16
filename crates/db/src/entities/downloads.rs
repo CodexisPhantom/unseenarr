@@ -1,6 +1,6 @@
 use sea_orm::entity::prelude::*;
 
-#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+#[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
 #[sea_orm(table_name = "downloads")]
 pub struct Model {
     #[sea_orm(primary_key)]
@@ -25,6 +25,14 @@ pub struct Model {
     /// The file or folder of the completed release, as the download client
     /// reported it. Imports read from here (docs/09-filesystem.md, "Import").
     pub content_path: Option<String>,
+    /// Progress at the last poll, stored for restart recovery
+    /// (docs/06-state-machines.md, "Restart").
+    pub tracked_progress: f64,
+    /// Unix epoch second of the last progress reset, or null before the
+    /// first poll of a new row.
+    pub last_progress_at: Option<i64>,
+    /// Consecutive polls missing from the client.
+    pub missing_polls: i32,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
