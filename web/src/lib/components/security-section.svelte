@@ -46,21 +46,36 @@
 	}));
 
 	let requireTwoFactor = $state('off');
+	let sessionDays = $state<number | null>(30);
 	let settingsFailure = $state('');
 	let settingsFieldErrors = $state<Record<string, string>>({});
 	$effect(() => {
-		if (authSettings.data) requireTwoFactor = authSettings.data.requireTwoFactor;
+		if (authSettings.data) {
+			requireTwoFactor = authSettings.data.requireTwoFactor;
+			sessionDays = authSettings.data.sessionDays;
+		}
 	});
+
+	/** An emptied number input binds as `null`: it is not a change. */
+	function changedNumber(value: unknown, saved: number): value is number {
+		return typeof value === 'number' && Number.isFinite(value) && value !== saved;
+	}
+
 	const authSettingsDirty = $derived(
-		!!authSettings.data && requireTwoFactor !== authSettings.data.requireTwoFactor
+		!!authSettings.data &&
+			(requireTwoFactor !== authSettings.data.requireTwoFactor ||
+				changedNumber(sessionDays, authSettings.data.sessionDays))
 	);
 	const authSettingsOverridden = $derived(
 		authSettings.data?.overridden.includes('requireTwoFactor') ?? false
 	);
+	const sessionDaysOverridden = $derived(
+		authSettings.data?.overridden.includes('sessionDays') ?? false
+	);
 	const saveAuthSettings = createMutation(() => ({
-		mutationFn: async () => {
+		mutationFn: async (patch: { requireTwoFactor?: string; sessionDays?: number }) => {
 			const { error } = await api.PUT('/api/v1/settings/auth', {
-				body: { requireTwoFactor }
+				body: patch
 			});
 			if (error) throw problemError(error);
 		},
@@ -71,11 +86,20 @@
 			await session.load();
 		},
 		onError: (error) => {
-			const applied = applyError(error, { fields: ['requireTwoFactor'] });
+			const applied = applyError(error, { fields: ['requireTwoFactor', 'sessionDays'] });
 			settingsFieldErrors = applied.fields;
 			settingsFailure = applied.formError;
 		}
 	}));
+
+	function saveAuthenticationPolicy() {
+		const current = authSettings.data;
+		if (!current) return;
+		const patch: { requireTwoFactor?: string; sessionDays?: number } = {};
+		if (requireTwoFactor !== current.requireTwoFactor) patch.requireTwoFactor = requireTwoFactor;
+		if (changedNumber(sessionDays, current.sessionDays)) patch.sessionDays = sessionDays;
+		if (Object.keys(patch).length > 0) saveAuthSettings.mutate(patch);
+	}
 
 	const enableTwoFactor = createMutation(() => ({
 		mutationFn: async () => {
@@ -350,24 +374,24 @@
 		{@const current = authSettings.data}
 		<div class="grid gap-3 rounded-lg border p-4">
 			<div>
-				<h3 class="font-medium">Required two-factor authentication</h3>
+				<h3 class="font-medium">Authentication policy</h3>
 				<p class="mt-1 text-sm text-muted-foreground">
-					Users with neither an authenticator app nor a passkey cannot use the app until they set
-					one up. API keys are not affected.
+					Who must use a second factor, and how long a session lasts.
 				</p>
 			</div>
-			{#if authSettingsOverridden}
-				<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
-			{/if}
 			<form
 				class="grid gap-3"
 				onsubmit={(event) => {
 					event.preventDefault();
-					saveAuthSettings.mutate();
+					saveAuthenticationPolicy();
 				}}
 			>
 				<div class="grid gap-2">
-					<Label for="require-two-factor">Applies to</Label>
+					<Label for="require-two-factor">Required two-factor authentication</Label>
+					<p class="text-sm text-muted-foreground">
+						Users with neither an authenticator app nor a passkey cannot use the app until they
+						set one up. API keys are not affected.
+					</p>
 					<Select.Root
 						type="single"
 						bind:value={requireTwoFactor}
@@ -383,9 +407,37 @@
 						</Select.Content>
 					</Select.Root>
 					<FieldError message={settingsFieldErrors.requireTwoFactor} />
+					{#if authSettingsOverridden}
+						<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
+					{/if}
 					{#if current.overridden.includes('requireTwoFactor')}
 						<p class="text-xs text-muted-foreground">
 							Set by <code>UNSEENARR_SETTING_AUTH_REQUIRE_TWO_FACTOR</code>. Change it there.
+						</p>
+					{/if}
+				</div>
+				<div class="grid gap-2">
+					<Label for="session-days">Session length, in days</Label>
+					<p class="text-sm text-muted-foreground">
+						The library extends a session while you use the app. Changes apply after a restart.
+					</p>
+					<Input
+						id="session-days"
+						type="number"
+						min="1"
+						max="3650"
+						step="1"
+						class="w-40"
+						disabled={!canManageSettings || sessionDaysOverridden}
+						bind:value={sessionDays}
+					/>
+					<FieldError message={settingsFieldErrors.sessionDays} />
+					{#if sessionDaysOverridden}
+						<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
+					{/if}
+					{#if current.overridden.includes('sessionDays')}
+						<p class="text-xs text-muted-foreground">
+							Set by <code>UNSEENARR_SETTING_AUTH_SESSION_DAYS</code>. Change it there.
 						</p>
 					{/if}
 				</div>

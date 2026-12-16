@@ -511,6 +511,13 @@ auth enrolment routes stay open, so enrolment and a recovery code remain
 reachable. API key callers are exempt. Turning enforcement on locks
 nobody out of sign-in. It refuses the API until a second factor exists.
 
+### Session lifetime
+
+An Owner sets `auth.session_days` in the Security section, from 1 to 3650
+days (default 30). The server reads it at startup, so a change applies
+after a restart. `UNSEENARR_SETTING_AUTH_SESSION_DAYS` overrides the
+setting.
+
 ### Locked out
 
 Try these in order:

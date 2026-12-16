@@ -5348,8 +5348,8 @@
             }
           }
         },
-        "x-permission": "authenticated",
-        "x-owner-only": true
+        "x-owner-only": true,
+        "x-permission": "authenticated"
       }
     },
     "/api/v1/permissions": {
@@ -11464,6 +11464,7 @@
         "description": "The auth settings.",
         "required": [
           "requireTwoFactor",
+          "sessionDays",
           "overridden"
         ],
         "properties": {
@@ -11477,6 +11478,11 @@
           "requireTwoFactor": {
             "type": "string",
             "description": "`off`, `owners` or `all`: who must have a second factor."
+          },
+          "sessionDays": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Days a session lasts, sliding. A change applies after a restart."
           }
         }
       },
@@ -11490,6 +11496,14 @@
               "null"
             ],
             "description": "`off`, `owners` or `all`."
+          },
+          "sessionDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Session lifetime in days (1 to 3650). Applies after a restart."
           }
         }
       },
