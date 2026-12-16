@@ -135,6 +135,12 @@ pub const COMPAT_ENDPOINTS: &[CompatEndpoint] = &[
         status: 200,
     },
     CompatEndpoint {
+        method: "POST",
+        path: "/sonarr/api/v3/command",
+        fixture: "command.json",
+        status: 201,
+    },
+    CompatEndpoint {
         method: "GET",
         path: "/sonarr/api/v3/tag",
         fixture: "tag.json",
@@ -226,13 +232,9 @@ pub struct UnimplementedEndpoint {
     pub reason: &'static str,
 }
 
-/// Every docs/14 Sonarr row that is not implemented (#79). `POST /command`
-/// is one route for both Seerr commands; the API test sends each command
-/// name and pins `501` for both. (`GET /queue` held this status in the
-/// docs/14 table until #114 implemented it as a dashboard read, so it is
-/// now a [`COMPAT_ENDPOINTS`] row.)
-pub const UNIMPLEMENTED_ENDPOINTS: &[UnimplementedEndpoint] = &[UnimplementedEndpoint {
-    method: "POST",
-    path: "/sonarr/api/v3/command",
-    reason: "Not implemented (501, #79)",
-}];
+/// Every docs/14 Sonarr row that is not implemented. `POST /command` left
+/// this list when `MissingEpisodeSearch` and `RefreshMonitoredDownloads`
+/// shipped; an unknown command name still returns the logged `501` from the
+/// implemented route. (`GET /queue` left the list when #114 implemented it
+/// as a dashboard read.)
+pub const UNIMPLEMENTED_ENDPOINTS: &[UnimplementedEndpoint] = &[];

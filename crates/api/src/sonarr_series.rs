@@ -842,15 +842,17 @@ pub async fn create_series(
     if (add.search_for_missing_episodes || add.search_for_cutoff_unmet_episodes)
         && created.monitored
     {
-        if caller.has(Permission::SearchRun) {
-            tracing::warn!(
-                show_id = created.id,
-                "sonarr compat series add: search not run, episode search awaits the compat command work"
-            );
+        if caller.allows_in_library(Permission::SearchRun, library_id) {
+            let state = state.clone();
+            let created = created.clone();
+            tokio::spawn(async move {
+                crate::missing_search::search_show_missing(&state, &created, usize::MAX, 0, false)
+                    .await;
+            });
         } else {
             tracing::warn!(
                 show_id = created.id,
-                "sonarr compat series add: search skipped, key lacks `search:run`"
+                "sonarr compat series add: search skipped, key lacks `search:run` in the show's library"
             );
         }
     }

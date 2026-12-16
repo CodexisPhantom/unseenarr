@@ -301,7 +301,7 @@ Every call Seerr makes to Sonarr is in the table. Paths shared with Radarr
 | `GET /wanted/missing` | #114 | Homarr missing widget, Homepage | `library:read` |
 | `GET /history` | #114 | Dashboards | `queue:read` |
 | `GET /sonarr/feed/v3/calendar/sonarr.ics` | #114 | Calendar apps (ICS) | `library:read` |
-| `POST /command` (`RefreshMonitoredDownloads`) | Not implemented (501, #79) | Seerr download tracker | `queue:read` |
+| `POST /command` (`RefreshMonitoredDownloads`) | M8 | Seerr download tracker | `queue:read` |
 | `GET /series` | M8 | Seerr library scan | `library:read` |
 | `GET /series?tvdbId=` | M8 | Seerr | `library:read` |
 | `GET /series/{id}` | M8 | Seerr availability sync | `library:read` |
@@ -316,8 +316,8 @@ Every call Seerr makes to Sonarr is in the table. Paths shared with Radarr
 | `GET /episode?seriesId=` | M8 | Seerr, after a series update | `library:read` |
 | `GET /episode/{id}` | #367 | Tools that use the upstream form | `library:read` |
 | `PUT /episode/monitor` | M8 | Seerr, re-monitor requested seasons | `library:edit` |
-| `POST /command` (`MissingEpisodeSearch`, `seriesId`) | Not implemented (501, #79) | Seerr | `search:run` |
-| `GET /languageprofile` | Stub | Seerr settings page | `profiles:read` |
+| `POST /command` (`MissingEpisodeSearch`, `seriesId`) | M8 | Seerr | `search:run` |
+| `GET /languageprofile` | M8 (`200`, `[]`) | Seerr settings page | `profiles:read` |
 
 Notes:
 
@@ -329,12 +329,26 @@ Notes:
   already in the visible library is returned as its library resource, other
   results carry `id` 0. An empty or malformed term returns a `400`
   validation array on `term`.
-- `POST /series` with `addOptions.searchForMissingEpisodes = true` also needs
-  `search:run`. Same decided answer as `POST /movie` above: the add succeeds
-  and the search is skipped with a `warn` log line.
-- Sonarr v4 has no language profiles and Seerr tolerates the failure of
-  `GET /languageprofile`. Draft answer: return an empty list, and series
-  resources report `languageProfileId: 0` while no language profile exists.
+- `POST /series` with `addOptions.searchForMissingEpisodes = true` or
+  `addOptions.searchForCutoffUnmetEpisodes = true` also needs `search:run`
+  in the show's library. With it, the add succeeds and Unseenarr searches
+  the show's wanted episodes in a spawned task. Without it, the add succeeds
+  and the search is skipped with one `warn` log line.
+- Sonarr v4 has no language profiles. `GET /languageprofile` returns `200`
+  with an empty JSON list (`[]`). Seerr reads the list and does not log a
+  failed call. Series resources report `languageProfileId: 0` while no
+  language profile exists.
+- `POST /command` is the one multi-permission route on the Sonarr mount: the
+  route gate accepts `search:run` or `queue:read`, and the handler enforces
+  the permission for the command name (`search:run` for
+  `MissingEpisodeSearch`, `queue:read` for `RefreshMonitoredDownloads`).
+  Any other command name returns `501` JSON. A handled command returns `201`
+  with a queued `CommandResource` whose `id` is `0`, and the work runs in a
+  spawned task. `MissingEpisodeSearch` with `seriesId` searches the wanted
+  episodes of that show; without `seriesId` it searches every monitored
+  show. An unknown series, or one outside the key's libraries, is skipped
+  with a `warn` log line. `RefreshMonitoredDownloads` polls the download
+  clients once.
 - Seerr sends `monitorNewItems` and `seriesType` (`standard`, `daily`,
   `anime`) on `POST /series`. `monitorNewItems`, `seriesType` and
   `seasonFolder` are stored on the show.
@@ -377,15 +391,12 @@ Notes:
   `addOptions.monitor` wins over the list); those overrides are stored in
   the same transaction as the show itself. A duplicate TVDB id returns a
   `400` validation array (`SeriesExistsValidator`).
-- `POST /series` with `addOptions.searchForMissingEpisodes = true`: the add
-  succeeds and the search is skipped with a `warn` log line, both when the
-  key lacks `search:run` and while the Sonarr compat command is unimplemented. `DELETE /series/{id}` with
-  `addImportExclusion=true` puts the show on the import exclusion list (see
-  Known differences); with `deleteFiles=true` the library record is removed first and the show
-  folder discarded after it (compat handler only; the native shows delete
-  discards first and is unchanged), so a failed discard leaves an orphan
-  folder on disk — logged as an `error` with its path — and the removal
-  still succeeds.
+- `DELETE /series/{id}` with `addImportExclusion=true` puts the show on the
+  import exclusion list (see Known differences); with `deleteFiles=true` the
+  library record is removed first and the show folder discarded after it
+  (compat handler only; the native shows delete discards first and is
+  unchanged), so a failed discard leaves an orphan folder on disk, logged as
+  an `error` with its path, and the removal still succeeds.
 - The pinned Sonarr OpenAPI document is `v5.0.0.3041` (commit `03f822c`,
   `src/Sonarr.Api.V3/openapi.json`), stored as
   `fixtures/sonarr/openapi-5.0.0.3041.json`. `SONARR_VERSION` in
@@ -401,11 +412,10 @@ Notes:
   ICS feed inventoried in `FEED_ENDPOINTS`, which has no JSON fixture):
   every implemented route above has a row and, where it answers JSON, a
   fixture under `fixtures/sonarr` (shaped from the pinned schema until
-  `scripts/record_sonarr.py` records a real Sonarr of the pinned version),
-  and the one `501` row (`POST /command`) is inventoried as
-  `UNIMPLEMENTED_ENDPOINTS` and pinned as `501` by the API tests (#96,
-  [12-testing.md](12-testing.md)). `GET /queue` was that second `501` row
-  until #114 implemented it as a dashboard read.
+  `scripts/record_sonarr.py` records a real Sonarr of the pinned version).
+  `UNIMPLEMENTED_ENDPOINTS` is empty and stays available for a future `501`
+  row (#96, [12-testing.md](12-testing.md)). `GET /queue` and `POST /command`
+  left that list when #114 and #98 implemented them.
 - Dashboard reads (#114, endpoint lists from Homarr's Sonarr integration
   and Homepage's `sonarr` widget) mirror the Radarr ones: `GET /health`
   and `/diskspace` from the database and the root folders in scope;
@@ -647,9 +657,11 @@ are written with their M6 issues.
   primary one.
 - Custom formats are exposed through the Recyclarr compat endpoints (M11); movie
   resources still show no custom formats, only movie files do.
-- Commands other than `MoviesSearch` and `RefreshMonitoredDownloads` return
-  501. Command resources carry `id: 0` and no `GET /command/{id}` polling;
-  Seerr follows progress through `GET /queue` instead.
+- On the Radarr mount, commands other than `MoviesSearch` and
+  `RefreshMonitoredDownloads` return 501. On the Sonarr mount, commands other
+  than `MissingEpisodeSearch` and `RefreshMonitoredDownloads` return 501.
+  Command resources carry `id: 0` and no `GET /command/{id}` polling; Seerr
+  follows progress through `GET /queue` instead.
 - Queue deletes are not implemented (out of scope for #79); downloads are
   removed through Unseenarr's own queue.
 - History `languages` and `quality` filters are not applied on either
@@ -766,3 +778,7 @@ the operator's own TMDB and indexer credentials, so they are recorded as
 not run there (their exact request sequences stay covered by the replay
 tests named in the record). Run record and re-run instructions:
 [seerr-manual-test.md](seerr-manual-test.md).
+
+The Sonarr TV flow checklist (#98) is in the "Sonarr TV checklist" section of
+[seerr-manual-test.md](seerr-manual-test.md). The replayed TV request,
+search-on-add and command sequences are in `crates/api/tests/sonarr.rs`.

@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use api::compat::CompatRouteEntry;
 use api::{AppState, router, sonarr_feed_routes, sonarr_routes};
@@ -18,8 +19,8 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, PaginatorTrait, Set};
 use db::entities::{
-    episode_file_episodes, episode_files, episodes, media_requests, role_permissions, roles,
-    seasons, show_profiles, shows, user_role_libraries, user_roles,
+    downloads, episode_file_episodes, episode_files, episodes, media_requests, role_permissions,
+    roles, seasons, show_profiles, shows, user_role_libraries, user_roles,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -28,7 +29,7 @@ use tracing::instrument::WithSubscriber;
 use tracing_subscriber::prelude::*;
 use unseenarr_core::permission::Permission;
 use unseenarr_core::quality::Quality as CoreQuality;
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{body_string_contains, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const HOST: &str = "unseenarr.test";
@@ -41,6 +42,9 @@ const TMDB_TV_1001_SEASON_2: &str = include_str!("../../../fixtures/tmdb/tv_1001
 const TMDB_TV_SEARCH: &str = include_str!("../../../fixtures/tmdb/tv_search.json");
 const TMDB_FIND_TV: &str = include_str!("../../../fixtures/tmdb/find_tv.json");
 const TMDB_FIND_EMPTY: &str = include_str!("../../../fixtures/tmdb/find_empty.json");
+const JACKETT_CAPS: &str = include_str!("../../../fixtures/torznab/jackett_caps.xml");
+const GRAB_HASH: &str = "aaaabbbbccccddddeeeeffff0000111122223333";
+const CATEGORY: &str = "unseenarr";
 
 fn json_body(body: &str, status: u16) -> ResponseTemplate {
     ResponseTemplate::new(status).set_body_raw(body.as_bytes().to_vec(), "application/json")
@@ -435,6 +439,11 @@ fn sonarr_routes_declare_expected_permissions() {
                 permission: Some(Permission::LibraryEdit),
             },
             CompatRouteEntry {
+                method: Method::POST,
+                path: "/sonarr/api/v3/command".to_owned(),
+                permission: Some(Permission::SearchRun),
+            },
+            CompatRouteEntry {
                 method: Method::GET,
                 path: "/sonarr/api/v3/tag".to_owned(),
                 permission: Some(Permission::LibraryRead),
@@ -643,62 +652,116 @@ async fn unimplemented_sonarr_routes_return_501_and_log_one_warn() {
     );
 }
 
-/// Every docs/14 Sonarr row marked "Not implemented (501, #79)" returns
-/// the logged 501 fallback after authentication (#96): both of Seerr's
-/// `POST /command` names (the download tracker's `GET /queue` row left
-/// the 501 table when #114 implemented it). The one-warn-per-request
-/// logging is pinned by `unimplemented_sonarr_routes_return_501_and_log_one_warn`
-/// above.
 #[tokio::test]
-async fn unimplemented_docs14_sonarr_rows_return_501() {
+async fn sonarr_commands_require_the_permission_matching_the_command_name() {
     let app = App::new().await;
-    // The fallback is gated on authentication alone, as Seerr's tracker
-    // would hit it with its queue key.
+    let search_cookie = app.member("searcher@example.com", &["search:run"]).await;
+    let search_key = app.create_key(&search_cookie, &["search:run"]).await;
+    let queue_cookie = app.member("queuer@example.com", &["queue:read"]).await;
+    let queue_key = app.create_key(&queue_cookie, &["queue:read"]).await;
+
+    let missing = app
+        .send(json_req(
+            Method::POST,
+            "/sonarr/api/v3/command",
+            &search_key,
+            json!({ "name": "MissingEpisodeSearch", "seriesId": 999999 }),
+        ))
+        .await;
+    assert_eq!(missing.status, StatusCode::CREATED, "{}", missing.body);
+    assert_eq!(missing.body["id"], 0);
+    assert_eq!(missing.body["name"], "MissingEpisodeSearch");
+    assert_eq!(missing.body["commandName"], "Missing Episode Search");
+    assert_eq!(missing.body["status"], "queued");
+
+    let refresh = app
+        .send(json_req(
+            Method::POST,
+            "/sonarr/api/v3/command",
+            &queue_key,
+            json!({ "name": "RefreshMonitoredDownloads" }),
+        ))
+        .await;
+    assert_eq!(refresh.status, StatusCode::CREATED, "{}", refresh.body);
+    assert_eq!(refresh.body["name"], "RefreshMonitoredDownloads");
+    assert_eq!(refresh.body["commandName"], "Refresh Monitored Downloads");
+
+    let forbidden_search = app
+        .send(json_req(
+            Method::POST,
+            "/sonarr/api/v3/command",
+            &queue_key,
+            json!({ "name": "MissingEpisodeSearch", "seriesId": 1 }),
+        ))
+        .await;
+    assert_eq!(
+        forbidden_search.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        forbidden_search.body
+    );
+    assert_eq!(forbidden_search.body["requiredPermission"], "search:run");
+
+    let forbidden_refresh = app
+        .send(json_req(
+            Method::POST,
+            "/sonarr/api/v3/command",
+            &search_key,
+            json!({ "name": "RefreshMonitoredDownloads" }),
+        ))
+        .await;
+    assert_eq!(
+        forbidden_refresh.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        forbidden_refresh.body
+    );
+    assert_eq!(forbidden_refresh.body["requiredPermission"], "queue:read");
+}
+
+#[tokio::test]
+async fn unknown_sonarr_command_returns_501_and_logs_one_warn() {
+    let app = App::new().await;
     let key = app
-        .create_key(&app.owner, &["queue:read", "search:run"])
+        .create_key(&app.owner, &["search:run", "queue:read"])
         .await;
 
-    let mut cases: Vec<(Method, String, Value)> = Vec::new();
-    for endpoint in arr_compat::sonarr::UNIMPLEMENTED_ENDPOINTS {
-        match endpoint.method {
-            "GET" => cases.push((
-                Method::GET,
-                format!("{}?includeEpisode=true", endpoint.path),
-                json!(null),
-            )),
-            "POST" => {
-                // Both command names Seerr sends to this route.
-                for name in ["RefreshMonitoredDownloads", "MissingEpisodeSearch"] {
-                    cases.push((
-                        Method::POST,
-                        endpoint.path.to_owned(),
-                        json!({ "name": name, "seriesId": 1 }),
-                    ));
-                }
-            }
-            other => panic!("unexpected unimplemented method {other}"),
-        }
-    }
-    assert_eq!(cases.len(), 2, "both command names");
-
-    for (method, uri, body) in cases {
-        let request = if method == Method::GET {
-            req(method.clone(), &uri)
-                .header("X-Api-Key", &key)
-                .body(Body::empty())
-                .unwrap()
-        } else {
-            json_req(method.clone(), &uri, &key, body)
-        };
-        let reply = app.send(request).await;
-        assert_eq!(reply.status, StatusCode::NOT_IMPLEMENTED, "{method} {uri}");
-        assert_eq!(reply.content_type, "application/json", "{method} {uri}");
-        assert_eq!(reply.body["message"], "Not implemented", "{method} {uri}");
-        assert_eq!(reply.body["method"], method.as_str(), "{method} {uri}");
-        // The echoed path is the request path without the query.
-        let expected_path = uri.split('?').next().unwrap();
-        assert_eq!(reply.body["path"], expected_path, "{method} {uri}");
-    }
+    let capture = CaptureLayer::default();
+    let subscriber = tracing_subscriber::registry().with(capture.clone());
+    let reply = app
+        .send(json_req(
+            Method::POST,
+            "/sonarr/api/v3/command",
+            &key,
+            json!({ "name": "Backup" }),
+        ))
+        .with_subscriber(subscriber)
+        .await;
+    assert_eq!(reply.status, StatusCode::NOT_IMPLEMENTED, "{}", reply.body);
+    assert_eq!(reply.content_type, "application/json");
+    assert_eq!(
+        reply.body,
+        json!({
+            "message": "Not implemented",
+            "method": "POST",
+            "path": "/sonarr/api/v3/command",
+        })
+    );
+    let warns = capture.warns();
+    assert_eq!(warns.len(), 1, "{warns:?}");
+    assert_eq!(
+        warns[0].fields.get("method").map(String::as_str),
+        Some("POST")
+    );
+    assert_eq!(
+        warns[0].fields.get("path").map(String::as_str),
+        Some("/sonarr/api/v3/command")
+    );
+    assert!(
+        !warns[0].fields.values().any(|value| value.contains(&key)),
+        "API key leaked into warn log: {:?}",
+        warns[0].fields
+    );
 }
 
 #[tokio::test]
@@ -740,6 +803,7 @@ async fn every_implemented_route_enforces_its_permission() {
             "/sonarr/api/v3/episode/monitor",
             "library:edit",
         ),
+        (Method::POST, "/sonarr/api/v3/command", "search:run"),
         (Method::POST, "/sonarr/api/v3/tag", "library:edit"),
         (Method::PUT, "/sonarr/api/v3/tag/1", "library:edit"),
         (Method::GET, "/sonarr/api/v3/health", "settings:read"),
@@ -1414,6 +1478,257 @@ async fn seerr_sonarr_request_sequence_lookup_add_sync_update_delete() {
         .await;
     assert_eq!(gone.status, StatusCode::NOT_FOUND, "{}", gone.body);
     assert_eq!(gone.body["message"], "NotFound");
+}
+
+async fn mount_tv_indexer_and_client(
+    app: &App,
+    torznab: &MockServer,
+    qbittorrent: &MockServer,
+    release_title: &str,
+    grabs: u64,
+) {
+    db::indexers::create(
+        &app.state.db,
+        db::indexers::Values {
+            name: "Alpha".into(),
+            kind: "torznab".into(),
+            url: format!("{}/api", torznab.uri()),
+            api_key: db::secret::encrypt(&app.state.secrets, &db::secret::Secret::new("key")),
+            categories: json!([]),
+            tv_categories: json!([]),
+            priority: 25,
+            use_proxy: false,
+            minimum_delay_seconds: 0,
+            enabled: true,
+            tags: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    db::download_clients::create(
+        &app.state.db,
+        db::download_clients::Values {
+            name: "Local".into(),
+            kind: "qbittorrent".into(),
+            url: qbittorrent.uri(),
+            username: Some("admin".into()),
+            password: Some(db::secret::encrypt(
+                &app.state.secrets,
+                &db::secret::Secret::new("good"),
+            )),
+            api_key: None,
+            category: CATEGORY.into(),
+            remote_path: None,
+            local_path: None,
+            enabled: true,
+            remove_completed: false,
+            priority: 25,
+            tags: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "caps"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(JACKETT_CAPS))
+        .mount(torznab)
+        .await;
+    let feed = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+<channel>
+<item>
+<title>{release_title}</title>
+<guid>guid-grab</guid>
+<description>test release</description>
+<size>5000000000</size>
+<torznab:attr name="seeders" value="10"/>
+<torznab:attr name="peers" value="12"/>
+<torznab:attr name="infohash" value="{GRAB_HASH}"/>
+<torznab:attr name="magneturl" value="magnet:?xt=urn:btih:{GRAB_HASH}&amp;dn=x"/>
+</item>
+</channel>
+</rss>"#
+    );
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "tvsearch"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed))
+        .expect(grabs)
+        .mount(torznab)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "SID=abc; path=/")
+                .set_body_string("Ok."),
+        )
+        .mount(qbittorrent)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/categories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            CATEGORY: { "name": CATEGORY, "savePath": "/downloads" },
+        })))
+        .mount(qbittorrent)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .and(body_string_contains(CATEGORY))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .expect(grabs)
+        .mount(qbittorrent)
+        .await;
+}
+
+async fn wait_for_download(app: &App) -> downloads::Model {
+    for _ in 0..200 {
+        let rows = downloads::Entity::find().all(&app.state.db).await.unwrap();
+        if let Some(row) = rows.into_iter().next() {
+            return row;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("no download was grabbed");
+}
+
+#[tokio::test]
+async fn series_add_with_search_for_missing_episodes_searches_and_grabs() {
+    let server = MockServer::start().await;
+    mount_tmdb_show(&server).await;
+    let app = App::with_tmdb_url(server.uri()).await;
+    app.configure_tmdb_key().await;
+    let tv_dir = tempfile::tempdir().unwrap();
+    let root_path = tv_dir.path().to_string_lossy().into_owned();
+    db::root_folders::create(&app.state.db, root_path.clone())
+        .await
+        .unwrap();
+    let profile = db::profiles::list_for_kind(&app.state.db, "show")
+        .await
+        .unwrap()
+        .first()
+        .expect("seeded profile")
+        .id;
+    let torznab = MockServer::start().await;
+    let qbittorrent = MockServer::start().await;
+    mount_tv_indexer_and_client(
+        &app,
+        &torznab,
+        &qbittorrent,
+        "Test.Show.S01.1080p.WEBDL.x264-GRP",
+        1,
+    )
+    .await;
+    let key = app
+        .create_key(&app.owner, &["library:read", "library:add", "search:run"])
+        .await;
+
+    let created = app
+        .send(json_req(
+            Method::POST,
+            "/sonarr/api/v3/series",
+            &key,
+            json!({
+                "tvdbId": 2001,
+                "title": "Test Show",
+                "qualityProfileId": profile,
+                "seasons": [{ "seasonNumber": 1, "monitored": true }],
+                "monitored": true,
+                "monitorNewItems": "all",
+                "rootFolderPath": root_path,
+                "seriesType": "standard",
+                "addOptions": { "searchForMissingEpisodes": true },
+            }),
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let show_id = created.body["id"].as_i64().unwrap() as i32;
+
+    let download = wait_for_download(&app).await;
+    assert_eq!(download.show_id, Some(show_id));
+    let linked = db::shows::episodes_of_download(&app.state.db, download.id)
+        .await
+        .unwrap();
+    assert!(!linked.is_empty(), "search-on-add did not link an episode");
+}
+
+#[tokio::test]
+async fn missing_episode_search_command_searches_the_series() {
+    let server = MockServer::start().await;
+    mount_tmdb_show(&server).await;
+    let app = App::with_tmdb_url(server.uri()).await;
+    app.configure_tmdb_key().await;
+    let tv_dir = tempfile::tempdir().unwrap();
+    let root_path = tv_dir.path().to_string_lossy().into_owned();
+    db::root_folders::create(&app.state.db, root_path.clone())
+        .await
+        .unwrap();
+    let profile = db::profiles::list_for_kind(&app.state.db, "show")
+        .await
+        .unwrap()
+        .first()
+        .expect("seeded profile")
+        .id;
+    let torznab = MockServer::start().await;
+    let qbittorrent = MockServer::start().await;
+    mount_tv_indexer_and_client(
+        &app,
+        &torznab,
+        &qbittorrent,
+        "Test.Show.S01.1080p.WEBDL.x264-GRP",
+        1,
+    )
+    .await;
+    let key = app
+        .create_key(
+            &app.owner,
+            &["library:read", "library:add", "search:run", "queue:read"],
+        )
+        .await;
+
+    let created = app
+        .send(json_req(
+            Method::POST,
+            "/sonarr/api/v3/series",
+            &key,
+            json!({
+                "tvdbId": 2001,
+                "title": "Test Show",
+                "qualityProfileId": profile,
+                "seasons": [{ "seasonNumber": 1, "monitored": true }],
+                "monitored": true,
+                "monitorNewItems": "all",
+                "rootFolderPath": root_path,
+                "seriesType": "standard",
+                "addOptions": { "searchForMissingEpisodes": false },
+            }),
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let show_id = created.body["id"].as_i64().unwrap();
+
+    let command = app
+        .send(json_req(
+            Method::POST,
+            "/sonarr/api/v3/command",
+            &key,
+            json!({ "name": "MissingEpisodeSearch", "seriesId": show_id }),
+        ))
+        .await;
+    assert_eq!(command.status, StatusCode::CREATED, "{}", command.body);
+
+    let download = wait_for_download(&app).await;
+    assert_eq!(download.show_id, Some(show_id as i32));
+    let linked = db::shows::episodes_of_download(&app.state.db, download.id)
+        .await
+        .unwrap();
+    assert!(
+        !linked.is_empty(),
+        "MissingEpisodeSearch did not link an episode"
+    );
 }
 
 async fn add_show(app: &App, root_folder_id: i32, tvdb_id: i32, title: &str) -> i32 {

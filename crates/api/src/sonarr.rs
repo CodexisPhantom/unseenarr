@@ -7,16 +7,20 @@
 //! [`crate::sonarr_series`], the episode endpoints live in
 //! [`crate::sonarr_episodes`], and the dashboard reads (health, disk
 //! space, calendar, wanted, history and the queue reads) live in
-//! [`crate::sonarr_dashboard`]. `command` awaits its own work and falls
-//! through to the logged `501 Not Implemented` fallback.
+//! [`crate::sonarr_dashboard`]. `command` runs `MissingEpisodeSearch` and
+//! `RefreshMonitoredDownloads` in spawned tasks and answers any other command
+//! name with the logged `501 Not Implemented` fallback.
 
 use std::path::Path;
 
 use arr_compat::sonarr::dto::{
-    LanguageProfileResource, QualityProfileResource, RootFolderResource, SystemResource,
-    TagResource,
+    CommandResource, CommandStatus, LanguageProfileResource, QualityProfileResource,
+    RootFolderResource, SystemResource, TagResource,
 };
-use arr_compat::sonarr::map::{self, MapError, ProfileView, RootFolderView, SystemView};
+use arr_compat::sonarr::map::{
+    self, CommandKind, CommandRequest, CommandView, MapError, ProfileView, RootFolderView,
+    SystemView,
+};
 use axum::Json;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path as UrlPath, State};
@@ -30,7 +34,7 @@ use unseenarr_core::root_folder;
 use crate::AppState;
 use crate::access::{Caller, LibraryEdit, LibraryRead, ProfilesRead, SettingsRead};
 use crate::audit::{Actor, ClientIp, Event, record};
-use crate::compat::{CompatError, CompatJson, CompatRouter, RequireApiKey};
+use crate::compat::{ApiKeyCaller, CompatError, CompatJson, CompatRouter, RequireApiKey};
 
 /// Mount prefix for the Sonarr v3 compatibility router.
 pub const API_BASE: &str = "/sonarr/api/v3";
@@ -135,6 +139,12 @@ pub fn routes() -> CompatRouter {
             Method::PUT,
             "/episode/monitor",
             crate::sonarr_episodes::monitor_episodes,
+        )
+        .require_any(
+            &[Permission::SearchRun, Permission::QueueRead],
+            Method::POST,
+            "/command",
+            run_command,
         )
         .require(Permission::LibraryRead, Method::GET, "/tag", list_tags)
         .require(Permission::LibraryEdit, Method::POST, "/tag", create_tag)
@@ -401,6 +411,130 @@ async fn update_tag(
         .data(json!({ "old": before.label, "new": renamed.label }));
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     Ok(Json(map::tag(renamed.id, &renamed.label)))
+}
+
+/// `POST /sonarr/api/v3/command` (`MissingEpisodeSearch`, `RefreshMonitoredDownloads`).
+///
+/// The route gate accepts either permission; the command name picks the
+/// specific one (`search:run` to search, `queue:read` to refresh), enforced
+/// here. Any other name is `501`, as in docs/14. Work runs in a spawned task
+/// like search-on-add, and the response is a queued `CommandResource` with
+/// id `0`: there is no command store and no `GET /command/{id}` polling.
+async fn run_command(
+    caller: ApiKeyCaller,
+    State(state): State<AppState>,
+    body: Result<CompatJson<CommandRequest>, CompatError>,
+) -> Result<(StatusCode, Json<CommandResource>), CompatError> {
+    let CompatJson(request) = body?;
+    let name = match request.kind() {
+        CommandKind::MissingEpisodeSearch { series_id } => {
+            if !caller.has(Permission::SearchRun) {
+                return Err(CompatError::forbidden(Permission::SearchRun));
+            }
+            let state = state.clone();
+            let caller = caller.clone();
+            tokio::spawn(async move {
+                let shows = match series_id {
+                    Some(show_id) => match db::shows::find(&state.db, show_id).await {
+                        Ok(Some(show)) => vec![show],
+                        Ok(None) => {
+                            tracing::warn!(
+                                show_id,
+                                "sonarr compat MissingEpisodeSearch: no such series"
+                            );
+                            return;
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                show_id,
+                                %error,
+                                "sonarr compat MissingEpisodeSearch: series lookup failed"
+                            );
+                            return;
+                        }
+                    },
+                    None => match db::shows::list(&state.db).await {
+                        Ok(shows) => shows.into_iter().filter(|show| show.monitored).collect(),
+                        Err(error) => {
+                            tracing::warn!(
+                                %error,
+                                "sonarr compat MissingEpisodeSearch: series lookup failed"
+                            );
+                            return;
+                        }
+                    },
+                };
+                for show in shows {
+                    let allowed = match db::libraries::library_of_root_folder(
+                        &state.db,
+                        show.root_folder_id,
+                    )
+                    .await
+                    {
+                        Ok(Some(library_id)) => {
+                            caller.allows_in_library(Permission::SearchRun, library_id)
+                        }
+                        Ok(None) => false,
+                        Err(error) => {
+                            tracing::warn!(
+                                show_id = show.id,
+                                %error,
+                                "sonarr compat MissingEpisodeSearch: library lookup failed, skipping series"
+                            );
+                            false
+                        }
+                    };
+                    if !allowed {
+                        tracing::warn!(
+                            show_id = show.id,
+                            "sonarr compat MissingEpisodeSearch: series outside the key's libraries"
+                        );
+                        continue;
+                    }
+                    crate::missing_search::search_show_missing(&state, &show, usize::MAX, 0, false)
+                        .await;
+                }
+            });
+            "MissingEpisodeSearch"
+        }
+        CommandKind::RefreshMonitoredDownloads => {
+            if !caller.has(Permission::QueueRead) {
+                return Err(CompatError::forbidden(Permission::QueueRead));
+            }
+            let state = state.clone();
+            tokio::spawn(async move {
+                let mut poller = crate::downloads::Poller::new();
+                let now = chrono::Utc::now().timestamp();
+                if let Err(error) = poller.poll(&state, now, 2).await {
+                    tracing::warn!(%error, "sonarr compat RefreshMonitoredDownloads: poll failed");
+                }
+            });
+            "RefreshMonitoredDownloads"
+        }
+        CommandKind::Unsupported(name) => {
+            tracing::warn!(
+                method = "POST",
+                path = "/sonarr/api/v3/command",
+                command = %name,
+                "unimplemented compat endpoint"
+            );
+            return Err(CompatError::not_implemented(
+                &Method::POST,
+                "/sonarr/api/v3/command",
+            ));
+        }
+    };
+    Ok((
+        StatusCode::CREATED,
+        Json(map::command(&CommandView {
+            id: 0,
+            name: name.to_owned(),
+            status: CommandStatus::Queued,
+            queued: db::now(),
+            started: None,
+            ended: None,
+        })),
+    ))
 }
 
 #[cfg(test)]

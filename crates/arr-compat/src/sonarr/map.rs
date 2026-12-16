@@ -1659,7 +1659,10 @@ impl CommandRequest {
     pub fn kind(self) -> CommandKind {
         match self.name.to_ascii_lowercase().as_str() {
             "missingepisodesearch" => CommandKind::MissingEpisodeSearch {
-                series_id: self.series_id.filter(|id| *id > 0),
+                // Preserve an explicitly supplied invalid id: the handler
+                // treats it as an unknown series instead of broadening it to
+                // a search across every monitored show.
+                series_id: self.series_id,
             },
             "refreshmonitoreddownloads" => CommandKind::RefreshMonitoredDownloads,
             _ => CommandKind::Unsupported(self.name),
@@ -2351,6 +2354,16 @@ mod tests {
             kind(r#"{"name": "missingepisodesearch"}"#),
             CommandKind::MissingEpisodeSearch { series_id: None }
         );
+        for id in [0, -1] {
+            assert_eq!(
+                kind(&format!(
+                    r#"{{"name":"MissingEpisodeSearch","seriesId":{id}}}"#
+                )),
+                CommandKind::MissingEpisodeSearch {
+                    series_id: Some(id)
+                }
+            );
+        }
         assert_eq!(
             kind(r#"{"name": "RefreshMonitoredDownloads"}"#),
             CommandKind::RefreshMonitoredDownloads

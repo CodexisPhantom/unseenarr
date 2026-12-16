@@ -769,6 +769,7 @@ const FIXTURE_SHAPES: &[(&str, &str, bool)] = &[
     ("languageprofile.json", "LanguageProfileResource", true),
     ("series.json", "SeriesResource", true),
     ("episode.json", "EpisodeResource", true),
+    ("command.json", "CommandResource", false),
     ("tag.json", "TagResource", true),
     ("health.json", "HealthResource", true),
     ("diskspace.json", "DiskSpaceResource", true),
@@ -913,6 +914,15 @@ fn sample_for(schema: &str) -> Value {
         ))
         .unwrap(),
         "TagResource" => serde_json::to_value(map::tag(1, "seerr")).unwrap(),
+        "CommandResource" => serde_json::to_value(command(&CommandView {
+            id: 0,
+            name: "MissingEpisodeSearch".to_owned(),
+            status: CommandStatus::Queued,
+            queued: "2026-11-25T10:00:00Z".to_owned(),
+            started: None,
+            ended: None,
+        }))
+        .unwrap(),
         "HealthResource" => serde_json::to_value(health(&HealthView {
             id: 1,
             source: Some("RootFolder".to_owned()),
@@ -1098,6 +1108,7 @@ fn compare_keys(recorded: &Value, ours: &Value, path: &str, problems: &mut Vec<S
 /// `201` (as Radarr's does) and a delete with no body answers `204`.
 const STATUS_DEVIATIONS: &[(&str, &str, u16)] = &[
     ("POST", "/sonarr/api/v3/series", 201),
+    ("POST", "/sonarr/api/v3/command", 201),
     ("POST", "/sonarr/api/v3/tag", 201),
     ("DELETE", "/sonarr/api/v3/series/{id}", 204),
 ];
@@ -1191,7 +1202,6 @@ fn every_implemented_endpoint_has_a_fixture_and_the_pinned_status() {
 #[test]
 fn every_unimplemented_docs14_row_exists_upstream_and_is_not_registered() {
     let document = pinned();
-    assert!(!UNIMPLEMENTED_ENDPOINTS.is_empty());
     for endpoint in UNIMPLEMENTED_ENDPOINTS {
         assert!(
             !COMPAT_ENDPOINTS
