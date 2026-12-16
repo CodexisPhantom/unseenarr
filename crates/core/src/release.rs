@@ -286,6 +286,8 @@ pub struct ParsedRelease {
     pub codec: Option<Codec>,
     /// Audio tags, without duplicates.
     pub audio: Vec<Audio>,
+    /// Audio channels such as `5.1`, from a tag like `DDP5.1`.
+    pub audio_channels: Option<String>,
     /// HDR tags, without duplicates.
     pub hdr: Vec<Hdr>,
     /// Release group.
@@ -372,6 +374,8 @@ static EAC3: LazyLock<Regex> =
 static AC3: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\b(?:ac-?3|dd)(?:\d[. ]\d)?\b"));
 static AAC: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\baac(?:\d[. ]\d)?\b"));
 static ATMOS: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\batmos\b"));
+static AUDIO_CHANNELS: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?:^|[^0-9])(?P<channels>[1-8]\.[0-2])(?:[^0-9]|$)"));
 static DOLBY_VISION: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?i)\b(?:dv|dovi|dolby[. ]?vision)\b"));
 static HDR10_PLUS: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\bhdr10(?:\+|p\b|plus\b)"));
@@ -534,6 +538,7 @@ pub fn parse(name: &str) -> ParsedRelease {
         modifier,
         codec: codec(tags),
         audio: audio(tags),
+        audio_channels: audio_channels(tags),
         hdr: hdr(tags),
         release_group,
         edition: EDITION.find(tags).map(|m| m.as_str().replace('.', " ")),
@@ -752,6 +757,12 @@ pub(crate) fn audio(tags: &str) -> Vec<Audio> {
         audio.push(Audio::Atmos);
     }
     audio
+}
+
+fn audio_channels(tags: &str) -> Option<String> {
+    AUDIO_CHANNELS
+        .captures(tags)
+        .map(|captures| captures["channels"].to_owned())
 }
 
 pub(crate) fn hdr(tags: &str) -> Vec<Hdr> {

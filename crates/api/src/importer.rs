@@ -11,9 +11,16 @@ use std::path::{Path, PathBuf};
 
 use better_auth::seaorm::sea_orm::DatabaseConnection;
 use db::entities::downloads;
+use unseenarr_core::backfill::file_languages;
+use unseenarr_core::custom_format::{
+    CustomFormat, MediaKind, Specification, release_info_from_parsed, release_language_ids,
+};
 use unseenarr_core::library::{is_extras_folder, is_movie_video};
-use unseenarr_core::naming::{FileFacts, MovieFacts, NamingConfig, QualityFacts};
+use unseenarr_core::naming::{
+    CustomFormatFacts, FileFacts, MediaFacts, MovieFacts, NamingConfig, QualityFacts,
+};
 use unseenarr_core::quality::Quality;
+use unseenarr_core::release::{self, Audio, Codec, Hdr, ParsedRelease};
 
 use crate::AppState;
 
@@ -897,6 +904,11 @@ pub(crate) async fn import_with(
             "movie {movie_id} has no profile {profile_id}"
         )));
     }
+    let target_facts = if context.naming.rename_movies {
+        target_facts(context.db, &movie, &download).await?
+    } else {
+        TargetFacts::default()
+    };
     let root = db::root_folders::find(context.db, movie.model.root_folder_id)
         .await
         .map_err(failed)?
@@ -956,11 +968,12 @@ pub(crate) async fn import_with(
                 .map(|name| name.to_string_lossy().to_string())
                 .filter(|name| is_movie_video(name) && !is_sample(name))
                 .map(|_| {
-                    target_name(
+                    target_name_with(
                         &context.naming,
                         &movie.model,
                         &download,
                         Path::new(&content),
+                        &target_facts,
                     )
                 });
             let candidate = known.iter().find(|file| {
@@ -1012,7 +1025,13 @@ pub(crate) async fn import_with(
             });
         }
     };
-    let name = target_name(&context.naming, &movie.model, &download, &source);
+    let name = target_name_with(
+        &context.naming,
+        &movie.model,
+        &download,
+        &source,
+        &target_facts,
+    );
     let relative = name.clone();
     let files = db::movies::files_of(context.db, movie_id)
         .await
@@ -1158,6 +1177,14 @@ pub(crate) async fn import_with(
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or(relative);
 
+    let mut languages = file_languages(&relative, &movie.model.folder_name);
+    if languages.is_empty() {
+        let source_name = source
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        languages = file_languages(&source_name, &download.release_title);
+    }
     let inserted = db::movies::adopt_files(
         context.db,
         movie_id,
@@ -1165,7 +1192,7 @@ pub(crate) async fn import_with(
             relative_path: relative.clone(),
             size: i64::try_from(size).unwrap_or(i64::MAX),
             quality_id: download.quality_id,
-            languages: Vec::new(),
+            languages,
         }],
     )
     .await
@@ -2225,36 +2252,178 @@ pub fn is_sample(file_name: &str) -> bool {
         .any(|word| word == "sample")
 }
 
+/// Facts that `target_name` reads from the database: the movie's collection
+/// title and the custom formats its release matches.
+#[derive(Debug, Default)]
+struct TargetFacts {
+    collection: Option<String>,
+    custom_formats: Vec<CustomFormatFacts>,
+}
+
+async fn target_facts(
+    db: &DatabaseConnection,
+    movie: &db::movies::Movie,
+    download: &downloads::Model,
+) -> Result<TargetFacts, ImportError> {
+    let collection = match movie.model.collection_id {
+        Some(id) => db::collections::find(db, id)
+            .await
+            .map_err(failed)?
+            .map(|collection| collection.title),
+        None => None,
+    };
+    let formats = db::custom_formats::list(db).await.map_err(failed)?;
+    let parsed = release::parse(&download.release_title);
+    let language_ids =
+        release_language_ids(&parsed.languages, movie.model.original_language.as_deref());
+    let info = release_info_from_parsed(
+        &download.release_title,
+        &parsed,
+        &language_ids,
+        download.size,
+        &[],
+        Some(movie.model.year),
+    );
+    let mut custom_formats = Vec::new();
+    for row in formats {
+        let specifications: Vec<Specification> = match serde_json::from_value(row.specifications) {
+            Ok(specifications) => specifications,
+            Err(error) => {
+                tracing::warn!(
+                    custom_format_id = row.id,
+                    %error,
+                    "skipping custom format with unreadable specifications"
+                );
+                continue;
+            }
+        };
+        let format = CustomFormat {
+            include_custom_format_when_renaming: row.include_when_renaming,
+            name: row.name.clone(),
+            kind: MediaKind::parse(&row.media_kind).unwrap_or_default(),
+            specifications,
+        };
+        if format.matches(&info) {
+            custom_formats.push(CustomFormatFacts {
+                name: row.name,
+                include_when_renaming: row.include_when_renaming,
+            });
+        }
+    }
+    Ok(TargetFacts {
+        collection,
+        custom_formats,
+    })
+}
+
+/// The `{MediaInfo ...}` facts parsed from the release title. Files are not
+/// probed (docs/09-filesystem.md, "Naming templates").
+fn media_facts(parsed: &ParsedRelease) -> Option<MediaFacts> {
+    let video_codec = parsed
+        .codec
+        .map(|codec| match codec {
+            Codec::X264 => "x264",
+            Codec::X265 => "x265",
+            Codec::Av1 => "AV1",
+            Codec::Xvid => "XviD",
+        })
+        .unwrap_or_default()
+        .to_owned();
+    let audio_codec = parsed
+        .audio
+        .iter()
+        .find(|audio| !matches!(audio, Audio::Atmos))
+        .or_else(|| parsed.audio.first())
+        .map(|audio| match audio {
+            Audio::Aac => "AAC",
+            Audio::Ac3 => "AC3",
+            Audio::Eac3 => "EAC3",
+            Audio::Dts => "DTS",
+            Audio::DtsHdMa => "DTS-HD MA",
+            Audio::TrueHd => "TrueHD",
+            Audio::Atmos => "Atmos",
+        })
+        .unwrap_or_default()
+        .to_owned();
+    let audio_channels = parsed.audio_channels.clone().unwrap_or_default();
+    let video_dynamic_range_type = parsed
+        .hdr
+        .iter()
+        .map(|hdr| match hdr {
+            Hdr::Hdr10 => "HDR10",
+            Hdr::Hdr10Plus => "HDR10+",
+            Hdr::DolbyVision => "DV",
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let three_d = parsed.three_d;
+    if video_codec.is_empty()
+        && audio_codec.is_empty()
+        && audio_channels.is_empty()
+        && video_dynamic_range_type.is_empty()
+        && !three_d
+    {
+        return None;
+    }
+    Some(MediaFacts {
+        video_codec,
+        audio_codec,
+        audio_channels,
+        video_dynamic_range_type,
+        three_d,
+    })
+}
+
 /// The target file name for an imported movie file, with the source
 /// extension. With `rename_movies` off (the default) the file keeps its
 /// cleaned original name. With it on the name comes from the movie file
-/// template.
+/// template, with the release, collection and custom format facts that the
+/// caller loaded. [`target_name`] reads the release facts only.
 pub fn target_name(
     naming: &NamingConfig,
     movie: &db::entities::movies::Model,
     download: &downloads::Model,
     source: &Path,
 ) -> String {
+    target_name_with(naming, movie, download, source, &TargetFacts::default())
+}
+
+fn target_name_with(
+    naming: &NamingConfig,
+    movie: &db::entities::movies::Model,
+    download: &downloads::Model,
+    source: &Path,
+    extra: &TargetFacts,
+) -> String {
     let facts = MovieFacts {
         title: movie.title.clone(),
         original_title: movie.original_title.clone(),
         year: movie.year,
-        collection: None,
+        collection: extra.collection.clone(),
         imdb_id: movie.imdb_id.clone(),
         tmdb_id: movie.tmdb_id,
     };
     let stem = source
         .file_stem()
         .map(|stem| stem.to_string_lossy().to_string());
+    let release_name = if download.release_title.trim().is_empty() {
+        stem.as_deref().unwrap_or_default()
+    } else {
+        download.release_title.as_str()
+    };
+    let parsed = release::parse(release_name);
     let rendered = if naming.rename_movies {
         let file = FileFacts {
             quality: Quality::from_id(download.quality_id).map(|quality| QualityFacts {
                 title: quality.name().to_owned(),
-                version: 1,
+                version: parsed.version,
             }),
+            media: media_facts(&parsed),
+            release_group: parsed.release_group.clone(),
+            edition: parsed.edition.clone(),
             scene_name: Some(download.release_title.clone()),
             original_file_name: stem,
-            ..Default::default()
+            custom_formats: extra.custom_formats.clone(),
         };
         naming.movie_file(&facts, &file).trim().to_owned()
     } else {
@@ -2471,8 +2640,8 @@ mod tests {
     use super::*;
     use std::fs;
 
-    use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
-    use db::entities::{download_clients, quality_profiles, root_folders};
+    use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
+    use db::entities::{collections, download_clients, movies, quality_profiles, root_folders};
     use db::movies::{Metadata, NewMovie};
     use db::testing::temp_db;
 
@@ -3228,6 +3397,95 @@ mod tests {
         let dir = library.path().join("The Matrix (1999)");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
         assert!(files.iter().all(|file| file.movie_profile_id.is_some()));
+    }
+
+    #[tokio::test]
+    async fn imported_file_name_and_languages_use_the_release_facts() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let profile = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[profile]).await;
+        let collection = collections::ActiveModel {
+            tmdb_id: Set(2344),
+            title: Set("The Matrix Collection".into()),
+            sort_title: Set("matrix collection".into()),
+            monitored: Set(false),
+            minimum_availability: Set("released".into()),
+            added_at: Set(db::now()),
+            updated_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let stored = movies::Entity::find_by_id(movie_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut stored: movies::ActiveModel = stored.into();
+        stored.collection_id = Set(Some(collection.id));
+        stored.update(&db).await.unwrap();
+        let format = |name: &str, include: bool| db::custom_formats::Values {
+            name: name.to_owned(),
+            media_kind: db::custom_formats::MOVIE.to_owned(),
+            include_when_renaming: include,
+            specifications: serde_json::json!([
+                {
+                    "name": "x264",
+                    "implementation": "ReleaseTitleSpecification",
+                    "negate": false,
+                    "required": true,
+                    "fields": [{ "name": "value", "value": "x264" }]
+                }
+            ]),
+            trash_id: None,
+            trash_synced: false,
+        };
+        db::custom_formats::create(&db, format("x264 Match", true))
+            .await
+            .unwrap();
+        db::custom_formats::create(&db, format("Hidden", false))
+            .await
+            .unwrap();
+        let release_title =
+            "The.Matrix.1999.FRENCH.Directors.Cut.1080p.BluRay.x264.DTS.5.1.HDR10.3D.PROPER-GROUP";
+        let source = downloads.path().join(format!("{release_title}.mkv"));
+        fs::write(&source, b"movie").unwrap();
+        let download = db::downloads::create(
+            &db,
+            db::downloads::NewDownload {
+                movie_id,
+                movie_profile_id: Some(profiles[0]),
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "facts".into(),
+                release_title: release_title.to_owned(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 10_000_000_000,
+                state: "completed".into(),
+            },
+        )
+        .await
+        .unwrap();
+        db::downloads::set_content_path(&db, download.id, &source.to_string_lossy())
+            .await
+            .unwrap();
+        let mut context = context(&db).await;
+        context.naming.movie_file = "{Movie Collection} {Edition Tags} {Release Group} {MediaInfo Simple} {MediaInfo AudioChannels} {MediaInfo VideoDynamicRangeType} {MediaInfo 3D} {Custom Formats} {Quality Full}".into();
+
+        let placed = import_with(&context, download.id).await.unwrap();
+
+        let target = placed.target.unwrap();
+        assert_eq!(
+            target.file_name().unwrap().to_string_lossy(),
+            "The Matrix Collection Directors Cut GROUP x264 DTS 5.1 HDR10 3D x264 Match Bluray-1080p Proper.mkv"
+        );
+        let files = db::movies::files_of(&db, movie_id).await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].languages, Some(serde_json::json!(["fr"])));
     }
 
     #[tokio::test]
