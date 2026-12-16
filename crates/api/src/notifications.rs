@@ -1073,6 +1073,8 @@ fn episode_file_view(
         languages,
         release_type: ReleaseType::Unknown,
         media_info,
+        custom_formats: Vec::new(),
+        custom_format_score: 0,
         quality_cutoff_not_met: false,
         added_at: file.added_at.clone(),
     }

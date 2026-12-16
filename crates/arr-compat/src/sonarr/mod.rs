@@ -123,6 +123,12 @@ pub const COMPAT_ENDPOINTS: &[CompatEndpoint] = &[
         status: 200,
     },
     CompatEndpoint {
+        method: "GET",
+        path: "/sonarr/api/v3/episode/{id}",
+        fixture: "episode.json",
+        status: 200,
+    },
+    CompatEndpoint {
         method: "PUT",
         path: "/sonarr/api/v3/episode/monitor",
         fixture: "",

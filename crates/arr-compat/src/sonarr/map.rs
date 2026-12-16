@@ -642,7 +642,9 @@ pub fn series_resource(show: &SeriesView) -> SeriesResource {
         tags: show.tags.clone(),
         added: Timestamp::parse(&show.added_at),
         statistics: series_statistics(&show.seasons),
-        language_profile_id: 1,
+        // `GET /languageprofile` is an empty stub, so no language profile id
+        // exists to report.
+        language_profile_id: 0,
         ..SeriesResource::default()
     }
 }
@@ -909,6 +911,10 @@ pub struct EpisodeFileView {
     pub release_type: ReleaseType,
     /// `None` while the file is not probed.
     pub media_info: Option<MediaInfoResource>,
+    /// The show custom formats matched by the file, under the show's primary
+    /// profile.
+    pub custom_formats: Vec<CustomFormatResource>,
+    pub custom_format_score: i32,
     pub quality_cutoff_not_met: bool,
     pub added_at: String,
 }
@@ -953,6 +959,8 @@ pub fn episode_file_resource(show_path: &str, file: &EpisodeFileView) -> Episode
         release_group: file.release_group.clone().unwrap_or_default(),
         languages: file.languages.iter().map(|code| language(code)).collect(),
         quality: quality_model(file.quality_id),
+        custom_formats: file.custom_formats.clone(),
+        custom_format_score: file.custom_format_score,
         release_type: file.release_type,
         media_info: file.media_info.clone().unwrap_or_default(),
         quality_cutoff_not_met: file.quality_cutoff_not_met,
@@ -1023,6 +1031,91 @@ impl EpisodeMonitorRequest {
 
 // --------------------------------------------------------- quality profiles
 
+/// A custom format as `custom_formats` stores it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomFormatView {
+    pub id: i32,
+    pub name: String,
+    pub include_custom_format_when_renaming: bool,
+    /// JSON array of Radarr-shaped specifications.
+    pub specifications: serde_json::Value,
+}
+
+/// The custom format as Sonarr serves it. A specification that does not parse
+/// keeps its raw name and implementation; a legacy `fields` object map becomes
+/// the `[{name, value}]` array.
+pub fn custom_format(view: &CustomFormatView) -> CustomFormatResource {
+    let specifications = view
+        .specifications
+        .as_array()
+        .map(|specs| {
+            specs
+                .iter()
+                .cloned()
+                .map(|mut spec| {
+                    if let Some(fields) = spec.get_mut("fields")
+                        && let Some(map) = fields.as_object()
+                    {
+                        *fields = map
+                            .iter()
+                            .map(
+                                |(name, value)| serde_json::json!({ "name": name, "value": value }),
+                            )
+                            .collect();
+                    }
+                    let text = |key: &str| {
+                        spec.get(key)
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned()
+                    };
+                    let flag = |key: &str| {
+                        spec.get(key)
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or_default()
+                    };
+                    let (name, implementation) = (text("name"), text("implementation"));
+                    let (negate, required) = (flag("negate"), flag("required"));
+                    let fields: Vec<Field> = spec
+                        .get("fields")
+                        .and_then(serde_json::Value::as_array)
+                        .map(|entries| {
+                            entries
+                                .iter()
+                                .map(|entry| Field {
+                                    name: entry
+                                        .get("name")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                    value: entry.get("value").cloned(),
+                                    ..Default::default()
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    serde_json::from_value(spec).unwrap_or_else(|_| {
+                        CustomFormatSpecificationSchema {
+                            name,
+                            implementation,
+                            negate,
+                            required,
+                            fields,
+                            ..Default::default()
+                        }
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    CustomFormatResource {
+        id: view.id,
+        name: view.name.clone(),
+        include_custom_format_when_renaming: Some(view.include_custom_format_when_renaming),
+        specifications,
+    }
+}
+
 /// A quality profile as `quality_profiles` stores it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileView {
@@ -1036,6 +1129,16 @@ pub struct ProfileView {
     pub min_format_score: i32,
     pub cutoff_format_score: i32,
     pub min_upgrade_format_score: i32,
+    /// Every show custom format with its score for this profile.
+    pub format_scores: Vec<ProfileFormatScoreView>,
+}
+
+/// A custom format and the score a profile assigns to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileFormatScoreView {
+    pub custom_format_id: i32,
+    pub name: String,
+    pub score: i32,
 }
 
 fn quality_item(unseenarr_quality_id: i32, allowed: bool) -> QualityProfileQualityItemResource {
@@ -1046,9 +1149,9 @@ fn quality_item(unseenarr_quality_id: i32, allowed: bool) -> QualityProfileQuali
     }
 }
 
-/// A profile as Sonarr's `QualityProfileResource`. Custom formats are not in
-/// the compat API before M11, so `formatItems` is empty. Quality ids (and a
-/// non-group `cutoff`) are translated to Sonarr's numbering.
+/// A profile as Sonarr's `QualityProfileResource`. `formatItems` lists every
+/// show custom format with the score this profile assigns to it. Quality ids
+/// (and a non-group `cutoff`) are translated to Sonarr's numbering.
 pub fn quality_profile(view: &ProfileView) -> QualityProfileResource {
     let cutoff = if view.cutoff_quality_id >= profile::GROUP_ID_MIN {
         view.cutoff_quality_id
@@ -1089,7 +1192,16 @@ pub fn quality_profile(view: &ProfileView) -> QualityProfileResource {
         min_format_score: view.min_format_score,
         cutoff_format_score: view.cutoff_format_score,
         min_upgrade_format_score: view.min_upgrade_format_score,
-        format_items: Vec::new(),
+        format_items: view
+            .format_scores
+            .iter()
+            .map(|entry| ProfileFormatItemResource {
+                id: 0,
+                format: entry.custom_format_id,
+                name: entry.name.clone(),
+                score: entry.score,
+            })
+            .collect(),
     }
 }
 
@@ -1795,7 +1907,7 @@ mod tests {
         );
         assert_eq!(resource.original_language.id, 1);
         assert_eq!(resource.language.id, 1);
-        assert_eq!(resource.language_profile_id, 1);
+        assert_eq!(resource.language_profile_id, 0);
 
         // Specials (season 0) are excluded from episode counts, included in size_on_disk.
         assert_eq!(resource.statistics.season_count, 2);
@@ -1855,6 +1967,8 @@ mod tests {
                 languages: vec!["en".to_owned(), "fr".to_owned()],
                 release_type: ReleaseType::SingleEpisode,
                 media_info: None,
+                custom_formats: Vec::new(),
+                custom_format_score: 0,
                 quality_cutoff_not_met: false,
                 added_at: "2026-11-17T08:00:00Z".to_owned(),
             }),
@@ -2147,8 +2261,16 @@ mod tests {
             min_format_score: 0,
             cutoff_format_score: 10,
             min_upgrade_format_score: 1,
+            format_scores: vec![ProfileFormatScoreView {
+                custom_format_id: 2,
+                name: "x265".to_owned(),
+                score: 50,
+            }],
         });
         assert_eq!(profile.cutoff, 20);
+        assert_eq!(profile.format_items.len(), 1);
+        assert_eq!(profile.format_items[0].format, 2);
+        assert_eq!(profile.format_items[0].score, 50);
         assert_eq!(profile.items[0].quality.as_ref().unwrap().id, 13);
         assert_eq!(profile.items[1].id, 1000);
         assert!(profile.items[1].quality.is_none());
@@ -2166,8 +2288,41 @@ mod tests {
             min_format_score: 0,
             cutoff_format_score: 0,
             min_upgrade_format_score: 1,
+            format_scores: Vec::new(),
         });
         assert_eq!(group_cutoff.cutoff, 1000);
+    }
+
+    #[test]
+    fn custom_format_maps_fields_and_legacy_field_maps() {
+        let mapped = custom_format(&CustomFormatView {
+            id: 4,
+            name: "x265".to_owned(),
+            include_custom_format_when_renaming: false,
+            specifications: serde_json::json!([
+                {
+                    "name": "x265",
+                    "implementation": "ReleaseTitleSpecification",
+                    "negate": false,
+                    "required": true,
+                    "fields": [{ "name": "value", "value": "x265" }]
+                },
+                { "name": 5, "fields": { "value": 7 } }
+            ]),
+        });
+        assert_eq!(mapped.id, 4);
+        assert_eq!(mapped.name, "x265");
+        assert_eq!(mapped.include_custom_format_when_renaming, Some(false));
+        assert_eq!(
+            mapped.specifications[0].implementation,
+            "ReleaseTitleSpecification"
+        );
+        assert_eq!(mapped.specifications[0].fields[0].name, "value");
+        assert_eq!(
+            mapped.specifications[0].fields[0].value,
+            Some(serde_json::json!("x265"))
+        );
+        assert_eq!(mapped.specifications[1].fields[0].name, "value");
     }
 
     #[test]

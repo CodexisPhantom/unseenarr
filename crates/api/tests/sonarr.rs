@@ -19,7 +19,7 @@ use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, PaginatorTrait, Set};
 use db::entities::{
     episode_file_episodes, episode_files, episodes, media_requests, role_permissions, roles,
-    seasons, shows, user_role_libraries, user_roles,
+    seasons, show_profiles, shows, user_role_libraries, user_roles,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -425,6 +425,11 @@ fn sonarr_routes_declare_expected_permissions() {
                 permission: Some(Permission::LibraryRead),
             },
             CompatRouteEntry {
+                method: Method::GET,
+                path: "/sonarr/api/v3/episode/{id}".to_owned(),
+                permission: Some(Permission::LibraryRead),
+            },
+            CompatRouteEntry {
                 method: Method::PUT,
                 path: "/sonarr/api/v3/episode/monitor".to_owned(),
                 permission: Some(Permission::LibraryEdit),
@@ -729,6 +734,7 @@ async fn every_implemented_route_enforces_its_permission() {
             "/sonarr/api/v3/episode?seriesId=1",
             "library:read",
         ),
+        (Method::GET, "/sonarr/api/v3/episode/1", "library:read"),
         (
             Method::PUT,
             "/sonarr/api/v3/episode/monitor",
@@ -814,6 +820,25 @@ async fn quality_profiles_translate_tv_quality_ids_and_match_case_insensitively(
     let app = App::new().await;
     let key = app.create_key(&app.owner, &["profiles:read"]).await;
 
+    let format = db::custom_formats::create(
+        &app.state.db,
+        db::custom_formats::Values {
+            name: "x265".to_owned(),
+            media_kind: "show".to_owned(),
+            include_when_renaming: false,
+            specifications: json!([{
+                "name": "x265",
+                "implementation": "ReleaseTitleSpecification",
+                "negate": false,
+                "required": true,
+                "fields": [{ "name": "value", "value": "x265" }]
+            }]),
+            trash_id: None,
+            trash_synced: false,
+        },
+    )
+    .await
+    .unwrap();
     // Create a profile using qualities whose Sonarr ids differ from Unseenarr's.
     let custom = db::profiles::create(
         &app.state.db,
@@ -831,7 +856,10 @@ async fn quality_profiles_translate_tv_quality_ids_and_match_case_insensitively(
             cutoff_format_score: 0,
             min_upgrade_format_score: 1,
             protocol_preference: None,
-            format_scores: Vec::new(),
+            format_scores: vec![db::profiles::FormatScore {
+                custom_format_id: format.id,
+                score: 50,
+            }],
         },
     )
     .await
@@ -854,6 +882,10 @@ async fn quality_profiles_translate_tv_quality_ids_and_match_case_insensitively(
         .expect("custom profile present");
     assert_eq!(found.name, "Remux TV");
     assert_eq!(found.cutoff, 20);
+    assert_eq!(found.format_items.len(), 1);
+    assert_eq!(found.format_items[0].format, format.id);
+    assert_eq!(found.format_items[0].name, "x265");
+    assert_eq!(found.format_items[0].score, 50);
     assert_eq!(found.items.len(), 2);
     assert_eq!(found.items[0].quality.as_ref().unwrap().id, 13);
     assert_eq!(found.items[1].quality.as_ref().unwrap().id, 20);
@@ -870,6 +902,7 @@ async fn root_folders_report_accessibility_space_and_unmapped_subfolders() {
 
     let tv_dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(tv_dir.path().join("The Expanse")).unwrap();
+    std::fs::create_dir(tv_dir.path().join("Stray Show")).unwrap();
     let missing_path = tv_dir.path().join("does-not-exist");
 
     let live_folder =
@@ -880,6 +913,24 @@ async fn root_folders_report_accessibility_space_and_unmapped_subfolders() {
         db::root_folders::create(&app.state.db, missing_path.to_string_lossy().into_owned())
             .await
             .unwrap();
+    shows::ActiveModel {
+        tvdb_id: Set(Some(9001)),
+        metadata_provider: Set("tvdb".into()),
+        title: Set("The Expanse".into()),
+        sort_title: Set("expanse".into()),
+        year: Set(2015),
+        status: Set("ended".into()),
+        series_type: Set("standard".into()),
+        folder_name: Set("The Expanse".into()),
+        root_folder_id: Set(live_folder.id),
+        monitored: Set(true),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
 
     let reply = app
         .send(
@@ -898,7 +949,7 @@ async fn root_folders_report_accessibility_space_and_unmapped_subfolders() {
     assert!(live.free_space.is_some());
     assert!(live.total_space.is_some());
     assert_eq!(live.unmapped_folders.len(), 1);
-    assert_eq!(live.unmapped_folders[0].name, "The Expanse");
+    assert_eq!(live.unmapped_folders[0].name, "Stray Show");
 
     let missing = folders.iter().find(|f| f.id == missing_folder.id).unwrap();
     assert!(!missing.accessible);
@@ -1416,7 +1467,7 @@ async fn add_episode(app: &App, show_id: i32, season: i32, number: i32, air_utc:
     .id
 }
 
-async fn add_episode_file(app: &App, show_id: i32, size: i64, group: &str, episode_id: i32) {
+async fn add_episode_file(app: &App, show_id: i32, size: i64, group: &str, episode_id: i32) -> i32 {
     let file = episode_files::ActiveModel {
         show_id: Set(show_id),
         relative_path: Set("Season 01/Episode 01.mkv".into()),
@@ -1436,6 +1487,7 @@ async fn add_episode_file(app: &App, show_id: i32, size: i64, group: &str, episo
     .insert(&app.state.db)
     .await
     .unwrap();
+    file.id
 }
 
 #[tokio::test]
@@ -1712,9 +1764,10 @@ async fn episode_list_filters_by_season_and_validates_series_id() {
     for season in 0..=2 {
         add_season(&app, show_id, season).await;
     }
-    add_episode(&app, show_id, 0, 1, "2008-01-20T02:00:00Z").await;
-    add_episode(&app, show_id, 1, 1, "2008-01-27T02:00:00Z").await;
-    add_episode(&app, show_id, 2, 1, "2009-03-08T02:00:00Z").await;
+    let special = add_episode(&app, show_id, 0, 1, "2008-01-20T02:00:00Z").await;
+    let first = add_episode(&app, show_id, 1, 1, "2008-01-27T02:00:00Z").await;
+    let second = add_episode(&app, show_id, 2, 1, "2009-03-08T02:00:00Z").await;
+    let file_id = add_episode_file(&app, show_id, 1_000, "GROUP", first).await;
 
     let reply = app
         .send(
@@ -1731,6 +1784,76 @@ async fn episode_list_filters_by_season_and_validates_series_id() {
     let episodes: Vec<EpisodeResource> = serde_json::from_value(reply.body).unwrap();
     assert_eq!(episodes.len(), 1);
     assert_eq!(episodes[0].season_number, 1);
+
+    let by_ids = app
+        .send(
+            req(
+                Method::GET,
+                &format!("/sonarr/api/v3/episode?seriesId={show_id}&episodeIds={special},{second}"),
+            )
+            .header("X-Api-Key", &key)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(by_ids.status, StatusCode::OK, "{}", by_ids.body);
+    let episodes: Vec<EpisodeResource> = serde_json::from_value(by_ids.body).unwrap();
+    assert_eq!(
+        episodes
+            .iter()
+            .map(|episode| episode.id)
+            .collect::<Vec<_>>(),
+        [special, second]
+    );
+
+    let by_file = app
+        .send(
+            req(
+                Method::GET,
+                &format!("/sonarr/api/v3/episode?seriesId={show_id}&episodeFileId={file_id}"),
+            )
+            .header("X-Api-Key", &key)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(by_file.status, StatusCode::OK, "{}", by_file.body);
+    let episodes: Vec<EpisodeResource> = serde_json::from_value(by_file.body).unwrap();
+    assert_eq!(episodes.len(), 1);
+    assert_eq!(episodes[0].id, first);
+
+    let no_file = app
+        .send(
+            req(
+                Method::GET,
+                &format!("/sonarr/api/v3/episode?seriesId={show_id}&episodeFileId=999999"),
+            )
+            .header("X-Api-Key", &key)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(no_file.status, StatusCode::OK, "{}", no_file.body);
+    assert_eq!(no_file.body, json!([]));
+
+    for (param, name) in [
+        ("episodeIds=abc", "episodeIds"),
+        ("episodeFileId=abc", "episodeFileId"),
+    ] {
+        let bad = app
+            .send(
+                req(
+                    Method::GET,
+                    &format!("/sonarr/api/v3/episode?seriesId={show_id}&{param}"),
+                )
+                .header("X-Api-Key", &key)
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await;
+        assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{param}");
+        assert_eq!(bad.body[0]["propertyName"], name, "{param}");
+    }
 
     for uri in [
         "/sonarr/api/v3/episode",
@@ -1771,6 +1894,229 @@ async fn episode_list_filters_by_season_and_validates_series_id() {
         )
         .await;
     assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn episode_get_returns_one_episode_with_its_file() {
+    let app = App::new().await;
+    let key = app.create_key(&app.owner, &["library:read"]).await;
+
+    let tv_dir = tempfile::tempdir().unwrap();
+    let root =
+        db::root_folders::create(&app.state.db, tv_dir.path().to_string_lossy().into_owned())
+            .await
+            .unwrap();
+    let show_id = add_show(&app, root.id, 81189, "Breaking Bad").await;
+    add_season(&app, show_id, 1).await;
+    let episode_id = add_episode(&app, show_id, 1, 1, "2008-01-20T02:00:00Z").await;
+    let file_id = add_episode_file(&app, show_id, 1_000, "GROUP", episode_id).await;
+
+    let reply = app
+        .send(
+            req(Method::GET, &format!("/sonarr/api/v3/episode/{episode_id}"))
+                .header("X-Api-Key", &key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let episode: EpisodeResource = serde_json::from_value(reply.body).unwrap();
+    assert_eq!(episode.id, episode_id);
+    assert_eq!(episode.series_id, show_id);
+    assert_eq!(episode.episode_file_id, file_id);
+    assert!(episode.has_file);
+    let file = episode.episode_file.expect("episode file embedded");
+    assert_eq!(file.id, file_id);
+    assert_eq!(file.release_type, ReleaseType::SingleEpisode);
+    assert!(episode.series.is_none());
+
+    for (path, expected) in [
+        ("/sonarr/api/v3/episode/999999", StatusCode::NOT_FOUND),
+        ("/sonarr/api/v3/episode/0", StatusCode::NOT_FOUND),
+    ] {
+        let reply = app
+            .send(
+                req(Method::GET, path)
+                    .header("X-Api-Key", &key)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(reply.status, expected, "{path}");
+    }
+
+    let invalid = app
+        .send(
+            req(Method::GET, "/sonarr/api/v3/episode/abc")
+                .header("X-Api-Key", &key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(invalid.status, StatusCode::BAD_REQUEST, "{}", invalid.body);
+    assert_eq!(invalid.body[0]["propertyName"], "id");
+}
+
+#[tokio::test]
+async fn episode_files_report_custom_formats_cutoff_and_release_type() {
+    let app = App::new().await;
+    let key = app.create_key(&app.owner, &["library:read"]).await;
+
+    let tv_dir = tempfile::tempdir().unwrap();
+    let root =
+        db::root_folders::create(&app.state.db, tv_dir.path().to_string_lossy().into_owned())
+            .await
+            .unwrap();
+    let show_id = add_show(&app, root.id, 81189, "Breaking Bad").await;
+    let format = db::custom_formats::create(
+        &app.state.db,
+        db::custom_formats::Values {
+            name: "x265".to_owned(),
+            media_kind: "show".to_owned(),
+            include_when_renaming: false,
+            specifications: json!([{
+                "name": "x265",
+                "implementation": "ReleaseTitleSpecification",
+                "negate": false,
+                "required": true,
+                "fields": [{ "name": "value", "value": "x265" }]
+            }]),
+            trash_id: None,
+            trash_synced: false,
+        },
+    )
+    .await
+    .unwrap();
+    let profile = db::profiles::create(
+        &app.state.db,
+        db::profiles::Values {
+            name: "TV Custom".to_owned(),
+            media_kind: "show".to_owned(),
+            upgrade_allowed: true,
+            cutoff_quality_id: CoreQuality::WebDl1080p.id(),
+            items: json!([
+                { "type": "quality", "qualityId": CoreQuality::Sdtv.id(), "allowed": true },
+                { "type": "quality", "qualityId": CoreQuality::WebDl1080p.id(), "allowed": true },
+                { "type": "quality", "qualityId": CoreQuality::Bluray1080p.id(), "allowed": true }
+            ]),
+            language: "any".to_owned(),
+            min_format_score: 0,
+            cutoff_format_score: 10,
+            min_upgrade_format_score: 1,
+            protocol_preference: None,
+            format_scores: vec![db::profiles::FormatScore {
+                custom_format_id: format.id,
+                score: 50,
+            }],
+        },
+    )
+    .await
+    .unwrap();
+    show_profiles::ActiveModel {
+        show_id: Set(show_id),
+        quality_profile_id: Set(profile.id),
+        is_primary: Set(true),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    add_season(&app, show_id, 1).await;
+    let matched = add_episode(&app, show_id, 1, 1, "2008-01-20T02:00:00Z").await;
+    let unmatched = add_episode(&app, show_id, 1, 2, "2008-01-27T02:00:00Z").await;
+    let multi = add_episode(&app, show_id, 1, 3, "2008-02-03T02:00:00Z").await;
+    let matched_file = episode_files::ActiveModel {
+        show_id: Set(show_id),
+        relative_path: Set("Season 01/Episode 01.mkv".into()),
+        size: Set(2_000),
+        quality_id: Set(CoreQuality::WebDl1080p.id()),
+        scene_name: Set(Some("Show.S01E01E03.1080p.WEB-DL.x265-GROUP".into())),
+        release_group: Set(Some("GROUP".into())),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    for episode in [matched, multi] {
+        episode_file_episodes::ActiveModel {
+            episode_file_id: Set(matched_file.id),
+            episode_id: Set(episode),
+        }
+        .insert(&app.state.db)
+        .await
+        .unwrap();
+    }
+    let unmatched_file = episode_files::ActiveModel {
+        show_id: Set(show_id),
+        relative_path: Set("Season 01/Episode 02.mkv".into()),
+        size: Set(2_000),
+        quality_id: Set(CoreQuality::WebDl1080p.id()),
+        scene_name: Set(Some("Show.S01E02.1080p.WEB-DL-GROUP".into())),
+        release_group: Set(Some("GROUP".into())),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    episode_file_episodes::ActiveModel {
+        episode_file_id: Set(unmatched_file.id),
+        episode_id: Set(unmatched),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    let reply = app
+        .send(
+            req(
+                Method::GET,
+                &format!("/sonarr/api/v3/episode?seriesId={show_id}&includeEpisodeFile=true"),
+            )
+            .header("X-Api-Key", &key)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let episodes: Vec<EpisodeResource> = serde_json::from_value(reply.body).unwrap();
+    let first = episodes
+        .iter()
+        .find(|episode| episode.id == matched)
+        .unwrap();
+    let first_file = first.episode_file.as_ref().expect("matched file");
+    assert_eq!(first_file.release_type, ReleaseType::MultiEpisode);
+    assert_eq!(first_file.custom_format_score, 50);
+    assert_eq!(first_file.custom_formats.len(), 1);
+    assert_eq!(first_file.custom_formats[0].name, "x265");
+    assert!(!first_file.quality_cutoff_not_met);
+
+    let second = episodes
+        .iter()
+        .find(|episode| episode.id == unmatched)
+        .unwrap();
+    let second_file = second.episode_file.as_ref().expect("unmatched file");
+    assert_eq!(second_file.release_type, ReleaseType::SingleEpisode);
+    assert_eq!(second_file.custom_format_score, 0);
+    assert!(second_file.custom_formats.is_empty());
+    assert!(second_file.quality_cutoff_not_met);
+
+    // The single-episode endpoint carries the same file data.
+    let single = app
+        .send(
+            req(Method::GET, &format!("/sonarr/api/v3/episode/{matched}"))
+                .header("X-Api-Key", &key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(single.status, StatusCode::OK, "{}", single.body);
+    let episode: EpisodeResource = serde_json::from_value(single.body).unwrap();
+    let file = episode.episode_file.expect("file embedded");
+    assert_eq!(file.release_type, ReleaseType::MultiEpisode);
+    assert_eq!(file.custom_format_score, 50);
 }
 
 #[tokio::test]
@@ -1916,6 +2262,37 @@ async fn episode_endpoints_honour_library_scope() {
         )
         .await;
     assert_eq!(visible.status, StatusCode::OK, "{}", visible.body);
+
+    let visible_one = app
+        .send(
+            req(
+                Method::GET,
+                &format!("/sonarr/api/v3/episode/{allowed_episode}"),
+            )
+            .header("X-Api-Key", &key)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(visible_one.status, StatusCode::OK, "{}", visible_one.body);
+
+    let hidden_one = app
+        .send(
+            req(
+                Method::GET,
+                &format!("/sonarr/api/v3/episode/{other_episode}"),
+            )
+            .header("X-Api-Key", &key)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        hidden_one.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        hidden_one.body
+    );
 
     let hidden = app
         .send(
@@ -2252,6 +2629,7 @@ async fn post_series_adds_show_from_tvdb_and_rejects_duplicate_and_bad_input() {
     // show's primary profile.
     assert_eq!(show.quality_profile_id, profile);
     assert!(show.tags.is_empty());
+    assert_eq!(show.language_profile_id, 0);
     // The series type and season folder from the request are stored.
     assert_eq!(
         show.series_type,
@@ -2399,6 +2777,43 @@ fn seerr_series_add_body(lib: &SeriesWriteLib) -> Value {
         "seriesType": "standard",
         "addOptions": { "ignoreEpisodesWithFiles": true, "searchForMissingEpisodes": false },
     })
+}
+
+#[tokio::test]
+async fn series_profile_and_tags_round_trip_through_get_series() {
+    let (lib, _server) = series_write_lib(&["library:add", "library:read"]).await;
+    let tag = db::tags::create(&lib.app.state.db, "anime".to_owned())
+        .await
+        .unwrap();
+    let mut body = seerr_series_add_body(&lib);
+    body["tags"] = json!([tag.id]);
+
+    let created = lib
+        .app
+        .send(json_req(
+            Method::POST,
+            "/sonarr/api/v3/series",
+            &lib.key,
+            body,
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.body["id"].as_i64().unwrap();
+
+    let fetched = lib
+        .app
+        .send(
+            req(Method::GET, &format!("/sonarr/api/v3/series/{id}"))
+                .header("X-Api-Key", &lib.key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(fetched.status, StatusCode::OK, "{}", fetched.body);
+    let show: SeriesResource = serde_json::from_value(fetched.body).unwrap();
+    assert_eq!(show.quality_profile_id, lib.profile);
+    assert_eq!(show.tags, vec![tag.id]);
+    assert_eq!(show.language_profile_id, 0);
 }
 
 async fn media_request_count(app: &App) -> u64 {

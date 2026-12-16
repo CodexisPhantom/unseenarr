@@ -230,6 +230,8 @@ fn episode_file_view() -> EpisodeFileView {
         languages: vec!["en".to_owned()],
         release_type: ReleaseType::SingleEpisode,
         media_info: Some(sonarr_media_info()),
+        custom_formats: Vec::new(),
+        custom_format_score: 0,
         quality_cutoff_not_met: false,
         added_at: "2024-05-02T10:00:00Z".to_owned(),
     }
