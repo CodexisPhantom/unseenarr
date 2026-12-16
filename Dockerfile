@@ -48,9 +48,11 @@ RUN cargo build --release --locked -p api \
 FROM ubuntu:26.04
 # The base image lags behind Ubuntu security updates. Upgrade at build time so
 # the Trivy gate in CI sees the patched packages.
+# Pebble is unused and its bundled Go standard library fails the Trivy gate.
 RUN apt-get update && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends \
         ca-certificates curl libssl3t64 libicu78 tzdata \
+    && rm -f /usr/bin/pebble \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /unseenarr /usr/local/bin/unseenarr
 COPY docker/entrypoint.sh /entrypoint.sh
