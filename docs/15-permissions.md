@@ -207,49 +207,50 @@ The generated OpenAPI document is authoritative. This table mirrors it.
 |---|---|
 | `GET /health`, `GET /setup` (status), `POST /setup`, `/api/auth/*` sign-in and sign-out | public |
 | `GET /me` | authenticated, no permission |
-| `GET/POST/DELETE /me/api-keys` | session only, no permission |
+| `GET /me/api-keys`, `POST /me/api-keys`, `DELETE /me/api-keys/{id}` | session only, no permission |
 | `GET /permissions` | authenticated, no permission (the catalog is not secret; the users page needs it) |
-| `/roles` (all methods) | `roles:manage` |
+| `GET /roles`, `POST /roles`, `PATCH /roles/{id}`, `DELETE /roles/{id}` | `roles:manage` |
 | `GET /assignable-roles`, `GET /assignable-libraries` | `users:manage` |
-| `/users` (all methods), `PUT /users/{id}/permissions` | `users:manage` |
+| `GET /users`, `POST /users`, `PATCH /users/{id}`, `DELETE /users/{id}`, `PUT /users/{id}/permissions` | `users:manage` |
 | `POST /users/{id}/two-factor-reset` | `users:manage`; the handler requires the Owner role (docs/11-security.md) |
 | `POST /owner/transfer` | authenticated; the handler requires the Owner role and the password |
 | `GET /audit-log` | `system:audit` |
-| `/api-keys` (other users' keys) | `apikeys:manage` |
-| `GET /movies`, `/movies/{id}`, `/movies/{id}/files`, `/collections`, `/tags` | `library:read` |
-| `GET /language-profiles`, `/movies/{id}/subtitles`, `/settings/subtitles` | `library:read` |
-| `POST /language-profiles`, `PUT/DELETE /language-profiles/{id}`, `PUT /movies/{id}/language-profile`, `POST /movies/{id}/subtitles/scan`, `GET /movies/{id}/files/{fid}/subtitles/search`, `POST /movies/{id}/files/{fid}/subtitles/download`, `DELETE /movies/{id}/subtitles/{sid}`, `PUT /settings/subtitles` | `subtitles:manage` |
-| `GET /movies/lookup`, `POST /movies`, `POST /movies/{id}/profiles` | `library:add` |
-| `PATCH /movies/{id}`, `POST /movies/{id}/profiles/{pid}/primary`, `PATCH /collections/{id}`, `POST/PATCH/DELETE /tags` | `library:edit` |
-| `DELETE /movies/{id}`, `DELETE /movies/{id}/profiles/{pid}`, `DELETE /movies/{id}/files/{fid}` | `library:delete` |
-| `GET /quality-profiles`, `/qualities`, `/quality-definitions`, `/custom-formats`, `/trash-guides`, `POST /custom-formats/test` | `profiles:read` |
-| `POST/PATCH/DELETE /quality-profiles`, `/custom-formats`; `PATCH /quality-definitions`; `POST /custom-formats/import`, `/trash-guides/apply` | `profiles:manage` |
+| `GET /api-keys`, `DELETE /api-keys/{id}` | `apikeys:manage` |
+| `GET /movies`, `GET /movies/{id}`, `GET /movies/{id}/files`, `GET /collections`, `GET /collections/{id}`, `GET /tags` | `library:read` |
+| `GET /import-exclusions`, `GET /shows`, `GET /shows/{id}` | `library:read` |
+| `GET /language-profiles`, `GET /movies/{id}/subtitles`, `GET /shows/{id}/subtitles`, `GET /settings/subtitles` | `library:read` |
+| `POST /language-profiles`, `PUT /language-profiles/{id}`, `DELETE /language-profiles/{id}`, `PUT /movies/{id}/language-profile`, `POST /movies/{id}/subtitles/scan`, `GET /movies/{id}/files/{fid}/subtitles/search`, `POST /movies/{id}/files/{fid}/subtitles/download`, `DELETE /movies/{id}/subtitles/{sid}`, `PUT /shows/{id}/language-profile`, `POST /shows/{id}/subtitles/scan`, `GET /shows/{id}/files/{fid}/subtitles/search`, `POST /shows/{id}/files/{fid}/subtitles/download`, `DELETE /shows/{id}/subtitles/{sid}`, `PUT /settings/subtitles` | `subtitles:manage` |
+| `GET /movies/lookup`, `POST /movies`, `POST /movies/{id}/profiles`, `GET /shows/lookup`, `POST /shows`, `POST /shows/{id}/profiles` | `library:add` |
+| `PATCH /movies/{id}`, `POST /movies/bulk-edit`, `POST /movies/{id}/profiles/{pid}/primary`, `PATCH /collections/{id}`, `POST /tags`, `PATCH /tags/{id}`, `DELETE /tags/{id}`, `PATCH /shows/{id}`, `POST /shows/bulk-edit`, `PATCH /shows/{id}/seasons/{season_number}`, `PATCH /shows/{id}/episodes/{episode_id}` | `library:edit`; bulk edit also needs `library:add` in the item's library to attach a quality profile the item does not have yet |
+| `DELETE /movies/{id}`, `DELETE /movies/{id}/profiles/{pid}`, `DELETE /movies/{id}/files/{fid}`, `DELETE /shows/{id}`, `DELETE /shows/{id}/profiles/{pid}`, `DELETE /import-exclusions/{id}` | `library:delete` |
+| `GET /quality-profiles`, `GET /quality-profiles/{id}`, `GET /quality-definitions`, `GET /custom-formats`, `GET /custom-formats/{id}`, `GET /custom-formats/export`, `GET /custom-formats/{id}/export`, `GET /trash-guides`, `POST /custom-formats/test` | `profiles:read` |
+| `POST /quality-profiles`, `PATCH /quality-profiles/{id}`, `DELETE /quality-profiles/{id}`, `POST /custom-formats`, `PATCH /custom-formats/{id}`, `DELETE /custom-formats/{id}`, `POST /custom-formats/import`, `PATCH /quality-definitions/{qualityId}`, `PATCH /quality-definitions/{mediaKind}/{qualityId}`, `POST /trash-guides/apply` | `profiles:manage` |
 | `POST /trash-guides/sync` | `system:tasks` |
-| `GET /root-folders`, `GET /libraries`, `/settings` | `settings:read` |
-| `POST/PATCH/DELETE /root-folders`, `POST/PATCH/DELETE /libraries`, `PATCH /settings` | `settings:manage` |
-| `POST /library/scan`, `/library/adopt`, `/library/rescan`, `/library/shows/scan`, `/library/shows/adopt`, `/import-sources/*` | `import:run` |
-| `GET /indexers` | `indexers:read` |
-| `POST/PATCH/DELETE /indexers`, `/indexers/{id}/test` | `indexers:manage` |
-| `GET /movies/{id}/releases`, `POST /movies/{id}/search` | `search:run` |
+| `GET /root-folders`, `GET /libraries` | `settings:read` |
+| `GET /settings/auth`, `GET /settings/import`, `GET /settings/naming`, `POST /settings/naming/preview`, `GET /settings/proxy`, `GET /settings/recycle-bin`, `GET /settings/scoring`, `GET /settings/tmdb`, `GET /settings/tvdb`, `GET /settings/backup`, `GET /settings/logs`, `GET /settings/retention` | `settings:read` |
+| `POST /root-folders`, `PATCH /root-folders/{id}`, `DELETE /root-folders/{id}`, `POST /libraries`, `PATCH /libraries/{id}`, `DELETE /libraries/{id}`, `GET /filesystem` | `settings:manage` |
+| `PUT /settings/auth`, `PUT /settings/import`, `PUT /settings/naming`, `PUT /settings/proxy`, `POST /settings/proxy/test`, `PUT /settings/recycle-bin`, `PUT /settings/scoring`, `PUT /settings/tmdb`, `PUT /settings/tvdb`, `PUT /settings/backup`, `PUT /settings/logs`, `PUT /settings/retention` | `settings:manage` |
+| `POST /library/scan`, `POST /library/adopt`, `POST /library/rescan`, `POST /library/shows/scan`, `POST /library/shows/adopt`, `GET /import-sources`, `POST /import-sources`, `POST /import-sources/test`, `PATCH /import-sources/order`, `DELETE /import-sources/{id}`, `POST /import-sources/{id}/preview`, `POST /import-sources/{id}/run` | `import:run` |
+| `GET /indexers`, `GET /indexers/{id}` | `indexers:read` |
+| `POST /indexers`, `PATCH /indexers/{id}`, `DELETE /indexers/{id}`, `POST /indexers/{id}/test` | `indexers:manage` |
+| `GET /movies/{id}/releases`, `POST /movies/{id}/search`, `GET /episodes/{episode_id}/releases`, `GET /shows/{id}/seasons/{season_number}/releases`, `POST /shows/{id}/search` | `search:run` |
 | `POST /releases/grab` | `release:grab` |
 | `GET /download-clients` | `clients:read` |
-| `POST/PATCH/DELETE /download-clients` | `clients:manage` |
-| `GET /queue`, `/history` | `queue:read` |
-| `DELETE /queue/{id}`, `POST /queue/{id}/retry`, `/blocklist` | `queue:manage` |
+| `POST /download-clients`, `PATCH /download-clients/{id}`, `DELETE /download-clients/{id}`, `POST /download-clients/{id}/test` | `clients:manage` |
+| `GET /queue`, `GET /history` | `queue:read` |
+| `DELETE /queue/{id}`, `POST /queue/{id}/retry`, `GET /blocklist`, `DELETE /blocklist/{id}` | `queue:manage` |
 | `POST /queue/{id}/match` | `queue:manage`; the Activity UI also requires `library:read` to load the movie picker |
 | `GET /events` | authenticated; events filtered per permission |
 | `GET /tasks`, `POST /tasks/{name}/run` | `system:tasks` |
 | `GET /metrics` | `system:metrics` |
-| `GET /logs` | `system:logs` |
+| `GET /logs`, `GET /logs/files/{name}` | `system:logs` |
 | `GET/POST /backups`, `GET/DELETE /backups/{id}`, `POST /backups/{id}/restore` | `system:backup` |
-| `GET/PUT /settings/backup` | `settings:read` / `settings:manage` |
-| `GET/PUT /settings/logs` | `settings:read` / `settings:manage` |
-| `GET/PUT /settings/retention` | `settings:read` / `settings:manage` |
 | `GET /settings/notifications`, `GET /settings/notifications/delivery` | `settings:read` |
-| `POST /settings/notifications`, `PATCH/DELETE /settings/notifications/{id}`, `POST /settings/notifications/{id}/test`, `PUT /settings/notifications/delivery` | `settings:manage` |
+| `POST /settings/notifications`, `PATCH /settings/notifications/{id}`, `DELETE /settings/notifications/{id}`, `POST /settings/notifications/{id}/test`, `PUT /settings/notifications/delivery` | `settings:manage` |
 | `/radarr/api/v3/*` | see [14-compatibility.md](14-compatibility.md) |
+| `/sonarr/api/v3/*` | see [14-compatibility.md](14-compatibility.md) |
 | `POST /requests`, `GET /requests/options`, `GET /requests/lookup`, `POST /requests/{id}/cancel`, `GET /me/requests` | `requests:create` (ADR 0013) |
-| `GET /requests`, `POST /requests/{id}/approve`, `/deny`, `/retry-fulfilment` | `requests:approve` (ADR 0013) |
+| `GET /requests`, `POST /requests/{id}/approve`, `POST /requests/{id}/deny`, `POST /requests/{id}/retry-fulfilment` | `requests:approve` (ADR 0013) |
 | `GET /requests/{id}` | `requests:approve`, or the requester; the handler checks visibility and returns 404 outside it (ADR 0013) |
 | `GET /import-lists`, `GET /import-lists/{id}` | `lists:read` (planned, ADR 0014) |
 | `POST /import-lists`, `PATCH /import-lists/{id}`, `POST /import-lists/{id}/sync` | `lists:manage`, plus `library:add` in every target library (planned, ADR 0014) |
