@@ -425,13 +425,14 @@ the known differences, and a manual verification checklist are in
    shared key.
 
 The `?apikey=` warning. Seerr sends the API key as an `apikey` query
-parameter on every Radarr request. Unseenarr accepts it for that reason.
-Unseenarr's own logs never record it. But anything between Seerr and
+parameter on every Radarr and Sonarr request. Unseenarr accepts it for that
+reason. Unseenarr's own logs never record it. But anything between Seerr and
 Unseenarr that logs full URLs, above all a reverse proxy access log, will
 capture the key. Keep this traffic on localhost or a trusted LAN. Set the
 proxy to log the path without the query string where it allows that.
-Treat existing logs that contain `/radarr` URLs as secret-bearing. Revoke
-and re-create the key if such a log leaves the machine.
+Treat existing logs that contain `/radarr` or `/sonarr` URLs as
+secret-bearing. Revoke and re-create the key if such a log leaves the
+machine.
 
 ## Users, roles and API keys
 
