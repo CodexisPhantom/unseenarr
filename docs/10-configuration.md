@@ -17,26 +17,28 @@ in the UI. There is no config file.
 | `UNSEENARR_TRUSTED_PROXIES` | none | Comma-separated CIDRs (a bare IP is one host) of reverse proxies whose `X-Forwarded-For` header is trusted. When the peer is in this list, the client address is the rightmost untrusted entry of that header; it is what the audit log records and what the sign-in rate limiter keys on. When the peer is not in the list, the header is ignored. An entry that is neither an IP nor a CIDR stops the server at startup |
 | `UNSEENARR_LOG_LEVEL` | `info` | `error`, `warn`, `info`, `debug`, `trace` |
 | `UNSEENARR_LOG_FORMAT` | `text` | `text` or `json` |
+| `UNSEENARR_SETTING_<KEY>` | none | Overrides one `settings` key from the environment, for example `UNSEENARR_SETTING_TMDB_API_KEY`. See [Environment overrides](#environment-overrides) |
 | `PUID`, `PGID` | `1000` | User and group of the process in Docker |
 | `UMASK` | `022` | File creation mask |
-| `TZ` | `UTC` | Time zone for logs and schedules |
+| `TZ` | `UTC` | Time zone for libc localtime in the container. Unseenarr timestamps, log file dates and schedules use UTC, so `TZ` does not change the app |
 
 `PUID`, `PGID` and `UMASK` are read by the entrypoint of the Docker image,
-not by the binary. The image's `HEALTHCHECK` (`/healthcheck.sh`) derives the
-host and port from `UNSEENARR_BIND` (default `0.0.0.0:7979`; a wildcard bind
-host is probed as `localhost`), so a custom bind port inside the container
+not by the binary. `TZ` is passed to libc localtime in the container and is
+not read by the binary. The image's `HEALTHCHECK` (`/healthcheck.sh`) derives
+the host and port from `UNSEENARR_BIND` (default `0.0.0.0:7979`; a wildcard
+bind host is probed as `localhost`), so a custom bind port inside the container
 stays healthy; the published port in the compose or `docker run` mapping must
 match it. Health answers at `/api/v1/health` at the root and, with a sub-path
 `UNSEENARR_BASE_URL`, also under that prefix; every other route serves only
 under the prefix.
 
-State after the auth mount (#30): the binary reads `UNSEENARR_DATA_DIR`,
-`UNSEENARR_BIND`, `UNSEENARR_SECRET`, `UNSEENARR_BASE_URL` and
-`UNSEENARR_TRUSTED_PROXIES`; the image handles
-`PUID`, `PGID`, `UMASK` and `TZ`. The generated secret is the file `secret`
-in the data directory. Each other variable is read from the issue that needs
-it: `UNSEENARR_LOG_LEVEL` and `UNSEENARR_LOG_FORMAT` with the log
-files (M5). Until then the log level is `info` and the format is text.
+The binary reads `UNSEENARR_DATA_DIR`, `UNSEENARR_BIND`, `UNSEENARR_SECRET`,
+`UNSEENARR_BASE_URL`, `UNSEENARR_TRUSTED_PROXIES`, `UNSEENARR_LOG_LEVEL`,
+`UNSEENARR_LOG_FORMAT` and the `UNSEENARR_SETTING_<KEY>` overrides described
+below. The generated secret is the file `secret` in the data directory.
+`UNSEENARR_LOG_LEVEL` sets the tracing level for stdout and the daily log
+files; an unknown value falls back to `info`. `UNSEENARR_LOG_FORMAT` selects
+`text` or `json` for stdout; the daily log files are always JSONL.
 
 ## Database settings (table `settings`)
 
