@@ -293,10 +293,13 @@
 					id="new-password"
 					type="password"
 					autocomplete="new-password"
+					minlength={10}
+					maxlength={128}
+					aria-describedby="new-password-hint"
 					required
 					bind:value={newPassword}
 				/>
-				<p class="text-xs text-muted-foreground">10 to 128 characters.</p>
+				<p id="new-password-hint" class="text-xs text-muted-foreground">10 to 128 characters.</p>
 				<FieldError message={passwordFieldErrors.newPassword} />
 			</div>
 			<div class="grid gap-2">

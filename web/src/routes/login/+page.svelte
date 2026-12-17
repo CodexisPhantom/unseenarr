@@ -101,7 +101,7 @@
 			<Card.Title>Sign in to Unseenarr</Card.Title>
 		</Card.Header>
 		<Card.Content>
-			{#if passwordChanged}
+			{#if passwordChanged && !twoFactorRequired}
 				<p role="status" class="mb-4 text-sm text-muted-foreground">
 					Password changed. Sign in with your new password.
 				</p>

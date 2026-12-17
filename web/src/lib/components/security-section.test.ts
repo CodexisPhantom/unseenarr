@@ -97,16 +97,31 @@ describe('SecuritySection password change', () => {
 			data: undefined,
 			error: {
 				type: 'https://unseenarr.invalid/problems/wrong_password',
-				title: 'Forbidden',
+				title: 'The current password is wrong',
 				status: 403,
 				code: 'wrong_password',
-				detail: 'The current password is wrong'
+				errors: [
+					{ field: 'currentPassword', message: 'The current password is wrong' }
+				]
 			}
 		} as never);
 		await fillPasswords('not the password', 'another long one', 'another long one');
 
 		expect(await screen.findByText('The current password is wrong')).toBeTruthy();
+		const current = screen.getByLabelText('Current password');
+		await vi.waitFor(() => expect(current.getAttribute('aria-invalid')).toBe('true'));
+		expect(current.getAttribute('aria-describedby')).toBeTruthy();
 		expect(session.me).not.toBeNull();
 		expect(goto).not.toHaveBeenCalled();
+	});
+
+	it('links the new password rule to its input', () => {
+		render(SecuritySection, {}, { wrapper: QueryWrapper });
+		const input = screen.getByLabelText('New password');
+		const hint = screen.getByText('10 to 128 characters.');
+		expect(hint.id).toBe('new-password-hint');
+		expect(input.getAttribute('aria-describedby')).toContain('new-password-hint');
+		expect(input.getAttribute('minlength')).toBe('10');
+		expect(input.getAttribute('maxlength')).toBe('128');
 	});
 });
