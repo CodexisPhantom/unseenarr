@@ -96,9 +96,9 @@ Settings. A missing row means the default below.
 | `subtitles.opensubtitles.quota` | none; written by Unseenarr from the provider's last answer | not editable |
 | `tasks.subtitle_search_interval_hours` | `24` | `settings:manage` |
 | `tasks.disk_scan_interval_hours` | `24` | `settings:manage` |
-| `requests.max_open_per_user` | `20`; `0` is unlimited; counted per library (design, ADR 0013) | `settings:manage` |
-| `requests.expiry_days` | `7`; `0` is never; applied at creation (design, ADR 0013) | `settings:manage` |
-| `tasks.requests_expire_interval_hours` | `24` (design, ADR 0013) | `settings:manage` |
+| `requests.max_open_per_user` | `20`; `0` is unlimited; counted per library (M11, ADR 0013) | `settings:manage` |
+| `requests.expiry_days` | `7`; `0` is never; applied at creation (M11, ADR 0013) | `settings:manage` |
+| `tasks.requests_expire_interval_hours` | `24` (M11, ADR 0013) | `settings:manage` |
 | `trakt.client_id` | none (secret; design, ADR 0014) | `settings:manage` |
 | `tasks.lists_sync_interval_hours` | `24` (design, ADR 0014) | `settings:manage` |
 | `tasks.notifications_delivery_interval_seconds` | `15` seconds; how often due notification deliveries are sent (1-86400, at most 50 per run) | `settings:manage` |
@@ -117,7 +117,7 @@ is the minimum spacing between requests to that indexer and floors how
 long the indexer is backed off after a failure before it is used again
 (issue #336, see [08-integrations.md](08-integrations.md)); it is set on
 the indexer itself, not as a global setting. Per-library request limits
-(`request_limits`, design ADR 0013) override
+(`request_limits`, M11, ADR 0013) override
 `requests.max_open_per_user` and `requests.expiry_days` for one library when
 their column is set; they are managed with the library, under
 `settings:manage`.

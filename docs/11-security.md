@@ -254,7 +254,7 @@ lists and the adds a sync makes (design, ADR 0014: the adds are the normal
 `movie.created` / `show.created` rows with the list id in `data`, and the
 Trakt client id is never in a row); movie deletion with files; backup and
 restore;
-and every request transition (design, ADR 0013): created, approved, denied,
+and every request transition (M11, ADR 0013): created, approved, denied,
 cancelled, fulfilled, failed and expired, with the target ids, library and
 deny or failure reason where there is one. An Owner approving their own
 request is recorded like any approval.
@@ -271,7 +271,7 @@ Action names are `area.verb`: `auth.sign_in`, `auth.sign_in_failed`,
 `setting.updated`, `api_key.created`, `api_key.revoked`,
 `notification.created`, `notification.updated`, `notification.deleted`,
 `request.created`, `request.approved`, `request.denied`, `request.cancelled`,
-`request.fulfilled`, `request.failed`, `request.expired` (design, ADR 0013;
+`request.fulfilled`, `request.failed`, `request.expired` (M11, ADR 0013;
 the expiry task's actor is the system), `import_list.created`,
 `import_list.updated`, `import_list.deleted`, `import_list.synced` (design,
 ADR 0014; a scheduled sync's actor is the system and its data carries
