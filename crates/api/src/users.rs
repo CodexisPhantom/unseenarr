@@ -225,6 +225,7 @@ async fn keep_last_owner(
 }
 
 type RoleScopeMap = BTreeMap<i32, Option<BTreeSet<i32>>>;
+type GrantScopeMap = BTreeMap<Permission, Option<BTreeSet<i32>>>;
 
 fn check_library_ids(
     known_libraries: &BTreeSet<i32>,
@@ -460,8 +461,8 @@ pub(crate) async fn password_matches(
 pub(crate) fn permission_scope(
     target: &UserDetail,
     roles: &[RoleDetail],
-    wanted_roles: Option<&BTreeMap<i32, Option<BTreeSet<i32>>>>,
-    wanted_grants: Option<&BTreeMap<Permission, Option<BTreeSet<i32>>>>,
+    wanted_roles: Option<&RoleScopeMap>,
+    wanted_grants: Option<&GrantScopeMap>,
     permission: Permission,
 ) -> LibraryScope {
     let role_has_permission = |role_id: i32| {
@@ -887,35 +888,34 @@ pub async fn set_user_permissions(
     Json(body): Json<DirectGrants>,
 ) -> Result<Json<User>, Problem> {
     let known_libs = known_library_ids(&state).await?;
-    let wanted: BTreeMap<Permission, Option<BTreeSet<i32>>> =
-        if let Some(entries) = body.scoped_permissions {
-            let mut map: BTreeMap<Permission, Option<BTreeSet<i32>>> = BTreeMap::new();
-            for entry in entries {
-                let perm: Permission = entry.permission.parse().map_err(|_| {
-                    Problem::validation(
-                        "scopedPermissions",
-                        &format!("unknown permission `{}`", entry.permission),
-                    )
-                })?;
-                let libs = entry
-                    .library_ids
-                    .map(|ids| ids.into_iter().collect::<BTreeSet<i32>>());
-                check_library_ids(&known_libs, &libs, "scopedPermissions")?;
-                map.entry(perm)
-                    .and_modify(|existing| match (existing, &libs) {
-                        (None, _) => {}
-                        (slot, None) => *slot = None,
-                        (Some(a), Some(b)) => a.extend(b.iter().copied()),
-                    })
-                    .or_insert(libs);
-            }
-            map
-        } else {
-            parse_permissions(&body.permissions)?
-                .into_iter()
-                .map(|perm| (perm, None))
-                .collect()
-        };
+    let wanted: GrantScopeMap = if let Some(entries) = body.scoped_permissions {
+        let mut map: BTreeMap<Permission, Option<BTreeSet<i32>>> = BTreeMap::new();
+        for entry in entries {
+            let perm: Permission = entry.permission.parse().map_err(|_| {
+                Problem::validation(
+                    "scopedPermissions",
+                    &format!("unknown permission `{}`", entry.permission),
+                )
+            })?;
+            let libs = entry
+                .library_ids
+                .map(|ids| ids.into_iter().collect::<BTreeSet<i32>>());
+            check_library_ids(&known_libs, &libs, "scopedPermissions")?;
+            map.entry(perm)
+                .and_modify(|existing| match (existing, &libs) {
+                    (None, _) => {}
+                    (slot, None) => *slot = None,
+                    (Some(a), Some(b)) => a.extend(b.iter().copied()),
+                })
+                .or_insert(libs);
+        }
+        map
+    } else {
+        parse_permissions(&body.permissions)?
+            .into_iter()
+            .map(|perm| (perm, None))
+            .collect()
+    };
     let stored: Vec<StoredPermissionGrant> = wanted
         .iter()
         .map(|(perm, library_ids)| StoredPermissionGrant {
@@ -925,17 +925,10 @@ pub async fn set_user_permissions(
         .collect();
 
     let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
-    let result: Result<
-        (
-            UserDetail,
-            BTreeMap<Permission, Option<BTreeSet<i32>>>,
-            UserDetail,
-        ),
-        Problem,
-    > = async {
+    let result: Result<(UserDetail, GrantScopeMap, UserDetail), Problem> = async {
         let target = load(&txn, &id).await?;
         may_modify(&caller, &target)?;
-        let current: BTreeMap<Permission, Option<BTreeSet<i32>>> = known(&target.permissions)
+        let current: GrantScopeMap = known(&target.permissions)
             .map(|perm| {
                 let libs = target
                     .permission_scopes
