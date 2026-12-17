@@ -18,6 +18,7 @@ This document explains the conventions. The compat APIs are in
 | Shows | `/shows`, `/shows/bulk-edit`, `/shows/lookup`, `/shows/{id}/profiles`, `/shows/{id}/seasons/{season_number}`, `/shows/{id}/episodes/{episode_id}`, `/shows/{id}/search` | M7, #354 |
 | Collections | `/collections` | M2 |
 | Root folders, tags | `/root-folders`, `/tags` | M2 |
+| Libraries | `/libraries`, `/assignable-libraries` | M11 (ADR 0012) |
 | Quality profiles, qualities | `/quality-profiles`, `/qualities` | M2 |
 | Quality definitions | `/quality-definitions` (`?mediaKind=movie` by default, or `?mediaKind=show`), `PATCH /quality-definitions/{mediaKind}/{qualityId}` | M3, #359 |
 | Custom formats | `/custom-formats`, `/custom-formats/import`, `/custom-formats/test` | M3 |
@@ -36,7 +37,7 @@ This document explains the conventions. The compat APIs are in
 | Import exclusions | `/import-exclusions` | #355 |
 | Settings | `/settings` | M2 onward |
 | Notification targets and delivery settings | `/settings/notifications`, `/settings/notifications/{id}`, `/settings/notifications/{id}/test`, `/settings/notifications/delivery` | M11 |
-| Requests | `/requests`, `/requests/options`, `/requests/lookup`, `/me/requests` | M11 design (ADR 0013), implementation #396 |
+| Requests | `/requests`, `/requests/options`, `/requests/lookup`, `/me/requests` | M11 (ADR 0013) |
 | Import lists | `/import-lists`, `/import-lists/{id}/test`, `/import-lists/{id}/sync` | Post-V1 design (ADR 0014) |
 
 ## Conventions
@@ -85,8 +86,10 @@ content type, and unparsable query or path parameters answer 400 with
 `code: "unsupported_media_type"`, keeping the status Axum chose for the
 rejection.
 
-A user without `library:read` gets 403 on a movie, not 404. Open question:
-hide existence with 404 once per-library scoping exists.
+A caller without `library:read` in any library gets 403 on a movie. With
+per-library scoping (ADR 0012), a caller who holds `library:read` only in
+other libraries gets 404 on items outside their scope; see
+[15-permissions.md](15-permissions.md), "Scoping per library".
 
 ## Pagination
 
@@ -277,7 +280,7 @@ runs.
 ## Requests (ADR 0013)
 
 Native requests and their approval flow. The tables, limits and permissions
-landed with #395; these routes with #396 (see
+landed with #395 and the routes with #396 (see
 [15-permissions.md](15-permissions.md) for the permission table).
 
 | Route | Permission | Behaviour |

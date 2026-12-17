@@ -1,7 +1,7 @@
 # 08 External integration contracts
 
 Status: reviewed (2026-11-16). Verify every endpoint against the provider's current
-documentation when its issue is implemented.
+documentation when its client changes.
 
 All clients: one shared `reqwest` client, timeouts (10 s connect, 30 s total),
 a user agent `Unseenarr/<version>`, and typed errors that map to HTTP 502 in our
@@ -12,8 +12,8 @@ API. Every user-entered URL passes the outbound URL check in
 ## Metadata providers
 
 `core` defines a metadata provider trait: search, lookup by id, details,
-collection details. TMDB is the V1 implementation, TVDB the second provider
-behind the same trait. Keys live in settings (`tmdb.api_key`, `tvdb.api_key`);
+collection details. TMDB and TVDB implement it. Keys live in settings
+(`tmdb.api_key`, `tvdb.api_key`);
 `metadata.provider_order` (default `tmdb,tvdb`) sets the lookup order with
 fallback to the next provider. The rest of the code depends on the trait only.
 
@@ -348,7 +348,7 @@ Rules of the client in `core` (`qbittorrent.rs`):
 
 ## Subtitle providers
 
-`core` defines a subtitle provider trait; OpenSubtitles is the only V1
+`core` defines a subtitle provider trait; OpenSubtitles is the only
 implementation and other providers are out of scope. The rest of the code
 depends on the trait only.
 
@@ -544,12 +544,23 @@ only path that meets them today, as a future one-off import, not a sync.
 | Mock | Recorded responses from a real Radarr, shared with the contract tests |
 
 Radarr masks secret fields in `/indexer` and `/downloadclient` responses.
-Open question: import those entries disabled and ask the user to re-enter the
-secret.
+Imported indexers arrive disabled, and imported download clients are qBittorrent
+only with their password entered again.
 
 ## Sonarr (M8)
 
-v3, same pattern with `/series`. Not built yet.
+| | |
+|---|---|
+| Endpoints (v3, read-only) | `GET /api/v3/system/status`, `/series`, `/episode` (`includeEpisodeFile=true`), `/rootfolder`, `/qualityprofile`, `/tag`, `/indexer`, `/downloadclient` |
+| Auth | `X-Api-Key` header |
+| Rate limits | None |
+| Failure | Import stops with a report; safe to re-run |
+| Mock | Fixtures in `fixtures/sonarr/`, shaped from the pinned Sonarr OpenAPI document until `scripts/record_sonarr.py` records a real instance |
+
+Read-only against Sonarr. Imports root folders, show quality profiles, tags,
+series with episodes and episode files, indexers and download clients. Custom
+formats and quality definitions are not imported. The page is `/import/sonarr`;
+the mapping is in [14-compatibility.md](14-compatibility.md), section C.
 
 ## Prowlarr as import source (M11)
 
@@ -583,16 +594,16 @@ log line or audit row shows it.
 
 | Kind | Payload | Selectable events |
 |---|---|---|
-| `webhook` | The Unseenarr payload (`event` plus the movie, release and message fields) | `grabbed`, `imported`, `failed` |
-| `discord` | One line of text (`Failed <title>: <message>` and so on) | `grabbed`, `imported`, `failed` |
+| `webhook` | The Unseenarr payload (`event` plus the movie or show, release or request fields, and message) | `grabbed`, `imported`, `failed`, `request_created`, `request_approved`, `request_denied`, `request_fulfilled` |
+| `discord` | One line of text (`Failed <title>: <message>` and so on) | `grabbed`, `imported`, `failed`, `request_created`, `request_approved`, `request_denied`, `request_fulfilled` |
 | `radarr_webhook` | The Radarr `Grab`, `Download` and `Test` shapes ([14-compatibility.md](14-compatibility.md)) | `grabbed`, `imported` |
 | `sonarr_webhook` | The Sonarr `Grab`, `Download` and `Test` shapes ([14-compatibility.md](14-compatibility.md)) | `grabbed`, `imported` |
 
-Selecting `failed` for an arr kind is a 422 at create and update time:
-those payload shapes have no failure form, so the delivery could only
-have been dropped silently. A target row stored before that check still
-skips `failed` at queue time and refuses an update that keeps it until
-the events are fixed.
+Selecting `failed` or a request event for an arr kind is a 422 at create and
+update time: those payload shapes have no such form, so the delivery could only
+have been dropped silently. A target row stored before that check still skips
+them at queue time and refuses an update that keeps them until the events are
+fixed.
 
 Delivery is queued in `notification_deliveries` (see
 [04-database.md](04-database.md)): the `notifications.deliver` task sends

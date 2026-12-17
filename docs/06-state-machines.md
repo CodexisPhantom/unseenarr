@@ -237,9 +237,10 @@ skipped. The client removes nothing earlier.
 - Partial import is not a failure: skipped files and episodes the pack
   lacked go back to the normal flow.
 
-## Request (M11 design)
+## Request (M11, ADR 0013)
 
-Decided in the request design (#139, ADR 0013). The state is stored in
+Decided in the request design (#139, ADR 0013) and implemented in #395 to #398.
+The state is stored in
 `media_requests.state`. Approving and fulfilling are one operation from the
 caller's side; `approved` is the recorded step between the decision and the
 add attempt, audited as such, and is not a resting state.

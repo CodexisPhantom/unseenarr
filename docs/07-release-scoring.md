@@ -295,9 +295,9 @@ same quality and score. Choices the doc left open:
 ## Test table
 
 Every row is asserted by `crates/core/src/release/tests.rs`. Expected values
-are a draft: no recorded Radarr parse output (`GET /api/v3/parse?title=...`
-from a live Radarr) backs this table yet, so a row shown to differ in a real
-Radarr should be corrected here and in the test together.
+follow Radarr's parsing rules. No live Radarr `/api/v3/parse` recording is
+stored in the repository, so a row found to differ in a real Radarr should be
+corrected here and in the test together.
 
 | Release name | Title | Year | Quality | Group | Notes |
 |---|---|---|---|---|---|
@@ -316,7 +316,7 @@ Radarr should be corrected here and in the test together.
 | `Le.Fabuleux.Destin.d.Amelie.Poulain.2001.FRENCH.1080p.BluRay.x264-GROUP` | Le Fabuleux Destin d Amelie Poulain | 2001 | Bluray-1080p | GROUP | language French |
 | `2001.A.Space.Odyssey.1968.1080p.BluRay.x264-GROUP` | 2001 A Space Odyssey | 1968 | Bluray-1080p | GROUP | year-like title |
 | `Some Movie (2019) [1080p] [BluRay] [YTS.MX]` | Some Movie | 2019 | Bluray-1080p | YTS.MX | bracket style |
-| `Some.Movie.2019.1080p.x264-GROUP` | Some Movie | 2019 | Unknown | GROUP | resolution without source; check what Radarr reports |
+| `Some.Movie.2019.1080p.x264-GROUP` | Some Movie | 2019 | Unknown | GROUP | resolution without source |
 | `Some.Movie.2019.1080p.WEB-DL.x264-NTb-Obfuscated` | Some Movie | 2019 | WEBDL-1080p | NTb | repost suffix stripped |
 | `Some.Movie.2019.1080p.BluRay.x264-YTS-MX` | Some Movie | 2019 | Bluray-1080p | YTS-MX | two-part group |
 | `Some Movie (2019) [1080p] [BluRay] [My Group]` | Some Movie | 2019 | Bluray-1080p | My Group | bracket group with space |
@@ -325,8 +325,8 @@ Radarr should be corrected here and in the test together.
 
 Release names for shows. Everything above applies unless this section
 changes it. Expected values are verified against Sonarr's parsing rules (see
-"TV test table" below), not against recorded parse output from a live Sonarr
-(`GET /api/v3/parse?title=...`); no such recording backs this table yet.
+"TV test table" below). No live Sonarr `/api/v3/parse` recording is stored in
+the repository.
 
 ### Parsed fields for TV
 

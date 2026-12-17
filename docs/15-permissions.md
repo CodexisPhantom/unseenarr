@@ -60,7 +60,7 @@ needs a session, so an API key caller cannot list, create or revoke keys at
 ## Request flow (ADR 0013)
 
 Decided in the request design (#139, ADR 0013). The two permissions above
-joined the catalog with #395. The endpoints come in #396 and the pages in
+joined the catalog with #395. The endpoints landed with #396 and the pages with
 #397.
 
 Rules that come with them:
@@ -201,7 +201,7 @@ A permission can be given to one user without creating a role, for example
 
 ## Route-to-permission table
 
-The generated OpenAPI document is authoritative. This table is the plan.
+The generated OpenAPI document is authoritative. This table mirrors it.
 
 | Route | Permission |
 |---|---|
@@ -295,16 +295,15 @@ Access is scoped per library, not per root folder or per movie.
 
 ## Decisions (2026-11-15)
 
-- Scoping: per library, after V1.
+- Scoping: per library, shipped in M11 (ADR 0012).
 - Direct per-user grants: yes, in V1.
 - Ownership transfer: yes, in V1.
 - Audit log: yes, in V1, with the permission `system:audit` (28 permissions
   in total: `system:metrics` joined with #382, `requests:create` and
   `requests:approve` with #395).
-- Request and approval flow: wanted, after V1. Seerr covers it until then. The
-  design is ADR 0013 (#139, 2026-12-10): new permissions `requests:create` and
-  `requests:approve`, per-library limits and expiry, compat API stays a
-  direct add. Implementation issues: #395, #396, #397, #398.
+- Request and approval flow: shipped in M11 (#395 to #398, ADR 0013) with
+  permissions `requests:create` and `requests:approve`, per-library limits and
+  expiry, and the compat API still a direct add.
 - Import lists: wanted after V1, designed in ADR 0014 (#462, 2026-12-14):
   planned `lists:read` and `lists:manage`, scoped per library like the
   request permissions, plus `library:add` in the target libraries to save
