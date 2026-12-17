@@ -4,8 +4,10 @@
 
 One self-hosted app that replaces Sonarr, Radarr, Prowlarr and Bazarr, including
 multiple Sonarr/Radarr instances. Status: pre-release and under active
-development. Movies, TV shows, downloads, accounts, and Radarr and Sonarr
-compatibility are built.
+development. Shipped milestones M0 to M11 cover movies and TV shows, Torrent and
+Usenet downloads, accounts and library scoping, Radarr and Sonarr compatibility,
+subtitles, notifications, backups, two-factor authentication, requests, and
+sub-path hosting.
 
 Install and set up from the [user guide](docs/user-guide.md). It covers the
 compose file, first setup, migration from Radarr and Sonarr, Seerr, roles and
@@ -50,7 +52,7 @@ URL space:
 /api/v1/...         Unseenarr API
 /api/auth/...       authentication endpoints
 /radarr/api/v3/...  Radarr-compatible subset
-/sonarr/api/v3/...  Sonarr-compatible subset (after V1)
+/sonarr/api/v3/...  Sonarr-compatible subset
 ```
 
 Details: [docs/02-architecture.md](docs/02-architecture.md).
@@ -65,29 +67,33 @@ Details: [docs/02-architecture.md](docs/02-architecture.md).
 2. **Concepts**: same quality names, quality profiles, root folders, tags,
    monitored state and minimum availability.
 3. **Import**: one-way, read-only import from running Radarr/Sonarr instances.
-4. **API**: the subset of the v3 API that companion tools need. V1 targets
-   Seerr against `/radarr`.
+4. **API**: the subset of the v3 API that companion tools need. Seerr uses
+   `/radarr` and `/sonarr`; Recyclarr uses the Radarr custom format, quality
+   profile and quality definition endpoints.
 
 Not goals: a 100% drop-in v3 API, writing back to Sonarr/Radarr, reading their
 databases, running their plugins or custom scripts.
 
 ## Roadmap
 
-| Milestone | Result |
-|---|---|
-| M0 Foundation | Workspace, app shell, embedded UI, CI, Docker image, auth spike, design docs |
-| M1 Accounts and permissions | Owner setup, login, roles, users, API keys, audit log |
-| M2 Movies library | Add movies from TMDB, collections, quality profiles, adopt a Radarr folder |
-| M3 Search | Torznab indexers, custom formats, manual search, scored results |
-| M4 Download and import | qBittorrent, live progress, Radarr-compatible import |
-| M5 Automation | Scheduler, RSS sync, automatic search, TRaSH guides |
-| M6 Radarr compatibility | Import from Radarr, `/radarr/api/v3`, Seerr works |
-| **V1 line** | **movies, torrents, qBittorrent, accounts, custom formats, Radarr compatibility** |
-| M7 TV shows | Shows, seasons, episodes, season packs |
-| M8 Sonarr compatibility | Adopt and import Sonarr, `/sonarr/api/v3` |
-| M9 Usenet | Newznab and SABnzbd |
-| M10 Subtitles | OpenSubtitles |
-| M11 Polish | Notifications, backup/restore, 2FA/passkeys, Prowlarr import, user docs |
+| Milestone | Result | Status |
+|---|---|---|
+| M0 Foundation | Workspace, app shell, embedded UI, CI, Docker image, auth spike, design docs | Shipped |
+| M1 Accounts and permissions | Owner setup, login, roles, users, API keys, audit log | Shipped |
+| M2 Movies library | Add movies from TMDB, collections, quality profiles, adopt a Radarr folder | Shipped |
+| M3 Search | Torznab indexers, custom formats, manual search, scored results | Shipped |
+| M4 Download and import | qBittorrent, live progress, Radarr-compatible import | Shipped |
+| M5 Automation | Scheduler, RSS sync, automatic search, TRaSH guides | Shipped |
+| M6 Radarr compatibility | Import from Radarr, `/radarr/api/v3`, Seerr works | Shipped |
+| **V1 line** | **movies, torrents, qBittorrent, accounts, custom formats, Radarr compatibility** | **Shipped** |
+| M7 TV shows | Shows, seasons, episodes, season packs | Shipped |
+| M8 Sonarr compatibility | Adopt and import Sonarr, `/sonarr/api/v3` | Shipped |
+| M9 Usenet | Newznab and SABnzbd | Shipped |
+| M10 Subtitles | OpenSubtitles | Shipped |
+| M11 Polish | Notifications, backup/restore, 2FA/passkeys, Prowlarr import API, Recyclarr endpoints, library scoping, requests, recycle bin, sub-path hosting, user docs | Shipped |
+
+Not built: import lists (post-V1 design, ADR 0014) and delay profiles (no design
+yet).
 
 ## Documentation
 

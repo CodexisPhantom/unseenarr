@@ -1,7 +1,6 @@
 # Contributing
 
-The commands below are the target workflow. They exist once the M0 issues are
-done.
+Run the commands below from the repository root unless a step says otherwise.
 
 ## Requirements
 
@@ -15,21 +14,23 @@ done.
   OpenSSL requirement (ADR 0006). Set `RUST_ICU_MAJOR_VERSION_NUMBER=78`. On
   Windows also set `OPENSSL_DIR` and `RUST_ICU_LINK_SEARCH_DIR`, and put both
   `bin` folders on `PATH`.
-- On Windows, `.cargo/config.toml` links with `rust-lld`, which ships with the
-  toolchain. It needs no install. Do not set `RUSTFLAGS`: it replaces the
-  `rustflags` in that file.
+- On Windows, `.cargo/config.toml` sets the linker to `rust-lld`, which ships
+  with the toolchain and needs no install. Do not set `RUSTFLAGS`; it replaces
+  target rustflags instead of adding to them.
 
 ## Commands
 
 | Command | Does |
 |---|---|
-| `just dev` | Runs the API with reload and the Vite dev server |
-| `just check` | `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo audit`, `bun run check`, `bun run lint` |
+| `just dev` | Runs the API (`cargo run -p api`) |
+| `just web-dev` | Runs the Vite dev server for the UI |
+| `just check` | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo audit`, `bun run check`, `bun run lint` |
 | `just audit` | `cargo audit` against `.cargo/audit.toml` |
 | `just coverage` | Rust tests with `cargo llvm-cov nextest`; fails below the minimums in docs/12 |
 | `just test` | Rust tests (`cargo nextest`) and frontend tests |
 | `just gen` | Regenerates `openapi.json` and the TypeScript client |
 | `just gen-auth` | Regenerates `crates/db/src/auth_schema.rs` with the Better Auth CLI |
+| `just web-build` | Builds the frontend into `web/build` |
 | `just build` | Builds the frontend, then the release binary with the UI embedded |
 
 CI fails when the committed `openapi.json` differs by value from the
