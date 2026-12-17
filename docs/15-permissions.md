@@ -163,10 +163,14 @@ A permission can be given to one user without creating a role, for example
 - Nobody but an Owner can change an Owner's account, roles or password.
 - The Owner role always applies to all libraries and cannot be scoped.
 - The API enforces the self-lockout guard: a change that would leave the
-  caller without their own last path to `roles:manage` is refused with 409
+  caller without a usable path to `roles:manage` is refused with 409
   `last_roles_manage`. This covers changing the caller's own roles or direct
-  grants, and editing or deleting a role the caller holds. The last-Owner
-  rule still applies to the Owner role.
+  grants, and editing or deleting a role the caller holds. The guard checks
+  library scopes: a caller who holds `roles:manage` over all libraries must
+  keep an all-library path, and a caller with a scoped path must keep a
+  non-empty one. Self-disable and self-delete are not covered and stay under
+  `users:manage`; an Owner can always recover. The last-Owner rule still
+  applies to the Owner role.
 
 ## API keys
 
