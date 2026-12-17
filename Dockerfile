@@ -49,7 +49,10 @@ FROM ubuntu:26.04
 # The base image lags behind Ubuntu security updates. Upgrade at build time so
 # the Trivy gate in CI sees the patched packages.
 # Pebble is unused and its bundled Go standard library fails the Trivy gate.
-RUN apt-get update && apt-get upgrade -y --no-install-recommends \
+# The layer cache would keep this layer, and its packages, for as long as the
+# lines are unchanged. CI passes the date, so the layer rebuilds once a day.
+ARG APT_REFRESH=unset
+RUN echo "package refresh: $APT_REFRESH" && apt-get update && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends \
         ca-certificates curl libssl3t64 libicu78 tzdata \
     && rm -f /usr/bin/pebble \
