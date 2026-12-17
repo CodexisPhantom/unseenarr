@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { goto } from '$app/navigation';
+	import { resolve } from '$app/paths';
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
 	import FieldError from '#lib/components/field-error.svelte';
@@ -13,6 +15,11 @@
 	import { session } from '#lib/session.svelte.js';
 
 	let password = $state('');
+	let currentPassword = $state('');
+	let newPassword = $state('');
+	let confirmPassword = $state('');
+	let passwordFailure = $state('');
+	let passwordFieldErrors = $state<Record<string, string>>({});
 	let passkeyName = $state('My passkey');
 	let failure = $state('');
 	let setup = $state<{ secret: string; backupCodes: string[]; verified: boolean } | null>(null);
@@ -99,6 +106,41 @@
 		if (requireTwoFactor !== current.requireTwoFactor) patch.requireTwoFactor = requireTwoFactor;
 		if (changedNumber(sessionDays, current.sessionDays)) patch.sessionDays = sessionDays;
 		if (Object.keys(patch).length > 0) saveAuthSettings.mutate(patch);
+	}
+
+	const changePassword = createMutation(() => ({
+		mutationFn: async () => {
+			const { error } = await api.PUT('/api/v1/me/password', {
+				body: { currentPassword, newPassword }
+			});
+			if (error) throw problemError(error);
+		},
+		onSuccess: async () => {
+			passwordFailure = '';
+			passwordFieldErrors = {};
+			currentPassword = '';
+			newPassword = '';
+			confirmPassword = '';
+			session.me = null;
+			await goto(resolve('/login?passwordChanged=1'), { invalidateAll: true });
+		},
+		onError: (error) => {
+			const applied = applyError(error, {
+				fields: ['currentPassword', 'newPassword']
+			});
+			passwordFieldErrors = applied.fields;
+			passwordFailure = applied.formError;
+		}
+	}));
+
+	function submitPasswordChange() {
+		passwordFailure = '';
+		passwordFieldErrors = {};
+		if (newPassword !== confirmPassword) {
+			passwordFieldErrors = { confirmPassword: 'The new passwords do not match.' };
+			return;
+		}
+		changePassword.mutate();
 	}
 
 	const enableTwoFactor = createMutation(() => ({
@@ -218,6 +260,66 @@
 			passkey to continue.
 		</p>
 	{/if}
+
+	<div class="grid gap-3 rounded-lg border p-4">
+		<div>
+			<h3 class="font-medium">Password</h3>
+			<p class="text-sm text-muted-foreground">
+				Change the password you use to sign in. Changing it signs you out on every device,
+				including this one.
+			</p>
+		</div>
+		<form
+			class="grid max-w-sm gap-3"
+			onsubmit={(event) => {
+				event.preventDefault();
+				submitPasswordChange();
+			}}
+		>
+			<div class="grid gap-2">
+				<Label for="current-password">Current password</Label>
+				<Input
+					id="current-password"
+					type="password"
+					autocomplete="current-password"
+					required
+					bind:value={currentPassword}
+				/>
+				<FieldError message={passwordFieldErrors.currentPassword} />
+			</div>
+			<div class="grid gap-2">
+				<Label for="new-password">New password</Label>
+				<Input
+					id="new-password"
+					type="password"
+					autocomplete="new-password"
+					required
+					bind:value={newPassword}
+				/>
+				<p class="text-xs text-muted-foreground">10 to 128 characters.</p>
+				<FieldError message={passwordFieldErrors.newPassword} />
+			</div>
+			<div class="grid gap-2">
+				<Label for="confirm-password">Confirm new password</Label>
+				<Input
+					id="confirm-password"
+					type="password"
+					autocomplete="new-password"
+					required
+					bind:value={confirmPassword}
+				/>
+				<FieldError message={passwordFieldErrors.confirmPassword} />
+			</div>
+			{#if passwordFailure}
+				<p role="alert" class="text-sm text-destructive">{passwordFailure}</p>
+			{/if}
+			<div>
+				<Button type="submit" disabled={changePassword.isPending}>
+					{changePassword.isPending ? 'Changing…' : 'Change password'}
+				</Button>
+			</div>
+		</form>
+	</div>
 
 	<div class="grid gap-3 rounded-lg border p-4">
 		<div>

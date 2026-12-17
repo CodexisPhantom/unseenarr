@@ -20,6 +20,7 @@
 	});
 
 	let failure = $state('');
+	const passwordChanged = $derived(page.url.searchParams.get('passwordChanged') === '1');
 	let twoFactorRequired = $state(false);
 	let verificationCode = $state('');
 	let useRecoveryCode = $state(false);
@@ -100,6 +101,11 @@
 			<Card.Title>Sign in to Unseenarr</Card.Title>
 		</Card.Header>
 		<Card.Content>
+			{#if passwordChanged}
+				<p role="status" class="mb-4 text-sm text-muted-foreground">
+					Password changed. Sign in with your new password.
+				</p>
+			{/if}
 			{#if twoFactorRequired}
 				<form
 					class="grid gap-4"
