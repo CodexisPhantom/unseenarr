@@ -169,7 +169,7 @@ fn failed(error: impl std::fmt::Display) -> Problem {
     Problem::internal()
 }
 
-fn user_error(error: UserError) -> Problem {
+pub(crate) fn user_error(error: UserError) -> Problem {
     match error {
         UserError::NotFound => Problem::not_found(),
         UserError::EmailTaken => Problem::conflict("email_taken", "A user has this email"),
@@ -422,15 +422,73 @@ fn is_valid_email(email: &str) -> bool {
     })
 }
 
-fn valid_password(password: &str) -> Result<(), Problem> {
+pub(crate) fn valid_password(field: &str, password: &str) -> Result<(), Problem> {
     let length = password.chars().count();
     if !(PASSWORD_MIN..=PASSWORD_MAX).contains(&length) {
         return Err(Problem::validation(
-            "password",
+            field,
             &format!("must have {PASSWORD_MIN} to {PASSWORD_MAX} characters"),
         ));
     }
     Ok(())
+}
+
+/// Whether `password` matches the stored hash of the user's credential
+/// account. A user with no password never matches.
+pub(crate) async fn password_matches(
+    state: &AppState,
+    user_id: &str,
+    password: &str,
+) -> Result<bool, Problem> {
+    let hash = db::users::password_hash(&state.db, user_id)
+        .await
+        .map_err(failed)?;
+    let Some(hash) = hash else {
+        return Ok(false);
+    };
+    Argon2PasswordHasher
+        .verify(&hash, password)
+        .await
+        .map_err(failed)
+}
+
+/// Whether the user keeps `permission` with the proposed roles and direct
+/// grants. `wanted_roles` and `wanted_grants` replace the stored sets when
+/// given; `None` keeps them as they are.
+pub(crate) fn keeps_permission(
+    target: &UserDetail,
+    roles: &[RoleDetail],
+    wanted_roles: Option<&BTreeMap<i32, Option<BTreeSet<i32>>>>,
+    wanted_grants: Option<&BTreeMap<Permission, Option<BTreeSet<i32>>>>,
+    permission: Permission,
+) -> bool {
+    let role_ids: BTreeSet<i32> = match wanted_roles {
+        Some(wanted) => wanted.keys().copied().collect(),
+        None => target.roles.iter().map(|role| role.id).collect(),
+    };
+    if role_ids.iter().any(|id| {
+        roles
+            .iter()
+            .find(|role| role.role.id == *id)
+            .is_some_and(|role| {
+                role.role.is_owner || role.permissions.contains(permission.as_str())
+            })
+    }) {
+        return true;
+    }
+    match wanted_grants {
+        Some(wanted) => wanted.contains_key(&permission),
+        None => target.permissions.contains(permission.as_str()),
+    }
+}
+
+/// The refusal for a change that would remove the caller's own last path to
+/// `roles:manage` (docs/15-permissions.md).
+pub(crate) fn last_roles_manage() -> Problem {
+    Problem::conflict(
+        "last_roles_manage",
+        "This change would remove your last path to roles:manage",
+    )
 }
 
 /// The names of a user's roles, ordered by name.
@@ -479,7 +537,7 @@ pub async fn create_user(
 ) -> Result<(StatusCode, Json<User>), Problem> {
     let name = valid_name(&body.name)?;
     let email = valid_email(&body.email)?;
-    valid_password(&body.password)?;
+    valid_password("password", &body.password)?;
     let (wanted, field) =
         assignments_from_request(body.role_assignments.as_deref(), &body.role_ids);
     let roles = db::roles::list(&state.db).await.map_err(failed)?;
@@ -583,7 +641,7 @@ pub async fn create_user(
         (status = 200, description = "The changed user", body = User),
         (status = 403, description = "An Owner, or a role the caller does not hold in full", body = Problem),
         (status = 404, description = "No such user", body = Problem),
-        (status = 409, description = "The email is taken, or this is the last Owner", body = Problem),
+        (status = 409, description = "The email is taken, this is the last Owner, or the change would remove the caller's last path to roles:manage", body = Problem),
         (status = 422, description = "Validation failed", body = Problem),
     )
 )]
@@ -599,7 +657,7 @@ pub async fn update_user(
     let name = body.name.as_deref().map(valid_name).transpose()?;
     let email = body.email.as_deref().map(valid_email).transpose()?;
     if let Some(password) = &body.password {
-        valid_password(password)?;
+        valid_password("password", password)?;
     }
 
     let current = current_role_map(&target);
@@ -623,6 +681,12 @@ pub async fn update_user(
     });
     let enabled_after = !body.disabled.unwrap_or(target.disabled);
     keep_last_owner(&state, &target, keeps_owner_role && enabled_after).await?;
+    if id == caller.user_id()
+        && let Some((wanted, _)) = &wanted_with_field
+        && !keeps_permission(&target, &roles, Some(wanted), None, Permission::RolesManage)
+    {
+        return Err(last_roles_manage());
+    }
 
     // Hash before the transaction opens. The profile, roles, password,
     // disabled flag and session deletion then land in one transaction, so a
@@ -722,6 +786,7 @@ pub async fn delete_user(
         (status = 200, description = "The user with the new grants", body = User),
         (status = 403, description = "An Owner, or a permission the caller lacks", body = Problem),
         (status = 404, description = "No such user", body = Problem),
+        (status = 409, description = "The change would remove the caller's last path to roles:manage", body = Problem),
         (status = 422, description = "Validation failed", body = Problem),
     )
 )]
@@ -799,6 +864,18 @@ pub async fn set_user_permissions(
                 Some(ids) => LibraryScope::Libraries(ids.clone()),
             };
             scoped_escalation(&caller, perm, &scope)?;
+        }
+    }
+    if id == caller.user_id() {
+        let roles = db::roles::list(&state.db).await.map_err(failed)?;
+        if !keeps_permission(
+            &target,
+            &roles,
+            None,
+            Some(&wanted),
+            Permission::RolesManage,
+        ) {
+            return Err(last_roles_manage());
         }
     }
 

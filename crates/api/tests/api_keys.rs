@@ -426,6 +426,38 @@ async fn a_key_never_holds_the_owner_role_or_creates_keys() {
 }
 
 #[tokio::test]
+async fn a_key_cannot_change_a_password() {
+    let app = App::new().await;
+    let (_, cookie, _) = app.member("m@example.com", &[]).await;
+    let (key, _) = app.key(&cookie, &[]).await;
+    let body = json!({
+        "currentPassword": PASSWORD,
+        "newPassword": "another long one"
+    });
+    let (status, _, reply) = app
+        .send(
+            Method::PUT,
+            "/api/v1/me/password",
+            As::Header(&key),
+            Some(body),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    assert_eq!(reply["code"], "session_required");
+
+    let body = json!({ "email": "m@example.com", "password": PASSWORD });
+    let (status, _, _) = app
+        .send(
+            Method::POST,
+            "/api/auth/sign-in/email",
+            As::Nobody,
+            Some(body),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn a_key_cannot_carry_a_permission_its_creator_lacks() {
     let app = App::new().await;
     let (_, cookie, _) = app.member("m@example.com", &["library:read"]).await;

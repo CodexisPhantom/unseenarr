@@ -4,9 +4,11 @@ use std::borrow::Cow;
 
 use axum::Json;
 use axum::extract::State;
+use axum::http::StatusCode;
 use better_auth::seaorm::sea_orm::EntityTrait;
+use better_auth::{Argon2PasswordHasher, PasswordHasher};
 use db::auth_schema::user;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use unseenarr_core::permission::Permission;
 use utoipa::openapi::RefOr;
 use utoipa::openapi::schema::{ObjectBuilder, Schema, Type};
@@ -14,7 +16,9 @@ use utoipa::{PartialSchema, ToSchema};
 
 use crate::AppState;
 use crate::access::Caller;
+use crate::audit::{Actor, Changes, ClientIp, Event, record};
 use crate::error::Problem;
+use crate::users::{password_matches, user_error, valid_password};
 
 /// The permission catalog as a string enum in OpenAPI, so the generated
 /// TypeScript `Permission` type cannot drift from `core`.
@@ -89,6 +93,75 @@ pub struct MeRole {
     /// `null` means all libraries; a list restricts the role assignment to
     /// those libraries.
     pub(crate) library_ids: Option<Vec<i32>>,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PasswordChange {
+    /// The current password, to confirm the change.
+    current_password: String,
+    /// The new password: 10 to 128 characters.
+    new_password: String,
+}
+
+/// Changes the signed-in user's password after confirming the current one.
+/// Every session of the user ends, including the current one, so they sign in
+/// again. A request made with an API key cannot change a password.
+#[utoipa::path(
+    put,
+    path = "/api/v1/me/password",
+    tag = "users",
+    request_body = PasswordChange,
+    responses(
+        (status = 204, description = "Changed; every session of the user ended"),
+        (status = 401, description = "Not signed in", body = Problem),
+        (status = 403, description = "The request used an API key, or the current password is wrong", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
+    )
+)]
+pub async fn change_password(
+    caller: Caller,
+    State(state): State<AppState>,
+    ip: ClientIp,
+    Json(body): Json<PasswordChange>,
+) -> Result<StatusCode, Problem> {
+    if caller.api_key().is_some() {
+        return Err(Problem::refused(
+            "session_required",
+            "Change the password signed in, not with an API key",
+        ));
+    }
+    valid_password("newPassword", &body.new_password)?;
+    if !password_matches(&state, caller.user_id(), &body.current_password).await? {
+        return Err(Problem::refused(
+            "wrong_password",
+            "The current password is wrong",
+        ));
+    }
+    let hash = Argon2PasswordHasher
+        .hash(&body.new_password)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "change password");
+            Problem::internal()
+        })?;
+    let actor = Actor::of(&state, &caller).await;
+    db::users::update(
+        &state.db,
+        caller.user_id(),
+        &db::users::UserUpdate {
+            password_hash: Some(hash),
+            delete_sessions: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(user_error)?;
+    let event = Event::new("user.password_changed")
+        .target("user", caller.user_id())
+        .data(Changes::new().secret("password").into_data());
+    record(&state, &actor, &ip, event).await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// The signed-in user, their roles and effective permissions. Authenticated,

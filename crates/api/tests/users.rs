@@ -554,6 +554,156 @@ async fn a_new_password_replaces_the_old_one_and_ends_sessions() {
 }
 
 #[tokio::test]
+async fn self_service_password_change_requires_the_current_password_and_ends_sessions() {
+    let app = App::new().await;
+    let (_, cookie, _) = app.member("m@example.com", &[]).await;
+    let (_, second_cookie, _) = app.sign_in("m@example.com", PASSWORD).await;
+    let second_cookie = second_cookie.unwrap();
+    let path = "/api/v1/me/password";
+
+    let (status, _, reply) = app
+        .send(
+            Method::PUT,
+            path,
+            Some(&cookie),
+            Some(json!({
+                "currentPassword": "not the password",
+                "newPassword": "another long one"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    assert_eq!(reply["code"], "wrong_password");
+    assert_eq!(app.me(&cookie).await, StatusCode::OK);
+
+    let (status, _, reply) = app
+        .send(
+            Method::PUT,
+            path,
+            Some(&cookie),
+            Some(json!({
+                "currentPassword": PASSWORD,
+                "newPassword": "short"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "newPassword");
+    assert_eq!(app.me(&cookie).await, StatusCode::OK);
+
+    let (status, _, reply) = app
+        .send(
+            Method::PUT,
+            path,
+            Some(&cookie),
+            Some(json!({
+                "currentPassword": PASSWORD,
+                "newPassword": "another long one"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+
+    // Both the current session and the other session ended.
+    assert_eq!(app.me(&cookie).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(app.me(&second_cookie).await, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = app.sign_in("m@example.com", PASSWORD).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = app.sign_in("m@example.com", "another long one").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, log) = app
+        .owner(
+            Method::GET,
+            "/api/v1/audit-log?action=user.password_changed",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{log}");
+    assert_eq!(log["items"][0]["action"], "user.password_changed");
+    assert_eq!(log["items"][0]["data"]["password"], "changed");
+}
+
+#[tokio::test]
+async fn self_lockout_guard_refuses_removing_your_own_last_role_path_to_roles_manage() {
+    let app = App::new().await;
+    let (id, cookie, _) = app
+        .member("admin@example.com", &["users:manage", "roles:manage"])
+        .await;
+    let path = format!("/api/v1/users/{id}");
+    let (status, _, reply) = app
+        .send(
+            Method::PATCH,
+            &path,
+            Some(&cookie),
+            Some(json!({ "roleIds": [] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "last_roles_manage");
+    let (_, _, me) = app
+        .send(Method::GET, "/api/v1/me", Some(&cookie), None)
+        .await;
+    assert_eq!(me["permissions"], json!(["users:manage", "roles:manage"]));
+
+    // Another user can lose the role without the guard.
+    let (other, _, _) = app.member("other@example.com", &["roles:manage"]).await;
+    let (status, _) = app
+        .owner(
+            Method::PATCH,
+            &format!("/api/v1/users/{other}"),
+            Some(json!({ "roleIds": [] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn self_lockout_guard_refuses_removing_your_own_last_direct_roles_manage_grant() {
+    let app = App::new().await;
+    let (id, cookie, role) = app.member("admin@example.com", &["users:manage"]).await;
+    let grants = format!("/api/v1/users/{id}/permissions");
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            &grants,
+            Some(json!({ "permissions": ["roles:manage"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let (status, _, reply) = app
+        .send(
+            Method::PUT,
+            &grants,
+            Some(&cookie),
+            Some(json!({ "permissions": [] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "last_roles_manage");
+
+    // A role that grants roles:manage keeps the same removal allowed.
+    let (status, _) = app
+        .owner(
+            Method::PATCH,
+            &format!("/api/v1/roles/{role}"),
+            Some(json!({ "permissions": ["users:manage", "roles:manage"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, reply) = app
+        .send(
+            Method::PUT,
+            &grants,
+            Some(&cookie),
+            Some(json!({ "permissions": [] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+}
+
+#[tokio::test]
 async fn deleting_a_user_removes_them_and_their_sessions() {
     let app = App::new().await;
     let (id, cookie, _) = app.member("m@example.com", &["library:read"]).await;

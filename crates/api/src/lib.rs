@@ -492,6 +492,7 @@ pub fn routes() -> ApiRouter {
         .public(routes!(health::health))
         .public(routes!(setup::status, setup::create))
         .authenticated(routes!(me::me))
+        .authenticated(routes!(me::change_password))
         .authenticated(routes!(events::stream_events))
         .authenticated(routes!(owner::transfer))
         .authenticated(routes!(roles::list_permissions))

@@ -982,6 +982,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/me/password": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Changes the signed-in user's password after confirming the current one.
+         *     Every session of the user ends, including the current one, so they sign in
+         *     again. A request made with an API key cannot change a password.
+         */
+        put: operations["change_password"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/me/requests": {
         parameters: {
             query?: never;
@@ -4302,6 +4323,12 @@ export interface components {
             title: string;
             /** Format: int32 */
             year?: number | null;
+        };
+        PasswordChange: {
+            /** @description The current password, to confirm the change. */
+            currentPassword: string;
+            /** @description The new password: 10 to 128 characters. */
+            newPassword: string;
         };
         /**
          * @description One entry of the permission catalog, `resource:action`.
@@ -8630,6 +8657,55 @@ export interface operations {
             };
         };
     };
+    change_password: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PasswordChange"];
+            };
+        };
+        responses: {
+            /** @description Changed; every session of the user ended */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The request used an API key, or the current password is wrong */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     list_my_requests: {
         parameters: {
             query?: never;
@@ -10994,7 +11070,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Users hold the role and `confirm` is not set */
+            /** @description Users hold the role and `confirm` is not set, or deleting it would remove the caller's last path to roles:manage */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -11048,7 +11124,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The name is taken */
+            /** @description The name is taken, or the change would remove the caller's last path to roles:manage */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -14215,7 +14291,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The email is taken, or this is the last Owner */
+            /** @description The email is taken, this is the last Owner, or the change would remove the caller's last path to roles:manage */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -14271,6 +14347,15 @@ export interface operations {
             };
             /** @description No such user */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The change would remove the caller's last path to roles:manage */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

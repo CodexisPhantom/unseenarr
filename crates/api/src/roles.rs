@@ -17,6 +17,7 @@ use crate::access::{Caller, Require, RolesManage, UsersManage};
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
 use crate::error::Problem;
 use crate::me::PermissionName;
+use crate::users::{keeps_permission, last_roles_manage};
 
 const NAME_MAX: usize = 64;
 
@@ -265,7 +266,7 @@ pub async fn create_role(
         (status = 200, description = "The changed role", body = Role),
         (status = 403, description = "The Owner role, or a permission the caller lacks", body = Problem),
         (status = 404, description = "No such role", body = Problem),
-        (status = 409, description = "The name is taken", body = Problem),
+        (status = 409, description = "The name is taken, or the change would remove the caller's last path to roles:manage", body = Problem),
         (status = 422, description = "Validation failed", body = Problem),
     )
 )]
@@ -290,10 +291,26 @@ pub async fn update_role(
     if let Some(permissions) = &permissions {
         escalation(&caller, permissions.iter().copied())?;
     }
+    let stored_permissions = permissions.as_ref().map(strings);
+    if let Some(stored) = &stored_permissions
+        && !caller.is_owner()
+    {
+        let target = db::users::find(&state.db, caller.user_id())
+            .await
+            .map_err(failed)?
+            .ok_or_else(Problem::unauthorized)?;
+        let mut roles = db::roles::list(&state.db).await.map_err(failed)?;
+        if let Some(role) = roles.iter_mut().find(|role| role.role.id == id) {
+            role.permissions = stored.clone();
+        }
+        if !keeps_permission(&target, &roles, None, None, Permission::RolesManage) {
+            return Err(last_roles_manage());
+        }
+    }
     let changes = RoleChanges {
         name,
         description: body.description.map(|text| text.trim().to_owned()),
-        permissions: permissions.as_ref().map(strings),
+        permissions: stored_permissions,
     };
     let updated = db::roles::update(&state.db, id, changes)
         .await
@@ -334,7 +351,7 @@ pub async fn update_role(
         (status = 204, description = "Deleted"),
         (status = 403, description = "The Owner role, or a permission the caller lacks", body = Problem),
         (status = 404, description = "No such role", body = Problem),
-        (status = 409, description = "Users hold the role and `confirm` is not set", body = Problem),
+        (status = 409, description = "Users hold the role and `confirm` is not set, or deleting it would remove the caller's last path to roles:manage", body = Problem),
     )
 )]
 pub async fn delete_role(
@@ -354,6 +371,32 @@ pub async fn delete_role(
             "role_in_use",
             "Users hold this role; confirm to delete it",
         ));
+    }
+    if !caller.is_owner()
+        && current
+            .permissions
+            .contains(Permission::RolesManage.as_str())
+    {
+        let target = db::users::find(&state.db, caller.user_id())
+            .await
+            .map_err(failed)?
+            .ok_or_else(Problem::unauthorized)?;
+        let roles = db::roles::list(&state.db).await.map_err(failed)?;
+        let wanted_roles: std::collections::BTreeMap<i32, Option<BTreeSet<i32>>> = target
+            .roles
+            .iter()
+            .filter(|role| role.id != id)
+            .map(|role| (role.id, None))
+            .collect();
+        if !keeps_permission(
+            &target,
+            &roles,
+            Some(&wanted_roles),
+            None,
+            Permission::RolesManage,
+        ) {
+            return Err(last_roles_manage());
+        }
     }
     let affected = users_with_role(&state, id).await?;
     db::roles::delete(&state.db, id).await.map_err(role_error)?;
