@@ -85,7 +85,10 @@ Any signed-in user changes their own password at Settings, Security
 (`PUT /api/v1/me/password`). The request carries the current password and
 the new password. The new password follows the same rule as creation: 10 to
 128 characters, no composition rules. A wrong current password answers 403
-`wrong_password`. The change ends every session of the user, including the
+`wrong_password` with a field error on `currentPassword`. Password change
+attempts reuse the database-backed limiter from sign-in: 3 requests per 10
+seconds per signed-in user and client IP, then 429 `rate_limited`. The change
+ends every session of the user, including the
 session that made the request, so the next sign-in uses the new password.
 API-key callers get 403 `session_required`. The audit row is
 `user.password_changed` and records only that the password changed.

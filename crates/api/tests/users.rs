@@ -574,6 +574,11 @@ async fn self_service_password_change_requires_the_current_password_and_ends_ses
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
     assert_eq!(reply["code"], "wrong_password");
+    assert_eq!(reply["errors"][0]["field"], "currentPassword");
+    assert_eq!(
+        reply["errors"][0]["message"],
+        "The current password is wrong"
+    );
     assert_eq!(app.me(&cookie).await, StatusCode::OK);
 
     let (status, _, reply) = app
@@ -622,6 +627,29 @@ async fn self_service_password_change_requires_the_current_password_and_ends_ses
     assert_eq!(status, StatusCode::OK, "{log}");
     assert_eq!(log["items"][0]["action"], "user.password_changed");
     assert_eq!(log["items"][0]["data"]["password"], "changed");
+}
+
+#[tokio::test]
+async fn repeated_password_change_attempts_are_rate_limited() {
+    let app = App::new().await;
+    let (_, cookie, _) = app.member("m@example.com", &[]).await;
+    let path = "/api/v1/me/password";
+    let body = json!({
+        "currentPassword": "not the password",
+        "newPassword": "another long one"
+    });
+    // The same rule as sign-in: 3 attempts per 10 seconds per user and IP.
+    for attempt in 1..=3 {
+        let (status, _, reply) = app
+            .send(Method::PUT, path, Some(&cookie), Some(body.clone()))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "attempt {attempt}: {reply}");
+        assert_eq!(reply["code"], "wrong_password");
+    }
+    let (status, _, reply) = app.send(Method::PUT, path, Some(&cookie), Some(body)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{reply}");
+    assert_eq!(reply["code"], "rate_limited");
+    assert_eq!(app.me(&cookie).await, StatusCode::OK);
 }
 
 #[tokio::test]

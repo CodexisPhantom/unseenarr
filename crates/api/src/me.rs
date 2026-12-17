@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
+use better_auth::middleware::EndpointRateLimit;
 use better_auth::seaorm::sea_orm::EntityTrait;
 use better_auth::{Argon2PasswordHasher, PasswordHasher};
 use db::auth_schema::user;
@@ -17,7 +18,7 @@ use utoipa::{PartialSchema, ToSchema};
 use crate::AppState;
 use crate::access::Caller;
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
-use crate::error::Problem;
+use crate::error::{FieldError, Problem};
 use crate::users::{password_matches, user_error, valid_password};
 
 /// The permission catalog as a string enum in OpenAPI, so the generated
@@ -104,6 +105,12 @@ pub struct PasswordChange {
     new_password: String,
 }
 
+/// Same rule as sign-in: 3 attempts per 10 seconds per user and client IP.
+const PASSWORD_CHANGE_RATE_LIMIT: EndpointRateLimit = EndpointRateLimit {
+    window: 10.0,
+    max_requests: 3.0,
+};
+
 /// Changes the signed-in user's password after confirming the current one.
 /// Every session of the user ends, including the current one, so they sign in
 /// again. A request made with an API key cannot change a password.
@@ -117,6 +124,7 @@ pub struct PasswordChange {
         (status = 401, description = "Not signed in", body = Problem),
         (status = 403, description = "The request used an API key, or the current password is wrong", body = Problem),
         (status = 422, description = "Validation failed", body = Problem),
+        (status = 429, description = "Too many attempts (`rate_limited`)", body = Problem),
     )
 )]
 pub async fn change_password(
@@ -132,11 +140,34 @@ pub async fn change_password(
         ));
     }
     valid_password("newPassword", &body.new_password)?;
-    if !password_matches(&state, caller.user_id(), &body.current_password).await? {
-        return Err(Problem::refused(
-            "wrong_password",
-            "The current password is wrong",
+    let key = format!(
+        "{}|{}|/api/v1/me/password",
+        caller.user_id(),
+        ip.as_deref().unwrap_or("no-trusted-ip")
+    );
+    let decision = state
+        .auth
+        .store()
+        .consume_rate_limit(&key, PASSWORD_CHANGE_RATE_LIMIT, 60.0)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "change password rate limit");
+            Problem::internal()
+        })?;
+    if !decision.allowed {
+        return Err(Problem::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many requests",
         ));
+    }
+    if !password_matches(&state, caller.user_id(), &body.current_password).await? {
+        let mut problem = Problem::refused("wrong_password", "The current password is wrong");
+        problem.errors.push(FieldError {
+            field: "currentPassword".to_owned(),
+            message: "The current password is wrong".to_owned(),
+        });
+        return Err(problem);
     }
     let hash = Argon2PasswordHasher
         .hash(&body.new_password)
