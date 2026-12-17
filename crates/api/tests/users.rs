@@ -732,6 +732,110 @@ async fn self_lockout_guard_refuses_removing_your_own_last_direct_roles_manage_g
 }
 
 #[tokio::test]
+async fn self_lockout_guard_checks_library_scopes_of_roles_manage() {
+    let app = App::new().await;
+    let lib = db::libraries::create(&app.state.db, "Kids".into())
+        .await
+        .unwrap()
+        .library
+        .id;
+    let (id, cookie, role) = app
+        .member("admin@example.com", &["users:manage", "roles:manage"])
+        .await;
+    let path = format!("/api/v1/users/{id}");
+    for library_ids in [json!([]), json!([lib])] {
+        let (status, _, reply) = app
+            .send(
+                Method::PATCH,
+                &path,
+                Some(&cookie),
+                Some(json!({
+                    "roleAssignments": [{ "roleId": role, "libraryIds": library_ids }]
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+        assert_eq!(reply["code"], "last_roles_manage");
+    }
+
+    let (grantee, grantee_cookie, _) = app.member("grantee@example.com", &["users:manage"]).await;
+    let grants = format!("/api/v1/users/{grantee}/permissions");
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            &grants,
+            Some(json!({ "permissions": ["roles:manage"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    for library_ids in [json!([]), json!([lib])] {
+        let (status, _, reply) = app
+            .send(
+                Method::PUT,
+                &grants,
+                Some(&grantee_cookie),
+                Some(json!({
+                    "scopedPermissions": [
+                        { "permission": "roles:manage", "libraryIds": library_ids }
+                    ]
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+        assert_eq!(reply["code"], "last_roles_manage");
+    }
+}
+
+#[tokio::test]
+async fn self_lockout_guard_keeps_a_scoped_roles_manage_path_non_empty() {
+    let app = App::new().await;
+    let lib = db::libraries::create(&app.state.db, "Kids".into())
+        .await
+        .unwrap()
+        .library
+        .id;
+    let (id, cookie, role) = app
+        .member("scoped@example.com", &["users:manage", "roles:manage"])
+        .await;
+    let path = format!("/api/v1/users/{id}");
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &path,
+            Some(json!({
+                "roleAssignments": [{ "roleId": role, "libraryIds": [lib] }]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let (status, _, reply) = app
+        .send(
+            Method::PATCH,
+            &path,
+            Some(&cookie),
+            Some(json!({
+                "roleAssignments": [{ "roleId": role, "libraryIds": [] }]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "last_roles_manage");
+
+    let (status, _, reply) = app
+        .send(
+            Method::PATCH,
+            &path,
+            Some(&cookie),
+            Some(json!({
+                "roleAssignments": [{ "roleId": role, "libraryIds": [lib] }]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+}
+
+#[tokio::test]
 async fn deleting_a_user_removes_them_and_their_sessions() {
     let app = App::new().await;
     let (id, cookie, _) = app.member("m@example.com", &["library:read"]).await;

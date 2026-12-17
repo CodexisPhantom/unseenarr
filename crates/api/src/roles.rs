@@ -17,7 +17,7 @@ use crate::access::{Caller, Require, RolesManage, UsersManage};
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
 use crate::error::Problem;
 use crate::me::PermissionName;
-use crate::users::{keeps_permission, last_roles_manage};
+use crate::users::{keeps_permission, last_roles_manage, permission_scope};
 
 const NAME_MAX: usize = 64;
 
@@ -300,10 +300,13 @@ pub async fn update_role(
             .map_err(failed)?
             .ok_or_else(Problem::unauthorized)?;
         let mut roles = db::roles::list(&state.db).await.map_err(failed)?;
+        let current_scope = permission_scope(&target, &roles, None, None, Permission::RolesManage);
         if let Some(role) = roles.iter_mut().find(|role| role.role.id == id) {
             role.permissions = stored.clone();
         }
-        if !keeps_permission(&target, &roles, None, None, Permission::RolesManage) {
+        let resulting_scope =
+            permission_scope(&target, &roles, None, None, Permission::RolesManage);
+        if !keeps_permission(&current_scope, &resulting_scope) {
             return Err(last_roles_manage());
         }
     }
@@ -382,19 +385,29 @@ pub async fn delete_role(
             .map_err(failed)?
             .ok_or_else(Problem::unauthorized)?;
         let roles = db::roles::list(&state.db).await.map_err(failed)?;
+        let current_scope = permission_scope(&target, &roles, None, None, Permission::RolesManage);
         let wanted_roles: std::collections::BTreeMap<i32, Option<BTreeSet<i32>>> = target
             .roles
             .iter()
             .filter(|role| role.id != id)
-            .map(|role| (role.id, None))
+            .map(|role| {
+                let scope = target
+                    .role_scopes
+                    .get(&role.id)
+                    .cloned()
+                    .flatten()
+                    .map(|ids| ids.into_iter().collect());
+                (role.id, scope)
+            })
             .collect();
-        if !keeps_permission(
+        let resulting_scope = permission_scope(
             &target,
             &roles,
             Some(&wanted_roles),
             None,
             Permission::RolesManage,
-        ) {
+        );
+        if !keeps_permission(&current_scope, &resulting_scope) {
             return Err(last_roles_manage());
         }
     }

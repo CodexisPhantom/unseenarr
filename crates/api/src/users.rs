@@ -452,33 +452,89 @@ pub(crate) async fn password_matches(
         .map_err(failed)
 }
 
-/// Whether the user keeps `permission` with the proposed roles and direct
-/// grants. `wanted_roles` and `wanted_grants` replace the stored sets when
-/// given; `None` keeps them as they are.
-pub(crate) fn keeps_permission(
+/// The effective library scope of `permission` for `target`. `wanted_roles`
+/// and `wanted_grants` replace the stored sets when given; `None` keeps them.
+/// `roles` supplies each role's permissions, so a role edit can pass the
+/// proposed set.
+pub(crate) fn permission_scope(
     target: &UserDetail,
     roles: &[RoleDetail],
     wanted_roles: Option<&BTreeMap<i32, Option<BTreeSet<i32>>>>,
     wanted_grants: Option<&BTreeMap<Permission, Option<BTreeSet<i32>>>>,
     permission: Permission,
-) -> bool {
-    let role_ids: BTreeSet<i32> = match wanted_roles {
-        Some(wanted) => wanted.keys().copied().collect(),
-        None => target.roles.iter().map(|role| role.id).collect(),
+) -> LibraryScope {
+    let role_has_permission = |role_id: i32| {
+        roles.iter().any(|role| {
+            role.role.id == role_id
+                && (role.role.is_owner || role.permissions.contains(permission.as_str()))
+        })
     };
-    if role_ids.iter().any(|id| {
-        roles
-            .iter()
-            .find(|role| role.role.id == *id)
-            .is_some_and(|role| {
-                role.role.is_owner || role.permissions.contains(permission.as_str())
-            })
-    }) {
-        return true;
+    let mut scope = LibraryScope::none();
+    match wanted_roles {
+        Some(wanted) => {
+            for (&role_id, library_ids) in wanted {
+                if !role_has_permission(role_id) {
+                    continue;
+                }
+                let role_scope = match library_ids {
+                    None => LibraryScope::All,
+                    Some(ids) => LibraryScope::Libraries(ids.clone()),
+                };
+                scope.union_with(&role_scope);
+            }
+        }
+        None => {
+            for role in &target.roles {
+                if !role_has_permission(role.id) {
+                    continue;
+                }
+                let role_scope = match target.role_scopes.get(&role.id).cloned().flatten() {
+                    None => LibraryScope::All,
+                    Some(ids) => LibraryScope::Libraries(ids.into_iter().collect()),
+                };
+                scope.union_with(&role_scope);
+            }
+        }
     }
     match wanted_grants {
-        Some(wanted) => wanted.contains_key(&permission),
-        None => target.permissions.contains(permission.as_str()),
+        Some(wanted) => {
+            if let Some(library_ids) = wanted.get(&permission) {
+                let grant_scope = match library_ids {
+                    None => LibraryScope::All,
+                    Some(ids) => LibraryScope::Libraries(ids.clone()),
+                };
+                scope.union_with(&grant_scope);
+            }
+        }
+        None => {
+            if target.permissions.contains(permission.as_str()) {
+                let grant_scope = match target
+                    .permission_scopes
+                    .get(permission.as_str())
+                    .cloned()
+                    .flatten()
+                {
+                    None => LibraryScope::All,
+                    Some(ids) => LibraryScope::Libraries(ids.into_iter().collect()),
+                };
+                scope.union_with(&grant_scope);
+            }
+        }
+    }
+    scope
+}
+
+/// Whether the resulting scope keeps `permission` usable at the level the
+/// caller had. A caller holding it over all libraries must keep an
+/// all-libraries path; otherwise a non-empty path must remain.
+pub(crate) fn keeps_permission(current: &LibraryScope, resulting: &LibraryScope) -> bool {
+    if current.is_all() {
+        resulting.is_all()
+    } else {
+        match resulting {
+            LibraryScope::All => true,
+            LibraryScope::Libraries(ids) => !ids.is_empty(),
+        }
     }
 }
 
@@ -683,9 +739,13 @@ pub async fn update_user(
     keep_last_owner(&state, &target, keeps_owner_role && enabled_after).await?;
     if id == caller.user_id()
         && let Some((wanted, _)) = &wanted_with_field
-        && !keeps_permission(&target, &roles, Some(wanted), None, Permission::RolesManage)
     {
-        return Err(last_roles_manage());
+        let current_scope = permission_scope(&target, &roles, None, None, Permission::RolesManage);
+        let resulting_scope =
+            permission_scope(&target, &roles, Some(wanted), None, Permission::RolesManage);
+        if !keeps_permission(&current_scope, &resulting_scope) {
+            return Err(last_roles_manage());
+        }
     }
 
     // Hash before the transaction opens. The profile, roles, password,
@@ -868,13 +928,15 @@ pub async fn set_user_permissions(
     }
     if id == caller.user_id() {
         let roles = db::roles::list(&state.db).await.map_err(failed)?;
-        if !keeps_permission(
+        let current_scope = permission_scope(&target, &roles, None, None, Permission::RolesManage);
+        let resulting_scope = permission_scope(
             &target,
             &roles,
             None,
             Some(&wanted),
             Permission::RolesManage,
-        ) {
+        );
+        if !keeps_permission(&current_scope, &resulting_scope) {
             return Err(last_roles_manage());
         }
     }

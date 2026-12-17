@@ -388,6 +388,66 @@ async fn self_lockout_guard_refuses_removing_your_own_role_path_to_roles_manage(
 }
 
 #[tokio::test]
+async fn self_lockout_guard_keeps_role_scopes_when_deleting_a_role() {
+    let app = App::new().await;
+    let lib = db::libraries::create(&app.state.db, "Kids".into())
+        .await
+        .unwrap()
+        .library
+        .id;
+    let (id, cookie, all_role) = app.member("m@example.com", &["roles:manage"]).await;
+    let scoped = db::roles::create(
+        &app.state.db,
+        "Scoped roles",
+        None,
+        &["roles:manage".to_owned()].into(),
+    )
+    .await
+    .unwrap()
+    .role
+    .id;
+    db::users::set_role_assignments(
+        &app.state.db,
+        &id,
+        &[
+            db::users::RoleAssignment {
+                role_id: all_role,
+                library_ids: None,
+            },
+            db::users::RoleAssignment {
+                role_id: scoped,
+                library_ids: Some([lib].into()),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+
+    // Deleting the all-library role would leave only the Kids scope.
+    let (status, _, reply) = app
+        .send(
+            Method::DELETE,
+            &format!("/api/v1/roles/{all_role}?confirm=true"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "last_roles_manage");
+
+    // The scoped role can go because the all-library role remains.
+    let (status, _, reply) = app
+        .send(
+            Method::DELETE,
+            &format!("/api/v1/roles/{scoped}?confirm=true"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+}
+
+#[tokio::test]
 async fn a_changed_role_applies_on_the_next_request() {
     let app = App::new().await;
     let (_, cookie, role) = app.member("m@example.com", &["library:read"]).await;
