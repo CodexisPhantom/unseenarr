@@ -1,12 +1,13 @@
 //! Roles and the permission catalog (docs/15-permissions.md, "Custom roles"
 //! and "Escalation rules").
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use db::roles::{RoleChanges, RoleDetail, RoleError};
+use sea_orm::ConnectionTrait;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use unseenarr_core::permission::{LibraryScope, Permission, can_grant_scoped};
@@ -151,15 +152,18 @@ fn strings(permissions: &BTreeSet<Permission>) -> BTreeSet<String> {
     permissions.iter().map(|p| p.as_str().to_owned()).collect()
 }
 
-async fn load(state: &AppState, id: i32) -> Result<RoleDetail, Problem> {
-    db::roles::find(&state.db, id)
+async fn load(conn: &impl ConnectionTrait, id: i32) -> Result<RoleDetail, Problem> {
+    db::roles::find(conn, id)
         .await
         .map_err(failed)?
         .ok_or_else(Problem::not_found)
 }
 
-async fn users_with_role(state: &AppState, role_id: i32) -> Result<Vec<String>, Problem> {
-    db::access::users_of_role(&state.db, role_id)
+async fn users_with_role(
+    conn: &impl ConnectionTrait,
+    role_id: i32,
+) -> Result<Vec<String>, Problem> {
+    db::access::users_of_role(conn, role_id)
         .await
         .map_err(failed)
 }
@@ -277,11 +281,6 @@ pub async fn update_role(
     Path(id): Path<i32>,
     Json(body): Json<RolePatch>,
 ) -> Result<Json<Role>, Problem> {
-    let current = load(&state, id).await?;
-    if current.role.is_owner {
-        return Err(owner_role());
-    }
-    escalation(&caller, known(&current.permissions))?;
     let name = body.name.as_deref().map(valid_name).transpose()?;
     let permissions = body
         .permissions
@@ -292,34 +291,59 @@ pub async fn update_role(
         escalation(&caller, permissions.iter().copied())?;
     }
     let stored_permissions = permissions.as_ref().map(strings);
-    if let Some(stored) = &stored_permissions
-        && !caller.is_owner()
-    {
-        let target = db::users::find(&state.db, caller.user_id())
+    let description = body.description.map(|text| text.trim().to_owned());
+
+    let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
+    let result: Result<(RoleDetail, RoleDetail), Problem> = async {
+        let current = load(&txn, id).await?;
+        if current.role.is_owner {
+            return Err(owner_role());
+        }
+        escalation(&caller, known(&current.permissions))?;
+        if let Some(stored) = &stored_permissions
+            && !caller.is_owner()
+        {
+            let target = db::users::find(&txn, caller.user_id())
+                .await
+                .map_err(failed)?
+                .ok_or_else(Problem::unauthorized)?;
+            let mut roles = db::roles::list(&txn).await.map_err(failed)?;
+            let current_scope =
+                permission_scope(&target, &roles, None, None, Permission::RolesManage);
+            if let Some(role) = roles.iter_mut().find(|role| role.role.id == id) {
+                role.permissions = stored.clone();
+            }
+            let resulting_scope =
+                permission_scope(&target, &roles, None, None, Permission::RolesManage);
+            if !keeps_permission(&current_scope, &resulting_scope) {
+                return Err(last_roles_manage());
+            }
+        }
+        let changes = RoleChanges {
+            name,
+            description,
+            permissions: stored_permissions.clone(),
+        };
+        let updated = db::roles::update_in(&txn, id, changes)
             .await
-            .map_err(failed)?
-            .ok_or_else(Problem::unauthorized)?;
-        let mut roles = db::roles::list(&state.db).await.map_err(failed)?;
-        let current_scope = permission_scope(&target, &roles, None, None, Permission::RolesManage);
-        if let Some(role) = roles.iter_mut().find(|role| role.role.id == id) {
-            role.permissions = stored.clone();
-        }
-        let resulting_scope =
-            permission_scope(&target, &roles, None, None, Permission::RolesManage);
-        if !keeps_permission(&current_scope, &resulting_scope) {
-            return Err(last_roles_manage());
-        }
+            .map_err(role_error)?;
+        Ok((current, updated))
     }
-    let changes = RoleChanges {
-        name,
-        description: body.description.map(|text| text.trim().to_owned()),
-        permissions: stored_permissions,
+    .await;
+    let (current, updated) = match result {
+        Ok(pair) => {
+            txn.commit().await.map_err(failed)?;
+            pair
+        }
+        Err(problem) => {
+            if let Err(error) = txn.rollback().await {
+                tracing::error!(%error, "rollback role update");
+            }
+            return Err(problem);
+        }
     };
-    let updated = db::roles::update(&state.db, id, changes)
-        .await
-        .map_err(role_error)?;
     if current.permissions != updated.permissions {
-        for user_id in users_with_role(&state, id).await? {
+        for user_id in users_with_role(&state.db, id).await? {
             state.publish_permissions_changed(&user_id);
         }
     }
@@ -364,55 +388,73 @@ pub async fn delete_role(
     Path(id): Path<i32>,
     Query(params): Query<DeleteParams>,
 ) -> Result<StatusCode, Problem> {
-    let current = load(&state, id).await?;
-    if current.role.is_owner {
-        return Err(owner_role());
-    }
-    escalation(&caller, known(&current.permissions))?;
-    if current.users > 0 && params.confirm != Some(true) {
-        return Err(Problem::conflict(
-            "role_in_use",
-            "Users hold this role; confirm to delete it",
-        ));
-    }
-    if !caller.is_owner()
-        && current
-            .permissions
-            .contains(Permission::RolesManage.as_str())
-    {
-        let target = db::users::find(&state.db, caller.user_id())
-            .await
-            .map_err(failed)?
-            .ok_or_else(Problem::unauthorized)?;
-        let roles = db::roles::list(&state.db).await.map_err(failed)?;
-        let current_scope = permission_scope(&target, &roles, None, None, Permission::RolesManage);
-        let wanted_roles: std::collections::BTreeMap<i32, Option<BTreeSet<i32>>> = target
-            .roles
-            .iter()
-            .filter(|role| role.id != id)
-            .map(|role| {
-                let scope = target
-                    .role_scopes
-                    .get(&role.id)
-                    .cloned()
-                    .flatten()
-                    .map(|ids| ids.into_iter().collect());
-                (role.id, scope)
-            })
-            .collect();
-        let resulting_scope = permission_scope(
-            &target,
-            &roles,
-            Some(&wanted_roles),
-            None,
-            Permission::RolesManage,
-        );
-        if !keeps_permission(&current_scope, &resulting_scope) {
-            return Err(last_roles_manage());
+    let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
+    let result: Result<(RoleDetail, Vec<String>), Problem> = async {
+        let current = load(&txn, id).await?;
+        if current.role.is_owner {
+            return Err(owner_role());
         }
+        escalation(&caller, known(&current.permissions))?;
+        if current.users > 0 && params.confirm != Some(true) {
+            return Err(Problem::conflict(
+                "role_in_use",
+                "Users hold this role; confirm to delete it",
+            ));
+        }
+        if !caller.is_owner()
+            && current
+                .permissions
+                .contains(Permission::RolesManage.as_str())
+        {
+            let target = db::users::find(&txn, caller.user_id())
+                .await
+                .map_err(failed)?
+                .ok_or_else(Problem::unauthorized)?;
+            let roles = db::roles::list(&txn).await.map_err(failed)?;
+            let current_scope =
+                permission_scope(&target, &roles, None, None, Permission::RolesManage);
+            let wanted_roles: BTreeMap<i32, Option<BTreeSet<i32>>> = target
+                .roles
+                .iter()
+                .filter(|role| role.id != id)
+                .map(|role| {
+                    let scope = target
+                        .role_scopes
+                        .get(&role.id)
+                        .cloned()
+                        .flatten()
+                        .map(|ids| ids.into_iter().collect());
+                    (role.id, scope)
+                })
+                .collect();
+            let resulting_scope = permission_scope(
+                &target,
+                &roles,
+                Some(&wanted_roles),
+                None,
+                Permission::RolesManage,
+            );
+            if !keeps_permission(&current_scope, &resulting_scope) {
+                return Err(last_roles_manage());
+            }
+        }
+        let affected = users_with_role(&txn, id).await?;
+        db::roles::delete(&txn, id).await.map_err(role_error)?;
+        Ok((current, affected))
     }
-    let affected = users_with_role(&state, id).await?;
-    db::roles::delete(&state.db, id).await.map_err(role_error)?;
+    .await;
+    let (current, affected) = match result {
+        Ok(pair) => {
+            txn.commit().await.map_err(failed)?;
+            pair
+        }
+        Err(problem) => {
+            if let Err(error) = txn.rollback().await {
+                tracing::error!(%error, "rollback role delete");
+            }
+            return Err(problem);
+        }
+    };
     for user_id in affected {
         state.publish_permissions_changed(&user_id);
     }

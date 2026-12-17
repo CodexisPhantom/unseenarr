@@ -63,7 +63,7 @@ impl From<DbErr> for UserError {
 }
 
 /// Ids of the disabled users. The auth policy loads them at startup.
-pub async fn disabled_ids(db: &DatabaseConnection) -> Result<BTreeSet<String>, DbErr> {
+pub async fn disabled_ids(db: &impl ConnectionTrait) -> Result<BTreeSet<String>, DbErr> {
     let rows = db
         .query_all_raw(Statement::from_string(
             db.get_database_backend(),
@@ -76,7 +76,7 @@ pub async fn disabled_ids(db: &DatabaseConnection) -> Result<BTreeSet<String>, D
 /// Whether one user is disabled. The session extractor checks this on every
 /// request, so a session that survived the flag being set still stops here.
 /// A user with no row reports false, as the role and grant queries do.
-pub async fn is_disabled(db: &DatabaseConnection, id: &str) -> Result<bool, DbErr> {
+pub async fn is_disabled(db: &impl ConnectionTrait, id: &str) -> Result<bool, DbErr> {
     let row = db
         .query_one_raw(Statement::from_sql_and_values(
             db.get_database_backend(),
@@ -105,7 +105,7 @@ pub async fn set_disabled(
 }
 
 /// Every user, ordered by name.
-pub async fn list(db: &DatabaseConnection) -> Result<Vec<UserDetail>, DbErr> {
+pub async fn list(db: &impl ConnectionTrait) -> Result<Vec<UserDetail>, DbErr> {
     let users = user::Entity::find()
         .order_by_asc(user::Column::Name)
         .all(db)
@@ -198,7 +198,7 @@ pub async fn list(db: &DatabaseConnection) -> Result<Vec<UserDetail>, DbErr> {
         .collect())
 }
 
-pub async fn find(db: &DatabaseConnection, id: &str) -> Result<Option<UserDetail>, DbErr> {
+pub async fn find(db: &impl ConnectionTrait, id: &str) -> Result<Option<UserDetail>, DbErr> {
     Ok(list(db)
         .await?
         .into_iter()
@@ -206,7 +206,7 @@ pub async fn find(db: &DatabaseConnection, id: &str) -> Result<Option<UserDetail
 }
 
 /// Enabled users who hold the Owner role.
-pub async fn enabled_owners(db: &DatabaseConnection) -> Result<Vec<String>, DbErr> {
+pub async fn enabled_owners(db: &impl ConnectionTrait) -> Result<Vec<String>, DbErr> {
     Ok(list(db)
         .await?
         .into_iter()
@@ -324,9 +324,20 @@ pub async fn update(
     update: &UserUpdate,
 ) -> Result<(), UserError> {
     let txn = db.begin().await?;
+    update_in(&txn, id, update).await?;
+    txn.commit().await?;
+    Ok(())
+}
+
+/// Applies a [`UserUpdate`] on `conn` without opening a transaction.
+pub async fn update_in(
+    conn: &impl ConnectionTrait,
+    id: &str,
+    update: &UserUpdate,
+) -> Result<(), UserError> {
     if update.name.is_some() || update.email.is_some() {
         let mut model: user::ActiveModel = user::Entity::find_by_id(id)
-            .one(&txn)
+            .one(conn)
             .await?
             .ok_or(UserError::NotFound)?
             .into();
@@ -337,25 +348,24 @@ pub async fn update(
             model.email = Set(Some(email.clone()));
         }
         model.updated_at = Set(sea_orm::prelude::ChronoUtc::now());
-        model.update(&txn).await?;
-    } else if user::Entity::find_by_id(id).one(&txn).await?.is_none() {
+        model.update(conn).await?;
+    } else if user::Entity::find_by_id(id).one(conn).await?.is_none() {
         return Err(UserError::NotFound);
     }
     if let Some(assignments) = &update.role_assignments {
-        replace_role_assignments(&txn, id, assignments).await?;
+        replace_role_assignments(conn, id, assignments).await?;
     }
     if let Some(hash) = &update.password_hash
-        && !set_password_in(&txn, id, hash).await?
+        && !set_password_in(conn, id, hash).await?
     {
         return Err(UserError::NoPasswordAccount);
     }
     if let Some(disabled) = update.disabled {
-        set_disabled(&txn, id, disabled).await?;
+        set_disabled(conn, id, disabled).await?;
     }
     if update.delete_sessions {
-        delete_sessions_in(&txn, id).await?;
+        delete_sessions_in(conn, id).await?;
     }
-    txn.commit().await?;
     Ok(())
 }
 
@@ -455,9 +465,19 @@ pub async fn set_scoped_permissions(
     grants: &[PermissionGrant],
 ) -> Result<(), DbErr> {
     let txn = db.begin().await?;
+    set_scoped_permissions_in(&txn, id, grants).await?;
+    txn.commit().await
+}
+
+/// Replaces the direct grants of a user on `conn` without opening a transaction.
+pub async fn set_scoped_permissions_in(
+    conn: &impl ConnectionTrait,
+    id: &str,
+    grants: &[PermissionGrant],
+) -> Result<(), DbErr> {
     user_permissions::Entity::delete_many()
         .filter(user_permissions::Column::UserId.eq(id))
-        .exec(&txn)
+        .exec(conn)
         .await?;
     if !grants.is_empty() {
         user_permissions::Entity::insert_many(grants.iter().map(|entry| {
@@ -467,7 +487,7 @@ pub async fn set_scoped_permissions(
                 all_libraries: Set(entry.library_ids.is_none()),
             }
         }))
-        .exec(&txn)
+        .exec(conn)
         .await?;
         let mut library_rows = Vec::new();
         for entry in grants {
@@ -483,11 +503,11 @@ pub async fn set_scoped_permissions(
         }
         if !library_rows.is_empty() {
             user_permission_libraries::Entity::insert_many(library_rows)
-                .exec(&txn)
+                .exec(conn)
                 .await?;
         }
     }
-    txn.commit().await
+    Ok(())
 }
 
 async fn set_password_in(conn: &impl ConnectionTrait, id: &str, hash: &str) -> Result<bool, DbErr> {

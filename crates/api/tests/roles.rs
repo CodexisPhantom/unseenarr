@@ -448,6 +448,72 @@ async fn self_lockout_guard_keeps_role_scopes_when_deleting_a_role() {
 }
 
 #[tokio::test]
+async fn concurrent_role_edit_and_grant_removal_cannot_remove_every_path() {
+    let app = App::new().await;
+    let (id, cookie, admin_role) = app.member("m@example.com", &["users:manage"]).await;
+    let role_manager = db::roles::create(
+        &app.state.db,
+        "Role manager",
+        None,
+        &["roles:manage".to_owned()].into(),
+    )
+    .await
+    .unwrap()
+    .role
+    .id;
+    db::users::set_role_assignments(
+        &app.state.db,
+        &id,
+        &[
+            db::users::RoleAssignment {
+                role_id: admin_role,
+                library_ids: None,
+            },
+            db::users::RoleAssignment {
+                role_id: role_manager,
+                library_ids: None,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let grants = format!("/api/v1/users/{id}/permissions");
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            &grants,
+            Some(json!({ "permissions": ["roles:manage"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let role_path = format!("/api/v1/roles/{role_manager}");
+    let strip_role = json!({ "permissions": [] });
+    let strip_grant = json!({ "permissions": [] });
+    let ((first, _, first_reply), (second, _, second_reply)) = tokio::join!(
+        app.send(Method::PATCH, &role_path, Some(&cookie), Some(strip_role),),
+        app.send(Method::PUT, &grants, Some(&cookie), Some(strip_grant),),
+    );
+    let mut statuses = [first, second];
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [StatusCode::OK, StatusCode::CONFLICT],
+        "{first_reply} {second_reply}"
+    );
+    let loser = if first == StatusCode::CONFLICT {
+        first_reply
+    } else {
+        second_reply
+    };
+    assert_eq!(loser["code"], "last_roles_manage");
+    let (_, _, me) = app
+        .send(Method::GET, "/api/v1/me", Some(&cookie), None)
+        .await;
+    assert_eq!(me["permissions"], json!(["users:manage", "roles:manage"]));
+}
+
+#[tokio::test]
 async fn a_changed_role_applies_on_the_next_request() {
     let app = App::new().await;
     let (_, cookie, role) = app.member("m@example.com", &["library:read"]).await;

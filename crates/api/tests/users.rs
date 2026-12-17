@@ -836,6 +836,74 @@ async fn self_lockout_guard_keeps_a_scoped_roles_manage_path_non_empty() {
 }
 
 #[tokio::test]
+async fn concurrent_self_lockout_requests_cannot_remove_every_path() {
+    let app = App::new().await;
+    let (id, cookie, admin_role) = app.member("admin@example.com", &["users:manage"]).await;
+    let role_manager = db::roles::create(
+        &app.state.db,
+        "Role manager",
+        None,
+        &["roles:manage".to_owned()].into(),
+    )
+    .await
+    .unwrap()
+    .role
+    .id;
+    db::users::set_role_assignments(
+        &app.state.db,
+        &id,
+        &[
+            db::users::RoleAssignment {
+                role_id: admin_role,
+                library_ids: None,
+            },
+            db::users::RoleAssignment {
+                role_id: role_manager,
+                library_ids: None,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let grants = format!("/api/v1/users/{id}/permissions");
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            &grants,
+            Some(json!({ "permissions": ["roles:manage"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let path = format!("/api/v1/users/{id}");
+    let remove_role = json!({
+        "roleAssignments": [{ "roleId": admin_role, "libraryIds": null }]
+    });
+    let remove_grant = json!({ "permissions": [] });
+    let ((first, _, first_reply), (second, _, second_reply)) = tokio::join!(
+        app.send(Method::PATCH, &path, Some(&cookie), Some(remove_role)),
+        app.send(Method::PUT, &grants, Some(&cookie), Some(remove_grant)),
+    );
+    let mut statuses = [first, second];
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [StatusCode::OK, StatusCode::CONFLICT],
+        "{first_reply} {second_reply}"
+    );
+    let loser = if first == StatusCode::CONFLICT {
+        first_reply
+    } else {
+        second_reply
+    };
+    assert_eq!(loser["code"], "last_roles_manage");
+    let (_, _, me) = app
+        .send(Method::GET, "/api/v1/me", Some(&cookie), None)
+        .await;
+    assert_eq!(me["permissions"], json!(["users:manage", "roles:manage"]));
+}
+
+#[tokio::test]
 async fn deleting_a_user_removes_them_and_their_sessions() {
     let app = App::new().await;
     let (id, cookie, _) = app.member("m@example.com", &["library:read"]).await;
