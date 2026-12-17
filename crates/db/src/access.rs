@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use sea_orm::{ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
+};
 use unseenarr_core::permission::LibraryScope;
 
 use crate::entities::{
@@ -96,7 +98,7 @@ pub async fn roles_of_user(
 }
 
 /// The ids of the users holding `role_id`, ordered by user id.
-pub async fn users_of_role(db: &DatabaseConnection, role_id: i32) -> Result<Vec<String>, DbErr> {
+pub async fn users_of_role(db: &impl ConnectionTrait, role_id: i32) -> Result<Vec<String>, DbErr> {
     Ok(user_roles::Entity::find()
         .filter(user_roles::Column::RoleId.eq(role_id))
         .order_by_asc(user_roles::Column::UserId)

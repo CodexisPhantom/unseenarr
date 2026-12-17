@@ -335,6 +335,185 @@ async fn deleting_a_role_in_use_needs_confirmation() {
 }
 
 #[tokio::test]
+async fn self_lockout_guard_refuses_removing_your_own_role_path_to_roles_manage() {
+    let app = App::new().await;
+    let (id, cookie, role) = app.member("m@example.com", &["roles:manage"]).await;
+    let path = format!("/api/v1/roles/{role}");
+
+    let (status, _, reply) = app
+        .send(
+            Method::PATCH,
+            &path,
+            Some(&cookie),
+            Some(json!({ "permissions": [] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "last_roles_manage");
+
+    let (status, _, reply) = app
+        .send(
+            Method::DELETE,
+            &format!("{path}?confirm=true"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "last_roles_manage");
+
+    let (_, _, me) = app
+        .send(Method::GET, "/api/v1/me", Some(&cookie), None)
+        .await;
+    assert_eq!(me["permissions"], json!(["roles:manage"]));
+
+    // A direct grant keeps the caller's access, so the role can lose it.
+    let (status, _) = app
+        .owner(
+            Method::PUT,
+            &format!("/api/v1/users/{id}/permissions"),
+            Some(json!({ "permissions": ["roles:manage"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, reply) = app
+        .send(
+            Method::PATCH,
+            &path,
+            Some(&cookie),
+            Some(json!({ "permissions": [] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+}
+
+#[tokio::test]
+async fn self_lockout_guard_keeps_role_scopes_when_deleting_a_role() {
+    let app = App::new().await;
+    let lib = db::libraries::create(&app.state.db, "Kids".into())
+        .await
+        .unwrap()
+        .library
+        .id;
+    let (id, cookie, all_role) = app.member("m@example.com", &["roles:manage"]).await;
+    let scoped = db::roles::create(
+        &app.state.db,
+        "Scoped roles",
+        None,
+        &["roles:manage".to_owned()].into(),
+    )
+    .await
+    .unwrap()
+    .role
+    .id;
+    db::users::set_role_assignments(
+        &app.state.db,
+        &id,
+        &[
+            db::users::RoleAssignment {
+                role_id: all_role,
+                library_ids: None,
+            },
+            db::users::RoleAssignment {
+                role_id: scoped,
+                library_ids: Some([lib].into()),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+
+    // Deleting the all-library role would leave only the Kids scope.
+    let (status, _, reply) = app
+        .send(
+            Method::DELETE,
+            &format!("/api/v1/roles/{all_role}?confirm=true"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "last_roles_manage");
+
+    // The scoped role can go because the all-library role remains.
+    let (status, _, reply) = app
+        .send(
+            Method::DELETE,
+            &format!("/api/v1/roles/{scoped}?confirm=true"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+}
+
+#[tokio::test]
+async fn concurrent_role_edit_and_grant_removal_cannot_remove_every_path() {
+    let app = App::new().await;
+    let (id, cookie, admin_role) = app.member("m@example.com", &["users:manage"]).await;
+    let role_manager = db::roles::create(
+        &app.state.db,
+        "Role manager",
+        None,
+        &["roles:manage".to_owned()].into(),
+    )
+    .await
+    .unwrap()
+    .role
+    .id;
+    db::users::set_role_assignments(
+        &app.state.db,
+        &id,
+        &[
+            db::users::RoleAssignment {
+                role_id: admin_role,
+                library_ids: None,
+            },
+            db::users::RoleAssignment {
+                role_id: role_manager,
+                library_ids: None,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let grants = format!("/api/v1/users/{id}/permissions");
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            &grants,
+            Some(json!({ "permissions": ["roles:manage"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let role_path = format!("/api/v1/roles/{role_manager}");
+    let strip_role = json!({ "permissions": [] });
+    let strip_grant = json!({ "permissions": [] });
+    let ((first, _, first_reply), (second, _, second_reply)) = tokio::join!(
+        app.send(Method::PATCH, &role_path, Some(&cookie), Some(strip_role),),
+        app.send(Method::PUT, &grants, Some(&cookie), Some(strip_grant),),
+    );
+    let mut statuses = [first, second];
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [StatusCode::OK, StatusCode::CONFLICT],
+        "{first_reply} {second_reply}"
+    );
+    let loser = if first == StatusCode::CONFLICT {
+        first_reply
+    } else {
+        second_reply
+    };
+    assert_eq!(loser["code"], "last_roles_manage");
+    let (_, _, me) = app
+        .send(Method::GET, "/api/v1/me", Some(&cookie), None)
+        .await;
+    assert_eq!(me["permissions"], json!(["users:manage", "roles:manage"]));
+}
+
+#[tokio::test]
 async fn a_changed_role_applies_on_the_next_request() {
     let app = App::new().await;
     let (_, cookie, role) = app.member("m@example.com", &["library:read"]).await;

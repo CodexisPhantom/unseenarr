@@ -328,6 +328,11 @@ fn app_router_passes_route_coverage() {
                 access: Some(Access::Authenticated),
             },
             RouteEntry {
+                method: Method::PUT,
+                path: "/api/v1/me/password".to_owned(),
+                access: Some(Access::Authenticated),
+            },
+            RouteEntry {
                 method: Method::GET,
                 path: "/api/v1/events".to_owned(),
                 access: Some(Access::Authenticated),

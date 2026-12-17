@@ -15,6 +15,7 @@ use db::users::{
     PermissionGrant as StoredPermissionGrant, RoleAssignment as StoredRoleAssignment, UserDetail,
     UserError,
 };
+use sea_orm::ConnectionTrait;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -169,7 +170,7 @@ fn failed(error: impl std::fmt::Display) -> Problem {
     Problem::internal()
 }
 
-fn user_error(error: UserError) -> Problem {
+pub(crate) fn user_error(error: UserError) -> Problem {
     match error {
         UserError::NotFound => Problem::not_found(),
         UserError::EmailTaken => Problem::conflict("email_taken", "A user has this email"),
@@ -184,8 +185,8 @@ fn is_owner(detail: &UserDetail) -> bool {
     detail.roles.iter().any(|role| role.is_owner)
 }
 
-async fn load(state: &AppState, id: &str) -> Result<UserDetail, Problem> {
-    db::users::find(&state.db, id)
+async fn load(conn: &impl ConnectionTrait, id: &str) -> Result<UserDetail, Problem> {
+    db::users::find(conn, id)
         .await
         .map_err(failed)?
         .ok_or_else(Problem::not_found)
@@ -206,14 +207,14 @@ fn may_modify(caller: &Caller, target: &UserDetail) -> Result<(), Problem> {
 
 /// The last enabled Owner stays an enabled Owner.
 async fn keep_last_owner(
-    state: &AppState,
+    conn: &impl ConnectionTrait,
     target: &UserDetail,
     stays_enabled_owner: bool,
 ) -> Result<(), Problem> {
     if stays_enabled_owner || target.disabled || !is_owner(target) {
         return Ok(());
     }
-    let owners = db::users::enabled_owners(&state.db).await.map_err(failed)?;
+    let owners = db::users::enabled_owners(conn).await.map_err(failed)?;
     if owners.iter().all(|id| *id == target.user.id) {
         return Err(Problem::conflict(
             "last_owner",
@@ -224,6 +225,7 @@ async fn keep_last_owner(
 }
 
 type RoleScopeMap = BTreeMap<i32, Option<BTreeSet<i32>>>;
+type GrantScopeMap = BTreeMap<Permission, Option<BTreeSet<i32>>>;
 
 fn check_library_ids(
     known_libraries: &BTreeSet<i32>,
@@ -422,15 +424,129 @@ fn is_valid_email(email: &str) -> bool {
     })
 }
 
-fn valid_password(password: &str) -> Result<(), Problem> {
+pub(crate) fn valid_password(field: &str, password: &str) -> Result<(), Problem> {
     let length = password.chars().count();
     if !(PASSWORD_MIN..=PASSWORD_MAX).contains(&length) {
         return Err(Problem::validation(
-            "password",
+            field,
             &format!("must have {PASSWORD_MIN} to {PASSWORD_MAX} characters"),
         ));
     }
     Ok(())
+}
+
+/// Whether `password` matches the stored hash of the user's credential
+/// account. A user with no password never matches.
+pub(crate) async fn password_matches(
+    state: &AppState,
+    user_id: &str,
+    password: &str,
+) -> Result<bool, Problem> {
+    let hash = db::users::password_hash(&state.db, user_id)
+        .await
+        .map_err(failed)?;
+    let Some(hash) = hash else {
+        return Ok(false);
+    };
+    Argon2PasswordHasher
+        .verify(&hash, password)
+        .await
+        .map_err(failed)
+}
+
+/// The effective library scope of `permission` for `target`. `wanted_roles`
+/// and `wanted_grants` replace the stored sets when given; `None` keeps them.
+/// `roles` supplies each role's permissions, so a role edit can pass the
+/// proposed set.
+pub(crate) fn permission_scope(
+    target: &UserDetail,
+    roles: &[RoleDetail],
+    wanted_roles: Option<&RoleScopeMap>,
+    wanted_grants: Option<&GrantScopeMap>,
+    permission: Permission,
+) -> LibraryScope {
+    let role_has_permission = |role_id: i32| {
+        roles.iter().any(|role| {
+            role.role.id == role_id
+                && (role.role.is_owner || role.permissions.contains(permission.as_str()))
+        })
+    };
+    let mut scope = LibraryScope::none();
+    match wanted_roles {
+        Some(wanted) => {
+            for (&role_id, library_ids) in wanted {
+                if !role_has_permission(role_id) {
+                    continue;
+                }
+                let role_scope = match library_ids {
+                    None => LibraryScope::All,
+                    Some(ids) => LibraryScope::Libraries(ids.clone()),
+                };
+                scope.union_with(&role_scope);
+            }
+        }
+        None => {
+            for role in &target.roles {
+                if !role_has_permission(role.id) {
+                    continue;
+                }
+                let role_scope = match target.role_scopes.get(&role.id).cloned().flatten() {
+                    None => LibraryScope::All,
+                    Some(ids) => LibraryScope::Libraries(ids.into_iter().collect()),
+                };
+                scope.union_with(&role_scope);
+            }
+        }
+    }
+    match wanted_grants {
+        Some(wanted) => {
+            if let Some(library_ids) = wanted.get(&permission) {
+                let grant_scope = match library_ids {
+                    None => LibraryScope::All,
+                    Some(ids) => LibraryScope::Libraries(ids.clone()),
+                };
+                scope.union_with(&grant_scope);
+            }
+        }
+        None => {
+            if target.permissions.contains(permission.as_str()) {
+                let grant_scope = match target
+                    .permission_scopes
+                    .get(permission.as_str())
+                    .cloned()
+                    .flatten()
+                {
+                    None => LibraryScope::All,
+                    Some(ids) => LibraryScope::Libraries(ids.into_iter().collect()),
+                };
+                scope.union_with(&grant_scope);
+            }
+        }
+    }
+    scope
+}
+
+/// Whether the resulting scope keeps `permission` usable at the level the
+/// caller had. A caller holding it over all libraries must keep an
+/// all-libraries path; otherwise a non-empty path must remain.
+pub(crate) fn keeps_permission(current: &LibraryScope, resulting: &LibraryScope) -> bool {
+    if current.is_all() {
+        resulting.is_all()
+    } else {
+        match resulting {
+            LibraryScope::All => true,
+            LibraryScope::Libraries(ids) => !ids.is_empty(),
+        }
+    }
+}
+
+/// The refusal for a change that would remove the caller's own last path to
+/// `roles:manage` (docs/15-permissions.md).
+pub(crate) fn last_roles_manage() -> Problem {
+    Problem::conflict(
+        "last_roles_manage",
+        "This change would remove your last path to roles:manage",
+    )
 }
 
 /// The names of a user's roles, ordered by name.
@@ -479,7 +595,7 @@ pub async fn create_user(
 ) -> Result<(StatusCode, Json<User>), Problem> {
     let name = valid_name(&body.name)?;
     let email = valid_email(&body.email)?;
-    valid_password(&body.password)?;
+    valid_password("password", &body.password)?;
     let (wanted, field) =
         assignments_from_request(body.role_assignments.as_deref(), &body.role_ids);
     let roles = db::roles::list(&state.db).await.map_err(failed)?;
@@ -561,7 +677,7 @@ pub async fn create_user(
         return Err(failed(error));
     }
     tracing::info!(user = id, "user created");
-    let created = load(&state, id).await?;
+    let created = load(&state.db, id).await?;
     let event = Event::new("user.created").target("user", id).data(json!({
         "name": created.user.name,
         "email": created.user.email,
@@ -583,7 +699,7 @@ pub async fn create_user(
         (status = 200, description = "The changed user", body = User),
         (status = 403, description = "An Owner, or a role the caller does not hold in full", body = Problem),
         (status = 404, description = "No such user", body = Problem),
-        (status = 409, description = "The email is taken, or this is the last Owner", body = Problem),
+        (status = 409, description = "The email is taken, this is the last Owner, or the change would remove the caller's last path to roles:manage", body = Problem),
         (status = 422, description = "Validation failed", body = Problem),
     )
 )]
@@ -594,15 +710,11 @@ pub async fn update_user(
     Path(id): Path<String>,
     Json(body): Json<UserPatch>,
 ) -> Result<Json<User>, Problem> {
-    let target = load(&state, &id).await?;
-    may_modify(&caller, &target)?;
     let name = body.name.as_deref().map(valid_name).transpose()?;
     let email = body.email.as_deref().map(valid_email).transpose()?;
     if let Some(password) = &body.password {
-        valid_password(password)?;
+        valid_password("password", password)?;
     }
-
-    let current = current_role_map(&target);
     let wanted_with_field: Option<(RoleScopeMap, &'static str)> =
         if let Some(entries) = body.role_assignments.as_deref() {
             Some(assignments_from_request(Some(entries), &[]))
@@ -611,52 +723,94 @@ pub async fn update_user(
                 .as_deref()
                 .map(|ids| assignments_from_request(None, ids))
         };
-    let roles = db::roles::list(&state.db).await.map_err(failed)?;
-    if let Some((wanted, field)) = &wanted_with_field {
-        let known_libs = known_library_ids(&state).await?;
-        check_role_assignment_changes(&caller, &roles, &known_libs, &current, wanted, field)?;
-    }
-    let keeps_owner_role = wanted_with_field.as_ref().is_none_or(|(wanted, _)| {
-        roles
-            .iter()
-            .any(|role| role.role.is_owner && wanted.contains_key(&role.role.id))
-    });
-    let enabled_after = !body.disabled.unwrap_or(target.disabled);
-    keep_last_owner(&state, &target, keeps_owner_role && enabled_after).await?;
+    let known_libs = if wanted_with_field.is_some() {
+        Some(known_library_ids(&state).await?)
+    } else {
+        None
+    };
 
     // Hash before the transaction opens. The profile, roles, password,
     // disabled flag and session deletion then land in one transaction, so a
-    // failure partway leaves the user as it was.
+    // failure partway leaves the user as it was. The transaction starts with
+    // the write lock held: every check below reads the state the write will
+    // replace, so two concurrent requests cannot each pass a stale guard.
     let password_hash = match &body.password {
         Some(password) => Some(Argon2PasswordHasher.hash(password).await.map_err(failed)?),
         None => None,
     };
-    db::users::update(
-        &state.db,
-        &id,
-        &db::users::UserUpdate {
-            name,
-            email,
-            role_assignments: wanted_with_field
-                .as_ref()
-                .map(|(wanted, _)| to_stored_assignments(wanted)),
-            password_hash,
-            disabled: body.disabled,
-            // A new password or a disabled account ends the sessions at once.
-            delete_sessions: body.password.is_some() || body.disabled == Some(true),
-        },
-    )
-    .await
-    .map_err(user_error)?;
-    if let Some(disabled) = body.disabled {
+    let disabled = body.disabled;
+    let password_given = body.password.is_some();
+    let role_assignments = wanted_with_field
+        .as_ref()
+        .map(|(wanted, _)| to_stored_assignments(wanted));
+
+    let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
+    let result: Result<(UserDetail, UserDetail), Problem> = async {
+        let target = load(&txn, &id).await?;
+        may_modify(&caller, &target)?;
+        let current = current_role_map(&target);
+        let roles = db::roles::list(&txn).await.map_err(failed)?;
+        if let Some((wanted, field)) = &wanted_with_field {
+            let known_libs = known_libs.as_ref().expect("known libraries were loaded");
+            check_role_assignment_changes(&caller, &roles, known_libs, &current, wanted, field)?;
+        }
+        let keeps_owner_role = wanted_with_field.as_ref().is_none_or(|(wanted, _)| {
+            roles
+                .iter()
+                .any(|role| role.role.is_owner && wanted.contains_key(&role.role.id))
+        });
+        let enabled_after = !disabled.unwrap_or(target.disabled);
+        keep_last_owner(&txn, &target, keeps_owner_role && enabled_after).await?;
+        if id == caller.user_id()
+            && let Some((wanted, _)) = &wanted_with_field
+        {
+            let current_scope =
+                permission_scope(&target, &roles, None, None, Permission::RolesManage);
+            let resulting_scope =
+                permission_scope(&target, &roles, Some(wanted), None, Permission::RolesManage);
+            if !keeps_permission(&current_scope, &resulting_scope) {
+                return Err(last_roles_manage());
+            }
+        }
+        db::users::update_in(
+            &txn,
+            &id,
+            &db::users::UserUpdate {
+                name,
+                email,
+                role_assignments,
+                password_hash,
+                disabled,
+                // A new password or a disabled account ends the sessions at once.
+                delete_sessions: password_given || disabled == Some(true),
+            },
+        )
+        .await
+        .map_err(user_error)?;
+        let updated = load(&txn, &id).await?;
+        Ok((target, updated))
+    }
+    .await;
+    let (target, updated) = match result {
+        Ok(pair) => {
+            txn.commit().await.map_err(failed)?;
+            pair
+        }
+        Err(problem) => {
+            if let Err(error) = txn.rollback().await {
+                tracing::error!(%error, "rollback user update");
+            }
+            return Err(problem);
+        }
+    };
+    if let Some(disabled) = disabled {
         if disabled {
             state.policy.disable(&id);
         } else {
             state.policy.enable(&id);
         }
     }
-    let updated = load(&state, &id).await?;
-    if current != current_role_map(&updated) {
+    if current_role_map(&target) != current_role_map(&updated) {
         state.publish_permissions_changed(&id);
     }
     let mut changed = Changes::new()
@@ -664,7 +818,7 @@ pub async fn update_user(
         .field("email", &target.user.email, &updated.user.email)
         .field("disabled", target.disabled, updated.disabled)
         .field("roles", role_names(&target), role_names(&updated));
-    if body.password.is_some() {
+    if password_given {
         changed = changed.secret("password");
     }
     let event = Event::new("user.updated")
@@ -694,9 +848,9 @@ pub async fn delete_user(
     ip: ClientIp,
     Path(id): Path<String>,
 ) -> Result<StatusCode, Problem> {
-    let target = load(&state, &id).await?;
+    let target = load(&state.db, &id).await?;
     may_modify(&caller, &target)?;
-    keep_last_owner(&state, &target, false).await?;
+    keep_last_owner(&state.db, &target, false).await?;
     // The actor's name is read first: the caller may be the deleted user.
     let actor = Actor::of(&state, &caller).await;
     db::users::delete(&state.db, &id).await.map_err(failed)?;
@@ -722,6 +876,7 @@ pub async fn delete_user(
         (status = 200, description = "The user with the new grants", body = User),
         (status = 403, description = "An Owner, or a permission the caller lacks", body = Problem),
         (status = 404, description = "No such user", body = Problem),
+        (status = 409, description = "The change would remove the caller's last path to roles:manage", body = Problem),
         (status = 422, description = "Validation failed", body = Problem),
     )
 )]
@@ -732,76 +887,35 @@ pub async fn set_user_permissions(
     Path(id): Path<String>,
     Json(body): Json<DirectGrants>,
 ) -> Result<Json<User>, Problem> {
-    let target = load(&state, &id).await?;
-    may_modify(&caller, &target)?;
     let known_libs = known_library_ids(&state).await?;
-    let wanted: BTreeMap<Permission, Option<BTreeSet<i32>>> =
-        if let Some(entries) = body.scoped_permissions {
-            let mut map: BTreeMap<Permission, Option<BTreeSet<i32>>> = BTreeMap::new();
-            for entry in entries {
-                let perm: Permission = entry.permission.parse().map_err(|_| {
-                    Problem::validation(
-                        "scopedPermissions",
-                        &format!("unknown permission `{}`", entry.permission),
-                    )
-                })?;
-                let libs = entry
-                    .library_ids
-                    .map(|ids| ids.into_iter().collect::<BTreeSet<i32>>());
-                check_library_ids(&known_libs, &libs, "scopedPermissions")?;
-                map.entry(perm)
-                    .and_modify(|existing| match (existing, &libs) {
-                        (None, _) => {}
-                        (slot, None) => *slot = None,
-                        (Some(a), Some(b)) => a.extend(b.iter().copied()),
-                    })
-                    .or_insert(libs);
-            }
-            map
-        } else {
-            parse_permissions(&body.permissions)?
-                .into_iter()
-                .map(|perm| (perm, None))
-                .collect()
-        };
-
-    let current: BTreeMap<Permission, Option<BTreeSet<i32>>> = known(&target.permissions)
-        .map(|perm| {
-            let libs = target
-                .permission_scopes
-                .get(perm.as_str())
-                .cloned()
-                .flatten()
-                .map(|ids| ids.into_iter().collect());
-            (perm, libs)
-        })
-        .collect();
-
-    for perm in current
-        .keys()
-        .chain(wanted.keys())
-        .copied()
-        .collect::<BTreeSet<_>>()
-    {
-        if current.get(&perm) == wanted.get(&perm) {
-            continue;
+    let wanted: GrantScopeMap = if let Some(entries) = body.scoped_permissions {
+        let mut map: BTreeMap<Permission, Option<BTreeSet<i32>>> = BTreeMap::new();
+        for entry in entries {
+            let perm: Permission = entry.permission.parse().map_err(|_| {
+                Problem::validation(
+                    "scopedPermissions",
+                    &format!("unknown permission `{}`", entry.permission),
+                )
+            })?;
+            let libs = entry
+                .library_ids
+                .map(|ids| ids.into_iter().collect::<BTreeSet<i32>>());
+            check_library_ids(&known_libs, &libs, "scopedPermissions")?;
+            map.entry(perm)
+                .and_modify(|existing| match (existing, &libs) {
+                    (None, _) => {}
+                    (slot, None) => *slot = None,
+                    (Some(a), Some(b)) => a.extend(b.iter().copied()),
+                })
+                .or_insert(libs);
         }
-        if let Some(old_libs) = current.get(&perm) {
-            let scope = match old_libs {
-                None => LibraryScope::All,
-                Some(ids) => LibraryScope::Libraries(ids.clone()),
-            };
-            scoped_escalation(&caller, perm, &scope)?;
-        }
-        if let Some(new_libs) = wanted.get(&perm) {
-            let scope = match new_libs {
-                None => LibraryScope::All,
-                Some(ids) => LibraryScope::Libraries(ids.clone()),
-            };
-            scoped_escalation(&caller, perm, &scope)?;
-        }
-    }
-
+        map
+    } else {
+        parse_permissions(&body.permissions)?
+            .into_iter()
+            .map(|perm| (perm, None))
+            .collect()
+    };
     let stored: Vec<StoredPermissionGrant> = wanted
         .iter()
         .map(|(perm, library_ids)| StoredPermissionGrant {
@@ -809,10 +923,82 @@ pub async fn set_user_permissions(
             library_ids: library_ids.clone(),
         })
         .collect();
-    db::users::set_scoped_permissions(&state.db, &id, &stored)
-        .await
-        .map_err(failed)?;
-    let updated = load(&state, &id).await?;
+
+    let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
+    let result: Result<(UserDetail, GrantScopeMap, UserDetail), Problem> = async {
+        let target = load(&txn, &id).await?;
+        may_modify(&caller, &target)?;
+        let current: GrantScopeMap = known(&target.permissions)
+            .map(|perm| {
+                let libs = target
+                    .permission_scopes
+                    .get(perm.as_str())
+                    .cloned()
+                    .flatten()
+                    .map(|ids| ids.into_iter().collect());
+                (perm, libs)
+            })
+            .collect();
+
+        for perm in current
+            .keys()
+            .chain(wanted.keys())
+            .copied()
+            .collect::<BTreeSet<_>>()
+        {
+            if current.get(&perm) == wanted.get(&perm) {
+                continue;
+            }
+            if let Some(old_libs) = current.get(&perm) {
+                let scope = match old_libs {
+                    None => LibraryScope::All,
+                    Some(ids) => LibraryScope::Libraries(ids.clone()),
+                };
+                scoped_escalation(&caller, perm, &scope)?;
+            }
+            if let Some(new_libs) = wanted.get(&perm) {
+                let scope = match new_libs {
+                    None => LibraryScope::All,
+                    Some(ids) => LibraryScope::Libraries(ids.clone()),
+                };
+                scoped_escalation(&caller, perm, &scope)?;
+            }
+        }
+        if id == caller.user_id() {
+            let roles = db::roles::list(&txn).await.map_err(failed)?;
+            let current_scope =
+                permission_scope(&target, &roles, None, None, Permission::RolesManage);
+            let resulting_scope = permission_scope(
+                &target,
+                &roles,
+                None,
+                Some(&wanted),
+                Permission::RolesManage,
+            );
+            if !keeps_permission(&current_scope, &resulting_scope) {
+                return Err(last_roles_manage());
+            }
+        }
+
+        db::users::set_scoped_permissions_in(&txn, &id, &stored)
+            .await
+            .map_err(failed)?;
+        let updated = load(&txn, &id).await?;
+        Ok((target, current, updated))
+    }
+    .await;
+    let (target, current, updated) = match result {
+        Ok(triple) => {
+            txn.commit().await.map_err(failed)?;
+            triple
+        }
+        Err(problem) => {
+            if let Err(error) = txn.rollback().await {
+                tracing::error!(%error, "rollback user permissions");
+            }
+            return Err(problem);
+        }
+    };
     if current != wanted {
         state.publish_permissions_changed(&id);
     }
@@ -858,13 +1044,13 @@ pub async fn reset_two_factor(
             "Only an Owner can reset two-factor authentication",
         ));
     }
-    let target = load(&state, &id).await?;
+    let target = load(&state.db, &id).await?;
     may_modify(&caller, &target)?;
     let had_two_factor = target.user.two_factor_enabled.unwrap_or(false);
     db::users::reset_two_factor(&state.db, &id)
         .await
         .map_err(failed)?;
-    let updated = load(&state, &id).await?;
+    let updated = load(&state.db, &id).await?;
     let event = Event::new("user.two_factor_reset")
         .target("user", &id)
         .data(json!({ "twoFactorEnabled": had_two_factor }));

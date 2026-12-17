@@ -119,6 +119,13 @@ pub(crate) fn resolve_client_ip(
 #[derive(Debug, Clone, Default)]
 pub struct ClientIp(Option<String>);
 
+impl ClientIp {
+    /// The resolved address as text, when the request had one.
+    pub(crate) fn as_deref(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+}
+
 impl FromRequestParts<AppState> for ClientIp {
     type Rejection = Infallible;
 

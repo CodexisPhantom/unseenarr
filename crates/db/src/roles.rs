@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    Set, SqlErr, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
+    QueryFilter, QueryOrder, Set, SqlErr, TransactionTrait,
 };
 
 use crate::entities::{role_permissions, roles, user_roles};
@@ -45,7 +45,7 @@ pub struct RoleChanges {
 }
 
 /// Every role, the Owner role first, then by name.
-pub async fn list(db: &DatabaseConnection) -> Result<Vec<RoleDetail>, DbErr> {
+pub async fn list(db: &impl ConnectionTrait) -> Result<Vec<RoleDetail>, DbErr> {
     let models = roles::Entity::find()
         .order_by_desc(roles::Column::IsOwner)
         .order_by_asc(roles::Column::Name)
@@ -72,7 +72,7 @@ pub async fn list(db: &DatabaseConnection) -> Result<Vec<RoleDetail>, DbErr> {
         .collect())
 }
 
-pub async fn find(db: &DatabaseConnection, id: i32) -> Result<Option<RoleDetail>, DbErr> {
+pub async fn find(db: &impl ConnectionTrait, id: i32) -> Result<Option<RoleDetail>, DbErr> {
     Ok(list(db)
         .await?
         .into_iter()
@@ -115,8 +115,19 @@ pub async fn update(
     changes: RoleChanges,
 ) -> Result<RoleDetail, RoleError> {
     let txn = db.begin().await?;
+    let updated = update_in(&txn, id, changes).await?;
+    txn.commit().await?;
+    Ok(updated)
+}
+
+/// Applies `changes` to a custom role on `conn` without opening a transaction.
+pub async fn update_in(
+    conn: &impl ConnectionTrait,
+    id: i32,
+    changes: RoleChanges,
+) -> Result<RoleDetail, RoleError> {
     let mut role: roles::ActiveModel = roles::Entity::find_by_id(id)
-        .one(&txn)
+        .one(conn)
         .await?
         .ok_or(RoleError::NotFound)?
         .into();
@@ -127,20 +138,19 @@ pub async fn update(
         role.description = Set(Some(description).filter(|text| !text.is_empty()));
     }
     role.updated_at = Set(crate::now());
-    role.update(&txn).await?;
+    role.update(conn).await?;
     if let Some(permissions) = &changes.permissions {
         role_permissions::Entity::delete_many()
             .filter(role_permissions::Column::RoleId.eq(id))
-            .exec(&txn)
+            .exec(conn)
             .await?;
-        insert_permissions(&txn, id, permissions).await?;
+        insert_permissions(conn, id, permissions).await?;
     }
-    txn.commit().await?;
-    find(db, id).await?.ok_or(RoleError::NotFound)
+    find(conn, id).await?.ok_or(RoleError::NotFound)
 }
 
 /// Deletes a role. Its assignments and permission rows go with it.
-pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<(), RoleError> {
+pub async fn delete(db: &impl ConnectionTrait, id: i32) -> Result<(), RoleError> {
     let deleted = roles::Entity::delete_by_id(id).exec(db).await?;
     if deleted.rows_affected == 0 {
         return Err(RoleError::NotFound);

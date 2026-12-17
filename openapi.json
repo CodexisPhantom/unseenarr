@@ -3850,6 +3850,71 @@
         "x-permission": "authenticated"
       }
     },
+    "/api/v1/me/password": {
+      "put": {
+        "tags": [
+          "users"
+        ],
+        "summary": "Changes the signed-in user's password after confirming the current one.\nEvery session of the user ends, including the current one, so they sign in\nagain. A request made with an API key cannot change a password.",
+        "operationId": "change_password",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PasswordChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Changed; every session of the user ended"
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The request used an API key, or the current password is wrong",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many attempts (`rate_limited`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "authenticated"
+      }
+    },
     "/api/v1/me/requests": {
       "get": {
         "tags": [
@@ -5348,8 +5413,8 @@
             }
           }
         },
-        "x-owner-only": true,
-        "x-permission": "authenticated"
+        "x-permission": "authenticated",
+        "x-owner-only": true
       }
     },
     "/api/v1/permissions": {
@@ -6926,7 +6991,7 @@
             }
           },
           "409": {
-            "description": "Users hold the role and `confirm` is not set",
+            "description": "Users hold the role and `confirm` is not set, or deleting it would remove the caller's last path to roles:manage",
             "content": {
               "application/json": {
                 "schema": {
@@ -6998,7 +7063,7 @@
             }
           },
           "409": {
-            "description": "The name is taken",
+            "description": "The name is taken, or the change would remove the caller's last path to roles:manage",
             "content": {
               "application/json": {
                 "schema": {
@@ -10922,7 +10987,7 @@
             }
           },
           "409": {
-            "description": "The email is taken, or this is the last Owner",
+            "description": "The email is taken, this is the last Owner, or the change would remove the caller's last path to roles:manage",
             "content": {
               "application/json": {
                 "schema": {
@@ -10996,6 +11061,16 @@
           },
           "404": {
             "description": "No such user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The change would remove the caller's last path to roles:manage",
             "content": {
               "application/json": {
                 "schema": {
@@ -15376,6 +15451,23 @@
             ],
             "format": "int32",
             "minimum": 0
+          }
+        }
+      },
+      "PasswordChange": {
+        "type": "object",
+        "required": [
+          "currentPassword",
+          "newPassword"
+        ],
+        "properties": {
+          "currentPassword": {
+            "type": "string",
+            "description": "The current password, to confirm the change."
+          },
+          "newPassword": {
+            "type": "string",
+            "description": "The new password: 10 to 128 characters."
           }
         }
       },

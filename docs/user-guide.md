@@ -516,6 +516,14 @@ delivery is retried, up to three attempts.
 Every signed-in user has a Security section at the bottom of Settings.
 No extra permission is needed for your own account security.
 
+### Changing your password
+
+Open Settings, Security and enter your current password and a new password
+of 10 to 128 characters. Changing your password ends every session on every
+device, including the one you are using, and sends you to the sign-in page.
+Sign in again with the new password. There is no email password reset. A
+forgotten password is set again by an Owner on the Users page.
+
 ### Authenticator app
 
 1. In the Security section, confirm with your password to start setup.
@@ -574,9 +582,8 @@ Try these in order:
    [11-security.md](11-security.md), "Locked out: the way back in".
    Sessions issued before stay issued. Revoke them afterwards if needed.
 
-There is no email password reset. A forgotten password is set again by
-an Owner on the Users page. A new password ends that user's sessions at
-once.
+A forgotten password is set again by an Owner on the Users page. The new
+password ends that user's sessions at once.
 
 ## Backup and restore
 
@@ -702,7 +709,7 @@ full settings table is in [10-configuration.md](10-configuration.md).
 ### Audit log
 
 Open System, Audit. It needs `system:audit`. The log records sign-ins
-and failed sign-ins, account and role changes, API key creation and
+and failed sign-ins, account, password and role changes, API key creation and
 revocation, settings changes, changes to indexers, download clients,
 import sources, root folders, quality profiles, and custom formats,
 movie deletion with files, backups and restores, every two-factor reset,
