@@ -20,7 +20,7 @@ Load every skill that matches the files you touch, and only those.
 - Iterate on one crate: `cargo check -p <crate>`, `cargo nextest run -p <crate> <test name>`. Run the full workspace commands above once, before the PR.
 - Pass `--locked` so Cargo never re-resolves `Cargo.lock`. CI does the same.
 - Do not set `RUSTFLAGS`. It replaces the `rustflags` in `.cargo/config.toml`, and the Windows linker setting lives there. Windows links with `rust-lld`; Linux x86_64 uses it by default.
-- Every file in `crates/api/tests` is its own test binary that links all of `api`. Add a test to the existing file for its feature before you add a file.
+- Every file in `crates/api/tests` is a module of one test binary, `tests/it.rs`, so the tests link `api` once. A new file needs a `mod` line in `tests/it.rs`; a test fails when it is missing. Add a test to the existing file for its feature before you add a file.
 - Measure before you change build settings: `cargo build --timings`, then compare the same command on the same machine. Keep a change only when the numbers improve.
 - CI restores the cache from `main`. Only runs on `main` save it. Do not add a cache write to pull request runs.
 

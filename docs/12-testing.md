@@ -17,6 +17,8 @@ Status: reviewed (2026-11-16).
 | Frontend component | Svelte components mounted in jsdom with Testing Library; the API client is mocked. | `web/src/lib/components` |
 | End to end | Playwright tests against the Vite dev server with the API stubbed at the network layer (`page.route`): the setup and login flows and their field errors. A run against the real binary stays a manual smoke test. | `web/e2e` |
 
+The files in `crates/api/tests` are modules of one test binary, `tests/it.rs`. Cargo links each file of `tests/` as its own binary, and with 56 files that was most of an edit-rebuild: 1m42 before, 22s after, on a warm cache. A new test file needs a `mod` line in `tests/it.rs`; the `every_test_file_is_declared` test fails when it is missing. nextest still runs each test in its own process.
+
 ## Fixtures
 
 - `fixtures/tmdb`, `fixtures/torznab`, `fixtures/qbittorrent`: recorded
