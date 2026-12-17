@@ -162,8 +162,11 @@ A permission can be given to one user without creating a role, for example
   directly or taken away.
 - Nobody but an Owner can change an Owner's account, roles or password.
 - The Owner role always applies to all libraries and cannot be scoped.
-- A user cannot remove their own last path to `roles:manage` by accident:
-  the UI asks for confirmation. Open question: enforce or only warn.
+- The API enforces the self-lockout guard: a change that would leave the
+  caller without their own last path to `roles:manage` is refused with 409
+  `last_roles_manage`. This covers changing the caller's own roles or direct
+  grants, and editing or deleting a role the caller holds. The last-Owner
+  rule still applies to the Owner role.
 
 ## API keys
 
@@ -173,7 +176,8 @@ A permission can be given to one user without creating a role, for example
 - Keys of a disabled user stop working.
 - Shown once at creation. Stored hashed.
 - Listing, creating and revoking own keys needs a session. A request with an
-  API key gets 403 with code `session_required` on those routes.
+  API key gets 403 with code `session_required` on those routes. Changing a
+  password also needs a session and the current password.
 - Accepted as `X-Api-Key` header or `?apikey=` query on `/api/v1` and the
   compat APIs.
 
@@ -207,6 +211,7 @@ The generated OpenAPI document is authoritative. This table mirrors it.
 |---|---|
 | `GET /health`, `GET /setup` (status), `POST /setup`, `/api/auth/*` sign-in and sign-out | public |
 | `GET /me` | authenticated, no permission |
+| `PUT /me/password` | authenticated; session only, current password required |
 | `GET /me/api-keys`, `POST /me/api-keys`, `DELETE /me/api-keys/{id}` | session only, no permission |
 | `GET /permissions` | authenticated, no permission (the catalog is not secret; the users page needs it) |
 | `GET /roles`, `POST /roles`, `PATCH /roles/{id}`, `DELETE /roles/{id}` | `roles:manage` |
@@ -311,6 +316,8 @@ Access is scoped per library, not per root folder or per movie.
   or manually run a list. No template gains them.
 - Admin template: every permission in the catalog when the role is created.
   It is only a form pre-fill; the Owner can untick anything.
+- Self-lockout guard: enforced by the API. A user cannot remove their own last
+  path to `roles:manage` (issue #326).
 
 ## Open questions
 

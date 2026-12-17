@@ -10,7 +10,7 @@ This document explains the conventions. The compat APIs are in
 |---|---|---|
 | Health | `/health` (public) | M0 |
 | Setup | `GET /setup` (status, public), `POST /setup` (public while no user exists) | M1 |
-| Current user | `/me` | M1 |
+| Current user | `/me`, `/me/password` | M1 |
 | Users, roles, API keys | `/users`, `/roles`, `/api-keys` | M1 |
 | Audit log | `/audit-log` | M1 |
 | Permission catalog | `/permissions` | M1 |

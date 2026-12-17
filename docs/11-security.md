@@ -79,6 +79,21 @@ length of 10. Both are set in the auth issue in M1 (#30), before the first
 user exists, because the hasher cannot be changed later without resetting
 every password.
 
+### Changing a password
+
+Any signed-in user changes their own password at Settings, Security
+(`PUT /api/v1/me/password`). The request carries the current password and
+the new password. The new password follows the same rule as creation: 10 to
+128 characters, no composition rules. A wrong current password answers 403
+`wrong_password`. The change ends every session of the user, including the
+session that made the request, so the next sign-in uses the new password.
+API-key callers get 403 `session_required`. The audit row is
+`user.password_changed` and records only that the password changed.
+
+An Owner can still set a password for another user on the Users page without
+knowing the old one. That path also ends the user's sessions. There is no
+email password reset.
+
 ## Two-factor authentication and passkeys
 
 Handled by the auth library's two-factor and passkey plugins (ADR 0006),
@@ -265,7 +280,8 @@ Secret values are never written, only the fact that a secret changed.
 
 Action names are `area.verb`: `auth.sign_in`, `auth.sign_in_failed`,
 `auth.sign_out`, `setup.completed`, `user.created`, `user.updated`,
-`user.deleted`, `user.two_factor_reset`, `user.permissions_changed`, `owner.transferred`, `role.created`, `role.updated`,
+`user.password_changed`, `user.deleted`, `user.two_factor_reset`,
+`user.permissions_changed`, `owner.transferred`, `role.created`, `role.updated`,
 `role.deleted`, `quality_profile.created`, `quality_profile.updated`,
 `quality_profile.deleted`, `root_folder.created`, `root_folder.deleted`,
 `setting.updated`, `api_key.created`, `api_key.revoked`,
