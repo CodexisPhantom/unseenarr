@@ -19,7 +19,7 @@ This document explains the conventions. The compat APIs are in
 | Collections | `/collections` | M2 |
 | Root folders, tags | `/root-folders`, `/tags` | M2 |
 | Libraries | `/libraries`, `/assignable-libraries` | M11 (ADR 0012) |
-| Quality profiles, qualities | `/quality-profiles`, `/qualities` | M2 |
+| Quality profiles | `/quality-profiles` | M2 |
 | Quality definitions | `/quality-definitions` (`?mediaKind=movie` by default, or `?mediaKind=show`), `PATCH /quality-definitions/{mediaKind}/{qualityId}` | M3, #359 |
 | Custom formats | `/custom-formats`, `/custom-formats/import`, `/custom-formats/test` | M3 |
 | TRaSH guides | `/trash-guides`, `/trash-guides/apply`, `/trash-guides/sync` | M5 |
@@ -35,7 +35,7 @@ This document explains the conventions. The compat APIs are in
 | Blocklist, history | `/blocklist`, `/history` | M5 |
 | Import sources | `/import-sources`, `/import-sources/test`, `/import-sources/order`, `/import-sources/{id}/preview`, `/import-sources/{id}/run` | M6 |
 | Import exclusions | `/import-exclusions` | #355 |
-| Settings | `/settings` | M2 onward |
+| Settings | `/settings/auth`, `/settings/import`, `/settings/naming`, `/settings/naming/preview`, `/settings/proxy`, `/settings/proxy/test`, `/settings/recycle-bin`, `/settings/scoring`, `/settings/tmdb`, `/settings/tvdb`, `/settings/subtitles`, `/settings/backup`, `/settings/logs`, `/settings/retention` | M2 onward |
 | Notification targets and delivery settings | `/settings/notifications`, `/settings/notifications/{id}`, `/settings/notifications/{id}/test`, `/settings/notifications/delivery` | M11 |
 | Requests | `/requests`, `/requests/options`, `/requests/lookup`, `/me/requests` | M11 (ADR 0013) |
 | Import lists | `/import-lists`, `/import-lists/{id}/test`, `/import-lists/{id}/sync` | Post-V1 design (ADR 0014) |
@@ -101,13 +101,15 @@ other libraries gets 404 on items outside their scope; see
 
 Maximum `pageSize` is 500.
 
-The movie list is the exception. It is not paged. `GET /movies` returns every movie visible to
-the caller, by sort title, with its tags and profiles inline. It takes no
-query parameters. The library page filters and sorts that list on the
-client, by text, monitored state, profile and tag, and by title, year or
-date added. A library of 2,000 movies is one request and one client-side
-filter. The unit tests in `web/src/lib/library.test.ts` build a 2,000-movie
-list and check those counts.
+The movie and show lists are the exceptions. They are not paged.
+`GET /movies` returns every movie visible to the caller, by sort title, with
+its tags and profiles inline. `GET /shows` returns every show visible to the
+caller, by sort title, with its seasons, episodes, tags and profiles inline.
+Neither takes query parameters. The library page filters and sorts the movie
+list on the client, by text, monitored state, profile and tag, and by title,
+year or date added. A library of 2,000 movies is one request and one
+client-side filter. The unit tests in `web/src/lib/library.test.ts` build a
+2,000-movie list and check those counts.
 
 `POST /movies/{id}/profiles/{pid}/primary` (`library:edit`) makes the
 profile attachment `pid` the primary profile and returns the movie.
