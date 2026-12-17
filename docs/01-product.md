@@ -37,30 +37,32 @@ One household. The Owner runs the server. A few family members or friends
 have accounts with limited roles, for example "can add movies, cannot change
 settings".
 
-## V1
+## Shipped scope
 
-V1 is the result of milestones M0 to M6. It contains:
+Milestones M0 to M11 are shipped. They contain:
 
 - Accounts: Owner setup, login, roles, per-user grants, API keys, an audit
-  log, ownership transfer.
-- Library: movies from TMDB, collections, tags, root folders, several
-  quality profiles and files per movie, adoption of an existing Radarr
-  library in place.
-- Search: Torznab indexers with an optional proxy, quality profiles with
-  size limits, custom formats, manual search with scored results.
-- Download and import: qBittorrent, a live queue, import with Radarr naming,
-  sidecar subtitle files, removal of torrents after seeding.
+  log, ownership transfer, per-library access scoping.
+- Library: movies from TMDB, TV shows from TMDB and TVDB, collections, tags,
+  root folders, several quality profiles and files per title, adoption of
+  existing Radarr and Sonarr libraries in place.
+- Search: Torznab and Newznab indexers with an optional proxy, quality
+  profiles with size limits, custom formats, manual search with scored
+  results.
+- Download and import: qBittorrent and SABnzbd, a live queue, import with
+  Radarr naming, sidecar subtitles, OpenSubtitles downloads, removal of
+  torrents after seeding.
 - Automation: scheduler, RSS sync, automatic search, upgrades, blocklist, a
-  built-in TRaSH guides browser, a log viewer.
-- Radarr compatibility: import from running Radarr instances and the Radarr
-  API subset that Seerr needs.
+  built-in TRaSH guides browser, a log viewer, notifications, backups.
+- Compatibility: import from running Radarr, Sonarr and Prowlarr instances,
+  the Radarr and Sonarr API subsets that Seerr needs, and the Recyclarr
+  endpoints.
 - Operations: one Docker image, published to two registries; integration
-  secrets encrypted at rest.
+  secrets encrypted at rest; two-factor authentication and passkeys; a
+  request and approval flow; a recycle bin; sub-path hosting.
 
-Leaves out: TV, Usenet, subtitles, notifications, backup UI, 2FA and
-passkeys, Prowlarr import, Recyclarr support, a request and approval flow,
-per-library access scoping, a recycle bin, sub-path hosting, delay
-profiles and import lists (design: ADR 0014, #462).
+V1 itself was milestones M0 to M6. Still out of scope: delay profiles and
+import lists (design: ADR 0014, #462).
 
 ## Features by milestone
 
@@ -77,7 +79,7 @@ profiles and import lists (design: ADR 0014, #462).
 | M8 | Adopt and import Sonarr, `/sonarr/api/v3` subset |
 | M9 | Newznab, SABnzbd |
 | M10 | Subtitles from OpenSubtitles |
-| M11 | Notifications, backup/restore, 2FA/passkeys, Prowlarr import, Recyclarr support, library scoping, request flow design, recycle bin, sub-path hosting, user docs |
+| M11 | Notifications, backup/restore, 2FA/passkeys, Prowlarr import, Recyclarr support, library scoping, request flow, recycle bin, sub-path hosting, user docs |
 
 ## Decisions (2026-11-15)
 
@@ -85,10 +87,9 @@ profiles and import lists (design: ADR 0014, #462).
 - TRaSH guides are part of V1 as a built-in browser: search the guide, read
   what each custom format and profile does, preview the changes, apply them,
   and keep them in sync. The goal is that the guides are easier to find and
-  use than with Radarr plus Recyclarr. Recyclarr itself (the compat write
-  endpoints it needs) comes after V1.
-- Requests and approvals stay in Seerr for now. A flow inside Unseenarr is wanted
-  later; its design is ADR 0013 (#139, 2026-12-10), with implementation issues
+  use than with Radarr plus Recyclarr. Recyclarr's compat write endpoints
+  shipped in M11.
+- Requests and approvals shipped in M11: ADR 0013 (#139, 2026-12-10), with
   #395 (tables and permissions), #396 (endpoints), #397 (pages) and #398
   (compat bypass tests). The compat API stays a direct add under `library:add`.
 - Import lists are designed post-V1 (ADR 0014, #462): Trakt public lists
@@ -102,7 +103,7 @@ profiles and import lists (design: ADR 0014, #462).
   are to be filed when scheduled; no import list entity, client, sync
   task, settings or UI exist until then.
 - Metadata comes from pluggable providers, not from one fixed source. V1 ships
-  the TMDB provider behind a provider trait. TVDB is added with TV in M7.
+  the TMDB provider behind a provider trait, and TVDB shipped with TV in M7.
   TMDB, IMDb and TVDB ids keep their own columns because the compat API
   needs them. Ids from further providers go in a child table added with that
   provider.
@@ -110,9 +111,9 @@ profiles and import lists (design: ADR 0014, #462).
 ## Open questions
 
 - Which metadata providers after TMDB and TVDB (IMDb datasets, Trakt, AniDB)?
-  Kept open on purpose: no feature before M7 needs a third provider. The
-  provider trait and the child id table make a new provider an addition, so
-  the choice can wait for the feature that needs it.
+  Kept open on purpose. Current features need no third provider. The provider
+  trait and the child id table make a new provider an addition, so the choice
+  can wait for the feature that needs it.
 - Delay profiles, as in Radarr and Sonarr, are out of V1 and have no
   milestone. Automatic search and RSS grab the best accepted release at
   once. Building them needs a design first. The design has to settle the

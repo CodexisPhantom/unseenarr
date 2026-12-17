@@ -18,7 +18,8 @@ This document explains the conventions. The compat APIs are in
 | Shows | `/shows`, `/shows/bulk-edit`, `/shows/lookup`, `/shows/{id}/profiles`, `/shows/{id}/seasons/{season_number}`, `/shows/{id}/episodes/{episode_id}`, `/shows/{id}/search` | M7, #354 |
 | Collections | `/collections` | M2 |
 | Root folders, tags | `/root-folders`, `/tags` | M2 |
-| Quality profiles, qualities | `/quality-profiles`, `/qualities` | M2 |
+| Libraries | `/libraries`, `/assignable-libraries` | M11 (ADR 0012) |
+| Quality profiles | `/quality-profiles` | M2 |
 | Quality definitions | `/quality-definitions` (`?mediaKind=movie` by default, or `?mediaKind=show`), `PATCH /quality-definitions/{mediaKind}/{qualityId}` | M3, #359 |
 | Custom formats | `/custom-formats`, `/custom-formats/import`, `/custom-formats/test` | M3 |
 | TRaSH guides | `/trash-guides`, `/trash-guides/apply`, `/trash-guides/sync` | M5 |
@@ -34,9 +35,9 @@ This document explains the conventions. The compat APIs are in
 | Blocklist, history | `/blocklist`, `/history` | M5 |
 | Import sources | `/import-sources`, `/import-sources/test`, `/import-sources/order`, `/import-sources/{id}/preview`, `/import-sources/{id}/run` | M6 |
 | Import exclusions | `/import-exclusions` | #355 |
-| Settings | `/settings` | M2 onward |
+| Settings | `/settings/auth`, `/settings/import`, `/settings/naming`, `/settings/naming/preview`, `/settings/proxy`, `/settings/proxy/test`, `/settings/recycle-bin`, `/settings/scoring`, `/settings/tmdb`, `/settings/tvdb`, `/settings/subtitles`, `/settings/backup`, `/settings/logs`, `/settings/retention` | M2 onward |
 | Notification targets and delivery settings | `/settings/notifications`, `/settings/notifications/{id}`, `/settings/notifications/{id}/test`, `/settings/notifications/delivery` | M11 |
-| Requests | `/requests`, `/requests/options`, `/requests/lookup`, `/me/requests` | M11 design (ADR 0013), implementation #396 |
+| Requests | `/requests`, `/requests/options`, `/requests/lookup`, `/me/requests` | M11 (ADR 0013) |
 | Import lists | `/import-lists`, `/import-lists/{id}/test`, `/import-lists/{id}/sync` | Post-V1 design (ADR 0014) |
 
 ## Conventions
@@ -85,8 +86,10 @@ content type, and unparsable query or path parameters answer 400 with
 `code: "unsupported_media_type"`, keeping the status Axum chose for the
 rejection.
 
-A user without `library:read` gets 403 on a movie, not 404. Open question:
-hide existence with 404 once per-library scoping exists.
+A caller without `library:read` in any library gets 403 on a movie. With
+per-library scoping (ADR 0012), a caller who holds `library:read` only in
+other libraries gets 404 on items outside their scope; see
+[15-permissions.md](15-permissions.md), "Scoping per library".
 
 ## Pagination
 
@@ -98,13 +101,15 @@ hide existence with 404 once per-library scoping exists.
 
 Maximum `pageSize` is 500.
 
-The movie list is the exception. It is not paged. `GET /movies` returns every movie visible to
-the caller, by sort title, with its tags and profiles inline. It takes no
-query parameters. The library page filters and sorts that list on the
-client, by text, monitored state, profile and tag, and by title, year or
-date added. A library of 2,000 movies is one request and one client-side
-filter. The unit tests in `web/src/lib/library.test.ts` build a 2,000-movie
-list and check those counts.
+The movie and show lists are the exceptions. They are not paged.
+`GET /movies` returns every movie visible to the caller, by sort title, with
+its tags and profiles inline. `GET /shows` returns every show visible to the
+caller, by sort title, with its seasons, episodes, tags and profiles inline.
+Neither takes query parameters. The library page filters and sorts the movie
+list on the client, by text, monitored state, profile and tag, and by title,
+year or date added. A library of 2,000 movies is one request and one
+client-side filter. The unit tests in `web/src/lib/library.test.ts` build a
+2,000-movie list and check those counts.
 
 `POST /movies/{id}/profiles/{pid}/primary` (`library:edit`) makes the
 profile attachment `pid` the primary profile and returns the movie.
@@ -277,7 +282,7 @@ runs.
 ## Requests (ADR 0013)
 
 Native requests and their approval flow. The tables, limits and permissions
-landed with #395; these routes with #396 (see
+landed with #395 and the routes with #396 (see
 [15-permissions.md](15-permissions.md) for the permission table).
 
 | Route | Permission | Behaviour |

@@ -11,7 +11,6 @@ services:
     environment:
       - PUID=1000
       - PGID=1000
-      - TZ=Europe/Paris
       # - UNSEENARR_BASE_URL=https://unseenarr.example.com
     volumes:
       - ./config/unseenarr:/config

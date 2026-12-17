@@ -42,7 +42,8 @@ The repository root holds `docker-compose.example.yml`. Copy it to
 1. Set `PUID` and `PGID` on the Unseenarr and SABnzbd services to a host
    user and group that can write to your `/data` folders. Run `id` on the
    host to find your IDs. The example uses `1000`.
-2. Set `TZ` to your time zone.
+2. Set `TZ` on the SABnzbd service to your time zone. Unseenarr records
+   timestamps and log file dates in UTC and does not use `TZ`.
 3. Set `VPN_SERVICE_PROVIDER` on the Gluetun service. The Gluetun wiki for
    your provider has the values it needs.
 4. Create the folders Unseenarr will write to, owned by that user and
@@ -296,27 +297,54 @@ profile. See [14-compatibility.md](14-compatibility.md), section C.
 
 ## Migrate from Sonarr
 
-There is no Sonarr import source. Do not look for one on the import page.
-The import source kinds are `radarr` and `prowlarr`.
+There are two paths, like Radarr. Adopt folders from disk needs no running
+Sonarr. Import from a running Sonarr also brings over show quality profiles,
+tags, series with episodes and episode files, indexers, and download clients.
 
-For shows, use one of these paths:
+### Adopt a show folder from disk
 
-1. Adopt from disk. Add the show root folder under Settings, Root
-   folders. Open Import, switch to TV shows, scan the root folder, check
-   the matches and which episodes each file covers, then adopt. Adoption
-   never moves, renames, or deletes a file. Files that match no episode
-   are listed and are not stored.
-2. Point Seerr at Unseenarr for new requests. The Sonarr compatibility
-   API serves `/sonarr/api/v3`. See [Seerr setup](#seerr-setup). Add
-   shows you already have by adopting their folders.
+1. Start Unseenarr with the same `/data` mount Sonarr uses.
+2. Add the show root folder under Settings, Root folders.
+3. Open Import, switch to TV shows, pick the root folder, and press Scan.
+   Unseenarr reads each show folder, matches it on TMDB or TVDB, and lists
+   the proposed match and the episodes each file covers. Only confident
+   matches start selected. Fix a match with Find match or Change match.
+   Clear a checkbox to skip a folder.
+4. Choose one quality profile and a monitored state for all adopted shows,
+   then confirm. Adoption never moves, renames, or deletes a file. Files
+   that match no episode are listed and are not stored.
 
-Keep Sonarr running until the adopted library checks out. Stop Sonarr
-before you let Unseenarr automation grab episodes into the same folders.
+### Import from a running Sonarr
+
+The page is `/import/sonarr`. It needs `import:run`.
+
+1. Keep Sonarr running. In Sonarr, copy the API key from Settings, General.
+2. On the import page, enter a name, the Sonarr URL such as
+   `http://sonarr:8989`, and the API key. Press Test. The page shows the app
+   name, instance name, and version Sonarr reports.
+3. Pick the resource groups to import: root folders, quality profiles, tags,
+   series with their episodes and files, indexers, and download clients. All
+   groups start selected. Custom formats and quality definitions are not
+   imported from Sonarr.
+4. Optional: set a target quality profile, and map a remote path prefix to a
+   local path prefix when the two apps see the library at different paths.
+5. Press Preview. A preview counts everything a run would do without
+   writing. Read the report, fix problems, then press Run.
+
+Import is read-only against Sonarr. A source keeps a map of what it already
+imported, so a failed run is safe to repeat. Imported indexers arrive
+disabled, and imported download clients are qBittorrent only with their
+password entered again. A show in two Sonarr instances merges into one show
+with one profile per instance; the first source in the page order provides
+the primary profile. See [14-compatibility.md](14-compatibility.md), section C.
+
+Keep Sonarr running until the imported or adopted library checks out. Stop
+Sonarr before you let Unseenarr automation grab episodes into the same folders.
 
 ## Import indexers from Prowlarr
 
 The API accepts a Prowlarr import source. The web interface has no
-Prowlarr import page yet. Only the Radarr import page exists.
+Prowlarr import page yet. Only the Radarr and Sonarr import pages exist.
 
 The practical path in the web interface is manual. For each indexer in
 Prowlarr, add one indexer under Settings, Indexers. A torrent indexer
@@ -397,13 +425,14 @@ the known differences, and a manual verification checklist are in
    shared key.
 
 The `?apikey=` warning. Seerr sends the API key as an `apikey` query
-parameter on every Radarr request. Unseenarr accepts it for that reason.
-Unseenarr's own logs never record it. But anything between Seerr and
+parameter on every Radarr and Sonarr request. Unseenarr accepts it for that
+reason. Unseenarr's own logs never record it. But anything between Seerr and
 Unseenarr that logs full URLs, above all a reverse proxy access log, will
 capture the key. Keep this traffic on localhost or a trusted LAN. Set the
 proxy to log the path without the query string where it allows that.
-Treat existing logs that contain `/radarr` URLs as secret-bearing. Revoke
-and re-create the key if such a log leaves the machine.
+Treat existing logs that contain `/radarr` or `/sonarr` URLs as
+secret-bearing. Revoke and re-create the key if such a log leaves the
+machine.
 
 ## Users, roles and API keys
 
@@ -473,9 +502,10 @@ A target has a name, a kind, a URL, and a list of events:
 | Webhook (Sonarr format) | JSON in the Sonarr webhook shape |
 
 Events are `grabbed` (a release was sent to a download client),
-`imported` (a completed download was added to the library), and `failed`
-(a download or an import failed). The Radarr and Sonarr format kinds send
-`grabbed` and `imported` only.
+`imported` (a completed download was added to the library), `failed`
+(a download or an import failed), and `request_created`, `request_approved`,
+`request_denied` and `request_fulfilled` for native requests. The Radarr and
+Sonarr format kinds send `grabbed` and `imported` only.
 
 Save the target, then press Send test. The test queues a delivery.
 Confirm the message arrived at the target before you rely on it. A failed
@@ -719,7 +749,7 @@ tasks and runs one now. Intervals live in settings. See the tasks rows in
 | Password forgotten | There is no email reset. An Owner sets a new password for the user under Users. The new password ends that user's sessions |
 | An API key from Seerr shows up in a proxy access log | Treat the log as secret-bearing. Revoke the key, create a new one in Unseenarr, and put the new key in Seerr. Change the proxy to log the path without the query string |
 | Radarr import report shows skipped or failed rows | Read the notes in the report. Fix the source, the key, or the path mapping, then run the import again. Re-running creates nothing twice |
-| No Sonarr import source on the import page | Expected. There is no Sonarr import source. Adopt show folders from disk. See [Migrate from Sonarr](#migrate-from-sonarr) |
+| Sonarr import report shows skipped or failed rows | Read the notes in the report. Fix the source, the key, or the path mapping, then run the import again. Re-running creates nothing twice |
 | Startup refuses a database or says downgrades are not supported | The database or backup is from a newer schema than this build supports. Update the image, or restore the pre-migration backup. See [Backup and restore](#backup-and-restore) |
 
 Still stuck? Download a log file from System, Logs and open an issue with

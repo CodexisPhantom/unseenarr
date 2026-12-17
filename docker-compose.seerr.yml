@@ -27,7 +27,6 @@ services:
     environment:
       - PUID=${PUID:-1000}
       - PGID=${PGID:-1000}
-      - TZ=${TZ:-Europe/Paris}
       # Your own TMDB key, read as the folder's env override
       # (docs/08-integrations.md). An empty value overrides nothing, so the
       # connection-test and library-scan steps work without a key; the

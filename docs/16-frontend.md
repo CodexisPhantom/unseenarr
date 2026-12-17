@@ -30,7 +30,7 @@ What SvelteKit 3 changes against older guides:
   string that starts with `/` is read as a route id. Review rejects a plain
   `href`: Oxlint reads only the script blocks of `.svelte` files, so
   `svelte/no-navigation-without-resolve` cannot check the markup. This also
-  prepares sub-path hosting (M11).
+  supports sub-path hosting (M11).
 
 ## Forbidden because of adapter-static
 
@@ -65,7 +65,7 @@ src/routes/
                             notifications, language profiles, subtitles, tags,
                             import lists (design, ADR 0014)
     users/  roles/  api-keys/
-    import/                 adopt folder, import from Radarr
+    import/                 adopt folder, import from Radarr or Sonarr
     system/                 status, tasks, logs, audit log
     requests/               approver inbox with approve, deny and retry
     my-requests/            requester page with a new request form

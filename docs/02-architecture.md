@@ -11,18 +11,19 @@ Status: reviewed (2026-11-16).
 | `qbittorrent` | Torrent client, uses the `gluetun` network | Behind VPN |
 | `sabnzbd` | Usenet client (M9) | Direct |
 
-Unseenarr talks to indexers and TMDB directly, not through the VPN. An optional
-HTTP or SOCKS5 proxy can be set for indexer traffic
-([08-integrations.md](08-integrations.md)).
+Unseenarr talks to metadata providers (TMDB and TVDB), indexers and download
+clients directly, not through the VPN. An optional HTTP or SOCKS5 proxy can be
+set for indexer traffic ([08-integrations.md](08-integrations.md)).
 
 ```mermaid
 flowchart LR
   Browser --> Unseenarr
-  Seerr -->|/radarr/api/v3| Unseenarr
+  Seerr -->|/radarr/api/v3 and /sonarr/api/v3| Unseenarr
   Unseenarr --> SQLite[(SQLite)]
-  Unseenarr --> TMDB
-  Unseenarr --> Indexers[Torznab indexers]
+  Unseenarr --> Metadata[TMDB and TVDB]
+  Unseenarr --> Indexers[Torznab and Newznab indexers]
   Unseenarr --> QB[qBittorrent]
+  Unseenarr --> SAB[SABnzbd]
   QB --- Gluetun
   Unseenarr --> Media[/media and downloads volume/]
   QB --> Media
@@ -57,8 +58,9 @@ Rules:
   depends on `better-auth` (feature `seaorm2` only) because the generated
   auth schema needs its derives.
 
-Open question: does `core` hold the HTTP clients for TMDB, Torznab and
-qBittorrent, or do they go in a separate `integrations` crate?
+`core` holds the HTTP clients for TMDB, TVDB, Torznab, Newznab, qBittorrent,
+SABnzbd and OpenSubtitles. The arr import and compat clients live in
+`arr-compat`.
 
 ## Request flow: add a movie until it is in the library
 

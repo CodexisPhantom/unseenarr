@@ -129,12 +129,11 @@ attestations at build time, and signs the index digest and both platform
 digests with cosign in both registries.
 [13-deployment.md](13-deployment.md) has the release side.
 
-Planned, not in the workflow yet:
+Not in the workflow yet:
 
-- The importer tests on Windows, when the importer exists (M4,
-  [09-filesystem.md](09-filesystem.md)). Publishing already happens from
-  release tags in `.github/workflows/release.yml` (see
-  [13-deployment.md](13-deployment.md)).
+- The importer tests on Windows ([09-filesystem.md](09-filesystem.md)).
+Publishing already happens from release tags in
+`.github/workflows/release.yml` (see [13-deployment.md](13-deployment.md)).
 
 The compat contract tests (#80 for Radarr, #96 for Sonarr) run in the Rust
 job: they need no Radarr or Sonarr instance, only the pinned documents and

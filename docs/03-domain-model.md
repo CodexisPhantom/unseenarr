@@ -9,8 +9,9 @@ Status: reviewed (2026-11-16). Terms match Sonarr/Radarr unless the "Differs" co
 | Movie | A film identified by its TMDB id. Has a root folder, one or more quality profiles, tags, monitored state and minimum availability. | Radarr: exactly one profile |
 | Movie profile | One quality profile attached to a movie. Holds at most one file. One of them is the primary profile. | New. Replaces a second Radarr instance |
 | Collection | A TMDB collection (for example a film series). Can be monitored: its missing movies are added automatically. | No |
-| Metadata provider | A source of titles, dates, images and ids. TMDB in V1, TVDB in M7. | Upstream has one fixed source |
-| Show, season, episode | TV entities (M7), defined in [TV (M7)](#tv-m7). | Radarr/Sonarr say "series"; the compat API keeps "series" |
+| Metadata provider | A source of titles, dates, images and ids. TMDB and TVDB. | Upstream has one fixed source |
+| Show, season, episode | TV entities, defined in [TV (M7)](#tv-m7). | Radarr/Sonarr say "series"; the compat API keeps "series" |
+| Library | A named group of root folders. Every root folder belongs to one library, and access grants, requests and lists can be scoped to libraries. Deleting a library requires it to have no root folders or requests. | New. Upstream has no library scoping |
 | Root folder | A directory that contains one folder per movie or show. | No |
 | Quality | A named source and resolution pair, for example `Bluray-1080p`. | No |
 | Quality profile | Allowed qualities in order, a cutoff, a language, custom format scores, and whether upgrades are allowed. | Also replaces separate instances |
@@ -32,9 +33,9 @@ Status: reviewed (2026-11-16). Terms match Sonarr/Radarr unless the "Differs" co
 | Import list | A watched list on an external service (Trakt first, ADR 0014) whose items a sync adds to the library. Add-only: the list never modifies or removes library items. Post-V1 design. | New |
 | Import list item | One item of the last successful sync of an import list: its service ids, resolved provider ids and outcome. The snapshot a sync replaces wholesale. | New |
 | Download client | qBittorrent or SABnzbd. | No |
-| Subtitle | A subtitle file next to a media file, with a language and a kind (normal, hearing impaired or forced). Imported with the video, or downloaded from a subtitle provider (M10). | Bazarr, not Radarr or Sonarr |
+| Subtitle | A subtitle file next to a media file, with a language and a kind (normal, hearing impaired or forced). Imported with the video, or downloaded from OpenSubtitles. | Bazarr, not Radarr or Sonarr |
 | Language profile | A named, ordered list of wanted subtitles (language and kind) with an optional cutoff. A movie or a show has at most one. | Bazarr: "language profile" |
-| Subtitle provider | A source of subtitles. OpenSubtitles in V1. | Bazarr: "provider" |
+| Subtitle provider | A source of subtitles. OpenSubtitles. | Bazarr: "provider" |
 | Blocklist | Releases that failed and must not be grabbed again. | No |
 | Request | A native account's ask to add one movie or show that is not in the library yet. Approved requests are fulfilled through the normal add; the request itself adds nothing. Design: ADR 0013. | New. Seerr holds its own requests |
 | Requester | The user who created a request. | New |
@@ -57,6 +58,7 @@ Status: reviewed (2026-11-16). Terms match Sonarr/Radarr unless the "Differs" co
 
 ```mermaid
 erDiagram
+  LIBRARY ||--o{ ROOT_FOLDER : groups
   ROOT_FOLDER ||--o{ MOVIE : contains
   COLLECTION ||--o{ MOVIE : groups
   MOVIE ||--|{ MOVIE_PROFILE : has
@@ -196,8 +198,8 @@ the second Sonarr instance for 4K.
 ### Metadata provider and numbering
 
 The question was "TMDB only, or TVDB as well". **TVDB as well.** The
-provider trait and the TVDB client are already planned (M7, #134); this
-section settles what that means for the model.
+provider trait and the TVDB client shipped in M7 (#134); this section
+settles what that means for the model.
 
 - Sonarr, its libraries and the TRaSH guides identify a show by its TVDB id and
   number its episodes in TVDB's aired order. Seerr calls Sonarr with
@@ -318,15 +320,16 @@ come with the subtitle migration, see
 - Scene numbering and scene name mappings (releases numbered differently from
   the provider). Ruled out for #356, which shipped stored absolute numbers
   without it. Needs a design of its own before any code.
-- Multi-season packs. Sonarr grabs them only by hand; so does the draft in
+- Multi-season packs. Sonarr grabs them only by hand; so do the TV rules in
   [07-release-scoring.md](07-release-scoring.md).
 
-## Requests and approvals (M11 design)
+## Requests and approvals (M11)
 
 Decided in the request design (#139, ADR 0013). Tables in
 [04-database.md](04-database.md), states in [06-state-machines.md](06-state-machines.md),
 routes in [05-api.md](05-api.md), permissions in [15-permissions.md](15-permissions.md).
-Implementation issues: #395, #396, #397, #398.
+Implemented in #395 (tables and permissions), #396 (endpoints), #397 (pages)
+and #398 (compat bypass tests).
 
 - A **request** targets one movie (by TMDB id) or one show (by TVDB or TMDB id)
   that is not in the library. It snapshots the title and ids from the lookup,
@@ -387,6 +390,7 @@ issue is filed yet.
 
 ## Open questions
 
-- How does the compat API treat a request from Seerr for a movie that exists
-  with another profile (the "4K server" case)? Draft: `POST /movie` with a
-  new `qualityProfileId` adds a movie profile. To verify with Seerr in M6.
+None. The Seerr second-server case is settled in
+[14-compatibility.md](14-compatibility.md), "Seerr second-server behavior (verified)":
+a movie that already exists gets the second profile through `PUT /movie`,
+attached as a non-primary profile.

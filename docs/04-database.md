@@ -1,10 +1,9 @@
 # 04 Database schema
 
-Status: reviewed (2026-11-16). V1 tables, plus the TV tables designed below (M7),
-which their issue creates, the subtitle tables (M10), which migration `m0010`
-creates, the request tables (M11 design, ADR 0013), which issue #395
-creates, and the import list tables (post-V1 design, ADR 0014), which their
-implementation migration creates. Usenet tables come with their milestone.
+Status: reviewed (2026-11-16). Current schema, including the TV tables (M7),
+subtitle tables (M10), notification tables (M11) and request tables (M11,
+ADR 0013). The import list tables are a post-V1 design (ADR 0014) and have no
+migration yet.
 
 ## Rules
 
@@ -234,14 +233,15 @@ Created by migration `m0024_notifications`.
 
 | Table | Columns | Keys and constraints |
 |---|---|---|
-| `notification_targets` | `id` int PK, `name` text, `kind` text (`webhook`, `discord`, `radarr_webhook`, `sonarr_webhook`), `url` text (encrypted, write-only), `events` json (list of `grabbed`, `imported`, `failed`; the request-flow events `request_created`, `request_approved`, `request_denied`, `request_fulfilled` are planned in ADR 0013), `enabled` bool default true, `created_at` | unique(`name`) |
+| `notification_targets` | `id` int PK, `name` text, `kind` text (`webhook`, `discord`, `radarr_webhook`, `sonarr_webhook`), `url` text (encrypted, write-only), `events` json (list of `grabbed`, `imported`, `failed`, `request_created`, `request_approved`, `request_denied`, `request_fulfilled`), `enabled` bool default true, `created_at` | unique(`name`) |
 | `notification_deliveries` | `id` int PK, `target_id` int FK cascade, `event` text, `payload` json, `attempts` int default 0, `next_attempt_at`, `last_error` text null, `created_at` | index(`next_attempt_at`) |
 
 `notification_deliveries` is the send queue. An event adds one row per enabled
 target that selected it, except that the `radarr_webhook` and
-`sonarr_webhook` kinds never queue a `failed` delivery (selecting `failed`
-for one of those kinds is a 422 at create and update time; a row stored
-before that check skips `failed` and must drop it on its next edit). The
+`sonarr_webhook` kinds send only `grabbed` and `imported`: selecting `failed`
+or a request event for one of those kinds is a 422 at create and update time.
+A row stored before that check skips those events at queue time and refuses
+an update that keeps them until the events are fixed. The
 scheduler task `notifications.deliver` sends the due rows, at most 50 per
 run, every `tasks.notifications_delivery_interval_seconds` seconds
 (default 15, range 1-86400, [10-configuration.md](10-configuration.md)). A
@@ -251,10 +251,9 @@ after a success or after `notifications.max_attempts` (default 3, range
 1-100) failed attempts. A row whose target was disabled or deleted before the
 send is discarded, and so is a row whose URL cannot be decrypted.
 
-## Request tables (M11 design)
+## Request tables (M11)
 
-Designed in the request design (#139, ADR 0013). Created by migration
-`m0031_requests`, issue #395.
+Created by migration `m0031_requests` (#395, ADR 0013).
 
 | Table | Columns | Keys and constraints |
 |---|---|---|
@@ -322,9 +321,9 @@ Notes:
 
 ## TV tables (M7)
 
-Designed in the TV design. Created by #86, not before. The shape follows the
-movie tables, and the same rules apply (integer keys, `restrict` unless
-stated). The model is in [03-domain-model.md](03-domain-model.md#tv-m7).
+Created by migration `m0016_tv_shows` (#86). The shape follows the movie tables,
+and the same rules apply (integer keys, `restrict` unless stated). The model is
+in [03-domain-model.md](03-domain-model.md#tv-m7).
 
 | Table | Columns | Keys and constraints |
 |---|---|---|
@@ -429,7 +428,7 @@ whatever episodes the release covers.
 |---|---|---|
 | `settings` | `key` text PK, `value` json, `updated_at` | |
 | `scheduled_tasks` | `name` text PK, `interval_seconds` int, `last_run_at` null, `last_status` null, `last_error` null | |
-| `import_sources` | `id` int PK, `kind` text (`radarr` or `prowlarr`), `name`, `url`, `api_key` (secret), `target_quality_profile_id` int null FK set null, `remote_path` null, `local_path` null, `last_import_at` null, `created_at`, `updated_at` | unique(`url`), both path columns set or both null |
+| `import_sources` | `id` int PK, `kind` text (`radarr`, `prowlarr` or `sonarr`), `name`, `url`, `api_key` (secret), `target_quality_profile_id` int null FK set null, `remote_path` null, `local_path` null, `last_import_at` null, `created_at`, `updated_at` | unique(`url`), both path columns set or both null |
 | `trash_guide_items` | `id` int PK, `kind` text (`custom_format`, `cf_group`, `quality_profile`, `quality_size`), `media_kind` text (`movie`, `show`) default `movie`, `trash_id` text, `name`, `description` text null, `trash_url` text null (valid HTTPS `trash-guides.info` URL from the guide JSON), `data` json, `guide_commit` text, `keep_in_sync` bool default false, `applied_at` text null, `applied_data_hash` text null, `applied_local` json null, `updated_at` | unique(`media_kind`, `kind`, `trash_id`) |
 | `import_map` | `source_id` int FK cascade, `resource` text, `source_resource_id` int, `local_id` int | PK(`source_id`, `resource`, `source_resource_id`) |
 | `import_exclusions` | `id` int PK, `kind` text (`movie` or `show`), `tmdb_id` int null, `tvdb_id` int null, `title`, `created_at` | one row per provider id per kind (partial unique indexes); at least one id set; `tvdb_id` only for shows |
@@ -458,6 +457,7 @@ erDiagram
   roles ||--o{ role_permissions : ""
   user ||--o{ api_keys : owns
   api_keys ||--o{ api_key_permissions : ""
+  libraries ||--o{ root_folders : groups
   root_folders ||--o{ movies : ""
   collections ||--o{ movies : ""
   movies ||--|{ movie_profiles : ""

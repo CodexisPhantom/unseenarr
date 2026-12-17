@@ -644,8 +644,8 @@ listed with `accessible: false`, null space values and an empty
 `unmappedFolders`; `/diskspace` reports zero space for an inaccessible
 folder.
 
-Quality profile, root folder, tag and queue resources: full mapping tables
-are written with their M6 issues.
+Root folder resources are mapped above. Quality profile, tag and queue resources
+follow the pinned schema and fixtures.
 
 ## Known differences
 
@@ -726,7 +726,7 @@ are written with their M6 issues.
 
 ## Decisions (2026-11-15)
 
-- Custom formats: V1. TRaSH guides: V1, built in. Recyclarr: after V1.
+- Custom formats: V1. TRaSH guides: V1, built in. Recyclarr: after V1, shipped in M11.
 - Merge rule for a movie in two instances: both kept as movie profiles, see
   section C.
 - `system/status` reports the pinned Radarr version.
