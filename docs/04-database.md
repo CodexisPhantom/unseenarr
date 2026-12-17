@@ -238,9 +238,10 @@ Created by migration `m0024_notifications`.
 
 `notification_deliveries` is the send queue. An event adds one row per enabled
 target that selected it, except that the `radarr_webhook` and
-`sonarr_webhook` kinds never queue a `failed` delivery (selecting `failed`
-for one of those kinds is a 422 at create and update time; a row stored
-before that check skips `failed` and must drop it on its next edit). The
+`sonarr_webhook` kinds send only `grabbed` and `imported`: selecting `failed`
+or a request event for one of those kinds is a 422 at create and update time.
+A row stored before that check skips those events at queue time and refuses
+an update that keeps them until the events are fixed. The
 scheduler task `notifications.deliver` sends the due rows, at most 50 per
 run, every `tasks.notifications_delivery_interval_seconds` seconds
 (default 15, range 1-86400, [10-configuration.md](10-configuration.md)). A
