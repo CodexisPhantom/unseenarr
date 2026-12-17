@@ -3900,6 +3900,16 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "Too many attempts (`rate_limited`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         },
         "x-permission": "authenticated"
@@ -5403,8 +5413,8 @@
             }
           }
         },
-        "x-owner-only": true,
-        "x-permission": "authenticated"
+        "x-permission": "authenticated",
+        "x-owner-only": true
       }
     },
     "/api/v1/permissions": {
