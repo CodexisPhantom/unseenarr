@@ -132,6 +132,10 @@ pub struct AppState {
     pub(crate) import_in_flight: Arc<std::sync::Mutex<std::collections::HashSet<i32>>>,
     /// The import sources whose import is running.
     pub(crate) import_runs: import_sources::RunSet,
+    /// Throttles compat `RefreshMonitoredDownloads` client polls (issue #370).
+    pub(crate) compat_refresh: downloads::CompatRefreshGate,
+    /// Live client statuses reused by compat queue reads (issue #370).
+    pub(crate) live_status_cache: queue::LiveStatusCache,
     /// UTC ISO 8601 timestamp recorded when the server state was created.
     pub started_at: String,
     /// In-process request, task and queue metrics (issue #382, `crate::metrics`).
@@ -416,6 +420,8 @@ impl AppState {
             grabs: grab::ProfileLocks::default(),
             import_in_flight: Arc::default(),
             import_runs: import_sources::RunSet::default(),
+            compat_refresh: downloads::CompatRefreshGate::default(),
+            live_status_cache: queue::LiveStatusCache::default(),
             started_at: db::now(),
             metrics: metrics::Metrics::new(),
             scheduler: None,
@@ -471,6 +477,32 @@ impl AppState {
     pub fn with_trusted_proxies(mut self, trusted_proxies: Arc<[ipnet::IpNet]>) -> Self {
         self.trusted_proxies = trusted_proxies;
         self
+    }
+}
+
+/// Reads an integer setting, preferring the environment override over the
+/// settings table. A missing, unparsable or out-of-range value falls back to
+/// `default`.
+pub(crate) async fn bounded_i64_setting(
+    state: &AppState,
+    key: &str,
+    min: i64,
+    max: i64,
+    default: i64,
+) -> i64 {
+    let value = if let Some(raw) = state.settings_overrides.get(key) {
+        raw.expose().trim().parse::<i64>().unwrap_or(default)
+    } else {
+        db::settings::get_i64(&state.db, key)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(default)
+    };
+    if (min..=max).contains(&value) {
+        value
+    } else {
+        default
     }
 }
 

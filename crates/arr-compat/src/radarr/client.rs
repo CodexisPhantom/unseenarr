@@ -7,6 +7,7 @@
 //! methods.
 
 use std::fmt;
+use std::time::Duration;
 
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, USER_AGENT};
@@ -19,6 +20,7 @@ use super::dto::{
     MovieResource, QualityDefinitionResource, QualityProfileResource, RootFolderResource,
     SystemResource, TagResource,
 };
+use crate::stream::{JsonArrayStream, StreamError};
 
 const AGENT: &str = concat!("Unseenarr/", env!("CARGO_PKG_VERSION"));
 const API_KEY_HEADER: &str = "X-Api-Key";
@@ -78,6 +80,7 @@ pub struct RadarrClient {
     http: OutboundClient,
     base_url: String,
     api_key: String,
+    timeout: Option<Duration>,
 }
 
 // No derive: the API key must not reach a log line.
@@ -127,27 +130,31 @@ impl RadarrClient {
             http,
             base_url: base_url.trim().to_owned(),
             api_key: api_key.to_owned(),
+            timeout: None,
         }
     }
 
-    async fn get<T: DeserializeOwned>(&self, endpoint: &str) -> Result<T, RadarrError> {
+    /// Overrides the shared client's total timeout for requests from this client.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    async fn get_response(&self, endpoint: &str) -> Result<reqwest::Response, RadarrError> {
         let url = endpoint_url(&self.base_url, endpoint)?;
-        let response = self
+        let mut request = self
             .http
             .get(&url)?
             .header(API_KEY_HEADER, &self.api_key)
             .header(USER_AGENT, AGENT)
-            .header(ACCEPT, "application/json")
-            .send()
-            .await
-            .map_err(unavailable)?;
-
+            .header(ACCEPT, "application/json");
+        if let Some(timeout) = self.timeout {
+            request = request.timeout(timeout);
+        }
+        let response = request.send().await.map_err(unavailable)?;
         match response.status() {
-            status if status.is_success() => {
-                let body = response.bytes().await.map_err(unavailable)?;
-                serde_json::from_slice(&body)
-                    .map_err(|error| RadarrError::InvalidResponse(format!("{endpoint}: {error}")))
-            }
+            status if status.is_success() => Ok(response),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(RadarrError::Unauthorized),
             StatusCode::NOT_FOUND => Err(RadarrError::NotFound(endpoint.to_owned())),
             status => {
@@ -160,6 +167,13 @@ impl RadarrClient {
         }
     }
 
+    async fn get<T: DeserializeOwned>(&self, endpoint: &str) -> Result<T, RadarrError> {
+        let response = self.get_response(endpoint).await?;
+        let body = response.bytes().await.map_err(unavailable)?;
+        serde_json::from_slice(&body)
+            .map_err(|error| RadarrError::InvalidResponse(format!("{endpoint}: {error}")))
+    }
+
     /// `GET /api/v3/system/status`
     pub async fn system_status(&self) -> Result<SystemResource, RadarrError> {
         self.get("system/status").await
@@ -168,6 +182,15 @@ impl RadarrClient {
     /// `GET /api/v3/movie`
     pub async fn movies(&self) -> Result<Vec<MovieResource>, RadarrError> {
         self.get("movie").await
+    }
+
+    /// `GET /api/v3/movie` as a stream of one movie per element. The import
+    /// handles large libraries this way instead of collecting one Vec.
+    pub async fn movies_stream(&self) -> Result<MovieStream, RadarrError> {
+        let response = self.get_response("movie").await?;
+        Ok(MovieStream {
+            inner: JsonArrayStream::new(response),
+        })
     }
 
     /// `GET /api/v3/rootfolder`
@@ -208,6 +231,23 @@ impl RadarrClient {
     /// `GET /api/v3/collection`
     pub async fn collections(&self) -> Result<Vec<CollectionResource>, RadarrError> {
         self.get("collection").await
+    }
+}
+
+/// One movie at a time from `GET /api/v3/movie`.
+pub struct MovieStream {
+    inner: JsonArrayStream<MovieResource>,
+}
+
+impl MovieStream {
+    /// The next movie, or `None` after the closing bracket.
+    pub async fn next(&mut self) -> Result<Option<MovieResource>, RadarrError> {
+        self.inner.next().await.map_err(|error| match error {
+            StreamError::Unavailable(reason) => RadarrError::Unavailable(reason),
+            StreamError::Invalid(reason) => {
+                RadarrError::InvalidResponse(format!("movie: {reason}"))
+            }
+        })
     }
 }
 
@@ -378,6 +418,50 @@ mod tests {
         assert!(dune.collection.is_none());
         // `website` is explicit `null` in the fixture.
         assert_eq!(dune.website, "");
+    }
+
+    #[tokio::test]
+    async fn movie_stream_reads_the_fixture_one_movie_at_a_time() {
+        let server = MockServer::start().await;
+        mount_get(&server, "/api/v3/movie", MOVIE).await;
+
+        let mut stream = client(&server.uri()).movies_stream().await.unwrap();
+        let mut titles = Vec::new();
+        while let Some(movie) = stream.next().await.unwrap() {
+            titles.push(movie.title);
+        }
+        assert_eq!(titles, ["The Matrix", "Dune: Part Two"]);
+    }
+
+    #[tokio::test]
+    async fn movie_stream_rejects_a_broken_array() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v3/movie"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not json"))
+            .mount(&server)
+            .await;
+
+        let mut stream = client(&server.uri()).movies_stream().await.unwrap();
+        let error = stream.next().await.unwrap_err();
+        assert!(
+            matches!(error, RadarrError::InvalidResponse(_)),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn timeout_override_bounds_a_slow_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v3/system/status"))
+            .respond_with(json_ok(SYSTEM_STATUS).set_delay(Duration::from_millis(300)))
+            .mount(&server)
+            .await;
+        let client = RadarrClient::new(OutboundClient::new().unwrap(), &server.uri(), KEY)
+            .with_timeout(Duration::from_millis(40));
+        let error = client.system_status().await.unwrap_err();
+        assert!(matches!(error, RadarrError::Unavailable(_)), "{error:?}");
     }
 
     #[tokio::test]

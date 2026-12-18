@@ -1,6 +1,8 @@
 //! Activity queue (`GET /api/v1/queue`, `DELETE /api/v1/queue/{id}`).
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -75,11 +77,66 @@ pub struct RemoveQueueQuery {
     pub blocklist: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct LiveStatus {
     pub(crate) progress: f64,
     pub(crate) speed: i64,
     pub(crate) eta: Option<i64>,
     pub(crate) state: Option<&'static str>,
+}
+
+/// Client fields that affect the live status it reports. A change to any of
+/// them refetches instead of serving statuses cached for the old configuration.
+#[derive(Clone, PartialEq, Eq)]
+struct ClientCacheFingerprint {
+    kind: String,
+    url: String,
+    username: Option<String>,
+    password: Option<String>,
+    api_key: Option<String>,
+    category: String,
+}
+
+impl ClientCacheFingerprint {
+    fn of(client: &download_clients::Model) -> Self {
+        Self {
+            kind: client.kind.clone(),
+            url: client.url.clone(),
+            username: client.username.clone(),
+            password: client.password.clone(),
+            api_key: client.api_key.clone(),
+            category: client.category.clone(),
+        }
+    }
+}
+
+struct CachedClientStatuses {
+    fingerprint: ClientCacheFingerprint,
+    fetched_at: std::time::Instant,
+    statuses: HashMap<String, LiveStatus>,
+}
+
+type ClientCacheSlot = Arc<tokio::sync::Mutex<Option<CachedClientStatuses>>>;
+
+/// Live client statuses reused by the compat queue reads for the configured
+/// refresh interval, so a polling companion cannot hammer the download clients.
+/// Each client has its own slot and lock, so one slow client does not delay
+/// the poll for another.
+#[derive(Clone, Default)]
+pub(crate) struct LiveStatusCache {
+    inner: Arc<tokio::sync::Mutex<HashMap<i32, ClientCacheSlot>>>,
+}
+
+impl LiveStatusCache {
+    /// The slot for `client_id`, created when the client is first seen.
+    async fn slot(&self, client_id: i32) -> ClientCacheSlot {
+        let mut cache = self.inner.lock().await;
+        Arc::clone(
+            cache
+                .entry(client_id)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None))),
+        )
+    }
 }
 
 fn failed(error: impl std::fmt::Display) -> Problem {
@@ -146,6 +203,31 @@ pub(crate) fn status_from_sab(slot: &SabSlot) -> LiveStatus {
         eta: None,
         state: map_sab_state(&slot.status),
     }
+}
+
+async fn cached_client_statuses(
+    state: &AppState,
+    model: &download_clients::Model,
+    ttl: Duration,
+) -> HashMap<String, LiveStatus> {
+    let slot = state.live_status_cache.slot(model.id).await;
+    // Hold only this client's slot lock across the fetch so concurrent queue
+    // reads coalesce into one poll for it without blocking other clients.
+    let mut slot = slot.lock().await;
+    let fingerprint = ClientCacheFingerprint::of(model);
+    if let Some(cached) = slot.as_ref()
+        && cached.fingerprint == fingerprint
+        && cached.fetched_at.elapsed() < ttl
+    {
+        return cached.statuses.clone();
+    }
+    let statuses = fetch_client_statuses(state, model).await;
+    *slot = Some(CachedClientStatuses {
+        fingerprint,
+        fetched_at: std::time::Instant::now(),
+        statuses: statuses.clone(),
+    });
+    statuses
 }
 
 async fn fetch_client_statuses(
@@ -224,11 +306,27 @@ pub async fn list_queue(
 }
 
 /// Active downloads enriched with live progress from each client. Shared by
-/// the native queue and the Radarr compatibility queue, which reads the same
-/// live progress.
+/// the native queue and the compatibility queue reads.
 pub(crate) async fn active_queue_items(
     state: &AppState,
     rows: Vec<db::downloads::QueuedDownload>,
+) -> Vec<QueueItem> {
+    active_queue_items_with(state, rows, false).await
+}
+
+/// The same queue items with live client statuses cached for the compat
+/// refresh interval (`compat.refresh_interval_seconds`).
+pub(crate) async fn active_queue_items_compat(
+    state: &AppState,
+    rows: Vec<db::downloads::QueuedDownload>,
+) -> Vec<QueueItem> {
+    active_queue_items_with(state, rows, true).await
+}
+
+async fn active_queue_items_with(
+    state: &AppState,
+    rows: Vec<db::downloads::QueuedDownload>,
+    cache_statuses: bool,
 ) -> Vec<QueueItem> {
     // Fetch live status once per distinct download client referenced by active rows.
     let mut clients: HashMap<i32, download_clients::Model> = HashMap::new();
@@ -238,9 +336,18 @@ pub(crate) async fn active_queue_items(
         }
     }
 
+    let ttl = if cache_statuses {
+        crate::downloads::compat_refresh_interval(state).await
+    } else {
+        Duration::ZERO
+    };
     let mut live_by_client: HashMap<i32, HashMap<String, LiveStatus>> = HashMap::new();
     for (client_id, model) in clients {
-        let statuses = fetch_client_statuses(state, &model).await;
+        let statuses = if ttl.is_zero() {
+            fetch_client_statuses(state, &model).await
+        } else {
+            cached_client_statuses(state, &model, ttl).await
+        };
         live_by_client.insert(client_id, statuses);
     }
 

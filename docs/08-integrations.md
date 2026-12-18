@@ -3,11 +3,13 @@
 Status: reviewed (2026-11-16). Verify every endpoint against the provider's current
 documentation when its client changes.
 
-All clients: one shared `reqwest` client, timeouts (10 s connect, 30 s total),
-a user agent `Unseenarr/<version>`, and typed errors that map to HTTP 502 in our
-API. Every user-entered URL passes the outbound URL check in
-[11-security.md](11-security.md). Tests use recorded fixtures served by a local mock HTTP server
-(`wiremock`). No test calls the real service.
+All clients use one shared `reqwest` client with a 10 s connect timeout and a
+30 s total timeout, a user agent `Unseenarr/<version>`, and typed errors that map
+to HTTP 502 in our API. Import source clients keep the 10 s connect timeout and
+use `import.request_timeout_seconds` (default 300, docs/10) for the total
+timeout of each source request. Every user-entered URL passes the outbound URL
+check in [11-security.md](11-security.md). Tests use recorded fixtures served by
+a local mock HTTP server (`wiremock`). No test calls the real service.
 
 ## Metadata providers
 
@@ -540,12 +542,20 @@ only path that meets them today, as a future one-off import, not a sync.
 | Endpoints (v3, read-only) | `GET /api/v3/system/status`, `/movie`, `/collection`, `/rootfolder`, `/qualityprofile`, `/qualitydefinition`, `/customformat`, `/tag`, `/indexer`, `/downloadclient` |
 | Auth | `X-Api-Key` header |
 | Rate limits | None |
-| Failure | Import stops with a report; nothing partial is hidden; safe to re-run |
+| Timeout and size | Each request uses `import.request_timeout_seconds` (default 300). `GET /movie` is parsed as a JSON array stream, one movie at a time, and is never collected into one `Vec` |
+| Failure | The run stops with `502 import_source_failed`. Writes already made stay and their `import_map` rows are kept. `lastImportAt` changes only after a completed run. A re-run is safe |
 | Mock | Recorded responses from a real Radarr, shared with the contract tests |
 
+The client exposes one `GET` method for each of the ten listed endpoints and no
+write method. Each method has a fixture test.
+
 Radarr masks secret fields in `/indexer` and `/downloadclient` responses.
-Imported indexers arrive disabled, and imported download clients are qBittorrent
-only with their password entered again.
+Imported indexers arrive disabled with an empty API key. Imported download
+clients are qBittorrent only and arrive disabled without a password or API key.
+The API reports `hasApiKey: false` on each imported indexer and `hasPassword:
+false` on each imported client, and the report notes that the user must enter
+the secret and enable the entry before use. An import never tests the masked
+credential.
 
 ## Sonarr (M8)
 
@@ -554,7 +564,8 @@ only with their password entered again.
 | Endpoints (v3, read-only) | `GET /api/v3/system/status`, `/series`, `/episode` (`includeEpisodeFile=true`), `/rootfolder`, `/qualityprofile`, `/tag`, `/indexer`, `/downloadclient` |
 | Auth | `X-Api-Key` header |
 | Rate limits | None |
-| Failure | Import stops with a report; safe to re-run |
+| Timeout and size | Each request uses `import.request_timeout_seconds` (default 300). `GET /series` is parsed as a JSON array stream, one series at a time, and is never collected into one `Vec` |
+| Failure | The run stops with `502 import_source_failed`. Writes already made stay and their `import_map` rows are kept. `lastImportAt` changes only after a completed run. A re-run is safe |
 | Mock | Fixtures in `fixtures/sonarr/`, shaped from the pinned Sonarr OpenAPI document until `scripts/record_sonarr.py` records a real instance |
 
 Read-only against Sonarr. Imports root folders, show quality profiles, tags,
@@ -569,7 +580,7 @@ the mapping is in [14-compatibility.md](14-compatibility.md), section C.
 | Endpoints (v1, read-only) | `GET /api/v1/indexer` |
 | Auth | `X-Api-Key` header |
 | Rate limits | None |
-| Failure | Import stops with a report; safe to re-run |
+| Failure | The run stops with `502 import_source_failed` and is safe to re-run |
 | Mock | Fixture `fixtures/prowlarr/indexer.json`, shaped after the v1 answer |
 
 Every Prowlarr indexer becomes one indexer here: a torrent indexer

@@ -428,7 +428,7 @@ whatever episodes the release covers.
 |---|---|---|
 | `settings` | `key` text PK, `value` json, `updated_at` | |
 | `scheduled_tasks` | `name` text PK, `interval_seconds` int, `last_run_at` null, `last_status` null, `last_error` null | |
-| `import_sources` | `id` int PK, `kind` text (`radarr`, `prowlarr` or `sonarr`), `name`, `url`, `api_key` (secret), `target_quality_profile_id` int null FK set null, `remote_path` null, `local_path` null, `last_import_at` null, `created_at`, `updated_at` | unique(`url`), both path columns set or both null |
+| `import_sources` | `id` int PK, `kind` text (`radarr`, `prowlarr` or `sonarr`), `name`, `url`, `api_key` (secret), `target_quality_profile_id` int null FK set null, `remote_path` null, `local_path` null, `position` int default 0, `resources` text null (JSON array of resource groups; null imports every group of the kind), `import_quality_definitions` bool default false (Radarr only), `last_import_at` null, `created_at`, `updated_at` | unique(`url`), both path columns set or both null |
 | `trash_guide_items` | `id` int PK, `kind` text (`custom_format`, `cf_group`, `quality_profile`, `quality_size`), `media_kind` text (`movie`, `show`) default `movie`, `trash_id` text, `name`, `description` text null, `trash_url` text null (valid HTTPS `trash-guides.info` URL from the guide JSON), `data` json, `guide_commit` text, `keep_in_sync` bool default false, `applied_at` text null, `applied_data_hash` text null, `applied_local` json null, `updated_at` | unique(`media_kind`, `kind`, `trash_id`) |
 | `import_map` | `source_id` int FK cascade, `resource` text, `source_resource_id` int, `local_id` int | PK(`source_id`, `resource`, `source_resource_id`) |
 | `import_exclusions` | `id` int PK, `kind` text (`movie` or `show`), `tmdb_id` int null, `tvdb_id` int null, `title`, `created_at` | one row per provider id per kind (partial unique indexes); at least one id set; `tvdb_id` only for shows |
@@ -436,6 +436,11 @@ whatever episodes the release covers.
 `scheduled_tasks.interval_seconds` records the interval the scheduler resolved for a task. It is a report, not a second source. The scheduler resolves the interval from the task definition and the `settings` table after each run, sleeps for that interval, and writes the same value to the column for the tasks API. It never reads the column to decide when to run. The download poller is the one exception to the resolved interval. Its handler returns the next sleep, 5 seconds while downloads are active and 60 seconds when idle.
 
 At startup, a row whose `last_status` is `running` belongs to a run the previous process did not finish. The scheduler marks those rows `failed` with the error `Interrupted by a restart.` before it registers tasks. This covers rows for tasks that are no longer registered.
+
+`import_sources.position` orders the source list and run order. The first source
+provides the primary profile and the other first-source fields when titles from
+two sources merge. `DELETE /api/v1/import-sources/{id}` cascades to that
+source's `import_map` rows and leaves every imported library row in place.
 
 `import_map` makes instance import safe to re-run. `import_exclusions` is
 the exclusion list: deleting a movie or show with `addImportExclusion=true`

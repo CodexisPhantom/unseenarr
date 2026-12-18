@@ -431,9 +431,11 @@ async fn run_command(
             if !caller.has(Permission::SearchRun) {
                 return Err(CompatError::forbidden(Permission::SearchRun));
             }
+            let limit = crate::missing_search::run_limit(&state).await;
             let state = state.clone();
             let caller = caller.clone();
             tokio::spawn(async move {
+                let delay = crate::missing_search::indexer_delay_ms(&state).await;
                 let shows = match series_id {
                     Some(show_id) => match db::shows::find(&state.db, show_id).await {
                         Ok(Some(show)) => vec![show],
@@ -464,7 +466,11 @@ async fn run_command(
                         }
                     },
                 };
+                let mut searched = 0u32;
                 for show in shows {
+                    if searched as usize >= limit {
+                        break;
+                    }
                     let allowed = match db::libraries::library_of_root_folder(
                         &state.db,
                         show.root_folder_id,
@@ -491,8 +497,16 @@ async fn run_command(
                         );
                         continue;
                     }
-                    crate::missing_search::search_show_missing(&state, &show, usize::MAX, 0, false)
-                        .await;
+                    let remaining = limit.saturating_sub(searched as usize);
+                    let part = crate::missing_search::search_show_missing(
+                        &state,
+                        &show,
+                        remaining,
+                        delay,
+                        searched > 0,
+                    )
+                    .await;
+                    searched += part.searched;
                 }
             });
             "MissingEpisodeSearch"
@@ -501,14 +515,21 @@ async fn run_command(
             if !caller.has(Permission::QueueRead) {
                 return Err(CompatError::forbidden(Permission::QueueRead));
             }
-            let state = state.clone();
-            tokio::spawn(async move {
-                let mut poller = crate::downloads::Poller::new();
-                let now = chrono::Utc::now().timestamp();
-                if let Err(error) = poller.poll(&state, now, 2).await {
-                    tracing::warn!(%error, "sonarr compat RefreshMonitoredDownloads: poll failed");
-                }
-            });
+            let interval = crate::downloads::compat_refresh_interval(&state).await;
+            if state.compat_refresh.allow(interval).await {
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let mut poller = crate::downloads::Poller::new();
+                    let now = chrono::Utc::now().timestamp();
+                    if let Err(error) = poller.poll(&state, now, 2).await {
+                        tracing::warn!(%error, "sonarr compat RefreshMonitoredDownloads: poll failed");
+                    }
+                });
+            } else {
+                tracing::debug!(
+                    "sonarr compat RefreshMonitoredDownloads: inside the refresh interval, skipping poll"
+                );
+            }
             "RefreshMonitoredDownloads"
         }
         CommandKind::Unsupported(name) => {

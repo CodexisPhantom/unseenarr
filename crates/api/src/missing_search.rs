@@ -79,19 +79,11 @@ pub struct SearchSummary {
 /// The scheduler run: searches the wanted items, newest first, up to the run
 /// limit. A failing indexer or grab is logged and does not end the run.
 pub async fn run(state: &AppState) -> Result<SearchSummary, String> {
-    let limit = setting_i64(
-        state,
-        MISSING_SEARCH_LIMIT_KEY,
-        DEFAULT_MISSING_SEARCH_LIMIT,
-    )
-    .await
-    .max(0) as usize;
+    let limit = run_limit(state).await;
     if limit == 0 {
         return Ok(SearchSummary::default());
     }
-    let delay = setting_i64(state, INDEXER_DELAY_KEY, DEFAULT_INDEXER_DELAY_MS)
-        .await
-        .max(0) as u64;
+    let delay = indexer_delay_ms(state).await;
     let today = today();
     let wanted = db::movies::wanted(&state.db, usize::MAX)
         .await
@@ -395,7 +387,26 @@ pub(crate) async fn search_tv_episodes(
     Ok(summary)
 }
 
-async fn sleep_delay(delay_ms: u64) {
+/// The run limit shared by the scheduled run and compat search commands.
+pub(crate) async fn run_limit(state: &AppState) -> usize {
+    setting_i64(
+        state,
+        MISSING_SEARCH_LIMIT_KEY,
+        DEFAULT_MISSING_SEARCH_LIMIT,
+    )
+    .await
+    .max(0) as usize
+}
+
+/// The pause between two searches of a run, shared by compat commands.
+pub(crate) async fn indexer_delay_ms(state: &AppState) -> u64 {
+    setting_i64(state, INDEXER_DELAY_KEY, DEFAULT_INDEXER_DELAY_MS)
+        .await
+        .max(0) as u64
+}
+
+/// Pauses between two searches when the configured delay is above zero.
+pub(crate) async fn sleep_delay(delay_ms: u64) {
     if delay_ms > 0 {
         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
     }

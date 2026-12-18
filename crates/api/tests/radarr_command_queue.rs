@@ -234,6 +234,11 @@ impl App {
 
     /// The `seed_movie` movie, placed in the given root folder instead.
     async fn seed_movie_in_root_folder(&self, root_folder_id: i32) -> i32 {
+        self.seed_movie_with_tmdb(root_folder_id, 603, "The Matrix")
+            .await
+    }
+
+    async fn seed_movie_with_tmdb(&self, root_folder_id: i32, tmdb_id: i32, title: &str) -> i32 {
         let profile = quality_profiles::Entity::find()
             .one(&self.state.db)
             .await
@@ -243,12 +248,12 @@ impl App {
             &self.state.db,
             db::movies::NewMovie {
                 metadata: db::movies::Metadata {
-                    tmdb_id: 603,
-                    imdb_id: Some("tt0133093".into()),
-                    title: "The Matrix".into(),
+                    tmdb_id,
+                    imdb_id: None,
+                    title: title.into(),
                     original_title: None,
                     original_language: None,
-                    sort_title: "matrix".into(),
+                    sort_title: title.to_ascii_lowercase(),
                     year: 1999,
                     overview: None,
                     runtime: Some(136),
@@ -261,7 +266,7 @@ impl App {
                 },
                 collection_id: None,
                 root_folder_id,
-                folder_name: "The Matrix (1999)".into(),
+                folder_name: format!("{title} (1999)"),
                 monitored: true,
                 minimum_availability: "released".into(),
             },
@@ -309,12 +314,16 @@ impl App {
     }
 
     async fn add_client(&self, server: &MockServer) -> i32 {
+        self.add_client_named(server, "Local").await
+    }
+
+    async fn add_client_named(&self, server: &MockServer, name: &str) -> i32 {
         let (status, reply) = self
             .owner(
                 Method::POST,
                 "/api/v1/download-clients",
                 json!({
-                    "name": "Local",
+                    "name": name,
                     "url": server.uri(),
                     "password": "good",
                     "category": CATEGORY,
@@ -322,12 +331,7 @@ impl App {
             )
             .await;
         assert_eq!(status, StatusCode::CREATED, "{reply}");
-        db::entities::download_clients::Entity::find()
-            .one(&self.state.db)
-            .await
-            .unwrap()
-            .unwrap()
-            .id
+        i32::try_from(reply["id"].as_i64().unwrap()).unwrap()
     }
 
     async fn download_state(&self, id: i32) -> String {
@@ -394,6 +398,16 @@ async fn movie_search_requests(server: &MockServer) -> usize {
         .unwrap()
         .iter()
         .filter(|request| request.url.query().unwrap_or_default().contains("t=movie"))
+        .count()
+}
+
+async fn torrent_list_requests(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.url.path() == "/api/v2/torrents/info")
         .count()
 }
 
@@ -854,34 +868,18 @@ async fn movies_search_skips_movie_outside_key_scope_and_unresolvable_library() 
 
     // Fail closed when the movie's library cannot be resolved at all: remove
     // the root folder row so the lookup finds no library. `foreign_keys` is
-    // per pooled connection, so retry until the delete lands on a connection
-    // where it is off.
-    let mut orphaned = false;
-    for _ in 0..16 {
-        app.state
-            .db
-            .execute_unprepared("PRAGMA foreign_keys = OFF")
-            .await
-            .unwrap();
-        let deleted = app
-            .state
-            .db
-            .execute_unprepared(&format!(
-                "DELETE FROM root_folders WHERE id = {}",
-                folder_b.id
-            ))
-            .await;
-        if deleted.is_ok() {
-            orphaned = true;
-            break;
-        }
-    }
+    // per pooled connection, so the pragmas and the delete run as one batch
+    // on one connection.
     app.state
         .db
-        .execute_unprepared("PRAGMA foreign_keys = ON")
+        .execute_unprepared(&format!(
+            "PRAGMA foreign_keys = OFF; \
+             DELETE FROM root_folders WHERE id = {}; \
+             PRAGMA foreign_keys = ON",
+            folder_b.id
+        ))
         .await
-        .unwrap();
-    assert!(orphaned, "test setup: could not remove root folder B");
+        .expect("test setup: remove root folder B");
     assert_eq!(
         db::libraries::library_of_root_folder(&app.state.db, folder_b.id)
             .await
@@ -909,5 +907,349 @@ async fn movies_search_skips_movie_outside_key_scope_and_unresolvable_library() 
     assert!(
         app.downloads().await.is_empty(),
         "an unresolvable library must fail closed, not grab a release"
+    );
+}
+
+#[tokio::test]
+async fn movies_search_caps_the_number_of_movies_per_command() {
+    let indexer = MockServer::start().await;
+    mount_indexer_expecting(&indexer, 1).await;
+
+    let app = App::new().await;
+    let first = app.seed_movie().await;
+    let folder = root_folders::Entity::find()
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let second = app
+        .seed_movie_with_tmdb(folder, 604, "The Second Movie")
+        .await;
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/indexers",
+            json!({ "name": "Alpha", "url": indexer.uri(), "apiKey": "indexer-key" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    db::settings::set_i64(
+        &app.state.db,
+        api::missing_search::MISSING_SEARCH_LIMIT_KEY,
+        1,
+    )
+    .await
+    .unwrap();
+    db::settings::set_i64(&app.state.db, api::missing_search::INDEXER_DELAY_KEY, 0)
+        .await
+        .unwrap();
+
+    let key = app.create_key(&app.owner, &["search:run"]).await;
+    let (status, reply) = app
+        .with_key(
+            Method::POST,
+            "/radarr/api/v3/command",
+            &key,
+            Some(json!({ "name": "MoviesSearch", "movieIds": [first, second] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+
+    for _ in 0..100 {
+        if movie_search_requests(&indexer).await >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        movie_search_requests(&indexer).await,
+        1,
+        "the run limit must cap MoviesSearch at one movie"
+    );
+}
+
+#[tokio::test]
+async fn compat_queue_reuses_live_status_within_the_refresh_interval() {
+    let client = MockServer::start().await;
+    mount_qb_login_and_categories(&client).await;
+    mount_qb_torrents(&client, torrent_json(0.5, "downloading", 120)).await;
+
+    let app = App::new().await;
+    let movie_id = app.seed_movie().await;
+    let client_id = app.add_client(&client).await;
+    app.seed_download(
+        movie_id,
+        Some(client_id),
+        HASH,
+        "downloading",
+        10_000_000_000,
+        None,
+    )
+    .await;
+    let key = app.create_key(&app.owner, &["queue:read"]).await;
+
+    for _ in 0..2 {
+        let (status, reply) = app
+            .with_key(Method::GET, "/radarr/api/v3/queue", &key, None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["records"].as_array().unwrap().len(), 1, "{reply}");
+    }
+    assert_eq!(
+        torrent_list_requests(&client).await,
+        1,
+        "a second queue read inside the interval must reuse the cached live status"
+    );
+
+    db::settings::set_i64(
+        &app.state.db,
+        api::downloads::COMPAT_REFRESH_INTERVAL_KEY,
+        0,
+    )
+    .await
+    .unwrap();
+    let (status, reply) = app
+        .with_key(Method::GET, "/radarr/api/v3/queue", &key, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        torrent_list_requests(&client).await,
+        2,
+        "zero turns the queue live-status cache off"
+    );
+}
+
+#[tokio::test]
+async fn compat_queue_cache_invalidates_when_a_download_client_changes() {
+    let first = MockServer::start().await;
+    mount_qb_login_and_categories(&first).await;
+    mount_qb_torrents(&first, torrent_json(0.5, "downloading", 120)).await;
+    let second = MockServer::start().await;
+    mount_qb_login_and_categories(&second).await;
+    mount_qb_torrents(&second, torrent_json(0.75, "downloading", 60)).await;
+
+    let app = App::new().await;
+    let movie_id = app.seed_movie().await;
+    let client_id = app.add_client(&first).await;
+    app.seed_download(
+        movie_id,
+        Some(client_id),
+        HASH,
+        "downloading",
+        10_000_000_000,
+        None,
+    )
+    .await;
+    let key = app.create_key(&app.owner, &["queue:read"]).await;
+
+    let (status, reply) = app
+        .with_key(Method::GET, "/radarr/api/v3/queue", &key, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        reply["records"][0]["sizeleft"].as_f64(),
+        Some(5_000_000_000.0),
+        "{reply}"
+    );
+
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("/api/v1/download-clients/{client_id}"),
+            json!({ "url": second.uri() }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let (status, reply) = app
+        .with_key(Method::GET, "/radarr/api/v3/queue", &key, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        reply["records"][0]["sizeleft"].as_f64(),
+        Some(2_500_000_000.0),
+        "a changed client must not reuse the old cached statuses: {reply}"
+    );
+    assert_eq!(torrent_list_requests(&second).await, 1);
+    assert_eq!(torrent_list_requests(&first).await, 1);
+}
+
+#[tokio::test]
+async fn compat_queue_slow_client_does_not_block_another_clients_request() {
+    let slow = MockServer::start().await;
+    mount_qb_login_and_categories(&slow).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .and(query_param("category", CATEGORY))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(torrent_json(0.5, "downloading", 120))
+                .set_delay(Duration::from_millis(1_000)),
+        )
+        .mount(&slow)
+        .await;
+    let fast = MockServer::start().await;
+    mount_qb_login_and_categories(&fast).await;
+    mount_qb_torrents(&fast, torrent_json(0.5, "downloading", 120)).await;
+
+    let app = App::new().await;
+    let library_b = db::libraries::create(&app.state.db, "Library B".into())
+        .await
+        .unwrap()
+        .library
+        .id;
+    let folder_b =
+        db::root_folders::create_in_library(&app.state.db, "/movies-b".into(), library_b)
+            .await
+            .unwrap();
+    let movie_b = app
+        .seed_movie_with_tmdb(folder_b.id, 604, "The Scoped Movie")
+        .await;
+    let folder_a = db::root_folders::create(&app.state.db, "/movies-a".into())
+        .await
+        .unwrap();
+    let movie_a = app
+        .seed_movie_with_tmdb(folder_a.id, 603, "The Slow Movie")
+        .await;
+
+    let slow_id = app.add_client_named(&slow, "Slow").await;
+    let fast_id = app.add_client_named(&fast, "Fast").await;
+    app.seed_download(
+        movie_a,
+        Some(slow_id),
+        HASH,
+        "downloading",
+        10_000_000_000,
+        None,
+    )
+    .await;
+    app.seed_download(
+        movie_b,
+        Some(fast_id),
+        HASH,
+        "downloading",
+        10_000_000_000,
+        None,
+    )
+    .await;
+
+    let cookie = app
+        .member_scoped(
+            "fast-queue@example.com",
+            &["queue:read"],
+            Some(&[library_b]),
+        )
+        .await;
+    let fast_key = app.create_key(&cookie, &["queue:read"]).await;
+    let owner_key = app.create_key(&app.owner, &["queue:read"]).await;
+
+    let slow_request = app.with_key(Method::GET, "/radarr/api/v3/queue", &owner_key, None);
+    let fast_request = async {
+        let mut seen = false;
+        for _ in 0..200 {
+            if slow.received_requests().await.is_some_and(|requests| {
+                requests
+                    .iter()
+                    .any(|request| request.url.path() == "/api/v2/torrents/info")
+            }) {
+                seen = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(seen, "the slow client request never started");
+        let started = std::time::Instant::now();
+        let (status, body) = app
+            .with_key(Method::GET, "/radarr/api/v3/queue", &fast_key, None)
+            .await;
+        (status, body, started.elapsed())
+    };
+    let ((slow_status, slow_body), (fast_status, fast_body, fast_elapsed)) =
+        tokio::join!(slow_request, fast_request);
+    assert_eq!(slow_status, StatusCode::OK, "{slow_body}");
+    assert_eq!(fast_status, StatusCode::OK, "{fast_body}");
+    let fast_records = fast_body["records"].as_array().unwrap();
+    assert_eq!(fast_records.len(), 1, "{fast_body}");
+    assert_eq!(fast_records[0]["movieId"], movie_b, "{fast_body}");
+    assert!(
+        fast_elapsed < Duration::from_millis(500),
+        "the fast client request waited {fast_elapsed:?} for the slow client"
+    );
+}
+
+#[tokio::test]
+async fn refresh_monitored_downloads_is_rate_limited_by_the_refresh_interval() {
+    let client = MockServer::start().await;
+    mount_qb_login_and_categories(&client).await;
+    mount_qb_torrents(&client, torrent_json(0.5, "downloading", 120)).await;
+
+    let app = App::new().await;
+    let movie_id = app.seed_movie().await;
+    let client_id = app.add_client(&client).await;
+    let download_id = app
+        .seed_download(
+            movie_id,
+            Some(client_id),
+            HASH,
+            "queued",
+            10_000_000_000,
+            None,
+        )
+        .await;
+    let key = app.create_key(&app.owner, &["queue:read"]).await;
+
+    for _ in 0..2 {
+        let (status, reply) = app
+            .with_key(
+                Method::POST,
+                "/radarr/api/v3/command",
+                &key,
+                Some(json!({ "name": "RefreshMonitoredDownloads" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+    }
+    for _ in 0..100 {
+        if app.download_state(download_id).await == "downloading" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(app.download_state(download_id).await, "downloading");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        torrent_list_requests(&client).await,
+        1,
+        "a second refresh command inside the interval must not poll the client again"
+    );
+
+    db::settings::set_i64(
+        &app.state.db,
+        api::downloads::COMPAT_REFRESH_INTERVAL_KEY,
+        0,
+    )
+    .await
+    .unwrap();
+    let (status, reply) = app
+        .with_key(
+            Method::POST,
+            "/radarr/api/v3/command",
+            &key,
+            Some(json!({ "name": "RefreshMonitoredDownloads" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    for _ in 0..100 {
+        if torrent_list_requests(&client).await >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        torrent_list_requests(&client).await,
+        2,
+        "zero turns the refresh floor off"
     );
 }

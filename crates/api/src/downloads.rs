@@ -6,6 +6,8 @@
 //! [`unseenarr_core::download`] decides every move.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
 
 use better_auth::seaorm::sea_orm::DbErr;
 use db::entities::download_clients;
@@ -21,6 +23,49 @@ use crate::queue::{sab_post_processing, status_from_sab, status_from_torrent};
 const STALLED_KEY: &str = "downloads.stalled_timeout_minutes";
 /// Default stall limit, in minutes (docs/06-state-machines.md).
 const DEFAULT_STALLED_MINUTES: i64 = 360;
+/// Setting for the compat refresh floor and live queue cache TTL, in seconds.
+pub const COMPAT_REFRESH_INTERVAL_KEY: &str = "compat.refresh_interval_seconds";
+/// Default floor/TTL for compat download client polls, in seconds.
+const DEFAULT_COMPAT_REFRESH_INTERVAL_SECONDS: i64 = 5;
+/// Largest accepted compat refresh interval, in seconds.
+const MAX_COMPAT_REFRESH_INTERVAL_SECONDS: i64 = 86_400;
+
+/// The minimum interval between compat-triggered download client polls and
+/// the lifetime of a cached live status for the compat queue reads. Zero turns
+/// both bounds off.
+pub(crate) async fn compat_refresh_interval(state: &AppState) -> Duration {
+    let seconds = crate::bounded_i64_setting(
+        state,
+        COMPAT_REFRESH_INTERVAL_KEY,
+        0,
+        MAX_COMPAT_REFRESH_INTERVAL_SECONDS,
+        DEFAULT_COMPAT_REFRESH_INTERVAL_SECONDS,
+    )
+    .await;
+    Duration::from_secs(seconds as u64)
+}
+
+/// Serializes compat `RefreshMonitoredDownloads` polls to at most one per
+/// refresh interval. The response is still the queued command.
+#[derive(Clone, Default)]
+pub struct CompatRefreshGate {
+    last: Arc<tokio::sync::Mutex<Option<std::time::Instant>>>,
+}
+
+impl CompatRefreshGate {
+    /// True when a poll may run now; marks the time in that case.
+    pub async fn allow(&self, interval: Duration) -> bool {
+        if interval.is_zero() {
+            return true;
+        }
+        let mut last = self.last.lock().await;
+        if last.is_some_and(|at| at.elapsed() < interval) {
+            return false;
+        }
+        *last = Some(std::time::Instant::now());
+        true
+    }
+}
 
 /// Polls the active downloads against their clients. The tracking lives in
 /// the database, so a new poller continues after a restart.
@@ -752,5 +797,39 @@ pub async fn reconcile_on_startup(state: &AppState) {
         Err(error) => {
             tracing::warn!(%error, "downloads reconcile on startup failed");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn compat_refresh_interval_falls_back_outside_the_range() {
+        let (db, _dir) = db::testing::temp_db().await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        assert_eq!(
+            compat_refresh_interval(&state).await,
+            Duration::from_secs(DEFAULT_COMPAT_REFRESH_INTERVAL_SECONDS as u64)
+        );
+        for (value, expected) in [(0, 0), (5, 5), (86_400, 86_400), (-1, 5), (86_401, 5)] {
+            db::settings::set_i64(&state.db, COMPAT_REFRESH_INTERVAL_KEY, value)
+                .await
+                .unwrap();
+            assert_eq!(
+                compat_refresh_interval(&state).await,
+                Duration::from_secs(expected),
+                "{value}"
+            );
+        }
+        let mut overridden = state.clone();
+        overridden.settings_overrides = db::settings::Overrides::from_vars([(
+            db::settings::Overrides::var_name(COMPAT_REFRESH_INTERVAL_KEY),
+            "30".to_owned(),
+        )]);
+        assert_eq!(
+            compat_refresh_interval(&overridden).await,
+            Duration::from_secs(30)
+        );
     }
 }

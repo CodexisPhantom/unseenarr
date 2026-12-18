@@ -67,6 +67,7 @@ Settings. A missing row means the default below.
 | `import.use_hardlinks` | `true` | `settings:manage` |
 | `import.skip_free_space_check` | `false` | `settings:manage` |
 | `import.extra_file_extensions` | `srt,ass,ssa,sub,idx` | `settings:manage` |
+| `import.request_timeout_seconds` | `300`; total timeout for each request to an import source, from 1 to 86400. A value outside that range uses the default. The 10 s connect timeout is unchanged | `settings:manage` |
 | `recycle_bin.path` | none (off); an absolute folder; empty turns the bin off | `settings:manage` |
 | `recycle_bin.retention_days` | `7`; expired files are permanently deleted | `settings:manage` |
 | `tasks.recycle_bin_cleanup_interval_hours` | `24` | `settings:manage` |
@@ -78,11 +79,12 @@ Settings. A missing row means the default below.
 | `history.retention_days` | `0`; `0` keeps every row. Above zero, rows older than this many days are deleted once a day and when the setting changes | `settings:manage` |
 | `backups.retention` | `7` | `settings:manage` |
 | `search.minimum_seeders` | `1`; `0` turns the check off. A torrent that reports fewer seeders is rejected with `too_few_seeders`. Usenet releases and torrents with no seeder count skip the check | `settings:manage` |
-| `search.missing_run_limit` | `10` | `settings:manage` |
-| `search.missing_search_delay_ms` | `1000`; pause between two searches of a run | `settings:manage` |
+| `search.missing_run_limit` | `10`; wanted items per missing-search run, listed movie ids per compat `MoviesSearch`, and TV searches per compat `MissingEpisodeSearch` | `settings:manage` |
+| `search.missing_search_delay_ms` | `1000`; pause between two searches of a missing-search run and between searches of a compat command | `settings:manage` |
 | `scoring.protocol_preference` | `none`; a quality profile with no preference of its own inherits it (`prefer_usenet`, `prefer_torrent`, `only_usenet`, `only_torrent` reject or prefer by protocol) | `settings:manage` |
 | `scoring.retention_days` | `0`; `0` sets no limit. Above zero, Usenet releases older than this many days are rejected in scoring. The smaller positive limit of this setting and the retention an indexer advertises in its Newznab caps applies | `settings:manage` |
 | `downloads.stalled_timeout_minutes` | `360`; `0` is off | `settings:manage` |
+| `compat.refresh_interval_seconds` | `5`; minimum seconds between compat-triggered download client polls (`RefreshMonitoredDownloads`) and how long compat `/queue`, `/queue/status` and `/queue/details` reads reuse live client status, from 0 to 86400. `0` turns both bounds off. A value outside that range uses the default | `settings:manage` |
 | `tasks.rss_sync_interval_minutes` | `30` | `settings:manage` |
 | `tasks.missing_search_interval_hours` | `24` | `settings:manage` |
 | `tasks.metadata_refresh_interval_hours` | `24` | `settings:manage` |
@@ -107,6 +109,20 @@ Settings. A missing row means the default below.
 
 `{MediaInfo ...}` naming tokens read the release name. Files are not probed,
 and there is no setting for media probing.
+
+`search.missing_run_limit` also bounds the compat search commands. `MoviesSearch`
+processes at most that many listed movie ids per command, and
+`MissingEpisodeSearch` runs at most that many TV searches per command, whether
+it names a series or asks for every monitored series. The rest of the request
+is skipped. `search.missing_search_delay_ms` spaces those searches. A second
+compat `RefreshMonitoredDownloads` inside `compat.refresh_interval_seconds`
+returns the queued command without polling the download clients again.
+
+Import sources run sequentially against one source, and a source has at most
+one run at a time. A second `POST /api/v1/import-sources/{id}/run` while one is
+in flight answers `409 import_running`; separate sources can run together. The
+Radarr `GET /movie` and Sonarr `GET /series` answers are streamed one item at a
+time, so memory does not grow with the source library size.
 
 Stored in their own tables, not in `settings`: root folders, quality
 profiles, quality definitions, custom formats, indexers, download clients
