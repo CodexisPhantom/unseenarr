@@ -658,7 +658,7 @@ async fn load_queue_views(
         .iter()
         .map(|row| (row.download.id, row.clone()))
         .collect();
-    let items = crate::queue::active_queue_items(state, rows).await;
+    let items = crate::queue::active_queue_items_compat(state, rows).await;
 
     let show_ids: Vec<i32> = items
         .iter()

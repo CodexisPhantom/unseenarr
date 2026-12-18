@@ -1,6 +1,7 @@
 //! Activity queue (`GET /api/v1/queue`, `DELETE /api/v1/queue/{id}`).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -75,11 +76,49 @@ pub struct RemoveQueueQuery {
     pub blocklist: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct LiveStatus {
     pub(crate) progress: f64,
     pub(crate) speed: i64,
     pub(crate) eta: Option<i64>,
     pub(crate) state: Option<&'static str>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ClientCacheKey {
+    id: i32,
+    kind: String,
+    url: String,
+    username: Option<String>,
+    password: Option<String>,
+    api_key: Option<String>,
+    category: String,
+}
+
+impl ClientCacheKey {
+    fn of(client: &download_clients::Model) -> Self {
+        Self {
+            id: client.id,
+            kind: client.kind.clone(),
+            url: client.url.clone(),
+            username: client.username.clone(),
+            password: client.password.clone(),
+            api_key: client.api_key.clone(),
+            category: client.category.clone(),
+        }
+    }
+}
+
+struct CachedClientStatuses {
+    fetched_at: std::time::Instant,
+    statuses: HashMap<String, LiveStatus>,
+}
+
+/// Live client statuses reused by the compat queue reads for the configured
+/// refresh interval, so a polling companion cannot hammer the download clients.
+#[derive(Clone, Default)]
+pub(crate) struct LiveStatusCache {
+    inner: Arc<tokio::sync::Mutex<HashMap<ClientCacheKey, CachedClientStatuses>>>,
 }
 
 fn failed(error: impl std::fmt::Display) -> Problem {
@@ -224,11 +263,27 @@ pub async fn list_queue(
 }
 
 /// Active downloads enriched with live progress from each client. Shared by
-/// the native queue and the Radarr compatibility queue, which reads the same
-/// live progress.
+/// the native queue and the compatibility queue reads.
 pub(crate) async fn active_queue_items(
     state: &AppState,
     rows: Vec<db::downloads::QueuedDownload>,
+) -> Vec<QueueItem> {
+    active_queue_items_with(state, rows, false).await
+}
+
+/// The same queue items with live client statuses cached for the compat
+/// refresh interval (`compat.refresh_interval_seconds`).
+pub(crate) async fn active_queue_items_compat(
+    state: &AppState,
+    rows: Vec<db::downloads::QueuedDownload>,
+) -> Vec<QueueItem> {
+    active_queue_items_with(state, rows, true).await
+}
+
+async fn active_queue_items_with(
+    state: &AppState,
+    rows: Vec<db::downloads::QueuedDownload>,
+    cache_statuses: bool,
 ) -> Vec<QueueItem> {
     // Fetch live status once per distinct download client referenced by active rows.
     let mut clients: HashMap<i32, download_clients::Model> = HashMap::new();
@@ -239,9 +294,41 @@ pub(crate) async fn active_queue_items(
     }
 
     let mut live_by_client: HashMap<i32, HashMap<String, LiveStatus>> = HashMap::new();
-    for (client_id, model) in clients {
-        let statuses = fetch_client_statuses(state, &model).await;
-        live_by_client.insert(client_id, statuses);
+    if cache_statuses {
+        let ttl = crate::downloads::compat_refresh_interval(state).await;
+        if !ttl.is_zero() {
+            // Hold the cache lock across the fetch so concurrent queue reads
+            // coalesce into one poll; the fetch never touches this cache.
+            let mut cache = state.live_status_cache.inner.lock().await;
+            for (client_id, model) in clients {
+                let key = ClientCacheKey::of(&model);
+                if let Some(entry) = cache.get(&key)
+                    && entry.fetched_at.elapsed() < ttl
+                {
+                    live_by_client.insert(client_id, entry.statuses.clone());
+                    continue;
+                }
+                let statuses = fetch_client_statuses(state, &model).await;
+                cache.insert(
+                    key,
+                    CachedClientStatuses {
+                        fetched_at: std::time::Instant::now(),
+                        statuses: statuses.clone(),
+                    },
+                );
+                live_by_client.insert(client_id, statuses);
+            }
+        } else {
+            for (client_id, model) in clients {
+                let statuses = fetch_client_statuses(state, &model).await;
+                live_by_client.insert(client_id, statuses);
+            }
+        }
+    } else {
+        for (client_id, model) in clients {
+            let statuses = fetch_client_statuses(state, &model).await;
+            live_by_client.insert(client_id, statuses);
+        }
     }
 
     rows.into_iter()

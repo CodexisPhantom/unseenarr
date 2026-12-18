@@ -132,6 +132,10 @@ pub struct AppState {
     pub(crate) import_in_flight: Arc<std::sync::Mutex<std::collections::HashSet<i32>>>,
     /// The import sources whose import is running.
     pub(crate) import_runs: import_sources::RunSet,
+    /// Throttles compat `RefreshMonitoredDownloads` client polls (issue #370).
+    pub(crate) compat_refresh: downloads::CompatRefreshGate,
+    /// Live client statuses reused by compat queue reads (issue #370).
+    pub(crate) live_status_cache: queue::LiveStatusCache,
     /// UTC ISO 8601 timestamp recorded when the server state was created.
     pub started_at: String,
     /// In-process request, task and queue metrics (issue #382, `crate::metrics`).
@@ -416,6 +420,8 @@ impl AppState {
             grabs: grab::ProfileLocks::default(),
             import_in_flight: Arc::default(),
             import_runs: import_sources::RunSet::default(),
+            compat_refresh: downloads::CompatRefreshGate::default(),
+            live_status_cache: queue::LiveStatusCache::default(),
             started_at: db::now(),
             metrics: metrics::Metrics::new(),
             scheduler: None,

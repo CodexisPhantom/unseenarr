@@ -353,10 +353,21 @@ async fn run_command(
             if !caller.has(Permission::SearchRun) {
                 return Err(CompatError::forbidden(Permission::SearchRun));
             }
+            let limit = missing_search::run_limit(&state).await;
+            let skipped = movie_ids.len().saturating_sub(limit);
+            if skipped > 0 {
+                tracing::warn!(
+                    skipped,
+                    limit,
+                    "radarr compat MoviesSearch: run limit reached, skipping remaining movies"
+                );
+            }
             let state = state.clone();
             let caller = caller.clone();
             tokio::spawn(async move {
-                for movie_id in movie_ids {
+                let delay = missing_search::indexer_delay_ms(&state).await;
+                let mut searched = 0usize;
+                for movie_id in movie_ids.into_iter().take(limit) {
                     let movie = match db::movies::find(&state.db, movie_id).await {
                         Ok(Some(movie)) => movie,
                         Ok(None) => {
@@ -399,6 +410,10 @@ async fn run_command(
                         );
                         continue;
                     }
+                    if searched > 0 {
+                        missing_search::sleep_delay(delay).await;
+                    }
+                    searched += 1;
                     if let Err(problem) = missing_search::search_movie(&state, &movie).await {
                         tracing::warn!(
                             movie_id,
@@ -414,14 +429,21 @@ async fn run_command(
             if !caller.has(Permission::QueueRead) {
                 return Err(CompatError::forbidden(Permission::QueueRead));
             }
-            let state = state.clone();
-            tokio::spawn(async move {
-                let mut poller = downloads::Poller::new();
-                let now = chrono::Utc::now().timestamp();
-                if let Err(error) = poller.poll(&state, now, 2).await {
-                    tracing::warn!(%error, "radarr compat RefreshMonitoredDownloads: poll failed");
-                }
-            });
+            let interval = downloads::compat_refresh_interval(&state).await;
+            if state.compat_refresh.allow(interval).await {
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let mut poller = downloads::Poller::new();
+                    let now = chrono::Utc::now().timestamp();
+                    if let Err(error) = poller.poll(&state, now, 2).await {
+                        tracing::warn!(%error, "radarr compat RefreshMonitoredDownloads: poll failed");
+                    }
+                });
+            } else {
+                tracing::debug!(
+                    "radarr compat RefreshMonitoredDownloads: inside the refresh interval, skipping poll"
+                );
+            }
             "RefreshMonitoredDownloads"
         }
         CommandKind::Unsupported(name) => {
@@ -605,7 +627,7 @@ async fn load_queue_views(
             .filter(|row| allowed.contains(&row.root_folder_id))
             .collect(),
     };
-    let items = crate::queue::active_queue_items(state, rows).await;
+    let items = crate::queue::active_queue_items_compat(state, rows).await;
 
     let movie_ids: Vec<i32> = items
         .iter()

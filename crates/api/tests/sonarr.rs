@@ -1731,6 +1731,161 @@ async fn missing_episode_search_command_searches_the_series() {
     );
 }
 
+#[tokio::test]
+async fn missing_episode_search_without_series_id_respects_the_run_limit() {
+    let app = App::new().await;
+    let tv_dir = tempfile::tempdir().unwrap();
+    let root_path = tv_dir.path().to_string_lossy().into_owned();
+    let folder = db::root_folders::create(&app.state.db, root_path)
+        .await
+        .unwrap();
+    let profile = db::profiles::list_for_kind(&app.state.db, "show")
+        .await
+        .unwrap()
+        .first()
+        .expect("seeded show profile")
+        .id;
+    for (tvdb_id, title) in [(2001, "Test Show"), (2002, "Other Show")] {
+        db::shows::create(
+            &app.state.db,
+            db::shows::NewShow {
+                metadata: db::shows::Metadata {
+                    tmdb_id: 0,
+                    tvdb_id: Some(tvdb_id),
+                    imdb_id: None,
+                    title: title.into(),
+                    original_title: None,
+                    sort_title: title.to_ascii_lowercase(),
+                    year: 2020,
+                    overview: None,
+                    runtime: Some(45),
+                    status: "continuing".into(),
+                    network: None,
+                    poster_path: None,
+                    seasons: vec![db::shows::SeasonMetadata {
+                        season_number: 1,
+                        episodes: vec![db::shows::EpisodeMetadata {
+                            tmdb_id: 0,
+                            tvdb_id: Some(tvdb_id * 10),
+                            episode_number: 1,
+                            absolute_number: Some(1),
+                            title: "Episode 1".into(),
+                            overview: None,
+                            air_date: Some("2015-12-15".into()),
+                            air_date_utc: Some("2015-12-15T03:00:00Z".into()),
+                            runtime: Some(45),
+                        }],
+                    }],
+                },
+                metadata_provider: "tvdb".into(),
+                root_folder_id: folder.id,
+                folder_name: title.into(),
+                season_folder: true,
+                series_type: "standard".into(),
+                monitored: true,
+                monitor_new_items: "all".into(),
+                monitor_option: "all".into(),
+                quality_profile_ids: vec![profile],
+                tag_ids: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let torznab = MockServer::start().await;
+    db::indexers::create(
+        &app.state.db,
+        db::indexers::Values {
+            name: "Alpha".into(),
+            kind: "torznab".into(),
+            url: format!("{}/api", torznab.uri()),
+            api_key: db::secret::encrypt(&app.state.secrets, &db::secret::Secret::new("key")),
+            categories: json!([]),
+            tv_categories: json!([]),
+            priority: 25,
+            use_proxy: false,
+            minimum_delay_seconds: 0,
+            enabled: true,
+            tags: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let feed = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+<channel><item>
+<title>Test.Show.S01.1080p.WEBDL.x264-GRP</title>
+<guid>guid-grab</guid>
+<description>test release</description>
+<size>5000000000</size>
+<torznab:attr name="seeders" value="10"/>
+<torznab:attr name="peers" value="12"/>
+</item></channel></rss>"#;
+    for (endpoint, body) in [
+        ("caps", JACKETT_CAPS.to_owned()),
+        ("tvsearch", feed.to_owned()),
+    ] {
+        Mock::given(method("GET"))
+            .and(path("/api"))
+            .and(query_param("t", endpoint))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .expect(1)
+            .mount(&torznab)
+            .await;
+    }
+    db::settings::set_i64(
+        &app.state.db,
+        api::missing_search::MISSING_SEARCH_LIMIT_KEY,
+        1,
+    )
+    .await
+    .unwrap();
+    db::settings::set_i64(&app.state.db, api::missing_search::INDEXER_DELAY_KEY, 0)
+        .await
+        .unwrap();
+    let key = app
+        .create_key(&app.owner, &["search:run", "queue:read"])
+        .await;
+
+    let command = app
+        .send(json_req(
+            Method::POST,
+            "/sonarr/api/v3/command",
+            &key,
+            json!({ "name": "MissingEpisodeSearch" }),
+        ))
+        .await;
+    assert_eq!(command.status, StatusCode::CREATED, "{}", command.body);
+
+    let searches = || async {
+        torznab
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                request
+                    .url
+                    .query()
+                    .unwrap_or_default()
+                    .contains("t=tvsearch")
+            })
+            .count()
+    };
+    for _ in 0..100 {
+        if searches().await >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        searches().await,
+        1,
+        "the run limit must cap MissingEpisodeSearch across shows"
+    );
+}
+
 async fn add_show(app: &App, root_folder_id: i32, tvdb_id: i32, title: &str) -> i32 {
     shows::ActiveModel {
         tvdb_id: Set(Some(tvdb_id)),

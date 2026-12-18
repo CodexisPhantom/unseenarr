@@ -234,6 +234,11 @@ impl App {
 
     /// The `seed_movie` movie, placed in the given root folder instead.
     async fn seed_movie_in_root_folder(&self, root_folder_id: i32) -> i32 {
+        self.seed_movie_with_tmdb(root_folder_id, 603, "The Matrix")
+            .await
+    }
+
+    async fn seed_movie_with_tmdb(&self, root_folder_id: i32, tmdb_id: i32, title: &str) -> i32 {
         let profile = quality_profiles::Entity::find()
             .one(&self.state.db)
             .await
@@ -243,12 +248,12 @@ impl App {
             &self.state.db,
             db::movies::NewMovie {
                 metadata: db::movies::Metadata {
-                    tmdb_id: 603,
-                    imdb_id: Some("tt0133093".into()),
-                    title: "The Matrix".into(),
+                    tmdb_id,
+                    imdb_id: None,
+                    title: title.into(),
                     original_title: None,
                     original_language: None,
-                    sort_title: "matrix".into(),
+                    sort_title: title.to_ascii_lowercase(),
                     year: 1999,
                     overview: None,
                     runtime: Some(136),
@@ -261,7 +266,7 @@ impl App {
                 },
                 collection_id: None,
                 root_folder_id,
-                folder_name: "The Matrix (1999)".into(),
+                folder_name: format!("{title} (1999)"),
                 monitored: true,
                 minimum_availability: "released".into(),
             },
@@ -394,6 +399,16 @@ async fn movie_search_requests(server: &MockServer) -> usize {
         .unwrap()
         .iter()
         .filter(|request| request.url.query().unwrap_or_default().contains("t=movie"))
+        .count()
+}
+
+async fn torrent_list_requests(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.url.path() == "/api/v2/torrents/info")
         .count()
 }
 
@@ -909,5 +924,191 @@ async fn movies_search_skips_movie_outside_key_scope_and_unresolvable_library() 
     assert!(
         app.downloads().await.is_empty(),
         "an unresolvable library must fail closed, not grab a release"
+    );
+}
+
+#[tokio::test]
+async fn movies_search_caps_the_number_of_movies_per_command() {
+    let indexer = MockServer::start().await;
+    mount_indexer_expecting(&indexer, 1).await;
+
+    let app = App::new().await;
+    let first = app.seed_movie().await;
+    let folder = root_folders::Entity::find()
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let second = app
+        .seed_movie_with_tmdb(folder, 604, "The Second Movie")
+        .await;
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/indexers",
+            json!({ "name": "Alpha", "url": indexer.uri(), "apiKey": "indexer-key" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    db::settings::set_i64(
+        &app.state.db,
+        api::missing_search::MISSING_SEARCH_LIMIT_KEY,
+        1,
+    )
+    .await
+    .unwrap();
+    db::settings::set_i64(&app.state.db, api::missing_search::INDEXER_DELAY_KEY, 0)
+        .await
+        .unwrap();
+
+    let key = app.create_key(&app.owner, &["search:run"]).await;
+    let (status, reply) = app
+        .with_key(
+            Method::POST,
+            "/radarr/api/v3/command",
+            &key,
+            Some(json!({ "name": "MoviesSearch", "movieIds": [first, second] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+
+    for _ in 0..100 {
+        if movie_search_requests(&indexer).await >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        movie_search_requests(&indexer).await,
+        1,
+        "the run limit must cap MoviesSearch at one movie"
+    );
+}
+
+#[tokio::test]
+async fn compat_queue_reuses_live_status_within_the_refresh_interval() {
+    let client = MockServer::start().await;
+    mount_qb_login_and_categories(&client).await;
+    mount_qb_torrents(&client, torrent_json(0.5, "downloading", 120)).await;
+
+    let app = App::new().await;
+    let movie_id = app.seed_movie().await;
+    let client_id = app.add_client(&client).await;
+    app.seed_download(
+        movie_id,
+        Some(client_id),
+        HASH,
+        "downloading",
+        10_000_000_000,
+        None,
+    )
+    .await;
+    let key = app.create_key(&app.owner, &["queue:read"]).await;
+
+    for _ in 0..2 {
+        let (status, reply) = app
+            .with_key(Method::GET, "/radarr/api/v3/queue", &key, None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["records"].as_array().unwrap().len(), 1, "{reply}");
+    }
+    assert_eq!(
+        torrent_list_requests(&client).await,
+        1,
+        "a second queue read inside the interval must reuse the cached live status"
+    );
+
+    db::settings::set_i64(
+        &app.state.db,
+        api::downloads::COMPAT_REFRESH_INTERVAL_KEY,
+        0,
+    )
+    .await
+    .unwrap();
+    let (status, reply) = app
+        .with_key(Method::GET, "/radarr/api/v3/queue", &key, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        torrent_list_requests(&client).await,
+        2,
+        "zero turns the queue live-status cache off"
+    );
+}
+
+#[tokio::test]
+async fn refresh_monitored_downloads_is_rate_limited_by_the_refresh_interval() {
+    let client = MockServer::start().await;
+    mount_qb_login_and_categories(&client).await;
+    mount_qb_torrents(&client, torrent_json(0.5, "downloading", 120)).await;
+
+    let app = App::new().await;
+    let movie_id = app.seed_movie().await;
+    let client_id = app.add_client(&client).await;
+    let download_id = app
+        .seed_download(
+            movie_id,
+            Some(client_id),
+            HASH,
+            "queued",
+            10_000_000_000,
+            None,
+        )
+        .await;
+    let key = app.create_key(&app.owner, &["queue:read"]).await;
+
+    for _ in 0..2 {
+        let (status, reply) = app
+            .with_key(
+                Method::POST,
+                "/radarr/api/v3/command",
+                &key,
+                Some(json!({ "name": "RefreshMonitoredDownloads" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+    }
+    for _ in 0..100 {
+        if app.download_state(download_id).await == "downloading" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(app.download_state(download_id).await, "downloading");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        torrent_list_requests(&client).await,
+        1,
+        "a second refresh command inside the interval must not poll the client again"
+    );
+
+    db::settings::set_i64(
+        &app.state.db,
+        api::downloads::COMPAT_REFRESH_INTERVAL_KEY,
+        0,
+    )
+    .await
+    .unwrap();
+    let (status, reply) = app
+        .with_key(
+            Method::POST,
+            "/radarr/api/v3/command",
+            &key,
+            Some(json!({ "name": "RefreshMonitoredDownloads" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    for _ in 0..100 {
+        if torrent_list_requests(&client).await >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        torrent_list_requests(&client).await,
+        2,
+        "zero turns the refresh floor off"
     );
 }
