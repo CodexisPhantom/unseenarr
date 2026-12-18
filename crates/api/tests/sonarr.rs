@@ -765,6 +765,138 @@ async fn unknown_sonarr_command_returns_501_and_logs_one_warn() {
 }
 
 #[tokio::test]
+async fn sonarr_compat_queue_reuses_live_status_within_the_refresh_interval() {
+    let client = MockServer::start().await;
+    mount_qb_login_and_categories(&client).await;
+    mount_qb_torrents(&client, torrent_json(0.5, "downloading", 120)).await;
+
+    let app = App::new().await;
+    let client_id = add_qb_client(&app, &client).await;
+    seed_show_download(&app, Some(client_id), GRAB_HASH, "downloading").await;
+    let key = app
+        .create_key(&app.owner, &["queue:read", "library:read"])
+        .await;
+
+    for _ in 0..2 {
+        let reply = app
+            .send(
+                req(Method::GET, "/sonarr/api/v3/queue")
+                    .header("X-Api-Key", &key)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        assert_eq!(
+            reply.body["records"].as_array().unwrap().len(),
+            1,
+            "{}",
+            reply.body
+        );
+    }
+    assert_eq!(
+        torrent_list_requests(&client).await,
+        1,
+        "a second queue read inside the interval must reuse the cached live status"
+    );
+
+    db::settings::set_i64(
+        &app.state.db,
+        api::downloads::COMPAT_REFRESH_INTERVAL_KEY,
+        0,
+    )
+    .await
+    .unwrap();
+    let reply = app
+        .send(
+            req(Method::GET, "/sonarr/api/v3/queue")
+                .header("X-Api-Key", &key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(
+        torrent_list_requests(&client).await,
+        2,
+        "zero turns the queue live-status cache off"
+    );
+}
+
+#[tokio::test]
+async fn sonarr_refresh_monitored_downloads_is_rate_limited_by_the_refresh_interval() {
+    let client = MockServer::start().await;
+    mount_qb_login_and_categories(&client).await;
+    mount_qb_torrents(&client, torrent_json(0.5, "downloading", 120)).await;
+
+    let app = App::new().await;
+    let client_id = add_qb_client(&app, &client).await;
+    let download_id = seed_show_download(&app, Some(client_id), GRAB_HASH, "queued").await;
+    let key = app.create_key(&app.owner, &["queue:read"]).await;
+
+    for _ in 0..2 {
+        let reply = app
+            .send(json_req(
+                Method::POST,
+                "/sonarr/api/v3/command",
+                &key,
+                json!({ "name": "RefreshMonitoredDownloads" }),
+            ))
+            .await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    }
+    for _ in 0..100 {
+        let row = db::downloads::find(&app.state.db, download_id)
+            .await
+            .unwrap()
+            .unwrap();
+        if row.state == "downloading" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let row = db::downloads::find(&app.state.db, download_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, "downloading");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        torrent_list_requests(&client).await,
+        1,
+        "a second refresh command inside the interval must not poll the client again"
+    );
+
+    db::settings::set_i64(
+        &app.state.db,
+        api::downloads::COMPAT_REFRESH_INTERVAL_KEY,
+        0,
+    )
+    .await
+    .unwrap();
+    let reply = app
+        .send(json_req(
+            Method::POST,
+            "/sonarr/api/v3/command",
+            &key,
+            json!({ "name": "RefreshMonitoredDownloads" }),
+        ))
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    for _ in 0..100 {
+        if torrent_list_requests(&client).await >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        torrent_list_requests(&client).await,
+        2,
+        "zero turns the refresh floor off"
+    );
+}
+
+#[tokio::test]
 async fn every_implemented_route_enforces_its_permission() {
     let app = App::new().await;
     let cookie = app.member("limited@example.com", &[]).await;
@@ -1884,6 +2016,119 @@ async fn missing_episode_search_without_series_id_respects_the_run_limit() {
         1,
         "the run limit must cap MissingEpisodeSearch across shows"
     );
+}
+
+async fn add_qb_client(app: &App, server: &MockServer) -> i32 {
+    db::download_clients::create(
+        &app.state.db,
+        db::download_clients::Values {
+            name: "Local".into(),
+            kind: "qbittorrent".into(),
+            url: server.uri(),
+            username: Some("admin".into()),
+            password: Some(db::secret::encrypt(
+                &app.state.secrets,
+                &db::secret::Secret::new("good"),
+            )),
+            api_key: None,
+            category: CATEGORY.into(),
+            remote_path: None,
+            local_path: None,
+            enabled: true,
+            remove_completed: false,
+            priority: 25,
+            tags: Vec::new(),
+        },
+    )
+    .await
+    .unwrap()
+    .model
+    .id
+}
+
+async fn seed_show_download(
+    app: &App,
+    download_client_id: Option<i32>,
+    client_download_id: &str,
+    state: &str,
+) -> i32 {
+    let folder = db::root_folders::create(&app.state.db, "/tv".into())
+        .await
+        .unwrap();
+    let show = add_show(app, folder.id, 9700, "Queue Show").await;
+    add_season(app, show, 1).await;
+    let episode = add_episode(app, show, 1, 1, "2025-01-01T00:00:00Z").await;
+    db::downloads::create_for_show(
+        &app.state.db,
+        db::downloads::NewShowDownload {
+            show_profile_id: None,
+            show_id: show,
+            episode_ids: vec![episode],
+            indexer_id: None,
+            download_client_id,
+            client_download_id: client_download_id.into(),
+            release_title: "Queue.Show.S01E01-GRP".into(),
+            quality_id: 3,
+            custom_format_score: 0,
+            size: 10_000_000_000,
+            state: state.into(),
+        },
+    )
+    .await
+    .unwrap()
+    .id
+}
+
+async fn torrent_list_requests(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.url.path() == "/api/v2/torrents/info")
+        .count()
+}
+
+async fn mount_qb_login_and_categories(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "SID=abc; path=/")
+                .set_body_string("Ok."),
+        )
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/categories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            CATEGORY: { "name": CATEGORY, "savePath": "/downloads" },
+        })))
+        .mount(server)
+        .await;
+}
+
+async fn mount_qb_torrents(server: &MockServer, body: Value) {
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .and(query_param("category", CATEGORY))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(server)
+        .await;
+}
+
+fn torrent_json(progress: f64, state: &str, eta: i64) -> Value {
+    json!([{
+        "hash": GRAB_HASH,
+        "name": "Queue.Show.S01E01-GRP",
+        "category": CATEGORY,
+        "state": state,
+        "progress": progress,
+        "size": 10_000_000_000_i64,
+        "amount_left": 5_000_000_000_i64,
+        "dlspeed": 1_000_000,
+        "eta": eta,
+    }])
 }
 
 async fn add_show(app: &App, root_folder_id: i32, tvdb_id: i32, title: &str) -> i32 {

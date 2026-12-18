@@ -262,6 +262,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn timeout_override_bounds_a_slow_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/indexer"))
+            .respond_with(json_ok(INDEXERS).set_delay(Duration::from_millis(300)))
+            .mount(&server)
+            .await;
+        let client = client(&server.uri()).with_timeout(Duration::from_millis(40));
+        let error = client.indexers().await.unwrap_err();
+        assert!(matches!(error, ProwlarrError::Unavailable(_)), "{error:?}");
+    }
+
+    #[tokio::test]
     async fn a_refused_key_is_unauthorized() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))

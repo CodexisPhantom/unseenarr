@@ -354,6 +354,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn timeout_override_bounds_a_slow_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v3/system/status"))
+            .respond_with(json_ok(SYSTEM_STATUS).set_delay(Duration::from_millis(300)))
+            .mount(&server)
+            .await;
+        let client = client(&server.uri()).with_timeout(Duration::from_millis(40));
+        let error = client.system_status().await.unwrap_err();
+        assert!(matches!(error, SonarrError::Unavailable(_)), "{error:?}");
+    }
+
+    #[tokio::test]
     async fn series_and_episodes_parse_fixtures() {
         let server = MockServer::start().await;
         mount_get(&server, "/api/v3/series", SERIES).await;

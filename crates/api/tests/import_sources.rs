@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -1540,6 +1542,135 @@ async fn a_sonarr_connection_is_tested_without_being_saved() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["appName"], json!("Sonarr"));
     assert!(store::list(&app.state.db).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn import_request_timeout_seconds_bounds_every_source_request() {
+    let (app, _tmdb) = app().await;
+    db::settings::set_i64(&app.state.db, "import.request_timeout_seconds", 1)
+        .await
+        .unwrap();
+    let delay = Duration::from_millis(1_500);
+
+    let slow_radarr = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/rootfolder"))
+        .respond_with(json_body(ROOT_FOLDERS, 200).set_delay(delay))
+        .mount(&slow_radarr)
+        .await;
+    let radarr = add_source_extra(
+        &app,
+        "Slow Radarr",
+        &slow_radarr,
+        json!({ "resources": ["rootFolders"] }),
+    )
+    .await;
+    let started = Instant::now();
+    let (status, body) = app
+        .owner(Method::POST, &format!("{SOURCES}/{radarr}/preview"), None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(body["code"], json!("import_source_failed"));
+    assert!(
+        started.elapsed() < Duration::from_millis(1_400),
+        "radarr import waited {:?}",
+        started.elapsed()
+    );
+
+    let slow_sonarr = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/rootfolder"))
+        .respond_with(json_body(SONARR_ROOT_FOLDERS, 200).set_delay(delay))
+        .mount(&slow_sonarr)
+        .await;
+    let (status, source) = app
+        .owner(
+            Method::POST,
+            SOURCES,
+            Some(json!({
+                "kind": "sonarr", "name": "Slow Sonarr", "url": slow_sonarr.uri(),
+                "apiKey": KEY, "resources": ["rootFolders"],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{source}");
+    let sonarr = i32::try_from(source["id"].as_i64().unwrap()).unwrap();
+    let started = Instant::now();
+    let (status, body) = app
+        .owner(Method::POST, &format!("{SOURCES}/{sonarr}/preview"), None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert!(
+        started.elapsed() < Duration::from_millis(1_400),
+        "sonarr import waited {:?}",
+        started.elapsed()
+    );
+
+    let slow_prowlarr = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/indexer"))
+        .respond_with(json_body(PROWLARR_INDEXERS, 200).set_delay(delay))
+        .mount(&slow_prowlarr)
+        .await;
+    let prowlarr = add_prowlarr_source(&app, "Slow Prowlarr", &slow_prowlarr).await;
+    let started = Instant::now();
+    let (status, body) = app
+        .owner(Method::POST, &format!("{SOURCES}/{prowlarr}/preview"), None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert!(
+        started.elapsed() < Duration::from_millis(1_400),
+        "prowlarr import waited {:?}",
+        started.elapsed()
+    );
+
+    let slow_radarr_status = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/system/status"))
+        .respond_with(json_body(STATUS, 200).set_delay(delay))
+        .mount(&slow_radarr_status)
+        .await;
+    let started = Instant::now();
+    let (status, body) = app
+        .owner(
+            Method::POST,
+            &format!("{SOURCES}/test"),
+            Some(json!({ "url": slow_radarr_status.uri(), "apiKey": KEY })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert!(
+        started.elapsed() < Duration::from_millis(1_400),
+        "radarr connection test waited {:?}",
+        started.elapsed()
+    );
+
+    let slow_sonarr_status = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/system/status"))
+        .respond_with(
+            json_body(
+                r#"{"appName":"Sonarr","instanceName":"Docker","version":"5.0.0.3041"}"#,
+                200,
+            )
+            .set_delay(delay),
+        )
+        .mount(&slow_sonarr_status)
+        .await;
+    let started = Instant::now();
+    let (status, body) = app
+        .owner(
+            Method::POST,
+            &format!("{SOURCES}/test"),
+            Some(json!({ "kind": "sonarr", "url": slow_sonarr_status.uri(), "apiKey": KEY })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert!(
+        started.elapsed() < Duration::from_millis(1_400),
+        "sonarr connection test waited {:?}",
+        started.elapsed()
+    );
 }
 
 #[tokio::test]
