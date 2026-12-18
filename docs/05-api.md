@@ -233,8 +233,9 @@ import; an empty list or absent field imports every group of that kind.
 (Radarr movie, Sonarr show) and is rejected for Prowlarr. `remotePath` and
 `localPath` are both set or both null. A duplicate URL answers 409.
 
-`POST /api/v1/import-sources/test` takes `kind`, `url` and `apiKey`, stores
-nothing and answers the source's `appName`, `instanceName` and `version`.
+`POST /api/v1/import-sources/test` takes `kind` (`radarr`, the default, or
+`sonarr`; `prowlarr` is rejected with 422), `url` and `apiKey`, stores nothing
+and answers the source's `appName`, `instanceName` and `version`.
 `PATCH /api/v1/import-sources/order` takes `ids` with every source id once and
 stores the order. The first source provides the primary profile, root folder,
 folder name and monitored state when titles merge.

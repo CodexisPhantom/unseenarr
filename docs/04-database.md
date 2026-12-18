@@ -437,7 +437,7 @@ whatever episodes the release covers.
 
 At startup, a row whose `last_status` is `running` belongs to a run the previous process did not finish. The scheduler marks those rows `failed` with the error `Interrupted by a restart.` before it registers tasks. This covers rows for tasks that are no longer registered.
 
-`import_sources.position` orders the source list and run order: the first source
+`import_sources.position` orders the source list and run order. The first source
 provides the primary profile and the other first-source fields when titles from
 two sources merge. `DELETE /api/v1/import-sources/{id}` cascades to that
 source's `import_map` rows and leaves every imported library row in place.
