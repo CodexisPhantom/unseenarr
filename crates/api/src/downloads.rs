@@ -34,23 +34,14 @@ const MAX_COMPAT_REFRESH_INTERVAL_SECONDS: i64 = 86_400;
 /// the lifetime of a cached live status for the compat queue reads. Zero turns
 /// both bounds off.
 pub(crate) async fn compat_refresh_interval(state: &AppState) -> Duration {
-    let seconds = if let Some(raw) = state.settings_overrides.get(COMPAT_REFRESH_INTERVAL_KEY) {
-        raw.expose()
-            .trim()
-            .parse::<i64>()
-            .unwrap_or(DEFAULT_COMPAT_REFRESH_INTERVAL_SECONDS)
-    } else {
-        db::settings::get_i64(&state.db, COMPAT_REFRESH_INTERVAL_KEY)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or(DEFAULT_COMPAT_REFRESH_INTERVAL_SECONDS)
-    };
-    let seconds = if (0..=MAX_COMPAT_REFRESH_INTERVAL_SECONDS).contains(&seconds) {
-        seconds
-    } else {
-        DEFAULT_COMPAT_REFRESH_INTERVAL_SECONDS
-    };
+    let seconds = crate::bounded_i64_setting(
+        state,
+        COMPAT_REFRESH_INTERVAL_KEY,
+        0,
+        MAX_COMPAT_REFRESH_INTERVAL_SECONDS,
+        DEFAULT_COMPAT_REFRESH_INTERVAL_SECONDS,
+    )
+    .await;
     Duration::from_secs(seconds as u64)
 }
 
@@ -806,5 +797,39 @@ pub async fn reconcile_on_startup(state: &AppState) {
         Err(error) => {
             tracing::warn!(%error, "downloads reconcile on startup failed");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn compat_refresh_interval_falls_back_outside_the_range() {
+        let (db, _dir) = db::testing::temp_db().await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        assert_eq!(
+            compat_refresh_interval(&state).await,
+            Duration::from_secs(DEFAULT_COMPAT_REFRESH_INTERVAL_SECONDS as u64)
+        );
+        for (value, expected) in [(0, 0), (5, 5), (86_400, 86_400), (-1, 5), (86_401, 5)] {
+            db::settings::set_i64(&state.db, COMPAT_REFRESH_INTERVAL_KEY, value)
+                .await
+                .unwrap();
+            assert_eq!(
+                compat_refresh_interval(&state).await,
+                Duration::from_secs(expected),
+                "{value}"
+            );
+        }
+        let mut overridden = state.clone();
+        overridden.settings_overrides = db::settings::Overrides::from_vars([(
+            db::settings::Overrides::var_name(COMPAT_REFRESH_INTERVAL_KEY),
+            "30".to_owned(),
+        )]);
+        assert_eq!(
+            compat_refresh_interval(&overridden).await,
+            Duration::from_secs(30)
+        );
     }
 }

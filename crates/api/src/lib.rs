@@ -480,6 +480,32 @@ impl AppState {
     }
 }
 
+/// Reads an integer setting, preferring the environment override over the
+/// settings table. A missing, unparsable or out-of-range value falls back to
+/// `default`.
+pub(crate) async fn bounded_i64_setting(
+    state: &AppState,
+    key: &str,
+    min: i64,
+    max: i64,
+    default: i64,
+) -> i64 {
+    let value = if let Some(raw) = state.settings_overrides.get(key) {
+        raw.expose().trim().parse::<i64>().unwrap_or(default)
+    } else {
+        db::settings::get_i64(&state.db, key)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(default)
+    };
+    if (min..=max).contains(&value) {
+        value
+    } else {
+        default
+    }
+}
+
 /// The library's extractors and router find the auth instance through this.
 impl FromRef<AppState> for auth::Auth {
     fn from_ref(state: &AppState) -> Self {

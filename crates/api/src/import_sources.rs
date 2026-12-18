@@ -43,34 +43,23 @@ use crate::tmdb;
 
 /// Setting for the total timeout of each request to an import source, in seconds.
 const IMPORT_TIMEOUT_KEY: &str = "import.request_timeout_seconds";
+/// Smallest accepted import source request timeout, in seconds.
+const MIN_IMPORT_TIMEOUT_SECONDS: i64 = 1;
 /// Default import source request timeout, in seconds.
 const DEFAULT_IMPORT_TIMEOUT_SECONDS: i64 = 300;
 /// Largest accepted import source request timeout, in seconds.
 const MAX_IMPORT_TIMEOUT_SECONDS: i64 = 86_400;
 
-/// A timeout outside 1 to 86400 falls back to the default.
-fn clamp_timeout_seconds(value: i64) -> i64 {
-    if (1..=MAX_IMPORT_TIMEOUT_SECONDS).contains(&value) {
-        value
-    } else {
-        DEFAULT_IMPORT_TIMEOUT_SECONDS
-    }
-}
-
 async fn import_timeout(state: &AppState) -> Duration {
-    let seconds = if let Some(raw) = state.settings_overrides.get(IMPORT_TIMEOUT_KEY) {
-        raw.expose()
-            .trim()
-            .parse::<i64>()
-            .unwrap_or(DEFAULT_IMPORT_TIMEOUT_SECONDS)
-    } else {
-        db::settings::get_i64(&state.db, IMPORT_TIMEOUT_KEY)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or(DEFAULT_IMPORT_TIMEOUT_SECONDS)
-    };
-    Duration::from_secs(clamp_timeout_seconds(seconds) as u64)
+    let seconds = crate::bounded_i64_setting(
+        state,
+        IMPORT_TIMEOUT_KEY,
+        MIN_IMPORT_TIMEOUT_SECONDS,
+        MAX_IMPORT_TIMEOUT_SECONDS,
+        DEFAULT_IMPORT_TIMEOUT_SECONDS,
+    )
+    .await;
+    Duration::from_secs(seconds as u64)
 }
 
 /// How many source resources of one kind were created, found or left out.
@@ -3407,13 +3396,26 @@ mod tests {
         assert_eq!(relative_to("/data/Dune", "/data/Dune"), None);
     }
 
-    #[test]
-    fn timeout_values_outside_the_range_use_the_default() {
-        assert_eq!(clamp_timeout_seconds(1), 1);
-        assert_eq!(clamp_timeout_seconds(86_400), 86_400);
-        assert_eq!(clamp_timeout_seconds(0), 300);
-        assert_eq!(clamp_timeout_seconds(-5), 300);
-        assert_eq!(clamp_timeout_seconds(86_401), 300);
+    #[tokio::test]
+    async fn import_timeout_uses_the_setting_and_falls_back_to_the_default() {
+        let (db, _dir) = db::testing::temp_db().await;
+        let mut state = AppState::new(db, "test secret", None).await.unwrap();
+        assert_eq!(import_timeout(&state).await, Duration::from_secs(300));
+        for (value, expected) in [(1, 1), (86_400, 86_400), (0, 300), (-5, 300), (86_401, 300)] {
+            db::settings::set_i64(&state.db, IMPORT_TIMEOUT_KEY, value)
+                .await
+                .unwrap();
+            assert_eq!(
+                import_timeout(&state).await,
+                Duration::from_secs(expected),
+                "{value}"
+            );
+        }
+        state.settings_overrides = db::settings::Overrides::from_vars([(
+            db::settings::Overrides::var_name(IMPORT_TIMEOUT_KEY),
+            "45".to_owned(),
+        )]);
+        assert_eq!(import_timeout(&state).await, Duration::from_secs(45));
     }
 
     #[test]
