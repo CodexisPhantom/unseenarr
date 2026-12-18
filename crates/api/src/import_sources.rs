@@ -5,14 +5,15 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use arr_compat::prowlarr::{ProwlarrClient, ProwlarrError, feed_url};
-use arr_compat::radarr::client::RadarrClient;
+use arr_compat::radarr::client::{MovieStream, RadarrClient};
 use arr_compat::radarr::dto::{
     Field, MovieFileResource, MovieResource, MovieStatusType, QualityDefinitionResource, Timestamp,
 };
 use arr_compat::radarr::{RadarrError, map};
-use arr_compat::sonarr::client::{SonarrClient, SonarrError};
+use arr_compat::sonarr::client::{SeriesStream, SonarrClient, SonarrError};
 use arr_compat::sonarr::dto::{EpisodeFileResource, SeriesResource, SeriesStatusType};
 use arr_compat::sonarr::map as sonarr_map;
 use axum::Json;
@@ -39,6 +40,38 @@ use crate::AppState;
 use crate::access::{ImportRun, Require};
 use crate::error::Problem;
 use crate::tmdb;
+
+/// Setting for the total timeout of each request to an import source, in seconds.
+const IMPORT_TIMEOUT_KEY: &str = "import.request_timeout_seconds";
+/// Default import source request timeout, in seconds.
+const DEFAULT_IMPORT_TIMEOUT_SECONDS: i64 = 300;
+/// Largest accepted import source request timeout, in seconds.
+const MAX_IMPORT_TIMEOUT_SECONDS: i64 = 86_400;
+
+/// A timeout outside 1 to 86400 falls back to the default.
+fn clamp_timeout_seconds(value: i64) -> i64 {
+    if (1..=MAX_IMPORT_TIMEOUT_SECONDS).contains(&value) {
+        value
+    } else {
+        DEFAULT_IMPORT_TIMEOUT_SECONDS
+    }
+}
+
+async fn import_timeout(state: &AppState) -> Duration {
+    let seconds = if let Some(raw) = state.settings_overrides.get(IMPORT_TIMEOUT_KEY) {
+        raw.expose()
+            .trim()
+            .parse::<i64>()
+            .unwrap_or(DEFAULT_IMPORT_TIMEOUT_SECONDS)
+    } else {
+        db::settings::get_i64(&state.db, IMPORT_TIMEOUT_KEY)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(DEFAULT_IMPORT_TIMEOUT_SECONDS)
+    };
+    Duration::from_secs(clamp_timeout_seconds(seconds) as u64)
+}
 
 /// How many source resources of one kind were created, found or left out.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, ToSchema)]
@@ -834,56 +867,61 @@ impl Run<'_> {
             .push(format!("Movie \"{}\" skipped: {why}.", movie.title));
     }
 
-    async fn movies(&mut self, remote: &[MovieResource]) -> Result<(), Problem> {
-        for movie in remote {
-            let profile_id = match self.source.target_quality_profile_id {
-                Some(id) => Some(id),
-                None => self.profile_ids.get(&movie.quality_profile_id).copied(),
-            };
-            let Some(profile_id) = profile_id else {
-                self.skip_movie(movie, "its quality profile was not imported");
-                continue;
-            };
-            let incoming_tags: Vec<i32> = movie
-                .tags
-                .iter()
-                .filter_map(|id| self.tag_ids.get(id).copied())
-                .collect();
-            let availability = status_wire(movie.minimum_availability);
-            match movies::find_movie_by_tmdb_id(&self.state.db, movie.tmdb_id)
-                .await
-                .map_err(failed)?
-            {
-                Some(existing) => {
-                    if self.mapped(store::MOVIE, movie.id).await?.is_some() {
-                        self.report.movies.matched += 1;
-                        continue;
-                    }
+    async fn movies(&mut self, stream: &mut MovieStream) -> Result<(), Problem> {
+        while let Some(movie) = stream.next().await.map_err(radarr_failed)? {
+            self.movie(&movie).await?;
+        }
+        Ok(())
+    }
+
+    async fn movie(&mut self, movie: &MovieResource) -> Result<(), Problem> {
+        let profile_id = match self.source.target_quality_profile_id {
+            Some(id) => Some(id),
+            None => self.profile_ids.get(&movie.quality_profile_id).copied(),
+        };
+        let Some(profile_id) = profile_id else {
+            self.skip_movie(movie, "its quality profile was not imported");
+            return Ok(());
+        };
+        let incoming_tags: Vec<i32> = movie
+            .tags
+            .iter()
+            .filter_map(|id| self.tag_ids.get(id).copied())
+            .collect();
+        let availability = status_wire(movie.minimum_availability);
+        match movies::find_movie_by_tmdb_id(&self.state.db, movie.tmdb_id)
+            .await
+            .map_err(failed)?
+        {
+            Some(existing) => {
+                if self.mapped(store::MOVIE, movie.id).await?.is_some() {
                     self.report.movies.matched += 1;
-                    if !movie.title.trim().is_empty() {
-                        self.report.merged_movies.push(movie.title.clone());
-                    }
-                    if self.apply {
-                        self.merge(movie, &existing, profile_id, &incoming_tags, availability)
-                            .await?;
-                        self.remember(store::MOVIE, movie.id, existing.model.id)
-                            .await?;
-                    }
+                    return Ok(());
                 }
-                None => {
-                    // Checked here as well as in the create itself, so a
-                    // preview counts an excluded movie as skipped, not as
-                    // one a run would create.
-                    if db::import_exclusions::is_movie_excluded(&self.state.db, movie.tmdb_id)
-                        .await
-                        .map_err(failed)?
-                    {
-                        self.skip_movie(movie, "it is on the import exclusion list");
-                        continue;
-                    }
-                    self.create_movie(movie, profile_id, &incoming_tags, availability)
+                self.report.movies.matched += 1;
+                if !movie.title.trim().is_empty() {
+                    self.report.merged_movies.push(movie.title.clone());
+                }
+                if self.apply {
+                    self.merge(movie, &existing, profile_id, &incoming_tags, availability)
+                        .await?;
+                    self.remember(store::MOVIE, movie.id, existing.model.id)
                         .await?;
                 }
+            }
+            None => {
+                // Checked here as well as in the create itself, so a preview
+                // counts an excluded movie as skipped, not as one a run would
+                // create.
+                if db::import_exclusions::is_movie_excluded(&self.state.db, movie.tmdb_id)
+                    .await
+                    .map_err(failed)?
+                {
+                    self.skip_movie(movie, "it is on the import exclusion list");
+                    return Ok(());
+                }
+                self.create_movie(movie, profile_id, &incoming_tags, availability)
+                    .await?;
             }
         }
         Ok(())
@@ -1871,11 +1909,11 @@ impl SonarrRun<'_> {
     async fn series(
         &mut self,
         client: &SonarrClient,
-        remote: &[SeriesResource],
+        stream: &mut SeriesStream,
     ) -> Result<(), Problem> {
-        for series in remote {
+        while let Some(series) = stream.next().await.map_err(sonarr_failed)? {
             let episodes = client.episodes(series.id).await.map_err(sonarr_failed)?;
-            self.import_series(series, &episodes).await?;
+            self.import_series(&series, &episodes).await?;
         }
         Ok(())
     }
@@ -2435,7 +2473,9 @@ pub async fn import(state: &AppState, source: &Source, apply: bool) -> Result<Re
 
 async fn import_sonarr(state: &AppState, source: &Source, apply: bool) -> Result<Report, Problem> {
     let key = db::secret::decrypt(&state.secrets, &source.api_key).map_err(failed)?;
-    let client = SonarrClient::new(state.http.clone(), &source.url, key.expose());
+    let timeout = import_timeout(state).await;
+    let client =
+        SonarrClient::new(state.http.clone(), &source.url, key.expose()).with_timeout(timeout);
     let mut run = SonarrRun {
         state,
         source,
@@ -2460,8 +2500,8 @@ async fn import_sonarr(state: &AppState, source: &Source, apply: bool) -> Result
         run.quality_profiles(&remote).await?;
     }
     if run.wants("series") {
-        let remote = client.series().await.map_err(sonarr_failed)?;
-        run.series(&client, &remote).await?;
+        let mut stream = client.series_stream().await.map_err(sonarr_failed)?;
+        run.series(&client, &mut stream).await?;
     }
     if run.wants("indexers") {
         let remote = client.indexers().await.map_err(sonarr_failed)?;
@@ -2485,7 +2525,9 @@ async fn import_prowlarr(
     apply: bool,
 ) -> Result<Report, Problem> {
     let key = db::secret::decrypt(&state.secrets, &source.api_key).map_err(failed)?;
-    let client = ProwlarrClient::new(state.http.clone(), &source.url, key.expose());
+    let timeout = import_timeout(state).await;
+    let client =
+        ProwlarrClient::new(state.http.clone(), &source.url, key.expose()).with_timeout(timeout);
     let indexers = client.indexers().await.map_err(prowlarr_failed)?;
     let mut run = Run {
         state,
@@ -2511,7 +2553,9 @@ async fn import_prowlarr(
 
 async fn import_radarr(state: &AppState, source: &Source, apply: bool) -> Result<Report, Problem> {
     let key = db::secret::decrypt(&state.secrets, &source.api_key).map_err(failed)?;
-    let client = RadarrClient::new(state.http.clone(), &source.url, key.expose());
+    let timeout = import_timeout(state).await;
+    let client =
+        RadarrClient::new(state.http.clone(), &source.url, key.expose()).with_timeout(timeout);
     let mut run = Run {
         state,
         source,
@@ -2546,8 +2590,8 @@ async fn import_radarr(state: &AppState, source: &Source, apply: bool) -> Result
         run.collections(&remote).await?;
     }
     if run.wants("movies") {
-        let remote = client.movies().await.map_err(radarr_failed)?;
-        run.movies(&remote).await?;
+        let mut stream = client.movies_stream().await.map_err(radarr_failed)?;
+        run.movies(&mut stream).await?;
     }
     if run.wants("indexers") {
         let remote = client.indexers().await.map_err(radarr_failed)?;
@@ -2942,10 +2986,12 @@ pub async fn test_source(
     if body.api_key.trim().is_empty() {
         return Err(Problem::validation("apiKey", "must not be blank"));
     }
+    let timeout = import_timeout(&state).await;
     let (app_name, instance_name, version) = match body.kind.as_deref() {
         None | Some("radarr") => {
             let status =
                 RadarrClient::new(state.http.clone(), body.url.trim(), body.api_key.trim())
+                    .with_timeout(timeout)
                     .system_status()
                     .await
                     .map_err(radarr_failed)?;
@@ -2954,6 +3000,7 @@ pub async fn test_source(
         Some("sonarr") => {
             let status =
                 SonarrClient::new(state.http.clone(), body.url.trim(), body.api_key.trim())
+                    .with_timeout(timeout)
                     .system_status()
                     .await
                     .map_err(sonarr_failed)?;
@@ -3358,6 +3405,15 @@ mod tests {
         );
         assert_eq!(relative_to("/data/Dune", "/data/Dune2/a.mkv"), None);
         assert_eq!(relative_to("/data/Dune", "/data/Dune"), None);
+    }
+
+    #[test]
+    fn timeout_values_outside_the_range_use_the_default() {
+        assert_eq!(clamp_timeout_seconds(1), 1);
+        assert_eq!(clamp_timeout_seconds(86_400), 86_400);
+        assert_eq!(clamp_timeout_seconds(0), 300);
+        assert_eq!(clamp_timeout_seconds(-5), 300);
+        assert_eq!(clamp_timeout_seconds(86_401), 300);
     }
 
     #[test]

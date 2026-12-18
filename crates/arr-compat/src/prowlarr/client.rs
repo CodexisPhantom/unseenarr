@@ -7,6 +7,7 @@
 //! methods.
 
 use std::fmt;
+use std::time::Duration;
 
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, USER_AGENT};
@@ -132,6 +133,7 @@ pub struct ProwlarrClient {
     http: OutboundClient,
     base_url: String,
     api_key: String,
+    timeout: Option<Duration>,
 }
 
 // No derive: the API key must not reach a log line.
@@ -150,20 +152,29 @@ impl ProwlarrClient {
             http,
             base_url: base_url.trim().to_owned(),
             api_key: api_key.to_owned(),
+            timeout: None,
         }
+    }
+
+    /// Overrides the shared client's total timeout for requests from this client.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
     }
 
     async fn get<T: DeserializeOwned>(&self, endpoint: &str) -> Result<T, ProwlarrError> {
         let url = endpoint_url(&self.base_url, endpoint)?;
-        let response = self
+        let mut request = self
             .http
             .get(&url)?
             .header(API_KEY_HEADER, &self.api_key)
             .header(USER_AGENT, AGENT)
-            .header(ACCEPT, "application/json")
-            .send()
-            .await
-            .map_err(unavailable)?;
+            .header(ACCEPT, "application/json");
+        if let Some(timeout) = self.timeout {
+            request = request.timeout(timeout);
+        }
+        let response = request.send().await.map_err(unavailable)?;
 
         match response.status() {
             status if status.is_success() => {

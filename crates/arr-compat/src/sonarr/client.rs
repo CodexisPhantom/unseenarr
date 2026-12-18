@@ -6,6 +6,7 @@
 //! methods.
 
 use std::fmt;
+use std::time::Duration;
 
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, USER_AGENT};
@@ -17,6 +18,7 @@ use super::dto::{
     DownloadClientResource, EpisodeResource, IndexerResource, QualityProfileResource,
     RootFolderResource, SeriesResource, SystemResource, TagResource,
 };
+use crate::stream::{JsonArrayStream, StreamError};
 
 const AGENT: &str = concat!("Unseenarr/", env!("CARGO_PKG_VERSION"));
 const API_KEY_HEADER: &str = "X-Api-Key";
@@ -76,6 +78,7 @@ pub struct SonarrClient {
     http: OutboundClient,
     base_url: String,
     api_key: String,
+    timeout: Option<Duration>,
 }
 
 // No derive: the API key must not reach a log line.
@@ -125,18 +128,22 @@ impl SonarrClient {
             http,
             base_url: base_url.trim().to_owned(),
             api_key: api_key.to_owned(),
+            timeout: None,
         }
     }
 
-    async fn get<T: DeserializeOwned>(&self, endpoint: &str) -> Result<T, SonarrError> {
-        self.get_query(endpoint, &[]).await
+    /// Overrides the shared client's total timeout for requests from this client.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
     }
 
-    async fn get_query<T: DeserializeOwned>(
+    async fn get_response(
         &self,
         endpoint: &str,
         query: &[(&str, &str)],
-    ) -> Result<T, SonarrError> {
+    ) -> Result<reqwest::Response, SonarrError> {
         let mut url = endpoint_url(&self.base_url, endpoint)?;
         if !query.is_empty() {
             let mut parsed = Url::parse(&url).map_err(|_| UrlError::Invalid)?;
@@ -149,22 +156,18 @@ impl SonarrClient {
             }
             url = parsed.to_string();
         }
-        let response = self
+        let mut request = self
             .http
             .get(&url)?
             .header(API_KEY_HEADER, &self.api_key)
             .header(USER_AGENT, AGENT)
-            .header(ACCEPT, "application/json")
-            .send()
-            .await
-            .map_err(unavailable)?;
-
+            .header(ACCEPT, "application/json");
+        if let Some(timeout) = self.timeout {
+            request = request.timeout(timeout);
+        }
+        let response = request.send().await.map_err(unavailable)?;
         match response.status() {
-            status if status.is_success() => {
-                let body = response.bytes().await.map_err(unavailable)?;
-                serde_json::from_slice(&body)
-                    .map_err(|error| SonarrError::InvalidResponse(format!("{endpoint}: {error}")))
-            }
+            status if status.is_success() => Ok(response),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(SonarrError::Unauthorized),
             StatusCode::NOT_FOUND => Err(SonarrError::NotFound(endpoint.to_owned())),
             status => {
@@ -177,6 +180,21 @@ impl SonarrClient {
         }
     }
 
+    async fn get<T: DeserializeOwned>(&self, endpoint: &str) -> Result<T, SonarrError> {
+        self.get_query(endpoint, &[]).await
+    }
+
+    async fn get_query<T: DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        query: &[(&str, &str)],
+    ) -> Result<T, SonarrError> {
+        let response = self.get_response(endpoint, query).await?;
+        let body = response.bytes().await.map_err(unavailable)?;
+        serde_json::from_slice(&body)
+            .map_err(|error| SonarrError::InvalidResponse(format!("{endpoint}: {error}")))
+    }
+
     /// `GET /api/v3/system/status`
     pub async fn system_status(&self) -> Result<SystemResource, SonarrError> {
         self.get("system/status").await
@@ -185,6 +203,15 @@ impl SonarrClient {
     /// `GET /api/v3/series`
     pub async fn series(&self) -> Result<Vec<SeriesResource>, SonarrError> {
         self.get("series").await
+    }
+
+    /// `GET /api/v3/series` as a stream of one series per element. The import
+    /// handles large libraries this way instead of collecting one Vec.
+    pub async fn series_stream(&self) -> Result<SeriesStream, SonarrError> {
+        let response = self.get_response("series", &[]).await?;
+        Ok(SeriesStream {
+            inner: JsonArrayStream::new(response),
+        })
     }
 
     /// `GET /api/v3/episode?seriesId=<id>&includeEpisodeFile=true`: the
@@ -221,6 +248,23 @@ impl SonarrClient {
     /// `GET /api/v3/downloadclient`
     pub async fn download_clients(&self) -> Result<Vec<DownloadClientResource>, SonarrError> {
         self.get("downloadclient").await
+    }
+}
+
+/// One series at a time from `GET /api/v3/series`.
+pub struct SeriesStream {
+    inner: JsonArrayStream<SeriesResource>,
+}
+
+impl SeriesStream {
+    /// The next series, or `None` after the closing bracket.
+    pub async fn next(&mut self) -> Result<Option<SeriesResource>, SonarrError> {
+        self.inner.next().await.map_err(|error| match error {
+            StreamError::Unavailable(reason) => SonarrError::Unavailable(reason),
+            StreamError::Invalid(reason) => {
+                SonarrError::InvalidResponse(format!("series: {reason}"))
+            }
+        })
     }
 }
 
@@ -344,6 +388,19 @@ mod tests {
         assert_eq!(file.id, 201);
         assert_eq!(file.quality.quality.id, 20);
         assert_eq!(file.release_group, "GRP");
+    }
+
+    #[tokio::test]
+    async fn series_stream_reads_the_fixture_one_series_at_a_time() {
+        let server = MockServer::start().await;
+        mount_get(&server, "/api/v3/series", SERIES).await;
+
+        let mut stream = client(&server.uri()).series_stream().await.unwrap();
+        let mut ids = Vec::new();
+        while let Some(series) = stream.next().await.unwrap() {
+            ids.push(series.id);
+        }
+        assert_eq!(ids, [7]);
     }
 
     #[tokio::test]
