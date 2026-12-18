@@ -868,34 +868,18 @@ async fn movies_search_skips_movie_outside_key_scope_and_unresolvable_library() 
 
     // Fail closed when the movie's library cannot be resolved at all: remove
     // the root folder row so the lookup finds no library. `foreign_keys` is
-    // per pooled connection, so retry until the delete lands on a connection
-    // where it is off.
-    let mut orphaned = false;
-    for _ in 0..16 {
-        app.state
-            .db
-            .execute_unprepared("PRAGMA foreign_keys = OFF")
-            .await
-            .unwrap();
-        let deleted = app
-            .state
-            .db
-            .execute_unprepared(&format!(
-                "DELETE FROM root_folders WHERE id = {}",
-                folder_b.id
-            ))
-            .await;
-        if deleted.is_ok() {
-            orphaned = true;
-            break;
-        }
-    }
+    // per pooled connection, so the pragmas and the delete run as one batch
+    // on one connection.
     app.state
         .db
-        .execute_unprepared("PRAGMA foreign_keys = ON")
+        .execute_unprepared(&format!(
+            "PRAGMA foreign_keys = OFF; \
+             DELETE FROM root_folders WHERE id = {}; \
+             PRAGMA foreign_keys = ON",
+            folder_b.id
+        ))
         .await
-        .unwrap();
-    assert!(orphaned, "test setup: could not remove root folder B");
+        .expect("test setup: remove root folder B");
     assert_eq!(
         db::libraries::library_of_root_folder(&app.state.db, folder_b.id)
             .await
