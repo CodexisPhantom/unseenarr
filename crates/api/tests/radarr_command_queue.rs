@@ -314,12 +314,16 @@ impl App {
     }
 
     async fn add_client(&self, server: &MockServer) -> i32 {
+        self.add_client_named(server, "Local").await
+    }
+
+    async fn add_client_named(&self, server: &MockServer, name: &str) -> i32 {
         let (status, reply) = self
             .owner(
                 Method::POST,
                 "/api/v1/download-clients",
                 json!({
-                    "name": "Local",
+                    "name": name,
                     "url": server.uri(),
                     "password": "good",
                     "category": CATEGORY,
@@ -327,12 +331,7 @@ impl App {
             )
             .await;
         assert_eq!(status, StatusCode::CREATED, "{reply}");
-        db::entities::download_clients::Entity::find()
-            .one(&self.state.db)
-            .await
-            .unwrap()
-            .unwrap()
-            .id
+        i32::try_from(reply["id"].as_i64().unwrap()).unwrap()
     }
 
     async fn download_state(&self, id: i32) -> String {
@@ -1035,6 +1034,164 @@ async fn compat_queue_reuses_live_status_within_the_refresh_interval() {
         torrent_list_requests(&client).await,
         2,
         "zero turns the queue live-status cache off"
+    );
+}
+
+#[tokio::test]
+async fn compat_queue_cache_invalidates_when_a_download_client_changes() {
+    let first = MockServer::start().await;
+    mount_qb_login_and_categories(&first).await;
+    mount_qb_torrents(&first, torrent_json(0.5, "downloading", 120)).await;
+    let second = MockServer::start().await;
+    mount_qb_login_and_categories(&second).await;
+    mount_qb_torrents(&second, torrent_json(0.75, "downloading", 60)).await;
+
+    let app = App::new().await;
+    let movie_id = app.seed_movie().await;
+    let client_id = app.add_client(&first).await;
+    app.seed_download(
+        movie_id,
+        Some(client_id),
+        HASH,
+        "downloading",
+        10_000_000_000,
+        None,
+    )
+    .await;
+    let key = app.create_key(&app.owner, &["queue:read"]).await;
+
+    let (status, reply) = app
+        .with_key(Method::GET, "/radarr/api/v3/queue", &key, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        reply["records"][0]["sizeleft"].as_f64(),
+        Some(5_000_000_000.0),
+        "{reply}"
+    );
+
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("/api/v1/download-clients/{client_id}"),
+            json!({ "url": second.uri() }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let (status, reply) = app
+        .with_key(Method::GET, "/radarr/api/v3/queue", &key, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        reply["records"][0]["sizeleft"].as_f64(),
+        Some(2_500_000_000.0),
+        "a changed client must not reuse the old cached statuses: {reply}"
+    );
+    assert_eq!(torrent_list_requests(&second).await, 1);
+    assert_eq!(torrent_list_requests(&first).await, 1);
+}
+
+#[tokio::test]
+async fn compat_queue_slow_client_does_not_block_another_clients_request() {
+    let slow = MockServer::start().await;
+    mount_qb_login_and_categories(&slow).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .and(query_param("category", CATEGORY))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(torrent_json(0.5, "downloading", 120))
+                .set_delay(Duration::from_millis(1_000)),
+        )
+        .mount(&slow)
+        .await;
+    let fast = MockServer::start().await;
+    mount_qb_login_and_categories(&fast).await;
+    mount_qb_torrents(&fast, torrent_json(0.5, "downloading", 120)).await;
+
+    let app = App::new().await;
+    let library_b = db::libraries::create(&app.state.db, "Library B".into())
+        .await
+        .unwrap()
+        .library
+        .id;
+    let folder_b =
+        db::root_folders::create_in_library(&app.state.db, "/movies-b".into(), library_b)
+            .await
+            .unwrap();
+    let movie_b = app
+        .seed_movie_with_tmdb(folder_b.id, 604, "The Scoped Movie")
+        .await;
+    let folder_a = db::root_folders::create(&app.state.db, "/movies-a".into())
+        .await
+        .unwrap();
+    let movie_a = app
+        .seed_movie_with_tmdb(folder_a.id, 603, "The Slow Movie")
+        .await;
+
+    let slow_id = app.add_client_named(&slow, "Slow").await;
+    let fast_id = app.add_client_named(&fast, "Fast").await;
+    app.seed_download(
+        movie_a,
+        Some(slow_id),
+        HASH,
+        "downloading",
+        10_000_000_000,
+        None,
+    )
+    .await;
+    app.seed_download(
+        movie_b,
+        Some(fast_id),
+        HASH,
+        "downloading",
+        10_000_000_000,
+        None,
+    )
+    .await;
+
+    let cookie = app
+        .member_scoped(
+            "fast-queue@example.com",
+            &["queue:read"],
+            Some(&[library_b]),
+        )
+        .await;
+    let fast_key = app.create_key(&cookie, &["queue:read"]).await;
+    let owner_key = app.create_key(&app.owner, &["queue:read"]).await;
+
+    let slow_request = app.with_key(Method::GET, "/radarr/api/v3/queue", &owner_key, None);
+    let fast_request = async {
+        let mut seen = false;
+        for _ in 0..200 {
+            if slow.received_requests().await.is_some_and(|requests| {
+                requests
+                    .iter()
+                    .any(|request| request.url.path() == "/api/v2/torrents/info")
+            }) {
+                seen = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(seen, "the slow client request never started");
+        let started = std::time::Instant::now();
+        let (status, body) = app
+            .with_key(Method::GET, "/radarr/api/v3/queue", &fast_key, None)
+            .await;
+        (status, body, started.elapsed())
+    };
+    let ((slow_status, slow_body), (fast_status, fast_body, fast_elapsed)) =
+        tokio::join!(slow_request, fast_request);
+    assert_eq!(slow_status, StatusCode::OK, "{slow_body}");
+    assert_eq!(fast_status, StatusCode::OK, "{fast_body}");
+    let fast_records = fast_body["records"].as_array().unwrap();
+    assert_eq!(fast_records.len(), 1, "{fast_body}");
+    assert_eq!(fast_records[0]["movieId"], movie_b, "{fast_body}");
+    assert!(
+        fast_elapsed < Duration::from_millis(500),
+        "the fast client request waited {fast_elapsed:?} for the slow client"
     );
 }
 

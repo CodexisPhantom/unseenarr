@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -84,9 +85,10 @@ pub(crate) struct LiveStatus {
     pub(crate) state: Option<&'static str>,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct ClientCacheKey {
-    id: i32,
+/// Client fields that affect the live status it reports. A change to any of
+/// them refetches instead of serving statuses cached for the old configuration.
+#[derive(Clone, PartialEq, Eq)]
+struct ClientCacheFingerprint {
     kind: String,
     url: String,
     username: Option<String>,
@@ -95,10 +97,9 @@ struct ClientCacheKey {
     category: String,
 }
 
-impl ClientCacheKey {
+impl ClientCacheFingerprint {
     fn of(client: &download_clients::Model) -> Self {
         Self {
-            id: client.id,
             kind: client.kind.clone(),
             url: client.url.clone(),
             username: client.username.clone(),
@@ -110,15 +111,32 @@ impl ClientCacheKey {
 }
 
 struct CachedClientStatuses {
+    fingerprint: ClientCacheFingerprint,
     fetched_at: std::time::Instant,
     statuses: HashMap<String, LiveStatus>,
 }
 
+type ClientCacheSlot = Arc<tokio::sync::Mutex<Option<CachedClientStatuses>>>;
+
 /// Live client statuses reused by the compat queue reads for the configured
 /// refresh interval, so a polling companion cannot hammer the download clients.
+/// Each client has its own slot and lock, so one slow client does not delay
+/// the poll for another.
 #[derive(Clone, Default)]
 pub(crate) struct LiveStatusCache {
-    inner: Arc<tokio::sync::Mutex<HashMap<ClientCacheKey, CachedClientStatuses>>>,
+    inner: Arc<tokio::sync::Mutex<HashMap<i32, ClientCacheSlot>>>,
+}
+
+impl LiveStatusCache {
+    /// The slot for `client_id`, created when the client is first seen.
+    async fn slot(&self, client_id: i32) -> ClientCacheSlot {
+        let mut cache = self.inner.lock().await;
+        Arc::clone(
+            cache
+                .entry(client_id)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None))),
+        )
+    }
 }
 
 fn failed(error: impl std::fmt::Display) -> Problem {
@@ -185,6 +203,31 @@ pub(crate) fn status_from_sab(slot: &SabSlot) -> LiveStatus {
         eta: None,
         state: map_sab_state(&slot.status),
     }
+}
+
+async fn cached_client_statuses(
+    state: &AppState,
+    model: &download_clients::Model,
+    ttl: Duration,
+) -> HashMap<String, LiveStatus> {
+    let slot = state.live_status_cache.slot(model.id).await;
+    // Hold only this client's slot lock across the fetch so concurrent queue
+    // reads coalesce into one poll for it without blocking other clients.
+    let mut slot = slot.lock().await;
+    let fingerprint = ClientCacheFingerprint::of(model);
+    if let Some(cached) = slot.as_ref()
+        && cached.fingerprint == fingerprint
+        && cached.fetched_at.elapsed() < ttl
+    {
+        return cached.statuses.clone();
+    }
+    let statuses = fetch_client_statuses(state, model).await;
+    *slot = Some(CachedClientStatuses {
+        fingerprint,
+        fetched_at: std::time::Instant::now(),
+        statuses: statuses.clone(),
+    });
+    statuses
 }
 
 async fn fetch_client_statuses(
@@ -293,42 +336,19 @@ async fn active_queue_items_with(
         }
     }
 
-    let mut live_by_client: HashMap<i32, HashMap<String, LiveStatus>> = HashMap::new();
-    if cache_statuses {
-        let ttl = crate::downloads::compat_refresh_interval(state).await;
-        if !ttl.is_zero() {
-            // Hold the cache lock across the fetch so concurrent queue reads
-            // coalesce into one poll; the fetch never touches this cache.
-            let mut cache = state.live_status_cache.inner.lock().await;
-            for (client_id, model) in clients {
-                let key = ClientCacheKey::of(&model);
-                if let Some(entry) = cache.get(&key)
-                    && entry.fetched_at.elapsed() < ttl
-                {
-                    live_by_client.insert(client_id, entry.statuses.clone());
-                    continue;
-                }
-                let statuses = fetch_client_statuses(state, &model).await;
-                cache.insert(
-                    key,
-                    CachedClientStatuses {
-                        fetched_at: std::time::Instant::now(),
-                        statuses: statuses.clone(),
-                    },
-                );
-                live_by_client.insert(client_id, statuses);
-            }
-        } else {
-            for (client_id, model) in clients {
-                let statuses = fetch_client_statuses(state, &model).await;
-                live_by_client.insert(client_id, statuses);
-            }
-        }
+    let ttl = if cache_statuses {
+        crate::downloads::compat_refresh_interval(state).await
     } else {
-        for (client_id, model) in clients {
-            let statuses = fetch_client_statuses(state, &model).await;
-            live_by_client.insert(client_id, statuses);
-        }
+        Duration::ZERO
+    };
+    let mut live_by_client: HashMap<i32, HashMap<String, LiveStatus>> = HashMap::new();
+    for (client_id, model) in clients {
+        let statuses = if ttl.is_zero() {
+            fetch_client_statuses(state, &model).await
+        } else {
+            cached_client_statuses(state, &model, ttl).await
+        };
+        live_by_client.insert(client_id, statuses);
     }
 
     rows.into_iter()
