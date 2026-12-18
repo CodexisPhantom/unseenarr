@@ -383,9 +383,23 @@ async fn a_run_imports_an_instance_and_a_second_run_creates_nothing() {
     let indexers = db::indexers::list(&app.state.db).await.unwrap();
     assert_eq!(indexers.len(), 1, "{first}");
     assert_eq!(indexers[0].tags, vec![local_tag("4k").await]);
+    assert!(
+        !indexers[0].model.enabled,
+        "imported indexers arrive disabled"
+    );
+    assert!(indexers[0].model.api_key.is_empty(), "{first}");
     let clients = db::download_clients::list(&app.state.db).await.unwrap();
     assert_eq!(clients.len(), 1, "{first}");
     assert_eq!(clients[0].tags, vec![local_tag("family").await]);
+    assert!(
+        !clients[0].model.enabled,
+        "imported clients arrive disabled"
+    );
+    assert!(clients[0].model.password.is_none(), "{first}");
+    assert!(clients[0].model.api_key.is_none(), "{first}");
+    let notes = first["notes"].to_string();
+    assert!(notes.contains("enter the keys"), "{first}");
+    assert!(notes.contains("enter it"), "{first}");
     // The fixture carries Radarr priority 1 for this client.
     assert_eq!(clients[0].model.priority, 1, "{first}");
     let counts = all_created(&first);
@@ -406,7 +420,7 @@ async fn a_run_imports_an_instance_and_a_second_run_creates_nothing() {
 
 #[tokio::test]
 async fn a_preview_writes_nothing() {
-    let (app, _tmdb) = app().await;
+    let (app, tmdb) = app().await;
     let radarr = MockServer::start().await;
     Fake::new().mount(&radarr, 2).await;
     let id = add_source(&app, "Main", &radarr, None).await;
@@ -420,6 +434,10 @@ async fn a_preview_writes_nothing() {
         assert!(mapped.is_empty(), "{resource} was mapped");
     }
     assert_eq!(last_import_at(&app, id).await, None);
+    assert!(
+        tmdb.received_requests().await.unwrap().is_empty(),
+        "a preview must not call TMDB for a new collection"
+    );
 
     let run = import(&app, id, "run").await;
     assert_eq!(created(&run, "movies"), created(&preview, "movies"));
@@ -600,6 +618,49 @@ async fn two_sources_merge_into_one_movie_with_two_profiles_and_two_files() {
         .await
         .unwrap();
     assert_eq!(files.len(), 2);
+}
+
+#[tokio::test]
+async fn two_sources_with_the_same_profile_keep_the_earlier_file_on_equal_size() {
+    let (app, _tmdb) = app().await;
+    let mut hd = fixture_profile(0);
+    hd["name"] = json!("Import Equal HD");
+    let (a, b) = (MockServer::start().await, MockServer::start().await);
+    single(&hd, "/movies", "a.mkv", 1_000).mount(&a, 1).await;
+    single(&hd, "/movies", "b.mkv", 1_000).mount(&b, 1).await;
+    let source_a = add_source(&app, "A", &a, None).await;
+    let source_b = add_source(&app, "B", &b, None).await;
+
+    import(&app, source_a, "run").await;
+    let report = import(&app, source_b, "run").await;
+    assert_eq!(created(&report, "movies"), 0, "{report}");
+    assert_eq!(report["movies"]["matched"], 1, "{report}");
+
+    let movies = db::movies::list(&app.state.db).await.unwrap();
+    let movie = movies
+        .iter()
+        .find(|movie| movie.model.tmdb_id == 603)
+        .unwrap();
+    assert_eq!(movie.profiles.len(), 1);
+    let files = db::movies::files_of(&app.state.db, movie.model.id)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 2);
+    let earlier = files
+        .iter()
+        .find(|file| file.relative_path == "a.mkv")
+        .unwrap();
+    assert!(files.iter().any(|file| file.relative_path == "b.mkv"));
+    let link = movie
+        .profiles
+        .iter()
+        .find(|link| link.file_id.is_some())
+        .unwrap();
+    assert_eq!(
+        link.file_id,
+        Some(earlier.id),
+        "equal sizes must keep the earlier source's file as the managed one"
+    );
 }
 
 #[tokio::test]
@@ -1479,4 +1540,138 @@ async fn a_sonarr_connection_is_tested_without_being_saved() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["appName"], json!("Sonarr"));
     assert!(store::list(&app.state.db).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn deleting_a_source_keeps_imported_data_and_reimport_creates_nothing() {
+    let (app, _tmdb) = app().await;
+    let radarr = MockServer::start().await;
+    single(&fixture_profile(0), "/movies", "hd.mkv", 1_000)
+        .mount(&radarr, 2)
+        .await;
+    let id = add_source(&app, "Main", &radarr, None).await;
+
+    let first = import(&app, id, "run").await;
+    assert!(created(&first, "movies") > 0, "{first}");
+    let rows_before = rows(&app).await;
+
+    let (status, body) = app
+        .owner(Method::DELETE, &format!("{SOURCES}/{id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(store::list(&app.state.db).await.unwrap().is_empty());
+    assert!(
+        store::map_for(&app.state.db, id, store::MOVIE)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the source map goes with the source"
+    );
+    assert_eq!(rows(&app).await, rows_before, "imported rows stay");
+    let (status, _) = app
+        .owner(Method::DELETE, &format!("{SOURCES}/{id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, source) = app
+        .owner(
+            Method::POST,
+            SOURCES,
+            Some(json!({
+                "kind": "radarr", "name": "Main",
+                "url": radarr.uri(), "apiKey": KEY,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{source}");
+    let new_id = i32::try_from(source["id"].as_i64().unwrap()).unwrap();
+    let second = import(&app, new_id, "run").await;
+    for (kind, count) in all_created(&second) {
+        assert_eq!(
+            count, 0,
+            "{kind} was created again after re-adding: {second}"
+        );
+    }
+    assert_eq!(rows(&app).await, rows_before);
+    assert!(
+        !store::map_for(&app.state.db, new_id, store::MOVIE)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the new source maps the matching movie"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_run_keeps_earlier_writes_and_a_preview_writes_none() {
+    let (app, _tmdb) = app().await;
+    let radarr = MockServer::start().await;
+    let profile = fixture_profile(0);
+    let fake = single(&profile, "/movies", "hd.mkv", 1_000);
+    let body_of = |endpoint: &str| {
+        fake.0
+            .iter()
+            .find(|(name, _)| *name == endpoint)
+            .unwrap()
+            .1
+            .clone()
+    };
+    for endpoint in ["rootfolder", "qualityprofile", "movie"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/v3/{endpoint}")))
+            .respond_with(json_body(&body_of(endpoint), 200))
+            .expect(2)
+            .mount(&radarr)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/api/v3/downloadclient"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(2)
+        .mount(&radarr)
+        .await;
+    let id = add_source_extra(
+        &app,
+        "Partial",
+        &radarr,
+        json!({
+            "resources": ["rootFolders", "qualityProfiles", "movies", "downloadClients"],
+        }),
+    )
+    .await;
+    let before = rows(&app).await;
+
+    let (status, body) = app
+        .owner(Method::POST, &format!("{SOURCES}/{id}/preview"), None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(body["code"], json!("import_source_failed"));
+    assert_eq!(rows(&app).await, before, "a failed preview writes nothing");
+    assert!(
+        store::map_for(&app.state.db, id, store::ROOT_FOLDER)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(last_import_at(&app, id).await, None);
+
+    let (status, body) = app
+        .owner(Method::POST, &format!("{SOURCES}/{id}/run"), None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(body["code"], json!("import_source_failed"));
+    assert_eq!(db::movies::list(&app.state.db).await.unwrap().len(), 1);
+    assert!(
+        !store::map_for(&app.state.db, id, store::MOVIE)
+            .await
+            .unwrap()
+            .is_empty(),
+        "writes made before the failure keep their map rows"
+    );
+    assert_eq!(rows(&app).await[0], 1, "the movie stays");
+    assert_eq!(
+        last_import_at(&app, id).await,
+        None,
+        "a failed run is not marked imported"
+    );
 }

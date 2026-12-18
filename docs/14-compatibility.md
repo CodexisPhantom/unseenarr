@@ -31,6 +31,15 @@ Recyclarr: M11. The endpoints are listed under "Recyclarr endpoints" in section 
 
 Read-only against the source. Safe to re-run (`import_map` table).
 
+The import clients use `import.request_timeout_seconds` (default 300) for each
+source request and keep the 10 s connect timeout. Radarr and Sonarr do not page
+their list endpoints, so `GET /movie` and `GET /series` are read as JSON array
+streams, one item at a time, instead of one `Vec`. A source run reads its
+selected resource groups in order and one run per source at a time is allowed:
+a second `POST /api/v1/import-sources/{id}/run` answers `409 import_running`,
+while separate sources can run together. A preview runs the same path with
+writes suppressed and counts what a run would do.
+
 | Radarr resource | Endpoint | Becomes in Unseenarr |
 |---|---|---|
 | Root folders | `GET /rootfolder` | Root folder with the same path (path mapping if mounts differ) |
@@ -65,6 +74,12 @@ movies:
 | Series | `GET /series` plus `GET /episode?seriesId=` with its episode files | Show matched by TMDB id, else TVDB id, with seasons, episodes and episode files adopted in place; the source's monitored flags and series type are kept |
 | Indexers | `GET /indexer` | Torznab indexers only; secrets are masked upstream, so entries arrive disabled; movie and TV categories are kept |
 | Download clients | `GET /downloadclient` | qBittorrent only (`tvCategory`); password must be re-entered |
+
+Imported Radarr and Sonarr indexers arrive disabled with an empty API key, and
+their imported qBittorrent clients arrive disabled without a password or API
+key. The API reports `hasApiKey: false` or `hasPassword: false`, the report
+notes which entries need a secret, and the user enters it and enables the entry
+before use. An import never tests the masked source credential.
 
 The page is `/import/sonarr`, with the same shape as the Radarr page: saved
 sources with preview and re-run, the ↑/↓ order, a per-source list of
@@ -103,15 +118,35 @@ A movie present in two instances is merged by `tmdbId`, and nothing is lost:
 - Tags are the union. Minimum availability is the earliest of the two.
 - If both instances map to the same quality profile, the movie gets one
   movie profile; the larger file becomes its file and the other is adopted
-  as an unmanaged file.
+  as an unmanaged file. Equal file sizes keep the earlier source's file as
+  the managed file and adopt the other as unmanaged.
 - If the two instances keep the movie in different folders, the file of the
   second one stays where it is and is recorded with its real path. The
   report lists these movies.
+- Reordering the sources changes later imports only. It does not change the
+  primary profile, root folder, folder name or monitored state already stored
+  for an existing movie.
 
 A movie on the import exclusion list that is not already in the library is
 skipped instead of imported, in a preview and a run alike, and the report
 names it. Merging a movie that is already in the library is not an add and
 is unaffected.
+
+A preview writes no library row, no `import_map` row, no `lastImportAt` value
+and no audit row, and it does not call TMDB for a new collection. A preview
+and a run that fail while reading the source both answer
+`502 import_source_failed`. A failed run does not roll back: writes made before
+the failed source request stay committed with their `import_map` rows, and
+`lastImportAt` changes only after a run finishes. Re-running matches the
+committed rows and continues with the rest.
+
+`DELETE /api/v1/import-sources/{id}` deletes the source and its `import_map`
+rows. Every imported root folder, quality profile, custom format, tag,
+collection, movie, show, indexer and download client stays in the library.
+Adding the same URL and name again starts with an empty map; matching by
+provider id, name or profile signature finds the existing rows and creates
+nothing twice. A renamed collision uses the source name (`<name> (<source
+name>)`), so a new source name can create another profile or custom format.
 
 Custom formats with the same name and different conditions in two instances:
 the first source wins, the second is imported as `<name> (<source name>)`
@@ -216,13 +251,21 @@ command name (`search:run` for `MoviesSearch`, `queue:read` for
 Any other command name returns `501` JSON. A handled command returns `201`
 with a queued `CommandResource` whose `id` is `0` (there is no command store
 and no `GET /command/{id}` polling); the work runs in a spawned task, as
-search-on-add does. `MoviesSearch` searches each id in `movieIds` in order;
-an unknown id, or one outside the key's libraries, is skipped with a `warn`
-log line. `RefreshMonitoredDownloads` polls the download clients once.
+search-on-add does. `MoviesSearch` processes at most
+`search.missing_run_limit` ids from `movieIds` in order, spaced by
+`search.missing_search_delay_ms`; the rest are skipped with one `warn` line.
+An unknown id, or one outside the key's libraries, is skipped with a `warn`
+log line. `RefreshMonitoredDownloads` polls the download clients once, at most
+once per `compat.refresh_interval_seconds`; a call inside the interval returns
+the queued command without another poll. `0` for that setting turns the floor
+off.
 
 `GET /queue` returns one page (`page`, `pageSize`, `sortKey`,
 `sortDirection`; defaults page 1, size 10) of active downloads with live
-client progress, newest grab first unless sorted. Every paged dashboard
+client progress, newest grab first unless sorted. Compat `/queue`,
+`/queue/status` and `/queue/details` reuse live client status for
+`compat.refresh_interval_seconds` (default 5, `0` turns the cache off).
+Every paged dashboard
 read (`/queue`, `/wanted/missing`, `/history` on both mounts) caps
 `pageSize` at 500: a larger value is a `400` validation error on
 `pageSize`, the same bound the native history and audit listings use
@@ -346,9 +389,11 @@ Notes:
   with a queued `CommandResource` whose `id` is `0`, and the work runs in a
   spawned task. `MissingEpisodeSearch` with `seriesId` searches the wanted
   episodes of that show; without `seriesId` it searches every monitored
-  show. An unknown series, or one outside the key's libraries, is skipped
-  with a `warn` log line. `RefreshMonitoredDownloads` polls the download
-  clients once.
+  show. Both forms stop after `search.missing_run_limit` TV searches and
+  space them by `search.missing_search_delay_ms`. An unknown series, or one
+  outside the key's libraries, is skipped with a `warn` log line.
+  `RefreshMonitoredDownloads` polls the download clients once, at most once
+  per `compat.refresh_interval_seconds`, like the Radarr command.
 - Seerr sends `monitorNewItems` and `seriesType` (`standard`, `daily`,
   `anime`) on `POST /series`. `monitorNewItems`, `seriesType` and
   `seasonFolder` are stored on the show.
@@ -595,8 +640,14 @@ The pinned OpenAPI document is Radarr `v7.0.3.10918` (commit `af772b0`,
 `fixtures/radarr/openapi-7.0.3.10918.json`. `RADARR_VERSION` in
 `arr-compat` is that version; a test fails if the file name and the constant
 differ. The DTOs are in `arr-compat::radarr::dto`, the mapping in
-`arr-compat::radarr::map`. `arr-compat` does not read the database, so the
-mapping takes plain `*View` structs that `api` fills from the `db` models.
+`arr-compat::radarr::map`. They cover the compat resources and the import
+resources: `MovieResource`, `MovieFileResource`, `QualityProfileResource`,
+`RootFolderResource`, `TagResource`, `QueueResource` with paging,
+`CommandResource`, `SystemResource`, `CollectionResource`, `CustomFormatResource`,
+`IndexerResource`, `DownloadClientResource` and `QualityDefinitionResource`.
+The contract test validates every one of them against the pinned schema.
+`arr-compat` does not read the database, so the mapping takes plain `*View`
+structs that `api` fills from the `db` models.
 
 Rules the contract test (`crates/arr-compat/tests/schema.rs`) checks:
 

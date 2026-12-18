@@ -210,8 +210,10 @@ Encryption of integration secrets:
 - The `crates/db` repositories refuse to write a secret that is not in
   `v1:...` ciphertext form, and the secret-bearing entities redact those
   fields in `Debug` output, so a plain-text secret cannot be stored or
-  logged by accident. An indexer imported without a key stores an empty
-  value until the user enters one.
+  logged by accident. An indexer imported from Radarr or Sonarr without a
+  key stores an empty value and, like an imported qBittorrent client with no
+  password, arrives disabled. The user enters the key or password and enables
+  the entry before use. Import never tests the masked source credential.
 - A value that cannot be decrypted (wrong or lost `UNSEENARR_SECRET`) is
   reported as "secret must be re-entered"; the app still starts.
 - A backup needs both the database and the secret. A stolen database file

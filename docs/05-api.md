@@ -217,6 +217,36 @@ deleted (that default is set null, see [04-database.md](04-database.md)) adds
 nothing and fails the refresh with an error naming the collection until
 the defaults are set again; the other collections still refresh.
 
+## Import sources
+
+Import source routes need `import:run`. `GET /api/v1/import-sources` lists the
+saved sources in `position` order. Each item carries `id`, `kind` (`radarr`,
+`prowlarr` or `sonarr`), `name`, `url`, `targetQualityProfileId`,
+`remotePath`, `localPath`, `position`, `resources`,
+`importQualityDefinitions`, `lastImportAt` and `createdAt`. `apiKey` is
+encrypted, write-only and never returned.
+
+`POST /api/v1/import-sources` accepts `kind`, `name`, `url`, `apiKey` and the
+optional per-source fields. `resources` is the list of resource groups to
+import; an empty list or absent field imports every group of that kind.
+`targetQualityProfileId` must name a quality profile of the source's media kind
+(Radarr movie, Sonarr show) and is rejected for Prowlarr. `remotePath` and
+`localPath` are both set or both null. A duplicate URL answers 409.
+
+`POST /api/v1/import-sources/test` takes `kind`, `url` and `apiKey`, stores
+nothing and answers the source's `appName`, `instanceName` and `version`.
+`PATCH /api/v1/import-sources/order` takes `ids` with every source id once and
+stores the order. The first source provides the primary profile, root folder,
+folder name and monitored state when titles merge.
+`POST /api/v1/import-sources/{id}/preview` counts a run without writing; it
+writes no library row, no `import_map` row, no `lastImportAt` and no audit row,
+and makes no TMDB call. `POST /api/v1/import-sources/{id}/run` applies the
+import and answers the same report; a second run of the same source while one
+is in flight answers `409 import_running`. Both answer `502
+import_source_failed` when the source fails, and a failed run keeps the writes
+already made. `DELETE /api/v1/import-sources/{id}` removes the source and its
+`import_map` rows; imported library rows stay.
+
 ## Bulk editing
 
 `POST /movies/bulk-edit` and `POST /shows/bulk-edit` (`library:edit`, #354)
