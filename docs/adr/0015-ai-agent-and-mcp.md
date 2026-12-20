@@ -1,0 +1,137 @@
+# 0015 AI agent and MCP server
+
+Status: accepted (2026-12-20). Design issue #518. Implementation: #519 to #529
+(listed under Consequences). No AI or MCP code exists until they land.
+
+## Context
+
+Owners want to ask the app things in plain language ("why did Dune not
+import?") and to have it react when something happens (a release was grabbed,
+an import failed). Other AI clients should reach the same abilities through the
+Model Context Protocol (MCP) instead of scraping the web UI.
+
+Both features run the same operations the REST API already offers, with the
+same permissions, library scoping and audit rows. The risk is that a model, or
+text a model reads, makes a call the user could not make. Release names, file
+names and provider text are written by strangers.
+
+## Decision
+
+### One tool catalog, one execution path
+
+- A new crate `crates/tools` holds the catalog: tool name, description, input
+  types (schemars), the permission each tool needs and a risk class (`read`,
+  `mutate`, `destructive`). It depends on `core` only, so it follows the crate
+  rule in [02-architecture.md](../02-architecture.md). It contains no HTTP code.
+- The executor lives in `api`. It calls the existing `/api/v1` router in
+  process with the caller's `Caller` attached. Validation, library scoping and
+  audit rows therefore stay on the one path the REST API uses. The tool
+  handlers do not copy handler logic into service functions.
+- A request from the network cannot supply a `Caller` extension: request
+  extensions are set by the server only, and the extractor in `access.rs`
+  builds the `Caller` from the session or the API key.
+- A contract test ties every tool to its backing route and checks that the
+  tool's permission equals the route's permission.
+- A caller sees only the tools its permissions allow. A tool it lacks is not
+  listed, and a call to it is refused on the server.
+- Not exposed through either feature: users, roles, API keys, settings
+  writes, backups, download client or indexer secrets.
+
+### AI agent
+
+- A new crate `crates/ai` holds the provider trait, the chat loop and the rule
+  filter code. It depends on `core` and `tools`. `db` holds the tables and
+  `api` holds the routes, as for other features.
+- Providers in V1: OpenAI-compatible endpoints (OpenAI, OpenRouter, llama.cpp,
+  LM Studio, vLLM) and Ollama. The clients are thin `reqwest` code, like the
+  existing indexer and download clients. No agent framework: the loop must call
+  our approval and audit code between steps. A native Anthropic provider can
+  come later behind the same trait.
+- Provider URLs pass the existing outbound request check. API keys are
+  encrypted with the same scheme as other integration secrets (ADR 0011), are
+  write-only in the API and never appear in logs, audit rows or transcripts.
+- New permissions `ai:chat` (use the assistant) and `ai:manage` (providers,
+  rules, pending approvals of other users). Both follow the usual rules: Owner
+  gets them, custom roles only through an explicit grant.
+- **Approval by default.** Every `mutate` and `destructive` tool call is stored
+  with its exact arguments and waits for a person to approve it. A pending call
+  expires after 24 hours. Approval checks the approver's live permissions
+  again. A rule may auto-approve named `mutate` tools; `destructive` tools
+  never auto-approve.
+- **Rules.** A rule is a trigger (event kind plus declarative field filters, no
+  expressions), a prompt template, a provider and the tools it may use. Rules
+  run as the user who created them and stop when that user is disabled or
+  loses a permission. Limits per rule: debounce, cooldown, runs per hour, daily
+  tokens. A run is stored, so a restart does not lose it.
+- **Events.** A new `events` table records domain events: `movie.added`,
+  `movie.requested` (from the request flow of ADR 0013), `release.grabbed`,
+  `download.completed`, `download.failed`, `import.completed`, `import.failed`,
+  `search.empty`. Code that now calls notifications directly calls
+  `events::emit`, which stores the event, queues notifications and wakes
+  matching rules. The SSE bus stays UI-only.
+- **Loop prevention.** An event caused by an agent action carries an `agent:`
+  actor. Such events never trigger rules. A turn runs at most 8 tool
+  iterations, and an identical repeated call is refused.
+- **Untrusted text.** Tool results are passed to the model as quoted data with
+  a source label, truncated, with secrets removed. Model output never reaches
+  SQL, paths or a shell; tool arguments are parsed into typed structs. The
+  server decides permissions, never the model.
+- **Chat.** Threads belong to one user. A turn runs in a worker, not in the
+  request. `GET /ai/threads/{id}/stream?after={seq}` replays stored parts
+  after `seq` and then follows live, so a dropped connection loses nothing.
+  Chats are kept for 90 days by default (setting).
+- Audit rows `ai.provider_*`, `ai.rule_*`, `ai.tool_called`,
+  `ai.tool_approved`, `ai.tool_denied`, `ai.rule_run` and `ai.budget_exceeded`.
+  Rows hold ids and tool names, not prompt text.
+
+### MCP server
+
+- The SDK is `rmcp`, pinned to an exact version (3.16.0 when written; MSRV
+  1.88, the workspace pins 1.100.1). It implements the 2026-07-28 revision and
+  stays compatible with 2025-11-25. We wrap it behind our own handler so the
+  SDK stays replaceable.
+- One endpoint, `POST /mcp`, Streamable HTTP, on the existing port. Setting
+  `mcp.enabled`, on by default; every call still needs a key.
+- **Bearer API key only.** `Authorization: Bearer <key>`. Cookies and
+  `?apikey=` are refused on `/mcp`. The key resolves to a `Caller` through the
+  existing key code, so it never holds more than its owner and its own subset.
+  Origin and Host are checked.
+- Tools come from the same catalog, hand-curated, not generated from the
+  OpenAPI document. Read tools first, then write tools, then destructive ones.
+- **Destructive tools** ask the client to confirm through elicitation. The
+  confirmation is sealed to the key and the exact arguments with an HMAC and a
+  2 minute expiry. A client without elicitation does not see destructive tools.
+  A confirm flag set by the model is never accepted.
+- Resources (`unseenarr://movie/{id}` and similar, permission-filtered) and a
+  few prompts (`request_movie`, `triage_queue`, `why_not_downloaded`).
+- Audit rows `mcp.tool_called` and `mcp.tool_denied` with the key id.
+- Not in V1: OAuth 2.1, a stdio bridge, server subscriptions, the tasks
+  extension. A bearer key is enough for the Owner and the household; OAuth is
+  needed only for hosted connectors and gets its own design when wanted.
+
+## Out of scope
+
+Nothing here starts work on a Seerr replacement, a media server or a GPUI app.
+The non-goals in [01-product.md](../01-product.md), including media playback
+and transcoding, do not change.
+
+## Consequences
+
+- The permission catalog grows by `ai:chat` and `ai:manage` with #521. The
+  Owner gets both; no existing role changes.
+- Cloud providers receive library titles, ids and states the user's tools
+  return. The provider settings page says so. Paths and error text from the
+  host are removed from tool results by default.
+- A key holder can reach MCP at once, with only what the key may do.
+- Implementation, in this order, each a separate issue:
+  #519 tool catalog crate and executor with three read tools,
+  #520 `/mcp` with bearer keys,
+  #521 AI providers, permissions, migration,
+  #522 chat threads, streaming and page,
+  #523 AI tool loop with read tools,
+  #524 approval flow for mutating calls,
+  #527 MCP read tools, resources and prompts,
+  #528 MCP write and destructive tools,
+  #525 persisted events,
+  #526 AI rules,
+  #529 budgets, injection tests and docs.
