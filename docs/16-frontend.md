@@ -59,11 +59,13 @@ src/routes/
                             season flags), show detail with season accordions
     add/                    search TMDB and add; the add dialog remembers the
                             last root folder and profile in localStorage
+    assistant/              AI chat threads with streaming replies, owned by
+                            the signed-in user (ADR 0015)
     activity/               queue
     settings/               general, root folders, profiles, quality sizes,
                             custom formats, TRaSH guides, indexers, clients,
                             notifications, language profiles, subtitles, tags,
-                            import lists (design, ADR 0014)
+                            AI providers, import lists (design, ADR 0014)
     users/  roles/  api-keys/
     import/                 adopt folder, import from Radarr or Sonarr
     system/                 status, tasks, logs, audit log

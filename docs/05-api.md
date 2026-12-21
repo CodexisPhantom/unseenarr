@@ -40,6 +40,7 @@ This document explains the conventions. The compat APIs are in
 | Requests | `/requests`, `/requests/options`, `/requests/lookup`, `/me/requests` | M11 (ADR 0013) |
 | Import lists | `/import-lists`, `/import-lists/{id}/test`, `/import-lists/{id}/sync` | Post-V1 design (ADR 0014) |
 | AI providers | `/ai/providers`, `/ai/providers/{id}`, `/ai/providers/{id}/test` | #521 |
+| AI chat | `/ai/threads`, `/ai/threads/{id}`, `/ai/threads/{id}/messages`, `/ai/threads/{id}/stream` | #522 |
 
 ## Conventions
 
@@ -390,6 +391,37 @@ and the configured model must be listed. It answers `{ ok, message }` on
 success, 409 when the stored key cannot be read, and 502 with a stable
 `ai_provider_*` code when the endpoint refuses the key, lacks the model or does
 not answer. The message never contains the raw response body.
+
+## AI chat (#522)
+
+Routes need `ai:chat`; every thread is visible only to the user who created
+it, and another user's thread answers 404 like a missing one. `GET
+/api/v1/ai/threads` lists the caller's threads, most recently updated first.
+`POST /api/v1/ai/threads` accepts an optional `title` (default `New chat`,
+first prompt sets it when left default) and optional `providerId` (default
+uses the first enabled provider). `GET /api/v1/ai/threads/{id}` answers the
+summary, `lastSeq` and the assembled `messages` (`role`, `content`, `state`
+`complete`/`streaming`/`error`, optional `error`, `createdAt`). `PATCH
+/api/v1/ai/threads/{id}` renames, `DELETE` removes the thread with its parts.
+
+`POST /api/v1/ai/threads/{id}/messages` takes `content` (trimmed, 1 to 16,000
+characters) and answers 202 with the stored user part while a background
+worker streams the reply. A thread allows one turn at a time (409
+`turn_in_progress`). Missing or disabled providers answer 409
+`ai_provider_unavailable`, and an unreadable stored key answers 409
+`ai_provider_api_key_unreadable`. Provider failures become an `error` part
+with a short message; no raw provider body or key is stored. The worker calls
+the OpenAI-compatible `POST /chat/completions` or Ollama `POST /api/chat`
+with `stream: true` and stores each text delta as an `ai_messages` row.
+
+`GET /api/v1/ai/threads/{id}/stream?after=seq` is `text/event-stream`. It
+replays stored parts with `seq` greater than `after` (default 0), then
+follows live; every frame has `id: <seq>`, `event: part` and data
+`{ seq, role, kind, content, createdAt }`. Kinds are `message` (user), `delta`
+(assistant text), `done` (turn complete) and `error` (turn failed). The stream
+keeps alive with comments and ends on server shutdown or thread deletion. A
+dropped connection resumes without loss by passing the last seen `seq` as
+`after`.
 
 ## SSE
 

@@ -280,6 +280,7 @@ reachable during sign-in and enrolment ([11-security.md](11-security.md)).
 | `GET /tasks`, `POST /tasks/{name}/run` | `system:tasks` |
 | `GET /metrics` | `system:metrics` |
 | `GET /ai/providers`, `GET /ai/providers/{id}`, `POST /ai/providers`, `PATCH /ai/providers/{id}`, `DELETE /ai/providers/{id}`, `POST /ai/providers/{id}/test` | `ai:manage` |
+| `GET /ai/threads`, `GET /ai/threads/{id}`, `POST /ai/threads`, `PATCH /ai/threads/{id}`, `DELETE /ai/threads/{id}`, `POST /ai/threads/{id}/messages`, `GET /ai/threads/{id}/stream` | `ai:chat`; only the user who owns the thread sees or changes it (404 for another user) |
 | `GET /logs`, `GET /logs/files/{name}` | `system:logs` |
 | `GET/POST /backups`, `GET/DELETE /backups/{id}`, `POST /backups/{id}/restore` | `system:backup` |
 | `GET /settings/notifications`, `GET /settings/notifications/delivery` | `settings:read` |
