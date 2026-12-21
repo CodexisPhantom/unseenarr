@@ -9,8 +9,8 @@ use serde::Deserialize;
 use unseenarr_core::http::OutboundClient;
 
 use crate::{
-    ChatMessage, Provider, ProviderError, ProviderTest, answer, invalid_answer, missing_reply,
-    read_answer, request, wire_messages,
+    ChatMessage, DeltaSender, Provider, ProviderError, ProviderTest, answer, invalid_answer,
+    missing_reply, read_answer, request, request_failed, take_lines, wire_messages,
 };
 
 pub struct OllamaClient {
@@ -69,6 +69,38 @@ impl OllamaClient {
     }
 }
 
+fn ollama_line(
+    line: &str,
+    deltas: &DeltaSender,
+    saw_content: &mut bool,
+    saw_done: &mut bool,
+) -> Result<bool, ProviderError> {
+    let line = line.trim();
+    if line.is_empty() {
+        return Ok(false);
+    }
+    let value: serde_json::Value = serde_json::from_str(line).map_err(|_| invalid_answer())?;
+    if value.get("error").is_some() {
+        return Err(ProviderError::Unavailable(
+            "the provider returned an error".to_owned(),
+        ));
+    }
+    if let Some(content) = value
+        .pointer("/message/content")
+        .and_then(serde_json::Value::as_str)
+    {
+        *saw_content = true;
+        if !content.is_empty() {
+            let _ = deltas.send(content.to_owned());
+        }
+    }
+    if value.get("done").and_then(serde_json::Value::as_bool) == Some(true) {
+        *saw_done = true;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 #[async_trait]
 impl Provider for OllamaClient {
     async fn chat(&self, messages: &[ChatMessage]) -> Result<String, ProviderError> {
@@ -93,6 +125,63 @@ impl Provider for OllamaClient {
             .message
             .and_then(|message| message.content)
             .ok_or_else(missing_reply)
+    }
+
+    async fn chat_stream(
+        &self,
+        messages: &[ChatMessage],
+        deltas: DeltaSender,
+    ) -> Result<(), ProviderError> {
+        let body = serde_json::json!({
+            "model": self.model,
+            "messages": wire_messages(messages),
+            "stream": true,
+        });
+        let request = request(
+            &self.http,
+            &self.base_url,
+            self.api_key.as_deref(),
+            reqwest::Method::POST,
+            "/api/chat",
+        )?
+        .header(CONTENT_TYPE, "application/json")
+        .body(body.to_string());
+        let mut response = answer(request).await?;
+        let mut buffer = Vec::new();
+        let mut total = 0usize;
+        let mut saw_content = false;
+        let mut saw_done = false;
+        loop {
+            let Some(chunk) = response.chunk().await.map_err(request_failed)? else {
+                break;
+            };
+            total += chunk.len();
+            if total > unseenarr_core::http::MAX_RESPONSE_BYTES {
+                return Err(ProviderError::Unavailable(
+                    "the answer was too large".to_owned(),
+                ));
+            }
+            buffer.extend_from_slice(&chunk);
+            for line in take_lines(&mut buffer) {
+                if ollama_line(&line, &deltas, &mut saw_content, &mut saw_done)? {
+                    break;
+                }
+            }
+            if saw_done {
+                break;
+            }
+        }
+        if !saw_done && !buffer.is_empty() {
+            let tail = String::from_utf8_lossy(&buffer).into_owned();
+            let tail = tail.trim();
+            if !tail.is_empty() {
+                let _ = ollama_line(tail, &deltas, &mut saw_content, &mut saw_done)?;
+            }
+        }
+        if !saw_content {
+            return Err(missing_reply());
+        }
+        Ok(())
     }
 
     async fn test(&self) -> Result<ProviderTest, ProviderError> {
@@ -213,6 +302,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reply, "hi");
+    }
+
+    #[tokio::test]
+    async fn chat_stream_reads_ndjson_deltas_until_done() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .and(body_json(json!({
+                "model": "llama3.2",
+                "messages": [{ "role": "user", "content": "hello" }],
+                "stream": true
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "{\"message\":{\"content\":\"Hel\"},\"done\":false}\n                 {\"message\":{\"content\":\"lo\"},\"done\":false}\n                 {\"message\":{\"content\":\"\"},\"done\":true}\n",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (sender, mut deltas) = tokio::sync::mpsc::unbounded_channel();
+        client(&server, None, "llama3.2")
+            .chat_stream(&[ChatMessage::user("hello")], sender)
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        while let Ok(delta) = deltas.try_recv() {
+            reply.push_str(&delta);
+        }
+        assert_eq!(reply, "Hello");
     }
 
     #[tokio::test]

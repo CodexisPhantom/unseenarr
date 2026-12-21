@@ -6,6 +6,7 @@ use std::fmt;
 use async_trait::async_trait;
 use reqwest::header::{ACCEPT, AUTHORIZATION};
 use serde_json::Value;
+use tokio::sync::mpsc::UnboundedSender;
 use unseenarr_core::http::{MAX_RESPONSE_BYTES, OutboundClient, UrlError};
 
 mod ollama;
@@ -109,11 +110,29 @@ impl From<UrlError> for ProviderError {
     }
 }
 
+/// Where a provider sends the assistant's reply deltas while streaming.
+pub type DeltaSender = UnboundedSender<String>;
+
 /// A chat provider behind one trait.
 #[async_trait]
 pub trait Provider: Send + Sync {
     /// Sends the conversation and returns the assistant's reply.
     async fn chat(&self, messages: &[ChatMessage]) -> Result<String, ProviderError>;
+    /// Sends the conversation and streams the assistant's reply as text deltas.
+    ///
+    /// The default implementation wraps a non-streaming reply in one delta so
+    /// providers that do not stream keep working behind the trait.
+    async fn chat_stream(
+        &self,
+        messages: &[ChatMessage],
+        deltas: DeltaSender,
+    ) -> Result<(), ProviderError> {
+        let reply = self.chat(messages).await?;
+        if !reply.is_empty() {
+            let _ = deltas.send(reply);
+        }
+        Ok(())
+    }
     /// Checks the endpoint, key and configured model.
     async fn test(&self) -> Result<ProviderTest, ProviderError>;
 }
@@ -203,6 +222,20 @@ pub(crate) fn status_failed(status: reqwest::StatusCode) -> ProviderError {
         reqwest::StatusCode::TOO_MANY_REQUESTS => ProviderError::RateLimited,
         other => ProviderError::Unavailable(format!("answered HTTP {}", other.as_u16())),
     }
+}
+
+/// Drains complete lines from `buffer`, keeping any unfinished tail.
+pub(crate) fn take_lines(buffer: &mut Vec<u8>) -> Vec<String> {
+    let mut lines = Vec::new();
+    while let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
+        let mut line: Vec<u8> = buffer.drain(..=position).collect();
+        line.pop();
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        lines.push(String::from_utf8_lossy(&line).into_owned());
+    }
+    lines
 }
 
 pub(crate) fn invalid_answer() -> ProviderError {
