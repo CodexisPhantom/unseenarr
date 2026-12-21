@@ -829,7 +829,7 @@ async fn fail(
                     "message": message,
                 }),
                 crate::events::SYSTEM_ACTOR,
-                Some(&format!("download:{download_id}")),
+                None,
             )
             .await;
         }

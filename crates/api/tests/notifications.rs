@@ -610,12 +610,16 @@ async fn a_grab_an_import_and_a_failure_each_notify_the_target_once() {
     );
     for event in &events {
         assert_eq!(event.payload["movieId"], json!(movie_id));
-        assert!(
-            event
-                .dedupe_key
-                .as_deref()
-                .is_some_and(|key| key.starts_with("download:"))
-        );
+        if event.kind == "import.failed" {
+            assert_eq!(event.dedupe_key, None);
+        } else {
+            assert!(
+                event
+                    .dedupe_key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("download:"))
+            );
+        }
     }
     for kind in ["import.completed", "import.failed"] {
         let event = events.iter().find(|event| event.kind == kind).unwrap();
@@ -626,6 +630,43 @@ async fn a_grab_an_import_and_a_failure_each_notify_the_target_once() {
         .find(|event| event.kind == "release.grabbed")
         .unwrap();
     assert_ne!(grabbed.actor, "system");
+}
+
+#[tokio::test]
+async fn emit_dedupes_the_event_and_does_not_queue_the_notification_twice() {
+    let hook = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&hook)
+        .await;
+    let app = App::new().await;
+    app.add_target(&format!("{}/hook", hook.uri())).await;
+
+    for _ in 0..2 {
+        api::events::emit(
+            &app.state,
+            "release.grabbed",
+            json!({ "movieId": 1, "releaseTitle": "The.Matrix.1999.1080p.BluRay" }),
+            "user-1",
+            Some("download:42"),
+        )
+        .await;
+    }
+
+    let events = db::events::list(&app.state.db).await.unwrap();
+    assert_eq!(events.len(), 1);
+    let rows = notification_deliveries::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(api::notifications::deliver_pending(&app.state).await, 1);
+    let requests = hook.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let body: Value = requests[0].body_json().unwrap();
+    assert_eq!(body["event"], "grabbed");
 }
 
 #[tokio::test]
