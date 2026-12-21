@@ -175,7 +175,10 @@ ApiRouter::new().require(Permission::LibraryRead, routes!(list_movies))
 - Missing permission returns `403` (`code: "forbidden"`, with
   `requiredPermission` and `detail` naming the required permission).
 - A route coverage test calls `api::routes().verify()` and fails when a route
-  has no access rule or disagrees with OpenAPI `x-permission`.
+  has no access rule or disagrees with OpenAPI `x-permission`. It covers the
+  `/api/v1` routes; the `/api/auth` mount is Better Auth RS's own router and is
+  not in OpenAPI. Each compatibility router checks its own entries with
+  `verify()`.
 
 ## Collections
 

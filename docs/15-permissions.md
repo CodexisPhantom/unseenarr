@@ -16,7 +16,8 @@ Status: reviewed (2026-11-16). Decisions: ADR 0006 (authentication), ADR 0007 (a
 
 ## Permission catalog
 
-Fixed in code as a Rust enum in `crates/core`. Format `resource:action`.
+Fixed in code as a Rust enum in `crates/core`. Format `resource:action`. A test
+in `crates/core` compares this table with the enum.
 
 | Permission | Meaning |
 |---|---|
@@ -146,8 +147,9 @@ Rules that come with them:
 ## Custom roles
 
 - A named set of permissions, stored in the database, managed in the UI.
-- A user can have several roles. Effective permissions are the union of all
-  roles and the user's direct grants.
+- A user can have several roles. `crates/db` loads their roles, direct grants
+  and library scopes; `crates/core` computes the effective permissions as the
+  union of all roles and the user's direct grants.
 - A user without a role or grant can log in and sees nothing.
 - Templates on the roles page only pre-fill the form:
 
@@ -205,7 +207,8 @@ A permission can be given to one user without creating a role, for example
 
 ## Enforcement
 
-- Server-side only. Each route declares exactly one permission or is public.
+- Server-side only. Each `/api/v1` route declares exactly one permission or is
+  public; compat routes declare one in their own router.
 - An Axum extractor resolves the caller (session or API key), loads roles and
   permissions for this request, and checks. Nothing is cached in the session.
 - 401 without valid credentials, 403 when the permission is missing.
@@ -227,11 +230,15 @@ A permission can be given to one user without creating a role, for example
 
 ## Route-to-permission table
 
-The generated OpenAPI document is authoritative. This table mirrors it.
+The generated OpenAPI document is authoritative. This table mirrors it. The
+`/api/auth` mount is the Better Auth RS router and is not in OpenAPI or this
+table. Sign-in and sign-out are public; the library enforces its own origin
+and session rules, and the two-factor and passkey challenge routes stay
+reachable during sign-in and enrolment ([11-security.md](11-security.md)).
 
 | Route | Permission |
 |---|---|
-| `GET /health`, `GET /setup` (status), `POST /setup`, `/api/auth/*` sign-in and sign-out | public |
+| `GET /health`, `GET /setup` (status), `POST /setup` | public |
 | `GET /me` | authenticated, no permission |
 | `PUT /me/password` | authenticated; session only, current password required |
 | `GET /me/api-keys`, `POST /me/api-keys`, `DELETE /me/api-keys/{id}` | session only, no permission |

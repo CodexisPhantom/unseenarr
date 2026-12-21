@@ -63,7 +63,8 @@ Rules:
 
 `core` holds the HTTP clients for TMDB, TVDB, Torznab, Newznab, qBittorrent,
 SABnzbd and OpenSubtitles. The AI provider clients live in `ai`. The arr
-import and compat clients live in `arr-compat`.
+import and compat clients live in `arr-compat`. There is no separate
+`integrations` crate.
 
 ## Request flow: add a movie until it is in the library
 
