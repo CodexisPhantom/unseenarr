@@ -57,6 +57,7 @@ mod shows;
 mod sonarr;
 mod subtitles;
 mod tasks;
+mod tools;
 mod trash_guides;
 mod tv_releases;
 mod tvdb;

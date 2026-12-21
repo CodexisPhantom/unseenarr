@@ -14,6 +14,7 @@ publish = false
 core = { path = "crates/core" }
 db = { path = "crates/db" }
 arr-compat = { path = "crates/arr-compat" }
+tools = { path = "crates/tools" }
 
 async-trait = "0.1"
 axum = "0.8"
@@ -33,6 +34,7 @@ reqwest = { version = "0.12", features = ["socks"] }
 rust-embed = { version = "8", features = ["mime-guess"] }
 sea-orm = { version = "2.0", features = ["sqlx-sqlite", "runtime-tokio-rustls", "macros"] }
 sea-orm-migration = { version = "2.0", default-features = false, features = ["sqlx-sqlite", "runtime-tokio-rustls"] }
+schemars = { version = "=1.2.1", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_path_to_error = "0.1"

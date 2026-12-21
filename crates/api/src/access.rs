@@ -75,6 +75,24 @@ pub struct Caller {
 }
 
 impl Caller {
+    /// Builds a caller from server-side identity and permissions. Requests
+    /// cannot supply a `Caller` extension; the extractor builds it from the
+    /// session or the API key.
+    #[must_use]
+    pub fn new(
+        user_id: impl Into<String>,
+        permissions: EffectivePermissions,
+        api_key: Option<i32>,
+        session_id: Option<String>,
+    ) -> Self {
+        Self {
+            user_id: user_id.into(),
+            permissions,
+            api_key,
+            session_id,
+        }
+    }
+
     #[must_use]
     pub fn user_id(&self) -> &str {
         &self.user_id
@@ -243,12 +261,12 @@ pub(crate) async fn caller_from_api_key(
             user.scope(permission)
                 .map(|scope| (permission.as_str(), scope.clone()))
         });
-    Ok(Caller {
-        user_id: owner.user_id.clone(),
-        permissions: EffectivePermissions::from_scoped(false, narrowed),
-        api_key: Some(owner.key_id),
-        session_id: None,
-    })
+    Ok(Caller::new(
+        owner.user_id.clone(),
+        EffectivePermissions::from_scoped(false, narrowed),
+        Some(owner.key_id),
+        None,
+    ))
 }
 
 /// A key that is present but not valid is refused: it never falls back to a
@@ -298,12 +316,12 @@ async fn from_session(parts: &mut Parts, state: &AppState) -> Result<Caller, Pro
         return Err(Problem::unauthorized());
     }
 
-    Ok(Caller {
-        user_id: user_id.to_owned(),
-        permissions: EffectivePermissions::from_scoped(grants.is_owner, grants.scoped_permissions),
-        api_key: None,
-        session_id: Some(session_id.to_owned()),
-    })
+    Ok(Caller::new(
+        user_id,
+        EffectivePermissions::from_scoped(grants.is_owner, grants.scoped_permissions),
+        None,
+        Some(session_id.to_owned()),
+    ))
 }
 
 /// Maps a zero-sized marker type to a [`Permission`] variant for [`Require`].
