@@ -69,6 +69,8 @@ macro_rules! for_each_permission {
             SystemMetrics => "system:metrics",
             RequestsCreate => "requests:create",
             RequestsApprove => "requests:approve",
+            AiChat => "ai:chat",
+            AiManage => "ai:manage",
         }
     };
 }
