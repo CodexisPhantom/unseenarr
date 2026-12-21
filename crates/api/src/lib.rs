@@ -64,6 +64,7 @@ pub mod subtitles;
 mod tags;
 mod tasks;
 mod tmdb;
+pub mod tools;
 mod trash_guides;
 mod tv_releases;
 mod tvdb;
