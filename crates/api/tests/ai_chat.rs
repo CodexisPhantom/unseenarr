@@ -99,6 +99,13 @@ impl SseStream {
             "the stream repeated or sent an extra part"
         );
     }
+
+    async fn expect_closed(&mut self) {
+        let next = timeout(EVENT_TIMEOUT, self.body.next())
+            .await
+            .expect("timed out waiting for the stream to close");
+        assert!(next.is_none(), "expected the stream to end");
+    }
 }
 
 struct App {
@@ -239,6 +246,14 @@ impl App {
         reply["id"].as_i64().unwrap()
     }
 
+    async fn add_thread_as(&self, cookie: &str, body: Value) -> i64 {
+        let (status, _, reply) = self
+            .send(Method::POST, THREADS, Some(cookie), Some(body))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+        reply["id"].as_i64().unwrap()
+    }
+
     async fn open_stream(&self, cookie: &str, id: i64, after: i64) -> (StatusCode, SseStream) {
         let request = Request::builder()
             .method(Method::GET)
@@ -246,6 +261,24 @@ impl App {
             .header(header::HOST, HOST)
             .header(header::ORIGIN, ORIGIN)
             .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap();
+        let response = self.router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        (status, SseStream::new(response.into_body()))
+    }
+
+    async fn open_stream_with_key(
+        &self,
+        key: &str,
+        id: i64,
+        after: i64,
+    ) -> (StatusCode, SseStream) {
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(format!("{THREADS}/{id}/stream?after={after}"))
+            .header(header::HOST, HOST)
+            .header("X-Api-Key", key)
             .body(Body::empty())
             .unwrap();
         let response = self.router.clone().oneshot(request).await.unwrap();
@@ -349,6 +382,14 @@ async fn a_turn_streams_deltas_and_a_dropped_stream_resumes_from_after() {
     assert_eq!(first_delta.data["kind"], "delta");
     assert_eq!(first_delta.data["content"], "Hel");
 
+    // A turn is reported as in progress while its deltas stream.
+    let (status, detail) = app
+        .owner(Method::GET, &format!("{THREADS}/{id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["inProgress"], true);
+    assert_eq!(detail["messages"][1]["state"], "streaming");
+
     // Drop the connection after seq 2 and reconnect with `after=2`.
     drop(stream);
     let (status, mut resumed) = app.open_stream(&app.owner_cookie, id, 2).await;
@@ -380,6 +421,7 @@ async fn a_turn_streams_deltas_and_a_dropped_stream_resumes_from_after() {
     assert_eq!(detail["messages"][1]["role"], "assistant");
     assert_eq!(detail["messages"][1]["content"], "Hello");
     assert_eq!(detail["messages"][1]["state"], "complete");
+    assert_eq!(detail["inProgress"], false);
     server.abort();
 }
 
@@ -387,7 +429,6 @@ async fn a_turn_streams_deltas_and_a_dropped_stream_resumes_from_after() {
 async fn threads_are_owner_scoped_and_need_ai_chat() {
     let app = App::new().await;
     let id = app.add_thread(json!({ "title": "Private" })).await;
-    let (_, _other_cookie) = app.member("other@example.com", &["ai:chat"]).await;
     let (_, no_chat) = app.member("no-chat@example.com", &[]).await;
     let (_, other_cookie) = app.member("second@example.com", &["ai:chat"]).await;
 
@@ -525,6 +566,16 @@ async fn thread_crud_validates_and_renames() {
     assert_eq!(status, StatusCode::OK, "{renamed}");
     assert_eq!(renamed["title"], "Renamed");
 
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("{THREADS}/{id}"),
+            Some(json!({ "title": "   " })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "title");
+
     let (status, listed) = app.owner(Method::GET, THREADS, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(listed[0]["id"], id);
@@ -580,4 +631,254 @@ async fn a_provider_failure_is_stored_as_an_error_part() {
         "the provider is rate limiting requests"
     );
     server.abort();
+}
+
+#[tokio::test]
+async fn an_orphaned_turn_is_downgraded_and_reconciled() {
+    let app = App::new().await;
+    let id = app.add_thread(json!({})).await;
+    let thread_id = id as i32;
+    db::ai_chat::append_part(
+        &app.state.db,
+        thread_id,
+        db::ai_chat::ROLE_USER,
+        db::ai_chat::KIND_MESSAGE,
+        "hello",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    db::ai_chat::append_part(
+        &app.state.db,
+        thread_id,
+        db::ai_chat::ROLE_ASSISTANT,
+        db::ai_chat::KIND_DELTA,
+        "Hel",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let (status, detail) = app
+        .owner(Method::GET, &format!("{THREADS}/{id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["inProgress"], false);
+    assert_eq!(detail["messages"][1]["state"], "error");
+    assert_eq!(
+        detail["messages"][1]["error"],
+        db::ai_chat::INTERRUPTED_REPLY
+    );
+
+    assert_eq!(
+        db::ai_chat::close_orphaned_turns(&app.state.db)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db::ai_chat::close_orphaned_turns(&app.state.db)
+            .await
+            .unwrap(),
+        0
+    );
+    let (_, detail) = app
+        .owner(Method::GET, &format!("{THREADS}/{id}"), None)
+        .await;
+    assert_eq!(detail["lastSeq"], 3);
+    assert_eq!(detail["messages"][1]["state"], "error");
+}
+
+#[tokio::test]
+async fn a_new_message_closes_an_orphaned_turn_before_the_user_part() {
+    let app = App::new().await;
+    let chunks = vec![sse_chunk("ok"), "data: [DONE]\n\n".to_owned()];
+    let (url, server) = fake_provider(chunks, Duration::from_millis(1)).await;
+    app.add_provider(&url).await;
+    let id = app.add_thread(json!({})).await;
+    let thread_id = id as i32;
+    db::ai_chat::append_part(
+        &app.state.db,
+        thread_id,
+        db::ai_chat::ROLE_USER,
+        db::ai_chat::KIND_MESSAGE,
+        "first",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    db::ai_chat::append_part(
+        &app.state.db,
+        thread_id,
+        db::ai_chat::ROLE_ASSISTANT,
+        db::ai_chat::KIND_DELTA,
+        "partial",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (status, queued) = app
+        .owner(
+            Method::POST,
+            &format!("{THREADS}/{id}/messages"),
+            Some(json!({ "content": "second" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    assert_eq!(queued["seq"], 4);
+    let mut detail = json!(null);
+    for _ in 0..100 {
+        let (_, current) = app
+            .owner(Method::GET, &format!("{THREADS}/{id}"), None)
+            .await;
+        detail = current;
+        if detail["inProgress"] == false {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(detail["messages"][1]["state"], "error");
+    assert_eq!(
+        detail["messages"][1]["error"],
+        db::ai_chat::INTERRUPTED_REPLY
+    );
+    assert_eq!(detail["messages"][2]["content"], "second");
+    assert_eq!(detail["messages"][3]["content"], "ok");
+    assert_eq!(detail["messages"][3]["state"], "complete");
+    server.abort();
+}
+
+#[tokio::test]
+async fn shutdown_drains_turns_and_records_an_interrupted_error() {
+    let app = App::new().await;
+    let chunks = vec![
+        sse_chunk("Hel"),
+        sse_chunk("lo"),
+        "data: [DONE]\n\n".to_owned(),
+    ];
+    let (url, server) = fake_provider(chunks, Duration::from_secs(5)).await;
+    app.add_provider(&url).await;
+    let id = app.add_thread(json!({})).await;
+    let (_, mut stream) = app.open_stream(&app.owner_cookie, id, 0).await;
+    let (status, queued) = app
+        .owner(
+            Method::POST,
+            &format!("{THREADS}/{id}/messages"),
+            Some(json!({ "content": "hello" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    assert_eq!(stream.next_part().await.data["seq"], 1);
+    assert_eq!(stream.next_part().await.data["seq"], 2);
+
+    app.state.shutdown.cancel();
+    app.state.drain_ai_turns().await;
+
+    let (_, detail) = app
+        .owner(Method::GET, &format!("{THREADS}/{id}"), None)
+        .await;
+    assert_eq!(detail["inProgress"], false);
+    assert_eq!(detail["messages"][1]["state"], "error");
+    assert_eq!(
+        detail["messages"][1]["error"],
+        "The reply was interrupted by shutdown."
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn disabling_a_user_ends_an_open_chat_stream() {
+    let app = App::new().await;
+    let (user_id, cookie) = app.member("chat-disabled@example.com", &["ai:chat"]).await;
+    let id = app.add_thread_as(&cookie, json!({})).await;
+    let (status, mut stream) = app.open_stream(&cookie, id, 0).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("/api/v1/users/{user_id}"),
+            Some(json!({ "disabled": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    app.state.publish_movie_changed(1);
+    stream.expect_closed().await;
+}
+
+#[tokio::test]
+async fn removing_ai_chat_ends_an_open_chat_stream() {
+    let app = App::new().await;
+    let (user_id, cookie) = app.member("chat-revoked@example.com", &["ai:chat"]).await;
+    let id = app.add_thread_as(&cookie, json!({})).await;
+    let (status, mut stream) = app.open_stream(&cookie, id, 0).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("/api/v1/users/{user_id}"),
+            Some(json!({ "roleIds": [] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    stream.expect_closed().await;
+}
+
+#[tokio::test]
+async fn an_expired_session_ends_an_open_chat_stream() {
+    use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
+
+    let app = App::new().await;
+    let (user_id, cookie) = app.member("chat-expired@example.com", &["ai:chat"]).await;
+    let id = app.add_thread_as(&cookie, json!({})).await;
+    let (status, mut stream) = app.open_stream(&cookie, id, 0).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let session = db::auth_schema::session::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|session| session.user_id == user_id)
+        .expect("member session row");
+    db::auth_schema::session::ActiveModel {
+        id: Set(session.id),
+        expires_at: Set(chrono::Utc::now() - chrono::Duration::seconds(1)),
+        ..Default::default()
+    }
+    .update(&app.state.db)
+    .await
+    .unwrap();
+    app.state.publish_permissions_changed(&user_id);
+    stream.expect_closed().await;
+}
+
+#[tokio::test]
+async fn revoking_an_api_key_ends_an_open_chat_stream() {
+    let app = App::new().await;
+    let id = app.add_thread(json!({})).await;
+    let (status, _, created) = app
+        .send(
+            Method::POST,
+            "/api/v1/me/api-keys",
+            Some(&app.owner_cookie),
+            Some(json!({ "name": "Chat", "permissions": ["ai:chat"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let key = created["key"].as_str().unwrap().to_owned();
+    let key_id = created["apiKey"]["id"].as_i64().unwrap();
+    let (status, mut stream) = app.open_stream_with_key(&key, id, 0).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, reply) = app
+        .owner(
+            Method::DELETE,
+            &format!("/api/v1/me/api-keys/{key_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    stream.expect_closed().await;
 }

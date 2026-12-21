@@ -55,6 +55,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let db = db::connect(&data_dir).await?;
     tracing::info!(data_dir = %data_dir.display(), "database ready");
 
+    let orphaned = db::ai_chat::close_orphaned_turns(&db).await?;
+    if orphaned > 0 {
+        tracing::warn!(orphaned, "closed interrupted AI chat turns");
+    }
+
     // Files adopted before the parser existed have quality `Unknown`.
     let backfill = db::backfill::run(&db).await?;
     if backfill.updated > 0 {
@@ -95,7 +100,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!(%bind, "listening");
     let served = axum::serve(
         listener,
-        api::router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        api::router(state.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(wait_for_shutdown_signal(shutdown))
     .await;
@@ -105,6 +110,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // covers a serve error, where no signal cancelled the token.
     tracing::info!("draining background tasks");
     scheduler.shutdown().await;
+    state.drain_ai_turns().await;
     served?;
     tracing::info!("stopped");
     Ok(())

@@ -19392,6 +19392,7 @@
           "createdAt",
           "updatedAt",
           "lastSeq",
+          "inProgress",
           "messages"
         ],
         "properties": {
@@ -19401,6 +19402,10 @@
           "id": {
             "type": "integer",
             "format": "int32"
+          },
+          "inProgress": {
+            "type": "boolean",
+            "description": "Whether a turn is running for this thread right now."
           },
           "lastSeq": {
             "type": "integer",

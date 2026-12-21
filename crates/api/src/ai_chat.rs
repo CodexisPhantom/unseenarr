@@ -18,12 +18,17 @@ use db::entities::{ai_messages, ai_threads};
 use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc};
+use tokio::time::Instant;
+use tokio_util::task::TaskTracker;
+use unseenarr_core::permission::Permission;
 use utoipa::{IntoParams, ToSchema};
 
 use crate::AppState;
 use crate::access::{AiChat, Require};
 use crate::error::Problem;
+use crate::events::AppEvent;
 use crate::shutdown::ShutdownToken;
+use crate::stream_access::{CHECK_INTERVAL, LiveAccess};
 
 /// Longest accepted user message, in characters.
 const MAX_CONTENT_CHARS: usize = 16_000;
@@ -82,6 +87,7 @@ impl ChatBus {
 #[derive(Clone, Default)]
 pub struct TurnSet {
     active: Arc<Mutex<HashSet<i32>>>,
+    tasks: TaskTracker,
 }
 
 pub struct TurnGuard {
@@ -104,6 +110,29 @@ impl TurnSet {
             active: Arc::clone(&self.active),
             thread_id,
         })
+    }
+
+    /// Whether a turn is running for `thread_id` right now.
+    #[must_use]
+    pub fn is_active(&self, thread_id: i32) -> bool {
+        self.active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&thread_id)
+    }
+
+    /// Tracks a turn task so shutdown can wait for it to record its result.
+    pub fn spawn<F>(&self, future: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        self.tasks.spawn(future);
+    }
+
+    /// Waits for every tracked turn after shutdown has been requested.
+    pub async fn drain(&self) {
+        self.tasks.close();
+        self.tasks.wait().await;
     }
 }
 
@@ -199,6 +228,8 @@ pub struct ThreadDetail {
     updated_at: String,
     /// Highest stored part sequence, or 0 for a new thread.
     last_seq: i64,
+    /// Whether a turn is running for this thread right now.
+    in_progress: bool,
     messages: Vec<ThreadMessage>,
 }
 
@@ -253,6 +284,14 @@ fn checked_title(title: Option<&str>) -> Result<String, Problem> {
     if trimmed.is_empty() {
         return Ok(db::ai_chat::DEFAULT_TITLE.to_owned());
     }
+    checked_nonempty_title(trimmed)
+}
+
+fn checked_nonempty_title(title: &str) -> Result<String, Problem> {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return Err(Problem::validation("title", "must not be empty"));
+    }
     if trimmed.chars().count() > 120 {
         return Err(Problem::validation(
             "title",
@@ -292,14 +331,24 @@ fn auto_title(content: &str) -> String {
     title
 }
 
+fn mark_interrupted(message: &mut ThreadMessage) {
+    message.state = "error".to_owned();
+    message.error = Some(db::ai_chat::INTERRUPTED_REPLY.to_owned());
+}
+
 /// Assembles stored parts into the logical messages a history view shows.
-pub(crate) fn assemble_messages(parts: &[ai_messages::Model]) -> Vec<ThreadMessage> {
+pub(crate) fn assemble_messages(
+    parts: &[ai_messages::Model],
+    turn_active: bool,
+) -> Vec<ThreadMessage> {
     let mut messages: Vec<ThreadMessage> = Vec::new();
     let mut assistant: Option<usize> = None;
     for part in parts {
         match (part.role.as_str(), part.kind.as_str()) {
             (db::ai_chat::ROLE_USER, db::ai_chat::KIND_MESSAGE) => {
-                assistant = None;
+                if let Some(index) = assistant.take() {
+                    mark_interrupted(&mut messages[index]);
+                }
                 messages.push(ThreadMessage {
                     role: part.role.clone(),
                     content: part.content.clone(),
@@ -352,6 +401,11 @@ pub(crate) fn assemble_messages(parts: &[ai_messages::Model]) -> Vec<ThreadMessa
             }
             _ => {}
         }
+    }
+    if let Some(index) = assistant
+        && !turn_active
+    {
+        mark_interrupted(&mut messages[index]);
     }
     messages
 }
@@ -511,7 +565,8 @@ pub async fn get_thread(
         .await
         .map_err(failed)?;
     let last_seq = parts.iter().map(|part| part.seq).max().unwrap_or(0);
-    let messages = assemble_messages(&parts);
+    let in_progress = state.ai_turns.is_active(thread.id);
+    let messages = assemble_messages(&parts, in_progress);
     Ok(Json(ThreadDetail {
         id: thread.id,
         title: thread.title,
@@ -519,6 +574,7 @@ pub async fn get_thread(
         created_at: thread.created_at,
         updated_at: thread.updated_at,
         last_seq,
+        in_progress,
         messages,
     }))
 }
@@ -543,7 +599,7 @@ pub async fn update_thread(
     Path(id): Path<i32>,
     Json(body): Json<ThreadPatch>,
 ) -> Result<Json<ThreadSummary>, Problem> {
-    let title = checked_title(Some(&body.title))?;
+    let title = checked_nonempty_title(&body.title)?;
     let updated = db::ai_chat::update_title(&state.db, id, caller.user_id(), &title)
         .await
         .map_err(failed)?
@@ -610,6 +666,12 @@ pub async fn post_message(
             "A reply is already being generated for this thread",
         ));
     };
+    if db::ai_chat::close_orphaned_turn(&state.db, thread.id)
+        .await
+        .map_err(failed)?
+    {
+        state.ai_chat.notify(thread.id);
+    }
     let part = db::ai_chat::append_part(
         &state.db,
         thread.id,
@@ -664,12 +726,22 @@ pub async fn stream_thread(
     // Subscribe before reading so a part written between replay and waiting
     // cannot be missed.
     let receiver = state.ai_chat.subscribe();
+    let events = state.events.subscribe();
+    let access = LiveAccess::new(
+        state.db.clone(),
+        state.policy.clone(),
+        caller.user_id().to_owned(),
+        caller.api_key(),
+        caller.session_id().map(str::to_owned),
+    );
     let stream = thread_stream(
         state.db.clone(),
         state.shutdown.clone(),
         id,
         after,
         receiver,
+        events,
+        access,
     );
     let mut response = Sse::new(stream)
         .keep_alive(
@@ -690,6 +762,9 @@ struct StreamCursor {
     thread_id: i32,
     last_seq: i64,
     receiver: broadcast::Receiver<ChatSignal>,
+    events: broadcast::Receiver<AppEvent>,
+    access: LiveAccess,
+    next_check: Instant,
     pending: VecDeque<ai_messages::Model>,
 }
 
@@ -699,6 +774,8 @@ fn thread_stream(
     thread_id: i32,
     after: i64,
     receiver: broadcast::Receiver<ChatSignal>,
+    events: broadcast::Receiver<AppEvent>,
+    access: LiveAccess,
 ) -> impl Stream<Item = Result<Event, Infallible>> + use<> {
     let cursor = StreamCursor {
         db,
@@ -706,12 +783,23 @@ fn thread_stream(
         thread_id,
         last_seq: after,
         receiver,
+        events,
+        access,
+        next_check: Instant::now() + CHECK_INTERVAL,
         pending: VecDeque::new(),
     };
     stream::unfold(cursor, |mut cursor| async move {
         loop {
             if cursor.shutdown.is_cancelled() {
                 return None;
+            }
+            if Instant::now() >= cursor.next_check {
+                cursor.next_check = Instant::now() + CHECK_INTERVAL;
+                if cursor.access.revoked_now().await
+                    || !cursor.access.holds_live(Permission::AiChat).await
+                {
+                    return None;
+                }
             }
             if let Some(part) = cursor.pending.pop_front() {
                 match Event::default()
@@ -748,26 +836,69 @@ fn thread_stream(
                     continue;
                 }
             }
-            let signal = tokio::select! {
-                () = cursor.shutdown.cancelled() => return None,
-                signal = cursor.receiver.recv() => signal,
-            };
-            match signal {
-                Ok(signal) if signal.thread_id == cursor.thread_id => {
-                    if signal.closed {
-                        return None;
+            let signal = loop {
+                tokio::select! {
+                    () = cursor.shutdown.cancelled() => return None,
+                    () = tokio::time::sleep_until(cursor.next_check) => {
+                        cursor.next_check = Instant::now() + CHECK_INTERVAL;
+                        if cursor.access.revoked_now().await
+                            || !cursor.access.holds_live(Permission::AiChat).await
+                        {
+                            return None;
+                        }
+                        continue;
                     }
+                    event = cursor.events.recv() => {
+                        match event {
+                            Ok(event) => {
+                                if cursor.access.revoked().await {
+                                    return None;
+                                }
+                                if let Some(target_key) = event.target_api_key
+                                    && Some(target_key) == cursor.access.api_key()
+                                {
+                                    return None;
+                                }
+                                if event.kind == "permissions.changed"
+                                    && event.target_user.as_deref()
+                                        == Some(cursor.access.user_id())
+                                    && (cursor.access.revoked_now().await
+                                        || !cursor.access.holds_live(Permission::AiChat).await)
+                                {
+                                    return None;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                if cursor.access.revoked_now().await
+                                    || !cursor.access.holds_live(Permission::AiChat).await
+                                {
+                                    return None;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Closed) => return None,
+                        }
+                        continue;
+                    }
+                    received = cursor.receiver.recv() => match received {
+                        Ok(signal) if signal.thread_id == cursor.thread_id => break Some(signal),
+                        Ok(_) => continue,
+                        Err(broadcast::error::RecvError::Lagged(_)) => break None,
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    },
                 }
-                Ok(_) => {}
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => return None,
+            };
+            if let Some(signal) = signal
+                && signal.closed
+            {
+                return None;
             }
         }
     })
 }
 
 fn spawn_turn(state: AppState, thread_id: i32, provider: Box<dyn Provider>, guard: TurnGuard) {
-    tokio::spawn(async move {
+    let turns = state.ai_turns.clone();
+    turns.spawn(async move {
         let _guard = guard;
         run_turn(&state, thread_id, provider).await;
     });
@@ -778,9 +909,23 @@ async fn run_turn(state: &AppState, thread_id: i32, provider: Box<dyn Provider>)
         Ok(parts) => parts,
         Err(error) => {
             tracing::error!(%error, thread = thread_id, "failed to load chat history");
+            if let Ok(Some(_)) = db::ai_chat::append_part(
+                &state.db,
+                thread_id,
+                db::ai_chat::ROLE_ASSISTANT,
+                db::ai_chat::KIND_ERROR,
+                "The chat history could not be loaded.",
+            )
+            .await
+            {
+                state.ai_chat.notify(thread_id);
+            }
             return;
         }
     };
+    if parts.is_empty() {
+        return;
+    }
     let messages = conversation(&parts);
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let call = tokio::spawn(async move { provider.chat_stream(&messages, sender).await });
@@ -883,7 +1028,7 @@ mod tests {
             part(3, "assistant", "delta", "lo"),
             part(4, "assistant", "done", ""),
         ];
-        let messages = assemble_messages(&parts);
+        let messages = assemble_messages(&parts, false);
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].content, "hello");
         assert_eq!(messages[1].content, "Hello");
@@ -907,7 +1052,7 @@ mod tests {
                 "the provider is rate limiting requests",
             ),
         ];
-        let messages = assemble_messages(&parts);
+        let messages = assemble_messages(&parts, false);
         assert_eq!(messages[1].content, "Hel");
         assert_eq!(messages[1].state, "error");
         assert_eq!(
@@ -917,11 +1062,47 @@ mod tests {
     }
 
     #[test]
+    fn an_unclosed_delta_is_an_error_only_when_no_turn_is_active() {
+        let parts = vec![
+            part(1, "user", "message", "hello"),
+            part(2, "assistant", "delta", "Hel"),
+        ];
+        let active = assemble_messages(&parts, true);
+        assert_eq!(active[1].state, "streaming");
+        let orphaned = assemble_messages(&parts, false);
+        assert_eq!(orphaned[1].state, "error");
+        assert_eq!(
+            orphaned[1].error.as_deref(),
+            Some(db::ai_chat::INTERRUPTED_REPLY)
+        );
+    }
+
+    #[test]
+    fn a_new_user_message_closes_an_open_assistant_run() {
+        let parts = vec![
+            part(1, "user", "message", "first"),
+            part(2, "assistant", "delta", "partial"),
+            part(3, "user", "message", "second"),
+        ];
+        let messages = assemble_messages(&parts, true);
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[1].state, "error");
+        assert_eq!(
+            messages[1].error.as_deref(),
+            Some(db::ai_chat::INTERRUPTED_REPLY)
+        );
+        assert_eq!(messages[2].state, "complete");
+    }
+
+    #[test]
     fn title_and_content_are_checked() {
         assert_eq!(checked_title(None).unwrap(), "New chat");
         assert_eq!(checked_title(Some("  ")).unwrap(), "New chat");
         assert_eq!(checked_title(Some("A chat")).unwrap(), "A chat");
         assert!(checked_title(Some(&"x".repeat(121))).is_err());
+        assert!(checked_nonempty_title("  ").is_err());
+        assert_eq!(checked_nonempty_title(" Renamed ").unwrap(), "Renamed");
+        assert!(checked_nonempty_title(&"x".repeat(121)).is_err());
         assert!(checked_content("  ").is_err());
         assert_eq!(checked_content(" hello ").unwrap(), "hello");
         assert_eq!(auto_title("First line\nsecond"), "First line");

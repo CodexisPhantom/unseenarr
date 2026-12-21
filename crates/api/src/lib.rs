@@ -62,6 +62,7 @@ pub mod sonarr;
 mod sonarr_dashboard;
 mod sonarr_episodes;
 mod sonarr_series;
+pub(crate) mod stream_access;
 pub mod subtitles;
 mod tags;
 mod tasks;
@@ -462,6 +463,12 @@ impl AppState {
     pub fn with_shutdown(mut self, token: shutdown::ShutdownToken) -> Self {
         self.shutdown = token;
         self
+    }
+
+    /// Waits for tracked AI chat turns to record their interrupted error part
+    /// after `shutdown` is cancelled.
+    pub async fn drain_ai_turns(&self) {
+        self.ai_turns.drain().await;
     }
 
     /// Sets the directory used for reading and downloading daily log files.

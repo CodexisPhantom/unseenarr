@@ -400,9 +400,11 @@ it, and another user's thread answers 404 like a missing one. `GET
 `POST /api/v1/ai/threads` accepts an optional `title` (default `New chat`,
 first prompt sets it when left default) and optional `providerId` (default
 uses the first enabled provider). `GET /api/v1/ai/threads/{id}` answers the
-summary, `lastSeq` and the assembled `messages` (`role`, `content`, `state`
-`complete`/`streaming`/`error`, optional `error`, `createdAt`). `PATCH
-/api/v1/ai/threads/{id}` renames, `DELETE` removes the thread with its parts.
+summary, `lastSeq`, `inProgress` (whether a turn is running) and the assembled
+`messages` (`role`, `content`, `state` `complete`/`streaming`/`error`, optional
+`error`, `createdAt`). `PATCH /api/v1/ai/threads/{id}` renames; a blank title
+answers 422, while a blank or absent title on create defaults to `New chat`.
+`DELETE` removes the thread with its parts.
 
 `POST /api/v1/ai/threads/{id}/messages` takes `content` (trimmed, 1 to 16,000
 characters) and answers 202 with the stored user part while a background
@@ -412,15 +414,22 @@ worker streams the reply. A thread allows one turn at a time (409
 `ai_provider_api_key_unreadable`. Provider failures become an `error` part
 with a short message; no raw provider body or key is stored. The worker calls
 the OpenAI-compatible `POST /chat/completions` or Ollama `POST /api/chat`
-with `stream: true` and stores each text delta as an `ai_messages` row.
+with `stream: true` and stores each text delta as an `ai_messages` row. A
+stream without its provider end marker (`[DONE]` or `finish_reason` for
+OpenAI-compatible, `done: true` for Ollama) is stored as an `error` part. A
+turn left open without a terminal part is closed with an `error` part on
+startup, before the next user message, or when the thread is read with no
+turn running.
 
 `GET /api/v1/ai/threads/{id}/stream?after=seq` is `text/event-stream`. It
 replays stored parts with `seq` greater than `after` (default 0), then
 follows live; every frame has `id: <seq>`, `event: part` and data
 `{ seq, role, kind, content, createdAt }`. Kinds are `message` (user), `delta`
 (assistant text), `done` (turn complete) and `error` (turn failed). The stream
-keeps alive with comments and ends on server shutdown or thread deletion. A
-dropped connection resumes without loss by passing the last seen `seq` as
+keeps alive with comments and ends on server shutdown or thread deletion. It
+also ends when the caller is disabled, the session or API key is revoked,
+`ai:chat` is removed, or a periodic check finds the identity or grant gone.
+A dropped connection resumes without loss by passing the last seen `seq` as
 `after`.
 
 ## SSE

@@ -23,6 +23,8 @@ pub const KIND_DELTA: &str = "delta";
 pub const KIND_DONE: &str = "done";
 /// The terminal part of a failed assistant turn; `content` is a safe message.
 pub const KIND_ERROR: &str = "error";
+/// The error text stored when a turn ended without a terminal part.
+pub const INTERRUPTED_REPLY: &str = "The reply was interrupted.";
 
 /// Every thread owned by `user_id`, most recently updated first.
 pub async fn list_threads(
@@ -111,6 +113,47 @@ pub async fn parts(
         .order_by_asc(ai_messages::Column::Seq)
         .all(db)
         .await
+}
+
+/// The latest stored part of a thread, if any.
+pub async fn last_part(
+    db: &DatabaseConnection,
+    thread_id: i32,
+) -> Result<Option<ai_messages::Model>, DbErr> {
+    ai_messages::Entity::find()
+        .filter(ai_messages::Column::ThreadId.eq(thread_id))
+        .order_by_desc(ai_messages::Column::Seq)
+        .one(db)
+        .await
+}
+
+/// Appends an `error` part when a thread's latest part is an assistant delta
+/// with no terminal `done` or `error` after it. Returns whether one was added.
+pub async fn close_orphaned_turn(db: &DatabaseConnection, thread_id: i32) -> Result<bool, DbErr> {
+    let Some(last) = last_part(db, thread_id).await? else {
+        return Ok(false);
+    };
+    if last.role != ROLE_ASSISTANT || last.kind != KIND_DELTA {
+        return Ok(false);
+    }
+    Ok(
+        append_part(db, thread_id, ROLE_ASSISTANT, KIND_ERROR, INTERRUPTED_REPLY)
+            .await?
+            .is_some(),
+    )
+}
+
+/// Closes every orphaned turn left by a previous process. Returns how many
+/// threads got an `error` part.
+pub async fn close_orphaned_turns(db: &DatabaseConnection) -> Result<usize, DbErr> {
+    let threads = ai_threads::Entity::find().all(db).await?;
+    let mut closed = 0;
+    for thread in threads {
+        if close_orphaned_turn(db, thread.id).await? {
+            closed += 1;
+        }
+    }
+    Ok(closed)
 }
 
 /// Stored parts after `after_seq`, oldest first, at most `limit` rows.
@@ -227,6 +270,50 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn orphaned_turns_get_one_error_part() {
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "u1").await;
+        let thread = create_thread(&db, "u1", DEFAULT_TITLE, None).await.unwrap();
+        append_part(&db, thread.id, ROLE_USER, KIND_MESSAGE, "hello")
+            .await
+            .unwrap()
+            .unwrap();
+        append_part(&db, thread.id, ROLE_ASSISTANT, KIND_DELTA, "Hel")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(close_orphaned_turn(&db, thread.id).await.unwrap());
+        let parts = parts(&db, thread.id).await.unwrap();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[2].kind, KIND_ERROR);
+        assert_eq!(parts[2].content, INTERRUPTED_REPLY);
+        // A second pass finds the error part as the latest one and adds nothing.
+        assert!(!close_orphaned_turn(&db, thread.id).await.unwrap());
+        assert_eq!(close_orphaned_turns(&db).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn closing_orphans_leaves_complete_turns_alone() {
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "u1").await;
+        let thread = create_thread(&db, "u1", DEFAULT_TITLE, None).await.unwrap();
+        append_part(&db, thread.id, ROLE_USER, KIND_MESSAGE, "hello")
+            .await
+            .unwrap()
+            .unwrap();
+        append_part(&db, thread.id, ROLE_ASSISTANT, KIND_DELTA, "Hi")
+            .await
+            .unwrap()
+            .unwrap();
+        append_part(&db, thread.id, ROLE_ASSISTANT, KIND_DONE, "")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(close_orphaned_turns(&db).await.unwrap(), 0);
+        assert_eq!(parts(&db, thread.id).await.unwrap().len(), 3);
     }
 
     #[tokio::test]

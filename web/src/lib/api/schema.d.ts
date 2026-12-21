@@ -5658,6 +5658,8 @@ export interface components {
             createdAt: string;
             /** Format: int32 */
             id: number;
+            /** @description Whether a turn is running for this thread right now. */
+            inProgress: boolean;
             /**
              * Format: int64
              * @description Highest stored part sequence, or 0 for a new thread.
