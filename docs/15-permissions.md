@@ -29,7 +29,7 @@ in `crates/core` compares this table with the enum.
 | `release:grab` | Send a chosen release to a download client |
 | `queue:read` | See downloads and their progress |
 | `queue:manage` | Remove, retry or blocklist downloads; match a failed import to another movie |
-| `import:run` | Adopt a library folder; run an import from Radarr/Sonarr/Prowlarr |
+| `import:run` | Adopt a library folder; run an import from Radarr/Sonarr/Prowlarr. An import adds new root folders only with `settings:manage` |
 | `subtitles:manage` | Create, edit and delete language profiles; set the language profile of a movie and the default profile; scan for, search, download and delete subtitles (M10) |
 | `indexers:read` | See indexers without secrets |
 | `indexers:manage` | Create, edit, delete and test indexers |

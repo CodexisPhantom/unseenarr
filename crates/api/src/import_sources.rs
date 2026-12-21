@@ -4,6 +4,7 @@
 //! counts match a run.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -32,12 +33,14 @@ use unseenarr_core::custom_format::{
     CustomFormat as CoreCustomFormat, MediaKind, Specification as CoreSpecification,
 };
 use unseenarr_core::metadata::{CollectionRef, MetadataProvider};
+use unseenarr_core::permission::Permission;
 use unseenarr_core::profile::{self, Item};
 use unseenarr_core::quality::SizeLimits;
+use unseenarr_core::root_folder;
 use utoipa::ToSchema;
 
 use crate::AppState;
-use crate::access::{ImportRun, Require};
+use crate::access::{Caller, ImportRun, Require};
 use crate::error::Problem;
 use crate::tmdb;
 
@@ -182,7 +185,47 @@ fn relative_to(folder: &str, path: &str) -> Option<String> {
     let folder = trim_separators(folder).replace('\\', "/");
     let path = path.replace('\\', "/");
     let rest = path.strip_prefix(&format!("{folder}/"))?;
-    (!rest.is_empty()).then(|| rest.to_owned())
+    stays_inside(rest).then(|| rest.to_owned())
+}
+
+/// Whether a path the source names stays below the folder it is joined to.
+/// The source is another server, so its paths are not trusted.
+fn stays_inside(relative: &str) -> bool {
+    crate::movies::movie_file_path(Path::new(""), relative).is_some()
+}
+
+/// Why `path` cannot become a new root folder, or `None` when it can. An
+/// import may run before the disk is mounted here, so a folder that does not
+/// exist yet is accepted, unlike on the root folder page.
+async fn root_refusal(
+    path: &str,
+    roots: &[(i32, String)],
+    may_add_roots: bool,
+) -> Result<Option<&'static str>, Problem> {
+    if !may_add_roots {
+        return Ok(Some("adding a root folder needs `settings:manage`"));
+    }
+    let new = PathBuf::from(path);
+    if !new.has_root() {
+        return Ok(Some("it is not an absolute path on this machine"));
+    }
+    if new.components().any(|part| part == Component::ParentDir) {
+        return Ok(Some("it contains `..`"));
+    }
+    if new.parent().is_none() {
+        return Ok(Some("it is the top of a filesystem"));
+    }
+    let roots: Vec<PathBuf> = roots.iter().map(|(_, root)| PathBuf::from(root)).collect();
+    // Links are resolved, as on the root folder page. A folder that is not
+    // there is compared as written.
+    let overlaps = tokio::task::spawn_blocking(move || {
+        let resolve = |path: PathBuf| std::fs::canonicalize(&path).unwrap_or(path);
+        let roots: Vec<PathBuf> = roots.into_iter().map(resolve).collect();
+        root_folder::overlap(&resolve(new), roots.iter().map(PathBuf::as_path)).is_some()
+    })
+    .await
+    .map_err(failed)?;
+    Ok(overlaps.then_some("it overlaps another root folder"))
 }
 
 fn availability_rank(value: &str) -> Option<u8> {
@@ -392,6 +435,7 @@ struct Run<'a> {
     state: &'a AppState,
     source: &'a Source,
     apply: bool,
+    may_add_roots: bool,
     report: Report,
     synthetic: i32,
     groups: Option<HashSet<String>>,
@@ -472,6 +516,13 @@ impl Run<'_> {
             {
                 self.report.root_folders.matched += 1;
                 self.remember(store::ROOT_FOLDER, folder.id, id).await?;
+                continue;
+            }
+            if let Some(why) = root_refusal(&path, &self.roots, self.may_add_roots).await? {
+                self.report.root_folders.skipped += 1;
+                self.report
+                    .notes
+                    .push(format!("Root folder {path} skipped: {why}."));
                 continue;
             }
             let id = if self.apply {
@@ -936,15 +987,20 @@ impl Run<'_> {
         let folder_name = non_empty(&movie.folder_name)
             .map(|name| last_segment(&name))
             .unwrap_or_else(|| last_segment(&movie.path));
-        if folder_name.is_empty() {
-            self.skip_movie(movie, "it has no folder name");
+        if !stays_inside(&folder_name) {
+            self.skip_movie(movie, "it has no usable folder name");
             return Ok(());
         }
         if !self.apply {
             self.report.movies.created += 1;
             return Ok(());
         }
-        let files: Vec<NewFile> = movie.movie_file.iter().map(new_file).collect();
+        let files: Vec<NewFile> = movie
+            .movie_file
+            .iter()
+            .map(new_file)
+            .filter(|file| !file.relative_path.is_empty())
+            .collect();
         let new = NewMovie {
             metadata: metadata(movie),
             root_folder_id: root_id,
@@ -1453,6 +1509,7 @@ struct SonarrRun<'a> {
     state: &'a AppState,
     source: &'a Source,
     apply: bool,
+    may_add_roots: bool,
     report: Report,
     synthetic: i32,
     groups: Option<HashSet<String>>,
@@ -1536,6 +1593,13 @@ impl SonarrRun<'_> {
             {
                 self.report.root_folders.matched += 1;
                 self.remember(store::ROOT_FOLDER, folder.id, id).await?;
+                continue;
+            }
+            if let Some(why) = root_refusal(&path, &self.roots, self.may_add_roots).await? {
+                self.report.root_folders.skipped += 1;
+                self.report
+                    .notes
+                    .push(format!("Root folder {path} skipped: {why}."));
                 continue;
             }
             let id = if self.apply {
@@ -1802,8 +1866,11 @@ impl SonarrRun<'_> {
         file: &EpisodeFileResource,
         folder: &str,
     ) -> shows::AdoptedEpisodeFile {
-        let relative_path = match non_empty(&file.relative_path) {
-            Some(relative) => relative.replace('\\', "/"),
+        let relative_path = match non_empty(&file.relative_path)
+            .map(|relative| relative.replace('\\', "/"))
+            .filter(|relative| stays_inside(relative))
+        {
+            Some(relative) => relative,
             None => {
                 let mapped = self.path(&file.path);
                 match relative_to(folder, &mapped) {
@@ -2052,8 +2119,8 @@ impl SonarrRun<'_> {
             .map(|name| last_segment(&name))
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| last_segment(&series.path));
-        if folder_name.is_empty() {
-            self.skip_series(series, "it has no folder name");
+        if !stays_inside(&folder_name) {
+            self.skip_series(series, "it has no usable folder name");
             return Ok(());
         }
         let Some(year) = series_year(series) else {
@@ -2381,9 +2448,13 @@ fn count(len: usize) -> u32 {
 
 /// The file of a source movie as Unseenarr stores it, relative to the movie
 /// folder as the source reports it.
+/// The path is empty when the source names no usable one.
 fn new_file(file: &MovieFileResource) -> NewFile {
     NewFile {
-        relative_path: non_empty(&file.relative_path).unwrap_or_else(|| last_segment(&file.path)),
+        relative_path: non_empty(&file.relative_path)
+            .filter(|relative| stays_inside(relative))
+            .or_else(|| Some(last_segment(&file.path)).filter(|name| stays_inside(name)))
+            .unwrap_or_default(),
         size: file.size,
         quality_id: map::movie_quality_id(file),
         languages: file
@@ -2450,17 +2521,30 @@ fn groups_of(source: &Source) -> Option<HashSet<String>> {
 
 /// Reads the source and merges it into the library. With `apply == false`
 /// nothing is written and the source is not marked as imported.
-pub async fn import(state: &AppState, source: &Source, apply: bool) -> Result<Report, Problem> {
+///
+/// `may_add_roots` is whether the caller may add root folders: a source could
+/// otherwise open any folder of this machine to the library.
+pub async fn import(
+    state: &AppState,
+    source: &Source,
+    apply: bool,
+    may_add_roots: bool,
+) -> Result<Report, Problem> {
     if source.kind == "prowlarr" {
         return import_prowlarr(state, source, apply).await;
     }
     if source.kind == "sonarr" {
-        return import_sonarr(state, source, apply).await;
+        return import_sonarr(state, source, apply, may_add_roots).await;
     }
-    import_radarr(state, source, apply).await
+    import_radarr(state, source, apply, may_add_roots).await
 }
 
-async fn import_sonarr(state: &AppState, source: &Source, apply: bool) -> Result<Report, Problem> {
+async fn import_sonarr(
+    state: &AppState,
+    source: &Source,
+    apply: bool,
+    may_add_roots: bool,
+) -> Result<Report, Problem> {
     let key = db::secret::decrypt(&state.secrets, &source.api_key).map_err(failed)?;
     let timeout = import_timeout(state).await;
     let client =
@@ -2469,6 +2553,7 @@ async fn import_sonarr(state: &AppState, source: &Source, apply: bool) -> Result
         state,
         source,
         apply,
+        may_add_roots,
         report: Report::default(),
         synthetic: 0,
         groups: groups_of(source),
@@ -2522,6 +2607,8 @@ async fn import_prowlarr(
         state,
         source,
         apply,
+        // Prowlarr has no root folders.
+        may_add_roots: false,
         report: Report::default(),
         synthetic: 0,
         groups: None,
@@ -2540,7 +2627,12 @@ async fn import_prowlarr(
     Ok(run.report)
 }
 
-async fn import_radarr(state: &AppState, source: &Source, apply: bool) -> Result<Report, Problem> {
+async fn import_radarr(
+    state: &AppState,
+    source: &Source,
+    apply: bool,
+    may_add_roots: bool,
+) -> Result<Report, Problem> {
     let key = db::secret::decrypt(&state.secrets, &source.api_key).map_err(failed)?;
     let timeout = import_timeout(state).await;
     let client =
@@ -2549,6 +2641,7 @@ async fn import_radarr(state: &AppState, source: &Source, apply: bool) -> Result
         state,
         source,
         apply,
+        may_add_roots,
         report: Report::default(),
         synthetic: 0,
         groups: groups_of(source),
@@ -3070,6 +3163,13 @@ pub async fn delete_source(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Whether the caller may add the root folders an import finds. They go into
+/// the default library, under the permission of the root folder page.
+async fn may_add_roots(state: &AppState, caller: &Caller) -> Result<bool, Problem> {
+    let library_id = db::libraries::default_id(&state.db).await.map_err(failed)?;
+    Ok(library_id.is_some_and(|id| caller.allows_in_library(Permission::SettingsManage, id)))
+}
+
 /// Counts what a run would do, without writing anything.
 #[utoipa::path(
     post,
@@ -3084,12 +3184,13 @@ pub async fn delete_source(
     )
 )]
 pub async fn preview_source(
-    _caller: Require<ImportRun>,
+    caller: Require<ImportRun>,
     State(state): State<AppState>,
     UrlPath(id): UrlPath<i32>,
 ) -> Result<Json<Report>, Problem> {
     let source = load(&state, id).await?;
-    Ok(Json(import(&state, &source, false).await?))
+    let may_add_roots = may_add_roots(&state, &caller).await?;
+    Ok(Json(import(&state, &source, false, may_add_roots).await?))
 }
 
 /// Imports from the source and records the time of the run.
@@ -3107,7 +3208,7 @@ pub async fn preview_source(
     )
 )]
 pub async fn run_source(
-    _caller: Require<ImportRun>,
+    caller: Require<ImportRun>,
     State(state): State<AppState>,
     UrlPath(id): UrlPath<i32>,
 ) -> Result<Json<Report>, Problem> {
@@ -3118,7 +3219,8 @@ pub async fn run_source(
             "An import of this source is already running",
         )
     })?;
-    Ok(Json(import(&state, &source, true).await?))
+    let may_add_roots = may_add_roots(&state, &caller).await?;
+    Ok(Json(import(&state, &source, true, may_add_roots).await?))
 }
 
 #[cfg(test)]

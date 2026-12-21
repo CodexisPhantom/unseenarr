@@ -1500,3 +1500,57 @@ async fn a_tv_search_with_no_accepted_release_records_search_empty() {
     assert_eq!(empty[0].dedupe_key, None);
     assert_eq!(empty[0].actor, me["user"]["id"].as_str().unwrap());
 }
+
+#[tokio::test]
+async fn an_episode_upgrade_never_removes_a_file_outside_the_show_folder() {
+    let (state, _dir) = direct_state().await;
+    let library = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let other = outside.path().join("other.mkv");
+    std::fs::write(&other, "not ours").unwrap();
+    let (show_id, episode_ids) = seed_show(&state, &library.path().to_string_lossy()).await;
+    db::shows::adopt_episode_files(
+        &state.db,
+        show_id,
+        &[db::shows::AdoptedEpisodeFile {
+            relative_path: other.to_string_lossy().replace('\\', "/"),
+            size: 8,
+            quality_id: 4,
+            release_group: None,
+            scene_name: None,
+            languages: Vec::new(),
+            episodes: vec![(1, 1)],
+        }],
+    )
+    .await
+    .unwrap();
+    let title = "Example.Show.S01E01.1080p.WEBDL.x264-GRP";
+    let source = outside.path().join(format!("{title}.mkv"));
+    std::fs::write(&source, "new").unwrap();
+    let download = db::downloads::create_for_show(
+        &state.db,
+        db::downloads::NewShowDownload {
+            show_profile_id: None,
+            show_id,
+            episode_ids: vec![episode_ids[0]],
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "hash".into(),
+            release_title: title.into(),
+            quality_id: 3,
+            custom_format_score: 0,
+            size: 3,
+            state: "completed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::downloads::set_content_path(&state.db, download.id, &source.to_string_lossy())
+        .await
+        .unwrap();
+    let summary = api::importer::run_pending(&state).await;
+    assert_eq!(summary.imported, 1);
+    let files = db::shows::files_of(&state.db, show_id).await.unwrap();
+    assert_eq!(files.len(), 1, "the upgrade replaced the recorded file");
+    assert!(other.exists());
+}

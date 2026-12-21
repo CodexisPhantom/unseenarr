@@ -251,7 +251,8 @@ and download clients.
 
 ### Import from a running Radarr
 
-The page is `/import/radarr`. It needs `import:run`.
+The page is `/import/radarr`. It needs `import:run`, and `settings:manage` to
+add root folders that Unseenarr does not have yet.
 
 1. Keep Radarr running. In Radarr, copy the API key from Settings,
    General.
@@ -316,7 +317,8 @@ tags, series with episodes and episode files, indexers, and download clients.
 
 ### Import from a running Sonarr
 
-The page is `/import/sonarr`. It needs `import:run`.
+The page is `/import/sonarr`. It needs `import:run`, and `settings:manage` to
+add root folders that Unseenarr does not have yet.
 
 1. Keep Sonarr running. In Sonarr, copy the API key from Settings, General.
 2. On the import page, enter a name, the Sonarr URL such as

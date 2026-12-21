@@ -1806,3 +1806,132 @@ async fn a_failed_run_keeps_earlier_writes_and_a_preview_writes_none() {
         "a failed run is not marked imported"
     );
 }
+
+#[tokio::test]
+async fn a_movie_folder_that_climbs_out_of_the_root_is_skipped() {
+    let (app, _tmdb) = app().await;
+    let radarr = MockServer::start().await;
+    let profile = fixture_profile(0);
+    let mut movie = matrix(&profile, "/movies", "a.mkv", 1);
+    movie["folderName"] = json!("/movies/..");
+    single(&profile, "/movies", "a.mkv", 1)
+        .with("movie", json!([movie]))
+        .mount(&radarr, 1)
+        .await;
+    let id = add_source(&app, "Main", &radarr, None).await;
+    let report = import(&app, id, "run").await;
+    assert_eq!(report["movies"]["skipped"], 1, "{report}");
+    assert_eq!(rows(&app).await[0], 0, "{report}");
+}
+
+#[tokio::test]
+async fn a_movie_file_path_that_climbs_out_keeps_only_its_name() {
+    let (app, _tmdb) = app().await;
+    let radarr = MockServer::start().await;
+    let profile = fixture_profile(0);
+    let mut movie = matrix(&profile, "/movies", "a.mkv", 1);
+    movie["movieFile"]["relativePath"] = json!("../../etc/passwd");
+    single(&profile, "/movies", "a.mkv", 1)
+        .with("movie", json!([movie]))
+        .mount(&radarr, 1)
+        .await;
+    let id = add_source(&app, "Main", &radarr, None).await;
+    let report = import(&app, id, "run").await;
+    let movies = db::movies::list(&app.state.db).await.unwrap();
+    let files = db::movies::files_of(&app.state.db, movies[0].model.id)
+        .await
+        .unwrap();
+    assert_eq!(files[0].relative_path, "a.mkv", "{report}");
+}
+
+#[tokio::test]
+async fn a_show_folder_that_climbs_out_of_the_root_is_skipped() {
+    let (app, _tmdb) = app().await;
+    let sonarr = MockServer::start().await;
+    let mut series: Value = serde_json::from_str(SONARR_SERIES).unwrap();
+    series[0]["folder"] = json!("..");
+    FakeSonarr::new()
+        .with("series", series)
+        .mount(&sonarr, 1)
+        .await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+    let report = import(&app, id, "run").await;
+    assert!(
+        db::shows::list(&app.state.db).await.unwrap().is_empty(),
+        "{report}"
+    );
+}
+
+#[tokio::test]
+async fn an_episode_file_path_that_climbs_out_uses_its_real_path() {
+    let (app, _tmdb) = app().await;
+    let sonarr = MockServer::start().await;
+    let mut episodes: Vec<Value> = serde_json::from_str(SONARR_EPISODES).unwrap();
+    episodes[0]["episodeFile"]["relativePath"] = json!("..\\..\\etc\\passwd");
+    episodes[0]["episodeFile"]["path"] = json!("/tv/The Expanse/Season 1/a.mkv");
+    FakeSonarr::new()
+        .with_episodes(json!(episodes))
+        .mount(&sonarr, 1)
+        .await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+    let report = import(&app, id, "run").await;
+    let shows = db::shows::list(&app.state.db).await.unwrap();
+    let files = db::shows::files_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(files[0].relative_path, "Season 1/a.mkv", "{report}");
+}
+
+#[tokio::test]
+async fn an_unsafe_root_folder_is_not_added() {
+    let (app, _tmdb) = app().await;
+    let radarr = MockServer::start().await;
+    let folder = |id: i32, path: &str| {
+        json!({ "path": path, "accessible": true, "freeSpace": 1,
+                "unmappedFolders": [], "id": id })
+    };
+    single(&fixture_profile(0), "/movies", "a.mkv", 1)
+        .with(
+            "rootfolder",
+            json!([
+                folder(1, "/movies"),
+                folder(2, "/"),
+                folder(3, "/data/../etc"),
+                folder(4, "relative"),
+                folder(5, "/movies/4k"),
+            ]),
+        )
+        .mount(&radarr, 1)
+        .await;
+    let id = add_source(&app, "Main", &radarr, None).await;
+    let report = import(&app, id, "run").await;
+    let folders = db::root_folders::list(&app.state.db).await.unwrap();
+    let paths: Vec<&str> = folders.iter().map(|row| row.path.as_str()).collect();
+    assert_eq!(paths, ["/movies"], "{report}");
+    assert_eq!(report["rootFolders"]["skipped"], 4, "{report}");
+}
+
+#[tokio::test]
+async fn an_import_adds_root_folders_only_with_the_settings_permission() {
+    let (app, _tmdb) = app().await;
+    let radarr = MockServer::start().await;
+    single(&fixture_profile(0), "/movies", "a.mkv", 1)
+        .mount(&radarr, 2)
+        .await;
+    let id = add_source(&app, "Main", &radarr, None).await;
+    let run = format!("{SOURCES}/{id}/run");
+    for (email, permissions, expected) in [
+        ("import@example.com", &["import:run"][..], 0),
+        (
+            "admin@example.com",
+            &["import:run", "settings:manage"][..],
+            1,
+        ),
+    ] {
+        let (_, cookie, _) = app.member(email, permissions).await;
+        let (status, _, report) = app.send(Method::POST, &run, Some(&cookie), None).await;
+        assert_eq!(status, StatusCode::OK, "{report}");
+        let folders = db::root_folders::list(&app.state.db).await.unwrap();
+        assert_eq!(folders.len(), expected, "{email}: {report}");
+    }
+}
