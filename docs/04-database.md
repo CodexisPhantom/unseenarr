@@ -263,6 +263,25 @@ Created by migration `m0041_ai_providers` (#521).
 with no key stores null; Ollama and local OpenAI-compatible servers often need
 none.
 
+## Events
+
+Created by migration `m0042_domain_events` (ADR 0015).
+
+| Table | Columns | Keys and constraints |
+|---|---|---|
+| `events` | `id` int PK, `kind` text, `payload` json, `actor` text, `dedupe_key` text null, `created_at` | unique(`kind`, `dedupe_key`) where `dedupe_key` is not null; index(`kind`, `created_at`) |
+
+Kinds: `movie.added`, `movie.requested`, `release.grabbed`,
+`download.completed`, `download.failed`, `import.completed`, `import.failed`
+and `search.empty`. `db::events::emit` stores the row. An emit whose kind and
+dedupe key already exist returns the stored row and does not write a second
+one; events without a natural identity leave `dedupe_key` null. The API
+wrapper `events::emit` also queues the notification events a domain event
+maps to: `release.grabbed` to `grabbed`, `import.completed` to `imported`,
+`download.failed` and `import.failed` to `failed`, and `movie.requested` to
+`request_created`. The other kinds store only the event row. An actor caused
+by an AI agent starts with `agent:`; such events never trigger rules.
+
 ## Request tables (M11)
 
 Created by migration `m0031_requests` (#395, ADR 0013).
