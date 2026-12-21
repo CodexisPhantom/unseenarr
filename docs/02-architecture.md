@@ -48,9 +48,10 @@ are configured with URL base `/radarr` or `/sonarr`.
 |---|---|---|
 | `core` | Domain logic, permission catalog, parsing, scoring, custom formats, traits for storage, metadata providers and external services | nothing in the workspace |
 | `tools` | Tool catalog, input schemas, required permission, risk class and executor trait for the AI agent and MCP | `core` |
+| `ai` | AI provider trait and clients (OpenAI-compatible and Ollama); later the chat loop and rule filters | `core`, `tools` |
 | `db` | SeaORM entities, generated auth schema, queries, migrations | `core` |
 | `arr-compat` | Radarr/Sonarr v3 DTOs, mapping to and from core types, import client | `core` |
-| `api` | Axum routes, SSE, OpenAPI, auth wiring, permission extractor, static files, `main`, tool executor | `core`, `db`, `arr-compat`, `tools` |
+| `api` | Axum routes, SSE, OpenAPI, auth wiring, permission extractor, static files, `main`, tool executor | `core`, `db`, `arr-compat`, `tools`, `ai` |
 
 Rules:
 - `core` has no HTTP server code and no SeaORM types.
@@ -61,8 +62,8 @@ Rules:
   auth schema needs its derives.
 
 `core` holds the HTTP clients for TMDB, TVDB, Torznab, Newznab, qBittorrent,
-SABnzbd and OpenSubtitles. The arr import and compat clients live in
-`arr-compat`.
+SABnzbd and OpenSubtitles. The AI provider clients live in `ai`. The arr
+import and compat clients live in `arr-compat`.
 
 ## Request flow: add a movie until it is in the library
 
