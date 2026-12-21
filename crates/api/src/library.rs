@@ -483,6 +483,11 @@ pub async fn adopt(
         ));
     }
     let root = root_path(&state, &caller, body.root_folder_id).await?;
+    let library_id = db::root_folders::find(&state.db, body.root_folder_id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(|| Problem::validation("rootFolderId", "must be the id of a root folder"))?
+        .library_id;
     for id in &body.quality_profile_ids {
         crate::movies::check_profile(&state, *id, "qualityProfileIds").await?;
     }
@@ -632,6 +637,7 @@ pub async fn adopt(
                         "title": movie.model.title,
                         "year": movie.model.year,
                         "rootFolderId": body.root_folder_id,
+                        "libraryId": library_id,
                     }),
                     &actor.event_actor(),
                     Some(&format!("movie:{}", movie.model.id)),
