@@ -264,6 +264,23 @@ Created by migration `m0041_ai_providers` (#521).
 with no key stores null; Ollama and local OpenAI-compatible servers often need
 none.
 
+## AI chat tables
+
+Created by migration `m0043_ai_chat_threads` (#522, ADR 0015).
+
+| Table | Columns | Keys and constraints |
+|---|---|---|
+| `ai_threads` | `id` int PK, `user_id` text FK `user` cascade, `title`, `provider_id` int null FK `ai_providers` set null, `created_at`, `updated_at` | index(`user_id`, `updated_at` desc, `id` desc) |
+| `ai_messages` | `id` int PK, `thread_id` int FK `ai_threads` cascade, `seq` int, `role` text (`user`, `assistant`), `kind` text (`message`, `delta`, `done`, `error`), `content`, `created_at` | unique(`thread_id`, `seq`); index(`thread_id`, `seq`) |
+
+A thread belongs to one user and is visible only to that user. `provider_id`
+null uses the first enabled provider. `ai_messages` stores streamed parts, not
+only assembled messages: a user message is one `message` part, each assistant
+delta is a `delta` part, and `done` or `error` closes the turn. `seq` grows
+within a thread; the stream replay uses it as the cursor, so a reconnecting
+client receives only the parts after its last `seq`. Deleting a thread or its
+user cascades to its parts.
+
 ## Events
 
 Created by migration `m0042_domain_events` (ADR 0015).
@@ -536,11 +553,13 @@ erDiagram
   tags ||--o{ import_list_tags : ""
   movies ||--o{ import_list_items : "added by"
   shows ||--o{ import_list_items : "added by"
+  user ||--o{ ai_threads : ""
+  ai_providers ||--o{ ai_threads : ""
+  ai_threads ||--o{ ai_messages : ""
 ```
 
 Not in the diagram, because no foreign key touches them: `verification`,
-`quality_definitions`, `settings`, `scheduled_tasks`, `trash_guide_items`,
-`ai_providers`.
+`quality_definitions`, `settings`, `scheduled_tasks`, `trash_guide_items`.
 
 ## Decisions (2026-11-15)
 

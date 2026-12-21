@@ -2,10 +2,12 @@
 //! Ollama clients. Requests go through the shared outbound URL check.
 
 use std::fmt;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use reqwest::header::{ACCEPT, AUTHORIZATION};
 use serde_json::Value;
+use tokio::sync::mpsc::UnboundedSender;
 use unseenarr_core::http::{MAX_RESPONSE_BYTES, OutboundClient, UrlError};
 
 mod ollama;
@@ -109,11 +111,29 @@ impl From<UrlError> for ProviderError {
     }
 }
 
+/// Where a provider sends the assistant's reply deltas while streaming.
+pub type DeltaSender = UnboundedSender<String>;
+
 /// A chat provider behind one trait.
 #[async_trait]
 pub trait Provider: Send + Sync {
     /// Sends the conversation and returns the assistant's reply.
     async fn chat(&self, messages: &[ChatMessage]) -> Result<String, ProviderError>;
+    /// Sends the conversation and streams the assistant's reply as text deltas.
+    ///
+    /// The default implementation wraps a non-streaming reply in one delta so
+    /// providers that do not stream keep working behind the trait.
+    async fn chat_stream(
+        &self,
+        messages: &[ChatMessage],
+        deltas: DeltaSender,
+    ) -> Result<(), ProviderError> {
+        let reply = self.chat(messages).await?;
+        if !reply.is_empty() {
+            let _ = deltas.send(reply);
+        }
+        Ok(())
+    }
     /// Checks the endpoint, key and configured model.
     async fn test(&self) -> Result<ProviderTest, ProviderError>;
 }
@@ -148,6 +168,9 @@ pub(crate) fn wire_messages(messages: &[ChatMessage]) -> Vec<Value> {
         .collect()
 }
 
+/// Time a streaming provider may wait for its next body chunk.
+pub(crate) const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
 pub(crate) fn request(
     http: &OutboundClient,
     base_url: &str,
@@ -155,10 +178,34 @@ pub(crate) fn request(
     method: reqwest::Method,
     path: &str,
 ) -> Result<reqwest::RequestBuilder, ProviderError> {
+    request_builder(http, base_url, api_key, method, path, false)
+}
+
+pub(crate) fn stream_request(
+    http: &OutboundClient,
+    base_url: &str,
+    api_key: Option<&str>,
+    method: reqwest::Method,
+    path: &str,
+) -> Result<reqwest::RequestBuilder, ProviderError> {
+    request_builder(http, base_url, api_key, method, path, true)
+}
+
+fn request_builder(
+    http: &OutboundClient,
+    base_url: &str,
+    api_key: Option<&str>,
+    method: reqwest::Method,
+    path: &str,
+    streaming: bool,
+) -> Result<reqwest::RequestBuilder, ProviderError> {
     let url = format!("{base_url}{path}");
-    let request = http
-        .request(method, &url)?
-        .header(ACCEPT, "application/json");
+    let request = if streaming {
+        http.streaming_request(method, &url)?
+    } else {
+        http.request(method, &url)?
+    };
+    let request = request.header(ACCEPT, "application/json");
     let request = match api_key {
         Some(key) => request.header(AUTHORIZATION, format!("Bearer {key}")),
         None => request,
@@ -205,6 +252,46 @@ pub(crate) fn status_failed(status: reqwest::StatusCode) -> ProviderError {
     }
 }
 
+/// Reads the next body chunk, failing when the provider sends nothing for
+/// [`STREAM_IDLE_TIMEOUT`].
+pub(crate) async fn next_chunk(
+    response: &mut reqwest::Response,
+) -> Result<Option<Vec<u8>>, ProviderError> {
+    next_chunk_within(response, STREAM_IDLE_TIMEOUT).await
+}
+
+async fn next_chunk_within(
+    response: &mut reqwest::Response,
+    idle: Duration,
+) -> Result<Option<Vec<u8>>, ProviderError> {
+    match tokio::time::timeout(idle, response.chunk()).await {
+        Ok(Ok(Some(chunk))) => Ok(Some(chunk.to_vec())),
+        Ok(Ok(None)) => Ok(None),
+        Ok(Err(error)) => Err(request_failed(error)),
+        Err(_) => Err(ProviderError::Unavailable(
+            "the provider stopped sending the answer".to_owned(),
+        )),
+    }
+}
+
+/// Drains complete lines from `buffer`, keeping any unfinished tail.
+pub(crate) fn take_lines(buffer: &mut Vec<u8>) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    while let Some(offset) = buffer[start..].iter().position(|byte| *byte == b'\n') {
+        let mut end = start + offset;
+        if end > start && buffer[end - 1] == b'\r' {
+            end -= 1;
+        }
+        lines.push(String::from_utf8_lossy(&buffer[start..end]).into_owned());
+        start += offset + 1;
+    }
+    if start > 0 {
+        buffer.drain(..start);
+    }
+    lines
+}
+
 pub(crate) fn invalid_answer() -> ProviderError {
     ProviderError::Unavailable("the answer was not valid JSON".to_owned())
 }
@@ -213,9 +300,106 @@ pub(crate) fn missing_reply() -> ProviderError {
     ProviderError::Unavailable("the answer held no assistant message".to_owned())
 }
 
+pub(crate) fn provider_error() -> ProviderError {
+    ProviderError::Unavailable("the provider returned an error".to_owned())
+}
+
+pub(crate) fn stream_truncated() -> ProviderError {
+    ProviderError::Unavailable("the provider closed the stream before it finished".to_owned())
+}
+
+#[cfg(test)]
+pub(crate) async fn chunked_server(chunks: Vec<Vec<u8>>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 1024];
+        loop {
+            let read = socket.read(&mut buffer).await.unwrap();
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..read]);
+            if let Some(position) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&request[..position]);
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if request.len() >= position + 4 + length {
+                    break;
+                }
+            }
+        }
+        let total: usize = chunks.iter().map(Vec::len).sum();
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+        );
+        socket.write_all(header.as_bytes()).await.unwrap();
+        for chunk in chunks {
+            socket.write_all(&chunk).await.unwrap();
+            socket.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    format!("http://{addr}/v1")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn take_lines_returns_every_complete_line_and_keeps_the_tail() {
+        let mut buffer = b"one\r\ntwo\nthree".to_vec();
+        assert_eq!(take_lines(&mut buffer), vec!["one", "two"]);
+        assert_eq!(buffer, b"three");
+        buffer.extend_from_slice(b"\nfour\r\n");
+        assert_eq!(take_lines(&mut buffer), vec!["three", "four"]);
+        assert!(buffer.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stalled_stream_chunk_times_out() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let client = OutboundClient::new().unwrap();
+        let mut response = client
+            .streaming_request(reqwest::Method::POST, &format!("http://{addr}/"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        let error = next_chunk_within(&mut response, Duration::from_millis(80))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ProviderError::Unavailable(_)), "{error}");
+    }
 
     #[test]
     fn role_names_match_the_wire_values() {

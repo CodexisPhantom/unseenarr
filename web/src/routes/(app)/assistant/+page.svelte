@@ -1,0 +1,486 @@
+<script lang="ts">
+	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
+	import { untrack } from 'svelte';
+	import { resolve } from '$app/paths';
+	import { api } from '#lib/api/client.js';
+	import { applyPart, isGenerating, parsePart, threadStreamUrl, threadTime, type AiThread, type AiThreadMessage } from '#lib/ai.js';
+	import NoAccess from '#lib/components/no-access.svelte';
+	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
+	import { Badge } from '#lib/components/ui/badge/index.js';
+	import { Button } from '#lib/components/ui/button/index.js';
+	import { Input } from '#lib/components/ui/input/index.js';
+	import { Skeleton } from '#lib/components/ui/skeleton/index.js';
+	import { Textarea } from '#lib/components/ui/textarea/index.js';
+	import { session } from '#lib/session.svelte.js';
+	import { cn } from '#lib/utils.js';
+
+	const allowed = $derived(session.can('ai:chat'));
+	const queryClient = useQueryClient();
+
+	const threads = createQuery(() => ({
+		queryKey: ['ai-threads'],
+		enabled: allowed,
+		queryFn: async () => {
+			const { data, error } = await api.GET('/api/v1/ai/threads');
+			if (!data) throw new Error(error?.detail ?? 'Your chats could not be loaded.');
+			return data;
+		}
+	}));
+
+	let selectedId = $state<number | null>(null);
+	let messages = $state<AiThreadMessage[]>([]);
+	let lastSeq = $state(0);
+	let loadedThreadId = $state<number | null>(null);
+	let streamState = $state<'idle' | 'connecting' | 'live' | 'reconnecting'>('idle');
+	let newTitle = $state('');
+	let draft = $state('');
+	let failure = $state('');
+	let removing = $state<AiThread | null>(null);
+	let pendingTurn = $state(false);
+	let announcement = $state('');
+
+	const detail = createQuery(() => ({
+		queryKey: ['ai-thread', selectedId],
+		enabled: allowed && selectedId !== null,
+		queryFn: async () => {
+			if (selectedId === null) throw new Error('No chat selected.');
+			const { data, error } = await api.GET('/api/v1/ai/threads/{id}', {
+				params: { path: { id: selectedId } }
+			});
+			if (!data) throw new Error(error?.detail ?? 'The chat could not be loaded.');
+			return data;
+		}
+	}));
+
+	const selectedThread = $derived(
+		(threads.data ?? []).find((thread) => thread.id === selectedId) ?? null
+	);
+	const generating = $derived(pendingTurn || isGenerating(messages));
+
+	function selectThread(id: number | null) {
+		selectedId = id;
+		loadedThreadId = null;
+		messages = [];
+		lastSeq = 0;
+		pendingTurn = false;
+		announcement = '';
+		streamState = 'idle';
+		draft = '';
+		failure = '';
+	}
+
+	type ProbeOutcome = 'retry' | 'stop' | 'forbidden' | 'missing';
+
+	async function probeThread(id: number): Promise<ProbeOutcome> {
+		try {
+			const { response } = await api.GET('/api/v1/ai/threads/{id}', {
+				params: { path: { id } }
+			});
+			// The API client middleware sends a 401 probe to the login page.
+			if (response.status === 401) return 'stop';
+			if (response.status === 403) return 'forbidden';
+			if (response.status === 404) return 'missing';
+			return 'retry';
+		} catch {
+			return 'retry';
+		}
+	}
+
+	// Pick the first chat once the list arrives.
+	$effect(() => {
+		if (!allowed || selectedId !== null) return;
+		const first = threads.data?.[0];
+		if (first) selectThread(first.id);
+	});
+
+	// Load the history once per selected thread, then follow its stream.
+	$effect(() => {
+		const id = selectedId;
+		const data = detail.data;
+		if (
+			!allowed ||
+			id === null ||
+			!data ||
+			data.id !== id ||
+			untrack(() => loadedThreadId) === id
+		) {
+			return;
+		}
+		messages = data.messages.map((message) => ({ ...message }));
+		lastSeq = data.lastSeq;
+		pendingTurn = data.inProgress;
+		loadedThreadId = id;
+
+		let currentAfter = data.lastSeq;
+		let closed = false;
+		let source: EventSource | null = null;
+		let retryTimer: ReturnType<typeof setTimeout> | null = null;
+		let retryMs = 1_000;
+
+		const connect = () => {
+			if (closed || typeof EventSource === 'undefined') return;
+			streamState = retryMs > 1_000 ? 'reconnecting' : 'connecting';
+			const eventSource = new EventSource(threadStreamUrl(id, currentAfter));
+			source = eventSource;
+			eventSource.onopen = () => {
+				if (source !== eventSource) return;
+				streamState = 'live';
+				retryMs = 1_000;
+			};
+			eventSource.onerror = () => {
+				if (source !== eventSource) return;
+				eventSource.close();
+				source = null;
+				if (closed) return;
+				streamState = 'reconnecting';
+				if (retryTimer !== null) return;
+				void probeThread(id).then((outcome) => {
+					if (closed) return;
+					if (outcome !== 'retry') {
+						streamState = 'idle';
+						if (outcome === 'forbidden') {
+							failure = 'You no longer have access to the assistant.';
+						} else if (outcome === 'missing') {
+							failure = 'This chat no longer exists.';
+							void queryClient.invalidateQueries({ queryKey: ['ai-threads'] });
+						}
+						return;
+					}
+					const delay = retryMs;
+					retryMs = Math.min(retryMs * 2, 30_000);
+					retryTimer = setTimeout(() => {
+						retryTimer = null;
+						connect();
+					}, delay);
+				});
+			};
+			eventSource.addEventListener('part', (event) => {
+				if (closed) return;
+				const part = parsePart((event as MessageEvent).data);
+				if (!part) return;
+				if (part.seq <= currentAfter) return;
+				currentAfter = part.seq;
+				if (part.seq <= lastSeq) return;
+				lastSeq = part.seq;
+				messages = applyPart(messages, part);
+				if (part.kind === 'done' || part.kind === 'error') {
+					pendingTurn = false;
+					announcement = part.kind === 'done' ? 'The reply is complete.' : 'The reply failed.';
+					void queryClient.invalidateQueries({ queryKey: ['ai-threads'] });
+				}
+			});
+		};
+		connect();
+
+		return () => {
+			closed = true;
+			if (retryTimer !== null) clearTimeout(retryTimer);
+			source?.close();
+			source = null;
+		};
+	});
+
+	const createThread = createMutation(() => ({
+		mutationFn: async () => {
+			const title = newTitle.trim();
+			const { data, error } = await api.POST('/api/v1/ai/threads', {
+				body: title ? { title } : {}
+			});
+			if (!data) throw new Error(error?.detail ?? error?.title ?? 'The chat could not be started.');
+			return data;
+		},
+		onSuccess: async (thread) => {
+			newTitle = '';
+			failure = '';
+			await queryClient.invalidateQueries({ queryKey: ['ai-threads'] });
+			selectThread(thread.id);
+		},
+		onError: (error) => (failure = error.message)
+	}));
+
+	const send = createMutation(() => ({
+		mutationFn: async (content: string) => {
+			const threadId = selectedId;
+			if (threadId === null) throw new Error('No chat selected.');
+			const { data, error } = await api.POST('/api/v1/ai/threads/{id}/messages', {
+				params: { path: { id: threadId } },
+				body: { content }
+			});
+			if (!data) throw new Error(error?.detail ?? error?.title ?? 'The message could not be sent.');
+			return { threadId, part: data };
+		},
+		onSuccess: ({ threadId, part }) => {
+			draft = '';
+			failure = '';
+			if (threadId === selectedId && loadedThreadId === threadId) {
+				if (part.seq > lastSeq) {
+					lastSeq = part.seq;
+					messages = applyPart(messages, part);
+				}
+				const last = messages.at(-1);
+				if (!last || last.role !== 'assistant' || last.state === 'streaming') {
+					pendingTurn = true;
+					announcement = '';
+				}
+			}
+			void queryClient.invalidateQueries({ queryKey: ['ai-threads'] });
+		},
+		onError: (error) => (failure = error.message)
+	}));
+
+	const remove = createMutation(() => ({
+		mutationFn: async (thread: AiThread) => {
+			const { error } = await api.DELETE('/api/v1/ai/threads/{id}', {
+				params: { path: { id: thread.id } }
+			});
+			if (error) throw new Error(error.detail ?? error.title);
+		},
+		onSuccess: async (_data, thread) => {
+			failure = '';
+			await queryClient.invalidateQueries({ queryKey: ['ai-threads'] });
+			if (selectedId === thread.id) selectThread(null);
+		},
+		onError: (error) => (failure = error.message)
+	}));
+
+	function submitMessage() {
+		const content = draft.trim();
+		if (!content || generating || send.isPending) return;
+		send.mutate(content);
+	}
+
+	function onMessageKeydown(event: KeyboardEvent) {
+		if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
+		event.preventDefault();
+		submitMessage();
+	}
+</script>
+
+<svelte:head>
+	<title>Assistant · Unseenarr</title>
+</svelte:head>
+
+{#if !allowed}
+	<NoAccess anyOf={['ai:chat']} />
+{:else}
+	<div class="flex min-h-[32rem] flex-col gap-6 lg:h-[calc(100vh-8rem)] lg:flex-row">
+		<aside class="flex w-full shrink-0 flex-col gap-4 lg:w-72 lg:border-r lg:pr-4">
+			<div>
+				<h1 class="text-2xl font-semibold">Assistant</h1>
+				<p class="mt-1 text-sm text-muted-foreground">
+					Ask about the library and what happened to a title.
+				</p>
+			</div>
+			<form
+				class="grid gap-2"
+				onsubmit={(event) => {
+					event.preventDefault();
+					if (!createThread.isPending) createThread.mutate();
+				}}
+			>
+				<Input
+					aria-label="Chat title"
+					placeholder="New chat"
+					maxlength={120}
+					bind:value={newTitle}
+				/>
+				<Button type="submit" size="sm" disabled={createThread.isPending}>New chat</Button>
+			</form>
+			{#if threads.isPending}
+				<div class="grid gap-2">
+					<Skeleton class="h-12 w-full" />
+					<Skeleton class="h-12 w-full" />
+				</div>
+			{:else if threads.isError}
+				<p role="alert" class="text-sm text-destructive">{threads.error.message}</p>
+			{:else if threads.data.length === 0}
+				<p class="text-sm text-muted-foreground">
+					{#if session.can('ai:manage')}
+						No chats yet. Provider settings live in
+						<a class="underline underline-offset-4" href={resolve('settings')}>Settings</a>.
+					{:else}
+						No chats yet. Ask an administrator to set up an AI provider.
+					{/if}
+				</p>
+			{:else}
+				<ul class="grid gap-1 overflow-y-auto">
+					{#each threads.data as thread (thread.id)}
+						<li class="flex items-center gap-1">
+							<button
+								type="button"
+								class={cn(
+									'min-w-0 flex-1 rounded-lg px-3 py-2 text-left transition-colors',
+									thread.id === selectedId ? 'bg-accent text-accent-foreground' : 'hover:bg-muted'
+								)}
+								onclick={() => selectThread(thread.id)}
+							>
+								<span class="block truncate text-sm font-medium">{thread.title}</span>
+								<span class="block text-xs text-muted-foreground">
+									{threadTime(thread.updatedAt)}
+								</span>
+							</button>
+							<Button
+								variant="ghost"
+								size="sm"
+								aria-label={`Delete ${thread.title}`}
+								onclick={() => (removing = thread)}
+							>
+								Delete
+							</Button>
+						</li>
+					{/each}
+				</ul>
+			{/if}
+		</aside>
+
+		<section class="flex min-h-0 flex-1 flex-col">
+			{#if failure}
+				<p role="alert" class="mb-3 text-sm text-destructive">{failure}</p>
+			{/if}
+			{#if selectedId === null}
+				<div class="flex flex-1 items-center justify-center rounded-xl border border-dashed p-8 text-center">
+					<div class="max-w-sm">
+						<p class="font-heading text-lg font-medium">Start a conversation</p>
+						<p class="mt-2 text-sm text-muted-foreground">
+							Create a chat on the left, or pick one you already started. Replies stream in as
+							they arrive.
+						</p>
+					</div>
+				</div>
+			{:else if detail.isPending && loadedThreadId !== selectedId}
+				<div class="grid gap-3">
+					<Skeleton class="h-16 w-2/3" />
+					<Skeleton class="h-24 w-3/4 self-end" />
+					<Skeleton class="h-16 w-1/2" />
+				</div>
+			{:else if detail.isError && loadedThreadId !== selectedId}
+				<p role="alert" class="text-sm text-destructive">{detail.error.message}</p>
+			{:else}
+				<header class="flex flex-wrap items-center justify-between gap-3 border-b pb-3">
+					<div class="min-w-0">
+						<h2 class="truncate font-heading text-lg font-medium">
+							{selectedThread?.title ?? detail.data?.title ?? 'Chat'}
+						</h2>
+						{#if selectedThread}
+							<p class="text-xs text-muted-foreground">
+								Updated {threadTime(selectedThread.updatedAt)}
+							</p>
+						{/if}
+					</div>
+					<div class="flex items-center gap-2">
+						{#if streamState === 'reconnecting'}
+							<Badge variant="secondary">Reconnecting…</Badge>
+						{:else if streamState === 'connecting' && lastSeq === 0}
+							<Badge variant="outline">Connecting…</Badge>
+						{/if}
+						{#if generating}
+							<Badge variant="secondary">Writing…</Badge>
+						{/if}
+					</div>
+				</header>
+
+				<p class="sr-only" aria-live="polite">{announcement}</p>
+				<div class="flex flex-1 flex-col gap-4 overflow-y-auto py-4" aria-busy={generating}>
+					{#if messages.length === 0}
+						<p class="text-sm text-muted-foreground">
+							Ask a question about the library, an import or a download.
+						</p>
+					{/if}
+					{#each messages as message, index (`${message.role}-${index}`)}
+						<article
+							class={cn(
+								'max-w-[85%] rounded-xl px-4 py-3 text-sm',
+								message.role === 'user'
+									? 'ml-auto bg-primary text-primary-foreground'
+									: 'border bg-card'
+							)}
+						>
+							<p class="mb-1 text-xs font-medium opacity-70">
+								{message.role === 'user' ? 'You' : 'Assistant'}
+							</p>
+							{#if message.content}
+								<p class="whitespace-pre-wrap break-words">{message.content}</p>
+							{:else if message.state === 'streaming'}
+								<p class="text-muted-foreground">Waiting for the reply…</p>
+							{/if}
+							{#if message.state === 'error'}
+								<p
+									role="alert"
+									class={cn(
+										'mt-2 text-xs',
+										message.role === 'user' ? 'text-primary-foreground' : 'text-destructive'
+									)}
+								>
+									{message.error ?? 'The reply failed.'}
+								</p>
+							{/if}
+						</article>
+					{/each}
+					{#if pendingTurn && !isGenerating(messages)}
+						<article
+							class="max-w-[85%] rounded-xl border bg-card px-4 py-3 text-sm"
+							aria-hidden="true"
+						>
+							<p class="mb-1 text-xs font-medium opacity-70">Assistant</p>
+							<p class="text-muted-foreground">Waiting for the reply…</p>
+						</article>
+					{/if}
+				</div>
+
+				<form
+					class="grid gap-2 border-t pt-3"
+					onsubmit={(event) => {
+						event.preventDefault();
+						submitMessage();
+					}}
+				>
+					<label class="sr-only" for="assistant-message">Message</label>
+					<Textarea
+						id="assistant-message"
+						rows={3}
+						placeholder="Ask the assistant…"
+						maxlength={16000}
+						disabled={generating || send.isPending}
+						bind:value={draft}
+						onkeydown={onMessageKeydown}
+					/>
+					<div class="flex items-center justify-between gap-3">
+						<p class="text-xs text-muted-foreground">
+							{generating
+								? 'The assistant is replying. You can send another message when it finishes.'
+								: 'Enter sends. Shift+Enter adds a new line.'}
+						</p>
+						<Button
+							type="submit"
+							disabled={draft.trim() === '' || generating || send.isPending}
+						>
+							{send.isPending ? 'Sending…' : 'Send'}
+						</Button>
+					</div>
+				</form>
+			{/if}
+		</section>
+	</div>
+{/if}
+
+<AlertDialog.Root open={removing !== null} onOpenChange={(open) => !open && (removing = null)}>
+	<AlertDialog.Content>
+		<AlertDialog.Header>
+			<AlertDialog.Title>Delete this chat?</AlertDialog.Title>
+			<AlertDialog.Description>
+				{removing ? `“${removing.title}” and its messages are deleted.` : ''}
+			</AlertDialog.Description>
+		</AlertDialog.Header>
+		<AlertDialog.Footer>
+			<AlertDialog.Cancel>Cancel</AlertDialog.Cancel>
+			<AlertDialog.Action
+				onclick={() => {
+					if (removing) remove.mutate(removing);
+					removing = null;
+				}}
+			>
+				Delete
+			</AlertDialog.Action>
+		</AlertDialog.Footer>
+	</AlertDialog.Content>
+</AlertDialog.Root>

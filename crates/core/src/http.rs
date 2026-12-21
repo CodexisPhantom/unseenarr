@@ -16,7 +16,7 @@ use chrono::{DateTime, Utc};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 use reqwest::redirect::Policy;
-use reqwest::{Client, ClientBuilder, Method, Proxy as ReqwestProxy, RequestBuilder, Url};
+use reqwest::{Client, Method, Proxy as ReqwestProxy, RequestBuilder, Url};
 use tokio::sync::Mutex as AsyncMutex;
 
 const MAX_REDIRECTS: usize = 5;
@@ -328,12 +328,15 @@ impl fmt::Debug for Proxy {
 
 /// A `reqwest` client that applies the outbound URL check to every request.
 #[derive(Clone)]
-pub struct OutboundClient(Client);
+pub struct OutboundClient {
+    client: Client,
+    streaming: Client,
+}
 
 impl OutboundClient {
     /// 10 s to connect, 30 s in total (docs/08-integrations.md).
     pub fn new() -> Result<Self, reqwest::Error> {
-        Self::builder().build().map(Self)
+        Self::build(None, Some(Duration::from_secs(30)))
     }
 
     /// The same client, with every request that is not local (when the proxy
@@ -341,19 +344,34 @@ impl OutboundClient {
     /// the request still runs; a name is resolved by the proxy, so the
     /// address check on resolved names does not apply to the target.
     pub fn with_proxy(proxy: &Proxy) -> Result<Self, reqwest::Error> {
-        Self::builder().proxy(proxy.to_reqwest()).build().map(Self)
+        Self::build(Some(proxy), Some(Duration::from_secs(30)))
     }
 
-    fn builder() -> ClientBuilder {
-        Client::builder()
-            // No system proxy: `HTTP_PROXY` and the other proxy variables are
-            // ignored, so the only proxy an indexer can use is the one in
-            // settings and a plain client never goes through one by surprise.
-            .no_proxy()
-            .dns_resolver(Arc::new(GuardedResolver))
-            .redirect(redirect_policy())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
+    fn build(
+        proxy: Option<&Proxy>,
+        total_timeout: Option<Duration>,
+    ) -> Result<Self, reqwest::Error> {
+        let builder = || {
+            let builder = Client::builder()
+                // No system proxy: `HTTP_PROXY` and the other proxy variables are
+                // ignored, so the only proxy an indexer can use is the one in
+                // settings and a plain client never goes through one by surprise.
+                .no_proxy()
+                .dns_resolver(Arc::new(GuardedResolver))
+                .redirect(redirect_policy())
+                .connect_timeout(Duration::from_secs(10));
+            match proxy {
+                Some(proxy) => builder.proxy(proxy.to_reqwest()),
+                None => builder,
+            }
+        };
+        Ok(Self {
+            client: match total_timeout {
+                Some(timeout) => builder().timeout(timeout).build()?,
+                None => builder().build()?,
+            },
+            streaming: builder().build()?,
+        })
     }
 
     /// [`Self::request`] with `GET`.
@@ -368,9 +386,24 @@ impl OutboundClient {
 
     /// Starts a request, or refuses the URL before anything is sent.
     pub fn request(&self, method: Method, url: &str) -> Result<RequestBuilder, UrlError> {
+        self.request_with(&self.client, method, url)
+    }
+
+    /// Like [`Self::request`], for a response that streams longer than the 30 s
+    /// total timeout. The caller must bound each read.
+    pub fn streaming_request(&self, method: Method, url: &str) -> Result<RequestBuilder, UrlError> {
+        self.request_with(&self.streaming, method, url)
+    }
+
+    fn request_with(
+        &self,
+        client: &Client,
+        method: Method,
+        url: &str,
+    ) -> Result<RequestBuilder, UrlError> {
         let url = Url::parse(url).map_err(|_| UrlError::Invalid)?;
         check_url(&url)?;
-        Ok(self.0.request(method, url))
+        Ok(client.request(method, url))
     }
 }
 
@@ -383,6 +416,41 @@ mod tests {
 
     fn url(text: &str) -> Url {
         Url::parse(text).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_streaming_request_has_no_total_timeout() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut request = [0u8; 1024];
+                    let _ = socket.read(&mut request).await;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                });
+            }
+        });
+        let client = OutboundClient::build(None, Some(Duration::from_millis(50))).unwrap();
+        let url = format!("http://{addr}/");
+        assert!(client.get(&url).unwrap().send().await.is_err());
+        let response = client
+            .streaming_request(Method::GET, &url)
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.bytes().await.unwrap().as_ref(), b"ok");
+        assert!(matches!(
+            client.streaming_request(Method::GET, "http://169.254.169.254/"),
+            Err(UrlError::Address)
+        ));
     }
 
     #[tokio::test]

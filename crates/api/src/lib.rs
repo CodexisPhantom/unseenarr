@@ -1,6 +1,7 @@
 //! HTTP API: routes, the OpenAPI document and the Axum router.
 
 pub mod access;
+pub mod ai_chat;
 mod ai_providers;
 mod api_keys;
 pub mod audit;
@@ -61,6 +62,7 @@ pub mod sonarr;
 mod sonarr_dashboard;
 mod sonarr_episodes;
 mod sonarr_series;
+pub(crate) mod stream_access;
 pub mod subtitles;
 mod tags;
 mod tasks;
@@ -154,6 +156,10 @@ pub struct AppState {
     pub(crate) trash_sync: Arc<tokio::sync::Mutex<()>>,
     /// Per-indexer request pacers (issue #336).
     pub(crate) indexer_pacers: crate::indexer_backoff::IndexerPacers,
+    /// Wakes open AI chat stream followers when a part is stored.
+    pub(crate) ai_chat: ai_chat::ChatBus,
+    /// Threads with an AI reply turn in flight.
+    pub(crate) ai_turns: ai_chat::TurnSet,
 }
 
 impl AppState {
@@ -431,6 +437,8 @@ impl AppState {
             trash_source: unseenarr_core::trash::Source::default(),
             trash_sync: Arc::new(tokio::sync::Mutex::new(())),
             indexer_pacers: crate::indexer_backoff::IndexerPacers::default(),
+            ai_chat: ai_chat::ChatBus::new(),
+            ai_turns: ai_chat::TurnSet::default(),
         })
     }
 
@@ -455,6 +463,12 @@ impl AppState {
     pub fn with_shutdown(mut self, token: shutdown::ShutdownToken) -> Self {
         self.shutdown = token;
         self
+    }
+
+    /// Waits for tracked AI chat turns to record their interrupted error part
+    /// after `shutdown` is cancelled.
+    pub async fn drain_ai_turns(&self) {
+        self.ai_turns.drain().await;
     }
 
     /// Sets the directory used for reading and downloading daily log files.
@@ -981,6 +995,13 @@ pub fn routes() -> ApiRouter {
         .require(Permission::AiManage, routes!(ai_providers::update_provider))
         .require(Permission::AiManage, routes!(ai_providers::delete_provider))
         .require(Permission::AiManage, routes!(ai_providers::test_provider))
+        .require(Permission::AiChat, routes!(ai_chat::list_threads))
+        .require(Permission::AiChat, routes!(ai_chat::create_thread))
+        .require(Permission::AiChat, routes!(ai_chat::get_thread))
+        .require(Permission::AiChat, routes!(ai_chat::update_thread))
+        .require(Permission::AiChat, routes!(ai_chat::delete_thread))
+        .require(Permission::AiChat, routes!(ai_chat::post_message))
+        .require(Permission::AiChat, routes!(ai_chat::stream_thread))
 }
 
 /// Every Radarr v3 compatibility route, registered once with its permission.

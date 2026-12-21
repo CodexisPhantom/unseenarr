@@ -1,4 +1,5 @@
 <script lang="ts">
+	import AiProvidersSection from '#lib/components/ai-providers-section.svelte';
 	import DownloadClientsSection from '#lib/components/download-clients-section.svelte';
 	import ImportSection from '#lib/components/import-section.svelte';
 	import LibrariesSection from '#lib/components/libraries-section.svelte';
@@ -47,4 +48,7 @@
 		<ScoringSection />
 	{/if}
 	<SecuritySection />
+	{#if session.can('ai:manage')}
+		<AiProvidersSection />
+	{/if}
 </div>

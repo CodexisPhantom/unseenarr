@@ -1,7 +1,6 @@
 //! Server-sent events (`GET /api/v1/events`) with permission filtering at send
 //! time (docs/05-api.md, "SSE").
 
-use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::time::Duration;
 
@@ -11,14 +10,14 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use futures_util::stream::{self, Stream};
 use serde_json::Value;
 use tokio::sync::broadcast;
-use tokio::time::Instant;
-use unseenarr_core::permission::{EffectivePermissions, Permission};
+use unseenarr_core::permission::Permission;
 
 use crate::AppState;
 use crate::access::Caller;
 use crate::auth::Policy;
 use crate::error::Problem;
 use crate::shutdown::ShutdownToken;
+use crate::stream_access::LiveAccess;
 
 /// One event published on the bus. `permission` is checked against the
 /// recipient's live grants when the event is sent; `library_id` additionally
@@ -121,109 +120,7 @@ struct FilterState {
     /// not held open by idle SSE connections (issue #374).
     shutdown: ShutdownToken,
     rx: broadcast::Receiver<AppEvent>,
-    db: db::DatabaseConnection,
-    policy: Policy,
-    user_id: String,
-    api_key: Option<i32>,
-    session_id: Option<String>,
-    permissions: Option<EffectivePermissions>,
-    key_permissions: Option<BTreeSet<String>>,
-    next_revocation_check: Instant,
-}
-
-impl FilterState {
-    /// Reloads the live grants. Returns false when the account can no longer
-    /// receive events at all.
-    async fn refresh(&mut self) -> bool {
-        match db::access::grants_of_user(&self.db, &self.user_id).await {
-            Ok(grants) if grants.disabled => {
-                self.permissions = None;
-                false
-            }
-            Ok(grants) => {
-                self.permissions = Some(EffectivePermissions::from_scoped(
-                    grants.is_owner,
-                    grants.scoped_permissions,
-                ));
-                true
-            }
-            Err(error) => {
-                tracing::error!(%error, user = %self.user_id, "failed to load SSE permissions");
-                false
-            }
-        }
-    }
-
-    /// Checks that the identity behind the stream is still valid right now:
-    /// the account is enabled and the API key, when one authenticated the
-    /// stream, is still live and still owned by the same user.
-    async fn revoked(&mut self) -> bool {
-        if self.policy.is_disabled(&self.user_id) {
-            return true;
-        }
-        if self.session_id.is_none() && self.api_key.is_none() {
-            return false;
-        }
-        if Instant::now() < self.next_revocation_check {
-            return false;
-        }
-        self.next_revocation_check = Instant::now() + Duration::from_secs(15);
-        // The in-memory set above covers a disable through the users API.
-        // The database flag also covers one set directly, which that set
-        // never sees (#319).
-        match db::users::is_disabled(&self.db, &self.user_id).await {
-            Ok(true) => return true,
-            Ok(false) => {}
-            Err(error) => {
-                tracing::error!(%error, user = %self.user_id, "failed to load SSE disabled flag");
-                return true;
-            }
-        }
-        if let Some(id) = &self.session_id {
-            use better_auth::seaorm::sea_orm::EntityTrait;
-
-            match db::auth_schema::session::Entity::find_by_id(id)
-                .one(&self.db)
-                .await
-            {
-                Ok(Some(session))
-                    if session.user_id == self.user_id
-                        && session.expires_at > chrono::Utc::now() => {}
-                Ok(_) => return true,
-                Err(error) => {
-                    tracing::error!(%error, session = %id, "failed to load SSE session");
-                    return true;
-                }
-            }
-        }
-        let Some(id) = self.api_key else {
-            return false;
-        };
-        match db::api_keys::find(&self.db, id).await {
-            Ok(Some(key)) => key.user_id != self.user_id,
-            Ok(None) => true,
-            Err(error) => {
-                tracing::error!(%error, key = id, "failed to load SSE API key");
-                true
-            }
-        }
-    }
-
-    /// The permissions the API key narrows the user's grants to, if any.
-    async fn key_permissions(&mut self) -> Option<&BTreeSet<String>> {
-        let id = self.api_key?;
-        if self.key_permissions.is_none() {
-            self.key_permissions = Some(match db::api_keys::find(&self.db, id).await {
-                Ok(Some(key)) => key.permissions,
-                Ok(None) => BTreeSet::new(),
-                Err(error) => {
-                    tracing::error!(%error, key = id, "failed to load SSE API key");
-                    BTreeSet::new()
-                }
-            });
-        }
-        self.key_permissions.as_ref()
-    }
+    access: LiveAccess,
 }
 
 /// A stream of events the caller may see. Permissions are loaded lazily and
@@ -264,14 +161,7 @@ pub fn filtered_with_shutdown(
     let state = FilterState {
         shutdown,
         rx: bus.subscribe(),
-        db,
-        policy,
-        user_id,
-        api_key,
-        session_id,
-        permissions: None,
-        key_permissions: None,
-        next_revocation_check: Instant::now(),
+        access: LiveAccess::new(db, policy, user_id, api_key, session_id),
     };
     stream::unfold(state, |mut state| async move {
         loop {
@@ -280,9 +170,9 @@ pub fn filtered_with_shutdown(
             }
             let received = tokio::select! {
                 _ = state.shutdown.cancelled() => return None,
-                _ = tokio::time::sleep_until(state.next_revocation_check),
-                    if state.session_id.is_some() || state.api_key.is_some() => {
-                    if state.revoked().await {
+                _ = tokio::time::sleep_until(state.access.next_revocation_check()),
+                    if state.access.has_credential() => {
+                    if state.access.revoked().await {
                         return None;
                     }
                     continue;
@@ -291,14 +181,14 @@ pub fn filtered_with_shutdown(
             };
             match received {
                 Ok(event) => {
-                    if state.revoked().await {
+                    if state.access.revoked().await {
                         return None;
                     }
-                    if event.kind == "permissions.changed" && !state.refresh().await {
+                    if event.kind == "permissions.changed" && !state.access.refresh().await {
                         return None;
                     }
                     if let Some(target_key) = event.target_api_key {
-                        if Some(target_key) == state.api_key {
+                        if Some(target_key) == state.access.api_key() {
                             return None;
                         }
                         continue;
@@ -306,18 +196,18 @@ pub fn filtered_with_shutdown(
                     let is_target = event
                         .target_user
                         .as_deref()
-                        .is_some_and(|target| target == state.user_id);
+                        .is_some_and(|target| target == state.access.user_id());
                     if !event.target_user_or_permission
                         && let Some(target) = &event.target_user
-                        && target != &state.user_id
+                        && target != state.access.user_id()
                     {
                         continue;
                     }
                     if let Some(permission) = event.permission {
-                        if state.permissions.is_none() && !state.refresh().await {
+                        if state.access.permissions().is_none() && !state.access.refresh().await {
                             return None;
                         }
-                        let Some(permissions) = &state.permissions else {
+                        let Some(permissions) = state.access.permissions() else {
                             continue;
                         };
                         let mut allowed = match event.library_id {
@@ -327,7 +217,7 @@ pub fn filtered_with_shutdown(
                             None => permissions.has(permission),
                         };
                         if allowed
-                            && let Some(key) = state.key_permissions().await
+                            && let Some(key) = state.access.key_permissions().await
                             && !key.contains(permission.as_str())
                         {
                             allowed = false;
@@ -356,11 +246,11 @@ pub fn filtered_with_shutdown(
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::warn!(
-                        user = %state.user_id,
+                        user = %state.access.user_id(),
                         skipped,
                         "SSE client lagged behind event bus"
                     );
-                    if !state.refresh().await {
+                    if !state.access.refresh().await {
                         return None;
                     }
                 }

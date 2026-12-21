@@ -58,6 +58,15 @@ describe('entryFor', () => {
 		});
 	});
 
+	it('guards the assistant page with ai:chat and lets ai:manage open settings', () => {
+		expect(entryFor('assistant')).toEqual({
+			title: 'Assistant',
+			path: 'assistant',
+			anyOf: ['ai:chat']
+		});
+		expect(entryFor('settings')?.anyOf).toContain('ai:manage');
+	});
+
 	it('guards the import page with import:run', () => {
 		expect(entryFor('import')?.anyOf).toEqual(['import:run']);
 	});

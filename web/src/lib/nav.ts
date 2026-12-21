@@ -13,6 +13,7 @@ export const navEntries: readonly NavEntry[] = [
 	{ title: 'TV shows', path: 'shows', anyOf: ['library:read'] },
 	{ title: 'Collections', path: 'collections', anyOf: ['library:read'] },
 	{ title: 'Add', path: 'add', anyOf: ['library:add'] },
+	{ title: 'Assistant', path: 'assistant', anyOf: ['ai:chat'] },
 	{ title: 'My requests', path: 'my-requests', anyOf: ['requests:create'] },
 	{ title: 'Requests', path: 'requests', anyOf: ['requests:approve'] },
 	{ title: 'Import', path: 'import', anyOf: ['import:run'] },
@@ -20,7 +21,7 @@ export const navEntries: readonly NavEntry[] = [
 	{
 		title: 'Settings',
 		path: 'settings',
-		anyOf: ['settings:read', 'profiles:read', 'indexers:read', 'clients:read', 'library:read']
+		anyOf: ['settings:read', 'profiles:read', 'indexers:read', 'clients:read', 'library:read', 'ai:manage']
 	},
 	{ title: 'Profiles', path: 'settings/profiles', anyOf: ['profiles:read'] },
 	{ title: 'Quality sizes', path: 'settings/quality-sizes', anyOf: ['profiles:read'] },

@@ -216,7 +216,7 @@ fn checked(
 
 /// Builds the provider client from a stored row, decrypting the key when one
 /// is stored.
-fn build_provider(
+pub(crate) fn build_provider(
     state: &AppState,
     model: &db::entities::ai_providers::Model,
 ) -> Result<Box<dyn Provider>, Problem> {

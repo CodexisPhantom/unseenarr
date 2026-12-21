@@ -7,6 +7,7 @@
 	import ClockIcon from '@lucide/svelte/icons/clock';
 	import FileCodeIcon from '@lucide/svelte/icons/file-code';
 	import ImportIcon from '@lucide/svelte/icons/folder-input';
+	import MessageCircleIcon from '@lucide/svelte/icons/message-circle';
 	import InboxIcon from '@lucide/svelte/icons/inbox';
 	import LanguagesIcon from '@lucide/svelte/icons/languages';
 	import LayersIcon from '@lucide/svelte/icons/layers';
@@ -35,6 +36,7 @@
 		shows: TvIcon,
 		collections: LayersIcon,
 		add: PlusIcon,
+		assistant: MessageCircleIcon,
 		'my-requests': ClipboardListIcon,
 		requests: InboxIcon,
 		import: ImportIcon,

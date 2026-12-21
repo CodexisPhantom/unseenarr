@@ -5,6 +5,7 @@
 //! off, so a new test file must be declared here: the last test fails when it
 //! is not. nextest still runs each test in its own process.
 
+mod ai_chat;
 mod ai_providers;
 mod api_keys;
 mod audit;
