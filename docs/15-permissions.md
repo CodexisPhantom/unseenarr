@@ -336,9 +336,9 @@ Access is scoped per library, not per root folder or per movie.
 - Scoping: per library, shipped in M11 (ADR 0012).
 - Direct per-user grants: yes, in V1.
 - Ownership transfer: yes, in V1.
-- Audit log: yes, in V1, with the permission `system:audit` (28 permissions
+- Audit log: yes, in V1, with the permission `system:audit` (30 permissions
   in total: `system:metrics` joined with #382, `requests:create` and
-  `requests:approve` with #395).
+  `requests:approve` with #395, and `ai:chat` and `ai:manage` with #521).
 - Request and approval flow: shipped in M11 (#395 to #398, ADR 0013) with
   permissions `requests:create` and `requests:approve`, per-library limits and
   expiry, and the compat API still a direct add.
