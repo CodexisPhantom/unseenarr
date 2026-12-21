@@ -335,6 +335,27 @@ pub(crate) async fn add_missing(
                         "collectionId": row.id,
                     }));
                 record(state, actor, ip, event).await;
+                let library_id = db::root_folders::find(&state.db, root_folder_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|folder| folder.library_id);
+                crate::events::emit(
+                    state,
+                    "movie.added",
+                    json!({
+                        "movieId": movie.model.id,
+                        "tmdbId": movie.model.tmdb_id,
+                        "title": movie.model.title,
+                        "year": movie.model.year,
+                        "rootFolderId": root_folder_id,
+                        "collectionId": row.id,
+                        "libraryId": library_id,
+                    }),
+                    &actor.event_actor(),
+                    Some(&format!("movie:{}", movie.model.id)),
+                )
+                .await;
             }
             // Another movie holds the folder name (the user can add this
             // one by hand with a name of their choice), or the movie is on

@@ -160,6 +160,7 @@ pub struct Actor {
     user_id: Option<String>,
     name: String,
     api_key: Option<i32>,
+    agent: Option<String>,
 }
 
 impl Actor {
@@ -174,6 +175,7 @@ impl Actor {
             user_id: Some(caller.user_id().to_owned()),
             name,
             api_key: caller.api_key(),
+            agent: caller.agent().map(str::to_owned),
         }
     }
 
@@ -182,6 +184,7 @@ impl Actor {
             user_id: Some(id.to_owned()),
             name: name.to_owned(),
             api_key: None,
+            agent: None,
         }
     }
 
@@ -191,6 +194,16 @@ impl Actor {
             user_id: None,
             name: name.to_owned(),
             api_key: None,
+            agent: None,
+        }
+    }
+
+    /// The actor an event row records: `agent:` for an agent action, else
+    /// the user id, or the recorded name for a non-user actor.
+    pub fn event_actor(&self) -> String {
+        match &self.agent {
+            Some(agent) => format!("agent:{agent}"),
+            None => self.user_id.clone().unwrap_or_else(|| self.name.clone()),
         }
     }
 }

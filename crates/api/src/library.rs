@@ -623,6 +623,20 @@ pub async fn adopt(
                         "folderName": item.folder_name,
                     }));
                 record(&state, &actor, &ip, event).await;
+                crate::events::emit(
+                    &state,
+                    "movie.added",
+                    json!({
+                        "movieId": movie.model.id,
+                        "tmdbId": movie.model.tmdb_id,
+                        "title": movie.model.title,
+                        "year": movie.model.year,
+                        "rootFolderId": body.root_folder_id,
+                    }),
+                    &actor.event_actor(),
+                    Some(&format!("movie:{}", movie.model.id)),
+                )
+                .await;
                 // Subtitle files next to the videos are recorded too. A
                 // failure is logged; the movie is adopted either way.
                 let _ = crate::subtitles::scan_movie(&state, &movie.model).await;

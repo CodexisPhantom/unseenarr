@@ -130,8 +130,18 @@ pub async fn run(state: &AppState) -> Result<SearchSummary, String> {
             tokio::time::sleep(Duration::from_millis(delay)).await;
         }
         summary.searched += 1;
-        match search_movie_profile(state.clone(), movie.clone(), Some(item.profile.id)).await {
-            Ok(found) => summary.grabbed += grab_best(state, &found.releases).await,
+        match search_movie_profile(
+            state.clone(),
+            movie.clone(),
+            Some(item.profile.id),
+            crate::events::SYSTEM_ACTOR,
+        )
+        .await
+        {
+            Ok(found) => {
+                summary.grabbed +=
+                    grab_best(state, &found.releases, crate::events::SYSTEM_ACTOR).await;
+            }
             Err(problem) => {
                 tracing::warn!(
                     movie_id = movie.model.id,
@@ -153,8 +163,15 @@ pub async fn run(state: &AppState) -> Result<SearchSummary, String> {
             if remaining == 0 {
                 break;
             }
-            let extra =
-                search_show_missing(state, show, remaining, delay, summary.searched > 0).await;
+            let extra = search_show_missing(
+                state,
+                show,
+                remaining,
+                delay,
+                summary.searched > 0,
+                crate::events::SYSTEM_ACTOR,
+            )
+            .await;
             summary.searched += extra.searched;
             summary.grabbed += extra.grabbed;
         }
@@ -173,6 +190,7 @@ pub(crate) async fn search_show_missing(
     max_searches: usize,
     delay_ms: u64,
     delay_first: bool,
+    actor: &str,
 ) -> SearchSummary {
     let mut summary = SearchSummary::default();
     if max_searches == 0 {
@@ -265,11 +283,12 @@ pub(crate) async fn search_show_missing(
                 TvTarget::Season(*season),
                 None,
                 false,
+                actor,
             )
             .await
             {
                 Ok(found) => {
-                    let grabbed = grab_best_tv(state, &found.releases).await;
+                    let grabbed = grab_best_tv(state, &found.releases, actor).await;
                     summary.grabbed += grabbed;
                     season_grabbed = grabbed > 0;
                 }
@@ -312,10 +331,11 @@ pub(crate) async fn search_show_missing(
                 TvTarget::Episode(episode.id),
                 None,
                 false,
+                actor,
             )
             .await
             {
-                Ok(found) => summary.grabbed += grab_best_tv(state, &found.releases).await,
+                Ok(found) => summary.grabbed += grab_best_tv(state, &found.releases, actor).await,
                 Err(problem) => {
                     tracing::warn!(
                         episode_id = episode.id,
@@ -335,6 +355,7 @@ pub(crate) async fn search_show_missing(
 pub(crate) async fn search_tv_episodes(
     state: &AppState,
     episode_ids: &[i32],
+    actor: &str,
 ) -> Result<SearchSummary, String> {
     let mut summary = SearchSummary::default();
     for episode_id in episode_ids {
@@ -371,10 +392,11 @@ pub(crate) async fn search_tv_episodes(
             TvTarget::Episode(*episode_id),
             None,
             false,
+            actor,
         )
         .await
         {
-            Ok(found) => summary.grabbed += grab_best_tv(state, &found.releases).await,
+            Ok(found) => summary.grabbed += grab_best_tv(state, &found.releases, actor).await,
             Err(problem) => {
                 tracing::warn!(
                     episode_id,
@@ -413,11 +435,11 @@ pub(crate) async fn sleep_delay(delay_ms: u64) {
 }
 
 /// Grabs the best accepted TV release, if any.
-async fn grab_best_tv(state: &AppState, releases: &[TvRelease]) -> u32 {
+async fn grab_best_tv(state: &AppState, releases: &[TvRelease], actor: &str) -> u32 {
     let Some(release) = releases.iter().find(|release| release.accepted) else {
         return 0;
     };
-    match grab_cached(state, &release.id).await {
+    match grab_cached(state, &release.id, actor).await {
         Ok(_) => 1,
         Err(problem) => {
             tracing::warn!(
@@ -456,6 +478,7 @@ pub(crate) async fn profile_wanted(
 pub(crate) async fn search_movie(
     state: &AppState,
     movie: &db::movies::Movie,
+    actor: &str,
 ) -> Result<SearchSummary, Problem> {
     let today = today();
     if !is_available(
@@ -482,19 +505,20 @@ pub(crate) async fn search_movie(
             continue;
         }
         summary.searched += 1;
-        let found = search_movie_profile(state.clone(), movie.clone(), Some(profile.id)).await?;
-        summary.grabbed += grab_best(state, &found.releases).await;
+        let found =
+            search_movie_profile(state.clone(), movie.clone(), Some(profile.id), actor).await?;
+        summary.grabbed += grab_best(state, &found.releases, actor).await;
     }
     Ok(summary)
 }
 
 /// Grabs the best accepted release, if any. A failure is logged and does not
 /// stop the other profiles.
-async fn grab_best(state: &AppState, releases: &[crate::releases::Release]) -> u32 {
+async fn grab_best(state: &AppState, releases: &[crate::releases::Release], actor: &str) -> u32 {
     let Some(release) = releases.iter().find(|release| release.accepted) else {
         return 0;
     };
-    match grab_cached(state, &release.id).await {
+    match grab_cached(state, &release.id, actor).await {
         Ok(_) => 1,
         Err(problem) => {
             tracing::warn!(
@@ -571,7 +595,9 @@ pub async fn search_movie_now(
         movie.model.root_folder_id,
     )
     .await?;
-    Ok(Json(search_movie(&state, &movie).await?))
+    Ok(Json(
+        search_movie(&state, &movie, &crate::events::actor_of(&caller)).await?,
+    ))
 }
 
 /// Searches the missing episodes of one show now.
@@ -597,6 +623,14 @@ pub async fn search_show_now(
         .ok_or_else(Problem::not_found)?;
     ensure_root_folder_access(&state, &caller, Permission::SearchRun, show.root_folder_id).await?;
     Ok(Json(
-        search_show_missing(&state, &show, usize::MAX, 0, false).await,
+        search_show_missing(
+            &state,
+            &show,
+            usize::MAX,
+            0,
+            false,
+            &crate::events::actor_of(&caller),
+        )
+        .await,
     ))
 }

@@ -415,7 +415,7 @@ async fn grab_movie(
             decision.quality.id(),
             decision.custom_format_score(),
         );
-        match send_to_client(state, &cached).await {
+        match send_to_client(state, &cached, crate::events::SYSTEM_ACTOR).await {
             Ok(download) => {
                 tracing::info!(
                     movie_id = movie.model.id,
@@ -556,7 +556,7 @@ async fn grab_show_season(
         decision.quality.id(),
         decision.custom_format_score(),
     );
-    match send_to_client(state, &cached).await {
+    match send_to_client(state, &cached, crate::events::SYSTEM_ACTOR).await {
         Ok(download) => {
             tracing::info!(
                 show_id = show.id,

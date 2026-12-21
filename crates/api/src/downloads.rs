@@ -217,6 +217,38 @@ impl Poller {
                         continue;
                     };
                     changed += 1;
+                    if decision.state == DownloadState::Completed {
+                        let completed_payload = match (row.movie_id, row.show_id) {
+                            (Some(movie_id), _) => serde_json::json!({
+                                "movieId": movie_id,
+                                "movieTitle": row.title,
+                                "downloadId": row.download.id,
+                                "releaseTitle": after.release_title,
+                                "contentPath": after.content_path,
+                            }),
+                            (None, Some(show_id)) => serde_json::json!({
+                                "showId": show_id,
+                                "showTitle": row.title,
+                                "episodeIds": row.episode_ids,
+                                "downloadId": row.download.id,
+                                "releaseTitle": after.release_title,
+                                "contentPath": after.content_path,
+                            }),
+                            (None, None) => serde_json::json!({
+                                "downloadId": row.download.id,
+                                "releaseTitle": after.release_title,
+                                "contentPath": after.content_path,
+                            }),
+                        };
+                        crate::events::emit(
+                            state,
+                            "download.completed",
+                            completed_payload,
+                            crate::events::SYSTEM_ACTOR,
+                            Some(&format!("download:{}", row.download.id)),
+                        )
+                        .await;
+                    }
                     if decision.state == DownloadState::Failed {
                         failed += 1;
                         if let (Some(client), Observation::Present { .. }) =
@@ -311,13 +343,24 @@ impl Poller {
                                 "could not record the blocklisted release in history"
                             );
                         }
-                        crate::notifications::notify(state, "failed", failed_payload).await;
+                        crate::events::emit(
+                            state,
+                            "download.failed",
+                            failed_payload,
+                            crate::events::SYSTEM_ACTOR,
+                            Some(&format!("download:{}", row.download.id)),
+                        )
+                        .await;
                         // The failed release is blocklisted, so look for another.
                         if let Some(movie_id) = row.movie_id {
                             match db::movies::find(&state.db, movie_id).await {
                                 Ok(Some(movie)) => {
-                                    if let Err(problem) =
-                                        crate::missing_search::search_movie(state, &movie).await
+                                    if let Err(problem) = crate::missing_search::search_movie(
+                                        state,
+                                        &movie,
+                                        crate::events::SYSTEM_ACTOR,
+                                    )
+                                    .await
                                     {
                                         tracing::warn!(
                                             movie_id = movie.model.id,
@@ -337,9 +380,12 @@ impl Poller {
                                 }
                             }
                         } else if row.show_id.is_some()
-                            && let Err(error) =
-                                crate::missing_search::search_tv_episodes(state, &row.episode_ids)
-                                    .await
+                            && let Err(error) = crate::missing_search::search_tv_episodes(
+                                state,
+                                &row.episode_ids,
+                                crate::events::SYSTEM_ACTOR,
+                            )
+                            .await
                         {
                             tracing::warn!(
                                 download_id = row.download.id,

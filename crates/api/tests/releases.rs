@@ -1500,6 +1500,14 @@ async fn requires_auth_and_search_run_permission_and_handles_missing_movie() {
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["releases"], json!([]));
     assert_eq!(reply["indexerErrors"], json!([]));
+    let stored = db::events::list(&fx.app.state.db).await.unwrap();
+    let empty: Vec<_> = stored
+        .iter()
+        .filter(|event| event.kind == "search.empty")
+        .collect();
+    assert_eq!(empty.len(), 1);
+    assert_eq!(empty[0].payload["movieId"], json!(movie_id));
+    assert_eq!(empty[0].dedupe_key, None);
 
     // 404 for unknown movie.
     let (status, _, reply) = fx

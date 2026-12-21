@@ -506,7 +506,8 @@ pub async fn search_movie(
     )
     .await?;
 
-    let result = search_movie_profile(state, movie, params.profile_id).await?;
+    let actor = crate::events::actor_of(&caller);
+    let result = search_movie_profile(state, movie, params.profile_id, &actor).await?;
     Ok(Json(result))
 }
 
@@ -519,6 +520,7 @@ pub(crate) async fn search_movie_profile(
     state: AppState,
     movie: db::movies::Movie,
     profile_id: Option<i32>,
+    actor: &str,
 ) -> Result<MovieReleases, Problem> {
     let scoring_input = scoring_input(&state, &movie, profile_id).await?;
 
@@ -895,6 +897,25 @@ pub(crate) async fn search_movie_profile(
     }
 
     state.search_cache.insert_batch(cache_entries);
+
+    if !releases.iter().any(|release| release.accepted) {
+        crate::events::emit(
+            &state,
+            "search.empty",
+            serde_json::json!({
+                "movieId": movie.model.id,
+                "movieTitle": movie.model.title,
+                "tmdbId": movie.model.tmdb_id,
+                "movieProfileId": scoring_input.movie_profile_id,
+                "qualityProfileId": scoring_input.quality_profile_id,
+                "releases": releases.len(),
+                "indexerErrors": indexer_errors.len(),
+            }),
+            actor,
+            None,
+        )
+        .await;
+    }
 
     Ok(MovieReleases {
         movie_id: movie.model.id,

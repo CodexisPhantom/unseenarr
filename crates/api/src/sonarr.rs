@@ -498,12 +498,14 @@ async fn run_command(
                         continue;
                     }
                     let remaining = limit.saturating_sub(searched as usize);
+                    let actor = crate::events::actor_of(&caller);
                     let part = crate::missing_search::search_show_missing(
                         &state,
                         &show,
                         remaining,
                         delay,
                         searched > 0,
+                        &actor,
                     )
                     .await;
                     searched += part.searched;

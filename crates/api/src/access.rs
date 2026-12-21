@@ -72,6 +72,8 @@ pub struct Caller {
     api_key: Option<i32>,
     /// The better-auth session that authenticated the request, if any.
     session_id: Option<String>,
+    /// The agent behind a tool call, when one drives this request (ADR 0015).
+    agent: Option<String>,
 }
 
 impl Caller {
@@ -90,7 +92,22 @@ impl Caller {
             permissions,
             api_key,
             session_id,
+            agent: None,
         }
+    }
+
+    /// Marks the caller as an AI agent acting for its user. Events carry an
+    /// `agent:` actor for such requests.
+    #[must_use]
+    pub fn with_agent(mut self, agent: impl Into<String>) -> Self {
+        self.agent = Some(agent.into());
+        self
+    }
+
+    /// The agent driving this request, if any.
+    #[must_use]
+    pub fn agent(&self) -> Option<&str> {
+        self.agent.as_deref()
     }
 
     #[must_use]
@@ -1015,6 +1032,7 @@ mod tests {
             permissions: EffectivePermissions::new(true, Vec::<&str>::new()),
             session_id: api_key.is_none().then(|| "session-1".to_owned()),
             api_key,
+            agent: None,
         }
     }
 

@@ -414,7 +414,9 @@ async fn run_command(
                         missing_search::sleep_delay(delay).await;
                     }
                     searched += 1;
-                    if let Err(problem) = missing_search::search_movie(&state, &movie).await {
+                    let actor = crate::events::actor_of(&caller);
+                    if let Err(problem) = missing_search::search_movie(&state, &movie, &actor).await
+                    {
                         tracing::warn!(
                             movie_id,
                             detail = %problem.title,

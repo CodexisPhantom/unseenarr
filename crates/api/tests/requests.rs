@@ -567,6 +567,20 @@ async fn a_request_is_created_pending_and_approval_fulfils_it_with_the_chosen_pr
     assert_eq!(movie["rootFolderId"], lib.root);
     assert_eq!(movie["profiles"][0]["qualityProfileId"], lib.uhd);
 
+    let stored = db::events::list(&lib.app.state.db).await.unwrap();
+    assert_eq!(
+        stored
+            .iter()
+            .map(|event| event.kind.as_str())
+            .collect::<Vec<_>>(),
+        ["movie.requested", "movie.added"]
+    );
+    assert_eq!(stored[0].payload["requestId"], json!(request_id));
+    assert_eq!(stored[0].actor, requester_id);
+    assert_eq!(stored[0].dedupe_key, Some(format!("request:{request_id}")));
+    assert_eq!(stored[1].payload["movieId"], json!(movie_id));
+    assert_eq!(stored[1].dedupe_key, Some(format!("movie:{movie_id}")));
+
     // Each transition audited once, and the fulfilled row names the movie.
     assert_eq!(lib.app.audit("request.created").await.len(), 1);
     assert_eq!(lib.app.audit("request.approved").await.len(), 1);

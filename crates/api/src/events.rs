@@ -70,6 +70,52 @@ impl EventBus {
     }
 }
 
+/// Actor of an event caused by the system rather than a person.
+pub const SYSTEM_ACTOR: &str = "system";
+
+/// The actor an event row records for a caller: `agent:<name>` for an agent
+/// action, else the user id.
+#[must_use]
+pub fn actor_of(caller: &Caller) -> String {
+    match caller.agent() {
+        Some(agent) => format!("agent:{agent}"),
+        None => caller.user_id().to_owned(),
+    }
+}
+
+/// The notification event name a domain event maps to, if any.
+fn notification_event(kind: &str) -> Option<&'static str> {
+    match kind {
+        "release.grabbed" => Some("grabbed"),
+        "import.completed" => Some("imported"),
+        "download.failed" | "import.failed" => Some("failed"),
+        "movie.requested" => Some("request_created"),
+        _ => None,
+    }
+}
+
+/// Stores a domain event and queues the notifications it maps to. Never
+/// fails the caller: a storage error is logged and notifications still go out.
+pub async fn emit(
+    state: &AppState,
+    kind: &str,
+    payload: Value,
+    actor: &str,
+    dedupe_key: Option<&str>,
+) {
+    let notify =
+        match db::events::emit_new(&state.db, kind, payload.clone(), actor, dedupe_key).await {
+            Ok(emitted) => emitted.inserted,
+            Err(error) => {
+                tracing::warn!(%error, kind, "could not store a domain event");
+                true
+            }
+        };
+    if notify && let Some(event) = notification_event(kind) {
+        crate::notifications::notify(state, event, payload).await;
+    }
+}
+
 struct FilterState {
     /// Ends the stream when shutdown begins, so graceful HTTP shutdown is
     /// not held open by idle SSE connections (issue #374).
@@ -364,4 +410,23 @@ pub async fn stream_events(
         axum::http::HeaderValue::from_static("no"),
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use unseenarr_core::permission::EffectivePermissions;
+
+    use super::*;
+
+    #[test]
+    fn actor_of_marks_agent_callers() {
+        let caller = Caller::new(
+            "user-1",
+            EffectivePermissions::new(false, ["library:read"]),
+            None,
+            None,
+        );
+        assert_eq!(actor_of(&caller), "user-1");
+        assert_eq!(actor_of(&caller.with_agent("assistant")), "agent:assistant");
+    }
 }

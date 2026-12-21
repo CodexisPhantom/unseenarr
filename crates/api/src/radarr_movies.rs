@@ -836,17 +836,36 @@ pub async fn create_movie(
         }
     })?;
 
+    let actor = Actor::of(&state, &caller).await;
     let event = Event::new("movie.created")
         .target("movie", created.model.id)
         .data(json!({ "title": created.model.title, "tmdbId": created.model.tmdb_id }));
-    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    record(&state, &actor, &ip, event).await;
+    crate::events::emit(
+        &state,
+        "movie.added",
+        json!({
+            "movieId": created.model.id,
+            "tmdbId": created.model.tmdb_id,
+            "title": created.model.title,
+            "year": created.model.year,
+            "rootFolderId": folder.id,
+            "libraryId": library_id,
+        }),
+        &actor.event_actor(),
+        Some(&format!("movie:{}", created.model.id)),
+    )
+    .await;
     state.publish_movie_changed_in_library(created.model.id, library_id);
     if add.search_for_movie && created.model.monitored {
         if caller.allows_in_library(Permission::SearchRun, library_id) {
             let state = state.clone();
             let created = created.clone();
+            let search_actor = crate::events::actor_of(&caller);
             tokio::spawn(async move {
-                if let Err(problem) = crate::missing_search::search_movie(&state, &created).await {
+                if let Err(problem) =
+                    crate::missing_search::search_movie(&state, &created, &search_actor).await
+                {
                     tracing::warn!(
                         movie_id = created.model.id,
                         detail = %problem.title,

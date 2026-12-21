@@ -600,6 +600,32 @@ async fn a_grab_an_import_and_a_failure_each_notify_the_target_once() {
         .await
         .unwrap();
     assert!(left.is_empty(), "sent deliveries leave the queue");
+
+    let events = db::events::list(&app.state.db).await.unwrap();
+    let mut kinds: Vec<_> = events.iter().map(|event| event.kind.as_str()).collect();
+    kinds.sort_unstable();
+    assert_eq!(
+        kinds,
+        ["import.completed", "import.failed", "release.grabbed"]
+    );
+    for event in &events {
+        assert_eq!(event.payload["movieId"], json!(movie_id));
+        assert!(
+            event
+                .dedupe_key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("download:"))
+        );
+    }
+    for kind in ["import.completed", "import.failed"] {
+        let event = events.iter().find(|event| event.kind == kind).unwrap();
+        assert_eq!(event.actor, "system");
+    }
+    let grabbed = events
+        .iter()
+        .find(|event| event.kind == "release.grabbed")
+        .unwrap();
+    assert_ne!(grabbed.actor, "system");
 }
 
 #[tokio::test]
@@ -690,6 +716,16 @@ async fn a_failed_download_notifies_the_target() {
         .await
         .unwrap();
     assert!(left.is_empty());
+
+    let events = db::events::list(&app.state.db).await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, "download.failed");
+    assert_eq!(events[0].actor, "system");
+    assert_eq!(events[0].payload["movieId"], json!(movie_id));
+    assert_eq!(
+        events[0].dedupe_key,
+        Some(format!("download:{}", download.id))
+    );
 }
 
 #[tokio::test]

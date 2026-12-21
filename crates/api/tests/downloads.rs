@@ -479,6 +479,13 @@ async fn finished_torrent_completes() {
     let (state, _, completed_at) = app.state_of(id).await;
     assert_eq!(state, "completed");
     assert!(completed_at.is_some());
+
+    let events = db::events::list(&app.state.db).await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, "download.completed");
+    assert_eq!(events[0].actor, "system");
+    assert_eq!(events[0].payload["movieId"], json!(movie_id));
+    assert_eq!(events[0].dedupe_key, Some(format!("download:{id}")));
 }
 
 #[tokio::test]
