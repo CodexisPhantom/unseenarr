@@ -20,6 +20,9 @@ use reqwest::{Client, ClientBuilder, Method, Proxy as ReqwestProxy, RequestBuild
 use tokio::sync::Mutex as AsyncMutex;
 
 const MAX_REDIRECTS: usize = 5;
+/// The largest response body accepted from an outbound request or an
+/// in-process API call.
+pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// A minimum delay between requests that share it (docs/08-integrations.md).
 /// Clones share the time of the previous request, so an indexer's caps call,

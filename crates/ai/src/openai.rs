@@ -4,13 +4,13 @@
 use std::fmt;
 
 use async_trait::async_trait;
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::CONTENT_TYPE;
 use serde::Deserialize;
 use unseenarr_core::http::OutboundClient;
 
 use crate::{
-    ChatMessage, Provider, ProviderError, ProviderTest, invalid_answer, missing_reply,
-    request_failed, status_failed, wire_messages,
+    ChatMessage, Provider, ProviderError, ProviderTest, answer, invalid_answer, missing_reply,
+    read_answer, request, wire_messages,
 };
 
 pub struct OpenAiCompatibleClient {
@@ -31,7 +31,6 @@ impl fmt::Debug for OpenAiCompatibleClient {
 
 #[derive(Deserialize)]
 struct ModelsAnswer {
-    #[serde(default)]
     data: Vec<ModelEntry>,
 }
 
@@ -67,35 +66,6 @@ impl OpenAiCompatibleClient {
             model: model.to_owned(),
         }
     }
-
-    fn request(
-        &self,
-        method: reqwest::Method,
-        path: &str,
-    ) -> Result<reqwest::RequestBuilder, ProviderError> {
-        let url = format!("{}{path}", self.base_url);
-        let request = self
-            .http
-            .request(method, &url)?
-            .header(ACCEPT, "application/json");
-        let request = match &self.api_key {
-            Some(key) => request.header(AUTHORIZATION, format!("Bearer {key}")),
-            None => request,
-        };
-        Ok(request)
-    }
-
-    async fn answer(
-        &self,
-        request: reqwest::RequestBuilder,
-    ) -> Result<reqwest::Response, ProviderError> {
-        let response = request.send().await.map_err(request_failed)?;
-        if response.status().is_success() {
-            Ok(response)
-        } else {
-            Err(status_failed(response.status()))
-        }
-    }
 }
 
 #[async_trait]
@@ -106,12 +76,17 @@ impl Provider for OpenAiCompatibleClient {
             "messages": wire_messages(messages),
             "stream": false,
         });
-        let request = self
-            .request(reqwest::Method::POST, "/chat/completions")?
-            .header(CONTENT_TYPE, "application/json")
-            .body(body.to_string());
-        let response = self.answer(request).await?;
-        let bytes = response.bytes().await.map_err(request_failed)?;
+        let request = request(
+            &self.http,
+            &self.base_url,
+            self.api_key.as_deref(),
+            reqwest::Method::POST,
+            "/chat/completions",
+        )?
+        .header(CONTENT_TYPE, "application/json")
+        .body(body.to_string());
+        let response = answer(request).await?;
+        let bytes = read_answer(response).await?;
         let answer: ChatAnswer = serde_json::from_slice(&bytes).map_err(|_| invalid_answer())?;
         answer
             .choices
@@ -121,14 +96,21 @@ impl Provider for OpenAiCompatibleClient {
     }
 
     async fn test(&self) -> Result<ProviderTest, ProviderError> {
-        let request = self.request(reqwest::Method::GET, "/models")?;
-        let response = self.answer(request).await?;
-        let bytes = response.bytes().await.map_err(request_failed)?;
+        let request = request(
+            &self.http,
+            &self.base_url,
+            self.api_key.as_deref(),
+            reqwest::Method::GET,
+            "/models",
+        )?;
+        let response = answer(request).await?;
+        let bytes = read_answer(response).await?;
         let answer: ModelsAnswer = serde_json::from_slice(&bytes).map_err(|_| invalid_answer())?;
         let models = answer
             .data
             .into_iter()
             .map(|model| model.id)
+            .filter(|id| !id.is_empty())
             .collect::<Vec<_>>();
         if !models.iter().any(|id| id == &self.model) {
             return Err(ProviderError::ModelMissing(self.model.clone()));
@@ -209,6 +191,49 @@ mod tests {
             client(&server, Some("bad"), "gpt-test").test().await,
             Err(ProviderError::Unauthorized)
         );
+    }
+
+    #[tokio::test]
+    async fn test_rejects_an_answer_without_data_and_skips_empty_ids() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client(&server, None, "gpt-test").test().await,
+            Err(invalid_answer())
+        );
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{ "id": "" }, { "id": "gpt-test" }]
+            })))
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client(&server, None, "gpt-test").test().await,
+            Ok(ProviderTest {
+                model: "gpt-test".into(),
+                models: 1
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_over_the_size_limit_is_refused() {
+        let server = MockServer::start().await;
+        let body = vec![b'x'; unseenarr_core::http::MAX_RESPONSE_BYTES + 1];
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+            .mount(&server)
+            .await;
+        let error = client(&server, None, "gpt-test").test().await.unwrap_err();
+        assert!(matches!(error, ProviderError::Unavailable(_)), "{error}");
     }
 
     #[tokio::test]

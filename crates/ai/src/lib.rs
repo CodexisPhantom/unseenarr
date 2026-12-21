@@ -4,8 +4,9 @@
 use std::fmt;
 
 use async_trait::async_trait;
+use reqwest::header::{ACCEPT, AUTHORIZATION};
 use serde_json::Value;
-use unseenarr_core::http::{OutboundClient, UrlError};
+use unseenarr_core::http::{MAX_RESPONSE_BYTES, OutboundClient, UrlError};
 
 mod ollama;
 mod openai;
@@ -147,6 +148,48 @@ pub(crate) fn wire_messages(messages: &[ChatMessage]) -> Vec<Value> {
         .collect()
 }
 
+pub(crate) fn request(
+    http: &OutboundClient,
+    base_url: &str,
+    api_key: Option<&str>,
+    method: reqwest::Method,
+    path: &str,
+) -> Result<reqwest::RequestBuilder, ProviderError> {
+    let url = format!("{base_url}{path}");
+    let request = http
+        .request(method, &url)?
+        .header(ACCEPT, "application/json");
+    let request = match api_key {
+        Some(key) => request.header(AUTHORIZATION, format!("Bearer {key}")),
+        None => request,
+    };
+    Ok(request)
+}
+
+pub(crate) async fn answer(
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, ProviderError> {
+    let response = request.send().await.map_err(request_failed)?;
+    if response.status().is_success() {
+        Ok(response)
+    } else {
+        Err(status_failed(response.status()))
+    }
+}
+
+pub(crate) async fn read_answer(mut response: reqwest::Response) -> Result<Vec<u8>, ProviderError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(request_failed)? {
+        if chunk.len() > MAX_RESPONSE_BYTES - body.len() {
+            return Err(ProviderError::Unavailable(
+                "the answer was too large".to_owned(),
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 pub(crate) fn request_failed(error: reqwest::Error) -> ProviderError {
     // `without_url`: the error must not echo an address or credentials.
     ProviderError::Unavailable(error.without_url().to_string())
@@ -190,6 +233,41 @@ mod tests {
                 serde_json::json!({ "role": "system", "content": "be brief" }),
                 serde_json::json!({ "role": "user", "content": "hello" }),
             ]
+        );
+    }
+
+    #[test]
+    fn client_builds_known_kinds_and_rejects_unknown_ones() {
+        let http = OutboundClient::new().unwrap();
+        assert!(
+            client(
+                OPENAI_COMPATIBLE,
+                http.clone(),
+                "https://api.openai.example/v1",
+                None,
+                "gpt-test",
+            )
+            .is_some()
+        );
+        assert!(
+            client(
+                OLLAMA,
+                http.clone(),
+                "http://ollama:11434",
+                None,
+                "llama3.2"
+            )
+            .is_some()
+        );
+        assert!(
+            client(
+                "anthropic",
+                http,
+                "https://api.anthropic.example",
+                None,
+                "claude"
+            )
+            .is_none()
         );
     }
 

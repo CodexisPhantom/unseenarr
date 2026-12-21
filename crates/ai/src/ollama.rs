@@ -4,13 +4,13 @@
 use std::fmt;
 
 use async_trait::async_trait;
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::CONTENT_TYPE;
 use serde::Deserialize;
 use unseenarr_core::http::OutboundClient;
 
 use crate::{
-    ChatMessage, Provider, ProviderError, ProviderTest, invalid_answer, missing_reply,
-    request_failed, status_failed, wire_messages,
+    ChatMessage, Provider, ProviderError, ProviderTest, answer, invalid_answer, missing_reply,
+    read_answer, request, wire_messages,
 };
 
 pub struct OllamaClient {
@@ -31,7 +31,6 @@ impl fmt::Debug for OllamaClient {
 
 #[derive(Deserialize)]
 struct TagsAnswer {
-    #[serde(default)]
     models: Vec<TagEntry>,
 }
 
@@ -62,35 +61,6 @@ impl OllamaClient {
         }
     }
 
-    fn request(
-        &self,
-        method: reqwest::Method,
-        path: &str,
-    ) -> Result<reqwest::RequestBuilder, ProviderError> {
-        let url = format!("{}{path}", self.base_url);
-        let request = self
-            .http
-            .request(method, &url)?
-            .header(ACCEPT, "application/json");
-        let request = match &self.api_key {
-            Some(key) => request.header(AUTHORIZATION, format!("Bearer {key}")),
-            None => request,
-        };
-        Ok(request)
-    }
-
-    async fn answer(
-        &self,
-        request: reqwest::RequestBuilder,
-    ) -> Result<reqwest::Response, ProviderError> {
-        let response = request.send().await.map_err(request_failed)?;
-        if response.status().is_success() {
-            Ok(response)
-        } else {
-            Err(status_failed(response.status()))
-        }
-    }
-
     fn offers(&self, name: &str) -> bool {
         name == self.model
             || name
@@ -107,12 +77,17 @@ impl Provider for OllamaClient {
             "messages": wire_messages(messages),
             "stream": false,
         });
-        let request = self
-            .request(reqwest::Method::POST, "/api/chat")?
-            .header(CONTENT_TYPE, "application/json")
-            .body(body.to_string());
-        let response = self.answer(request).await?;
-        let bytes = response.bytes().await.map_err(request_failed)?;
+        let request = request(
+            &self.http,
+            &self.base_url,
+            self.api_key.as_deref(),
+            reqwest::Method::POST,
+            "/api/chat",
+        )?
+        .header(CONTENT_TYPE, "application/json")
+        .body(body.to_string());
+        let response = answer(request).await?;
+        let bytes = read_answer(response).await?;
         let answer: ChatAnswer = serde_json::from_slice(&bytes).map_err(|_| invalid_answer())?;
         answer
             .message
@@ -121,9 +96,15 @@ impl Provider for OllamaClient {
     }
 
     async fn test(&self) -> Result<ProviderTest, ProviderError> {
-        let request = self.request(reqwest::Method::GET, "/api/tags")?;
-        let response = self.answer(request).await?;
-        let bytes = response.bytes().await.map_err(request_failed)?;
+        let request = request(
+            &self.http,
+            &self.base_url,
+            self.api_key.as_deref(),
+            reqwest::Method::GET,
+            "/api/tags",
+        )?;
+        let response = answer(request).await?;
+        let bytes = read_answer(response).await?;
         let answer: TagsAnswer = serde_json::from_slice(&bytes).map_err(|_| invalid_answer())?;
         let models = answer
             .models
@@ -193,6 +174,20 @@ mod tests {
         assert_eq!(
             client(&server, None, "llama3.2").test().await,
             Err(ProviderError::ModelMissing("llama3.2".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rejects_an_answer_without_models() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client(&server, None, "llama3.2").test().await,
+            Err(invalid_answer())
         );
     }
 
