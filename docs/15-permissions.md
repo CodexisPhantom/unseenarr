@@ -74,6 +74,27 @@ Rules that come with them:
 - Escalation and library scoping follow the existing rules with no additions:
   an editor can only grant `requests:*` they hold for the target libraries.
 
+## AI agent and MCP (design, ADR 0015)
+
+Decided in the AI and MCP design (#518, ADR 0015); the permissions join the
+catalog above with #521, so this section is not part of the catalog yet:
+
+| Planned permission | Meaning |
+|---|---|
+| `ai:chat` | Use the assistant: own chat threads, and approve or deny the pending tool calls of those threads |
+| `ai:manage` | Create and change AI providers and rules, and see pending approvals of other users |
+
+Rules that come with them:
+
+- A tool call, from chat, from a rule or from MCP, needs the permission of the
+  underlying action in the caller's libraries. `ai:chat` never widens it. A
+  caller does not see tools it cannot use.
+- A rule runs as the user who created it. It stops when that user is disabled
+  or loses a permission the rule's tools need.
+- Approving a pending call re-checks the approver's permissions at that moment.
+- MCP has no permission of its own: the API key's permission subset decides
+  what the key may do over MCP.
+
 ## Import lists (design, ADR 0014)
 
 Decided in the import list design (#462, ADR 0014); the permissions join
