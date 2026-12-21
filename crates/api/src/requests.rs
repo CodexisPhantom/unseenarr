@@ -716,14 +716,21 @@ pub async fn create_request(
         .data(data);
     let actor = Actor::of(&state, &caller).await;
     record(&state, &actor, &ip, event).await;
-    crate::events::emit(
-        &state,
-        "movie.requested",
-        notification_payload(&created),
-        &actor.event_actor(),
-        Some(&format!("request:{}", created.id)),
-    )
-    .await;
+    match kind {
+        TargetKind::Movie => {
+            crate::events::emit(
+                &state,
+                "movie.requested",
+                notification_payload(&created),
+                &actor.event_actor(),
+                Some(&format!("request:{}", created.id)),
+            )
+            .await;
+        }
+        TargetKind::Show => {
+            notify(&state, "request_created", notification_payload(&created)).await;
+        }
+    }
     publish_updated(&state, &created);
     Ok((StatusCode::CREATED, Json(created.into())))
 }
