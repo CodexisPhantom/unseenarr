@@ -622,6 +622,89 @@ async fn retry_imports_a_download_after_its_source_path_appears() {
 }
 
 #[tokio::test]
+async fn a_retried_import_that_fails_again_records_and_notifies_again() {
+    let hook = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(2)
+        .mount(&hook)
+        .await;
+
+    let app = App::new().await;
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/settings/notifications",
+            Some(json!({
+                "name": "Hooks",
+                "kind": "webhook",
+                "url": format!("{}/hook", hook.uri()),
+                "events": ["failed"],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let library = tempfile::tempdir().unwrap();
+    let (movie_id, profile_id) = app.seed_movie_in(&library.path().to_string_lossy()).await;
+    let source = library.path().join("The.Matrix.Reloaded.2003.1080p.mkv");
+    let download = db::downloads::create(
+        &app.state.db,
+        NewDownload {
+            movie_id,
+            movie_profile_id: Some(profile_id),
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "failed-retry".into(),
+            release_title: "The.Matrix.Reloaded.2003.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 5,
+            state: "completed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::downloads::set_content_path(&app.state.db, download.id, &source.to_string_lossy())
+        .await
+        .unwrap();
+
+    let summary = api::importer::run_pending(&app.state).await;
+    assert_eq!((summary.imported, summary.failed), (0, 1));
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/queue/{}/retry", download.id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["state"], "importFailed", "{reply}");
+
+    let failures: Vec<_> = db::events::list(&app.state.db)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "import.failed")
+        .collect();
+    assert_eq!(failures.len(), 2);
+    assert!(failures.iter().all(|event| event.dedupe_key.is_none()));
+    for event in &failures {
+        assert_eq!(event.payload["downloadId"], json!(download.id));
+        assert_eq!(event.actor, "system");
+    }
+    assert_eq!(api::notifications::deliver_pending(&app.state).await, 2);
+    let bodies = hook.received_requests().await.unwrap();
+    assert_eq!(bodies.len(), 2);
+    for request in bodies {
+        let body: Value = request.body_json().unwrap();
+        assert_eq!(body["event"], "failed");
+        assert_eq!(body["downloadId"], json!(download.id));
+    }
+}
+
+#[tokio::test]
 async fn two_concurrent_retries_import_once() {
     let app = App::new().await;
     let library = tempfile::tempdir().unwrap();

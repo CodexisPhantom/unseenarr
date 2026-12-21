@@ -13,6 +13,7 @@ pub mod downloads;
 pub mod episode_file_episodes;
 pub mod episode_files;
 pub mod episodes;
+pub mod events;
 pub mod history;
 pub mod import_exclusions;
 pub mod import_map;

@@ -51,6 +51,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0039IndexerBackoff),
             Box::new(M0040DownloadPollTracking),
             Box::new(M0041AiProviders),
+            Box::new(M0042DomainEvents),
         ]
     }
 }
@@ -2982,5 +2983,46 @@ CREATE TABLE IF NOT EXISTS ai_providers (
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         execute_sql(manager, "DROP TABLE IF EXISTS ai_providers").await
+    }
+}
+
+struct M0042DomainEvents;
+
+impl MigrationName for M0042DomainEvents {
+    fn name(&self) -> &str {
+        "m0042_domain_events"
+    }
+}
+
+/// Persisted domain events for rules and notifications (ADR 0015,
+/// docs/04-database.md, "Events"). A dedupe key is unique within one kind;
+/// repeated emits return the stored row. `dedupe_key` is null for events
+/// that have no natural identity.
+const M0042_UP: &str = r#"
+CREATE TABLE IF NOT EXISTS events (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    kind text NOT NULL,
+    payload json NOT NULL,
+    actor text NOT NULL,
+    dedupe_key text,
+    created_at text NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS events_kind_dedupe_key
+    ON events (kind, dedupe_key) WHERE dedupe_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS events_kind_created_at ON events (kind, created_at);
+"#;
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0042DomainEvents {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(manager, M0042_UP).await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(manager, "DROP TABLE IF EXISTS events").await
     }
 }

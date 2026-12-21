@@ -466,6 +466,7 @@ async fn run_command(
                         }
                     },
                 };
+                let actor = crate::events::actor_of(&caller);
                 let mut searched = 0u32;
                 for show in shows {
                     if searched as usize >= limit {
@@ -504,6 +505,7 @@ async fn run_command(
                         remaining,
                         delay,
                         searched > 0,
+                        &actor,
                     )
                     .await;
                     searched += part.searched;

@@ -24,6 +24,7 @@ pub mod custom_formats;
 pub mod download_clients;
 pub mod downloads;
 pub mod entities;
+pub mod events;
 pub mod history;
 pub mod import_exclusions;
 pub mod import_sources;

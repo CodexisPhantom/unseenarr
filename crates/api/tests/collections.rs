@@ -919,6 +919,25 @@ async fn refresh_adds_new_movies_of_a_monitored_collection() {
             && entry["data"]["tmdbId"] == 606
     });
     assert!(created.is_some(), "{audit}");
+
+    let library_id = db::libraries::default_id(&lib.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let added_id = added["id"].as_i64().unwrap();
+    let events = db::events::list(&lib.app.state.db).await.unwrap();
+    let event = events
+        .iter()
+        .find(|event| event.kind == "movie.added" && event.payload["movieId"] == json!(added_id))
+        .expect("collection add emitted movie.added");
+    assert_eq!(event.payload["tmdbId"], 606);
+    assert_eq!(event.payload["title"], "The Matrix Resurrections Part Two");
+    assert_eq!(event.payload["year"], 2028);
+    assert_eq!(event.payload["rootFolderId"], lib.root);
+    assert_eq!(event.payload["collectionId"], collection_id);
+    assert_eq!(event.payload["libraryId"], json!(library_id));
+    assert_eq!(event.dedupe_key, Some(format!("movie:{added_id}")));
+    assert_eq!(event.actor, "system");
 }
 
 #[tokio::test]

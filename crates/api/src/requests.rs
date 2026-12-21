@@ -714,8 +714,23 @@ pub async fn create_request(
     let event = Event::new("request.created")
         .target("request", created.id)
         .data(data);
-    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
-    notify(&state, "request_created", notification_payload(&created)).await;
+    let actor = Actor::of(&state, &caller).await;
+    record(&state, &actor, &ip, event).await;
+    match kind {
+        TargetKind::Movie => {
+            crate::events::emit(
+                &state,
+                "movie.requested",
+                notification_payload(&created),
+                &actor.event_actor(),
+                Some(&format!("request:{}", created.id)),
+            )
+            .await;
+        }
+        TargetKind::Show => {
+            notify(&state, "request_created", notification_payload(&created)).await;
+        }
+    }
     publish_updated(&state, &created);
     Ok((StatusCode::CREATED, Json(created.into())))
 }
@@ -1089,6 +1104,21 @@ async fn add_movie(
                 .target("movie", created.model.id)
                 .data(json!({ "title": created.model.title, "tmdbId": created.model.tmdb_id }));
             record(state, actor, ip, event).await;
+            crate::events::emit(
+                state,
+                "movie.added",
+                json!({
+                    "movieId": created.model.id,
+                    "tmdbId": created.model.tmdb_id,
+                    "title": created.model.title,
+                    "year": created.model.year,
+                    "rootFolderId": root_folder_id,
+                    "libraryId": row.library_id,
+                }),
+                &actor.event_actor(),
+                Some(&format!("movie:{}", created.model.id)),
+            )
+            .await;
             state.publish_movie_changed_in_library(created.model.id, row.library_id);
             AddResult::Created(created.model.id)
         }

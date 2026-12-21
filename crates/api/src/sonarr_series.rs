@@ -845,9 +845,17 @@ pub async fn create_series(
         if caller.allows_in_library(Permission::SearchRun, library_id) {
             let state = state.clone();
             let created = created.clone();
+            let search_actor = crate::events::actor_of(&caller);
             tokio::spawn(async move {
-                crate::missing_search::search_show_missing(&state, &created, usize::MAX, 0, false)
-                    .await;
+                crate::missing_search::search_show_missing(
+                    &state,
+                    &created,
+                    usize::MAX,
+                    0,
+                    false,
+                    &search_actor,
+                )
+                .await;
             });
         } else {
             tracing::warn!(

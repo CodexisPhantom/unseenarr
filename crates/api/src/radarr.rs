@@ -366,6 +366,7 @@ async fn run_command(
             let caller = caller.clone();
             tokio::spawn(async move {
                 let delay = missing_search::indexer_delay_ms(&state).await;
+                let actor = crate::events::actor_of(&caller);
                 let mut searched = 0usize;
                 for movie_id in movie_ids.into_iter().take(limit) {
                     let movie = match db::movies::find(&state.db, movie_id).await {
@@ -414,7 +415,8 @@ async fn run_command(
                         missing_search::sleep_delay(delay).await;
                     }
                     searched += 1;
-                    if let Err(problem) = missing_search::search_movie(&state, &movie).await {
+                    if let Err(problem) = missing_search::search_movie(&state, &movie, &actor).await
+                    {
                         tracing::warn!(
                             movie_id,
                             detail = %problem.title,

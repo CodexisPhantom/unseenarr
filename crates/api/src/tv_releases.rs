@@ -423,6 +423,7 @@ pub(crate) async fn search_tv(
     target: TvTarget,
     profile_id: Option<i32>,
     manual_override: bool,
+    actor: &str,
 ) -> Result<TvReleases, Problem> {
     let input = tv_scoring_input(&state, show.id, profile_id).await?;
     let existing = existing_episode_files(
@@ -831,6 +832,26 @@ pub(crate) async fn search_tv(
         TvTarget::Episode(id) => (Some(id), None),
         TvTarget::Season(season) => (None, Some(season)),
     };
+    if !releases.iter().any(|release| release.accepted) {
+        crate::events::emit(
+            &state,
+            "search.empty",
+            serde_json::json!({
+                "showId": show.id,
+                "showTitle": show.title,
+                "tvdbId": show.tvdb_id,
+                "episodeId": episode_id,
+                "seasonNumber": season_number,
+                "qualityProfileId": input.quality_profile_id,
+                "showProfileId": input.show_profile_id,
+                "releases": releases.len(),
+                "indexerErrors": indexer_errors.len(),
+            }),
+            actor,
+            None,
+        )
+        .await;
+    }
     Ok(TvReleases {
         show_id: show.id,
         episode_id,
@@ -881,6 +902,7 @@ pub async fn search_episode_releases(
     let episodes = db::shows::episodes_of(&state.db, show.id)
         .await
         .map_err(failed)?;
+    let actor = crate::events::actor_of(&caller);
     let result = search_tv(
         state,
         show,
@@ -888,6 +910,7 @@ pub async fn search_episode_releases(
         TvTarget::Episode(episode_id),
         params.profile_id,
         true,
+        &actor,
     )
     .await?;
     Ok(Json(result))
@@ -921,6 +944,7 @@ pub async fn search_season_releases(
     let episodes = db::shows::episodes_of(&state.db, show.id)
         .await
         .map_err(failed)?;
+    let actor = crate::events::actor_of(&caller);
     let result = search_tv(
         state,
         show,
@@ -928,6 +952,7 @@ pub async fn search_season_releases(
         TvTarget::Season(season_number),
         params.profile_id,
         true,
+        &actor,
     )
     .await?;
     Ok(Json(result))

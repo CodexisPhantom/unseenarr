@@ -116,14 +116,19 @@ pub async fn grab_release(
         }
     };
     ensure_root_folder_access(&state, &caller, Permission::ReleaseGrab, root_folder_id).await?;
-    grab_cached(&state, &body.id).await.map(Json)
+    let actor = crate::events::actor_of(&caller);
+    grab_cached(&state, &body.id, &actor).await.map(Json)
 }
 
 /// Grabs a cached release without an HTTP caller: the scheduler and the
 /// per-movie search use it. The id is consumed on success.
-pub(crate) async fn grab_cached(state: &AppState, id: &str) -> Result<Grabbed, Problem> {
+pub(crate) async fn grab_cached(
+    state: &AppState,
+    id: &str,
+    actor: &str,
+) -> Result<Grabbed, Problem> {
     let release = state.search_cache.get(id).ok_or_else(Problem::not_found)?;
-    let grabbed = send_to_client(state, &release).await?;
+    let grabbed = send_to_client(state, &release, actor).await?;
     // The grab is recorded, so the id is spent: only now is it dropped.
     let _ = state.search_cache.remove(id);
     Ok(grabbed)
@@ -135,6 +140,7 @@ pub(crate) async fn grab_cached(state: &AppState, id: &str) -> Result<Grabbed, P
 pub(crate) async fn send_to_client(
     state: &AppState,
     release: &CachedRelease,
+    actor: &str,
 ) -> Result<Grabbed, Problem> {
     enum Resolved {
         Movie(db::movies::Movie),
@@ -458,7 +464,14 @@ pub(crate) async fn send_to_client(
             "size": release.size,
         }),
     };
-    crate::notifications::notify(state, "grabbed", payload).await;
+    crate::events::emit(
+        state,
+        "release.grabbed",
+        payload,
+        actor,
+        Some(&format!("download:{}", download.id)),
+    )
+    .await;
     Ok(Grabbed {
         download_id: download.id,
         download_client_id: client.model.id,

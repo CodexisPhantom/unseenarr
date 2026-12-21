@@ -526,6 +526,30 @@ async fn adopted_movies_keep_their_folder_name_and_files() {
         .unwrap();
     assert_eq!(other["managed"], false);
     assert_eq!(other["qualityId"], 6);
+
+    let library_id = db::libraries::default_id(&lib.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let events = db::events::list(&lib.app.state.db).await.unwrap();
+    let added: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "movie.added")
+        .collect();
+    assert_eq!(added.len(), 2);
+    for event in &added {
+        assert_eq!(event.payload["rootFolderId"], lib.root);
+        assert_eq!(event.payload["libraryId"], json!(library_id));
+        let movie_id = event.payload["movieId"].as_i64().unwrap();
+        assert_eq!(event.dedupe_key, Some(format!("movie:{movie_id}")));
+        assert_ne!(event.actor, "system");
+    }
+    let matrix = added
+        .iter()
+        .find(|event| event.payload["tmdbId"] == 603)
+        .expect("adopted Matrix event");
+    assert_eq!(matrix.payload["title"], "The Matrix");
+    assert_eq!(matrix.payload["year"], 1999);
 }
 
 async fn rescan(lib: &Library) -> Value {

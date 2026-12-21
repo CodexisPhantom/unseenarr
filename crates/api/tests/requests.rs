@@ -567,6 +567,20 @@ async fn a_request_is_created_pending_and_approval_fulfils_it_with_the_chosen_pr
     assert_eq!(movie["rootFolderId"], lib.root);
     assert_eq!(movie["profiles"][0]["qualityProfileId"], lib.uhd);
 
+    let stored = db::events::list(&lib.app.state.db).await.unwrap();
+    assert_eq!(
+        stored
+            .iter()
+            .map(|event| event.kind.as_str())
+            .collect::<Vec<_>>(),
+        ["movie.requested", "movie.added"]
+    );
+    assert_eq!(stored[0].payload["requestId"], json!(request_id));
+    assert_eq!(stored[0].actor, requester_id);
+    assert_eq!(stored[0].dedupe_key, Some(format!("request:{request_id}")));
+    assert_eq!(stored[1].payload["movieId"], json!(movie_id));
+    assert_eq!(stored[1].dedupe_key, Some(format!("movie:{movie_id}")));
+
     // Each transition audited once, and the fulfilled row names the movie.
     assert_eq!(lib.app.audit("request.created").await.len(), 1);
     assert_eq!(lib.app.audit("request.approved").await.len(), 1);
@@ -598,6 +612,98 @@ async fn a_request_is_created_pending_and_approval_fulfils_it_with_the_chosen_pr
             json!({ "id": request_id, "state": "fulfilled" })
         ]
     );
+}
+
+#[tokio::test]
+async fn a_show_request_notifies_without_a_movie_requested_event() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let hook = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&hook)
+        .await;
+    let lib = library(&server).await;
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/settings/notifications",
+            Some(json!({
+                "name": "Hooks",
+                "kind": "webhook",
+                "url": format!("{}/hook", hook.uri()),
+                "events": ["request_created"],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let (_, requester) = lib
+        .app
+        .member("show-fan@example.com", &["requests:create"])
+        .await;
+    let (status, created) = lib
+        .app
+        .as_user(
+            &requester,
+            Method::POST,
+            REQUESTS,
+            Some(json!({
+                "targetKind": "show",
+                "tmdbId": 1001,
+                "rootFolderId": lib.root,
+                "qualityProfileId": lib.show_any,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert!(
+        db::events::list(&lib.app.state.db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(api::notifications::deliver_pending(&lib.app.state).await, 1);
+    let requests = hook.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let body: Value = requests[0].body_json().unwrap();
+    assert_eq!(body["event"], "request_created");
+    assert_eq!(body["targetKind"], "show");
+    assert_eq!(body["requestId"], created["id"]);
+}
+
+#[tokio::test]
+async fn an_agent_caller_records_an_agent_actor_on_the_event() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let (user_id, _) = lib
+        .app
+        .member("agent-caller@example.com", &["requests:create"])
+        .await;
+    let caller = api::access::Caller::new(
+        user_id,
+        unseenarr_core::permission::EffectivePermissions::new(false, ["requests:create"]),
+        None,
+        None,
+    )
+    .with_agent("assistant");
+    let mut request = Request::builder()
+        .method(Method::POST)
+        .uri(REQUESTS)
+        .header(header::HOST, HOST)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(movie_request(&lib, lib.root).to_string()))
+        .unwrap();
+    request.extensions_mut().insert(caller);
+    let response = lib.app.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let stored = db::events::list(&lib.app.state.db).await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].kind, "movie.requested");
+    assert_eq!(stored[0].actor, "agent:assistant");
 }
 
 #[tokio::test]

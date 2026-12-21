@@ -1138,6 +1138,7 @@ async fn compat_movie_endpoints_require_library_read_permission() {
 struct WriteLib {
     app: App,
     key: String,
+    root_id: i32,
     root_path: String,
     profile: i32,
     _dir: TempDir,
@@ -1155,13 +1156,14 @@ async fn write_lib(permissions: &[&str]) -> (WriteLib, MockServer) {
     app.configure_tmdb_key().await;
     let dir = tempfile::tempdir().unwrap();
     let root_path = dir.path().to_str().unwrap().to_owned();
-    seed_root_folder(&app, &root_path).await;
+    let root_id = seed_root_folder(&app, &root_path).await;
     let profile = seed_profile(&app, "Compat-Write-1080p").await;
     let key = app.create_key(&app.owner, permissions).await;
     (
         WriteLib {
             app,
             key,
+            root_id,
             root_path,
             profile,
             _dir: dir,
@@ -1221,6 +1223,25 @@ async fn post_movie_adds_to_library_and_duplicate_is_a_400_validation() {
     // Genres come from the TMDB details fetched on add and are stored.
     assert_eq!(created.body["genres"], json!(["Action", "Science Fiction"]));
     let id = created.body["id"].as_i64().unwrap();
+
+    let library_id = db::libraries::default_id(&lib.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let events = db::events::list(&lib.app.state.db).await.unwrap();
+    let added: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "movie.added")
+        .collect();
+    assert_eq!(added.len(), 1);
+    assert_eq!(added[0].payload["movieId"], json!(id));
+    assert_eq!(added[0].payload["tmdbId"], 603);
+    assert_eq!(added[0].payload["title"], "The Matrix");
+    assert_eq!(added[0].payload["year"], 1999);
+    assert_eq!(added[0].payload["rootFolderId"], json!(lib.root_id));
+    assert_eq!(added[0].payload["libraryId"], json!(library_id));
+    assert_eq!(added[0].dedupe_key, Some(format!("movie:{id}")));
+    assert_ne!(added[0].actor, "system");
 
     // Native view shows the movie in the library with the chosen profile.
     let native = lib

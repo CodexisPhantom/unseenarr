@@ -346,6 +346,29 @@ async fn adding_a_movie_fetches_metadata_and_names_the_folder_like_radarr() {
         .owner(Method::GET, &format!("{MOVIES}/999"), None)
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (_, me) = lib.app.owner(Method::GET, "/api/v1/me", None).await;
+    let library_id = db::libraries::default_id(&lib.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let events = db::events::list(&lib.app.state.db).await.unwrap();
+    let added: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "movie.added")
+        .collect();
+    assert_eq!(added.len(), 1);
+    assert_eq!(added[0].payload["movieId"], movie["id"]);
+    assert_eq!(added[0].payload["tmdbId"], 603);
+    assert_eq!(added[0].payload["title"], "The Matrix");
+    assert_eq!(added[0].payload["year"], 1999);
+    assert_eq!(added[0].payload["rootFolderId"], lib.root);
+    assert_eq!(added[0].payload["libraryId"], json!(library_id));
+    assert_eq!(
+        added[0].dedupe_key,
+        Some(format!("movie:{}", movie["id"].as_i64().unwrap()))
+    );
+    assert_eq!(added[0].actor, me["user"]["id"].as_str().unwrap());
 }
 
 #[tokio::test]

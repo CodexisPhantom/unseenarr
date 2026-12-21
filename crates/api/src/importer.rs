@@ -586,9 +586,9 @@ pub(crate) async fn attempt(
             {
                 Ok(Some((_, after))) => {
                     publish_state(state, download.id, &before, &after.state, library_id);
-                    crate::notifications::notify(
+                    crate::events::emit(
                         state,
-                        "imported",
+                        "import.completed",
                         serde_json::json!({
                             "movieId": outcome.movie_id,
                             "movieTitle": movie_title,
@@ -607,6 +607,8 @@ pub(crate) async fn attempt(
                                 "addedAt": file.added_at,
                             })).collect::<Vec<_>>(),
                         }),
+                        crate::events::SYSTEM_ACTOR,
+                        Some(&format!("download:{}", download.id)),
                     )
                     .await;
                 }
@@ -692,9 +694,9 @@ async fn attempt_tv(
                     // One notification per placed file, as the Sonarr
                     // Download payload carries a single episode file.
                     for file in &outcome.files {
-                        crate::notifications::notify(
+                        crate::events::emit(
                             state,
-                            "imported",
+                            "import.completed",
                             serde_json::json!({
                                 "showId": outcome.show_id,
                                 "showTitle": show_title,
@@ -715,6 +717,8 @@ async fn attempt_tv(
                                 })).collect::<Vec<_>>(),
                                 "skipped": outcome.skipped,
                             }),
+                            crate::events::SYSTEM_ACTOR,
+                            Some(&format!("download:{}:file:{}", download.id, file.file_id)),
                         )
                         .await;
                     }
@@ -812,9 +816,9 @@ async fn fail(
                     "could not record the import failure in history"
                 );
             }
-            crate::notifications::notify(
+            crate::events::emit(
                 state,
-                "failed",
+                "import.failed",
                 serde_json::json!({
                     "movieId": after.movie_id,
                     "movieTitle": movie_title,
@@ -824,6 +828,8 @@ async fn fail(
                     "releaseTitle": after.release_title,
                     "message": message,
                 }),
+                crate::events::SYSTEM_ACTOR,
+                None,
             )
             .await;
         }
