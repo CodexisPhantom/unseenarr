@@ -10,7 +10,8 @@ use unseenarr_core::http::OutboundClient;
 
 use crate::{
     ChatMessage, DeltaSender, Provider, ProviderError, ProviderTest, answer, invalid_answer,
-    missing_reply, read_answer, request, request_failed, take_lines, wire_messages,
+    missing_reply, next_chunk, provider_error, read_answer, request, stream_request,
+    stream_truncated, take_lines, wire_messages,
 };
 
 pub struct OpenAiCompatibleClient {
@@ -43,6 +44,8 @@ struct ModelEntry {
 struct ChatAnswer {
     #[serde(default)]
     choices: Vec<Choice>,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +76,7 @@ fn openai_line(
     deltas: &DeltaSender,
     saw_data: &mut bool,
     saw_content: &mut bool,
+    saw_finish: &mut bool,
 ) -> Result<bool, ProviderError> {
     let Some(data) = line.trim_start().strip_prefix("data:") else {
         return Ok(false);
@@ -86,10 +90,8 @@ fn openai_line(
         return Ok(true);
     }
     let value: serde_json::Value = serde_json::from_str(data).map_err(|_| invalid_answer())?;
-    if value.get("error").is_some() {
-        return Err(ProviderError::Unavailable(
-            "the provider returned an error".to_owned(),
-        ));
+    if value.get("error").is_some_and(|error| !error.is_null()) {
+        return Err(provider_error());
     }
     for choice in value
         .get("choices")
@@ -97,6 +99,12 @@ fn openai_line(
         .into_iter()
         .flatten()
     {
+        if choice
+            .get("finish_reason")
+            .is_some_and(|reason| !reason.is_null())
+        {
+            *saw_finish = true;
+        }
         let content = choice
             .pointer("/delta/content")
             .and_then(serde_json::Value::as_str)
@@ -135,6 +143,9 @@ impl Provider for OpenAiCompatibleClient {
         let response = answer(request).await?;
         let bytes = read_answer(response).await?;
         let answer: ChatAnswer = serde_json::from_slice(&bytes).map_err(|_| invalid_answer())?;
+        if answer.error.is_some() {
+            return Err(provider_error());
+        }
         answer
             .choices
             .into_iter()
@@ -152,7 +163,7 @@ impl Provider for OpenAiCompatibleClient {
             "messages": wire_messages(messages),
             "stream": true,
         });
-        let request = request(
+        let request = stream_request(
             &self.http,
             &self.base_url,
             self.api_key.as_deref(),
@@ -167,9 +178,10 @@ impl Provider for OpenAiCompatibleClient {
         let mut total = 0usize;
         let mut saw_data = false;
         let mut saw_content = false;
+        let mut saw_finish = false;
         let mut finished = false;
         while !finished {
-            let Some(chunk) = response.chunk().await.map_err(request_failed)? else {
+            let Some(chunk) = next_chunk(&mut response).await? else {
                 break;
             };
             total += chunk.len();
@@ -179,19 +191,38 @@ impl Provider for OpenAiCompatibleClient {
                 ));
             }
             buffer.extend_from_slice(&chunk);
-            raw.extend_from_slice(&chunk);
+            if !saw_data {
+                raw.extend_from_slice(&chunk);
+            }
             for line in take_lines(&mut buffer) {
-                if openai_line(&line, &deltas, &mut saw_data, &mut saw_content)? {
+                if openai_line(
+                    &line,
+                    &deltas,
+                    &mut saw_data,
+                    &mut saw_content,
+                    &mut saw_finish,
+                )? {
                     finished = true;
                     break;
                 }
+            }
+            if saw_data && !raw.is_empty() {
+                raw.clear();
             }
         }
         if !finished && !buffer.is_empty() {
             let tail = String::from_utf8_lossy(&buffer).into_owned();
             let tail = tail.trim();
-            if !tail.is_empty() {
-                let _ = openai_line(tail, &deltas, &mut saw_data, &mut saw_content)?;
+            if !tail.is_empty()
+                && openai_line(
+                    tail,
+                    &deltas,
+                    &mut saw_data,
+                    &mut saw_content,
+                    &mut saw_finish,
+                )?
+            {
+                finished = true;
             }
         }
         if !saw_data {
@@ -199,6 +230,9 @@ impl Provider for OpenAiCompatibleClient {
                 return Err(missing_reply());
             }
             let answer: ChatAnswer = serde_json::from_slice(&raw).map_err(|_| invalid_answer())?;
+            if answer.error.is_some() {
+                return Err(provider_error());
+            }
             let content = answer
                 .choices
                 .into_iter()
@@ -206,6 +240,9 @@ impl Provider for OpenAiCompatibleClient {
                 .ok_or_else(missing_reply)?;
             let _ = deltas.send(content);
             return Ok(());
+        }
+        if !finished && !saw_finish {
+            return Err(stream_truncated());
         }
         if !saw_content {
             return Err(missing_reply());
@@ -426,6 +463,151 @@ mod tests {
                 .await,
             Err(missing_reply())
         );
+    }
+
+    #[tokio::test]
+    async fn chat_reports_a_json_error_field() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "error": { "message": "bad key" }
+            })))
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client(&server, None, "gpt-test")
+                .chat(&[ChatMessage::user("hello")])
+                .await,
+            Err(provider_error())
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_ignores_a_null_error_and_accepts_a_finish_reason() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "data: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}\n\n",
+            ))
+            .mount(&server)
+            .await;
+        let (sender, mut deltas) = tokio::sync::mpsc::unbounded_channel();
+        client(&server, None, "gpt-test")
+            .chat_stream(&[ChatMessage::user("hello")], sender)
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        while let Ok(delta) = deltas.try_recv() {
+            reply.push_str(&delta);
+        }
+        assert_eq!(reply, "Hello");
+    }
+
+    #[tokio::test]
+    async fn chat_stream_reports_a_mid_stream_error_object() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\ndata: {\"error\":{\"message\":\"overloaded\"}}\n\n",
+            ))
+            .mount(&server)
+            .await;
+        let (sender, mut deltas) = tokio::sync::mpsc::unbounded_channel();
+        assert_eq!(
+            client(&server, None, "gpt-test")
+                .chat_stream(&[ChatMessage::user("hello")], sender)
+                .await,
+            Err(provider_error())
+        );
+        assert_eq!(deltas.try_recv().ok().as_deref(), Some("Hel"));
+    }
+
+    #[tokio::test]
+    async fn chat_stream_rejects_a_truncated_stream() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n"),
+            )
+            .mount(&server)
+            .await;
+        let (sender, _deltas) = tokio::sync::mpsc::unbounded_channel();
+        assert_eq!(
+            client(&server, None, "gpt-test")
+                .chat_stream(&[ChatMessage::user("hello")], sender)
+                .await,
+            Err(stream_truncated())
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_falls_back_to_a_non_streaming_json_answer() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "role": "assistant", "content": "hi" } }]
+            })))
+            .mount(&server)
+            .await;
+        let (sender, mut deltas) = tokio::sync::mpsc::unbounded_channel();
+        client(&server, None, "gpt-test")
+            .chat_stream(&[ChatMessage::user("hello")], sender)
+            .await
+            .unwrap();
+        assert_eq!(deltas.try_recv().ok().as_deref(), Some("hi"));
+    }
+
+    #[tokio::test]
+    async fn chat_stream_reports_a_json_error_in_the_fallback() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "error": { "message": "bad key" }
+            })))
+            .mount(&server)
+            .await;
+        let (sender, _deltas) = tokio::sync::mpsc::unbounded_channel();
+        assert_eq!(
+            client(&server, None, "gpt-test")
+                .chat_stream(&[ChatMessage::user("hello")], sender)
+                .await,
+            Err(provider_error())
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_reassembles_utf8_split_across_chunks() {
+        let line = format!(
+            "data: {}\n\n",
+            json!({ "choices": [{ "delta": { "content": "café" } }] })
+        );
+        let bytes = line.as_bytes();
+        let split = bytes.iter().position(|byte| *byte == 0xC3).unwrap() + 1;
+        let base = crate::chunked_server(vec![
+            bytes[..split].to_vec(),
+            bytes[split..].to_vec(),
+            b"data: [DONE]\n\n".to_vec(),
+        ])
+        .await;
+        let client =
+            OpenAiCompatibleClient::new(OutboundClient::new().unwrap(), &base, None, "gpt-test");
+        let (sender, mut deltas) = tokio::sync::mpsc::unbounded_channel();
+        client
+            .chat_stream(&[ChatMessage::user("hello")], sender)
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        while let Ok(delta) = deltas.try_recv() {
+            reply.push_str(&delta);
+        }
+        assert_eq!(reply, "café");
     }
 
     #[tokio::test]

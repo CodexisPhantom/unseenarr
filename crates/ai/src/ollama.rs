@@ -10,7 +10,8 @@ use unseenarr_core::http::OutboundClient;
 
 use crate::{
     ChatMessage, DeltaSender, Provider, ProviderError, ProviderTest, answer, invalid_answer,
-    missing_reply, read_answer, request, request_failed, take_lines, wire_messages,
+    missing_reply, next_chunk, provider_error, read_answer, request, stream_request,
+    stream_truncated, take_lines, wire_messages,
 };
 
 pub struct OllamaClient {
@@ -43,6 +44,8 @@ struct TagEntry {
 #[derive(Deserialize)]
 struct ChatAnswer {
     message: Option<ChatMessageAnswer>,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -80,10 +83,8 @@ fn ollama_line(
         return Ok(false);
     }
     let value: serde_json::Value = serde_json::from_str(line).map_err(|_| invalid_answer())?;
-    if value.get("error").is_some() {
-        return Err(ProviderError::Unavailable(
-            "the provider returned an error".to_owned(),
-        ));
+    if value.get("error").is_some_and(|error| !error.is_null()) {
+        return Err(provider_error());
     }
     if let Some(content) = value
         .pointer("/message/content")
@@ -121,6 +122,9 @@ impl Provider for OllamaClient {
         let response = answer(request).await?;
         let bytes = read_answer(response).await?;
         let answer: ChatAnswer = serde_json::from_slice(&bytes).map_err(|_| invalid_answer())?;
+        if answer.error.is_some() {
+            return Err(provider_error());
+        }
         answer
             .message
             .and_then(|message| message.content)
@@ -137,7 +141,7 @@ impl Provider for OllamaClient {
             "messages": wire_messages(messages),
             "stream": true,
         });
-        let request = request(
+        let request = stream_request(
             &self.http,
             &self.base_url,
             self.api_key.as_deref(),
@@ -152,7 +156,7 @@ impl Provider for OllamaClient {
         let mut saw_content = false;
         let mut saw_done = false;
         loop {
-            let Some(chunk) = response.chunk().await.map_err(request_failed)? else {
+            let Some(chunk) = next_chunk(&mut response).await? else {
                 break;
             };
             total += chunk.len();
@@ -177,6 +181,9 @@ impl Provider for OllamaClient {
             if !tail.is_empty() {
                 let _ = ollama_line(tail, &deltas, &mut saw_content, &mut saw_done)?;
             }
+        }
+        if !saw_done {
+            return Err(stream_truncated());
         }
         if !saw_content {
             return Err(missing_reply());
@@ -331,6 +338,114 @@ mod tests {
             reply.push_str(&delta);
         }
         assert_eq!(reply, "Hello");
+    }
+
+    #[tokio::test]
+    async fn chat_reports_a_json_error_field() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "error": "model not found"
+            })))
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client(&server, None, "llama3.2")
+                .chat(&[ChatMessage::user("hello")])
+                .await,
+            Err(provider_error())
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_accepts_a_null_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "{\"error\":null,\"message\":{\"content\":\"hi\"},\"done\":false}\n{\"done\":true}\n",
+            ))
+            .mount(&server)
+            .await;
+        let (sender, mut deltas) = tokio::sync::mpsc::unbounded_channel();
+        client(&server, None, "llama3.2")
+            .chat_stream(&[ChatMessage::user("hello")], sender)
+            .await
+            .unwrap();
+        assert_eq!(deltas.try_recv().ok().as_deref(), Some("hi"));
+    }
+
+    #[tokio::test]
+    async fn chat_stream_reports_a_mid_stream_error_object() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "{\"message\":{\"content\":\"Hel\"},\"done\":false}\n{\"error\":\"overloaded\"}\n",
+            ))
+            .mount(&server)
+            .await;
+        let (sender, mut deltas) = tokio::sync::mpsc::unbounded_channel();
+        assert_eq!(
+            client(&server, None, "llama3.2")
+                .chat_stream(&[ChatMessage::user("hello")], sender)
+                .await,
+            Err(provider_error())
+        );
+        assert_eq!(deltas.try_recv().ok().as_deref(), Some("Hel"));
+    }
+
+    #[tokio::test]
+    async fn chat_stream_rejects_a_truncated_stream() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("{\"message\":{\"content\":\"Hel\"},\"done\":false}\n"),
+            )
+            .mount(&server)
+            .await;
+        let (sender, _deltas) = tokio::sync::mpsc::unbounded_channel();
+        assert_eq!(
+            client(&server, None, "llama3.2")
+                .chat_stream(&[ChatMessage::user("hello")], sender)
+                .await,
+            Err(stream_truncated())
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_reassembles_utf8_split_across_chunks() {
+        let line = format!(
+            "{}\n",
+            json!({ "message": { "content": "café" }, "done": false })
+        );
+        let bytes = line.as_bytes();
+        let split = bytes.iter().position(|byte| *byte == 0xC3).unwrap() + 1;
+        let base = crate::chunked_server(vec![
+            bytes[..split].to_vec(),
+            bytes[split..].to_vec(),
+            b"{\"done\":true}\n".to_vec(),
+        ])
+        .await;
+        let client = OllamaClient::new(
+            OutboundClient::new().unwrap(),
+            base.trim_end_matches("/v1"),
+            None,
+            "llama3.2",
+        );
+        let (sender, mut deltas) = tokio::sync::mpsc::unbounded_channel();
+        client
+            .chat_stream(&[ChatMessage::user("hello")], sender)
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        while let Ok(delta) = deltas.try_recv() {
+            reply.push_str(&delta);
+        }
+        assert_eq!(reply, "café");
     }
 
     #[tokio::test]
