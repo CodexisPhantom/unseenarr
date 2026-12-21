@@ -943,7 +943,7 @@ pub(crate) async fn import_with(
             .and_then(|client| client.model.local_path.as_deref()),
         content_path,
     );
-    let movie_dir = Path::new(&root.path).join(&movie.model.folder_name);
+    let movie_dir = library_dir(&root.path, &movie.model.folder_name)?;
     let scan = content.clone();
     let source = match tokio::task::spawn_blocking(move || find_source_video(Path::new(&scan)))
         .await
@@ -1415,7 +1415,7 @@ pub(crate) async fn import_tv_with(
             .and_then(|client| client.model.local_path.as_deref()),
         content_path,
     );
-    let show_dir = Path::new(&root.path).join(&show.folder_name);
+    let show_dir = library_dir(&root.path, &show.folder_name)?;
     let scan = content.clone();
     let videos = match tokio::task::spawn_blocking(move || find_source_videos(Path::new(&scan)))
         .await
@@ -1774,14 +1774,21 @@ pub(crate) async fn import_tv_with(
                     .await
                     .map_err(failed)?;
                 if remaining.is_empty() {
-                    deleted_files.push(DeletedFile::of_episode(&old));
-                    let old_path = show_dir.join(&old.relative_path);
-                    let bin = context.recycle_bin.clone();
-                    let rel = old.relative_path.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        crate::recycle_bin::discard_with(bin.as_deref(), &old_path, &rel)
-                    })
-                    .await;
+                    // A file recorded outside the show folder is forgotten,
+                    // but never removed from disk.
+                    if let Some(old_path) =
+                        crate::movies::movie_file_path(&show_dir, &old.relative_path)
+                    {
+                        deleted_files.push(DeletedFile::of_episode(&old));
+                        let bin = context.recycle_bin.clone();
+                        let rel = old.relative_path.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            crate::recycle_bin::discard_with(bin.as_deref(), &old_path, &rel)
+                        })
+                        .await;
+                    } else {
+                        tracing::warn!(file = old.id, path = %old.relative_path, "kept a replaced file outside the show folder");
+                    }
                     db::shows::delete_episode_file(context.db, old.id)
                         .await
                         .map_err(failed)?;
@@ -2042,6 +2049,13 @@ fn import_sidecars(
     Ok((placed, skipped))
 }
 
+/// The folder of a movie or show, refused when the stored name would lead out
+/// of the root folder (docs/11-security.md).
+fn library_dir(root: &str, folder_name: &str) -> Result<PathBuf, ImportError> {
+    crate::movies::movie_dir(root, folder_name)
+        .ok_or_else(|| ImportError::Invalid(format!("unsafe folder name {folder_name:?}")))
+}
+
 /// Removes the previous managed file of a profile after its replacement is
 /// recorded, moving it into the recycle bin when one is configured, with the
 /// sidecar files the importer placed for it (kept in the import history).
@@ -2054,7 +2068,12 @@ async fn remove_replaced(
     keep: &[PathBuf],
     bin: Option<&Path>,
 ) {
-    let path = Path::new(root).join(folder_name).join(&old.relative_path);
+    let Some(path) = crate::movies::movie_dir(root, folder_name)
+        .and_then(|dir| crate::movies::movie_file_path(&dir, &old.relative_path))
+    else {
+        tracing::warn!(file = old.id, path = %old.relative_path, "kept a replaced file outside the movie folder");
+        return;
+    };
     let removal = path.clone();
     let mut owned: Vec<String> = Vec::new();
     {
@@ -3533,5 +3552,46 @@ mod tests {
         });
         handle.await.unwrap();
         assert!(!started.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_never_removes_a_file_outside_the_movie_folder() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let other = outside.path().join("other.mkv");
+        fs::write(&other, b"not ours").unwrap();
+        let first = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
+        db::movies::adopt_files(
+            &db,
+            movie_id,
+            &[db::movies::NewFile {
+                relative_path: other.to_string_lossy().replace('\\', "/"),
+                size: 8,
+                quality_id: 4,
+                languages: Vec::new(),
+            }],
+        )
+        .await
+        .unwrap();
+        let file = db::movies::files_of(&db, movie_id).await.unwrap()[0].id;
+        db::movies::set_managed_file(&db, profiles[0], Some(file))
+            .await
+            .unwrap();
+        let source = downloads.path().join("The.Matrix.1999.1080p.BluRay.mkv");
+        fs::write(&source, b"new").unwrap();
+        let id = add_download(&db, movie_id, profiles[0], 7, &source).await;
+        import_with(&context(&db).await, id).await.unwrap();
+        assert!(other.exists());
+    }
+
+    #[test]
+    fn a_stored_folder_name_cannot_leave_the_root() {
+        assert!(library_dir("/m", "Dune (2021)").is_ok());
+        for bad in ["..", "../other", "/etc", ""] {
+            assert!(library_dir("/m", bad).is_err(), "{bad}");
+        }
     }
 }

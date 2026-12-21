@@ -13,7 +13,7 @@ proxy.
 | A leaked API key in a companion tool | Keys are scoped to chosen permissions and can be revoked |
 | Internet exposure through a reverse proxy | Closed sign-up, strong password hashing, rate-limited login, secure cookies |
 | Malicious indexer response or release name | Strict XML parsing; paths built only from sanitised templates; never execute downloaded content |
-| Path traversal through folder names or templates | Every target path is checked to stay inside a root folder |
+| Path traversal through folder names, templates or the paths an import source reports | Every target path is checked to stay inside a root folder; a replaced file recorded outside its movie or show folder is never removed |
 | Server-side request forgery through user-entered URLs | Only users with `*:manage` may enter URLs; every outbound URL passes the check below |
 | Stolen database file | Password hashes only; API keys hashed; integration secrets encrypted with a key that is not in the database |
 | A user denies an action, or an account is misused | Audit log |

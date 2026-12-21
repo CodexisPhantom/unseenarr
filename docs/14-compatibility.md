@@ -127,6 +127,17 @@ A movie present in two instances is merged by `tmdbId`, and nothing is lost:
   primary profile, root folder, folder name or monitored state already stored
   for an existing movie.
 
+The paths a source reports are not trusted:
+
+- A new root folder is added only when the caller holds `settings:manage` for
+  the default library. The path must be absolute, without `..`, not the top of
+  a filesystem, and must not overlap another root folder. The folder does not
+  have to exist yet. A refused folder is counted as skipped and named in the
+  report, and the movies and shows in it are skipped.
+- A movie or show whose folder name is not a plain name is skipped.
+- A relative file path that is absolute or contains `..` is not used. The file
+  is recorded by its name (Radarr) or by its full path (Sonarr).
+
 A movie on the import exclusion list that is not already in the library is
 skipped instead of imported, in a preview and a run alike, and the report
 names it. Merging a movie that is already in the library is not an add and
