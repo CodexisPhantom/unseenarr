@@ -174,6 +174,29 @@ describe('chat helpers', () => {
 		expect(isGenerating([])).toBe(false);
 	});
 
+	it('copies only the changed message when appending a delta', () => {
+		const user: AiThreadMessage = {
+			role: 'user',
+			content: 'hello',
+			state: 'complete',
+			createdAt: '2026-12-20T12:00:00.000Z'
+		};
+		const assistant: AiThreadMessage = {
+			role: 'assistant',
+			content: 'Hel',
+			state: 'streaming',
+			createdAt: '2026-12-20T12:00:00.000Z'
+		};
+		const messages = [user, assistant];
+		const next = applyPart(messages, part(3, 'assistant', 'delta', 'lo'));
+
+		expect(next).not.toBe(messages);
+		expect(next[0]).toBe(user);
+		expect(next[1]).not.toBe(assistant);
+		expect(next[1].content).toBe('Hello');
+		expect(assistant.content).toBe('Hel');
+	});
+
 	it('formats a thread timestamp and tolerates an invalid one', () => {
 		expect(threadTime('not a date')).toBe('');
 		expect(threadTime('2026-12-20T12:00:00.000Z')).not.toBe('');

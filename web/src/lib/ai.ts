@@ -119,8 +119,12 @@ export function parsePart(raw: string): AiMessagePart | null {
 	}
 }
 
-function copyMessages(messages: readonly AiThreadMessage[]): AiThreadMessage[] {
-	return messages.map((message) => ({ ...message }));
+function replaceLast(
+	messages: readonly AiThreadMessage[],
+	last: AiThreadMessage,
+	patch: Partial<AiThreadMessage>
+): AiThreadMessage[] {
+	return [...messages.slice(0, -1), { ...last, ...patch }];
 }
 
 /**
@@ -131,56 +135,62 @@ export function applyPart(
 	messages: readonly AiThreadMessage[],
 	part: AiMessagePart
 ): AiThreadMessage[] {
-	const next = copyMessages(messages);
-	const last = next.at(-1);
+	const last = messages.at(-1);
 	if (part.role === 'user' && part.kind === 'message') {
-		next.push({
-			role: 'user',
-			content: part.content,
-			state: 'complete',
-			createdAt: part.createdAt
-		});
-		return next;
+		return [
+			...messages,
+			{
+				role: 'user',
+				content: part.content,
+				state: 'complete',
+				createdAt: part.createdAt
+			}
+		];
 	}
-	if (part.role !== 'assistant') return next;
+	if (part.role !== 'assistant') return [...messages];
 	const streaming = last?.role === 'assistant' && last.state === 'streaming';
 	if (part.kind === 'delta') {
-		if (streaming) {
-			last.content += part.content;
-		} else {
-			next.push({
+		if (streaming && last) {
+			return replaceLast(messages, last, { content: last.content + part.content });
+		}
+		return [
+			...messages,
+			{
 				role: 'assistant',
 				content: part.content,
 				state: 'streaming',
 				createdAt: part.createdAt
-			});
-		}
-	} else if (part.kind === 'done') {
-		if (streaming) {
-			last.state = 'complete';
-		} else {
-			next.push({
+			}
+		];
+	}
+	if (part.kind === 'done') {
+		if (streaming && last) return replaceLast(messages, last, { state: 'complete' });
+		return [
+			...messages,
+			{
 				role: 'assistant',
 				content: '',
 				state: 'complete',
 				createdAt: part.createdAt
-			});
+			}
+		];
+	}
+	if (part.kind === 'error') {
+		if (streaming && last) {
+			return replaceLast(messages, last, { state: 'error', error: part.content });
 		}
-	} else if (part.kind === 'error') {
-		if (streaming) {
-			last.state = 'error';
-			last.error = part.content;
-		} else {
-			next.push({
+		return [
+			...messages,
+			{
 				role: 'assistant',
 				content: '',
 				state: 'error',
 				error: part.content,
 				createdAt: part.createdAt
-			});
-		}
+			}
+		];
 	}
-	return next;
+	return [...messages];
 }
 
 /** Whether the last assistant reply is still streaming. */

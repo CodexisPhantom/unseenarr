@@ -107,9 +107,11 @@
 								{providerKindLabel(draft.kind)}
 							</Select.Trigger>
 							<Select.Content>
-								{#each PROVIDER_KINDS as option (option.value)}
-									<Select.Item value={option.value} label={option.label} />
-								{/each}
+								<Select.Group>
+									{#each PROVIDER_KINDS as option (option.value)}
+										<Select.Item value={option.value} label={option.label} />
+									{/each}
+								</Select.Group>
 							</Select.Content>
 						</Select.Root>
 					{/if}
@@ -165,7 +167,7 @@
 						The stored API key cannot be read. Enter it again.
 					</p>
 				{/if}
-				{#if provider?.hasApiKey}
+				{#if provider?.hasApiKey || provider?.apiKeyMustBeReentered}
 					<Label class="items-center gap-2 font-normal">
 						<Checkbox
 							checked={draft.clearApiKey}

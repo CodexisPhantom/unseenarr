@@ -7,6 +7,7 @@
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Table from '#lib/components/ui/table/index.js';
 	import { providerKindLabel, type AiProvider } from '#lib/ai.js';
+	import { cn } from '#lib/utils.js';
 	import { SvelteSet } from 'svelte/reactivity';
 
 	const providers = createQuery(() => ({
@@ -38,6 +39,9 @@
 		onMutate: (provider) => {
 			failure = '';
 			testingIds.add(provider.id);
+		},
+		onError: (error, provider) => {
+			results[provider.id] = { ok: false, text: error.message || 'The test failed.' };
 		},
 		onSettled: (_data, _error, provider) => {
 			testingIds.delete(provider.id);
@@ -109,7 +113,10 @@
 							{#if result}
 								<p
 									role="status"
-									class="mt-1 text-xs {result.ok ? 'text-muted-foreground' : 'text-destructive'}"
+									class={cn(
+										'mt-1 text-xs',
+										result.ok ? 'text-muted-foreground' : 'text-destructive'
+									)}
 								>
 									{result.text}
 								</p>
@@ -120,21 +127,23 @@
 						</Table.Cell>
 						<Table.Cell class="font-mono text-xs">{provider.model}</Table.Cell>
 						<Table.Cell class="font-mono text-xs">{provider.url}</Table.Cell>
-						<Table.Cell class="gap-2 text-end">
-							<Button
-								variant="outline"
-								size="sm"
-								disabled={testingIds.has(provider.id)}
-								onclick={() => test.mutate(provider)}
-							>
-								{testingIds.has(provider.id) ? 'Testing…' : 'Test'}
-							</Button>
-							<Button variant="outline" size="sm" onclick={() => openForm(provider)}>
-								Edit
-							</Button>
-							<Button variant="outline" size="sm" onclick={() => (removing = provider)}>
-								Remove
-							</Button>
+						<Table.Cell>
+							<div class="flex justify-end gap-2">
+								<Button
+									variant="outline"
+									size="sm"
+									disabled={testingIds.has(provider.id)}
+									onclick={() => test.mutate(provider)}
+								>
+									{testingIds.has(provider.id) ? 'Testing…' : 'Test'}
+								</Button>
+								<Button variant="outline" size="sm" onclick={() => openForm(provider)}>
+									Edit
+								</Button>
+								<Button variant="outline" size="sm" onclick={() => (removing = provider)}>
+									Remove
+								</Button>
+							</div>
 						</Table.Cell>
 					</Table.Row>
 				{/each}
