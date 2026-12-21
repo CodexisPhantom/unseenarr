@@ -1,6 +1,7 @@
 //! Entities of the app tables (docs/04-database.md). The auth tables are in
 //! the generated `auth_schema`.
 
+pub mod ai_providers;
 pub mod audit_log;
 pub mod blocklist;
 pub mod collections;

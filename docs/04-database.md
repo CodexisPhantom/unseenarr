@@ -251,6 +251,18 @@ after a success or after `notifications.max_attempts` (default 3, range
 1-100) failed attempts. A row whose target was disabled or deleted before the
 send is discarded, and so is a row whose URL cannot be decrypted.
 
+## AI provider table
+
+Created by migration `m0041_ai_providers` (#521).
+
+| Table | Columns | Keys and constraints |
+|---|---|---|
+| `ai_providers` | `id` int PK, `name`, `kind` text (`openai_compatible`, `ollama`), `url`, `api_key` text null (secret), `model`, `enabled` bool default true, `created_at` | unique(`name`) |
+
+`api_key` stores the encrypted value and is write-only in the API. A provider
+with no key stores null; Ollama and local OpenAI-compatible servers often need
+none.
+
 ## Request tables (M11)
 
 Created by migration `m0031_requests` (#395, ADR 0013).
@@ -507,7 +519,8 @@ erDiagram
 ```
 
 Not in the diagram, because no foreign key touches them: `verification`,
-`quality_definitions`, `settings`, `scheduled_tasks`, `trash_guide_items`.
+`quality_definitions`, `settings`, `scheduled_tasks`, `trash_guide_items`,
+`ai_providers`.
 
 ## Decisions (2026-11-15)
 
