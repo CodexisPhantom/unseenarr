@@ -207,8 +207,10 @@ A permission can be given to one user without creating a role, for example
 
 ## Enforcement
 
-- Server-side only. Each `/api/v1` route declares exactly one permission or is
-  public; compat routes declare one in their own router.
+- Server-side only. Each `/api/v1` route declares one permission, authenticated,
+  or public. Compat routes declare their access rule in their own router.
+  `POST /command` accepts either `search:run` or `queue:read` at the gate and
+  checks the command name in the handler.
 - An Axum extractor resolves the caller (session or API key), loads roles and
   permissions for this request, and checks. Nothing is cached in the session.
 - 401 without valid credentials, 403 when the permission is missing.
