@@ -818,4 +818,15 @@ mod tests {
             assert_eq!(established_sign_in(&reply, &cookies(&[other])), None);
         }
     }
+
+    #[test]
+    fn event_actor_marks_agents_and_falls_back_to_the_user_or_name() {
+        assert_eq!(Actor::user("user-1", "Ada").event_actor(), "user-1");
+        assert_eq!(Actor::unknown("system").event_actor(), "system");
+        let agent = Actor {
+            agent: Some("assistant".to_owned()),
+            ..Actor::user("user-1", "Ada")
+        };
+        assert_eq!(agent.event_actor(), "agent:assistant");
+    }
 }

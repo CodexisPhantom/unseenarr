@@ -1060,6 +1060,32 @@ async fn a_season_pack_fixture_imports_every_episode_with_the_sonarr_names() {
         .unwrap()
         .unwrap();
     assert_eq!(stored.state, "imported");
+
+    let events = db::events::list(&state.db).await.unwrap();
+    let completed: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "import.completed")
+        .collect();
+    assert_eq!(completed.len(), 3);
+    let mut recorded_file_ids: Vec<i32> = completed
+        .iter()
+        .map(|event| event.payload["fileId"].as_i64().unwrap() as i32)
+        .collect();
+    recorded_file_ids.sort_unstable();
+    let mut file_ids: Vec<i32> = files.iter().map(|file| file.id).collect();
+    file_ids.sort_unstable();
+    assert_eq!(recorded_file_ids, file_ids);
+    for event in &completed {
+        assert_eq!(event.payload["showId"], json!(show_id));
+        assert_eq!(event.payload["downloadId"], json!(download.id));
+        assert_eq!(event.actor, "system");
+        let file_id = event.payload["fileId"].as_i64().unwrap();
+        assert_eq!(event.payload["episodeFileIds"], json!([file_id]));
+        assert_eq!(
+            event.dedupe_key,
+            Some(format!("download:{}:file:{file_id}", download.id))
+        );
+    }
     let _ = episode_files::Entity::find().all(&state.db).await.unwrap();
     let _ = quality_profiles::Entity::find()
         .one(&state.db)
@@ -1433,4 +1459,44 @@ async fn a_rate_limited_indexer_is_skipped_on_the_next_tv_search() {
     );
     assert_eq!(errors[0]["consecutiveFailures"], 1);
     torznab.verify().await;
+}
+
+#[tokio::test]
+async fn a_tv_search_with_no_accepted_release_records_search_empty() {
+    let torznab = MockServer::start().await;
+    let empty_feed = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel></channel></rss>
+"#
+    .to_owned();
+    mount_torznab_tvsearch(&torznab, empty_feed, 1).await;
+
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_show(&app.state, "/shows-empty").await;
+    add_indexer(&app.state, &torznab).await;
+    let episode_id = episode_ids[1];
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/episodes/{episode_id}/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["releases"], json!([]));
+    let (_, me) = app.owner(Method::GET, "/api/v1/me", None).await;
+    let events = db::events::list(&app.state.db).await.unwrap();
+    let empty: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "search.empty")
+        .collect();
+    assert_eq!(empty.len(), 1);
+    assert_eq!(empty[0].payload["showId"], json!(show_id));
+    assert_eq!(empty[0].payload["showTitle"], "Example Show");
+    assert_eq!(empty[0].payload["tvdbId"], json!(78804));
+    assert_eq!(empty[0].payload["episodeId"], json!(episode_id));
+    assert_eq!(empty[0].payload["seasonNumber"], Value::Null);
+    assert_eq!(empty[0].payload["releases"], json!(0));
+    assert_eq!(empty[0].payload["indexerErrors"], json!(0));
+    assert_eq!(empty[0].dedupe_key, None);
+    assert_eq!(empty[0].actor, me["user"]["id"].as_str().unwrap());
 }
