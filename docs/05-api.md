@@ -39,6 +39,7 @@ This document explains the conventions. The compat APIs are in
 | Notification targets and delivery settings | `/settings/notifications`, `/settings/notifications/{id}`, `/settings/notifications/{id}/test`, `/settings/notifications/delivery` | M11 |
 | Requests | `/requests`, `/requests/options`, `/requests/lookup`, `/me/requests` | M11 (ADR 0013) |
 | Import lists | `/import-lists`, `/import-lists/{id}/test`, `/import-lists/{id}/sync` | Post-V1 design (ADR 0014) |
+| AI providers | `/ai/providers`, `/ai/providers/{id}`, `/ai/providers/{id}/test` | #521 |
 
 ## Conventions
 
@@ -367,6 +368,24 @@ applies nothing; a missing Trakt client id answers 409 `trakt_not_configured`
 before any fetch. Items a sync adds publish the usual `movie.updated` /
 `show.updated` events and write the normal `movie.created` / `show.created`
 audit rows with the list id in `data`; there is no list-specific SSE event.
+
+## AI providers (#521)
+
+Routes need `ai:manage`. `GET /api/v1/ai/providers` lists providers by name.
+`POST /api/v1/ai/providers` accepts `name`, `kind` (`openai_compatible` or
+`ollama`, default `openai_compatible`), `url`, optional `apiKey`, `model` and
+`enabled` (default true); the key is stored encrypted. `PATCH` changes any
+field except `kind`; an absent `apiKey` keeps the stored key and an empty one
+removes it. `DELETE` removes the provider. Provider responses report
+`hasApiKey` and `apiKeyMustBeReentered`, never the key. A URL must pass the
+outbound URL check, and one stored key must be readable to use the provider.
+
+`POST /api/v1/ai/providers/{id}/test` checks the saved provider against its
+endpoint: OpenAI-compatible calls `GET /models`, Ollama calls `GET /api/tags`,
+and the configured model must be listed. It answers `{ ok, message }` on
+success, 409 when the stored key cannot be read, and 502 with a stable
+`ai_provider_*` code when the endpoint refuses the key, lacks the model or does
+not answer. The message never contains the raw response body.
 
 ## SSE
 

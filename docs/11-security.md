@@ -224,8 +224,8 @@ resource, and never appear in logs or in the audit log.
 
 ## Outbound URL check
 
-Indexers, download clients and import sources are often on the local
-network, so private addresses cannot be blocked. The check is:
+Indexers, download clients, import sources and AI providers are often on the
+local network, so private addresses cannot be blocked. The check is:
 
 - Scheme `http` or `https` only (proxy: also `socks5` and `socks5h`).
 - No link-local addresses (`169.254.0.0/16`, `fe80::/10`), which include the
@@ -268,8 +268,8 @@ Recorded: sign-in and failed sign-in, sign-out, setup, ownership transfer;
 create, change, disable and delete of users, and every two-factor reset of a
 user; role and direct-grant changes;
 API key creation and revocation; settings changes; create, change and delete
-of indexers, download clients, import sources, root folders, quality
-profiles and custom formats; create, change, delete and sync of import
+of indexers, download clients, import sources, AI providers, root folders,
+quality profiles and custom formats; create, change, delete and sync of import
 lists and the adds a sync makes (design, ADR 0014: the adds are the normal
 `movie.created` / `show.created` rows with the list id in `data`, and the
 Trakt client id is never in a row); movie deletion with files; backup and
@@ -289,6 +289,7 @@ Action names are `area.verb`: `auth.sign_in`, `auth.sign_in_failed`,
 `user.permissions_changed`, `owner.transferred`, `role.created`, `role.updated`,
 `role.deleted`, `quality_profile.created`, `quality_profile.updated`,
 `quality_profile.deleted`, `root_folder.created`, `root_folder.deleted`,
+`ai.provider_created`, `ai.provider_updated`, `ai.provider_deleted`,
 `setting.updated`, `api_key.created`, `api_key.revoked`,
 `notification.created`, `notification.updated`, `notification.deleted`,
 `request.created`, `request.approved`, `request.denied`, `request.cancelled`,

@@ -1103,6 +1103,28 @@ fn app_router_passes_route_coverage() {
                 "/api/v1/requests/{id}/retry-fulfilment",
                 Permission::RequestsApprove
             ),
+            profiles(Method::GET, "/api/v1/ai/providers", Permission::AiManage),
+            profiles(Method::POST, "/api/v1/ai/providers", Permission::AiManage),
+            profiles(
+                Method::GET,
+                "/api/v1/ai/providers/{id}",
+                Permission::AiManage
+            ),
+            profiles(
+                Method::PATCH,
+                "/api/v1/ai/providers/{id}",
+                Permission::AiManage
+            ),
+            profiles(
+                Method::DELETE,
+                "/api/v1/ai/providers/{id}",
+                Permission::AiManage
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/ai/providers/{id}/test",
+                Permission::AiManage
+            ),
         ]
     );
 

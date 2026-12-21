@@ -4,6 +4,63 @@
  */
 
 export interface paths {
+    "/api/v1/ai/providers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Every AI provider, ordered by name. */
+        get: operations["list_providers"];
+        put?: never;
+        /** Adds an AI provider. The API key is stored encrypted. */
+        post: operations["create_provider"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ai/providers/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One AI provider. */
+        get: operations["get_provider"];
+        put?: never;
+        post?: never;
+        /** Deletes an AI provider. */
+        delete: operations["delete_provider"];
+        options?: never;
+        head?: never;
+        /**
+         * Changes an AI provider. An absent `apiKey` keeps the stored key; an empty
+         *     one removes it. The kind cannot change.
+         */
+        patch: operations["update_provider"];
+        trace?: never;
+    };
+    "/api/v1/ai/providers/{id}/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Checks the saved provider's endpoint, key and configured model. */
+        post: operations["test_provider"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/api-keys": {
         parameters: {
             query?: never;
@@ -2801,6 +2858,40 @@ export interface components {
             /** @description Video files that matched no episode; listed, not stored. */
             unmatchedFileCount: number;
         };
+        AiProvider: {
+            /** @description A key is stored but cannot be decrypted: enter it again. */
+            apiKeyMustBeReentered: boolean;
+            createdAt: string;
+            enabled: boolean;
+            /** @description The API key itself is never returned. */
+            hasApiKey: boolean;
+            /** Format: int32 */
+            id: number;
+            /** @description `openai_compatible` or `ollama`. */
+            kind: string;
+            /** @description The model name, for example `gpt-4o-mini` or `llama3.2`. */
+            model: string;
+            name: string;
+            /**
+             * @description The API root URL, for example `https://api.openai.com/v1` or
+             *     `http://ollama:11434`.
+             */
+            url: string;
+        };
+        AiProviderPatch: {
+            /** @description Absent keeps the stored key; an empty string removes it. */
+            apiKey?: string | null;
+            enabled?: boolean | null;
+            model?: string | null;
+            name?: string | null;
+            url?: string | null;
+        };
+        AiProviderTestResult: {
+            /** @description A short status message; never a raw provider response. */
+            message: string;
+            /** @description The provider answered, accepted the stored key and lists the model. */
+            ok: boolean;
+        };
         ApiKey: {
             createdAt: string;
             /** Format: int32 */
@@ -4018,6 +4109,20 @@ export interface components {
             showFolder?: string | null;
             specialsFolder?: string | null;
         };
+        NewAiProvider: {
+            /**
+             * @description Stored encrypted and never returned. Omit or send an empty string for
+             *     a provider that needs no key.
+             */
+            apiKey?: string | null;
+            enabled?: boolean;
+            /** @description `openai_compatible` or `ollama`. Defaults to `openai_compatible`. */
+            kind?: string;
+            model: string;
+            name: string;
+            /** @description The API root URL that passes the outbound URL check. */
+            url: string;
+        };
         NewApiKey: {
             name: string;
             permissions: components["schemas"]["Permission"][];
@@ -4334,7 +4439,7 @@ export interface components {
          * @description One entry of the permission catalog, `resource:action`.
          * @enum {string}
          */
-        Permission: "library:read" | "library:add" | "library:edit" | "library:delete" | "search:run" | "release:grab" | "queue:read" | "queue:manage" | "import:run" | "subtitles:manage" | "indexers:read" | "indexers:manage" | "clients:read" | "clients:manage" | "profiles:read" | "profiles:manage" | "settings:read" | "settings:manage" | "users:manage" | "roles:manage" | "apikeys:manage" | "system:logs" | "system:backup" | "system:tasks" | "system:audit" | "system:metrics" | "requests:create" | "requests:approve";
+        Permission: "library:read" | "library:add" | "library:edit" | "library:delete" | "search:run" | "release:grab" | "queue:read" | "queue:manage" | "import:run" | "subtitles:manage" | "indexers:read" | "indexers:manage" | "clients:read" | "clients:manage" | "profiles:read" | "profiles:manage" | "settings:read" | "settings:manage" | "users:manage" | "roles:manage" | "apikeys:manage" | "system:logs" | "system:backup" | "system:tasks" | "system:audit" | "system:metrics" | "requests:create" | "requests:approve" | "ai:chat" | "ai:manage";
         Problem: {
             /** @description Stable machine-readable string. Clients switch on this. */
             code: string;
@@ -5615,6 +5720,288 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    list_providers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The AI providers */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AiProvider"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    create_provider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewAiProvider"];
+            };
+        };
+        responses: {
+            /** @description The new AI provider */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AiProvider"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The name is taken */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_provider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description AI provider id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The AI provider */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AiProvider"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such AI provider */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_provider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description AI provider id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such AI provider */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_provider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description AI provider id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AiProviderPatch"];
+            };
+        };
+        responses: {
+            /** @description The changed AI provider */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AiProvider"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such AI provider */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The name is taken */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    test_provider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description AI provider id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The provider answers and lists the model */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AiProviderTestResult"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such AI provider */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The stored API key cannot be read */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The provider refused the key, lacks the model or did not answer */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     list_all: {
         parameters: {
             query?: never;
