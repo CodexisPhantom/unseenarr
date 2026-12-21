@@ -61,6 +61,80 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/ai/threads": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Every thread owned by the caller, most recently updated first. */
+        get: operations["list_threads"];
+        put?: never;
+        /** Starts a new thread owned by the caller. */
+        post: operations["create_thread"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ai/threads/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One owned thread with its assembled message history. */
+        get: operations["get_thread"];
+        put?: never;
+        post?: never;
+        /** Deletes an owned thread and its messages. */
+        delete: operations["delete_thread"];
+        options?: never;
+        head?: never;
+        /** Renames an owned thread. */
+        patch: operations["update_thread"];
+        trace?: never;
+    };
+    "/api/v1/ai/threads/{id}/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Stores a user message and queues a turn in a background worker. Answers
+         *     202 with the stored part; the reply arrives on the thread stream.
+         */
+        post: operations["post_message"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ai/threads/{id}/stream": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Replays stored parts after `after` and then follows the thread live. */
+        get: operations["stream_thread"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/api-keys": {
         parameters: {
             query?: never;
@@ -3829,6 +3903,17 @@ export interface components {
             /** Format: int32 */
             year?: number | null;
         };
+        /** @description One message part as the stream sends it and as a queued message answers. */
+        MessagePart: {
+            content: string;
+            createdAt: string;
+            /** @description `message`, `delta`, `done` or `error`. */
+            kind: string;
+            /** @description `user` or `assistant`. */
+            role: string;
+            /** Format: int64 */
+            seq: number;
+        };
         /** @description A movie of the collection that is not in the library. */
         MissingMovie: {
             overview?: string | null;
@@ -4211,6 +4296,9 @@ export interface components {
              */
             tvdbId?: number | null;
         };
+        NewMessage: {
+            content: string;
+        };
         NewMovie: {
             minimumAvailability?: string;
             monitored?: boolean;
@@ -4352,6 +4440,15 @@ export interface components {
             targetQualityProfileId?: number | null;
             /** @description Base URL of the source, such as `http://radarr:7878`. */
             url: string;
+        };
+        NewThread: {
+            /**
+             * Format: int32
+             * @description The provider to use; absent uses the first enabled one.
+             */
+            providerId?: number | null;
+            /** @description Defaults to `New chat`. */
+            title?: string | null;
         };
         NewUser: {
             email: string;
@@ -5557,6 +5654,42 @@ export interface components {
             kind?: string | null;
             url: string;
         };
+        ThreadDetail: {
+            createdAt: string;
+            /** Format: int32 */
+            id: number;
+            /**
+             * Format: int64
+             * @description Highest stored part sequence, or 0 for a new thread.
+             */
+            lastSeq: number;
+            messages: components["schemas"]["ThreadMessage"][];
+            /** Format: int32 */
+            providerId?: number | null;
+            title: string;
+            updatedAt: string;
+        };
+        /** @description One assembled message in a thread history. */
+        ThreadMessage: {
+            content: string;
+            createdAt: string;
+            error?: string | null;
+            role: string;
+            /** @description `complete`, `streaming` or `error`. */
+            state: string;
+        };
+        ThreadPatch: {
+            title: string;
+        };
+        ThreadSummary: {
+            createdAt: string;
+            /** Format: int32 */
+            id: number;
+            /** Format: int32 */
+            providerId?: number | null;
+            title: string;
+            updatedAt: string;
+        };
         TmdbSettings: {
             /** @description A key is stored but cannot be decrypted: enter it again. */
             apiKeyMustBeReentered: boolean;
@@ -5993,6 +6126,318 @@ export interface operations {
             };
             /** @description The provider refused the key, lacks the model or did not answer */
             502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_threads: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The caller's AI chat threads */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadSummary"][];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    create_thread: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewThread"];
+            };
+        };
+        responses: {
+            /** @description The new thread */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadSummary"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_thread: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description AI chat thread id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The thread and its messages */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadDetail"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such thread for this caller */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_thread: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description AI chat thread id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such thread for this caller */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_thread: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description AI chat thread id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ThreadPatch"];
+            };
+        };
+        responses: {
+            /** @description The changed thread */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadSummary"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such thread for this caller */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    post_message: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description AI chat thread id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewMessage"];
+            };
+        };
+        responses: {
+            /** @description The turn is queued */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MessagePart"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such thread for this caller */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A turn is running, or no provider is available */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    stream_thread: {
+        parameters: {
+            query?: {
+                /** @description Return parts with a sequence greater than this. Defaults to 0. */
+                after?: number;
+            };
+            header?: never;
+            path: {
+                /** @description AI chat thread id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Server-sent parts of the thread; each `part` event carries seq, role, kind, content and createdAt */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": string;
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such thread for this caller */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

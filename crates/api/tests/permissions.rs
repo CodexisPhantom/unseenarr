@@ -1125,6 +1125,25 @@ fn app_router_passes_route_coverage() {
                 "/api/v1/ai/providers/{id}/test",
                 Permission::AiManage
             ),
+            profiles(Method::GET, "/api/v1/ai/threads", Permission::AiChat),
+            profiles(Method::POST, "/api/v1/ai/threads", Permission::AiChat),
+            profiles(Method::GET, "/api/v1/ai/threads/{id}", Permission::AiChat),
+            profiles(Method::PATCH, "/api/v1/ai/threads/{id}", Permission::AiChat),
+            profiles(
+                Method::DELETE,
+                "/api/v1/ai/threads/{id}",
+                Permission::AiChat
+            ),
+            profiles(
+                Method::POST,
+                "/api/v1/ai/threads/{id}/messages",
+                Permission::AiChat
+            ),
+            profiles(
+                Method::GET,
+                "/api/v1/ai/threads/{id}/stream",
+                Permission::AiChat
+            ),
         ]
     );
 
