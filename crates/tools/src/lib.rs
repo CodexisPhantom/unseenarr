@@ -155,3 +155,58 @@ pub fn catalog() -> &'static Catalog {
     static CATALOG: LazyLock<Catalog> = LazyLock::new(Catalog::new);
     &CATALOG
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_get_finds_a_tool_by_name() {
+        let movie = catalog().get("get_movie").expect("get_movie is listed");
+        assert_eq!(movie.name, "get_movie");
+        assert_eq!(movie.permission, Some(Permission::LibraryRead));
+        assert!(catalog().get("no_such_tool").is_none());
+    }
+
+    #[test]
+    fn visible_to_keeps_tools_without_a_permission() {
+        let empty = EffectivePermissions::new(false, Vec::<&str>::new());
+        let names: Vec<&str> = catalog()
+            .visible_to(&empty)
+            .iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert_eq!(names, vec!["get_health"]);
+
+        let reader = EffectivePermissions::new(false, ["library:read"]);
+        let names: Vec<&str> = catalog()
+            .visible_to(&reader)
+            .iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert_eq!(names, vec!["list_movies", "get_movie", "get_health"]);
+    }
+
+    #[test]
+    fn tool_error_display_is_plain_text() {
+        assert_eq!(
+            ToolError::UnknownTool("x".into()).to_string(),
+            "unknown tool `x`"
+        );
+        assert_eq!(ToolError::Forbidden.to_string(), "permission denied");
+        assert_eq!(ToolError::NotFound.to_string(), "not found");
+        assert_eq!(
+            ToolError::InvalidArguments("bad id".into()).to_string(),
+            "invalid arguments: bad id"
+        );
+        assert_eq!(ToolError::Failed("boom".into()).to_string(), "boom");
+    }
+
+    #[test]
+    fn get_movie_schema_requires_id() {
+        let schema = &catalog().get("get_movie").unwrap().input_schema;
+        let required = schema["required"].as_array().expect("required array");
+        assert!(required.iter().any(|name| name == "id"), "schema: {schema}");
+        assert_eq!(schema["properties"]["id"]["type"], "integer");
+    }
+}

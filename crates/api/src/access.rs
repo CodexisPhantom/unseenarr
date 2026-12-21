@@ -209,7 +209,8 @@ impl FromRequestParts<AppState> for Caller {
 }
 
 /// Failure reason when resolving an API key.
-pub(crate) enum ApiKeyRejection {
+#[derive(Debug)]
+pub enum ApiKeyRejection {
     Unauthorized,
     Internal,
 }
@@ -232,10 +233,7 @@ pub(crate) fn presented_api_key(parts: &Parts) -> Option<String> {
 /// Resolves an API key to a [`Caller`]. The key stands for its owner's
 /// permissions it was given and the owner still holds, and never for the Owner
 /// role.
-pub(crate) async fn caller_from_api_key(
-    state: &AppState,
-    key: &str,
-) -> Result<Caller, ApiKeyRejection> {
+pub async fn caller_from_api_key(state: &AppState, key: &str) -> Result<Caller, ApiKeyRejection> {
     let failed = |error: better_auth::seaorm::sea_orm::DbErr| {
         tracing::error!(%error, "failed to resolve API key");
         ApiKeyRejection::Internal
