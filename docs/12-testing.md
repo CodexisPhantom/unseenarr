@@ -9,9 +9,9 @@ Status: reviewed (2026-11-16).
 | Unit | Parsing, scoring, naming templates, permission checks, state machines. Table-driven. | `crates/core` |
 | Database | Queries and migrations against a temp SQLite file per test. Migrations run from zero on every run. | `crates/db` |
 | Integration | The Axum app in-process, real SQLite, external services mocked with `wiremock`. | `crates/api/tests` |
-| Route permission coverage | Walks the router: every route declares one permission or is public, and matches `x-permission` in OpenAPI. | `crates/api/tests` |
+| Route permission coverage | Walks the API router (`api::routes()`): every operation declares a permission, authenticated, or public, and matches `x-permission` in OpenAPI. The `/api/auth` mount is the auth library's router and is not covered; integration tests check the compat routers with `verify()`. | `crates/api/tests` |
 | OpenAPI document | The committed `openapi.json` matches the generated document by value, with object keys sorted. Run `just gen` after changing a route. | `crates/api/tests/openapi_document.rs` |
-| Permission behaviour | For each route: 401 without credentials, 403 without the permission, success with it. Generated from the OpenAPI document. | `crates/api/tests` |
+| Permission behaviour | 401 without credentials, 403 without the permission, and success with it, checked in the extractor tests in `permissions.rs` and the per-feature integration tests. | `crates/api/tests` |
 | Compat contract | Our responses validate against the upstream Radarr and Sonarr OpenAPI schemas; recorded request/response pairs from a real Radarr or Sonarr are the fixtures. | `crates/arr-compat/tests` |
 | Frontend unit | Stores and helpers with Vitest. | `web` |
 | Frontend component | Svelte components mounted in jsdom with Testing Library; the API client is mocked. | `web/src/lib/components` |

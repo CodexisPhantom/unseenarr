@@ -87,9 +87,10 @@ its own queries.
 | `api_key_permissions` | `api_key_id` int FK api_keys cascade, `permission` text | PK(`api_key_id`, `permission`) |
 
 The Owner role has no rows in `role_permissions`. `is_owner` means "every
-permission in the catalog". Unknown permission strings in the database are
-ignored at load time. `user_permissions` holds direct grants; a user's
-effective permissions are the union of their roles and their direct grants.
+permission in the catalog". `user_permissions` holds direct grants. `crates/db`
+loads the role permissions and direct grants with their library scopes, and
+`crates/core` owns the catalog, ignores unknown permission strings and computes
+the effective permissions as the union of a user's roles and direct grants.
 
 `audit_log` is append-only except for retention pruning. `actor_name` is
 copied at write time so a row stays readable after the user is deleted.

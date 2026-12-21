@@ -349,7 +349,7 @@ no systemd unit yet.
 
 | Mount | Contents |
 |---|---|
-| `/config` | `unseenarr.db`, backups, logs, generated secret |
+| `/config` | `unseenarr.db` (SQLite in WAL mode with foreign keys on), backups, logs, generated secret |
 | `/data` | Downloads and library under one mount, so hardlinks work ([09-filesystem.md](09-filesystem.md)) |
 
 ## Upgrades and migrations

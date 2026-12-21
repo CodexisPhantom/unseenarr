@@ -10,7 +10,7 @@ in the UI. There is no config file.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `UNSEENARR_DATA_DIR` | `/config` | Holds `unseenarr.db`, `backups/`, `logs/` and the generated secret |
+| `UNSEENARR_DATA_DIR` | `/config` | Holds `unseenarr.db` (SQLite in WAL mode with foreign keys on), `backups/`, `logs/` and the generated secret |
 | `UNSEENARR_BIND` | `0.0.0.0:7979` | Listen address |
 | `UNSEENARR_BASE_URL` | none | Public URL, for example `https://unseenarr.example.com`. It may include a sub-path, for example `https://unseenarr.example.com/unseenarr`; the app then serves every route, the API, auth and the UI under that prefix. Needed for secure cookies behind a proxy. When set, the value must be an absolute `http` or `https` URL with a host. The server refuses to start with an invalid value, such as the relative path `/unseenarr`. Arr-format notification webhook payloads carry this URL (origin plus sub-path) as `applicationUrl`; with no base URL configured that field is empty. |
 | `UNSEENARR_SECRET` | generated and stored in the data dir on first run | Root secret. The auth signing key and the key that encrypts integration secrets are derived from it. Without it the stored integration secrets cannot be read. Must be at least 32 characters long and contain at least 10 different characters. The server refuses to start with a shorter value, or a value with fewer different characters, from this variable or from the secret file. A value made from one repeated character fails the second rule, however long it is. The generated file value is 64 hex characters. |

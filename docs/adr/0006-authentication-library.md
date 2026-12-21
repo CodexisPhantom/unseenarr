@@ -1,6 +1,9 @@
 # 0006 Authentication library: Better Auth RS
 
 Status: accepted (2026-11-16). The M0 spike passed; see "Spike results".
+Amended 2026-12-21: the frontend `better-auth` client and
+`@better-auth/passkey` are pinned to `1.7.29` in `web/package.json`; the Rust
+crate remains pinned to `1.0.0-alpha.5`.
 
 ## Context
 
