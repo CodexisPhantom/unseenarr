@@ -300,6 +300,11 @@ async fn rejects_bad_input_and_duplicate_names() {
         ("url", json!({ "url": "ftp://x.test/" })),
         ("url", json!({ "url": "http://169.254.169.254/" })),
         ("url", json!({ "url": "not a url" })),
+        ("url", json!({ "url": "https://api.openai.example/v1?x=1" })),
+        (
+            "url",
+            json!({ "url": "https://api.openai.example/v1#frag" }),
+        ),
         ("model", json!({ "model": " " })),
     ] {
         let mut request = body("New");
@@ -330,6 +335,27 @@ async fn rejects_bad_input_and_duplicate_names() {
         .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(reply["code"], "name_taken");
+}
+
+#[tokio::test]
+async fn patch_rejects_a_blocked_or_invalid_url() {
+    let app = App::new().await;
+    let id = create(&app, "Alpha").await;
+    let path = format!("{PATH}/{id}");
+    for url in [
+        "http://169.254.169.254/",
+        "not a url",
+        "https://api.openai.example/v1?x=1",
+        "https://api.openai.example/v1#frag",
+    ] {
+        let (status, reply) = app
+            .owner(Method::PATCH, &path, Some(json!({ "url": url })))
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{url}: {reply}");
+        assert_eq!(reply["errors"][0]["field"], "url");
+    }
+    let (_, one) = app.owner(Method::GET, &path, None).await;
+    assert_eq!(one["url"], "https://api.openai.example/v1");
 }
 
 #[tokio::test]
@@ -526,6 +552,22 @@ async fn test_endpoint_checks_an_ollama_provider_and_an_unreadable_key() {
             .into();
     active.api_key = Set(Some(wrong));
     active.update(&app.state.db).await.unwrap();
+
+    let (status, one) = app.owner(Method::GET, &format!("{PATH}/{id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{one}");
+    assert_eq!(one["hasApiKey"], false);
+    assert_eq!(one["apiKeyMustBeReentered"], true);
+
+    let (status, listed) = app.owner(Method::GET, PATH, None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let listed = listed.as_array().unwrap();
+    let provider = listed
+        .iter()
+        .find(|provider| provider["id"].as_i64() == Some(id))
+        .unwrap();
+    assert_eq!(provider["hasApiKey"], false);
+    assert_eq!(provider["apiKeyMustBeReentered"], true);
+
     let (status, reply) = app
         .owner(Method::POST, &format!("{PATH}/{id}/test"), None)
         .await;
