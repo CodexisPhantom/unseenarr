@@ -378,7 +378,8 @@ Routes need `ai:manage`. `GET /api/v1/ai/providers` lists providers by name.
 field except `kind`; an absent `apiKey` keeps the stored key and an empty one
 removes it. `DELETE` removes the provider. Provider responses report
 `hasApiKey` and `apiKeyMustBeReentered`, never the key. A URL must pass the
-outbound URL check, and one stored key must be readable to use the provider.
+outbound URL check with no query string or fragment, and a stored key must be
+readable to use the provider.
 
 `POST /api/v1/ai/providers/{id}/test` checks the saved provider against its
 endpoint: OpenAI-compatible calls `GET /models`, Ollama calls `GET /api/tags`,

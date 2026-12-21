@@ -10,6 +10,7 @@ use db::secret::{Secret, decrypt, encrypt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use unseenarr_core::http::check_url_text;
+use url::Url;
 use utoipa::ToSchema;
 
 use crate::AppState;
@@ -176,6 +177,13 @@ fn checked_url(url: &str) -> Result<String, Problem> {
     let url = url.trim().to_owned();
     if let Err(error) = check_url_text(&url) {
         return Err(Problem::validation("url", &error.to_string()));
+    }
+    let parsed = Url::parse(&url).map_err(|_| Problem::validation("url", "not a valid URL"))?;
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(Problem::validation(
+            "url",
+            "must not include a query string or fragment",
+        ));
     }
     Ok(url)
 }
