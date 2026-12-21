@@ -75,9 +75,8 @@ Measured on the spike server (2026-11-16):
 - The default minimum length is 8; the maximum is 128.
 
 Decision (2026-11-16): Unseenarr uses `Argon2PasswordHasher` and a minimum
-length of 10. Both are set in the auth issue in M1 (#30), before the first
-user exists, because the hasher cannot be changed later without resetting
-every password.
+length of 10. `crates/api/src/auth.rs` sets both before the first user exists,
+because the hasher cannot be changed later without resetting every password.
 
 ### Changing a password
 
