@@ -95,8 +95,11 @@ src/routes/
 
 ## Auth
 
-The official `better-auth` Svelte client, pinned to the version Better Auth RS
-targets (`1.7.6`), pointed at `/api/auth`. Used for sign-in and sign-out only.
+The official `better-auth` Svelte client, pinned to `1.7.29` in
+`web/package.json`, with the `twoFactorClient` and `@better-auth/passkey`
+plugins. It uses `/api/auth` with the base path applied and handles sign-in,
+sign-out, the two-factor challenge and enrolment, and passkey registration and
+sign-in.
 
 ## State with runes
 
