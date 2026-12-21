@@ -15,6 +15,7 @@ use sea_orm_migration::MigratorTrait;
 #[allow(clippy::all)]
 pub mod auth_schema;
 pub mod access;
+pub mod ai_providers;
 pub mod api_keys;
 pub mod audit;
 pub mod backfill;
@@ -514,6 +515,7 @@ mod tests {
         let tables = tables(&db).await;
         for expected in [
             "account",
+            "ai_providers",
             "api_key_permissions",
             "audit_log",
             "blocklist",

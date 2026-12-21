@@ -50,6 +50,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0038SonarrImportSources),
             Box::new(M0039IndexerBackoff),
             Box::new(M0040DownloadPollTracking),
+            Box::new(M0041AiProviders),
         ]
     }
 }
@@ -2941,5 +2942,45 @@ impl MigrationTrait for M0040DownloadPollTracking {
         drop_column_if_exists(manager, "downloads", "missing_polls").await?;
         drop_column_if_exists(manager, "downloads", "last_progress_at").await?;
         drop_column_if_exists(manager, "downloads", "tracked_progress").await
+    }
+}
+
+struct M0041AiProviders;
+
+impl MigrationName for M0041AiProviders {
+    fn name(&self) -> &str {
+        "m0041_ai_providers"
+    }
+}
+
+/// AI provider configurations (#521, docs/04-database.md). The API key holds
+/// the encrypted form (ADR 0011).
+#[async_trait::async_trait]
+impl MigrationTrait for M0041AiProviders {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(
+            manager,
+            r#"
+CREATE TABLE IF NOT EXISTS ai_providers (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    name text NOT NULL UNIQUE,
+    kind text NOT NULL,
+    url text NOT NULL,
+    api_key text,
+    model text NOT NULL,
+    enabled boolean NOT NULL DEFAULT TRUE,
+    created_at text NOT NULL
+);
+"#,
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(manager, "DROP TABLE IF EXISTS ai_providers").await
     }
 }

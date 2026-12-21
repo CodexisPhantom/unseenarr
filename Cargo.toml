@@ -15,6 +15,7 @@ core = { path = "crates/core" }
 db = { path = "crates/db" }
 arr-compat = { path = "crates/arr-compat" }
 tools = { path = "crates/tools" }
+ai = { path = "crates/ai" }
 
 async-trait = "0.1"
 axum = "0.8"

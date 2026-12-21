@@ -48,6 +48,8 @@ Fixed in code as a Rust enum in `crates/core`. Format `resource:action`.
 | `system:metrics` | Read the Prometheus metrics surface (`GET /metrics`) |
 | `requests:create` | Create a request for a movie or show, list and cancel own requests, use the requester lookup; scoped per library |
 | `requests:approve` | See the approver inbox for a library, approve (which fulfils through the normal add), deny and retry fulfilment; scoped per library |
+| `ai:chat` | Use the assistant: own chat threads, and approve or deny the pending tool calls of those threads |
+| `ai:manage` | Create and change AI providers and rules, and see pending approvals of other users |
 
 Monitoring a collection uses `library:edit` in the library of its root folder.
 Adding the collection's missing movies does not also check `library:add`
@@ -74,15 +76,10 @@ Rules that come with them:
 - Escalation and library scoping follow the existing rules with no additions:
   an editor can only grant `requests:*` they hold for the target libraries.
 
-## AI agent and MCP (design, ADR 0015)
+## AI agent and MCP (ADR 0015)
 
-Decided in the AI and MCP design (#518, ADR 0015); the permissions join the
-catalog above with #521, so this section is not part of the catalog yet:
-
-| Planned permission | Meaning |
-|---|---|
-| `ai:chat` | Use the assistant: own chat threads, and approve or deny the pending tool calls of those threads |
-| `ai:manage` | Create and change AI providers and rules, and see pending approvals of other users |
+Decided in the AI and MCP design (#518, ADR 0015). Both permissions joined
+the catalog above with #521.
 
 Rules that come with them:
 
@@ -273,6 +270,7 @@ The generated OpenAPI document is authoritative. This table mirrors it.
 | `GET /events` | authenticated; events filtered per permission |
 | `GET /tasks`, `POST /tasks/{name}/run` | `system:tasks` |
 | `GET /metrics` | `system:metrics` |
+| `GET /ai/providers`, `GET /ai/providers/{id}`, `POST /ai/providers`, `PATCH /ai/providers/{id}`, `DELETE /ai/providers/{id}`, `POST /ai/providers/{id}/test` | `ai:manage` |
 | `GET /logs`, `GET /logs/files/{name}` | `system:logs` |
 | `GET/POST /backups`, `GET/DELETE /backups/{id}`, `POST /backups/{id}/restore` | `system:backup` |
 | `GET /settings/notifications`, `GET /settings/notifications/delivery` | `settings:read` |

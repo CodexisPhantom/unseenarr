@@ -10,11 +10,10 @@ use tools::{
     GetHealthInput, GetMovieInput, ListMoviesInput, ToolDef, ToolError, ToolExecutor, catalog,
 };
 use tower::ServiceExt;
+use unseenarr_core::http::MAX_RESPONSE_BYTES;
 
 use crate::AppState;
 use crate::access::Caller;
-
-const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// The `/api/v1` route that backs `tool`, with `{id}` where the executor
 /// fills in an argument.

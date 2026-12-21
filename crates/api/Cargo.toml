@@ -21,6 +21,7 @@ core.workspace = true
 db.workspace = true
 arr-compat.workspace = true
 tools.workspace = true
+ai.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 better-auth = { workspace = true, features = ["axum"] }

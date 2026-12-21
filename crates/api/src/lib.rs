@@ -1,6 +1,7 @@
 //! HTTP API: routes, the OpenAPI document and the Axum router.
 
 pub mod access;
+mod ai_providers;
 mod api_keys;
 pub mod audit;
 pub mod auth;
@@ -974,6 +975,12 @@ pub fn routes() -> ApiRouter {
             Permission::RequestsApprove,
             routes!(requests::retry_fulfilment),
         )
+        .require(Permission::AiManage, routes!(ai_providers::list_providers))
+        .require(Permission::AiManage, routes!(ai_providers::create_provider))
+        .require(Permission::AiManage, routes!(ai_providers::get_provider))
+        .require(Permission::AiManage, routes!(ai_providers::update_provider))
+        .require(Permission::AiManage, routes!(ai_providers::delete_provider))
+        .require(Permission::AiManage, routes!(ai_providers::test_provider))
 }
 
 /// Every Radarr v3 compatibility route, registered once with its permission.
