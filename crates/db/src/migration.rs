@@ -52,6 +52,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0040DownloadPollTracking),
             Box::new(M0041AiProviders),
             Box::new(M0042DomainEvents),
+            Box::new(M0043AiChatThreads),
         ]
     }
 }
@@ -3024,5 +3025,62 @@ impl MigrationTrait for M0042DomainEvents {
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         execute_sql(manager, "DROP TABLE IF EXISTS events").await
+    }
+}
+
+struct M0043AiChatThreads;
+
+impl MigrationName for M0043AiChatThreads {
+    fn name(&self) -> &str {
+        "m0043_ai_chat_threads"
+    }
+}
+
+/// AI chat threads and their streamed message parts (#522,
+/// docs/04-database.md, "AI chat tables"). A thread belongs to one user;
+/// deleting the user or thread removes its messages.
+#[async_trait::async_trait]
+impl MigrationTrait for M0043AiChatThreads {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(
+            manager,
+            r#"
+CREATE TABLE IF NOT EXISTS ai_threads (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    user_id text NOT NULL REFERENCES "user" (id) ON DELETE CASCADE,
+    title text NOT NULL,
+    provider_id integer REFERENCES ai_providers (id) ON DELETE SET NULL,
+    created_at text NOT NULL,
+    updated_at text NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ai_threads_user_updated_idx
+    ON ai_threads (user_id, updated_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS ai_messages (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    thread_id integer NOT NULL REFERENCES ai_threads (id) ON DELETE CASCADE,
+    seq integer NOT NULL,
+    role text NOT NULL,
+    kind text NOT NULL,
+    content text NOT NULL,
+    created_at text NOT NULL,
+    UNIQUE (thread_id, seq)
+);
+CREATE INDEX IF NOT EXISTS ai_messages_thread_seq_idx ON ai_messages (thread_id, seq);
+"#,
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(
+            manager,
+            "DROP TABLE IF EXISTS ai_messages; DROP TABLE IF EXISTS ai_threads",
+        )
+        .await
     }
 }
