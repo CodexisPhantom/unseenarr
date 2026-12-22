@@ -523,7 +523,10 @@ groups:
   the live database and its WAL files into `/config/backups` as
   `unseenarr.db.before-restore-<timestamp>` (a safety copy), puts the backup in
   place of `unseenarr.db` before opening it, and removes the marker. A failed
-  restore keeps the current database and renames the marker aside.
+  restore keeps the current database and renames the marker aside. An
+  interrupted restore is completed or undone on the next start, so the live
+  database is the old or the restored copy, and a partial staged copy is
+  discarded.
 - A backup whose recorded schema version is newer than the running build
   supports is not supported: downgrades are not supported. Staging a restore
   of one is refused, applying a staged one at the next start is refused and
