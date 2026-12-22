@@ -990,6 +990,24 @@ async fn imported_torrent_with_limit_not_reached_is_not_removed() {
     poller.poll(&app.state, 1000, 2).await.unwrap();
 }
 
+// qBittorrent seeding time limits are minutes. 3,600 seconds seeded is below a 1,440 minute limit.
+#[tokio::test]
+async fn imported_torrent_with_time_limit_in_minutes_not_reached_is_not_removed() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    let mut torrent = completed_torrent("stoppedUP", 0.1, -1.0);
+    torrent[0]["seeding_time_limit"] = json!(1_440);
+    mount_qb_torrents(&server, torrent).await;
+    mount_qb_delete(&server, 0).await;
+    let (movie_id, _) = app.seed_movie().await;
+    let client_id = app.qb_client_remove_completed(&server.uri()).await;
+    app.download(movie_id, Some(client_id), TORRENT_HASH, "imported")
+        .await;
+    Poller::new().poll(&app.state, 1000, 2).await.unwrap();
+    server.verify().await;
+}
+
 #[tokio::test]
 async fn paused_missing_download_steps_through_downloading_to_failed() {
     let app = App::new().await;
