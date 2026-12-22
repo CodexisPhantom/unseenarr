@@ -4,7 +4,7 @@
 
 One self-hosted app that replaces Sonarr, Radarr and Bazarr, including
 multiple Sonarr/Radarr instances, and replaces Prowlarr's role for Torznab
-and Newznab feeds. It does not replace Prowlarr's indexer definitions: a
+and Newznab feeds. It does not replace Prowlarr's indexer definitions. A
 Prowlarr indexer can be added or imported as a feed that still goes through
 Prowlarr. Status: pre-release and under active development. Shipped
 milestones M0 to M11 cover movies and TV shows, Torrent and Usenet
