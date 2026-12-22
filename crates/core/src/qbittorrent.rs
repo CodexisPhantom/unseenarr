@@ -103,11 +103,11 @@ pub struct Torrent {
     pub seeding_time: i64,
     /// Per-torrent ratio limit: -1 means none, -2 means use the global max_ratio.
     pub ratio_limit: Option<f64>,
-    /// Per-torrent seeding time limit in seconds: -1 none, -2 use global.
+    /// Per-torrent seeding time limit in minutes: -1 none, -2 use global.
     pub seeding_time_limit: Option<i64>,
     /// Global ratio limit reported by the app/preferences call.
     pub max_ratio: Option<f64>,
-    /// Global seeding time limit in seconds.
+    /// Global seeding time limit in minutes.
     pub max_seeding_time: Option<i64>,
     /// Unix time; -1 when not completed.
     pub completion_on: i64,
@@ -160,7 +160,7 @@ impl Torrent {
             other => other,
         };
         match time_limit {
-            Some(limit) if limit >= 0 => self.seeding_time >= limit,
+            Some(limit) if limit >= 0 => self.seeding_time >= limit.saturating_mul(60),
             _ => false,
         }
     }
@@ -1226,9 +1226,19 @@ Found",
     #[test]
     fn stopped_upload_with_global_time_limit_reached_is_finished() {
         let mut torrent = finished_torrent("stoppedUP", 1.0);
+        torrent.seeding_time = 86_400;
         torrent.seeding_time_limit = Some(-2);
-        torrent.max_seeding_time = Some(3_600);
+        torrent.max_seeding_time = Some(1_440);
         assert!(torrent.seeding_finished());
+    }
+
+    #[test]
+    fn stopped_upload_before_the_global_time_limit_is_not_finished() {
+        let mut torrent = finished_torrent("stoppedUP", 1.0);
+        torrent.seeding_time = 86_399;
+        torrent.seeding_time_limit = Some(-2);
+        torrent.max_seeding_time = Some(1_440);
+        assert!(!torrent.seeding_finished());
     }
 
     #[test]
@@ -1243,9 +1253,17 @@ Found",
     #[test]
     fn stopped_upload_with_per_torrent_time_limit_reached_is_finished() {
         let mut torrent = finished_torrent("stoppedUP", 1.0);
-        torrent.seeding_time = 7_200;
-        torrent.seeding_time_limit = Some(3_600);
+        torrent.seeding_time = 86_400;
+        torrent.seeding_time_limit = Some(1_440);
         assert!(torrent.seeding_finished());
+    }
+
+    #[test]
+    fn stopped_upload_before_the_per_torrent_time_limit_is_not_finished() {
+        let mut torrent = finished_torrent("stoppedUP", 1.0);
+        torrent.seeding_time = 86_399;
+        torrent.seeding_time_limit = Some(1_440);
+        assert!(!torrent.seeding_finished());
     }
 
     #[test]
