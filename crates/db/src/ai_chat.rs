@@ -3,8 +3,8 @@
 //! needs that scope.
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set,
 };
 
 use crate::entities::{ai_messages, ai_threads};
@@ -48,7 +48,7 @@ pub async fn find_thread(
 
 /// The thread when `user_id` owns it; another user's thread is invisible.
 pub async fn find_thread_for_user(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     id: i32,
     user_id: &str,
 ) -> Result<Option<ai_threads::Model>, DbErr> {
@@ -83,13 +83,16 @@ pub async fn update_title(
     user_id: &str,
     title: &str,
 ) -> Result<Option<ai_threads::Model>, DbErr> {
-    let Some(thread) = find_thread_for_user(db, id, user_id).await? else {
+    let txn = crate::begin_immediate(db).await?;
+    let Some(thread) = find_thread_for_user(&txn, id, user_id).await? else {
         return Ok(None);
     };
     let mut active: ai_threads::ActiveModel = thread.into();
     active.title = Set(title.to_owned());
     active.updated_at = Set(crate::now());
-    Ok(Some(active.update(db).await?))
+    let thread = active.update(&txn).await?;
+    txn.commit().await?;
+    Ok(Some(thread))
 }
 
 /// Deletes an owned thread and its parts. `false` when no owned row exists.

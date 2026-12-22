@@ -8,7 +8,7 @@ use std::time::Duration;
 use chrono::{DateTime, TimeDelta, Utc};
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
     QueryFilter, QueryOrder, Set, SqlErr, TransactionTrait, sea_query::Expr,
 };
 
@@ -104,7 +104,7 @@ pub async fn list(db: &DatabaseConnection) -> Result<Vec<Indexer>, DbErr> {
         .collect())
 }
 
-pub async fn find(db: &DatabaseConnection, id: i32) -> Result<Option<Indexer>, DbErr> {
+pub async fn find(db: &impl ConnectionTrait, id: i32) -> Result<Option<Indexer>, DbErr> {
     let Some(model) = indexers::Entity::find_by_id(id).one(db).await? else {
         return Ok(None);
     };
@@ -112,7 +112,7 @@ pub async fn find(db: &DatabaseConnection, id: i32) -> Result<Option<Indexer>, D
     Ok(Some(Indexer { model, tags }))
 }
 
-async fn tags_of(db: &DatabaseConnection, id: i32) -> Result<Vec<i32>, DbErr> {
+async fn tags_of(db: &impl ConnectionTrait, id: i32) -> Result<Vec<i32>, DbErr> {
     Ok(indexer_tags::Entity::find()
         .filter(indexer_tags::Column::IndexerId.eq(id))
         .order_by_asc(indexer_tags::Column::TagId)
@@ -123,7 +123,7 @@ async fn tags_of(db: &DatabaseConnection, id: i32) -> Result<Vec<i32>, DbErr> {
         .collect())
 }
 
-async fn set_tags(txn: &DatabaseTransaction, id: i32, tags: &[i32]) -> Result<(), IndexerError> {
+async fn set_tags(txn: &impl ConnectionTrait, id: i32, tags: &[i32]) -> Result<(), IndexerError> {
     indexer_tags::Entity::delete_many()
         .filter(indexer_tags::Column::IndexerId.eq(id))
         .exec(txn)
@@ -177,16 +177,27 @@ pub async fn create(db: &DatabaseConnection, values: Values) -> Result<Indexer, 
     find(db, model.id).await?.ok_or(IndexerError::NotFound)
 }
 
-/// Replaces every editable field and the tag set.
+/// Replaces every editable field and the tag set in one transaction.
 pub async fn update(
     db: &DatabaseConnection,
     id: i32,
     values: Values,
 ) -> Result<Indexer, IndexerError> {
+    let txn = crate::begin_immediate(db).await?;
+    let updated = update_in(&txn, id, values).await?;
+    txn.commit().await?;
+    Ok(updated)
+}
+
+/// [`update`] on an existing transaction. The caller commits or rolls back.
+pub async fn update_in(
+    db: &impl ConnectionTrait,
+    id: i32,
+    values: Values,
+) -> Result<Indexer, IndexerError> {
     check_api_key(&values.api_key)?;
-    let txn = db.begin().await?;
     let stored = indexers::Entity::find_by_id(id)
-        .one(&txn)
+        .one(db)
         .await?
         .ok_or(IndexerError::NotFound)?;
     // Pointing the indexer somewhere else (or at last giving it a usable
@@ -209,9 +220,8 @@ pub async fn update(
         indexer.consecutive_failures = Set(0);
         indexer.backoff_until = Set(None);
     }
-    indexer.update(&txn).await?;
-    set_tags(&txn, id, &values.tags).await?;
-    txn.commit().await?;
+    indexer.update(db).await?;
+    set_tags(db, id, &values.tags).await?;
     find(db, id).await?.ok_or(IndexerError::NotFound)
 }
 
@@ -234,13 +244,18 @@ pub async fn set_rss_last_seen(
     guid: &str,
     published_at: Option<&str>,
 ) -> Result<(), DbErr> {
-    let Some(row) = find(db, id).await? else {
-        return Ok(());
-    };
-    let mut active: indexers::ActiveModel = row.model.into();
-    active.rss_last_seen_guid = Set(Some(guid.to_owned()));
-    active.rss_last_seen_at = Set(published_at.map(str::to_owned));
-    active.update(db).await?;
+    indexers::Entity::update_many()
+        .col_expr(
+            indexers::Column::RssLastSeenGuid,
+            Expr::value(Some(guid.to_owned())),
+        )
+        .col_expr(
+            indexers::Column::RssLastSeenAt,
+            Expr::value(published_at.map(str::to_owned)),
+        )
+        .filter(indexers::Column::Id.eq(id))
+        .exec(db)
+        .await?;
     Ok(())
 }
 
@@ -691,5 +706,26 @@ mod tests {
         let moved = update(&db, id, moved).await.unwrap();
         assert_eq!(moved.model.consecutive_failures, 0);
         assert_eq!(moved.model.backoff_until, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rss_update_is_a_noop_when_the_indexer_is_deleted_concurrently() {
+        let (db, _dir) = temp_db().await;
+        let created = create(&db, values("Before")).await.unwrap();
+        let id = created.model.id;
+        let hold = crate::begin_immediate(&db).await.unwrap();
+        let task_db = db.clone();
+        let updated = tokio::spawn(async move {
+            set_rss_last_seen(&task_db, id, "guid-1", Some("2026-01-01T00:00:00.000Z")).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        indexers::Entity::delete_by_id(id)
+            .exec(&hold)
+            .await
+            .unwrap();
+        hold.commit().await.unwrap();
+        updated.await.unwrap().unwrap();
+        assert!(find(&db, id).await.unwrap().is_none());
+        set_rss_last_seen(&db, 999, "guid", None).await.unwrap();
     }
 }

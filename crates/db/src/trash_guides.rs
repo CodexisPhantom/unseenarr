@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
-    QueryFilter, QueryOrder, Set, TransactionTrait,
+    QueryFilter, QueryOrder, Set,
 };
 
 use crate::entities::trash_guide_items;
@@ -76,7 +76,7 @@ pub async fn find_for_kind(
 /// Makes the table match `items`: adds new rows, updates changed ones and
 /// removes rows the guide dropped, unless they were applied.
 pub async fn sync(db: &DatabaseConnection, items: Vec<Values>) -> Result<Counts, DbErr> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     let mut counts = Counts::default();
     let now = crate::now();
     let mut seen: HashSet<(String, String, String)> = HashSet::new();

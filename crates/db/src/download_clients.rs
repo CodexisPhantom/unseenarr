@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::fmt;
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait,
-    QueryFilter, QueryOrder, Set, SqlErr, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
+    QueryFilter, QueryOrder, Set, SqlErr, TransactionTrait, sea_query::Expr,
 };
 
 use crate::entities::{download_client_tags, download_clients};
@@ -114,7 +114,7 @@ pub async fn list(db: &DatabaseConnection) -> Result<Vec<Client>, DbErr> {
         .collect())
 }
 
-pub async fn find(db: &DatabaseConnection, id: i32) -> Result<Option<Client>, DbErr> {
+pub async fn find(db: &impl ConnectionTrait, id: i32) -> Result<Option<Client>, DbErr> {
     let Some(model) = download_clients::Entity::find_by_id(id).one(db).await? else {
         return Ok(None);
     };
@@ -122,7 +122,7 @@ pub async fn find(db: &DatabaseConnection, id: i32) -> Result<Option<Client>, Db
     Ok(Some(Client { model, tags }))
 }
 
-async fn tags_of(db: &DatabaseConnection, id: i32) -> Result<Vec<i32>, DbErr> {
+async fn tags_of(db: &impl ConnectionTrait, id: i32) -> Result<Vec<i32>, DbErr> {
     Ok(download_client_tags::Entity::find()
         .filter(download_client_tags::Column::DownloadClientId.eq(id))
         .order_by_asc(download_client_tags::Column::TagId)
@@ -133,7 +133,7 @@ async fn tags_of(db: &DatabaseConnection, id: i32) -> Result<Vec<i32>, DbErr> {
         .collect())
 }
 
-async fn set_tags(txn: &DatabaseTransaction, id: i32, tags: &[i32]) -> Result<(), ClientError> {
+async fn set_tags(txn: &impl ConnectionTrait, id: i32, tags: &[i32]) -> Result<(), ClientError> {
     download_client_tags::Entity::delete_many()
         .filter(download_client_tags::Column::DownloadClientId.eq(id))
         .exec(txn)
@@ -195,16 +195,27 @@ pub async fn create(db: &DatabaseConnection, values: Values) -> Result<Client, C
     find(db, model.id).await?.ok_or(ClientError::NotFound)
 }
 
-/// Replaces every editable field and the tag set.
+/// Replaces every editable field and the tag set in one transaction.
 pub async fn update(
     db: &DatabaseConnection,
     id: i32,
     values: Values,
 ) -> Result<Client, ClientError> {
+    let txn = crate::begin_immediate(db).await?;
+    let updated = update_in(&txn, id, values).await?;
+    txn.commit().await?;
+    Ok(updated)
+}
+
+/// [`update`] on an existing transaction. The caller commits or rolls back.
+pub async fn update_in(
+    db: &impl ConnectionTrait,
+    id: i32,
+    values: Values,
+) -> Result<Client, ClientError> {
     check_secrets(&values)?;
-    let txn = db.begin().await?;
     let mut client: download_clients::ActiveModel = download_clients::Entity::find_by_id(id)
-        .one(&txn)
+        .one(db)
         .await?
         .ok_or(ClientError::NotFound)?
         .into();
@@ -220,9 +231,8 @@ pub async fn update(
     client.enabled = Set(values.enabled);
     client.remove_completed = Set(values.remove_completed);
     client.priority = Set(values.priority);
-    client.update(&txn).await?;
-    set_tags(&txn, id, &values.tags).await?;
-    txn.commit().await?;
+    client.update(db).await?;
+    set_tags(db, id, &values.tags).await?;
     find(db, id).await?.ok_or(ClientError::NotFound)
 }
 
@@ -233,15 +243,14 @@ pub async fn set_unreachable_polls(
     id: i32,
     unreachable_polls: i32,
 ) -> Result<(), DbErr> {
-    let Some(existing) = download_clients::Entity::find_by_id(id).one(db).await? else {
-        return Ok(());
-    };
-    if existing.unreachable_polls == unreachable_polls {
-        return Ok(());
-    }
-    let mut active: download_clients::ActiveModel = existing.into();
-    active.unreachable_polls = Set(unreachable_polls);
-    active.update(db).await?;
+    download_clients::Entity::update_many()
+        .col_expr(
+            download_clients::Column::UnreachablePolls,
+            Expr::value(unreachable_polls),
+        )
+        .filter(download_clients::Column::Id.eq(id))
+        .exec(db)
+        .await?;
     Ok(())
 }
 
@@ -431,5 +440,24 @@ mod tests {
             Some("v1:pw-needle-5678:y"),
             "a refused update keeps the stored password"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn poll_count_is_a_noop_when_the_client_is_deleted_concurrently() {
+        let (db, _dir) = temp_db().await;
+        let created = create(&db, values("Polling")).await.unwrap();
+        let id = created.model.id;
+        let hold = crate::begin_immediate(&db).await.unwrap();
+        let task_db = db.clone();
+        let updated = tokio::spawn(async move { set_unreachable_polls(&task_db, id, 3).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        download_clients::Entity::delete_by_id(id)
+            .exec(&hold)
+            .await
+            .unwrap();
+        hold.commit().await.unwrap();
+        updated.await.unwrap().unwrap();
+        assert!(find(&db, id).await.unwrap().is_none());
+        set_unreachable_polls(&db, 999, 3).await.unwrap();
     }
 }

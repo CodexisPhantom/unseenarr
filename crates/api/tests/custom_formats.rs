@@ -644,3 +644,42 @@ async fn permissions_separate_read_and_manage() {
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_patches_keep_both_changes() {
+    let app = App::new().await;
+    let (status, created) = app
+        .owner(Method::POST, PATH, Some(sample_body("Concurrent")))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_i64().unwrap();
+    let path = format!("{PATH}/{id}");
+    let hold = db::begin_immediate(&app.state.db).await.unwrap();
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        hold.rollback().await.unwrap();
+    });
+    let ((first, _, first_reply), (second, _, second_reply)) = tokio::join!(
+        app.send(
+            Method::PATCH,
+            &path,
+            Some(&app.owner),
+            Some(json!({ "name": "Changed" })),
+        ),
+        app.send(
+            Method::PATCH,
+            &path,
+            Some(&app.owner),
+            Some(json!({ "includeCustomFormatWhenRenaming": true })),
+        ),
+    );
+    release.await.unwrap();
+    assert_eq!(first, StatusCode::OK, "{first_reply}");
+    assert_eq!(second, StatusCode::OK, "{second_reply}");
+    let stored = db::custom_formats::find(&app.state.db, id as i32)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.name, "Changed");
+    assert!(stored.include_when_renaming);
+}

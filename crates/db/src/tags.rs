@@ -48,16 +48,19 @@ pub async fn rename(
     id: i32,
     label: String,
 ) -> Result<tags::Model, TagError> {
+    let txn = crate::begin_immediate(db).await?;
     let mut tag: tags::ActiveModel = tags::Entity::find_by_id(id)
-        .one(db)
+        .one(&txn)
         .await?
         .ok_or(TagError::NotFound)?
         .into();
     tag.label = Set(label);
-    Ok(tag.update(db).await?)
+    let tag = tag.update(&txn).await?;
+    txn.commit().await?;
+    Ok(tag)
 }
 
-pub async fn find(db: &DatabaseConnection, id: i32) -> Result<Option<tags::Model>, DbErr> {
+pub async fn find(db: &impl ConnectionTrait, id: i32) -> Result<Option<tags::Model>, DbErr> {
     tags::Entity::find_by_id(id).one(db).await
 }
 

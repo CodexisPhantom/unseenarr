@@ -12,6 +12,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use db::notifications::{EVENTS, NotificationError, Values};
 use db::secret::{Secret, decrypt, encrypt};
+use sea_orm::ConnectionTrait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use unseenarr_core::http::check_url_text;
@@ -175,10 +176,10 @@ fn response(
 }
 
 async fn load(
-    state: &AppState,
+    db: &impl ConnectionTrait,
     id: i32,
 ) -> Result<db::entities::notification_targets::Model, Problem> {
-    db::notifications::find(&state.db, id)
+    db::notifications::find(db, id)
         .await
         .map_err(failed)?
         .ok_or_else(Problem::not_found)
@@ -529,31 +530,59 @@ pub async fn update_target(
     Path(id): Path<i32>,
     Json(body): Json<NotificationTargetPatch>,
 ) -> Result<Json<NotificationTarget>, Problem> {
-    let current = load(&state, id).await?;
-    let before = response(&state, current.clone());
     let url_changed = body.url.is_some();
-    let url = match &body.url {
-        Some(url) => encrypted_url(&state, url)?,
-        None => current.url,
+    let new_url = match &body.url {
+        Some(url) => Some(encrypted_url(&state, url)?),
+        None => None,
     };
-    let name = checked_name(body.name.as_deref().unwrap_or(&before.name))?;
-    let events = checked_kind_events(
-        &before.kind,
-        body.events.as_deref().unwrap_or(&before.events),
-    )?;
-    let updated = db::notifications::update(
-        &state.db,
-        id,
-        Values {
-            name,
-            kind: before.kind.clone(),
-            url,
-            events,
-            enabled: body.enabled.unwrap_or(before.enabled),
-        },
-    )
-    .await
-    .map_err(notification_error)?;
+    let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
+    let result: Result<
+        (
+            db::entities::notification_targets::Model,
+            db::entities::notification_targets::Model,
+        ),
+        Problem,
+    > = async {
+        let current = load(&txn, id).await?;
+        let url = match new_url {
+            Some(url) => url,
+            None => current.url.clone(),
+        };
+        let name = checked_name(body.name.as_deref().unwrap_or(&current.name))?;
+        let current_events = events_of(&current.events);
+        let events = checked_kind_events(
+            &current.kind,
+            body.events.as_deref().unwrap_or(&current_events),
+        )?;
+        let updated = db::notifications::update_in(
+            &txn,
+            id,
+            Values {
+                name,
+                kind: current.kind.clone(),
+                url,
+                events,
+                enabled: body.enabled.unwrap_or(current.enabled),
+            },
+        )
+        .await
+        .map_err(notification_error)?;
+        Ok((current, updated))
+    }
+    .await;
+    let (current, updated) = match result {
+        Ok(pair) => {
+            txn.commit().await.map_err(failed)?;
+            pair
+        }
+        Err(problem) => {
+            if let Err(error) = txn.rollback().await {
+                tracing::error!(%error, "rollback notification target update");
+            }
+            return Err(problem);
+        }
+    };
+    let before = response(&state, current);
     let after = response(&state, updated);
     let mut changes = Changes::new()
         .field("name", &before.name, &after.name)
@@ -588,7 +617,7 @@ pub async fn delete_target(
     ip: ClientIp,
     Path(id): Path<i32>,
 ) -> Result<StatusCode, Problem> {
-    let current = load(&state, id).await?;
+    let current = load(&state.db, id).await?;
     db::notifications::delete(&state.db, id)
         .await
         .map_err(notification_error)?;
@@ -616,7 +645,7 @@ pub async fn test_target(
     State(state): State<AppState>,
     Path(id): Path<i32>,
 ) -> Result<StatusCode, Problem> {
-    load(&state, id).await?;
+    load(&state.db, id).await?;
     db::notifications::enqueue(&state.db, id, "test", &json!({ "event": "test" }))
         .await
         .map_err(failed)?;

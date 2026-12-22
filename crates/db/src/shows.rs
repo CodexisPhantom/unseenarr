@@ -17,13 +17,13 @@ use crate::entities::{
 };
 
 /// Loads one show by id.
-pub async fn find(db: &DatabaseConnection, id: i32) -> Result<Option<shows::Model>, DbErr> {
+pub async fn find(db: &impl ConnectionTrait, id: i32) -> Result<Option<shows::Model>, DbErr> {
     shows::Entity::find_by_id(id).one(db).await
 }
 
 /// Loads one show by its TVDB id.
 pub async fn find_by_tvdb_id(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     tvdb_id: i32,
 ) -> Result<Option<shows::Model>, DbErr> {
     shows::Entity::find()
@@ -34,7 +34,7 @@ pub async fn find_by_tvdb_id(
 
 /// Loads one show by its TMDB id.
 pub async fn find_by_tmdb_id(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     tmdb_id: i32,
 ) -> Result<Option<shows::Model>, DbErr> {
     shows::Entity::find()
@@ -58,12 +58,15 @@ pub async fn set_monitored(
     id: i32,
     monitored: bool,
 ) -> Result<Option<shows::Model>, DbErr> {
-    let Some(current) = shows::Entity::find_by_id(id).one(db).await? else {
+    let txn = crate::begin_immediate(db).await?;
+    let Some(current) = shows::Entity::find_by_id(id).one(&txn).await? else {
         return Ok(None);
     };
     let mut show: shows::ActiveModel = current.into();
     show.monitored = Set(monitored);
-    Ok(Some(show.update(db).await?))
+    let show = show.update(&txn).await?;
+    txn.commit().await?;
+    Ok(Some(show))
 }
 
 /// Every season of a show, by season number.
@@ -102,7 +105,7 @@ pub async fn set_season_monitored(
     season_number: i32,
     monitored: bool,
 ) -> Result<Option<seasons::Model>, DbErr> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     let season = set_season_monitored_in(&txn, show_id, season_number, monitored).await?;
     txn.commit().await?;
     Ok(season)
@@ -202,12 +205,15 @@ pub async fn set_episode_monitored(
     id: i32,
     monitored: bool,
 ) -> Result<Option<episodes::Model>, DbErr> {
-    let Some(current) = episodes::Entity::find_by_id(id).one(db).await? else {
+    let txn = crate::begin_immediate(db).await?;
+    let Some(current) = episodes::Entity::find_by_id(id).one(&txn).await? else {
         return Ok(None);
     };
     let mut episode: episodes::ActiveModel = current.into();
     episode.monitored = Set(monitored);
-    Ok(Some(episode.update(db).await?))
+    let episode = episode.update(&txn).await?;
+    txn.commit().await?;
+    Ok(Some(episode))
 }
 
 /// Sets the monitored flag of every episode in one statement.
@@ -535,7 +541,7 @@ pub async fn adopt_episode_files(
     show_id: i32,
     files: &[AdoptedEpisodeFile],
 ) -> Result<Vec<i32>, ShowError> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     if shows::Entity::find_by_id(show_id)
         .one(&txn)
         .await?
@@ -612,7 +618,7 @@ pub async fn set_managed_file(
     show_profile_id: i32,
     file_id: Option<i32>,
 ) -> Result<(), ShowError> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     let link = show_profiles::Entity::find_by_id(show_profile_id)
         .one(&txn)
         .await?
@@ -1126,8 +1132,8 @@ pub async fn create_with_season_flags(
     new: NewShow,
     season_flags: &[(i32, bool)],
 ) -> Result<shows::Model, ShowError> {
-    check_can_create(db, &new.metadata).await?;
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
+    check_can_create(&txn, &new.metadata).await?;
     let (show, _) = insert_show(&txn, new, season_flags).await?;
     txn.commit().await?;
     Ok(show)
@@ -1159,9 +1165,9 @@ pub async fn create_with_episode_files_and_flags(
     season_flags: &[(i32, bool)],
     files: &[AdoptedEpisodeFile],
 ) -> Result<shows::Model, ShowError> {
-    check_can_create(db, &new.metadata).await?;
     let unmonitor_covered = new.monitor_option == "missing";
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
+    check_can_create(&txn, &new.metadata).await?;
     let (show, episode_ids) = insert_show(&txn, new, season_flags).await?;
     for file in files {
         let languages = (!file.languages.is_empty()).then(|| serde_json::json!(file.languages));
@@ -1215,7 +1221,7 @@ pub async fn create_with_episode_files_and_flags(
 
 /// The taken and excluded checks every add path goes through (see
 /// `movies::create_with_files`). A metadata TMDB id of 0 means absent.
-async fn check_can_create(db: &DatabaseConnection, metadata: &Metadata) -> Result<(), ShowError> {
+async fn check_can_create(db: &impl ConnectionTrait, metadata: &Metadata) -> Result<(), ShowError> {
     if metadata.tmdb_id != 0 && find_by_tmdb_id(db, metadata.tmdb_id).await?.is_some() {
         return Err(ShowError::TmdbTaken);
     }
@@ -1282,7 +1288,13 @@ async fn insert_show<C: ConnectionTrait>(
     .insert(db)
     .await
     .map_err(|error| match error.sql_err() {
-        Some(SqlErr::UniqueConstraintViolation(_)) => ShowError::TmdbTaken,
+        Some(SqlErr::UniqueConstraintViolation(message)) => {
+            if message.contains("tvdb_id") {
+                ShowError::TvdbTaken
+            } else {
+                ShowError::TmdbTaken
+            }
+        }
         _ => error.into(),
     })?;
     // One or more show profiles: the caller's list, or the seeded default
@@ -1411,11 +1423,18 @@ pub async fn add_profile(
     show_id: i32,
     quality_profile_id: i32,
 ) -> Result<shows::Model, ShowError> {
-    if shows::Entity::find_by_id(show_id).one(db).await?.is_none() {
+    let txn = crate::begin_immediate(db).await?;
+    if shows::Entity::find_by_id(show_id)
+        .one(&txn)
+        .await?
+        .is_none()
+    {
         return Err(ShowError::NotFound);
     }
-    insert_profile(db, show_id, quality_profile_id, false).await?;
-    find(db, show_id).await?.ok_or(ShowError::NotFound)
+    insert_profile(&txn, show_id, quality_profile_id, false).await?;
+    let show = find(&txn, show_id).await?.ok_or(ShowError::NotFound)?;
+    txn.commit().await?;
+    Ok(show)
 }
 
 /// Detaches a profile. Its episode files stay as unmanaged files and its
@@ -1427,9 +1446,10 @@ pub async fn remove_profile(
     show_id: i32,
     show_profile_id: i32,
 ) -> Result<shows::Model, ShowError> {
+    let txn = crate::begin_immediate(db).await?;
     let profiles = show_profiles::Entity::find()
         .filter(show_profiles::Column::ShowId.eq(show_id))
-        .all(db)
+        .all(&txn)
         .await?;
     let target = profiles
         .iter()
@@ -1442,9 +1462,11 @@ pub async fn remove_profile(
         return Err(ShowError::PrimaryProfile);
     }
     show_profiles::Entity::delete_by_id(show_profile_id)
-        .exec(db)
+        .exec(&txn)
         .await?;
-    find(db, show_id).await?.ok_or(ShowError::NotFound)
+    let show = find(&txn, show_id).await?.ok_or(ShowError::NotFound)?;
+    txn.commit().await?;
+    Ok(show)
 }
 
 /// The editable parts of a show. `None` keeps the stored value.
@@ -1481,7 +1503,7 @@ pub async fn update_with_seasons(
     patch: Patch,
     seasons: &[(i32, bool)],
 ) -> Result<shows::Model, ShowError> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     let show = update_with_seasons_in(&txn, id, &patch, seasons).await?;
     txn.commit().await?;
     Ok(show)
@@ -1599,7 +1621,7 @@ pub async fn bulk_update(
         }
         seen
     };
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     let mut updated = Vec::with_capacity(ids.len());
     for &id in ids {
         let current = shows::Entity::find_by_id(id)
@@ -1676,7 +1698,7 @@ pub async fn bulk_update_with_seasons(
     db: &DatabaseConnection,
     entries: &[SeasonPassPatch],
 ) -> Result<Vec<shows::Model>, ShowError> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     let mut updated = Vec::with_capacity(entries.len());
     for entry in entries {
         updated.push(update_with_seasons_in(&txn, entry.id, &entry.patch, &entry.seasons).await?);
@@ -1737,21 +1759,25 @@ pub async fn refresh(
     provider: &dyn TvMetadataProvider,
     id: i32,
 ) -> Result<shows::Model, ShowError> {
-    let current = find(db, id).await?.ok_or(ShowError::NotFound)?;
-    let meta = match current.metadata_provider.as_str() {
+    let initial = find(db, id).await?.ok_or(ShowError::NotFound)?;
+    let meta = match initial.metadata_provider.as_str() {
         "tvdb" => {
-            Metadata::fetch_by_tvdb_id(provider, current.tvdb_id.ok_or(ShowError::NoNumberingId)?)
+            Metadata::fetch_by_tvdb_id(provider, initial.tvdb_id.ok_or(ShowError::NoNumberingId)?)
                 .await?
         }
         "tmdb" => {
-            Metadata::fetch(provider, current.tmdb_id.ok_or(ShowError::NoNumberingId)?).await?
+            Metadata::fetch(provider, initial.tmdb_id.ok_or(ShowError::NoNumberingId)?).await?
         }
         _ => return Err(ShowError::NoNumberingId),
     };
+
+    let txn = crate::begin_immediate(db).await?;
+    let current = shows::Entity::find_by_id(id)
+        .one(&txn)
+        .await?
+        .ok_or(ShowError::NotFound)?;
     let now = crate::now();
     let monitor_all = current.monitor_new_items == "all";
-
-    let txn = db.begin().await?;
     let mut season_flags: HashMap<i32, bool> = seasons::Entity::find()
         .filter(seasons::Column::ShowId.eq(id))
         .all(&txn)
@@ -3163,5 +3189,230 @@ mod tests {
 
         model.series_type = Set("anime".into());
         model.insert(&db).await.unwrap();
+    }
+
+    fn new_show(tmdb_id: i32, tvdb_id: Option<i32>, root: i32) -> NewShow {
+        NewShow {
+            metadata: Metadata {
+                tmdb_id,
+                tvdb_id,
+                imdb_id: None,
+                title: format!("Show {tmdb_id}"),
+                original_title: None,
+                sort_title: format!("show {tmdb_id}"),
+                year: 2020,
+                overview: None,
+                runtime: None,
+                status: "continuing".into(),
+                network: None,
+                poster_path: None,
+                seasons: Vec::new(),
+            },
+            metadata_provider: if tvdb_id.is_some() {
+                "tvdb".into()
+            } else {
+                "tmdb".into()
+            },
+            root_folder_id: root,
+            folder_name: format!("Show {tmdb_id} (2020)"),
+            season_folder: true,
+            series_type: "standard".into(),
+            monitored: true,
+            monitor_new_items: "all".into(),
+            monitor_option: "all".into(),
+            quality_profile_ids: Vec::new(),
+            tag_ids: Vec::new(),
+        }
+    }
+
+    struct MutateDuringFetch {
+        db: DatabaseConnection,
+        id: i32,
+        delete: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl TvMetadataProvider for MutateDuringFetch {
+        async fn search_shows(&self, _: &str) -> Result<Vec<ShowSummary>, MetadataError> {
+            Ok(Vec::new())
+        }
+
+        async fn find_shows_by_imdb_id(&self, _: &str) -> Result<Vec<ShowSummary>, MetadataError> {
+            Ok(Vec::new())
+        }
+
+        async fn find_shows_by_tvdb_id(&self, _: i32) -> Result<Vec<ShowSummary>, MetadataError> {
+            Ok(Vec::new())
+        }
+
+        async fn show_details(&self, _: i32) -> Result<ShowDetails, MetadataError> {
+            if self.delete {
+                shows::Entity::delete_by_id(self.id)
+                    .exec(&self.db)
+                    .await
+                    .unwrap();
+            } else {
+                shows::Entity::update_many()
+                    .col_expr(
+                        shows::Column::MonitorNewItems,
+                        sea_orm::sea_query::Expr::value("none"),
+                    )
+                    .filter(shows::Column::Id.eq(self.id))
+                    .exec(&self.db)
+                    .await
+                    .unwrap();
+            }
+            Ok(NumberingProvider::details())
+        }
+
+        async fn season(&self, _: i32, _: i32) -> Result<SeasonDetails, MetadataError> {
+            Ok(NumberingProvider::season("new", None, 101))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_adds_with_the_same_tvdb_id_report_tvdb_taken() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let hold = crate::begin_immediate(&db).await.unwrap();
+        let first_db = db.clone();
+        let second_db = db.clone();
+        let first = tokio::spawn(async move {
+            create_with_season_flags(&first_db, new_show(101, Some(501), root), &[]).await
+        });
+        let second = tokio::spawn(async move {
+            create_with_season_flags(&second_db, new_show(102, Some(501), root), &[]).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        hold.rollback().await.unwrap();
+        let (first, second) = (first.await.unwrap(), second.await.unwrap());
+        let mut created = 0;
+        let mut taken = 0;
+        for result in [first, second] {
+            match result {
+                Ok(_) => created += 1,
+                Err(ShowError::TvdbTaken) => taken += 1,
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert_eq!((created, taken), (1, 1));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn add_waits_for_a_concurrent_exclusion() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let hold = crate::begin_immediate(&db).await.unwrap();
+        let create_db = db.clone();
+        let create = tokio::spawn(async move {
+            create_with_season_flags(&create_db, new_show(201, Some(601), root), &[]).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        use crate::entities::import_exclusions;
+        import_exclusions::ActiveModel {
+            kind: Set(crate::import_exclusions::SHOW.into()),
+            tmdb_id: Set(Some(201)),
+            tvdb_id: Set(Some(601)),
+            title: Set("Excluded Show".into()),
+            created_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(&hold)
+        .await
+        .unwrap();
+        hold.commit().await.unwrap();
+        assert!(matches!(create.await.unwrap(), Err(ShowError::Excluded)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn refresh_uses_the_monitor_setting_stored_after_the_fetch() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let id = show_with_provider(&db, "tmdb", None, Some(10), root).await;
+        let provider = MutateDuringFetch {
+            db: db.clone(),
+            id,
+            delete: false,
+        };
+        let refreshed = refresh(&db, &provider, id).await.unwrap();
+        assert_eq!(refreshed.monitor_new_items, "none");
+        let episodes = episodes_of(&db, id).await.unwrap();
+        assert_eq!(episodes.len(), 1);
+        assert!(!episodes[0].monitored);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn refresh_returns_not_found_when_the_show_was_deleted_during_the_fetch() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let id = show_with_provider(&db, "tmdb", None, Some(10), root).await;
+        let provider = MutateDuringFetch {
+            db: db.clone(),
+            id,
+            delete: true,
+        };
+        assert!(matches!(
+            refresh(&db, &provider, id).await,
+            Err(ShowError::NotFound)
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_remove_profile_keeps_a_primary_profile() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let id = show(&db, Some(1), None, "alpha", root).await;
+        let (any, hd) = (profile(&db, "AnyProfile").await, profile(&db, "HD").await);
+        attach_profile(&db, id, any, true).await;
+        attach_profile(&db, id, hd, false).await;
+        let extra = profiles_of(&db, id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.quality_profile_id == hd)
+            .unwrap()
+            .id;
+
+        let hold = crate::begin_immediate(&db).await.unwrap();
+        let task_db = db.clone();
+        let removed = tokio::spawn(async move { remove_profile(&task_db, id, extra).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        show_profiles::Entity::update_many()
+            .col_expr(show_profiles::Column::IsPrimary, false.into())
+            .filter(show_profiles::Column::ShowId.eq(id))
+            .exec(&hold)
+            .await
+            .unwrap();
+        show_profiles::Entity::update_many()
+            .col_expr(show_profiles::Column::IsPrimary, true.into())
+            .filter(show_profiles::Column::Id.eq(extra))
+            .exec(&hold)
+            .await
+            .unwrap();
+        hold.commit().await.unwrap();
+        assert!(matches!(
+            removed.await.unwrap(),
+            Err(ShowError::PrimaryProfile)
+        ));
+        let profiles = profiles_of(&db, id).await.unwrap();
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles.iter().filter(|p| p.is_primary).count(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_add_profile_reports_a_deleted_show_as_not_found() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let id = show(&db, Some(1), None, "alpha", root).await;
+        let (any, hd) = (profile(&db, "AnyProfile").await, profile(&db, "HD").await);
+        attach_profile(&db, id, any, true).await;
+
+        let hold = crate::begin_immediate(&db).await.unwrap();
+        let task_db = db.clone();
+        let added = tokio::spawn(async move { add_profile(&task_db, id, hd).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        shows::Entity::delete_by_id(id).exec(&hold).await.unwrap();
+        hold.commit().await.unwrap();
+        assert!(matches!(added.await.unwrap(), Err(ShowError::NotFound)));
     }
 }

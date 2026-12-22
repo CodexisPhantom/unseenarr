@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, SqlErr, TransactionTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, SqlErr,
 };
 use unseenarr_core::metadata::{MetadataError, MetadataProvider, MovieDetails};
 use unseenarr_core::naming;
@@ -12,7 +12,7 @@ use unseenarr_core::naming;
 use crate::entities::{movie_files, movie_profiles, movie_tags, movies, quality_profiles, tags};
 
 pub async fn find_by_tmdb_id(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     tmdb_id: i32,
 ) -> Result<Option<movies::Model>, DbErr> {
     movies::Entity::find()
@@ -241,7 +241,7 @@ enum Scope<'a> {
 }
 
 /// Loads movies with their relations.
-async fn load(db: &DatabaseConnection, scope: Scope<'_>) -> Result<Vec<Movie>, DbErr> {
+async fn load(db: &impl ConnectionTrait, scope: Scope<'_>) -> Result<Vec<Movie>, DbErr> {
     let mut query = movies::Entity::find().order_by_asc(movies::Column::SortTitle);
     match scope {
         Scope::Library => {}
@@ -313,7 +313,7 @@ pub async fn list(db: &DatabaseConnection) -> Result<Vec<Movie>, DbErr> {
     load(db, Scope::Library).await
 }
 
-pub async fn find(db: &DatabaseConnection, id: i32) -> Result<Option<Movie>, DbErr> {
+pub async fn find(db: &impl ConnectionTrait, id: i32) -> Result<Option<Movie>, DbErr> {
     Ok(load(db, Scope::Movie(id)).await?.pop())
 }
 
@@ -321,7 +321,7 @@ pub async fn find(db: &DatabaseConnection, id: i32) -> Result<Option<Movie>, DbE
 /// (as [`list`] orders them). Ids with no row are skipped; an empty list
 /// loads nothing. One batched load however many ids, so a page of
 /// history rows embeds its movies without a load per row.
-pub async fn find_by_ids(db: &DatabaseConnection, ids: &[i32]) -> Result<Vec<Movie>, DbErr> {
+pub async fn find_by_ids(db: &impl ConnectionTrait, ids: &[i32]) -> Result<Vec<Movie>, DbErr> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -437,7 +437,7 @@ pub async fn create_with_files(
     tag_ids: &[i32],
     files: &[NewFile],
 ) -> Result<Movie, MovieError> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     // Checked first, so a movie added twice is reported as such and not as
     // a clash of its own folder name.
     if movies::Entity::find()
@@ -533,7 +533,7 @@ pub async fn adopt_files(
     movie_id: i32,
     files: &[NewFile],
 ) -> Result<Vec<i32>, MovieError> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     if movies::Entity::find_by_id(movie_id)
         .one(&txn)
         .await?
@@ -581,7 +581,7 @@ pub async fn set_managed_file(
     profile_id: i32,
     file_id: Option<i32>,
 ) -> Result<(), MovieError> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     let link = movie_profiles::Entity::find_by_id(profile_id)
         .one(&txn)
         .await?
@@ -626,10 +626,11 @@ pub async fn tmdb_ids(db: &DatabaseConnection) -> Result<Vec<i32>, DbErr> {
 
 /// Changes the editable parts of a movie.
 pub async fn update(db: &DatabaseConnection, id: i32, patch: Patch) -> Result<Movie, MovieError> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     apply_patch(&txn, id, patch).await?;
+    let movie = find(&txn, id).await?.ok_or(MovieError::NotFound)?;
     txn.commit().await?;
-    find(db, id).await?.ok_or(MovieError::NotFound)
+    Ok(movie)
 }
 
 /// Applies `patch` and attaches `quality_profile_id` as a non-primary
@@ -642,15 +643,16 @@ pub async fn update_with_profile(
     patch: Patch,
     quality_profile_id: i32,
 ) -> Result<(Movie, bool), MovieError> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     apply_patch(&txn, id, patch).await?;
     let attached = match insert_profile(&txn, id, quality_profile_id, false).await {
         Ok(_) => true,
         Err(MovieError::ProfileTaken) => false,
         Err(error) => return Err(error),
     };
+    let movie = find(&txn, id).await?.ok_or(MovieError::NotFound)?;
     txn.commit().await?;
-    Ok((find(db, id).await?.ok_or(MovieError::NotFound)?, attached))
+    Ok((movie, attached))
 }
 
 /// The body of [`update`] and [`update_with_profile`], inside their
@@ -735,7 +737,7 @@ pub async fn bulk_update(
     ids: &[i32],
     patch: &BulkPatch,
 ) -> Result<Vec<Movie>, MovieError> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     for &id in ids {
         let current = movies::Entity::find_by_id(id)
             .one(&txn)
@@ -787,9 +789,9 @@ pub async fn bulk_update(
             }
         }
     }
+    let movies = find_by_ids(&txn, ids).await?;
     txn.commit().await?;
-    let mut by_id: HashMap<i32, Movie> = find_by_ids(db, ids)
-        .await?
+    let mut by_id: HashMap<i32, Movie> = movies
         .into_iter()
         .map(|movie| (movie.model.id, movie))
         .collect();
@@ -836,15 +838,18 @@ pub async fn add_profile(
     movie_id: i32,
     quality_profile_id: i32,
 ) -> Result<Movie, MovieError> {
+    let txn = crate::begin_immediate(db).await?;
     if movies::Entity::find_by_id(movie_id)
-        .one(db)
+        .one(&txn)
         .await?
         .is_none()
     {
         return Err(MovieError::NotFound);
     }
-    insert_profile(db, movie_id, quality_profile_id, false).await?;
-    find(db, movie_id).await?.ok_or(MovieError::NotFound)
+    insert_profile(&txn, movie_id, quality_profile_id, false).await?;
+    let movie = find(&txn, movie_id).await?.ok_or(MovieError::NotFound)?;
+    txn.commit().await?;
+    Ok(movie)
 }
 
 /// Detaches a profile. Its file, if any, stays as an unmanaged file. The
@@ -854,9 +859,10 @@ pub async fn remove_profile(
     movie_id: i32,
     movie_profile_id: i32,
 ) -> Result<Movie, MovieError> {
+    let txn = crate::begin_immediate(db).await?;
     let profiles = movie_profiles::Entity::find()
         .filter(movie_profiles::Column::MovieId.eq(movie_id))
-        .all(db)
+        .all(&txn)
         .await?;
     let target = profiles
         .iter()
@@ -869,9 +875,11 @@ pub async fn remove_profile(
         return Err(MovieError::PrimaryProfile);
     }
     movie_profiles::Entity::delete_by_id(movie_profile_id)
-        .exec(db)
+        .exec(&txn)
         .await?;
-    find(db, movie_id).await?.ok_or(MovieError::NotFound)
+    let movie = find(&txn, movie_id).await?.ok_or(MovieError::NotFound)?;
+    txn.commit().await?;
+    Ok(movie)
 }
 
 pub async fn find_file(
@@ -926,12 +934,12 @@ pub async fn refresh(
     provider: &dyn MetadataProvider,
     id: i32,
 ) -> Result<movies::Model, RefreshError> {
-    let current = movies::Entity::find_by_id(id)
+    let initial = movies::Entity::find_by_id(id)
         .one(db)
         .await?
         .ok_or(RefreshError::NotFound)?;
     let details = provider
-        .details(current.tmdb_id)
+        .details(initial.tmdb_id)
         .await
         .map_err(RefreshError::Provider)?;
     let meta = Metadata::from_details(&details).ok_or(RefreshError::NoYear)?;
@@ -940,6 +948,11 @@ pub async fn refresh(
         Some(reference) => Some(crate::collections::sync(db, provider, reference).await?),
         None => None,
     };
+    let txn = crate::begin_immediate(db).await?;
+    let current = movies::Entity::find_by_id(id)
+        .one(&txn)
+        .await?
+        .ok_or(RefreshError::NotFound)?;
     let mut movie: movies::ActiveModel = current.into();
     movie.imdb_id = Set(meta.imdb_id);
     movie.title = Set(meta.title);
@@ -957,7 +970,9 @@ pub async fn refresh(
     movie.genres = Set(serde_json::json!(meta.genres));
     movie.collection_id = Set(collection_id);
     movie.updated_at = Set(crate::now());
-    Ok(movie.update(db).await?)
+    let movie = movie.update(&txn).await?;
+    txn.commit().await?;
+    Ok(movie)
 }
 
 #[cfg(test)]
@@ -1869,5 +1884,110 @@ mod lifecycle_tests {
         );
         assert!(found.iter().all(|m| !m.profiles.is_empty()));
         assert!(find_by_ids(&db, &[]).await.unwrap().is_empty());
+    }
+
+    struct DeleteDuringDetails {
+        db: DatabaseConnection,
+        id: i32,
+    }
+
+    #[async_trait]
+    impl MetadataProvider for DeleteDuringDetails {
+        async fn search(&self, _: &str) -> Result<Vec<MovieSummary>, MetadataError> {
+            unreachable!()
+        }
+        async fn find_by_imdb_id(&self, _: &str) -> Result<Vec<MovieSummary>, MetadataError> {
+            unreachable!()
+        }
+        async fn details(&self, _: i32) -> Result<MovieDetails, MetadataError> {
+            movies::Entity::delete_by_id(self.id)
+                .exec(&self.db)
+                .await
+                .unwrap();
+            Ok(details("New", Some("2000-01-01")))
+        }
+        async fn collection(&self, _: i32) -> Result<Collection, MetadataError> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn refresh_returns_not_found_when_the_movie_was_deleted_during_the_fetch() {
+        let (db, _dir) = temp_db().await;
+        let root = root(&db).await;
+        let hd = profile(&db, "HD").await;
+        let movie = create(&db, new_movie(1, "M", root), &[hd], &[])
+            .await
+            .unwrap();
+        let provider = DeleteDuringDetails {
+            db: db.clone(),
+            id: movie.model.id,
+        };
+        assert!(matches!(
+            refresh(&db, &provider, movie.model.id).await,
+            Err(RefreshError::NotFound)
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_remove_profile_keeps_a_primary_profile() {
+        let (db, _dir) = temp_db().await;
+        let root = root(&db).await;
+        let (hd, uhd) = (profile(&db, "HD").await, profile(&db, "UHD").await);
+        let movie = create(&db, new_movie(1, "M", root), &[hd, uhd], &[])
+            .await
+            .unwrap();
+        let id = movie.model.id;
+        let extra = movie.profiles[1].id;
+
+        let hold = crate::begin_immediate(&db).await.unwrap();
+        let task_db = db.clone();
+        let removed = tokio::spawn(async move { remove_profile(&task_db, id, extra).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        crate::entities::movie_profiles::Entity::update_many()
+            .col_expr(
+                crate::entities::movie_profiles::Column::IsPrimary,
+                false.into(),
+            )
+            .filter(crate::entities::movie_profiles::Column::MovieId.eq(id))
+            .exec(&hold)
+            .await
+            .unwrap();
+        crate::entities::movie_profiles::Entity::update_many()
+            .col_expr(
+                crate::entities::movie_profiles::Column::IsPrimary,
+                true.into(),
+            )
+            .filter(crate::entities::movie_profiles::Column::Id.eq(extra))
+            .exec(&hold)
+            .await
+            .unwrap();
+        hold.commit().await.unwrap();
+        assert!(matches!(
+            removed.await.unwrap(),
+            Err(MovieError::PrimaryProfile)
+        ));
+        let stored = find(&db, id).await.unwrap().unwrap();
+        assert_eq!(stored.profiles.len(), 2);
+        assert_eq!(stored.profiles.iter().filter(|p| p.is_primary).count(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_add_profile_reports_a_deleted_movie_as_not_found() {
+        let (db, _dir) = temp_db().await;
+        let root = root(&db).await;
+        let (hd, uhd) = (profile(&db, "HD").await, profile(&db, "UHD").await);
+        let movie = create(&db, new_movie(1, "M", root), &[hd], &[])
+            .await
+            .unwrap();
+        let id = movie.model.id;
+
+        let hold = crate::begin_immediate(&db).await.unwrap();
+        let task_db = db.clone();
+        let added = tokio::spawn(async move { add_profile(&task_db, id, uhd).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        movies::Entity::delete_by_id(id).exec(&hold).await.unwrap();
+        hold.commit().await.unwrap();
+        assert!(matches!(added.await.unwrap(), Err(MovieError::NotFound)));
     }
 }

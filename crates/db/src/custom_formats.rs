@@ -150,8 +150,20 @@ pub async fn create_many(
     Ok(created)
 }
 
-/// Replaces every editable field of a custom format.
+/// Replaces every editable field of a custom format in one transaction.
 pub async fn update(
+    db: &DatabaseConnection,
+    id: i32,
+    values: Values,
+) -> Result<custom_formats::Model, CustomFormatError> {
+    let txn = crate::begin_immediate(db).await?;
+    let updated = update_in(&txn, id, values).await?;
+    txn.commit().await?;
+    Ok(updated)
+}
+
+/// [`update`] on an existing transaction. The caller commits or rolls back.
+pub async fn update_in(
     db: &impl ConnectionTrait,
     id: i32,
     values: Values,

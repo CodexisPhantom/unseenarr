@@ -341,7 +341,7 @@ pub async fn update(
     id: &str,
     update: &UserUpdate,
 ) -> Result<(), UserError> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     update_in(&txn, id, update).await?;
     txn.commit().await?;
     Ok(())

@@ -6,6 +6,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use db::indexers::{Indexer as Stored, IndexerError, Values};
 use db::secret::{Secret, decrypt, encrypt};
+use sea_orm::ConnectionTrait;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use unseenarr_core::http::check_url_text;
@@ -154,8 +155,8 @@ fn response(state: &AppState, stored: Stored) -> Result<Indexer, Problem> {
     })
 }
 
-async fn load(state: &AppState, id: i32) -> Result<Stored, Problem> {
-    db::indexers::find(&state.db, id)
+async fn load(db: &impl ConnectionTrait, id: i32) -> Result<Stored, Problem> {
+    db::indexers::find(db, id)
         .await
         .map_err(failed)?
         .ok_or_else(Problem::not_found)
@@ -257,7 +258,7 @@ pub async fn get_indexer(
     State(state): State<AppState>,
     Path(id): Path<i32>,
 ) -> Result<Json<Indexer>, Problem> {
-    response(&state, load(&state, id).await?).map(Json)
+    response(&state, load(&state.db, id).await?).map(Json)
 }
 
 /// Adds an indexer. The key is stored encrypted.
@@ -312,33 +313,60 @@ pub async fn update_indexer(
     Path(id): Path<i32>,
     Json(body): Json<IndexerPatch>,
 ) -> Result<Json<Indexer>, Problem> {
-    let current = load(&state, id).await?;
-    let before = response(&state, current.clone())?;
     let key_changed = body.api_key.is_some();
-    let api_key = match &body.api_key {
-        Some(key) => encrypted(&state, key, "apiKey")?,
-        None => current.model.api_key,
+    let new_api_key = match &body.api_key {
+        Some(key) => Some(encrypted(&state, key, "apiKey")?),
+        None => None,
     };
-    let merged = NewIndexer {
-        name: body.name.unwrap_or_else(|| before.name.clone()),
-        kind: before.kind.clone(),
-        url: body.url.unwrap_or_else(|| before.url.clone()),
-        api_key: String::new(),
-        categories: body.categories.unwrap_or_else(|| before.categories.clone()),
-        tv_categories: body
-            .tv_categories
-            .unwrap_or_else(|| before.tv_categories.clone()),
-        priority: body.priority.unwrap_or(before.priority),
-        use_proxy: body.use_proxy.unwrap_or(before.use_proxy),
-        minimum_delay_seconds: body
-            .minimum_delay_seconds
-            .unwrap_or(before.minimum_delay_seconds),
-        enabled: body.enabled.unwrap_or(before.enabled),
-        tags: body.tags.unwrap_or_else(|| before.tags.clone()),
+    let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
+    let result: Result<(Stored, Stored), Problem> = async {
+        let current = load(&txn, id).await?;
+        let api_key = match new_api_key {
+            Some(key) => key,
+            None => current.model.api_key.clone(),
+        };
+        let categories = match body.categories {
+            Some(categories) => categories,
+            None => serde_json::from_value(current.model.categories.clone()).map_err(failed)?,
+        };
+        let tv_categories = match body.tv_categories {
+            Some(categories) => categories,
+            None => serde_json::from_value(current.model.tv_categories.clone()).map_err(failed)?,
+        };
+        let merged = NewIndexer {
+            name: body.name.unwrap_or_else(|| current.model.name.clone()),
+            kind: current.model.kind.clone(),
+            url: body.url.unwrap_or_else(|| current.model.url.clone()),
+            api_key: String::new(),
+            categories,
+            tv_categories,
+            priority: body.priority.unwrap_or(current.model.priority),
+            use_proxy: body.use_proxy.unwrap_or(current.model.use_proxy),
+            minimum_delay_seconds: body
+                .minimum_delay_seconds
+                .unwrap_or(current.model.minimum_delay_seconds),
+            enabled: body.enabled.unwrap_or(current.model.enabled),
+            tags: body.tags.unwrap_or_else(|| current.tags.clone()),
+        };
+        let updated = db::indexers::update_in(&txn, id, checked(merged, api_key)?)
+            .await
+            .map_err(indexer_error)?;
+        Ok((current, updated))
+    }
+    .await;
+    let (current, updated) = match result {
+        Ok(pair) => {
+            txn.commit().await.map_err(failed)?;
+            pair
+        }
+        Err(problem) => {
+            if let Err(error) = txn.rollback().await {
+                tracing::error!(%error, "rollback indexer update");
+            }
+            return Err(problem);
+        }
     };
-    let updated = db::indexers::update(&state.db, id, checked(merged, api_key)?)
-        .await
-        .map_err(indexer_error)?;
+    let before = response(&state, current)?;
     let after = response(&state, updated)?;
     let mut changes = Changes::new()
         .field("name", &before.name, &after.name)
@@ -382,7 +410,7 @@ pub async fn delete_indexer(
     ip: ClientIp,
     Path(id): Path<i32>,
 ) -> Result<StatusCode, Problem> {
-    let current = load(&state, id).await?;
+    let current = load(&state.db, id).await?;
     db::indexers::delete(&state.db, id)
         .await
         .map_err(indexer_error)?;
@@ -486,7 +514,7 @@ pub async fn test_indexer(
     State(state): State<AppState>,
     Path(id): Path<i32>,
 ) -> Result<Json<IndexerTestResult>, Problem> {
-    let model = load(&state, id).await?.model;
+    let model = load(&state.db, id).await?.model;
     let key = decrypt(&state.secrets, &model.api_key).map_err(|_| {
         Problem::conflict(
             "indexer_api_key_unreadable",

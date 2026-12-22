@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr,
     EntityTrait, QueryFilter, QueryOrder, Set, SqlErr, Statement, TransactionTrait,
+    sea_query::Expr,
 };
 
 use crate::entities::{blocklist, download_clients, download_episodes, downloads, movies, shows};
@@ -419,14 +420,20 @@ pub async fn set_movie(
     movie_id: i32,
     movie_profile_id: i32,
 ) -> Result<Option<downloads::Model>, DbErr> {
-    let Some(existing) = downloads::Entity::find_by_id(id).one(db).await? else {
+    let changed = downloads::Entity::update_many()
+        .col_expr(downloads::Column::MovieId, Expr::value(Some(movie_id)))
+        .col_expr(downloads::Column::ShowId, Expr::value(Option::<i32>::None))
+        .col_expr(
+            downloads::Column::MovieProfileId,
+            Expr::value(Some(movie_profile_id)),
+        )
+        .filter(downloads::Column::Id.eq(id))
+        .exec(db)
+        .await?;
+    if changed.rows_affected == 0 {
         return Ok(None);
-    };
-    let mut active: downloads::ActiveModel = existing.into();
-    active.movie_id = Set(Some(movie_id));
-    active.show_id = Set(None);
-    active.movie_profile_id = Set(Some(movie_profile_id));
-    Ok(Some(active.update(db).await?))
+    }
+    find(db, id).await
 }
 
 /// Adds a release to the blocklist of one movie or show unless it is already
@@ -488,7 +495,7 @@ pub async fn mark_removed(
     add_to_blocklist: bool,
     reason: &str,
 ) -> Result<Option<downloads::Model>, DbErr> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     let Some(existing) = downloads::Entity::find_by_id(id).one(&txn).await? else {
         return Ok(None);
     };
@@ -540,7 +547,7 @@ pub async fn fail_and_blocklist(
     error: Option<String>,
     reason: &str,
 ) -> Result<Option<(downloads::Model, downloads::Model)>, DbErr> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     let Some(existing) = downloads::Entity::find_by_id(id).one(&txn).await? else {
         return Ok(None);
     };
@@ -589,7 +596,7 @@ pub async fn advance(
     next: DownloadState,
     error: Option<String>,
 ) -> Result<Option<(downloads::Model, downloads::Model)>, DbErr> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     let Some(existing) = downloads::Entity::find_by_id(id).one(&txn).await? else {
         return Ok(None);
     };
@@ -629,8 +636,6 @@ pub async fn claim_import_retry(
     db: &DatabaseConnection,
     id: i32,
 ) -> Result<Option<(downloads::Model, downloads::Model)>, DbErr> {
-    use sea_orm::sea_query::Expr;
-
     let Some(before) = find(db, id).await? else {
         return Ok(None);
     };
@@ -661,11 +666,14 @@ pub async fn set_content_path(
     if content_path.is_empty() {
         return Ok(());
     }
-    if let Some(existing) = downloads::Entity::find_by_id(id).one(db).await? {
-        let mut active: downloads::ActiveModel = existing.into();
-        active.content_path = Set(Some(content_path.to_owned()));
-        active.update(db).await?;
-    }
+    downloads::Entity::update_many()
+        .col_expr(
+            downloads::Column::ContentPath,
+            Expr::value(Some(content_path.to_owned())),
+        )
+        .filter(downloads::Column::Id.eq(id))
+        .exec(db)
+        .await?;
     Ok(())
 }
 
@@ -677,15 +685,20 @@ pub async fn set_tracking(
     id: i32,
     tracking: &Tracking,
 ) -> Result<(), DbErr> {
-    let Some(existing) = downloads::Entity::find_by_id(id).one(db).await? else {
-        return Ok(());
-    };
     let missing_polls = i32::try_from(tracking.missing_polls).unwrap_or(i32::MAX);
-    let mut active: downloads::ActiveModel = existing.into();
-    active.tracked_progress = Set(tracking.progress);
-    active.last_progress_at = Set(Some(tracking.last_progress_at));
-    active.missing_polls = Set(missing_polls);
-    active.update(db).await?;
+    downloads::Entity::update_many()
+        .col_expr(
+            downloads::Column::TrackedProgress,
+            Expr::value(tracking.progress),
+        )
+        .col_expr(
+            downloads::Column::LastProgressAt,
+            Expr::value(Some(tracking.last_progress_at)),
+        )
+        .col_expr(downloads::Column::MissingPolls, Expr::value(missing_polls))
+        .filter(downloads::Column::Id.eq(id))
+        .exec(db)
+        .await?;
     Ok(())
 }
 
@@ -1628,6 +1641,56 @@ mod tests {
         );
     }
 
+    /// Review repro: a state change must wait for another writer, not fail.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn repro_advance_waits_for_a_concurrent_writer() {
+        let (db, _dir) = crate::testing::temp_db().await;
+        let movie_id = seed_movie(&db).await;
+        let mut ids = Vec::new();
+        for n in 0..200 {
+            ids.push(
+                create(
+                    &db,
+                    NewDownload {
+                        movie_id,
+                        movie_profile_id: None,
+                        indexer_id: None,
+                        download_client_id: None,
+                        client_download_id: format!("c{n}"),
+                        release_title: "The.Matrix.1999.1080p".into(),
+                        quality_id: 7,
+                        custom_format_score: 0,
+                        size: 1,
+                        state: "queued".into(),
+                    },
+                )
+                .await
+                .unwrap()
+                .id,
+            );
+        }
+        let other = db.clone();
+        let first = ids[0];
+        let writer = tokio::spawn(async move {
+            for n in 0..400 {
+                let _ = set_content_path(&other, first, &format!("/x/{n}")).await;
+            }
+        });
+        let mut errors = Vec::new();
+        for id in ids {
+            if let Err(error) = advance(&db, id, DownloadState::Downloading, None).await {
+                errors.push(error.to_string());
+            }
+        }
+        writer.await.unwrap();
+        assert!(
+            errors.is_empty(),
+            "{} of 200 failed: {}",
+            errors.len(),
+            errors[0]
+        );
+    }
+
     #[tokio::test]
     async fn state_counts_reports_every_state_including_zeroes() {
         let (db, _dir) = temp_db().await;
@@ -1664,5 +1727,53 @@ mod tests {
         assert_eq!(counts["failed"], 0);
         // An unknown stored string cannot add an unbounded metric label.
         assert!(!counts.contains_key("bogus"), "{counts:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn field_writes_are_noops_when_the_row_is_deleted_concurrently() {
+        let (db, _dir) = temp_db().await;
+        let movie_id = seed_movie(&db).await;
+        let download = create(
+            &db,
+            NewDownload {
+                movie_id,
+                movie_profile_id: None,
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "hash-fields".into(),
+                release_title: "The.Matrix.1999.1080p".into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 1,
+                state: "queued".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let id = download.id;
+        let hold = crate::begin_immediate(&db).await.unwrap();
+        let content_db = db.clone();
+        let content =
+            tokio::spawn(async move { set_content_path(&content_db, id, "/held/path").await });
+        let tracking_db = db.clone();
+        let tracking = Tracking {
+            progress: 0.5,
+            last_progress_at: 99,
+            missing_polls: 1,
+        };
+        let track = tokio::spawn(async move { set_tracking(&tracking_db, id, &tracking).await });
+        let movie_db = db.clone();
+        let movie = tokio::spawn(async move { set_movie(&movie_db, id, movie_id, 1).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        downloads::Entity::delete_by_id(id)
+            .exec(&hold)
+            .await
+            .unwrap();
+        hold.commit().await.unwrap();
+        content.await.unwrap().unwrap();
+        track.await.unwrap().unwrap();
+        assert!(movie.await.unwrap().unwrap().is_none());
+        assert!(find(&db, id).await.unwrap().is_none());
+        assert!(set_movie(&db, 999, movie_id, 1).await.unwrap().is_none());
     }
 }

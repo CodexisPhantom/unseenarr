@@ -7,6 +7,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use db::custom_formats::{CustomFormatError, Values};
 use db::entities::custom_formats;
+use sea_orm::ConnectionTrait;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use unseenarr_core::custom_format::{
@@ -261,8 +262,8 @@ fn response(model: custom_formats::Model) -> Result<CustomFormat, Problem> {
     model.try_into().map_err(failed)
 }
 
-async fn load(state: &AppState, id: i32) -> Result<custom_formats::Model, Problem> {
-    db::custom_formats::find(&state.db, id)
+async fn load(db: &impl ConnectionTrait, id: i32) -> Result<custom_formats::Model, Problem> {
+    db::custom_formats::find(db, id)
         .await
         .map_err(failed)?
         .ok_or_else(Problem::not_found)
@@ -352,7 +353,7 @@ pub async fn get_custom_format(
     State(state): State<AppState>,
     Path(id): Path<i32>,
 ) -> Result<Json<CustomFormat>, Problem> {
-    response(load(&state, id).await?).map(Json)
+    response(load(&state.db, id).await?).map(Json)
 }
 
 /// Creates a custom format.
@@ -418,21 +419,38 @@ pub async fn update_custom_format(
     Path(id): Path<i32>,
     Json(body): Json<CustomFormatPatch>,
 ) -> Result<Json<CustomFormat>, Problem> {
-    let before = response(load(&state, id).await?)?;
-    let values = validate_and_prepare(
-        before.media_kind.clone(),
-        body.name.unwrap_or_else(|| before.name.clone()),
-        body.include_custom_format_when_renaming
-            .unwrap_or(before.include_custom_format_when_renaming),
-        body.specifications
-            .unwrap_or_else(|| before.specifications.clone()),
-        before.trash_id.clone(),
-        before.trash_synced,
-    )?;
-    let updated = db::custom_formats::update(&state.db, id, values)
-        .await
-        .map_err(format_error)?;
-    let after = response(updated)?;
+    let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
+    let result: Result<(CustomFormat, CustomFormat), Problem> = async {
+        let before = response(load(&txn, id).await?)?;
+        let values = validate_and_prepare(
+            before.media_kind.clone(),
+            body.name.unwrap_or_else(|| before.name.clone()),
+            body.include_custom_format_when_renaming
+                .unwrap_or(before.include_custom_format_when_renaming),
+            body.specifications
+                .unwrap_or_else(|| before.specifications.clone()),
+            before.trash_id.clone(),
+            before.trash_synced,
+        )?;
+        let updated = db::custom_formats::update_in(&txn, id, values)
+            .await
+            .map_err(format_error)?;
+        let after = response(updated)?;
+        Ok((before, after))
+    }
+    .await;
+    let (before, after) = match result {
+        Ok(pair) => {
+            txn.commit().await.map_err(failed)?;
+            pair
+        }
+        Err(problem) => {
+            if let Err(error) = txn.rollback().await {
+                tracing::error!(%error, "rollback custom format update");
+            }
+            return Err(problem);
+        }
+    };
     let changed = Changes::new()
         .field("name", &before.name, &after.name)
         .field(
@@ -470,7 +488,7 @@ pub async fn delete_custom_format(
     ip: ClientIp,
     Path(id): Path<i32>,
 ) -> Result<StatusCode, Problem> {
-    let current = load(&state, id).await?;
+    let current = load(&state.db, id).await?;
     db::custom_formats::delete(&state.db, id)
         .await
         .map_err(format_error)?;
@@ -608,7 +626,7 @@ pub async fn export_custom_format(
     State(state): State<AppState>,
     Path(id): Path<i32>,
 ) -> Result<Json<RadarrCustomFormat>, Problem> {
-    let format = response(load(&state, id).await?)?;
+    let format = response(load(&state.db, id).await?)?;
     Ok(Json(RadarrCustomFormat::from(format)))
 }
 

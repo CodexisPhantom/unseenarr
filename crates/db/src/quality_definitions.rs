@@ -6,7 +6,7 @@
 
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
-    QueryFilter, QueryOrder, Set, TransactionTrait,
+    QueryFilter, QueryOrder, Set,
 };
 
 /// The media kind of the movie rows.
@@ -79,13 +79,16 @@ pub async fn update_for_kind(
     row.update(db).await.map(Some)
 }
 
-/// Replaces the values of one movie definition.
+/// Replaces the values of one movie definition in one transaction.
 pub async fn update(
-    db: &impl ConnectionTrait,
+    db: &DatabaseConnection,
     quality_id: i32,
     values: Values,
 ) -> Result<Option<quality_definitions::Model>, DbErr> {
-    update_for_kind(db, MOVIE, quality_id, values).await
+    let txn = crate::begin_immediate(db).await?;
+    let updated = update_for_kind(&txn, MOVIE, quality_id, values).await?;
+    txn.commit().await?;
+    Ok(updated)
 }
 
 /// Replaces the values of several definitions in one transaction: every row is
@@ -94,10 +97,10 @@ pub async fn update_all(
     db: &DatabaseConnection,
     updates: Vec<(i32, Values)>,
 ) -> Result<Option<Vec<quality_definitions::Model>>, DbErr> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     let mut updated = Vec::with_capacity(updates.len());
     for (quality_id, values) in updates {
-        let Some(row) = update(&txn, quality_id, values).await? else {
+        let Some(row) = update_for_kind(&txn, MOVIE, quality_id, values).await? else {
             return Ok(None);
         };
         updated.push(row);

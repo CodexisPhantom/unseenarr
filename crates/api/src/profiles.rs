@@ -7,6 +7,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use db::entities::quality_profiles;
 use db::profiles::{FormatScore, ProfileError, ProfileFormatScore as StoredFormatScore, Values};
+use sea_orm::ConnectionTrait;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use unseenarr_core::profile::{self, Item, Profile};
@@ -371,18 +372,18 @@ pub(crate) fn checked(mut profile: NewQualityProfile) -> Result<Values, Problem>
     })
 }
 
-async fn load(state: &AppState, id: i32) -> Result<quality_profiles::Model, Problem> {
-    db::profiles::find(&state.db, id)
+async fn load(db: &impl ConnectionTrait, id: i32) -> Result<quality_profiles::Model, Problem> {
+    db::profiles::find(db, id)
         .await
         .map_err(failed)?
         .ok_or_else(Problem::not_found)
 }
 
 async fn load_response(
-    state: &AppState,
+    db: &impl ConnectionTrait,
     model: quality_profiles::Model,
 ) -> Result<QualityProfile, Problem> {
-    let scores = db::profiles::format_scores(&state.db, model.id)
+    let scores = db::profiles::format_scores(db, model.id)
         .await
         .map_err(failed)?;
     into_response(model, scores)
@@ -442,8 +443,8 @@ pub async fn get_profile(
     State(state): State<AppState>,
     Path(id): Path<i32>,
 ) -> Result<Json<QualityProfile>, Problem> {
-    let model = load(&state, id).await?;
-    load_response(&state, model).await.map(Json)
+    let model = load(&state.db, id).await?;
+    load_response(&state.db, model).await.map(Json)
 }
 
 /// Creates a quality profile. The cutoff must be an allowed quality or group
@@ -475,7 +476,7 @@ pub async fn create_profile(
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     Ok((
         StatusCode::CREATED,
-        Json(load_response(&state, created).await?),
+        Json(load_response(&state.db, created).await?),
     ))
 }
 
@@ -502,42 +503,59 @@ pub async fn update_profile(
     Path(id): Path<i32>,
     Json(body): Json<QualityProfilePatch>,
 ) -> Result<Json<QualityProfile>, Problem> {
-    let model = load(&state, id).await?;
-    let before = load_response(&state, model).await?;
-    let merged = NewQualityProfile {
-        name: body.name.unwrap_or_else(|| before.name.clone()),
-        media_kind: before.media_kind.clone(),
-        upgrade_allowed: body.upgrade_allowed.unwrap_or(before.upgrade_allowed),
-        cutoff: body.cutoff.unwrap_or(before.cutoff),
-        items: body.items.unwrap_or_else(|| before.items.clone()),
-        language: body.language.unwrap_or_else(|| before.language.clone()),
-        min_format_score: body.min_format_score.unwrap_or(before.min_format_score),
-        cutoff_format_score: body
-            .cutoff_format_score
-            .unwrap_or(before.cutoff_format_score),
-        min_upgrade_format_score: body
-            .min_upgrade_format_score
-            .unwrap_or(before.min_upgrade_format_score),
-        protocol_preference: match body.protocol_preference {
-            Some(preference) => preference,
-            None => before.protocol_preference.clone(),
-        },
-        format_scores: body.format_scores.unwrap_or_else(|| {
-            before
-                .format_scores
-                .iter()
-                .filter(|entry| entry.score != 0)
-                .map(|entry| FormatScoreInput {
-                    custom_format_id: entry.custom_format_id,
-                    score: entry.score,
-                })
-                .collect()
-        }),
+    let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
+    let result: Result<(QualityProfile, QualityProfile), Problem> = async {
+        let model = load(&txn, id).await?;
+        let before = load_response(&txn, model).await?;
+        let merged = NewQualityProfile {
+            name: body.name.unwrap_or_else(|| before.name.clone()),
+            media_kind: before.media_kind.clone(),
+            upgrade_allowed: body.upgrade_allowed.unwrap_or(before.upgrade_allowed),
+            cutoff: body.cutoff.unwrap_or(before.cutoff),
+            items: body.items.unwrap_or_else(|| before.items.clone()),
+            language: body.language.unwrap_or_else(|| before.language.clone()),
+            min_format_score: body.min_format_score.unwrap_or(before.min_format_score),
+            cutoff_format_score: body
+                .cutoff_format_score
+                .unwrap_or(before.cutoff_format_score),
+            min_upgrade_format_score: body
+                .min_upgrade_format_score
+                .unwrap_or(before.min_upgrade_format_score),
+            protocol_preference: match body.protocol_preference {
+                Some(preference) => preference,
+                None => before.protocol_preference.clone(),
+            },
+            format_scores: body.format_scores.unwrap_or_else(|| {
+                before
+                    .format_scores
+                    .iter()
+                    .filter(|entry| entry.score != 0)
+                    .map(|entry| FormatScoreInput {
+                        custom_format_id: entry.custom_format_id,
+                        score: entry.score,
+                    })
+                    .collect()
+            }),
+        };
+        let updated = db::profiles::update_in(&txn, id, checked(merged)?)
+            .await
+            .map_err(profile_error)?;
+        let after = load_response(&txn, updated).await?;
+        Ok((before, after))
+    }
+    .await;
+    let (before, after) = match result {
+        Ok(pair) => {
+            txn.commit().await.map_err(failed)?;
+            pair
+        }
+        Err(problem) => {
+            if let Err(error) = txn.rollback().await {
+                tracing::error!(%error, "rollback profile update");
+            }
+            return Err(problem);
+        }
     };
-    let updated = db::profiles::update(&state.db, id, checked(merged)?)
-        .await
-        .map_err(profile_error)?;
-    let after = load_response(&state, updated).await?;
     let changed = Changes::new()
         .field("name", &before.name, &after.name)
         .field(
@@ -595,7 +613,7 @@ pub async fn delete_profile(
     ip: ClientIp,
     Path(id): Path<i32>,
 ) -> Result<StatusCode, Problem> {
-    let current = load(&state, id).await?;
+    let current = load(&state.db, id).await?;
     db::profiles::delete(&state.db, id)
         .await
         .map_err(profile_error)?;

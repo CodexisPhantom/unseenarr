@@ -5,8 +5,8 @@
 use std::fmt;
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set, SqlErr,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
+    ExprTrait, QueryFilter, QueryOrder, QuerySelect, Set, SqlErr, sea_query::Expr,
 };
 
 use crate::entities::{notification_deliveries, notification_targets};
@@ -72,7 +72,7 @@ pub async fn list(db: &DatabaseConnection) -> Result<Vec<notification_targets::M
 }
 
 pub async fn find(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     id: i32,
 ) -> Result<Option<notification_targets::Model>, DbErr> {
     notification_targets::Entity::find_by_id(id).one(db).await
@@ -108,9 +108,21 @@ pub async fn create(
     .await?)
 }
 
-/// Replaces every editable field.
+/// Replaces every editable field in one transaction.
 pub async fn update(
     db: &DatabaseConnection,
+    id: i32,
+    values: Values,
+) -> Result<notification_targets::Model, NotificationError> {
+    let txn = crate::begin_immediate(db).await?;
+    let updated = update_in(&txn, id, values).await?;
+    txn.commit().await?;
+    Ok(updated)
+}
+
+/// [`update`] on an existing transaction. The caller commits or rolls back.
+pub async fn update_in(
+    db: &impl ConnectionTrait,
     id: i32,
     values: Values,
 ) -> Result<notification_targets::Model, NotificationError> {
@@ -210,18 +222,22 @@ pub async fn retry(
     error: &str,
     next_attempt_at: &str,
 ) -> Result<(), DbErr> {
-    let Some(row) = notification_deliveries::Entity::find_by_id(id)
-        .one(db)
-        .await?
-    else {
-        return Ok(());
-    };
-    let attempts = row.attempts + 1;
-    let mut row: notification_deliveries::ActiveModel = row.into();
-    row.attempts = Set(attempts);
-    row.last_error = Set(Some(error.to_owned()));
-    row.next_attempt_at = Set(next_attempt_at.to_owned());
-    row.update(db).await?;
+    notification_deliveries::Entity::update_many()
+        .col_expr(
+            notification_deliveries::Column::Attempts,
+            Expr::col(notification_deliveries::Column::Attempts).add(1),
+        )
+        .col_expr(
+            notification_deliveries::Column::LastError,
+            Expr::value(Some(error.to_owned())),
+        )
+        .col_expr(
+            notification_deliveries::Column::NextAttemptAt,
+            Expr::value(next_attempt_at.to_owned()),
+        )
+        .filter(notification_deliveries::Column::Id.eq(id))
+        .exec(db)
+        .await?;
     Ok(())
 }
 
@@ -395,5 +411,31 @@ mod tests {
                 .is_empty(),
             "deliveries go with their target"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_retries_count_every_attempt() {
+        let (db, _dir) = temp_db().await;
+        let target = create(&db, values("Hook")).await.unwrap();
+        enqueue(&db, target.id, "grabbed", &json!({}))
+            .await
+            .unwrap();
+        let id = due(&db, &crate::now(), 10).await.unwrap()[0].id;
+        let hold = crate::begin_immediate(&db).await.unwrap();
+        let first_db = db.clone();
+        let second_db = db.clone();
+        let first = tokio::spawn(async move { retry(&first_db, id, "first", &later(600)).await });
+        let second =
+            tokio::spawn(async move { retry(&second_db, id, "second", &later(600)).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        hold.rollback().await.unwrap();
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        let row = notification_deliveries::Entity::find_by_id(id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.attempts, 2);
     }
 }

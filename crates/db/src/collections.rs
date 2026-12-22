@@ -5,8 +5,8 @@
 use std::collections::HashMap;
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set, SqlErr,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, SqlErr,
 };
 use unseenarr_core::metadata::{CollectionRef, MetadataProvider};
 use unseenarr_core::naming;
@@ -47,12 +47,12 @@ pub async fn list(db: &DatabaseConnection) -> Result<Vec<collections::Model>, Db
         .await
 }
 
-pub async fn find(db: &DatabaseConnection, id: i32) -> Result<Option<collections::Model>, DbErr> {
+pub async fn find(db: &impl ConnectionTrait, id: i32) -> Result<Option<collections::Model>, DbErr> {
     collections::Entity::find_by_id(id).one(db).await
 }
 
 pub async fn find_by_tmdb_id(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     tmdb_id: i32,
 ) -> Result<Option<collections::Model>, DbErr> {
     collections::Entity::find()
@@ -100,15 +100,21 @@ pub async fn sync(
     provider: &dyn MetadataProvider,
     reference: &CollectionRef,
 ) -> Result<i32, DbErr> {
-    let stored = find_by_tmdb_id(db, reference.tmdb_id).await?;
-    let (title, overview, poster_path) = match provider.collection(reference.tmdb_id).await {
+    let fetched = provider.collection(reference.tmdb_id).await;
+    let txn = crate::begin_immediate(db).await?;
+    let stored = find_by_tmdb_id(&txn, reference.tmdb_id).await?;
+    let (title, overview, poster_path) = match fetched {
         Ok(fetched) => (
             Some(fetched.name).filter(|name| !name.is_empty()),
             Some(fetched.overview).filter(|text| !text.is_empty()),
             fetched.poster_path,
         ),
         Err(_) => match stored {
-            Some(stored) => return Ok(stored.id),
+            Some(stored) => {
+                let id = stored.id;
+                txn.commit().await?;
+                return Ok(id);
+            }
             None => (None, None, None),
         },
     };
@@ -121,7 +127,9 @@ pub async fn sync(
         row.overview = Set(overview);
         row.poster_path = Set(poster_path);
         row.updated_at = Set(now);
-        return Ok(row.update(db).await?.id);
+        let row = row.update(&txn).await?;
+        txn.commit().await?;
+        return Ok(row.id);
     }
     let inserted = collections::ActiveModel {
         tmdb_id: Set(reference.tmdb_id),
@@ -135,19 +143,10 @@ pub async fn sync(
         updated_at: Set(now),
         ..Default::default()
     }
-    .insert(db)
-    .await;
-    match inserted {
-        Ok(row) => Ok(row.id),
-        // A second movie of the collection was added at the same moment.
-        Err(error) if matches!(error.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) => {
-            find_by_tmdb_id(db, reference.tmdb_id)
-                .await?
-                .map(|row| row.id)
-                .ok_or(error)
-        }
-        Err(error) => Err(error),
-    }
+    .insert(&txn)
+    .await?;
+    txn.commit().await?;
+    Ok(inserted.id)
 }
 
 /// Changes the editable parts of a collection.
@@ -156,7 +155,8 @@ pub async fn update(
     id: i32,
     patch: Patch,
 ) -> Result<collections::Model, CollectionError> {
-    let current = find(db, id).await?.ok_or(CollectionError::NotFound)?;
+    let txn = crate::begin_immediate(db).await?;
+    let current = find(&txn, id).await?.ok_or(CollectionError::NotFound)?;
     let mut row: collections::ActiveModel = current.into();
     if let Some(monitored) = patch.monitored {
         row.monitored = Set(monitored);
@@ -171,7 +171,9 @@ pub async fn update(
         row.minimum_availability = Set(minimum_availability);
     }
     row.updated_at = Set(crate::now());
-    Ok(row.update(db).await?)
+    let row = row.update(&txn).await?;
+    txn.commit().await?;
+    Ok(row)
 }
 
 #[cfg(test)]
