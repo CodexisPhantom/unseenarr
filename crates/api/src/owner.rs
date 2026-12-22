@@ -4,6 +4,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use better_auth::{Argon2PasswordHasher, PasswordHasher};
+use db::users::TransferError;
 use serde::Deserialize;
 use serde_json::json;
 use utoipa::ToSchema;
@@ -27,6 +28,19 @@ pub struct Transfer {
 fn failed(error: impl std::fmt::Display) -> Problem {
     tracing::error!(%error, "owner transfer");
     Problem::internal()
+}
+
+fn transfer_error(error: TransferError) -> Problem {
+    match error {
+        TransferError::NotFound => Problem::not_found(),
+        TransferError::TargetDisabled => {
+            Problem::conflict("target_disabled", "The target user is disabled")
+        }
+        TransferError::NotOwner => {
+            Problem::refused("owner_only", "Only an Owner can transfer ownership")
+        }
+        TransferError::Db(error) => failed(error),
+    }
 }
 
 /// Hands the Owner role to another enabled user. The caller loses it and may
@@ -78,12 +92,6 @@ pub async fn transfer(
         .await
         .map_err(failed)?
         .ok_or_else(Problem::not_found)?;
-    if target.disabled {
-        return Err(Problem::conflict(
-            "target_disabled",
-            "The target user is disabled",
-        ));
-    }
     let kept = match body.keep_role_id {
         Some(id) => {
             let roles = db::roles::list(&state.db).await.map_err(failed)?;
@@ -109,7 +117,7 @@ pub async fn transfer(
         body.keep_role_id,
     )
     .await
-    .map_err(failed)?;
+    .map_err(transfer_error)?;
     state.publish_permissions_changed(caller.user_id());
     state.publish_permissions_changed(&target.user.id);
     tracing::info!(from = caller.user_id(), to = %target.user.id, "ownership transferred");
