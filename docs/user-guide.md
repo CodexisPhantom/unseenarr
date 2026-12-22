@@ -39,9 +39,10 @@ You need:
 The repository root holds `docker-compose.example.yml`. Copy it to
 `docker-compose.yml` next to where you keep your stack, then adjust:
 
-1. Set `PUID` and `PGID` on the Unseenarr and SABnzbd services to a host
-   user and group that can write to your `/data` folders. Run `id` on the
-   host to find your IDs. The example uses `1000`.
+1. Set `PUID` and `PGID` on the Unseenarr, qBittorrent, and SABnzbd
+   services to a host user and group that can write to your `/data`
+   folders. All three write under `/data`. Run `id` on the host to find
+   your IDs. The example uses `1000`.
 2. Set `TZ` on the SABnzbd service to your time zone. Unseenarr records
    timestamps and log file dates in UTC and does not use `TZ`.
 3. Set `VPN_SERVICE_PROVIDER` on the Gluetun service. The Gluetun wiki for
@@ -134,8 +135,9 @@ as well. The lookup order is TMDB first, then TVDB. See
 A root folder is a folder on disk that holds finished media. Add one per
 library location under Settings, Root folders. The folder must exist on
 disk first, be a directory, and be writable by the app user. A failed
-check gives a 422 on the path field. The same folder twice, or a folder
-inside another root folder, gives a 409.
+check gives a 422 on the path field. A folder inside another root folder,
+or one that contains another root folder, gives a 422 on the path field.
+The same folder twice gives a 409.
 
 For the compose layout, add `/data/movies`. Every root folder belongs to
 one library. A fresh install has one library, `Default`. You create more
@@ -188,9 +190,9 @@ the indexer to movies and shows that share a tag. Save, then Test. The test
 reads the indexer's capabilities and one result feed. A failed test means
 the URL, the key, or the feed kind is wrong.
 
-Indexer traffic can go through one proxy. Set it under Settings, Proxy.
-The proxy applies to indexer traffic only, never to TMDB, download
-clients, or import sources. Each indexer has a use-proxy switch, on by
+Indexer traffic can go through one proxy. Set it under Settings, Proxy
+for indexers. The proxy applies to indexer traffic only, never to TMDB,
+download clients, or import sources. Each indexer has a use-proxy switch, on by
 default. See [08-integrations.md](08-integrations.md).
 
 ## Add your first movie
@@ -198,8 +200,8 @@ default. See [08-integrations.md](08-integrations.md).
 1. Open Add in the sidebar. Search by title. Results come from TMDB, so
    this needs the TMDB key.
 2. Pick the title. In the add dialog, choose a root folder and a quality
-   profile. Leave monitored on. Turn on Search after adding if you want
-   an immediate search. Confirm the add.
+   profile. Leave monitored on. Turn on Search when added if you want
+   an immediate search. Press Add movie.
 3. Open the movie from Library. Press Search. The search dialog lists
    releases from your indexers with a score for each one. Press Grab on a
    release to send it to the download client. Searching needs
@@ -225,7 +227,7 @@ If the search finds nothing, or the grab fails, work through
 ## TV shows in brief
 
 Shows follow the same shape as movies. Add a show from the Add page with
-the TV shows toggle, or adopt a folder from disk under Import, TV shows.
+the TV shows button, or adopt a folder from disk under Import, TV shows.
 The seeded `Any` profile allows every TV quality. Enter a TVDB key under
 Settings if TMDB lookups miss titles you add. Seerr talks to shows through
 the `/sonarr` compatibility base. See [Migrate from Sonarr](#migrate-from-sonarr)
@@ -257,8 +259,8 @@ add root folders that Unseenarr does not have yet.
 1. Keep Radarr running. In Radarr, copy the API key from Settings,
    General.
 2. On the import page, enter a name, the Radarr URL such as
-   `http://radarr:7878`, and the API key. Press Test. The page shows the
-   app name, instance name, and version Radarr reports.
+   `http://radarr:7878`, and the API key. Press Test connection. The page
+   shows the app name, instance name, and version Radarr reports.
 3. Pick the resource groups to import: root folders, quality profiles,
    custom formats, tags, collections, movies, indexers, and download
    clients. All groups start selected.
@@ -267,8 +269,9 @@ add root folders that Unseenarr does not have yet.
    imported. Optional: map a remote path prefix to a local path prefix
    when the two apps see the library at different paths. Optional: apply
    the source's quality definitions to the global size limits.
-5. Press Preview. A preview counts everything a run would do without
-   writing. Read the report, fix problems, then press Run.
+5. Press Save source, then press Preview on the source row. A preview
+   counts everything a run would do without writing. Read the report, fix
+   problems, then press Run import.
 
 A source keeps a map of what it already imported. Running it again
 creates nothing twice, so a failed run is safe to repeat after you fix
@@ -322,16 +325,17 @@ add root folders that Unseenarr does not have yet.
 
 1. Keep Sonarr running. In Sonarr, copy the API key from Settings, General.
 2. On the import page, enter a name, the Sonarr URL such as
-   `http://sonarr:8989`, and the API key. Press Test. The page shows the app
-   name, instance name, and version Sonarr reports.
+   `http://sonarr:8989`, and the API key. Press Test connection. The page
+   shows the app name, instance name, and version Sonarr reports.
 3. Pick the resource groups to import: root folders, quality profiles, tags,
    series with their episodes and files, indexers, and download clients. All
    groups start selected. Custom formats and quality definitions are not
    imported from Sonarr.
 4. Optional: set a target quality profile, and map a remote path prefix to a
    local path prefix when the two apps see the library at different paths.
-5. Press Preview. A preview counts everything a run would do without
-   writing. Read the report, fix problems, then press Run.
+5. Press Save source, then press Preview on the source row. A preview
+   counts everything a run would do without writing. Read the report, fix
+   problems, then press Run import.
 
 Import is read-only against Sonarr. A source keeps a map of what it already
 imported, so a failed run is safe to repeat. Imported indexers arrive
@@ -593,7 +597,7 @@ Open System, Backups. Creating and downloading backups needs
 `system:backup`. The schedule and retention settings on the page need
 `settings:manage`.
 
-- Create backup now makes a consistent copy with `VACUUM INTO`, even
+- Press Back up now to make a consistent copy with `VACUUM INTO`, even
   while Unseenarr is working. Backups land in
   `/config/backups/unseenarr-<timestamp>.db`.
 - Backups run on a schedule. The default interval is 24 hours
@@ -710,7 +714,7 @@ full settings table is in [10-configuration.md](10-configuration.md).
 
 ### Audit log
 
-Open System, Audit. It needs `system:audit`. The log records sign-ins
+Open System, Audit log. It needs `system:audit`. The log records sign-ins
 and failed sign-ins, account, password and role changes, API key creation and
 revocation, settings changes, changes to indexers, download clients,
 import sources, root folders, quality profiles, and custom formats,

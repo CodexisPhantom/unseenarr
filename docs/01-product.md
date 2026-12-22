@@ -11,7 +11,9 @@ multi-user permissions.
 
 ## Goals
 
-- One app replaces Sonarr, Radarr, Prowlarr and Bazarr.
+- One app replaces Sonarr, Radarr and Bazarr. It replaces Prowlarr's role
+  for Torznab and Newznab feeds, but not Prowlarr's indexer definitions:
+  a Prowlarr indexer becomes a feed that still goes through Prowlarr.
 - A quality profile on each item replaces multiple instances.
 - Existing Sonarr/Radarr users can switch without moving files or
   reconfiguring download clients and companion tools.
@@ -93,9 +95,12 @@ import lists (design: ADR 0014, #462).
   #395 (tables and permissions), #396 (endpoints), #397 (pages) and #398
   (compat bypass tests). The compat API stays a direct add under `library:add`.
 - An AI agent (chat and event rules) and an MCP server are designed in
-  ADR 0015 (#518, 2026-12-20). Both run the existing API operations with the
-  caller's permissions; mutating AI actions wait for approval. Until the
-  implementation issues land no AI or MCP code exists.
+  ADR 0015 (#518, 2026-12-20). Shipped: AI providers, chat threads with
+  streaming and the Assistant page, the tool catalog and its in-process
+  executor, and persisted domain events. The tool loop, approval flow,
+  event rules, budgets and the MCP server are not built yet. The design
+  runs the existing API operations with the caller's permissions and
+  holds mutating AI actions for approval.
 - Import lists are designed post-V1 (ADR 0014, #462): Trakt public lists
   come first, read through the Trakt API with the Owner's client id; IMDb
   and Letterboxd are not read against any sync until they meet the bars in

@@ -92,8 +92,8 @@ paths match.
 
 Set `PUID` and `PGID` to the IDs of a host user and group that can write
 to the `/data` folders. The owner of `/data` is one choice. Run `id` on
-the host to find the IDs for that user. Set the same values on Unseenarr
-and SABnzbd. Keep the
+the host to find the IDs for that user. Set the same values on Unseenarr,
+qBittorrent and SABnzbd. All three write under `/data`. Keep the
 incomplete, complete and library folders on the same host filesystem under
 `/data`. Unseenarr imports Usenet downloads by move (see
 [06-state-machines.md](06-state-machines.md) and
@@ -280,23 +280,32 @@ server {
     location / {
         proxy_pass http://127.0.0.1:7979;
         proxy_http_version 1.1;
-        proxy_set_header Host $host;
+        # $http_host keeps a port that is not the default.
+        proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
     # Server-sent events: never buffer, and allow long-lived connections.
-    location /api/v1/events {
+    # The regex matches /api/v1/events at the root and under a sub-path.
+    location ~ ^(/.*)?/api/v1/events$ {
         proxy_pass http://127.0.0.1:7979;
         proxy_http_version 1.1;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
         proxy_set_header Connection "";
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
         proxy_buffering off;
         proxy_read_timeout 86400s;
     }
 }
 ```
+
+The regex location matches `/api/v1/events` at the root and under a
+sub-path such as `/unseenarr/api/v1/events`. `$http_host` keeps a port
+that is not the default in the `Host` header.
 
 ### Proxy as a container
 

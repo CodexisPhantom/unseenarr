@@ -2,10 +2,13 @@
 
 # Unseenarr
 
-One self-hosted app that replaces Sonarr, Radarr, Prowlarr and Bazarr, including
-multiple Sonarr/Radarr instances. Status: pre-release and under active
-development. Shipped milestones M0 to M11 cover movies and TV shows, Torrent and
-Usenet downloads, accounts and library scoping, Radarr and Sonarr compatibility,
+One self-hosted app that replaces Sonarr, Radarr and Bazarr, including
+multiple Sonarr/Radarr instances, and replaces Prowlarr's role for Torznab
+and Newznab feeds. It does not replace Prowlarr's indexer definitions: a
+Prowlarr indexer can be added or imported as a feed that still goes through
+Prowlarr. Status: pre-release and under active development. Shipped
+milestones M0 to M11 cover movies and TV shows, Torrent and Usenet
+downloads, accounts and library scoping, Radarr and Sonarr compatibility,
 subtitles, notifications, backups, two-factor authentication, requests, and
 sub-path hosting.
 
@@ -41,6 +44,8 @@ crates/api/         Axum routes, SSE, OpenAPI, auth wiring, permission extractor
 crates/core/        domain logic, no HTTP
 crates/db/          SeaORM entities, queries, migrations
 crates/arr-compat/  Sonarr/Radarr v3 DTOs, mapping, import client
+crates/ai/          AI provider trait and streaming clients (OpenAI-compatible and Ollama)
+crates/tools/       tool catalog for the AI agent and MCP
 web/                SvelteKit app
 docs/               design documents
 ```
