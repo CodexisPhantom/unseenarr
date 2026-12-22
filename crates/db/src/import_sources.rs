@@ -5,8 +5,8 @@
 //! run of the same import creates nothing new.
 use crate::entities::{import_map, import_sources};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    Set, SqlErr, sea_query::OnConflict,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
+    QueryFilter, QueryOrder, Set, SqlErr, sea_query::OnConflict,
 };
 use std::collections::HashMap;
 use std::fmt;
@@ -93,7 +93,7 @@ pub async fn list(db: &DatabaseConnection) -> Result<Vec<import_sources::Model>,
 }
 
 pub async fn find(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     id: i32,
 ) -> Result<Option<import_sources::Model>, DbErr> {
     import_sources::Entity::find_by_id(id).one(db).await
@@ -117,14 +117,15 @@ pub async fn create(
 ) -> Result<import_sources::Model, SourceError> {
     check_api_key(&values.api_key)?;
     let now = crate::now();
+    let txn = crate::begin_immediate(db).await?;
     let position = import_sources::Entity::find()
         .order_by_desc(import_sources::Column::Position)
-        .one(db)
+        .one(&txn)
         .await
         .map_err(SourceError::from)?
         .map(|row| row.position + 1)
         .unwrap_or(0);
-    Ok(import_sources::ActiveModel {
+    let source = import_sources::ActiveModel {
         kind: Set(values.kind),
         name: Set(values.name),
         url: Set(values.url),
@@ -140,8 +141,10 @@ pub async fn create(
         updated_at: Set(now),
         ..Default::default()
     }
-    .insert(db)
-    .await?)
+    .insert(&txn)
+    .await?;
+    txn.commit().await?;
+    Ok(source)
 }
 
 pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<(), SourceError> {
@@ -188,12 +191,15 @@ pub async fn mark_imported(
     db: &DatabaseConnection,
     id: i32,
 ) -> Result<import_sources::Model, SourceError> {
-    let current = find(db, id).await?.ok_or(SourceError::NotFound)?;
+    let txn = crate::begin_immediate(db).await?;
+    let current = find(&txn, id).await?.ok_or(SourceError::NotFound)?;
     let mut source: import_sources::ActiveModel = current.into();
     let now = crate::now();
     source.last_import_at = Set(Some(now.clone()));
     source.updated_at = Set(now);
-    Ok(source.update(db).await?)
+    let source = source.update(&txn).await?;
+    txn.commit().await?;
+    Ok(source)
 }
 
 /// The local id a source resource became, if it was imported before.

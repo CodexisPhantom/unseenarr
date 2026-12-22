@@ -1,10 +1,7 @@
 //! Scheduled task state (docs/04-database.md, table `scheduled_tasks`).
 
 use sea_orm::sea_query::OnConflict;
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    Set,
-};
+use sea_orm::{ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder, Set};
 
 use crate::entities::scheduled_tasks;
 
@@ -50,14 +47,22 @@ pub async fn upsert(
 
 /// The task started at `at`; it has no result yet.
 pub async fn mark_running(db: &DatabaseConnection, name: &str, at: &str) -> Result<(), DbErr> {
-    let Some(row) = find(db, name).await? else {
-        return Ok(());
-    };
-    let mut active: scheduled_tasks::ActiveModel = row.into();
-    active.last_run_at = Set(Some(at.to_owned()));
-    active.last_status = Set(Some("running".to_owned()));
-    active.last_error = Set(None);
-    active.update(db).await?;
+    scheduled_tasks::Entity::update_many()
+        .col_expr(
+            scheduled_tasks::Column::LastRunAt,
+            sea_orm::sea_query::Expr::value(Some(at.to_owned())),
+        )
+        .col_expr(
+            scheduled_tasks::Column::LastStatus,
+            sea_orm::sea_query::Expr::value(Some("running".to_owned())),
+        )
+        .col_expr(
+            scheduled_tasks::Column::LastError,
+            sea_orm::sea_query::Expr::value(Option::<String>::None),
+        )
+        .filter(scheduled_tasks::Column::Name.eq(name))
+        .exec(db)
+        .await?;
     Ok(())
 }
 
@@ -99,13 +104,18 @@ pub async fn mark_finished(
     status: &str,
     error: Option<&str>,
 ) -> Result<(), DbErr> {
-    let Some(row) = find(db, name).await? else {
-        return Ok(());
-    };
-    let mut active: scheduled_tasks::ActiveModel = row.into();
-    active.last_status = Set(Some(status.to_owned()));
-    active.last_error = Set(error.map(str::to_owned));
-    active.update(db).await?;
+    scheduled_tasks::Entity::update_many()
+        .col_expr(
+            scheduled_tasks::Column::LastStatus,
+            sea_orm::sea_query::Expr::value(Some(status.to_owned())),
+        )
+        .col_expr(
+            scheduled_tasks::Column::LastError,
+            sea_orm::sea_query::Expr::value(error.map(str::to_owned)),
+        )
+        .filter(scheduled_tasks::Column::Name.eq(name))
+        .exec(db)
+        .await?;
     Ok(())
 }
 

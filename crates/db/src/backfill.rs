@@ -5,7 +5,6 @@ use std::collections::HashMap;
 
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, Set,
-    TransactionTrait,
 };
 use unseenarr_core::backfill::file_quality;
 use unseenarr_core::quality::Quality;
@@ -26,19 +25,19 @@ pub struct Report {
 /// quality and stores the result. Safe to run again: it only touches files
 /// that are still `Unknown`.
 pub async fn run(db: &DatabaseConnection) -> Result<Report, DbErr> {
+    let txn = crate::begin_immediate(db).await?;
     let files = movie_files::Entity::find()
         .filter(movie_files::Column::QualityId.eq(Quality::Unknown.id()))
-        .all(db)
+        .all(&txn)
         .await?;
     let folders: HashMap<i32, String> = movies::Entity::find()
-        .all(db)
+        .all(&txn)
         .await?
         .into_iter()
         .map(|movie| (movie.id, movie.folder_name))
         .collect();
 
     let mut report = Report::default();
-    let txn = db.begin().await?;
     for file in files {
         let folder = folders.get(&file.movie_id).map_or("", String::as_str);
         match file_quality(&file.relative_path, folder) {
@@ -167,5 +166,36 @@ mod tests {
         let again = run(&db).await.unwrap();
         assert_eq!(again.updated, 0);
         assert_eq!(again.unparsed.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_quality_change_is_not_overwritten_by_a_stale_run() {
+        use sea_orm::{ColumnTrait, QueryFilter};
+        let (db, _dir) = temp_db().await;
+        let movie_id = movie(&db, 1, "The Matrix (1999)").await;
+        let file_id = file(
+            &db,
+            movie_id,
+            "The Matrix (1999) Bluray-1080p.mkv",
+            Quality::Unknown,
+        )
+        .await;
+        let hold = crate::begin_immediate(&db).await.unwrap();
+        let run_db = db.clone();
+        let backfill = tokio::spawn(async move { run(&run_db).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        movie_files::Entity::update_many()
+            .col_expr(
+                movie_files::Column::QualityId,
+                sea_orm::sea_query::Expr::value(Quality::Dvd.id()),
+            )
+            .filter(movie_files::Column::Id.eq(file_id))
+            .exec(&hold)
+            .await
+            .unwrap();
+        hold.commit().await.unwrap();
+        let report = backfill.await.unwrap().unwrap();
+        assert_eq!(report.updated, 0);
+        assert_eq!(quality_of(&db, file_id).await, Quality::Dvd.id());
     }
 }

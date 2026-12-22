@@ -3,7 +3,10 @@
 
 use std::fmt;
 
-use sea_orm::{ActiveModelTrait, DatabaseConnection, DbErr, EntityTrait, QueryOrder, Set, SqlErr};
+use sea_orm::{
+    ActiveModelTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, QueryOrder, Set,
+    SqlErr,
+};
 
 use crate::entities::ai_providers;
 
@@ -61,7 +64,10 @@ pub async fn list(db: &DatabaseConnection) -> Result<Vec<ai_providers::Model>, D
         .await
 }
 
-pub async fn find(db: &DatabaseConnection, id: i32) -> Result<Option<ai_providers::Model>, DbErr> {
+pub async fn find(
+    db: &impl ConnectionTrait,
+    id: i32,
+) -> Result<Option<ai_providers::Model>, DbErr> {
     ai_providers::Entity::find_by_id(id).one(db).await
 }
 
@@ -94,9 +100,21 @@ pub async fn create(
     .await?)
 }
 
-/// Replaces every editable field.
+/// Replaces every editable field in one transaction.
 pub async fn update(
     db: &DatabaseConnection,
+    id: i32,
+    values: Values,
+) -> Result<ai_providers::Model, ProviderError> {
+    let txn = crate::begin_immediate(db).await?;
+    let updated = update_in(&txn, id, values).await?;
+    txn.commit().await?;
+    Ok(updated)
+}
+
+/// [`update`] on an existing transaction. The caller commits or rolls back.
+pub async fn update_in(
+    db: &impl ConnectionTrait,
     id: i32,
     values: Values,
 ) -> Result<ai_providers::Model, ProviderError> {

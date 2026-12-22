@@ -5,8 +5,8 @@
 use std::collections::{HashMap, HashSet};
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, Set, SqlErr,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, Set, SqlErr,
 };
 use unseenarr_core::subtitle::Kind;
 
@@ -53,7 +53,7 @@ pub async fn list_profiles(
 }
 
 pub async fn find_profile(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     id: i32,
 ) -> Result<Option<language_profiles::Model>, DbErr> {
     language_profiles::Entity::find_by_id(id).one(db).await
@@ -82,7 +82,8 @@ pub async fn update_profile(
     id: i32,
     values: Values,
 ) -> Result<language_profiles::Model, ProfileError> {
-    let mut profile: language_profiles::ActiveModel = find_profile(db, id)
+    let txn = crate::begin_immediate(db).await?;
+    let mut profile: language_profiles::ActiveModel = find_profile(&txn, id)
         .await?
         .ok_or(ProfileError::NotFound)?
         .into();
@@ -90,31 +91,35 @@ pub async fn update_profile(
     profile.items = Set(values.items);
     profile.cutoff = Set(values.cutoff);
     profile.updated_at = Set(crate::now());
-    Ok(profile.update(db).await?)
+    let profile = profile.update(&txn).await?;
+    txn.commit().await?;
+    Ok(profile)
 }
 
 /// Deletes a profile that no movie or show uses. When it is the default
 /// profile, the default is cleared with it.
 pub async fn delete_profile(db: &DatabaseConnection, id: i32) -> Result<(), ProfileError> {
-    if movie_count(db, id).await? > 0 || show_count(db, id).await? > 0 {
+    let txn = crate::begin_immediate(db).await?;
+    if movie_count(&txn, id).await? > 0 || show_count(&txn, id).await? > 0 {
         return Err(ProfileError::InUse);
     }
     if language_profiles::Entity::delete_by_id(id)
-        .exec(db)
+        .exec(&txn)
         .await?
         .rows_affected
         == 0
     {
         return Err(ProfileError::NotFound);
     }
-    if crate::settings::get_i64(db, DEFAULT_PROFILE_KEY).await? == Some(id.into()) {
-        crate::settings::remove(db, DEFAULT_PROFILE_KEY).await?;
+    if crate::settings::get_i64(&txn, DEFAULT_PROFILE_KEY).await? == Some(id.into()) {
+        crate::settings::remove(&txn, DEFAULT_PROFILE_KEY).await?;
     }
+    txn.commit().await?;
     Ok(())
 }
 
 /// How many movies use the profile.
-pub async fn movie_count(db: &DatabaseConnection, id: i32) -> Result<u64, DbErr> {
+pub async fn movie_count(db: &impl ConnectionTrait, id: i32) -> Result<u64, DbErr> {
     movies::Entity::find()
         .filter(movies::Column::LanguageProfileId.eq(id))
         .count(db)
@@ -122,7 +127,7 @@ pub async fn movie_count(db: &DatabaseConnection, id: i32) -> Result<u64, DbErr>
 }
 
 /// How many shows use the profile.
-pub async fn show_count(db: &DatabaseConnection, id: i32) -> Result<u64, DbErr> {
+pub async fn show_count(db: &impl ConnectionTrait, id: i32) -> Result<u64, DbErr> {
     shows::Entity::find()
         .filter(shows::Column::LanguageProfileId.eq(id))
         .count(db)
@@ -1254,5 +1259,27 @@ mod tests {
                 (2, 2, "pt-BR", None, None),
             ]
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_delete_profile_sees_a_movie_added_to_it_before_the_delete() {
+        use sea_orm::{ConnectionTrait, Statement};
+        let (db, _dir) = temp_db().await;
+        let (movie, _) = movie_with_file(&db).await;
+        let profile = create_profile(&db, values("Doomed")).await.unwrap();
+        let profile_id = profile.id;
+        let hold = crate::begin_immediate(&db).await.unwrap();
+        let task_db = db.clone();
+        let deleted = tokio::spawn(async move { delete_profile(&task_db, profile_id).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        hold.execute_raw(Statement::from_sql_and_values(
+            hold.get_database_backend(),
+            "UPDATE movies SET language_profile_id = ? WHERE id = ?",
+            [profile.id.into(), movie.into()],
+        ))
+        .await
+        .unwrap();
+        hold.commit().await.unwrap();
+        assert!(matches!(deleted.await.unwrap(), Err(ProfileError::InUse)));
     }
 }

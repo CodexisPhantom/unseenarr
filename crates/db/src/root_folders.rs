@@ -42,10 +42,21 @@ pub async fn create(
     db: &DatabaseConnection,
     path: String,
 ) -> Result<root_folders::Model, RootFolderError> {
-    let library_id = crate::libraries::default_id(db)
+    let txn = crate::begin_immediate(db).await?;
+    let library_id = crate::libraries::default_id(&txn)
         .await?
         .ok_or_else(|| RootFolderError::Db(DbErr::Custom("no library exists".into())))?;
-    create_in_library(db, path, library_id).await
+    let folder = root_folders::ActiveModel {
+        path: Set(path),
+        media_kind: Set("movie".to_owned()),
+        library_id: Set(library_id),
+        created_at: Set(crate::now()),
+        ..Default::default()
+    }
+    .insert(&txn)
+    .await?;
+    txn.commit().await?;
+    Ok(folder)
 }
 
 pub async fn create_in_library(
@@ -92,36 +103,41 @@ pub async fn set_library(
     id: i32,
     library_id: i32,
 ) -> Result<root_folders::Model, RootFolderError> {
+    let txn = crate::begin_immediate(db).await?;
     let current = root_folders::Entity::find_by_id(id)
-        .one(db)
+        .one(&txn)
         .await?
         .ok_or(RootFolderError::NotFound)?;
     let mut active: root_folders::ActiveModel = current.into();
     active.library_id = Set(library_id);
-    Ok(active.update(db).await?)
+    let folder = active.update(&txn).await?;
+    txn.commit().await?;
+    Ok(folder)
 }
 
 /// Deletes a root folder that no movie or show uses.
 pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<(), RootFolderError> {
+    let txn = crate::begin_immediate(db).await?;
     let used = movies::Entity::find()
         .filter(movies::Column::RootFolderId.eq(id))
-        .count(db)
+        .count(&txn)
         .await?;
     let shows_used = shows::Entity::find()
         .filter(shows::Column::RootFolderId.eq(id))
-        .count(db)
+        .count(&txn)
         .await?;
     if used > 0 || shows_used > 0 {
         return Err(RootFolderError::InUse);
     }
     if root_folders::Entity::delete_by_id(id)
-        .exec(db)
+        .exec(&txn)
         .await?
         .rows_affected
         == 0
     {
         return Err(RootFolderError::NotFound);
     }
+    txn.commit().await?;
     Ok(())
 }
 

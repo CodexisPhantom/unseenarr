@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, Set, SqlErr,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, Set, SqlErr,
 };
 
 use crate::entities::{
@@ -86,7 +86,7 @@ pub async fn find(db: &DatabaseConnection, id: i32) -> Result<Option<LibraryDeta
 
 /// The default library id: the lowest-id library (seeded as `Default` by
 /// `m0015_libraries`).
-pub async fn default_id(db: &DatabaseConnection) -> Result<Option<i32>, DbErr> {
+pub async fn default_id(db: &impl ConnectionTrait) -> Result<Option<i32>, DbErr> {
     Ok(libraries::Entity::find()
         .order_by_asc(libraries::Column::Id)
         .one(db)
@@ -117,22 +117,24 @@ pub async fn rename(
     id: i32,
     name: String,
 ) -> Result<LibraryDetail, LibraryError> {
+    let txn = crate::begin_immediate(db).await?;
     let current = libraries::Entity::find_by_id(id)
-        .one(db)
+        .one(&txn)
         .await?
         .ok_or(LibraryError::NotFound)?;
     let mut active: libraries::ActiveModel = current.into();
     active.name = Set(name);
     active.updated_at = Set(crate::now());
-    let library = active.update(db).await?;
+    let library = active.update(&txn).await?;
     let root_folder_ids = root_folders::Entity::find()
         .filter(root_folders::Column::LibraryId.eq(id))
         .order_by_asc(root_folders::Column::Path)
-        .all(db)
+        .all(&txn)
         .await?
         .into_iter()
         .map(|folder| folder.id)
         .collect();
+    txn.commit().await?;
     Ok(LibraryDetail {
         library,
         root_folder_ids,
@@ -143,28 +145,30 @@ pub async fn rename(
 /// references. Requests pin their library as a snapshot (docs/04-database.md),
 /// so a request's library cannot vanish under it.
 pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<(), LibraryError> {
+    let txn = crate::begin_immediate(db).await?;
     let used = root_folders::Entity::find()
         .filter(root_folders::Column::LibraryId.eq(id))
-        .count(db)
+        .count(&txn)
         .await?;
     if used > 0 {
         return Err(LibraryError::InUse);
     }
     let requested = media_requests::Entity::find()
         .filter(media_requests::Column::LibraryId.eq(id))
-        .count(db)
+        .count(&txn)
         .await?;
     if requested > 0 {
         return Err(LibraryError::InUse);
     }
     if libraries::Entity::delete_by_id(id)
-        .exec(db)
+        .exec(&txn)
         .await?
         .rows_affected
         == 0
     {
         return Err(LibraryError::NotFound);
     }
+    txn.commit().await?;
     Ok(())
 }
 

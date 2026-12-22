@@ -98,7 +98,7 @@ async fn upsert(
     Ok(())
 }
 
-async fn fetch(db: &DatabaseConnection, name: &str) -> Result<Option<serde_json::Value>, DbErr> {
+async fn fetch(db: &impl ConnectionTrait, name: &str) -> Result<Option<serde_json::Value>, DbErr> {
     let row = db
         .query_one_raw(Statement::from_sql_and_values(
             db.get_database_backend(),
@@ -172,7 +172,7 @@ pub async fn set_bool(db: &DatabaseConnection, name: &str, value: bool) -> Resul
 }
 
 /// Reads a whole-number setting. `None` when the key has no row.
-pub async fn get_i64(db: &DatabaseConnection, name: &str) -> Result<Option<i64>, DbErr> {
+pub async fn get_i64(db: &impl ConnectionTrait, name: &str) -> Result<Option<i64>, DbErr> {
     refuse_secret(name)?;
     Ok(fetch(db, name).await?.and_then(|value| value.as_i64()))
 }
@@ -184,7 +184,7 @@ pub async fn set_i64(db: &DatabaseConnection, name: &str, value: i64) -> Result<
 }
 
 /// Deletes the row, so the setting falls back to its default. Any key.
-pub async fn remove(db: &DatabaseConnection, name: &str) -> Result<(), DbErr> {
+pub async fn remove(db: &impl ConnectionTrait, name: &str) -> Result<(), DbErr> {
     db.execute_raw(Statement::from_sql_and_values(
         db.get_database_backend(),
         "DELETE FROM settings WHERE key = ?",

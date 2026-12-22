@@ -81,7 +81,6 @@ impl From<DbErr> for ProfileError {
     fn from(error: DbErr) -> Self {
         match error.sql_err() {
             Some(SqlErr::UniqueConstraintViolation(_)) => Self::NameTaken,
-            Some(SqlErr::ForeignKeyConstraintViolation(_)) => Self::UnknownCustomFormat,
             _ => Self::Db(error),
         }
     }
@@ -144,7 +143,7 @@ pub async fn list(db: &impl ConnectionTrait) -> Result<Vec<quality_profiles::Mod
 }
 
 pub async fn find(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     id: i32,
 ) -> Result<Option<quality_profiles::Model>, DbErr> {
     quality_profiles::Entity::find_by_id(id).one(db).await
@@ -325,24 +324,7 @@ pub async fn update(
     values: Values,
 ) -> Result<quality_profiles::Model, ProfileError> {
     let txn = crate::begin_immediate(db).await?;
-    let mut profile: quality_profiles::ActiveModel = quality_profiles::Entity::find_by_id(id)
-        .one(&txn)
-        .await?
-        .ok_or(ProfileError::NotFound)?
-        .into();
-    profile.media_kind = Set(values.media_kind.clone());
-    profile.name = Set(values.name);
-    profile.upgrade_allowed = Set(values.upgrade_allowed);
-    profile.cutoff_quality_id = Set(values.cutoff_quality_id);
-    profile.items = Set(values.items);
-    profile.language = Set(values.language);
-    profile.min_format_score = Set(values.min_format_score);
-    profile.cutoff_format_score = Set(values.cutoff_format_score);
-    profile.min_upgrade_format_score = Set(values.min_upgrade_format_score);
-    profile.protocol_preference = Set(values.protocol_preference);
-    profile.updated_at = Set(crate::now());
-    let updated = profile.update(&txn).await?;
-    replace_format_scores(&txn, id, &values.media_kind, &values.format_scores).await?;
+    let updated = update_in(&txn, id, values).await?;
     txn.commit().await?;
     Ok(updated)
 }
@@ -403,25 +385,27 @@ pub async fn update_in(
 
 /// Deletes a profile that no movie or show uses.
 pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<(), ProfileError> {
+    let txn = crate::begin_immediate(db).await?;
     let used = movie_profiles::Entity::find()
         .filter(movie_profiles::Column::QualityProfileId.eq(id))
-        .count(db)
+        .count(&txn)
         .await?;
     let shows_used = show_profiles::Entity::find()
         .filter(show_profiles::Column::QualityProfileId.eq(id))
-        .count(db)
+        .count(&txn)
         .await?;
     if used > 0 || shows_used > 0 {
         return Err(ProfileError::InUse);
     }
     if quality_profiles::Entity::delete_by_id(id)
-        .exec(db)
+        .exec(&txn)
         .await?
         .rows_affected
         == 0
     {
         return Err(ProfileError::NotFound);
     }
+    txn.commit().await?;
     Ok(())
 }
 
@@ -718,5 +702,57 @@ mod tests {
             create(&db, bad).await,
             Err(ProfileError::UnknownCustomFormat)
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_delete_sees_a_profile_use_added_before_the_delete() {
+        let (db, _dir) = temp_db().await;
+        let created = create(&db, values("Doomed")).await.unwrap();
+        let now = crate::now();
+        let root = crate::entities::root_folders::ActiveModel {
+            path: Set("/movies".into()),
+            created_at: Set(now.clone()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap()
+        .id;
+        let movie_id = crate::entities::movies::ActiveModel {
+            tmdb_id: Set(777),
+            title: Set("Movie".into()),
+            sort_title: Set("movie".into()),
+            year: Set(2020),
+            status: Set("released".into()),
+            root_folder_id: Set(root),
+            folder_name: Set("Movie (2020)".into()),
+            monitored: Set(true),
+            minimum_availability: Set("released".into()),
+            added_at: Set(now.clone()),
+            updated_at: Set(now.clone()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap()
+        .id;
+
+        let hold = crate::begin_immediate(&db).await.unwrap();
+        let task_db = db.clone();
+        let profile_id = created.id;
+        let deleted = tokio::spawn(async move { delete(&task_db, profile_id).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        movie_profiles::ActiveModel {
+            movie_id: Set(movie_id),
+            quality_profile_id: Set(created.id),
+            is_primary: Set(true),
+            created_at: Set(now),
+            ..Default::default()
+        }
+        .insert(&hold)
+        .await
+        .unwrap();
+        hold.commit().await.unwrap();
+        assert!(matches!(deleted.await.unwrap(), Err(ProfileError::InUse)));
     }
 }
