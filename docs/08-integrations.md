@@ -307,7 +307,10 @@ Rules of the client in `core` (`qbittorrent.rs`):
   a limit set in qBittorrent is reached. The ratio limit wins first, then the
   seeding time limit. A per-torrent limit of -2 means the global max ratio or
   max seeding time from app preferences. A limit of -1, or no limit, never
-  finishes. The download poller checks every imported torrent of a client
+  finishes. qBittorrent reports `seeding_time` in seconds and the per-torrent
+  and global seeding time limits in minutes; Unseenarr converts the limits to
+  seconds before comparing them. The download poller checks every imported
+  torrent of a client
   with the option on, on each poll, and deletes a finished torrent only
   after listing it again in the same call, so a torrent that resumed seeding
   since the first listing is left alone. With the option off no delete call

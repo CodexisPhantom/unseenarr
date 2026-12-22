@@ -489,11 +489,14 @@ Notes:
   as upstream filters them; default sort `airDateUtc`). A `tags` filter
   on calendar or the feed matches nothing, and `wanted/missing` ignores
   the parameter: these dashboard reads do not filter shows by their tags.
-  `GET /history` follows the Radarr history rules above
-  (show rows; episode and series ids from the payload, then from the
-  download and its episodes, else 0; `includeEpisode`/`includeSeries`
-  embed them; `seriesIds`, `episodeId`, `eventType` and `downloadId`
-  filter). The ICS feed at `/sonarr/feed/v3/calendar/sonarr.ics`
+  `GET /history` follows the Radarr history rules above, but lists only show
+  rows. A deleted movie keeps `media_kind = movie`, so its rows never appear
+  on the Sonarr mount. A deleted show keeps `media_kind = show`, so its rows
+  stay in the Sonarr history with the ids the payload resolves or 0; episode
+  and series ids come from the payload, then from the download and its
+  episodes, else 0; `includeEpisode`/`includeSeries` embed them; `seriesIds`,
+  `episodeId`, `eventType` and `downloadId` filter. The Radarr history filter
+  is unchanged. The ICS feed at `/sonarr/feed/v3/calendar/sonarr.ics`
   (`pastDays`/`futureDays` 7/28, `unmonitored`, `premieresOnly`,
   `asAllDay`) carries one event per episode in the window, tentative
   until the episode has a file.

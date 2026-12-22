@@ -30,7 +30,7 @@ pub async fn record_grabbed_show(
     episode_id: Option<i32>,
     data: String,
 ) -> Result<history::Model, DbErr> {
-    record_target(db, None, show_id, episode_id, "grabbed", data).await
+    record_target(db, None, show_id, episode_id, "show", "grabbed", data).await
 }
 
 /// Records that a completed download was imported into the library.
@@ -49,7 +49,7 @@ pub async fn record_imported_show(
     episode_id: Option<i32>,
     data: String,
 ) -> Result<history::Model, DbErr> {
-    record_target(db, None, show_id, episode_id, "imported", data).await
+    record_target(db, None, show_id, episode_id, "show", "imported", data).await
 }
 
 /// Records that a download failed (stalled, lost, client error, or an
@@ -69,7 +69,7 @@ pub async fn record_failed_show(
     episode_id: Option<i32>,
     data: String,
 ) -> Result<history::Model, DbErr> {
-    record_target(db, None, show_id, episode_id, "failed", data).await
+    record_target(db, None, show_id, episode_id, "show", "failed", data).await
 }
 
 /// Records that a release was added to a movie's blocklist.
@@ -88,7 +88,7 @@ pub async fn record_blocklisted_show(
     episode_id: Option<i32>,
     data: String,
 ) -> Result<history::Model, DbErr> {
-    record_target(db, None, show_id, episode_id, "blocklisted", data).await
+    record_target(db, None, show_id, episode_id, "show", "blocklisted", data).await
 }
 
 /// The imported entries of a movie, oldest first.
@@ -115,13 +115,15 @@ pub async fn prune_older_than(db: &DatabaseConnection, cutoff: &str) -> Result<u
     Ok(result.rows_affected)
 }
 
-/// Which library a history listing is about. Movie rows carry a
-/// `movie_id` and no show columns; show rows carry `show_id` (and an
-/// `episode_id` when one episode is meant) and no `movie_id`. Rows
-/// written before those columns existed resolve their show from the
-/// payload instead (a deleted movie's rows lose their `movie_id` to the
-/// foreign key and then still read as show rows here, which the compat
-/// handlers name in their defaults).
+/// Which library a history listing is about. Each row stores its
+/// `media_kind`, so deleting a movie or show nulls the target columns
+/// without changing the row's kind: a deleted movie stays a movie row and
+/// never appears in the Sonarr history, and a deleted show stays a show
+/// row. Rows written before `media_kind` existed classify a row as show
+/// when it has a show or episode id, its payload names a show, or its
+/// payload download belongs to a show; every other row is a movie row.
+/// The movie listing keeps the `movie_id IS NOT NULL` rule, so the Radarr
+/// history does not change.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     #[default]
@@ -214,7 +216,7 @@ impl Filter {
         query = match self.kind {
             Kind::All => query,
             Kind::Movies => query.filter(history::Column::MovieId.is_not_null()),
-            Kind::Shows => query.filter(history::Column::MovieId.is_null()),
+            Kind::Shows => query.filter(history::Column::MediaKind.eq("show")),
         };
         if let Some(episode_id) = self.episode_id {
             query = query.filter(Expr::cust(RESOLVED_EPISODE_SQL).eq(episode_id));
@@ -392,7 +394,7 @@ async fn record(
     event: &str,
     data: String,
 ) -> Result<history::Model, DbErr> {
-    record_target(db, movie_id, None, None, event, data).await
+    record_target(db, movie_id, None, None, "movie", event, data).await
 }
 
 async fn record_target(
@@ -400,6 +402,7 @@ async fn record_target(
     movie_id: Option<i32>,
     show_id: Option<i32>,
     episode_id: Option<i32>,
+    media_kind: &str,
     event: &str,
     data: String,
 ) -> Result<history::Model, DbErr> {
@@ -407,6 +410,7 @@ async fn record_target(
         movie_id: Set(movie_id),
         show_id: Set(show_id),
         episode_id: Set(episode_id),
+        media_kind: Set(media_kind.into()),
         event: Set(event.into()),
         data: Set(data),
         created_at: Set(crate::now()),
@@ -1051,5 +1055,71 @@ mod tests {
         assert_eq!(rows[0].entry.show_id, None);
         assert_eq!(rows[0].entry.episode_id, None);
         assert_eq!(rows[0].show_id, None);
+    }
+
+    #[tokio::test]
+    async fn deleted_movie_rows_stay_out_of_show_listings_and_deleted_show_rows_stay() {
+        let (db, _dir) = temp_db().await;
+        let (movie_id, _) = seed_movie(&db, 603, "/movies", "The Matrix").await;
+        let (show_id, _) = seed_show(&db, "/shows", 78804, "Example Show").await;
+        let movie_row = record_imported(&db, movie_id, "{\"movieTitle\":\"The Matrix\"}".into())
+            .await
+            .unwrap();
+        let show_row = record_grabbed_show(
+            &db,
+            Some(show_id),
+            None,
+            format!("{{\"showId\":{show_id}}}"),
+        )
+        .await
+        .unwrap();
+        let bare_show_row = record_failed_show(&db, Some(show_id), None, "{}".into())
+            .await
+            .unwrap();
+        assert_eq!(movie_row.media_kind, "movie");
+        assert_eq!(show_row.media_kind, "show");
+        assert_eq!(bare_show_row.media_kind, "show");
+
+        crate::movies::delete(&db, movie_id).await.unwrap();
+        crate::shows::delete(&db, show_id).await.unwrap();
+
+        let (all, total) = list_page(&db, &Filter::default(), None, 1, 50)
+            .await
+            .unwrap();
+        assert_eq!(total, 3);
+        let movie = all
+            .iter()
+            .find(|row| row.entry.id == movie_row.id)
+            .expect("the deleted movie row stays in the native history");
+        assert_eq!(movie.entry.movie_id, None);
+        assert_eq!(movie.entry.media_kind, "movie");
+
+        let shows = Filter {
+            kind: Kind::Shows,
+            ..Default::default()
+        };
+        let (rows, total) = list_page(&db, &shows, None, 1, 50).await.unwrap();
+        assert_eq!(total, 2);
+        assert!(rows.iter().all(|row| row.entry.media_kind == "show"));
+        let bare = rows
+            .iter()
+            .find(|row| row.entry.id == bare_show_row.id)
+            .expect("the bare deleted show row");
+        assert_eq!(bare.entry.show_id, None);
+        assert_eq!(bare.show_id, None);
+        let named = rows
+            .iter()
+            .find(|row| row.entry.id == show_row.id)
+            .expect("the payload-named deleted show row");
+        assert_eq!(named.entry.show_id, None);
+        assert_eq!(named.show_id, Some(show_id));
+
+        // The movie listing keeps the old rule, so the Radarr history does
+        // not gain rows whose movie was deleted.
+        let movies = Filter {
+            kind: Kind::Movies,
+            ..Default::default()
+        };
+        assert_eq!(list_page(&db, &movies, None, 1, 50).await.unwrap().1, 0);
     }
 }
