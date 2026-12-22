@@ -49,7 +49,23 @@ pub enum UserError {
     NotFound,
     EmailTaken,
     NoPasswordAccount,
+    LastOwner,
     Db(DbErr),
+}
+
+/// Why an ownership transfer was refused.
+#[derive(Debug)]
+pub enum TransferError {
+    NotFound,
+    TargetDisabled,
+    NotOwner,
+    Db(DbErr),
+}
+
+impl From<DbErr> for TransferError {
+    fn from(error: DbErr) -> Self {
+        Self::Db(error)
+    }
 }
 
 impl From<DbErr> for UserError {
@@ -77,6 +93,10 @@ pub async fn disabled_ids(db: &impl ConnectionTrait) -> Result<BTreeSet<String>,
 /// request, so a session that survived the flag being set still stops here.
 /// A user with no row reports false, as the role and grant queries do.
 pub async fn is_disabled(db: &impl ConnectionTrait, id: &str) -> Result<bool, DbErr> {
+    Ok(disabled_flag(db, id).await?.unwrap_or(false))
+}
+
+async fn disabled_flag(db: &impl ConnectionTrait, id: &str) -> Result<Option<bool>, DbErr> {
     let row = db
         .query_one_raw(Statement::from_sql_and_values(
             db.get_database_backend(),
@@ -84,10 +104,8 @@ pub async fn is_disabled(db: &impl ConnectionTrait, id: &str) -> Result<bool, Db
             [id.into()],
         ))
         .await?;
-    Ok(match row {
-        Some(row) => row.try_get::<bool>("", "disabled")?,
-        None => false,
-    })
+    row.map(|row| row.try_get::<bool>("", "disabled"))
+        .transpose()
 }
 
 pub async fn set_disabled(
@@ -395,23 +413,43 @@ pub async fn password_hash(db: &DatabaseConnection, id: &str) -> Result<Option<S
 }
 
 /// Gives the Owner role to `to` and takes it from `from`, which keeps
-/// `keep_role` instead if one is given. One transaction: there is never a
-/// moment without an Owner or with an unintended second one.
+/// `keep_role` instead if one is given. The source is an enabled Owner and
+/// the target is an enabled user, both checked inside one immediate
+/// transaction.
 pub async fn transfer_owner(
     db: &DatabaseConnection,
     from: &str,
     to: &str,
     keep_role: Option<i32>,
-) -> Result<(), DbErr> {
-    let txn = db.begin().await?;
+) -> Result<(), TransferError> {
+    let txn = crate::begin_immediate(db).await?;
     let owner_role = roles::Entity::find()
         .filter(roles::Column::IsOwner.eq(true))
         .one(&txn)
         .await?
         .ok_or_else(|| DbErr::Custom("the Owner role is missing".into()))?;
-    user_roles::Entity::delete_by_id((from.to_owned(), owner_role.id))
+    if disabled_flag(&txn, from).await? != Some(false) {
+        txn.rollback().await?;
+        return Err(TransferError::NotOwner);
+    }
+    let removed = user_roles::Entity::delete_by_id((from.to_owned(), owner_role.id))
         .exec(&txn)
         .await?;
+    if removed.rows_affected != 1 {
+        txn.rollback().await?;
+        return Err(TransferError::NotOwner);
+    }
+    match disabled_flag(&txn, to).await? {
+        None => {
+            txn.rollback().await?;
+            return Err(TransferError::NotFound);
+        }
+        Some(true) => {
+            txn.rollback().await?;
+            return Err(TransferError::TargetDisabled);
+        }
+        Some(false) => {}
+    }
     if user_roles::Entity::find_by_id((to.to_owned(), owner_role.id))
         .one(&txn)
         .await?
@@ -439,7 +477,8 @@ pub async fn transfer_owner(
         .insert(&txn)
         .await?;
     }
-    txn.commit().await
+    txn.commit().await?;
+    Ok(())
 }
 
 /// Replaces the direct grants of a user, each scoped to all libraries.
@@ -586,9 +625,46 @@ pub async fn delete_sessions(db: &DatabaseConnection, id: &str) -> Result<(), Db
     delete_sessions_in(db, id).await
 }
 
-/// Deletes the user. Sessions, accounts, roles and grants go with it.
-pub async fn delete(db: &DatabaseConnection, id: &str) -> Result<bool, DbErr> {
-    Ok(user::Entity::delete_by_id(id).exec(db).await?.rows_affected > 0)
+/// Deletes the user. Sessions, accounts, roles and grants go with it. The
+/// last enabled Owner is refused inside the write transaction.
+pub async fn delete(db: &DatabaseConnection, id: &str) -> Result<bool, UserError> {
+    let txn = crate::begin_immediate(db).await?;
+    match delete_in(&txn, id).await {
+        Ok(true) => {
+            txn.commit().await?;
+            Ok(true)
+        }
+        Ok(false) => {
+            txn.rollback().await?;
+            Ok(false)
+        }
+        Err(error) => {
+            txn.rollback().await?;
+            Err(error)
+        }
+    }
+}
+
+/// Deletes the user on `conn` without opening a transaction. Returns false
+/// when no user has this id. The last enabled Owner is refused.
+pub async fn delete_in(conn: &impl ConnectionTrait, id: &str) -> Result<bool, UserError> {
+    let users = list(conn).await?;
+    let Some(target) = users.iter().find(|detail| detail.user.id == id) else {
+        return Ok(false);
+    };
+    let target_is_enabled_owner = !target.disabled && target.roles.iter().any(|role| role.is_owner);
+    let another_enabled_owner = users.iter().any(|detail| {
+        detail.user.id != id && !detail.disabled && detail.roles.iter().any(|role| role.is_owner)
+    });
+    if target_is_enabled_owner && !another_enabled_owner {
+        return Err(UserError::LastOwner);
+    }
+    let deleted = user::Entity::delete_by_id(id)
+        .exec(conn)
+        .await?
+        .rows_affected
+        > 0;
+    Ok(deleted)
 }
 
 #[cfg(test)]
@@ -653,6 +729,135 @@ mod tests {
         assert_eq!(enabled_owners(&db).await.unwrap(), ["u1"]);
         set_disabled(&db, "u1", true).await.unwrap();
         assert!(enabled_owners(&db).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn deleting_the_last_enabled_owner_is_refused() {
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "u1").await;
+        insert_user(&db, "u2").await;
+        let owner = crate::roles::list(&db).await.unwrap()[0].role.id;
+        set_roles(&db, "u1", &[owner].into()).await.unwrap();
+        set_roles(&db, "u2", &[owner].into()).await.unwrap();
+        assert!(matches!(delete(&db, "missing").await, Ok(false)));
+        set_disabled(&db, "u2", true).await.unwrap();
+        assert!(matches!(delete(&db, "u2").await, Ok(true)));
+        assert!(matches!(delete(&db, "u1").await, Err(UserError::LastOwner)));
+        assert_eq!(enabled_owners(&db).await.unwrap(), ["u1"]);
+    }
+
+    #[tokio::test]
+    async fn concurrent_deletes_leave_one_enabled_owner() {
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "u1").await;
+        insert_user(&db, "u2").await;
+        let owner = crate::roles::list(&db).await.unwrap()[0].role.id;
+        set_roles(&db, "u1", &[owner].into()).await.unwrap();
+        set_roles(&db, "u2", &[owner].into()).await.unwrap();
+
+        let (first, second) = tokio::join!(delete(&db, "u1"), delete(&db, "u2"));
+        let successes =
+            usize::from(matches!(&first, Ok(true))) + usize::from(matches!(&second, Ok(true)));
+        let refusals = usize::from(matches!(&first, Err(UserError::LastOwner)))
+            + usize::from(matches!(&second, Err(UserError::LastOwner)));
+        assert_eq!(successes, 1, "{first:?} {second:?}");
+        assert_eq!(refusals, 1, "{first:?} {second:?}");
+        assert_eq!(enabled_owners(&db).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn transfer_owner_refuses_a_disabled_or_missing_target() {
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "u1").await;
+        insert_user(&db, "u2").await;
+        let owner = crate::roles::list(&db).await.unwrap()[0].role.id;
+        set_roles(&db, "u1", &[owner].into()).await.unwrap();
+        set_disabled(&db, "u2", true).await.unwrap();
+
+        assert!(matches!(
+            transfer_owner(&db, "u1", "u2", None).await,
+            Err(TransferError::TargetDisabled)
+        ));
+        assert_eq!(enabled_owners(&db).await.unwrap(), ["u1"]);
+        assert!(matches!(
+            transfer_owner(&db, "u1", "missing", None).await,
+            Err(TransferError::NotFound)
+        ));
+
+        set_disabled(&db, "u2", false).await.unwrap();
+        transfer_owner(&db, "u1", "u2", None).await.unwrap();
+        assert_eq!(enabled_owners(&db).await.unwrap(), ["u2"]);
+    }
+    #[tokio::test]
+    async fn transfer_owner_refuses_a_source_that_is_not_an_enabled_owner() {
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "u1").await;
+        insert_user(&db, "u2").await;
+        let owner = crate::roles::list(&db).await.unwrap()[0].role.id;
+        set_roles(&db, "u1", &[owner].into()).await.unwrap();
+
+        assert!(matches!(
+            transfer_owner(&db, "missing", "u2", None).await,
+            Err(TransferError::NotOwner)
+        ));
+        set_disabled(&db, "u1", true).await.unwrap();
+        assert!(matches!(
+            transfer_owner(&db, "u1", "u2", None).await,
+            Err(TransferError::NotOwner)
+        ));
+        set_disabled(&db, "u1", false).await.unwrap();
+        set_roles(&db, "u1", &BTreeSet::new()).await.unwrap();
+        assert!(matches!(
+            transfer_owner(&db, "u1", "u2", None).await,
+            Err(TransferError::NotOwner)
+        ));
+        assert_eq!(find(&db, "u2").await.unwrap().unwrap().roles.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_transfers_from_one_owner_leave_one_owner() {
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "u1").await;
+        insert_user(&db, "u2").await;
+        insert_user(&db, "u3").await;
+        let owner = crate::roles::list(&db).await.unwrap()[0].role.id;
+        set_roles(&db, "u1", &[owner].into()).await.unwrap();
+
+        let (first, second) = tokio::join!(
+            transfer_owner(&db, "u1", "u2", None),
+            transfer_owner(&db, "u1", "u3", None)
+        );
+        let successes =
+            usize::from(matches!(&first, Ok(()))) + usize::from(matches!(&second, Ok(())));
+        let refusals = usize::from(matches!(&first, Err(TransferError::NotOwner)))
+            + usize::from(matches!(&second, Err(TransferError::NotOwner)));
+        assert_eq!(successes, 1, "{first:?} {second:?}");
+        assert_eq!(refusals, 1, "{first:?} {second:?}");
+        let owners = enabled_owners(&db).await.unwrap();
+        assert_eq!(owners.len(), 1, "{owners:?}");
+    }
+
+    #[tokio::test]
+    async fn transfer_owner_refuses_a_target_disabled_while_it_waits_to_write() {
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "u1").await;
+        insert_user(&db, "u2").await;
+        let owner = crate::roles::list(&db).await.unwrap()[0].role.id;
+        set_roles(&db, "u1", &[owner].into()).await.unwrap();
+
+        let guard = crate::begin_immediate(&db).await.unwrap();
+        let transfer_db = db.clone();
+        let transfer =
+            tokio::spawn(async move { transfer_owner(&transfer_db, "u1", "u2", None).await });
+        set_disabled(&guard, "u2", true).await.unwrap();
+        guard.commit().await.unwrap();
+
+        let result = transfer.await.unwrap();
+        assert!(
+            matches!(result, Err(TransferError::TargetDisabled)),
+            "{result:?}"
+        );
+        assert_eq!(enabled_owners(&db).await.unwrap(), ["u1"]);
     }
 
     #[tokio::test]
