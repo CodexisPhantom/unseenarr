@@ -53,6 +53,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0041AiProviders),
             Box::new(M0042DomainEvents),
             Box::new(M0043AiChatThreads),
+            Box::new(M0044HistoryMediaKind),
         ]
     }
 }
@@ -3082,5 +3083,62 @@ CREATE INDEX IF NOT EXISTS ai_messages_thread_seq_idx ON ai_messages (thread_id,
             "DROP TABLE IF EXISTS ai_messages; DROP TABLE IF EXISTS ai_threads",
         )
         .await
+    }
+}
+
+struct M0044HistoryMediaKind;
+
+impl MigrationName for M0044HistoryMediaKind {
+    fn name(&self) -> &str {
+        "m0044_history_media_kind"
+    }
+}
+
+/// Store the media kind of each history row (issue #582). Deleting a movie
+/// or show nulls its foreign key columns, so the old `movie_id IS NULL`
+/// rule counted deleted movies as show history and showed them in the
+/// Sonarr API. Existing rows are classified as show when they carry a show
+/// or episode id, when the payload names a show, or when the payload
+/// download belongs to a show; every other row is a movie row, including
+/// rows with no id whose payload cannot resolve a show.
+const M0044_UP: &str = r#"
+ALTER TABLE history ADD COLUMN media_kind text NOT NULL DEFAULT 'movie'
+    CHECK (media_kind IN ('movie', 'show'));
+
+UPDATE history
+SET media_kind = 'show'
+WHERE movie_id IS NULL
+  AND (
+    show_id IS NOT NULL
+    OR episode_id IS NOT NULL
+    OR (
+        CASE WHEN json_valid(data) THEN
+            json_extract(data, '$.showId') IS NOT NULL
+            OR NULLIF(json_extract(data, '$.showTitle'), '') IS NOT NULL
+            OR COALESCE(json_array_length(data, '$.episodeIds'), 0) > 0
+        ELSE 0 END
+    )
+    OR EXISTS (
+        SELECT 1 FROM downloads d
+        WHERE d.id = CASE WHEN json_valid(data) THEN json_extract(data, '$.downloadId') END
+          AND d.show_id IS NOT NULL
+    )  );
+"#;
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0044HistoryMediaKind {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        if !manager.has_column("history", "media_kind").await? {
+            execute_sql(manager, M0044_UP).await?;
+        }
+        Ok(())
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "history", "media_kind").await
     }
 }
