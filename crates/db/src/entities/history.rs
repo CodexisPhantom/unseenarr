@@ -13,6 +13,9 @@ pub struct Model {
     /// The episode an event belongs to. A pack event names its first
     /// episode here; the payload keeps every covered episode.
     pub episode_id: Option<i32>,
+    /// `movie` or `show`. Set when the row is written and kept when
+    /// deleting the movie or show nulls the target columns.
+    pub media_kind: String,
     pub event: String,
     pub data: String,
     pub created_at: String,

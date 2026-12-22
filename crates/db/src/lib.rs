@@ -1153,7 +1153,7 @@ mod tests {
             format!(
                 "INSERT INTO blocklist (show_id, release_title, release_title_normalized, reason, created_at) VALUES ({show_id}, 'Example.Show.S01E01.1080p', 'example show s01e01 1080p', 'stalled', '2026-01-02T00:00:00.000Z'); \
                  INSERT INTO subtitles (episode_file_id, language, kind, relative_path, added_at) VALUES ({episode_file_id}, 'en', 'normal', 'Season 1/Example Show - S01E01.en.srt', '2026-01-02T00:00:00.000Z'); \
-                 INSERT INTO history (show_id, episode_id, event, data, created_at) SELECT {show_id}, e.id, 'grabbed', '{{}}', '2026-01-02T00:00:00.000Z' FROM episodes e;"
+                 INSERT INTO history (show_id, episode_id, media_kind, event, data, created_at) SELECT {show_id}, e.id, 'show', 'grabbed', '{{}}', '2026-01-02T00:00:00.000Z' FROM episodes e;"
             ),
         ))
         .await
@@ -1206,6 +1206,99 @@ mod tests {
                 "{sql}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn m0044_history_media_kind_classifies_existing_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        migration::Migrator::up(&db, Some(43)).await.unwrap();
+        let backend = db.get_database_backend();
+        for sql in [
+            "INSERT INTO root_folders (id, path, created_at) VALUES (1, '/media', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO movies (id, tmdb_id, title, sort_title, year, status, root_folder_id, folder_name, monitored, minimum_availability, added_at, updated_at) \
+             VALUES (1, 603, 'The Matrix', 'matrix', 1999, 'released', 1, 'The Matrix (1999)', 1, 'released', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO shows (id, tvdb_id, metadata_provider, title, sort_title, year, status, series_type, root_folder_id, folder_name, monitored, monitor_new_items, added_at, updated_at) \
+             VALUES (1, 78804, 'tvdb', 'Example Show', 'example show', 2026, 'continuing', 'standard', 1, 'Example Show', 1, 'all', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO seasons (show_id, season_number, monitored) VALUES (1, 1, 1)",
+            "INSERT INTO episodes (id, show_id, season_number, episode_number, title, monitored, added_at, updated_at) \
+             VALUES (1, 1, 1, 1, 'Episode 1', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+        ] {
+            db.execute_raw(Statement::from_string(backend, sql.to_owned()))
+                .await
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        let download = crate::downloads::create_for_show(
+            &db,
+            crate::downloads::NewShowDownload {
+                show_id: 1,
+                show_profile_id: None,
+                episode_ids: vec![1],
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "show-hash".into(),
+                release_title: "Example.Show.S01E01".into(),
+                quality_id: 3,
+                custom_format_score: 0,
+                size: 1_000,
+                state: "downloading".into(),
+            },
+        )
+        .await
+        .unwrap();
+        db.execute_raw(Statement::from_string(
+            backend,
+            format!(
+                "INSERT INTO history (id, movie_id, show_id, episode_id, event, data, created_at) VALUES \
+                 (1, 1, NULL, NULL, 'grabbed', '{{}}', '2026-01-01T00:00:00.000Z'), \
+                 (2, NULL, NULL, NULL, 'grabbed', '{{\"movieTitle\":\"The Matrix\"}}', '2026-01-01T00:00:00.000Z'), \
+                 (3, NULL, NULL, NULL, 'failed', '{{\"movieId\":null,\"movieTitle\":null,\"showId\":null,\"showTitle\":null,\"releaseTitle\":\"The.Matrix\"}}', '2026-01-01T00:00:00.000Z'), \
+                 (4, NULL, NULL, NULL, 'grabbed', 'not json', '2026-01-01T00:00:00.000Z'), \
+                 (5, NULL, NULL, NULL, 'grabbed', '{{}}', '2026-01-01T00:00:00.000Z'), \
+                 (6, NULL, 1, NULL, 'grabbed', '{{}}', '2026-01-01T00:00:00.000Z'), \
+                 (7, NULL, NULL, 1, 'grabbed', '{{}}', '2026-01-01T00:00:00.000Z'), \
+                 (8, NULL, NULL, NULL, 'failed', '{{\"showId\":1,\"showTitle\":\"Example Show\"}}', '2026-01-01T00:00:00.000Z'), \
+                 (9, NULL, NULL, NULL, 'imported', '{{\"episodeIds\":[1]}}', '2026-01-01T00:00:00.000Z'), \
+                 (10, NULL, NULL, NULL, 'grabbed', '{{\"downloadId\":{}}}', '2026-01-01T00:00:00.000Z');",
+                download.id
+            ),
+        ))
+        .await
+        .unwrap();
+        db.close().await.unwrap();
+
+        let db = connect(dir.path()).await.unwrap();
+        let rows = db
+            .query_all_raw(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT id, media_kind FROM history ORDER BY id".to_owned(),
+            ))
+            .await
+            .unwrap();
+        let kinds: Vec<(i32, String)> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.try_get("", "id").unwrap(),
+                    row.try_get("", "media_kind").unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (1, "movie".to_owned()),
+                (2, "movie".to_owned()),
+                (3, "movie".to_owned()),
+                (4, "movie".to_owned()),
+                (5, "movie".to_owned()),
+                (6, "show".to_owned()),
+                (7, "show".to_owned()),
+                (8, "show".to_owned()),
+                (9, "show".to_owned()),
+                (10, "show".to_owned()),
+            ]
+        );
     }
 
     #[tokio::test]

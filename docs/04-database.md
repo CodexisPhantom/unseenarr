@@ -154,11 +154,19 @@ missing movie.
 every run of non-alphanumeric characters replaced by one space (see
 [06-state-machines.md](06-state-machines.md#blocklist)). `release_title`
 keeps the first seen original title for display.
-| `history` | `id` int PK, `movie_id` int null FK set null, `show_id` int null FK set null, `episode_id` int null FK set null, `event` text, `data` json, `created_at` | index(`movie_id`, `created_at`); index(`show_id`, `created_at`); index(`episode_id`) |
+| `history` | `id` int PK, `movie_id` int null FK set null, `show_id` int null FK set null, `episode_id` int null FK set null, `media_kind` text (`movie`, `show`) default `movie`, `event` text, `data` json, `created_at` | index(`movie_id`, `created_at`); index(`show_id`, `created_at`); index(`episode_id`) |
 
 Deleting a movie deletes its download rows. Deleting a download client keeps
 its download rows as history, with `download_client_id` null; the API refuses
 the delete while one of its downloads is still active.
+
+`history.media_kind`, added by `m0044_history_media_kind` (issue #582), is
+written with the row and stays unchanged when deleting the movie or show
+nulls the target columns. Existing rows migrate as show when they carry a
+show or episode id, when the payload names a show (`showId`, `showTitle` or a
+non-empty `episodeIds`), or when the payload's `downloadId` names a download
+of a show. Every other existing row migrates as movie, including deleted
+movie rows and rows with no id and no payload that resolves a show.
 
 Poll tracking from migration `m0040_download_poll_tracking` (issue #332) lives
 on the rows. `downloads.tracked_progress` is the last observed progress,
