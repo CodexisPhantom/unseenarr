@@ -63,7 +63,7 @@ The files in `crates/api/tests` are modules of one test binary, `tests/it.rs`. C
    the gate: registering a compat route without an inventory row and a
    fixture, or letting a handler status drift from the pinned document,
    fails the tests in `crates/arr-compat/tests/schema.rs` and
-   `crates/api/tests/radarr.rs`, which the Rust CI job runs.
+   `crates/api/tests/radarr.rs`, which the Rust coverage CI job runs.
 
    Sonarr is the same method (#96): `scripts/record_sonarr.py` calls a real
    Sonarr (`SONARR_BASE_URL`, default `http://localhost:8989`, and required
@@ -97,30 +97,33 @@ the Seerr commits the endpoint tables were taken from are recorded in
 
 ## CI
 
-`.github/workflows/ci.yml` runs five jobs on every pull request and on every
+`.github/workflows/ci.yml` runs seven jobs on every pull request and on every
 push to `main`:
 
 | Job | Steps |
 |---|---|
-| Rust | `cargo fmt --all --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings`; `cargo audit` (fails on any advisory outside the allowlist in `.cargo/audit.toml`); `just coverage` (all Rust tests under `cargo llvm-cov nextest`, with the minimums below); `bun install --frozen-lockfile` in `web`, then `just gen` and `git diff --exit-code` on `web/src/lib/api/schema.d.ts`. The Rust tests also compare the generated OpenAPI document with the committed `openapi.json` by value (`crates/api/tests/openapi_document.rs`), with object keys sorted, because utoipa extension key order changes between runs and a byte comparison would flake. A content change in either file fails the PR |
+| Rust lint | `cargo fmt --all --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings`; `cargo audit` (fails on any advisory outside the allowlist in `.cargo/audit.toml`) |
+| Rust coverage | `just coverage`: all Rust tests under `cargo llvm-cov nextest`, with the minimums below. The tests also compare the generated OpenAPI document with the committed `openapi.json` by value (`crates/api/tests/openapi_document.rs`), with object keys sorted, because utoipa extension key order changes between runs and a byte comparison would flake |
+| OpenAPI drift | `bun install --frozen-lockfile` in `web`, then `just gen` and `git diff --exit-code` on `web/src/lib/api/schema.d.ts`. A content change in the TypeScript client fails the PR |
 | Web | `bun run check` (static-SPA check and `svelte-check`), `bun run lint` (Oxlint through `vp lint`), `bun run test` (Vitest with coverage), `bunx playwright install --with-deps chromium` then `bun run test:e2e` (Playwright, API stubbed), `bun run build` |
 | Core tests on Windows | `cargo nextest run -p core --locked` |
 | Workflows | `actionlint` over both workflow files, then `python3 scripts/test_release_workflow.py`: structural checks on `release.yml` (both platforms requested, QEMU set up before buildx, the `$BUILDPLATFORM` frontend pin, scans and signing addressed by platform digest) and its digest-check shell blocks run against a stubbed `docker`. The release workflow itself only runs on a version tag, so this job is what exercises it on a pull request |
 | Docker image | Builds the image with no push on every PR and push to `main`, then scans it with Trivy. A fixable HIGH or CRITICAL advisory fails the job. No path filter: the `Dockerfile` reads `crates/`, `Cargo.lock` and `web/`, so most changes can break the build. |
 
-Cache. The Rust and Windows jobs use `Swatinem/rust-cache`, and the Docker job
+Cache. The three Rust jobs and the Windows job use `Swatinem/rust-cache`, and the Docker job
 uses the GitHub Actions layer cache. GitHub allows 10 GB of caches per
 repository and evicts the oldest entries beyond that. Only runs on `main` save
-a cache; a pull request restores the one from `main`. A save per pull request
-(about 1.7 GB for the Rust job alone) once pushed the total to 10.9 GB. The
+a cache; a pull request restores the one from `main`. Each Rust job has its own
+entry, and a change to `Cargo.lock` adds a new entry beside the old one. A save per pull request
+(about 1.7 GB for the Rust cache alone) once pushed the total to 10.9 GB. The
 cargo commands in CI pass `--locked`, so a stale `Cargo.lock` fails the job
 instead of being rewritten. On Windows, `.cargo/config.toml` links with
 `rust-lld`.
 
-The Rust job runs in an `ubuntu:26.04` container, because the auth library
+The three Rust jobs run in an `ubuntu:26.04` container, because the auth library
 links OpenSSL 3 and ICU 78 (ADR 0006).
 
-Supply chain gates. The Rust job runs `cargo audit` with no
+Supply chain gates. The Rust lint job runs `cargo audit` with no
 `continue-on-error`. Four transitive advisories sit in the allowlist in
 `.cargo/audit.toml` because the fix needs a breaking upstream release that
 better-auth or sea-orm has not taken. Each entry names the upstream that
@@ -138,7 +141,7 @@ Publishing already happens from release tags in
 `.github/workflows/release.yml` (see [13-deployment.md](13-deployment.md)).
 
 The compat contract tests (#80 for Radarr, #96 for Sonarr) run in the Rust
-job: they need no Radarr or Sonarr instance, only the pinned documents and
+coverage job: they need no Radarr or Sonarr instance, only the pinned documents and
 recorded fixtures in the repository.
 
 ## Coverage

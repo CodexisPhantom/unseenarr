@@ -2,7 +2,7 @@
 # Every entry here is transitive. A fix needs a breaking upstream release
 # that the pinning crate has not taken yet. Remove each entry when the
 # upstream named in it moves, then keep the fix if the entry is gone.
-# Any advisory not listed here fails the CI Rust job.
+# Any advisory not listed here fails the CI Rust lint job.
 [advisories]
 ignore = [
     # crypto-bigint 0.5.5, fixed in 0.7.6. Path: elliptic-curve, then ecdsa
