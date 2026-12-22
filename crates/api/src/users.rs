@@ -852,13 +852,30 @@ pub async fn delete_user(
     ip: ClientIp,
     Path(id): Path<String>,
 ) -> Result<StatusCode, Problem> {
-    let target = load(&state.db, &id).await?;
-    may_modify(&caller, &target)?;
     // The actor's name is read first: the caller may be the deleted user.
     let actor = Actor::of(&state, &caller).await;
-    db::users::delete(&state.db, &id)
-        .await
-        .map_err(user_error)?;
+    let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
+    let result: Result<UserDetail, Problem> = async {
+        let target = load(&txn, &id).await?;
+        may_modify(&caller, &target)?;
+        if !db::users::delete_in(&txn, &id).await.map_err(user_error)? {
+            return Err(Problem::not_found());
+        }
+        Ok(target)
+    }
+    .await;
+    let target = match result {
+        Ok(target) => {
+            txn.commit().await.map_err(failed)?;
+            target
+        }
+        Err(problem) => {
+            if let Err(error) = txn.rollback().await {
+                tracing::error!(%error, "rollback user delete");
+            }
+            return Err(problem);
+        }
+    };
     state.policy.enable(&id);
     let event = Event::new("user.deleted").target("user", &id).data(json!({
         "name": target.user.name,

@@ -9,6 +9,8 @@ use db::users;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
+use tracing::instrument::WithSubscriber;
+use tracing_subscriber::prelude::*;
 use unseenarr_core::permission::EffectivePermissions;
 
 const HOST: &str = "unseenarr.test";
@@ -39,6 +41,42 @@ async fn response_json(response: axum::response::Response) -> (StatusCode, Value
         status,
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
     )
+}
+
+/// Signals when a request reaches `DatabaseConnection::begin_with_options`,
+/// so a test can release its held write lock at a known point in the handler.
+#[derive(Clone)]
+struct BeginSignal {
+    tx: tokio::sync::mpsc::UnboundedSender<()>,
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for BeginSignal {
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        _id: &tracing::span::Id,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if attrs.metadata().name() == "begin_with_options" {
+            let _ = self.tx.send(());
+        }
+    }
+}
+
+fn begin_watcher() -> (
+    impl tracing::Subscriber + Send + Sync + 'static,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let subscriber = tracing_subscriber::registry().with(BeginSignal { tx });
+    (subscriber, rx)
+}
+
+async fn wait_for_begin(rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .expect("the request reached its write transaction")
+        .expect("the signal channel stays open");
 }
 
 struct App {
@@ -471,49 +509,129 @@ async fn concurrent_deletes_cannot_remove_the_last_owner() {
 }
 
 #[tokio::test]
-async fn concurrent_transfer_to_a_target_disabled_at_the_same_time_fails() {
+async fn a_non_owner_cannot_delete_a_user_promoted_to_owner_at_the_same_time() {
     let app = App::new().await;
-    let owner = users::enabled_owners(&app.state.db)
-        .await
-        .unwrap()
-        .remove(0);
+    let owner = app.owner_id().await;
+    let (admin, _, _) = app.member("admin@example.com", &["users:manage"]).await;
+    let (target, _, _) = app.member("target@example.com", &[]).await;
+    let owner_role = app.owner_role().await;
+    let admin_caller = Caller::new(
+        admin,
+        EffectivePermissions::new(false, ["users:manage"]),
+        None,
+        None,
+    );
+    let path = format!("/api/v1/users/{target}");
+
+    // Hold the promotion uncommitted. The delete request starts while the
+    // target still looks like a plain member, then waits for the write lock.
+    let guard = db::begin_immediate(&app.state.db).await.unwrap();
+    users::update_in(
+        &guard,
+        &target,
+        &users::UserUpdate {
+            role_assignments: Some(vec![users::RoleAssignment {
+                role_id: owner_role as i32,
+                library_ids: None,
+            }]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let (subscriber, mut begins) = begin_watcher();
+    let router = app.router.clone();
+    let request = request_as(&admin_caller, Method::DELETE, &path, None);
+    let delete_task = tokio::spawn(async move {
+        router
+            .oneshot(request)
+            .with_subscriber(subscriber)
+            .await
+            .unwrap()
+    });
+    wait_for_begin(&mut begins).await;
+    guard.commit().await.unwrap();
+
+    let (delete_status, delete_body) = response_json(delete_task.await.unwrap()).await;
+    assert_eq!(delete_status, StatusCode::FORBIDDEN, "{delete_body}");
+    assert_eq!(delete_body["code"], "owner_only", "{delete_body}");
+    let target = users::find(&app.state.db, &target).await.unwrap().unwrap();
+    assert!(target.roles.iter().any(|role| role.is_owner));
+    let mut owners = users::enabled_owners(&app.state.db).await.unwrap();
+    owners.sort();
+    let mut expected = vec![owner, target.user.id];
+    expected.sort();
+    assert_eq!(owners, expected);
+}
+
+#[tokio::test]
+async fn concurrent_deletes_of_the_same_user_delete_it_once() {
+    let app = App::new().await;
+    let owner = app.owner_id().await;
     let (target, _, _) = app.member("target@example.com", &[]).await;
     let caller = Caller::new(
-        owner.clone(),
+        owner,
         EffectivePermissions::new(true, Vec::<&str>::new()),
         None,
         None,
     );
     let path = format!("/api/v1/users/{target}");
 
-    // Hold the write lock with the target disabled and start both requests
-    // concurrently behind it. The disable lands before either request writes.
+    // Hold the write lock so both requests finish their read checks before
+    // either delete transaction can start.
     let guard = db::begin_immediate(&app.state.db).await.unwrap();
-    users::set_disabled(&guard, &target, true).await.unwrap();
-    let disable_task = tokio::spawn(app.router.clone().oneshot(request_as(
-        &caller,
-        Method::PATCH,
-        &path,
-        Some(json!({ "disabled": true })),
-    )));
-    let transfer_task = tokio::spawn(app.router.clone().oneshot(request_as(
-        &caller,
-        Method::POST,
-        "/api/v1/owner/transfer",
-        Some(json!({ "targetUserId": target, "password": PASSWORD })),
-    )));
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let (first_subscriber, mut first_begins) = begin_watcher();
+    let (second_subscriber, mut second_begins) = begin_watcher();
+    let first_router = app.router.clone();
+    let second_router = app.router.clone();
+    let first_request = request_as(&caller, Method::DELETE, &path, None);
+    let second_request = request_as(&caller, Method::DELETE, &path, None);
+    let first_task = tokio::spawn(async move {
+        first_router
+            .oneshot(first_request)
+            .with_subscriber(first_subscriber)
+            .await
+            .unwrap()
+    });
+    let second_task = tokio::spawn(async move {
+        second_router
+            .oneshot(second_request)
+            .with_subscriber(second_subscriber)
+            .await
+            .unwrap()
+    });
+    wait_for_begin(&mut first_begins).await;
+    wait_for_begin(&mut second_begins).await;
     guard.commit().await.unwrap();
 
-    let (disable_status, disable_body) = response_json(disable_task.await.unwrap().unwrap()).await;
-    let (transfer_status, transfer_body) =
-        response_json(transfer_task.await.unwrap().unwrap()).await;
-    assert_eq!(disable_status, StatusCode::OK, "{disable_body}");
-    assert_eq!(transfer_status, StatusCode::CONFLICT, "{transfer_body}");
-    assert_eq!(transfer_body["code"], "target_disabled");
-    assert_eq!(users::enabled_owners(&app.state.db).await.unwrap(), [owner]);
-    let target = users::find(&app.state.db, &target).await.unwrap().unwrap();
-    assert!(target.disabled);
+    let (first_reply, second_reply) = tokio::join!(first_task, second_task);
+    let (first_status, first_body) = response_json(first_reply.unwrap()).await;
+    let (second_status, second_body) = response_json(second_reply.unwrap()).await;
+    let mut statuses = [first_status, second_status];
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [StatusCode::NO_CONTENT, StatusCode::NOT_FOUND],
+        "{first_body} {second_body}"
+    );
+    let loser = if first_status == StatusCode::NOT_FOUND {
+        first_body
+    } else {
+        second_body
+    };
+    assert_eq!(loser["code"], "not_found");
+    assert!(users::find(&app.state.db, &target).await.unwrap().is_none());
+
+    let filter = db::audit::Filter {
+        action: Some("user.deleted".into()),
+        target_id: Some(target),
+        ..Default::default()
+    };
+    let (_, total) = db::audit::list(&app.state.db, &filter, 1, 50)
+        .await
+        .unwrap();
+    assert_eq!(total, 1, "the delete was audited {total} times");
 }
 
 #[tokio::test]
@@ -1139,6 +1257,43 @@ async fn a_transfer_is_refused_without_the_owner_role_or_the_password() {
 
     // Nothing changed.
     assert_eq!(users::enabled_owners(&app.state.db).await.unwrap(), [owner]);
+}
+
+#[tokio::test]
+async fn a_transfer_from_a_demoted_owner_is_refused() {
+    let app = App::new().await;
+    let owner = app.owner_id().await;
+    let (target, _, _) = app.member("new@example.com", &[]).await;
+    let caller = Caller::new(
+        owner.clone(),
+        EffectivePermissions::new(true, Vec::<&str>::new()),
+        None,
+        None,
+    );
+    db::users::set_roles(&app.state.db, &owner, &std::collections::BTreeSet::new())
+        .await
+        .unwrap();
+    let body = json!({ "targetUserId": target, "password": PASSWORD });
+    let response = app
+        .router
+        .clone()
+        .oneshot(request_as(
+            &caller,
+            Method::POST,
+            "/api/v1/owner/transfer",
+            Some(body),
+        ))
+        .await
+        .unwrap();
+    let (status, reply) = response_json(response).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    assert_eq!(reply["code"], "owner_only");
+    assert!(
+        users::enabled_owners(&app.state.db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]

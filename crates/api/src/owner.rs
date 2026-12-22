@@ -36,6 +36,9 @@ fn transfer_error(error: TransferError) -> Problem {
         TransferError::TargetDisabled => {
             Problem::conflict("target_disabled", "The target user is disabled")
         }
+        TransferError::NotOwner => {
+            Problem::refused("owner_only", "Only an Owner can transfer ownership")
+        }
         TransferError::Db(error) => failed(error),
     }
 }
