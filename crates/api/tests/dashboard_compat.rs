@@ -1318,6 +1318,82 @@ async fn sonarr_queue_and_history_read_downloads() {
 }
 
 #[tokio::test]
+async fn sonarr_history_excludes_deleted_movies_and_keeps_deleted_shows() {
+    let app = App::new().await;
+    let movie_folder = seed_folder(&app, "/movies").await;
+    let movie = seed_movie(
+        &app,
+        movie_folder,
+        MovieSeed {
+            title: "Deleted Movie",
+            tmdb_id: 9582,
+            monitored: true,
+            status: "released",
+            in_cinemas: None,
+            digital: None,
+            physical: None,
+        },
+    )
+    .await;
+    let movie_row = db::history::record_imported(
+        &app.state.db,
+        movie,
+        json!({ "movieTitle": "Deleted Movie", "releaseTitle": "Deleted.Movie" }).to_string(),
+    )
+    .await
+    .unwrap();
+    let show_folder = seed_folder(&app, "/tv").await;
+    let show = add_show(&app, show_folder, 9582, "Deleted Show", true).await;
+    let show_row = db::history::record_grabbed_show(
+        &app.state.db,
+        Some(show),
+        None,
+        json!({ "showId": show, "releaseTitle": "Deleted.Show.S01" }).to_string(),
+    )
+    .await
+    .unwrap();
+    let bare_show_row =
+        db::history::record_failed_show(&app.state.db, Some(show), None, "{}".into())
+            .await
+            .unwrap();
+
+    db::movies::delete(&app.state.db, movie).await.unwrap();
+    db::shows::delete(&app.state.db, show).await.unwrap();
+
+    let key = app.create_key(&app.owner, &["queue:read"]).await;
+    let (status, body) = app
+        .with_key(Method::GET, "/sonarr/api/v3/history", &key)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["totalRecords"], 2, "{body}");
+    let records = body["records"].as_array().unwrap();
+    assert_eq!(ids(records), vec![bare_show_row.id, show_row.id], "{body}");
+    assert!(
+        records.iter().all(|record| record["id"] != movie_row.id),
+        "{body}"
+    );
+    let named_show = records
+        .iter()
+        .find(|record| record["id"] == show_row.id)
+        .unwrap();
+    assert_eq!(named_show["seriesId"], show, "{body}");
+    let bare_show = records
+        .iter()
+        .find(|record| record["id"] == bare_show_row.id)
+        .unwrap();
+    assert_eq!(bare_show["seriesId"], 0, "{body}");
+    assert_eq!(bare_show["episodeId"], 0, "{body}");
+
+    // The Radarr listing keeps its movie_id rule, so deleting a movie still
+    // removes its rows from that history.
+    let (status, body) = app
+        .with_key(Method::GET, "/radarr/api/v3/history", &key)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["totalRecords"], 0, "{body}");
+}
+
+#[tokio::test]
 async fn sonarr_ics_feed_serves_episode_events() {
     let app = App::new().await;
     let folder = seed_folder(&app, "/tv").await;
