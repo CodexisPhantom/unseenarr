@@ -92,20 +92,21 @@ Settings. A missing row means the default below.
 | `auth.session_days` | `30`; sliding session lifetime in days (1 to 3650). Read at startup, so a change applies after a restart | `settings:manage` |
 | `auth.require_two_factor` | `off` (`off`, `owners`, `all`) | `settings:manage` |
 | `subtitles.default_profile_id` | none | `subtitles:manage` |
-| `subtitles.minimum_score` | `60` | `settings:manage` |
-| `subtitles.exclude_machine_translated` | `true` | `settings:manage` |
-| `subtitles.opensubtitles.api_key`, `.username`, `.password` | none (secrets) | `settings:manage` |
+| `subtitles.minimum_score` | `60` | `subtitles:manage` |
+| `subtitles.exclude_machine_translated` | `true` | `subtitles:manage` |
+| `subtitles.opensubtitles.api_key`, `.username`, `.password` | none (secrets) | `subtitles:manage` |
 | `subtitles.opensubtitles.quota` | none; written by Unseenarr from the provider's last answer | not editable |
 | `tasks.subtitle_search_interval_hours` | `24` | `settings:manage` |
 | `tasks.disk_scan_interval_hours` | `24` | `settings:manage` |
 | `requests.max_open_per_user` | `20`; `0` is unlimited; counted per library (M11, ADR 0013) | `settings:manage` |
 | `requests.expiry_days` | `7`; `0` is never; applied at creation (M11, ADR 0013) | `settings:manage` |
 | `tasks.requests_expire_interval_hours` | `24` (M11, ADR 0013) | `settings:manage` |
-| `trakt.client_id` | none (secret; design, ADR 0014) | `settings:manage` |
-| `tasks.lists_sync_interval_hours` | `24` (design, ADR 0014) | `settings:manage` |
 | `tasks.notifications_delivery_interval_seconds` | `15` seconds; how often due notification deliveries are sent (1-86400, at most 50 per run) | `settings:manage` |
 | `notifications.max_attempts` | `3`; sends before a notification delivery is dropped (1-100) | `settings:manage` |
 | `notifications.retry_seconds` | `60` seconds; a failed notification delivery waits this long multiplied by the number of attempts made before it is tried again (1-86400) | `settings:manage` |
+
+ADR 0014 plans `trakt.client_id` and `tasks.lists_sync_interval_hours`; neither
+setting exists yet.
 
 `{MediaInfo ...}` naming tokens read the release name. Files are not probed,
 and there is no setting for media probing.

@@ -280,7 +280,8 @@ and on case-insensitive network shares.
   before the import starts.
 - Hardlinks are used on NTFS as on Linux; the cross-device fallback is the
   same.
-- CI runs the `core` and import tests on Linux and on Windows.
+- CI runs the `core` tests on Linux and on Windows. The import tests run on
+  Linux only.
 
 A packaged Windows install is a different question and not offered yet
 ([13-deployment.md](13-deployment.md)).

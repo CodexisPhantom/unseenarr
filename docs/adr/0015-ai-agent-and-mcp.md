@@ -1,7 +1,8 @@
 # 0015 AI agent and MCP server
 
 Status: accepted (2026-12-20). Design issue #518. Implementation: #519 to #529
-(listed under Consequences). No AI or MCP code exists until they land.
+(listed under Consequences). Built so far: #519 (tool catalog), #521
+(providers), #522 (chat) and #525 (events).
 
 ## Context
 

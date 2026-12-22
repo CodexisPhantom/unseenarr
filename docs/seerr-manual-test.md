@@ -180,7 +180,8 @@ the API-key permission it needs.
   `GET /series/{id}` (`library:read`), `PUT /series` (`library:edit`), then
   `GET /episode?seriesId=` (`library:read`) and `PUT /episode/monitor`
   (`library:edit`) for the requested season. The show and requested episodes
-  are monitored in Unseenarr afterwards and keep the union of their tags.
+  are monitored in Unseenarr afterwards. The tags in the `PUT /series` body
+  are ignored, so the show keeps its stored tags.
 - [ ] **T-B4 Delete with `deleteFiles=true`.** Remove a show through Seerr.
   After `GET /series/lookup?term=tvdb:{id}` (`library:read`), Seerr sends
   `DELETE /series/{id}?deleteFiles=true&addImportExclusion=false`
