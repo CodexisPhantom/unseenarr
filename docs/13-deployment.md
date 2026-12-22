@@ -288,8 +288,9 @@ server {
     }
 
     # Server-sent events: never buffer, and allow long-lived connections.
-    # The regex matches /api/v1/events at the root and under a sub-path.
-    location ~ ^(/.*)?/api/v1/events$ {
+    # The regex matches /api/v1/events and AI chat streams at the root and
+    # under a sub-path.
+    location ~ ^(/.*)?/api/v1/(events|ai/threads/[^/]+/stream)$ {
         proxy_pass http://127.0.0.1:7979;
         proxy_http_version 1.1;
         proxy_set_header Host $http_host;
@@ -303,9 +304,10 @@ server {
 }
 ```
 
-The regex location matches `/api/v1/events` at the root and under a
-sub-path such as `/unseenarr/api/v1/events`. `$http_host` keeps a port
-that is not the default in the `Host` header.
+The regex location matches `/api/v1/events` and
+`/api/v1/ai/threads/{id}/stream` at the root and under a sub-path such as
+`/unseenarr/api/v1/events` or `/unseenarr/api/v1/ai/threads/1/stream`.
+`$http_host` keeps a port that is not the default in the `Host` header.
 
 ### Proxy as a container
 
