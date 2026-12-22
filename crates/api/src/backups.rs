@@ -109,6 +109,8 @@ struct Progress {
     #[cfg(test)]
     stop_after: Option<usize>,
     #[cfg(test)]
+    fail_rename_to: Option<PathBuf>,
+    #[cfg(test)]
     step: usize,
 }
 
@@ -121,6 +123,50 @@ impl Progress {
                 panic!("restore stopped by test");
             }
         }
+    }
+
+    fn before_rename(&mut self, to: &Path) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fail_rename_to.as_deref() == Some(to) {
+            return Err(io::Error::other("rename failed by test"));
+        }
+        #[cfg(not(test))]
+        let _ = to;
+        Ok(())
+    }
+}
+
+async fn rename_step(from: &Path, to: &Path, progress: &mut Progress) -> io::Result<()> {
+    progress.before_rename(to)?;
+    tokio::fs::rename(from, to).await
+}
+
+/// A restore error and whether the live database is known to be intact.
+#[derive(Debug)]
+struct RestoreFailure {
+    error: io::Error,
+    live_intact: bool,
+}
+
+impl RestoreFailure {
+    fn intact(error: impl Into<io::Error>) -> Self {
+        Self {
+            error: error.into(),
+            live_intact: true,
+        }
+    }
+
+    fn incomplete(error: impl Into<io::Error>) -> Self {
+        Self {
+            error: error.into(),
+            live_intact: false,
+        }
+    }
+}
+
+impl std::fmt::Display for RestoreFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.error, formatter)
     }
 }
 
@@ -401,8 +447,9 @@ pub async fn run_scheduled(state: &AppState) -> Result<Option<u64>, String> {
 }
 
 /// Swaps the staged backup in. Call before `db::connect`. A bad marker or a
-/// failed step renames the marker aside and leaves the current database in
-/// place, so the application always starts.
+/// failed restore that leaves the live database intact renames the marker
+/// aside. A failure that leaves the live database incomplete keeps the marker
+/// and returns an error, so the next start resumes the recovery.
 pub async fn apply_pending_restore(data_dir: &Path) -> io::Result<()> {
     apply_pending_restore_with(data_dir, &mut Progress::default()).await
 }
@@ -410,7 +457,7 @@ pub async fn apply_pending_restore(data_dir: &Path) -> io::Result<()> {
 async fn apply_pending_restore_with(data_dir: &Path, progress: &mut Progress) -> io::Result<()> {
     let dir = data_dir.join("backups");
     remove_file_if_exists(&dir.join(format!("{APPLYING}.tmp"))).await;
-    recover_applying_restore(data_dir, &dir).await?;
+    recover_applying_restore(data_dir, &dir, progress).await?;
     let marker = marker_path(&dir);
     let metadata = match tokio::fs::metadata(&marker).await {
         Ok(metadata) => metadata,
@@ -451,15 +498,23 @@ async fn apply_pending_restore_with(data_dir: &Path, progress: &mut Progress) ->
             progress.tick();
             tracing::info!(%id, "database restored from backup");
         }
-        Err(error) => {
-            tracing::error!(%error, "restore from backup failed, keeping the current database");
+        Err(failure) if failure.live_intact => {
+            tracing::error!(%failure, "restore from backup failed, keeping the current database");
             fail_applying(&dir).await;
+        }
+        Err(failure) => {
+            tracing::error!(%failure, "restore failed and the live set is incomplete");
+            return Err(failure.error);
         }
     }
     Ok(())
 }
 
-async fn recover_applying_restore(data_dir: &Path, dir: &Path) -> io::Result<()> {
+async fn recover_applying_restore(
+    data_dir: &Path,
+    dir: &Path,
+    progress: &mut Progress,
+) -> io::Result<()> {
     let applying = applying_path(dir);
     if !is_file(&applying).await {
         return Ok(());
@@ -473,14 +528,23 @@ async fn recover_applying_restore(data_dir: &Path, dir: &Path) -> io::Result<()>
     let staged = staged_path(data_dir);
     remove_sidecars(&staged_copy_path(data_dir)).await;
     remove_file_if_exists(&staged_copy_path(data_dir)).await;
+    progress.tick();
+    remove_sidecars(&staged).await;
+    progress.tick();
     let staged_ok = is_file(&staged).await && db::check_file(&staged).await.is_ok_and(|ok| ok);
+    progress.tick();
     remove_sidecars(&staged).await;
     if !staged_ok {
         remove_file_if_exists(&staged).await;
     }
     match state.stamp.as_deref() {
-        Some(stamp) => recover_stamped(data_dir, dir, &applying, &staged, stamp, staged_ok).await,
-        None => recover_unstamped(data_dir, dir, &applying, &staged, staged_ok).await,
+        Some(stamp) => {
+            recover_stamped(
+                data_dir, dir, &applying, &staged, stamp, staged_ok, progress,
+            )
+            .await
+        }
+        None => recover_unstamped(data_dir, dir, &applying, &staged, staged_ok, progress).await,
     }
 }
 
@@ -491,6 +555,7 @@ async fn recover_stamped(
     staged: &Path,
     stamp: &str,
     staged_ok: bool,
+    progress: &mut Progress,
 ) -> io::Result<()> {
     let live = data_dir.join(DB_FILE);
     let safety_main = safety_path(dir, stamp, "");
@@ -499,36 +564,46 @@ async fn recover_stamped(
         // The swap finished before the marker was removed. The live file is
         // the restored database and the safety copy is the old set.
         discard_staging(data_dir).await;
+        progress.tick();
         tokio::fs::remove_file(applying).await?;
         return Ok(());
     }
     if live_exists {
         if staged_ok {
-            swap_in(data_dir, dir, staged, stamp).await?;
+            swap_in_with(data_dir, dir, staged, stamp, progress)
+                .await
+                .map_err(|failure| failure.error)?;
             tokio::fs::remove_file(applying).await?;
         } else {
             discard_staging(data_dir).await;
-            roll_back_safety(data_dir, dir, stamp).await?;
+            progress.tick();
+            roll_back_safety(data_dir, dir, stamp, progress).await?;
             fail_applying(dir).await;
+            progress.tick();
         }
         return Ok(());
     }
     if staged_ok {
         // Move any sidecar still beside the missing main file into the same
         // safety group, so the old set stays paired, then install the copy.
-        set_aside(data_dir, dir, stamp, &mut Progress::default()).await?;
-        tokio::fs::rename(staged, &live).await?;
+        set_aside(data_dir, dir, stamp, progress)
+            .await
+            .map_err(|failure| failure.error)?;
+        rename_step(staged, &live, progress).await?;
+        progress.tick();
         sync_dir(data_dir).await;
         tokio::fs::remove_file(applying).await?;
     } else {
         discard_staging(data_dir).await;
-        roll_back_safety(data_dir, dir, stamp).await?;
+        progress.tick();
+        roll_back_safety(data_dir, dir, stamp, progress).await?;
         if !is_file(&live).await {
             return Err(io::Error::other(
                 "no database available to recover interrupted restore",
             ));
         }
         fail_applying(dir).await;
+        progress.tick();
     }
     Ok(())
 }
@@ -539,17 +614,42 @@ async fn recover_unstamped(
     applying: &Path,
     staged: &Path,
     staged_ok: bool,
+    progress: &mut Progress,
 ) -> io::Result<()> {
     let live = data_dir.join(DB_FILE);
     if is_file(&live).await {
+        // Sidecars without their safety main file mean a rollback moved the
+        // old main file back and stopped before its sidecars.
+        if let Some(stamp) = orphan_safety_stamp(dir).await? {
+            write_applying(dir, &stamp).await?;
+            progress.tick();
+            if staged_ok {
+                swap_in_with(data_dir, dir, staged, &stamp, progress)
+                    .await
+                    .map_err(|failure| failure.error)?;
+                tokio::fs::remove_file(applying).await?;
+            } else {
+                discard_staging(data_dir).await;
+                progress.tick();
+                roll_back_safety(data_dir, dir, &stamp, progress).await?;
+                fail_applying(dir).await;
+                progress.tick();
+            }
+            return Ok(());
+        }
         if staged_ok {
             let stamp = timestamp();
             write_applying(dir, &stamp).await?;
-            swap_in(data_dir, dir, staged, &stamp).await?;
+            progress.tick();
+            swap_in_with(data_dir, dir, staged, &stamp, progress)
+                .await
+                .map_err(|failure| failure.error)?;
             tokio::fs::remove_file(applying).await?;
         } else {
             discard_staging(data_dir).await;
+            progress.tick();
             fail_applying(dir).await;
+            progress.tick();
         }
         return Ok(());
     }
@@ -562,15 +662,22 @@ async fn recover_unstamped(
             None => timestamp(),
         };
         write_applying(dir, &stamp).await?;
-        set_aside(data_dir, dir, &stamp, &mut Progress::default()).await?;
-        tokio::fs::rename(staged, &live).await?;
+        progress.tick();
+        set_aside(data_dir, dir, &stamp, progress)
+            .await
+            .map_err(|failure| failure.error)?;
+        rename_step(staged, &live, progress).await?;
+        progress.tick();
         sync_dir(data_dir).await;
         tokio::fs::remove_file(applying).await?;
         Ok(())
     } else {
         discard_staging(data_dir).await;
+        progress.tick();
         if let Some(stamp) = latest_safety_stamp(dir).await? {
-            roll_back_safety(data_dir, dir, &stamp).await?;
+            write_applying(dir, &stamp).await?;
+            progress.tick();
+            roll_back_safety(data_dir, dir, &stamp, progress).await?;
         }
         if !is_file(&live).await {
             return Err(io::Error::other(
@@ -578,8 +685,44 @@ async fn recover_unstamped(
             ));
         }
         fail_applying(dir).await;
+        progress.tick();
         Ok(())
     }
+}
+
+async fn orphan_safety_stamp(dir: &Path) -> io::Result<Option<String>> {
+    use std::collections::BTreeSet;
+
+    let mut entries = match tokio::fs::read_dir(dir).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut stamps = BTreeSet::new();
+    while let Some(entry) = entries.next_entry().await? {
+        if !entry.file_type().await.is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix(SAFETY_PREFIX) else {
+            continue;
+        };
+        for suffix in SIDECARS.iter().filter(|suffix| !suffix.is_empty()) {
+            if let Some(stamp) = rest.strip_suffix(suffix)
+                && !stamp.is_empty()
+            {
+                stamps.insert(stamp.to_owned());
+            }
+        }
+    }
+    for stamp in stamps.iter().rev() {
+        if !is_file(&safety_path(dir, stamp, "")).await {
+            return Ok(Some(stamp.clone()));
+        }
+    }
+    Ok(None)
 }
 
 async fn latest_safety_stamp(dir: &Path) -> io::Result<Option<String>> {
@@ -616,37 +759,50 @@ async fn restore(
     dir: &Path,
     raw: &[u8],
     progress: &mut Progress,
-) -> io::Result<String> {
-    let marker: Marker = serde_json::from_slice(raw).map_err(io::Error::other)?;
+) -> Result<String, RestoreFailure> {
+    let marker: Marker = serde_json::from_slice(raw)
+        .map_err(|error| RestoreFailure::intact(io::Error::other(error)))?;
     if !valid_id(&marker.id) {
-        return Err(io::Error::other("the marker holds an invalid backup id"));
+        return Err(RestoreFailure::intact(io::Error::other(
+            "the marker holds an invalid backup id",
+        )));
     }
     let candidate = dir.join(&marker.id);
     if !is_file(&candidate).await {
-        return Err(io::Error::other("the backup file is missing"));
+        return Err(RestoreFailure::intact(io::Error::other(
+            "the backup file is missing",
+        )));
     }
     if let Ok(version) = db::file_schema_version(&candidate).await
         && version > db::current_schema_version()
     {
-        return Err(io::Error::other(
+        return Err(RestoreFailure::intact(io::Error::other(
             "the backup is from a newer schema version",
-        ));
+        )));
     }
     if !db::check_file(&candidate).await.is_ok_and(|ok| ok) {
-        return Err(io::Error::other("the backup fails its integrity check"));
+        return Err(RestoreFailure::intact(io::Error::other(
+            "the backup fails its integrity check",
+        )));
     }
-    let staged = stage_copy(&candidate, data_dir, progress).await?;
+    let staged = stage_copy(&candidate, data_dir, progress)
+        .await
+        .map_err(RestoreFailure::intact)?;
     let stamp = timestamp();
     if let Err(error) = write_applying(dir, &stamp).await {
         discard_staging(data_dir).await;
-        return Err(error);
+        return Err(RestoreFailure::intact(error));
     }
     progress.tick();
-    if let Err(error) = swap_in_with(data_dir, dir, &staged, &stamp, progress).await {
-        discard_staging(data_dir).await;
-        return Err(error);
+    match swap_in_with(data_dir, dir, &staged, &stamp, progress).await {
+        Ok(()) => Ok(marker.id),
+        Err(failure) => {
+            if failure.live_intact {
+                discard_staging(data_dir).await;
+            }
+            Err(failure)
+        }
     }
-    Ok(marker.id)
 }
 
 /// Copies the backup to a temporary file, syncs it, checks it, and only then
@@ -714,20 +870,19 @@ async fn set_aside(
     dir: &Path,
     stamp: &str,
     progress: &mut Progress,
-) -> io::Result<Vec<(PathBuf, PathBuf)>> {
+) -> Result<Vec<(PathBuf, PathBuf)>, RestoreFailure> {
     let mut moved = Vec::new();
     for suffix in MOVE_ORDER {
         let from = data_dir.join(format!("{DB_FILE}{suffix}"));
         let to = safety_path(dir, stamp, suffix);
-        match tokio::fs::rename(&from, &to).await {
+        match rename_step(&from, &to, progress).await {
             Ok(()) => {
                 moved.push((from, to));
                 progress.tick();
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
-                roll_back(&moved).await;
-                return Err(error);
+                return Err(roll_back_failure(data_dir, dir, &moved, error, progress).await);
             }
         }
     }
@@ -736,22 +891,64 @@ async fn set_aside(
     Ok(moved)
 }
 
-/// Undoes [`set_aside`].
-async fn roll_back(moved: &[(PathBuf, PathBuf)]) {
-    for (from, to) in moved.iter().rev() {
-        if let Err(error) = tokio::fs::rename(to, from).await {
-            tracing::error!(%error, path = %from.display(), "put the database file back failed");
-        }
+async fn roll_back_failure(
+    data_dir: &Path,
+    dir: &Path,
+    moved: &[(PathBuf, PathBuf)],
+    error: io::Error,
+    progress: &mut Progress,
+) -> RestoreFailure {
+    match roll_back(data_dir, dir, moved, progress).await {
+        Ok(()) if is_file(&data_dir.join(DB_FILE)).await => RestoreFailure::intact(error),
+        Ok(()) => RestoreFailure::incomplete(io::Error::other(format!(
+            "{error}; the live database is missing after rollback"
+        ))),
+        Err(rollback) => RestoreFailure::incomplete(io::Error::other(format!(
+            "{error}; rollback failed: {rollback}"
+        ))),
     }
 }
 
-/// Restores the safety files of `stamp` to the live names, main file first.
-async fn roll_back_safety(data_dir: &Path, dir: &Path, stamp: &str) -> io::Result<()> {
-    for suffix in SIDECARS {
+/// Undoes [`set_aside`], sidecars before the main file.
+async fn roll_back(
+    data_dir: &Path,
+    dir: &Path,
+    moved: &[(PathBuf, PathBuf)],
+    progress: &mut Progress,
+) -> io::Result<()> {
+    let mut failure = None;
+    for (from, to) in moved {
+        match rename_step(to, from, progress).await {
+            Ok(()) => progress.tick(),
+            Err(error) => {
+                tracing::error!(%error, path = %from.display(), "put the database file back failed");
+                if failure.is_none() {
+                    failure = Some(error);
+                }
+            }
+        }
+    }
+    sync_dir(data_dir).await;
+    sync_dir(dir).await;
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Restores the safety files of `stamp` to the live names, sidecars before
+/// the main file.
+async fn roll_back_safety(
+    data_dir: &Path,
+    dir: &Path,
+    stamp: &str,
+    progress: &mut Progress,
+) -> io::Result<()> {
+    for suffix in MOVE_ORDER {
         let from = safety_path(dir, stamp, suffix);
         let to = data_dir.join(format!("{DB_FILE}{suffix}"));
-        match tokio::fs::rename(&from, &to).await {
-            Ok(()) => {}
+        match rename_step(&from, &to, progress).await {
+            Ok(()) => progress.tick(),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
@@ -763,21 +960,16 @@ async fn roll_back_safety(data_dir: &Path, dir: &Path, stamp: &str) -> io::Resul
 
 /// Sets the live database aside, then renames `staged` into its place. A
 /// failure leaves the live database, WAL included, where it was.
-async fn swap_in(data_dir: &Path, dir: &Path, staged: &Path, stamp: &str) -> io::Result<()> {
-    swap_in_with(data_dir, dir, staged, stamp, &mut Progress::default()).await
-}
-
 async fn swap_in_with(
     data_dir: &Path,
     dir: &Path,
     staged: &Path,
     stamp: &str,
     progress: &mut Progress,
-) -> io::Result<()> {
+) -> Result<(), RestoreFailure> {
     let moved = set_aside(data_dir, dir, stamp, progress).await?;
-    if let Err(error) = tokio::fs::rename(staged, data_dir.join(DB_FILE)).await {
-        roll_back(&moved).await;
-        return Err(error);
+    if let Err(error) = rename_step(staged, &data_dir.join(DB_FILE), progress).await {
+        return Err(roll_back_failure(data_dir, dir, &moved, error, progress).await);
     }
     sync_dir(data_dir).await;
     progress.tick();
@@ -1270,7 +1462,9 @@ mod tests {
         db.close().await.unwrap();
         std::fs::write(applying_path(&dir), b"{}").unwrap();
 
-        recover_applying_restore(data, &dir).await.unwrap();
+        recover_applying_restore(data, &dir, &mut Progress::default())
+            .await
+            .unwrap();
 
         assert!(db::check_file(&data.join(DB_FILE)).await.unwrap());
         assert_eq!(phase(data).await.as_deref(), Some("restored"));
@@ -1298,7 +1492,9 @@ mod tests {
         new_db.close().await.unwrap();
         std::fs::write(applying_path(&dir), b"{}").unwrap();
 
-        recover_applying_restore(data, &dir).await.unwrap();
+        recover_applying_restore(data, &dir, &mut Progress::default())
+            .await
+            .unwrap();
 
         assert!(db::check_file(&data.join(DB_FILE)).await.unwrap());
         assert_eq!(phase(data).await.as_deref(), Some("restored"));
@@ -1483,7 +1679,9 @@ mod tests {
         let staged = data.join(format!("{DB_FILE}.restoring"));
         std::fs::write(&staged, "new").unwrap();
 
-        swap_in(data, &dir, &staged, "T").await.unwrap();
+        swap_in_with(data, &dir, &staged, "T", &mut Progress::default())
+            .await
+            .unwrap();
 
         assert_eq!(std::fs::read_to_string(data.join(DB_FILE)).unwrap(), "new");
         for suffix in ["-wal", "-shm", "-journal"] {
@@ -1505,13 +1703,357 @@ mod tests {
         // The staged file is missing, so the final rename fails.
         let missing = data.join("missing.restoring");
 
-        assert!(swap_in(data, &dir, &missing, "T").await.is_err());
+        assert!(
+            swap_in_with(data, &dir, &missing, "T", &mut Progress::default())
+                .await
+                .is_err()
+        );
 
         for suffix in SIDECARS {
             let live = data.join(format!("{DB_FILE}{suffix}"));
             assert_eq!(std::fs::read_to_string(live).unwrap(), suffix);
         }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    async fn legacy_interrupted_restore(data: &Path, stamp: &str, staged: bool) {
+        let backups = data.join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        assert!(
+            old_live_database(data, "old").await,
+            "the old live set needs a WAL"
+        );
+        std::fs::write(data.join(format!("{DB_FILE}-journal")), b"").unwrap();
+        let id = restored_backup(data, "restored").await;
+        std::fs::rename(data.join(DB_FILE), safety_path(&backups, stamp, "")).unwrap();
+        if staged {
+            std::fs::copy(backups.join(&id), staged_path(data)).unwrap();
+        } else {
+            std::fs::write(staged_path(data), b"SQLite format 3\0partial").unwrap();
+        }
+        std::fs::write(
+            applying_path(&backups),
+            serde_json::json!({ "id": id }).to_string(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn recovers_legacy_state_with_main_in_safety_and_sidecars_live() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let stamp = "2026-11-30T12-30-00-000Z";
+        legacy_interrupted_restore(data, stamp, true).await;
+        let backups = data.join("backups");
+
+        apply_pending_restore(data).await.unwrap();
+
+        assert_eq!(assert_recovered(data).await, "restored");
+        assert!(safety_path(&backups, stamp, "-journal").is_file());
+        assert!(!data.join(format!("{DB_FILE}-journal")).exists());
+    }
+
+    #[tokio::test]
+    async fn recovers_legacy_state_without_a_valid_staged_copy_by_rolling_back() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let stamp = "2026-11-30T12-30-00-000Z";
+        legacy_interrupted_restore(data, stamp, false).await;
+
+        apply_pending_restore(data).await.unwrap();
+
+        assert_eq!(assert_recovered(data).await, "old");
+        assert!(data.join(format!("{DB_FILE}-journal")).is_file());
+    }
+
+    #[tokio::test]
+    async fn recovers_reverse_state_with_main_live_and_sidecars_in_safety() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let backups = data.join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        assert!(old_live_database(data, "old").await);
+        std::fs::write(data.join(format!("{DB_FILE}-journal")), b"").unwrap();
+        let stamp = "2026-11-30T12-30-00-000Z";
+        for suffix in ["-wal", "-shm", "-journal"] {
+            std::fs::rename(
+                data.join(format!("{DB_FILE}{suffix}")),
+                safety_path(&backups, stamp, suffix),
+            )
+            .unwrap();
+        }
+        std::fs::write(applying_path(&backups), b"{}").unwrap();
+
+        apply_pending_restore(data).await.unwrap();
+
+        assert_eq!(assert_recovered(data).await, "old");
+        assert!(data.join(format!("{DB_FILE}-journal")).is_file());
+        assert!(!safety_path(&backups, stamp, "-wal").exists());
+    }
+
+    #[tokio::test]
+    async fn recovers_reverse_state_with_a_valid_staged_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let backups = data.join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        assert!(old_live_database(data, "old").await);
+        std::fs::write(data.join(format!("{DB_FILE}-journal")), b"").unwrap();
+        let stamp = "2026-11-30T12-30-00-000Z";
+        let id = restored_backup(data, "restored").await;
+        for suffix in ["-wal", "-shm", "-journal"] {
+            std::fs::rename(
+                data.join(format!("{DB_FILE}{suffix}")),
+                safety_path(&backups, stamp, suffix),
+            )
+            .unwrap();
+        }
+        std::fs::copy(backups.join(&id), staged_path(data)).unwrap();
+        std::fs::write(applying_path(&backups), b"{}").unwrap();
+
+        apply_pending_restore(data).await.unwrap();
+
+        assert_eq!(assert_recovered(data).await, "restored");
+        assert!(safety_path(&backups, stamp, "-wal").is_file());
+        assert!(safety_path(&backups, stamp, "-shm").is_file());
+        assert!(safety_path(&backups, stamp, "-journal").is_file());
+    }
+
+    #[tokio::test]
+    async fn recovers_applying_marker_after_removing_staged_sidecars() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let backups = data.join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        assert!(old_live_database(data, "old").await);
+        let id = restored_backup(data, "restored").await;
+        let staged = staged_path(data);
+        std::fs::copy(backups.join(&id), &staged).unwrap();
+        for suffix in ["-wal", "-shm", "-journal"] {
+            std::fs::write(format!("{}{suffix}", staged.display()), b"stray sidecar").unwrap();
+        }
+        std::fs::write(applying_path(&backups), b"{}").unwrap();
+
+        apply_pending_restore(data).await.unwrap();
+
+        assert_eq!(assert_recovered(data).await, "restored");
+        for suffix in ["-wal", "-shm", "-journal"] {
+            assert!(
+                !data.join(format!("{STAGED_FILE}{suffix}")).exists(),
+                "staged {suffix} stayed beside the database"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_roll_back_keeps_the_marker_and_refuses_to_start() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let backups = data.join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        assert!(old_live_database(data, "old").await);
+        std::fs::write(data.join(format!("{DB_FILE}-journal")), b"").unwrap();
+        let id = restored_backup(data, "restored").await;
+        std::fs::write(
+            marker_path(&backups),
+            serde_json::json!({ "id": id }).to_string(),
+        )
+        .unwrap();
+        let live = data.join(DB_FILE);
+        let mut progress = Progress {
+            fail_rename_to: Some(live),
+            ..Default::default()
+        };
+
+        let result = apply_pending_restore_with(data, &mut progress).await;
+
+        assert!(result.is_err(), "startup must abort when rollback fails");
+        assert!(
+            applying_path(&backups).is_file(),
+            "applying marker must stay"
+        );
+        assert!(staged_path(data).is_file(), "staged copy must stay");
+        let applying: Applying =
+            serde_json::from_slice(&std::fs::read(applying_path(&backups)).unwrap()).unwrap();
+        let stamp = applying.stamp.expect("the marker has the safety stamp");
+        assert!(safety_path(&backups, &stamp, "").is_file());
+        apply_pending_restore(data).await.unwrap();
+        assert_eq!(assert_recovered(data).await, "restored");
+        assert!(safety_path(&backups, &stamp, "-journal").is_file());
+    }
+
+    #[tokio::test]
+    async fn a_failed_recovery_rollback_keeps_the_marker_and_refuses_to_start() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let backups = data.join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        assert!(old_live_database(data, "old").await);
+        std::fs::write(data.join(format!("{DB_FILE}-journal")), b"").unwrap();
+        let stamp = "2026-11-30T12-30-00-000Z";
+        for suffix in SIDECARS {
+            std::fs::rename(
+                data.join(format!("{DB_FILE}{suffix}")),
+                safety_path(&backups, stamp, suffix),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            applying_path(&backups),
+            serde_json::json!({ "stamp": stamp }).to_string(),
+        )
+        .unwrap();
+        let mut progress = Progress {
+            fail_rename_to: Some(data.join(format!("{DB_FILE}-wal"))),
+            ..Default::default()
+        };
+
+        let result = apply_pending_restore_with(data, &mut progress).await;
+
+        assert!(result.is_err(), "startup must abort when rollback fails");
+        assert!(applying_path(&backups).is_file());
+        assert!(!data.join(DB_FILE).exists());
+        apply_pending_restore(data).await.unwrap();
+        assert_eq!(assert_recovered(data).await, "old");
+    }
+
+    #[tokio::test]
+    async fn a_stop_after_every_recovery_step_leaves_a_complete_database() {
+        let stamp = "2026-11-30T12-30-00-000Z";
+        let mut stopped_twice = false;
+        for stop in 1..=32 {
+            let root = tempfile::tempdir().unwrap();
+            let data = root.path();
+            legacy_interrupted_restore(data, stamp, true).await;
+            let mut first = Progress {
+                stop_after: Some(stop),
+                ..Default::default()
+            };
+            let result = std::panic::AssertUnwindSafe(apply_pending_restore_with(data, &mut first))
+                .catch_unwind()
+                .await;
+            match result {
+                Ok(Ok(())) => {
+                    assert_eq!(assert_recovered(data).await, "restored");
+                    assert!(stopped_twice, "no second stop during recovery");
+                    return;
+                }
+                Ok(Err(error)) => panic!("recovery failed at stop {stop}: {error}"),
+                Err(_) => {
+                    let mut second = Progress {
+                        stop_after: Some(stop),
+                        ..Default::default()
+                    };
+                    let again =
+                        std::panic::AssertUnwindSafe(apply_pending_restore_with(data, &mut second))
+                            .catch_unwind()
+                            .await;
+                    match again {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => panic!("second recovery failed at stop {stop}: {error}"),
+                        Err(_) => stopped_twice = true,
+                    }
+                    apply_pending_restore(data).await.unwrap();
+                    assert_eq!(assert_recovered(data).await, "restored");
+                }
+            }
+        }
+        panic!("recovery stop loop did not finish");
+    }
+
+    #[tokio::test]
+    async fn a_stop_after_every_rollback_step_leaves_a_complete_database() {
+        let stamp = "2026-11-30T12-30-00-000Z";
+        let mut stopped_in_rollback = false;
+        for stop in 1..=32 {
+            let root = tempfile::tempdir().unwrap();
+            let data = root.path();
+            let backups = data.join("backups");
+            std::fs::create_dir_all(&backups).unwrap();
+            assert!(old_live_database(data, "old").await);
+            std::fs::write(data.join(format!("{DB_FILE}-journal")), b"").unwrap();
+            std::fs::write(
+                applying_path(&backups),
+                serde_json::json!({ "stamp": stamp }).to_string(),
+            )
+            .unwrap();
+            let missing = data.join("missing.restoring");
+            let mut progress = Progress {
+                stop_after: Some(stop),
+                ..Default::default()
+            };
+            let result = std::panic::AssertUnwindSafe(swap_in_with(
+                data,
+                &backups,
+                &missing,
+                stamp,
+                &mut progress,
+            ))
+            .catch_unwind()
+            .await;
+            match result {
+                Ok(Err(failure)) => {
+                    assert!(failure.live_intact);
+                    apply_pending_restore(data).await.unwrap();
+                    assert_eq!(assert_recovered(data).await, "old");
+                    assert!(stopped_in_rollback, "no stop during rollback");
+                    return;
+                }
+                Ok(Ok(())) => panic!("swap must fail with a missing staged file"),
+                Err(_) => {
+                    if progress.step > 4 {
+                        stopped_in_rollback = true;
+                    }
+                    apply_pending_restore(data).await.unwrap();
+                    assert_eq!(assert_recovered(data).await, "old");
+                }
+            }
+        }
+        panic!("rollback stop loop did not finish");
+    }
+
+    #[tokio::test]
+    async fn a_stop_after_every_recovery_rollback_step_leaves_a_complete_database() {
+        let stamp = "2026-11-30T12-30-00-000Z";
+        let mut stopped = false;
+        for stop in 1..=32 {
+            let root = tempfile::tempdir().unwrap();
+            let data = root.path();
+            let backups = data.join("backups");
+            std::fs::create_dir_all(&backups).unwrap();
+            assert!(old_live_database(data, "old").await);
+            std::fs::write(data.join(format!("{DB_FILE}-journal")), b"").unwrap();
+            for suffix in SIDECARS {
+                std::fs::rename(
+                    data.join(format!("{DB_FILE}{suffix}")),
+                    safety_path(&backups, stamp, suffix),
+                )
+                .unwrap();
+            }
+            std::fs::write(applying_path(&backups), b"{}").unwrap();
+            let mut progress = Progress {
+                stop_after: Some(stop),
+                ..Default::default()
+            };
+            let result =
+                std::panic::AssertUnwindSafe(apply_pending_restore_with(data, &mut progress))
+                    .catch_unwind()
+                    .await;
+            match result {
+                Ok(Ok(())) => {
+                    assert_eq!(assert_recovered(data).await, "old");
+                    assert!(stopped, "no stop during recovery rollback");
+                    return;
+                }
+                Ok(Err(error)) => panic!("recovery failed at stop {stop}: {error}"),
+                Err(_) => {
+                    stopped = true;
+                    apply_pending_restore(data).await.unwrap();
+                    assert_eq!(assert_recovered(data).await, "old");
+                }
+            }
+        }
+        panic!("recovery rollback stop loop did not finish");
     }
 
     #[tokio::test]

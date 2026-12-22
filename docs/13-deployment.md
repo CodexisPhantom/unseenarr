@@ -519,14 +519,18 @@ groups:
   are deleted beyond `backups.retention` (default 7). These two are editable on
   the page by `settings:manage`.
 - Restore: choose a backup on the page. Unseenarr validates it and records the
-  choice in `/config/backups/restore-pending.json`. On the next start it moves
-  the live database and its WAL files into `/config/backups` as
-  `unseenarr.db.before-restore-<timestamp>` (a safety copy), puts the backup in
-  place of `unseenarr.db` before opening it, and removes the marker. A failed
-  restore keeps the current database and renames the marker aside. An
-  interrupted restore is completed or undone on the next start, so the live
-  database is the old or the restored copy, and a partial staged copy is
-  discarded.
+  choice in `/config/backups/restore-pending.json`. On the next start it copies
+  the backup to a temporary file, checks it, and records the safety-copy stamp
+  in `/config/backups/restore-pending.applying`. It moves the live database and
+  its `-wal`, `-shm` and `-journal` files into `/config/backups` as
+  `unseenarr.db.before-restore-<timestamp>` (a safety copy), puts the checked
+  copy in place of `unseenarr.db` before opening it, and removes the marker. A
+  restore that fails with the live database intact keeps the current database
+  and renames the marker aside. An interrupted restore is completed or undone
+  on the next start, so the live database is the old or the restored copy with
+  its sidecars, and a partial staged copy is discarded. When a failed step
+  cannot put the live database back, the marker stays in place, startup stops,
+  and the next start resumes the recovery.
 - A backup whose recorded schema version is newer than the running build
   supports is not supported: downgrades are not supported. Staging a restore
   of one is refused, applying a staged one at the next start is refused and
