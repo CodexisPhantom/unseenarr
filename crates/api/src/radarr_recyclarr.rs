@@ -250,17 +250,35 @@ async fn update_custom_format(
 ) -> Result<(StatusCode, Json<CustomFormatResource>), CompatError> {
     let Path(id) = path.map_err(|_| CompatError::invalid_id())?;
     let CompatJson(body) = body?;
-    let before = load(&state, id).await?;
     let attempted = body.name.clone();
-    let values = prepare(
-        body,
-        before.include_when_renaming,
-        before.trash_id.clone(),
-        before.trash_synced,
-    )?;
-    let updated = db::custom_formats::update(&state.db, id, values)
-        .await
-        .map_err(|error| format_error(error, &attempted))?;
+    let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
+    let result: Result<(custom_formats::Model, custom_formats::Model), CompatError> = async {
+        let before = db::custom_formats::find(&txn, id)
+            .await
+            .map_err(failed)?
+            .ok_or_else(CompatError::not_found)?;
+        let values = prepare(
+            body,
+            before.include_when_renaming,
+            before.trash_id.clone(),
+            before.trash_synced,
+        )?;
+        let updated = db::custom_formats::update_in(&txn, id, values)
+            .await
+            .map_err(|error| format_error(error, &attempted))?;
+        Ok((before, updated))
+    }
+    .await;
+    let (before, updated) = match result {
+        Ok(pair) => {
+            txn.commit().await.map_err(failed)?;
+            pair
+        }
+        Err(problem) => {
+            let _ = txn.rollback().await;
+            return Err(problem);
+        }
+    };
     let changed = Changes::new()
         .field("name", &before.name, &updated.name)
         .field(

@@ -607,3 +607,38 @@ async fn scoring_settings_default_validate_and_round_trip() {
     assert_eq!(reply["protocolPreference"], "prefer_usenet");
     assert_eq!(reply["retentionDays"], 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_patches_keep_both_changes() {
+    let app = App::new().await;
+    let id = create(&app, "Concurrent").await;
+    let path = format!("{PATH}/{id}");
+    let hold = db::begin_immediate(&app.state.db).await.unwrap();
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        hold.rollback().await.unwrap();
+    });
+    let ((first, _, first_reply), (second, _, second_reply)) = tokio::join!(
+        app.send(
+            Method::PATCH,
+            &path,
+            Some(&app.owner),
+            Some(json!({ "minFormatScore": 10 })),
+        ),
+        app.send(
+            Method::PATCH,
+            &path,
+            Some(&app.owner),
+            Some(json!({ "cutoffFormatScore": 20 })),
+        ),
+    );
+    release.await.unwrap();
+    assert_eq!(first, StatusCode::OK, "{first_reply}");
+    assert_eq!(second, StatusCode::OK, "{second_reply}");
+    let stored = db::profiles::find(&app.state.db, id as i32)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.min_format_score, 10);
+    assert_eq!(stored.cutoff_format_score, 20);
+}

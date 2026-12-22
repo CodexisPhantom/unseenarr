@@ -7,6 +7,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use db::ai_providers::{ProviderError as StoreError, Values};
 use db::secret::{Secret, decrypt, encrypt};
+use sea_orm::ConnectionTrait;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use unseenarr_core::http::check_url_text;
@@ -141,8 +142,11 @@ fn response(state: &AppState, model: db::entities::ai_providers::Model) -> AiPro
     }
 }
 
-async fn load(state: &AppState, id: i32) -> Result<db::entities::ai_providers::Model, Problem> {
-    db::ai_providers::find(&state.db, id)
+async fn load(
+    db: &impl ConnectionTrait,
+    id: i32,
+) -> Result<db::entities::ai_providers::Model, Problem> {
+    db::ai_providers::find(db, id)
         .await
         .map_err(failed)?
         .ok_or_else(Problem::not_found)
@@ -284,7 +288,7 @@ pub async fn get_provider(
     State(state): State<AppState>,
     Path(id): Path<i32>,
 ) -> Result<Json<AiProvider>, Problem> {
-    Ok(Json(response(&state, load(&state, id).await?)))
+    Ok(Json(response(&state, load(&state.db, id).await?)))
 }
 
 /// Adds an AI provider. The API key is stored encrypted.
@@ -352,21 +356,48 @@ pub async fn update_provider(
     Path(id): Path<i32>,
     Json(body): Json<AiProviderPatch>,
 ) -> Result<Json<AiProvider>, Problem> {
-    let current = load(&state, id).await?;
-    let before = response(&state, current.clone());
     let key_changed = body.api_key.is_some();
-    let api_key = match &body.api_key {
-        Some(key) => encrypted(&state, Some(key)),
-        None => current.api_key.clone(),
+    let new_api_key = body
+        .api_key
+        .as_ref()
+        .map(|key| encrypted(&state, Some(key)));
+    let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
+    let result: Result<
+        (
+            db::entities::ai_providers::Model,
+            db::entities::ai_providers::Model,
+        ),
+        Problem,
+    > = async {
+        let current = load(&txn, id).await?;
+        let api_key = match new_api_key {
+            Some(api_key) => api_key,
+            None => current.api_key.clone(),
+        };
+        let name = body.name.as_deref().unwrap_or(&current.name);
+        let url = body.url.as_deref().unwrap_or(&current.url);
+        let model = body.model.as_deref().unwrap_or(&current.model);
+        let enabled = body.enabled.unwrap_or(current.enabled);
+        let values = checked(name, &current.kind, url, model, enabled, api_key)?;
+        let updated = db::ai_providers::update_in(&txn, id, values)
+            .await
+            .map_err(store_error)?;
+        Ok((current, updated))
+    }
+    .await;
+    let (current, updated) = match result {
+        Ok(pair) => {
+            txn.commit().await.map_err(failed)?;
+            pair
+        }
+        Err(problem) => {
+            if let Err(error) = txn.rollback().await {
+                tracing::error!(%error, "rollback AI provider update");
+            }
+            return Err(problem);
+        }
     };
-    let name = body.name.as_deref().unwrap_or(&before.name);
-    let url = body.url.as_deref().unwrap_or(&before.url);
-    let model = body.model.as_deref().unwrap_or(&before.model);
-    let enabled = body.enabled.unwrap_or(before.enabled);
-    let values = checked(name, &before.kind, url, model, enabled, api_key)?;
-    let updated = db::ai_providers::update(&state.db, id, values)
-        .await
-        .map_err(store_error)?;
+    let before = response(&state, current);
     let after = response(&state, updated);
     let mut changes = Changes::new()
         .field("name", &before.name, &after.name)
@@ -401,7 +432,7 @@ pub async fn delete_provider(
     ip: ClientIp,
     Path(id): Path<i32>,
 ) -> Result<StatusCode, Problem> {
-    let current = load(&state, id).await?;
+    let current = load(&state.db, id).await?;
     db::ai_providers::delete(&state.db, id)
         .await
         .map_err(store_error)?;
@@ -431,7 +462,7 @@ pub async fn test_provider(
     State(state): State<AppState>,
     Path(id): Path<i32>,
 ) -> Result<Json<AiProviderTestResult>, Problem> {
-    let model = load(&state, id).await?;
+    let model = load(&state.db, id).await?;
     let provider = build_provider(&state, &model)?;
     let found = provider.test().await.map_err(provider_error)?;
     Ok(Json(AiProviderTestResult {

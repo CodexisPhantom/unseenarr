@@ -1225,7 +1225,7 @@ async fn execute_in(
                 let trash_id = item.change.trash_id.clone();
                 match id {
                     None => db::custom_formats::create(db_conn, values).await.map(drop),
-                    Some(id) => db::custom_formats::update(db_conn, id, values)
+                    Some(id) => db::custom_formats::update_in(db_conn, id, values)
                         .await
                         .map(drop),
                 }

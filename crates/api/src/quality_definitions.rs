@@ -187,39 +187,56 @@ async fn update_for_kind(
     quality_id: i32,
     body: QualityDefinitionPatch,
 ) -> Result<Json<QualityDefinition>, Problem> {
-    let current = db::quality_definitions::find_for_kind(&state.db, &media_kind, quality_id)
-        .await
-        .map_err(failed)?
-        .and_then(response)
-        .ok_or_else(Problem::not_found)?;
-    let title = match body.title {
-        Some(title) if title.trim().is_empty() => {
-            return Err(Problem::validation("title", "must not be empty"));
-        }
-        Some(title) => title.trim().to_owned(),
-        None => current.title.clone(),
-    };
-    let values = Values {
-        title,
-        min_size: body.min_size.unwrap_or(current.min_size),
-        preferred_size: body.preferred_size.unwrap_or(current.preferred_size),
-        max_size: body.max_size.unwrap_or(current.max_size),
-    };
-    let limits = SizeLimits {
-        min: values.min_size,
-        preferred: values.preferred_size,
-        max: values.max_size,
-    };
-    if let Err(error) = limits.validate() {
-        return Err(Problem::validation(error.field, error.message));
-    }
-
-    let updated =
-        db::quality_definitions::update_for_kind(&state.db, &media_kind, quality_id, values)
+    let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
+    let result: Result<(QualityDefinition, QualityDefinition), Problem> = async {
+        let current = db::quality_definitions::find_for_kind(&txn, &media_kind, quality_id)
             .await
             .map_err(failed)?
             .and_then(response)
             .ok_or_else(Problem::not_found)?;
+        let title = match body.title {
+            Some(title) if title.trim().is_empty() => {
+                return Err(Problem::validation("title", "must not be empty"));
+            }
+            Some(title) => title.trim().to_owned(),
+            None => current.title.clone(),
+        };
+        let values = Values {
+            title,
+            min_size: body.min_size.unwrap_or(current.min_size),
+            preferred_size: body.preferred_size.unwrap_or(current.preferred_size),
+            max_size: body.max_size.unwrap_or(current.max_size),
+        };
+        let limits = SizeLimits {
+            min: values.min_size,
+            preferred: values.preferred_size,
+            max: values.max_size,
+        };
+        if let Err(error) = limits.validate() {
+            return Err(Problem::validation(error.field, error.message));
+        }
+
+        let updated =
+            db::quality_definitions::update_for_kind(&txn, &media_kind, quality_id, values)
+                .await
+                .map_err(failed)?
+                .and_then(response)
+                .ok_or_else(Problem::not_found)?;
+        Ok((current, updated))
+    }
+    .await;
+    let (current, updated) = match result {
+        Ok(pair) => {
+            txn.commit().await.map_err(failed)?;
+            pair
+        }
+        Err(problem) => {
+            if let Err(error) = txn.rollback().await {
+                tracing::error!(%error, "rollback quality definition update");
+            }
+            return Err(problem);
+        }
+    };
     let changes = Changes::new()
         .field("title", &current.title, &updated.title)
         .field("minSize", current.min_size, updated.min_size)
