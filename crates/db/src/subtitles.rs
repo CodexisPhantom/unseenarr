@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, Set, SqlErr, TransactionTrait,
+    QueryFilter, QueryOrder, Set, SqlErr,
 };
 use unseenarr_core::subtitle::Kind;
 
@@ -571,7 +571,7 @@ pub async fn sync_external(
     target: Target,
     found: &[Found],
 ) -> Result<(), DbErr> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     let query = match target {
         Target::MovieFile(id) => {
             subtitles::Entity::find().filter(subtitles::Column::MovieFileId.eq(id))
@@ -607,7 +607,7 @@ pub async fn record_external(
     target: Target,
     found: &[Found],
 ) -> Result<(), DbErr> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     let query = match target {
         Target::MovieFile(id) => {
             subtitles::Entity::find().filter(subtitles::Column::MovieFileId.eq(id))

@@ -6,7 +6,7 @@
 use crate::entities::{import_map, import_sources};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    Set, SqlErr, TransactionTrait, sea_query::OnConflict,
+    Set, SqlErr, sea_query::OnConflict,
 };
 use std::collections::HashMap;
 use std::fmt;
@@ -158,7 +158,7 @@ pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<(), SourceError>
 
 /// Sets each source's position to its index in `ids`.
 pub async fn reorder(db: &DatabaseConnection, ids: &[i32]) -> Result<(), SourceError> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     let known = import_sources::Entity::find().all(&txn).await?;
     let mut wanted_ids = ids.to_vec();
     wanted_ids.sort_unstable();

@@ -102,7 +102,7 @@ pub async fn set_season_monitored(
     season_number: i32,
     monitored: bool,
 ) -> Result<Option<seasons::Model>, DbErr> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     let season = set_season_monitored_in(&txn, show_id, season_number, monitored).await?;
     txn.commit().await?;
     Ok(season)
@@ -535,7 +535,7 @@ pub async fn adopt_episode_files(
     show_id: i32,
     files: &[AdoptedEpisodeFile],
 ) -> Result<Vec<i32>, ShowError> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     if shows::Entity::find_by_id(show_id)
         .one(&txn)
         .await?
@@ -612,7 +612,7 @@ pub async fn set_managed_file(
     show_profile_id: i32,
     file_id: Option<i32>,
 ) -> Result<(), ShowError> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     let link = show_profiles::Entity::find_by_id(show_profile_id)
         .one(&txn)
         .await?
@@ -1481,7 +1481,7 @@ pub async fn update_with_seasons(
     patch: Patch,
     seasons: &[(i32, bool)],
 ) -> Result<shows::Model, ShowError> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     let show = update_with_seasons_in(&txn, id, &patch, seasons).await?;
     txn.commit().await?;
     Ok(show)
@@ -1599,7 +1599,7 @@ pub async fn bulk_update(
         }
         seen
     };
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     let mut updated = Vec::with_capacity(ids.len());
     for &id in ids {
         let current = shows::Entity::find_by_id(id)
@@ -1676,7 +1676,7 @@ pub async fn bulk_update_with_seasons(
     db: &DatabaseConnection,
     entries: &[SeasonPassPatch],
 ) -> Result<Vec<shows::Model>, ShowError> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     let mut updated = Vec::with_capacity(entries.len());
     for entry in entries {
         updated.push(update_with_seasons_in(&txn, entry.id, &entry.patch, &entry.seasons).await?);
@@ -1751,7 +1751,7 @@ pub async fn refresh(
     let now = crate::now();
     let monitor_all = current.monitor_new_items == "all";
 
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     let mut season_flags: HashMap<i32, bool> = seasons::Entity::find()
         .filter(seasons::Column::ShowId.eq(id))
         .all(&txn)

@@ -6,7 +6,7 @@
 
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
-    QueryFilter, QueryOrder, Set, TransactionTrait,
+    QueryFilter, QueryOrder, Set,
 };
 
 /// The media kind of the movie rows.
@@ -94,7 +94,7 @@ pub async fn update_all(
     db: &DatabaseConnection,
     updates: Vec<(i32, Values)>,
 ) -> Result<Option<Vec<quality_definitions::Model>>, DbErr> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     let mut updated = Vec::with_capacity(updates.len());
     for (quality_id, values) in updates {
         let Some(row) = update(&txn, quality_id, values).await? else {

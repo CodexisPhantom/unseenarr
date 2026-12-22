@@ -114,7 +114,7 @@ pub async fn update(
     id: i32,
     changes: RoleChanges,
 ) -> Result<RoleDetail, RoleError> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     let updated = update_in(&txn, id, changes).await?;
     txn.commit().await?;
     Ok(updated)

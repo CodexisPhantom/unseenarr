@@ -184,7 +184,7 @@ pub async fn update(
     values: Values,
 ) -> Result<Indexer, IndexerError> {
     check_api_key(&values.api_key)?;
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     let stored = indexers::Entity::find_by_id(id)
         .one(&txn)
         .await?

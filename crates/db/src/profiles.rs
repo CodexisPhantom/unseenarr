@@ -324,7 +324,7 @@ pub async fn update(
     id: i32,
     values: Values,
 ) -> Result<quality_profiles::Model, ProfileError> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     let mut profile: quality_profiles::ActiveModel = quality_profiles::Entity::find_by_id(id)
         .one(&txn)
         .await?

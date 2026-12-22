@@ -9,7 +9,7 @@ use axum::http::StatusCode;
 use db::custom_formats::CustomFormatError;
 use db::entities::{custom_formats, quality_profiles, trash_guide_items};
 use db::profiles::{FormatScore, ProfileError};
-use sea_orm::{ConnectionTrait, EntityTrait, TransactionTrait};
+use sea_orm::{ConnectionTrait, EntityTrait};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use unseenarr_core::custom_format::{CustomFormat, MediaKind, Specification};
@@ -1185,7 +1185,7 @@ async fn execute_transaction(
     db_conn: &db::DatabaseConnection,
     planned: Vec<Planned>,
 ) -> Result<Vec<AppliedChange>, Problem> {
-    let txn = db_conn.begin().await.map_err(failed)?;
+    let txn = db::begin_immediate(db_conn).await.map_err(failed)?;
     let changes = execute_in(&txn, planned).await?;
     txn.commit().await.map_err(failed)?;
     Ok(changes)

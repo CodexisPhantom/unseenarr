@@ -202,7 +202,7 @@ pub async fn update(
     values: Values,
 ) -> Result<Client, ClientError> {
     check_secrets(&values)?;
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     let mut client: download_clients::ActiveModel = download_clients::Entity::find_by_id(id)
         .one(&txn)
         .await?

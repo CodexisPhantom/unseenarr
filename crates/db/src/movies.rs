@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, SqlErr, TransactionTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, SqlErr,
 };
 use unseenarr_core::metadata::{MetadataError, MetadataProvider, MovieDetails};
 use unseenarr_core::naming;
@@ -437,7 +437,7 @@ pub async fn create_with_files(
     tag_ids: &[i32],
     files: &[NewFile],
 ) -> Result<Movie, MovieError> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     // Checked first, so a movie added twice is reported as such and not as
     // a clash of its own folder name.
     if movies::Entity::find()
@@ -533,7 +533,7 @@ pub async fn adopt_files(
     movie_id: i32,
     files: &[NewFile],
 ) -> Result<Vec<i32>, MovieError> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     if movies::Entity::find_by_id(movie_id)
         .one(&txn)
         .await?
@@ -581,7 +581,7 @@ pub async fn set_managed_file(
     profile_id: i32,
     file_id: Option<i32>,
 ) -> Result<(), MovieError> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     let link = movie_profiles::Entity::find_by_id(profile_id)
         .one(&txn)
         .await?
@@ -626,7 +626,7 @@ pub async fn tmdb_ids(db: &DatabaseConnection) -> Result<Vec<i32>, DbErr> {
 
 /// Changes the editable parts of a movie.
 pub async fn update(db: &DatabaseConnection, id: i32, patch: Patch) -> Result<Movie, MovieError> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     apply_patch(&txn, id, patch).await?;
     txn.commit().await?;
     find(db, id).await?.ok_or(MovieError::NotFound)
@@ -642,7 +642,7 @@ pub async fn update_with_profile(
     patch: Patch,
     quality_profile_id: i32,
 ) -> Result<(Movie, bool), MovieError> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     apply_patch(&txn, id, patch).await?;
     let attached = match insert_profile(&txn, id, quality_profile_id, false).await {
         Ok(_) => true,
@@ -735,7 +735,7 @@ pub async fn bulk_update(
     ids: &[i32],
     patch: &BulkPatch,
 ) -> Result<Vec<Movie>, MovieError> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     for &id in ids {
         let current = movies::Entity::find_by_id(id)
             .one(&txn)

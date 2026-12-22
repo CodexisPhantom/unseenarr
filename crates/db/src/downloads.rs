@@ -488,7 +488,7 @@ pub async fn mark_removed(
     add_to_blocklist: bool,
     reason: &str,
 ) -> Result<Option<downloads::Model>, DbErr> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     let Some(existing) = downloads::Entity::find_by_id(id).one(&txn).await? else {
         return Ok(None);
     };
@@ -540,7 +540,7 @@ pub async fn fail_and_blocklist(
     error: Option<String>,
     reason: &str,
 ) -> Result<Option<(downloads::Model, downloads::Model)>, DbErr> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     let Some(existing) = downloads::Entity::find_by_id(id).one(&txn).await? else {
         return Ok(None);
     };
@@ -589,7 +589,7 @@ pub async fn advance(
     next: DownloadState,
     error: Option<String>,
 ) -> Result<Option<(downloads::Model, downloads::Model)>, DbErr> {
-    let txn = db.begin().await?;
+    let txn = crate::begin_immediate(db).await?;
     let Some(existing) = downloads::Entity::find_by_id(id).one(&txn).await? else {
         return Ok(None);
     };
@@ -1625,6 +1625,56 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    /// Review repro: a state change must wait for another writer, not fail.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn repro_advance_waits_for_a_concurrent_writer() {
+        let (db, _dir) = crate::testing::temp_db().await;
+        let movie_id = seed_movie(&db).await;
+        let mut ids = Vec::new();
+        for n in 0..200 {
+            ids.push(
+                create(
+                    &db,
+                    NewDownload {
+                        movie_id,
+                        movie_profile_id: None,
+                        indexer_id: None,
+                        download_client_id: None,
+                        client_download_id: format!("c{n}"),
+                        release_title: "The.Matrix.1999.1080p".into(),
+                        quality_id: 7,
+                        custom_format_score: 0,
+                        size: 1,
+                        state: "queued".into(),
+                    },
+                )
+                .await
+                .unwrap()
+                .id,
+            );
+        }
+        let other = db.clone();
+        let first = ids[0];
+        let writer = tokio::spawn(async move {
+            for n in 0..400 {
+                let _ = set_content_path(&other, first, &format!("/x/{n}")).await;
+            }
+        });
+        let mut errors = Vec::new();
+        for id in ids {
+            if let Err(error) = advance(&db, id, DownloadState::Downloading, None).await {
+                errors.push(error.to_string());
+            }
+        }
+        writer.await.unwrap();
+        assert!(
+            errors.is_empty(),
+            "{} of 200 failed: {}",
+            errors.len(),
+            errors[0]
         );
     }
 
