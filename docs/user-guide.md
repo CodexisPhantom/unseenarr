@@ -192,8 +192,9 @@ the URL, the key, or the feed kind is wrong.
 
 Indexer traffic can go through one proxy. Set it under Settings, Proxy
 for indexers. The proxy applies to indexer traffic only, never to TMDB,
-download clients, or import sources. Each indexer has a use-proxy switch, on by
-default. See [08-integrations.md](08-integrations.md).
+download clients, or import sources. Each indexer has a `useProxy` API
+setting, on by default. The Indexers UI does not expose it. See
+[08-integrations.md](08-integrations.md).
 
 ## Add your first movie
 
@@ -218,8 +219,9 @@ search, once a day by default. Settings under
 [10-configuration.md](10-configuration.md).
 
 Naming templates live under Settings, Naming. The defaults match
-Radarr's. Rename movies is off by default, so existing files keep their
-names until you turn it on. See [09-filesystem.md](09-filesystem.md).
+Radarr's. Rename a movie to the file template on import is off by default,
+so existing files keep their names until you turn it on. See
+[09-filesystem.md](09-filesystem.md).
 
 If the search finds nothing, or the grab fails, work through
 [Troubleshooting](#troubleshooting).
