@@ -1,3 +1,4 @@
+use api::access::Caller;
 use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -8,10 +9,37 @@ use db::users;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
+use unseenarr_core::permission::EffectivePermissions;
 
 const HOST: &str = "unseenarr.test";
 const ORIGIN: &str = "http://unseenarr.test";
 const PASSWORD: &str = "correct horse";
+
+fn request_as(caller: &Caller, method: Method, path: &str, body: Option<Value>) -> Request<Body> {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, HOST)
+        .header(header::ORIGIN, ORIGIN)
+        .extension(caller.clone());
+    let body = match body {
+        Some(body) => {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+            Body::from(body.to_string())
+        }
+        None => Body::empty(),
+    };
+    request.body(body).unwrap()
+}
+
+async fn response_json(response: axum::response::Response) -> (StatusCode, Value) {
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
 
 struct App {
     router: Router,
@@ -383,6 +411,109 @@ async fn the_last_owner_cannot_be_disabled_deleted_or_demoted() {
         .owner(Method::PATCH, &path, Some(json!({ "disabled": true })))
         .await;
     assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn concurrent_deletes_cannot_remove_the_last_owner() {
+    let app = App::new().await;
+    let first = users::enabled_owners(&app.state.db)
+        .await
+        .unwrap()
+        .remove(0);
+    let (second, _, _) = app.member("second@example.com", &[]).await;
+    let owner_role = app.owner_role().await;
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("/api/v1/users/{second}"),
+            Some(json!({ "roleIds": [owner_role] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(users::enabled_owners(&app.state.db).await.unwrap().len(), 2);
+
+    let caller = Caller::new(
+        first.clone(),
+        EffectivePermissions::new(true, Vec::<&str>::new()),
+        None,
+        None,
+    );
+    let (first_reply, second_reply) = tokio::join!(
+        app.router.clone().oneshot(request_as(
+            &caller,
+            Method::DELETE,
+            &format!("/api/v1/users/{first}"),
+            None,
+        )),
+        app.router.clone().oneshot(request_as(
+            &caller,
+            Method::DELETE,
+            &format!("/api/v1/users/{second}"),
+            None,
+        )),
+    );
+    let (first_status, first_body) = response_json(first_reply.unwrap()).await;
+    let (second_status, second_body) = response_json(second_reply.unwrap()).await;
+    let mut statuses = [first_status, second_status];
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [StatusCode::NO_CONTENT, StatusCode::CONFLICT],
+        "{first_body} {second_body}"
+    );
+    let loser = if first_status == StatusCode::CONFLICT {
+        first_body
+    } else {
+        second_body
+    };
+    assert_eq!(loser["code"], "last_owner");
+    assert_eq!(users::enabled_owners(&app.state.db).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn concurrent_transfer_to_a_target_disabled_at_the_same_time_fails() {
+    let app = App::new().await;
+    let owner = users::enabled_owners(&app.state.db)
+        .await
+        .unwrap()
+        .remove(0);
+    let (target, _, _) = app.member("target@example.com", &[]).await;
+    let caller = Caller::new(
+        owner.clone(),
+        EffectivePermissions::new(true, Vec::<&str>::new()),
+        None,
+        None,
+    );
+    let path = format!("/api/v1/users/{target}");
+
+    // Hold the write lock with the target disabled and start both requests
+    // concurrently behind it. The disable lands before either request writes.
+    let guard = db::begin_immediate(&app.state.db).await.unwrap();
+    users::set_disabled(&guard, &target, true).await.unwrap();
+    let disable_task = tokio::spawn(app.router.clone().oneshot(request_as(
+        &caller,
+        Method::PATCH,
+        &path,
+        Some(json!({ "disabled": true })),
+    )));
+    let transfer_task = tokio::spawn(app.router.clone().oneshot(request_as(
+        &caller,
+        Method::POST,
+        "/api/v1/owner/transfer",
+        Some(json!({ "targetUserId": target, "password": PASSWORD })),
+    )));
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    guard.commit().await.unwrap();
+
+    let (disable_status, disable_body) = response_json(disable_task.await.unwrap().unwrap()).await;
+    let (transfer_status, transfer_body) =
+        response_json(transfer_task.await.unwrap().unwrap()).await;
+    assert_eq!(disable_status, StatusCode::OK, "{disable_body}");
+    assert_eq!(transfer_status, StatusCode::CONFLICT, "{transfer_body}");
+    assert_eq!(transfer_body["code"], "target_disabled");
+    assert_eq!(users::enabled_owners(&app.state.db).await.unwrap(), [owner]);
+    let target = users::find(&app.state.db, &target).await.unwrap().unwrap();
+    assert!(target.disabled);
 }
 
 #[tokio::test]

@@ -177,6 +177,10 @@ pub(crate) fn user_error(error: UserError) -> Problem {
         UserError::NoPasswordAccount => {
             Problem::validation("password", "this user has no password")
         }
+        UserError::LastOwner => Problem::conflict(
+            "last_owner",
+            "The last Owner cannot be disabled, deleted or lose the Owner role",
+        ),
         UserError::Db(error) => failed(error),
     }
 }
@@ -672,7 +676,7 @@ pub async fn create_user(
         db::users::finish_created_user(&state.db, id, &to_stored_assignments(&wanted)).await
     {
         if let Err(delete_error) = db::users::delete(&state.db, id).await {
-            tracing::error!(user = id, %delete_error, %error, "created user left behind");
+            tracing::error!(user = id, ?delete_error, %error, "created user left behind");
         }
         return Err(failed(error));
     }
@@ -850,10 +854,11 @@ pub async fn delete_user(
 ) -> Result<StatusCode, Problem> {
     let target = load(&state.db, &id).await?;
     may_modify(&caller, &target)?;
-    keep_last_owner(&state.db, &target, false).await?;
     // The actor's name is read first: the caller may be the deleted user.
     let actor = Actor::of(&state, &caller).await;
-    db::users::delete(&state.db, &id).await.map_err(failed)?;
+    db::users::delete(&state.db, &id)
+        .await
+        .map_err(user_error)?;
     state.policy.enable(&id);
     let event = Event::new("user.deleted").target("user", &id).data(json!({
         "name": target.user.name,
