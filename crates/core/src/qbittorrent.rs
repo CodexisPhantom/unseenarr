@@ -730,7 +730,7 @@ mod tests {
             .mount(&server)
             .await;
         assert_eq!(
-            client(&server, "sample").test().await.as_deref(),
+            client(&server, Default::default()).test().await.as_deref(),
             Ok("v5.2.0")
         );
     }
@@ -755,7 +755,7 @@ mod tests {
             .mount(&server)
             .await;
         assert_eq!(
-            client(&server, "sample").test().await.as_deref(),
+            client(&server, Default::default()).test().await.as_deref(),
             Ok("v5.2.0")
         );
     }
@@ -770,7 +770,7 @@ mod tests {
             .mount(&server)
             .await;
         assert_eq!(
-            client(&server, "sample").test().await.as_deref(),
+            client(&server, Default::default()).test().await.as_deref(),
             Ok("v5.2.0")
         );
     }
@@ -1252,7 +1252,7 @@ Found",
             .respond_with(ResponseTemplate::new(200).set_body_string(INFO))
             .mount(&server)
             .await;
-        let client = client(&server, "sample");
+        let client = client(&server, Default::default());
         assert_eq!(client.torrents("unseenarr").await.unwrap().len(), 2);
         assert_eq!(client.torrents("unseenarr").await.unwrap().len(), 2);
     }
