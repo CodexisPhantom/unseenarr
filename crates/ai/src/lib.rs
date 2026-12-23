@@ -8,13 +8,19 @@ use async_trait::async_trait;
 use reqwest::header::{ACCEPT, AUTHORIZATION};
 use serde_json::Value;
 use tokio::sync::mpsc::UnboundedSender;
+use tools::ToolDef;
 use unseenarr_core::http::{MAX_RESPONSE_BYTES, OutboundClient, UrlError};
 
 mod ollama;
 mod openai;
+mod tool_loop;
 
 pub use ollama::OllamaClient;
 pub use openai::OpenAiCompatibleClient;
+pub use tool_loop::{
+    LoopError, MAX_TOOL_ITERATIONS, MAX_TOOL_RESULT_CHARS, Message, ToolCall, ToolOutcome,
+    ToolReply, TurnOptions, TurnSession, quote_result, run_tool_loop,
+};
 
 /// The OpenAI-compatible provider kind, stored in `ai_providers.kind`.
 pub const OPENAI_COMPATIBLE: &str = "openai_compatible";
@@ -134,6 +140,19 @@ pub trait Provider: Send + Sync {
         }
         Ok(())
     }
+    /// Sends a tool-aware conversation and streams text deltas, returning
+    /// the assistant text and any tool calls it requested.
+    async fn chat_stream_with_tools(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDef],
+        deltas: DeltaSender,
+    ) -> Result<ToolReply, ProviderError> {
+        let _ = (messages, tools, deltas);
+        Err(ProviderError::Unavailable(
+            "the provider does not support tool calls".to_owned(),
+        ))
+    }
     /// Checks the endpoint, key and configured model.
     async fn test(&self) -> Result<ProviderTest, ProviderError>;
 }
@@ -163,6 +182,22 @@ pub(crate) fn wire_messages(messages: &[ChatMessage]) -> Vec<Value> {
             serde_json::json!({
                 "role": message.role.as_str(),
                 "content": message.content,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn wire_tools(tools: &[ToolDef]) -> Vec<Value> {
+    tools
+        .iter()
+        .map(|tool| {
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.input_schema,
+                }
             })
         })
         .collect()

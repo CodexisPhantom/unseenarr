@@ -1,17 +1,20 @@
 //! The OpenAI-compatible provider client: `GET /models` for the test button
-//! and `POST /chat/completions` for chat.
+//! and `POST /chat/completions` for chat and tool calls.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use async_trait::async_trait;
 use reqwest::header::CONTENT_TYPE;
 use serde::Deserialize;
+use serde_json::{Value, json};
+use tools::ToolDef;
 use unseenarr_core::http::OutboundClient;
 
 use crate::{
-    ChatMessage, DeltaSender, Provider, ProviderError, ProviderTest, answer, invalid_answer,
-    missing_reply, next_chunk, provider_error, read_answer, request, stream_request,
-    stream_truncated, take_lines, wire_messages,
+    ChatMessage, DeltaSender, Message, Provider, ProviderError, ProviderTest, ToolCall, ToolReply,
+    answer, invalid_answer, missing_reply, next_chunk, provider_error, read_answer, request,
+    stream_request, stream_truncated, take_lines, wire_messages, wire_tools,
 };
 
 pub struct OpenAiCompatibleClient {
@@ -58,6 +61,183 @@ struct AssistantMessage {
     content: Option<String>,
 }
 
+#[derive(Default)]
+struct PartialCall {
+    id: String,
+    name: String,
+    arguments: String,
+    object_arguments: Option<Value>,
+}
+
+#[derive(Default)]
+struct ToolCallAccumulator {
+    order: Vec<usize>,
+    calls: BTreeMap<usize, PartialCall>,
+}
+
+impl ToolCallAccumulator {
+    fn add(&mut self, index: Option<usize>, value: &Value) {
+        self.add_at(index, value, false);
+    }
+
+    fn add_complete(&mut self, value: &Value) {
+        self.add_at(None, value, true);
+    }
+
+    fn add_at(&mut self, index: Option<usize>, value: &Value, standalone: bool) {
+        let id = value
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty());
+        let name = value
+            .pointer("/function/name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty());
+        let slot = match index {
+            _ if standalone => self.next_index(),
+            Some(index) => {
+                if self
+                    .calls
+                    .get(&index)
+                    .is_some_and(|entry| conflicts(entry, id, name))
+                {
+                    self.next_index()
+                } else {
+                    index
+                }
+            }
+            None => self.implicit_index(id, name),
+        };
+        if !self.calls.contains_key(&slot) {
+            self.order.push(slot);
+            self.calls.insert(slot, PartialCall::default());
+        }
+        let Some(entry) = self.calls.get_mut(&slot) else {
+            return;
+        };
+        if entry.id.is_empty()
+            && let Some(id) = id
+        {
+            entry.id = id.to_owned();
+        }
+        if entry.name.is_empty()
+            && let Some(name) = name
+        {
+            entry.name = name.to_owned();
+        }
+        let Some(function) = value.get("function") else {
+            return;
+        };
+        if let Some(arguments) = function.get("arguments") {
+            match arguments {
+                Value::String(fragment) => entry.arguments.push_str(fragment),
+                Value::Null => {}
+                other => entry.object_arguments = Some(other.clone()),
+            }
+        }
+    }
+
+    fn next_index(&self) -> usize {
+        self.calls.keys().next_back().map_or(0, |index| index + 1)
+    }
+
+    fn implicit_index(&self, id: Option<&str>, name: Option<&str>) -> usize {
+        if let Some(id) = id {
+            if let Some((&index, _)) = self.calls.iter().find(|(_, entry)| entry.id == id) {
+                return index;
+            }
+            if let Some(name) = name
+                && let Some((&index, entry)) = self
+                    .calls
+                    .iter()
+                    .rev()
+                    .find(|(_, entry)| entry.id.is_empty() && entry.name == name)
+                && !entry.arguments_complete()
+            {
+                return index;
+            }
+            return self.next_index();
+        }
+        if let Some(name) = name {
+            if let Some((&index, entry)) = self
+                .calls
+                .iter()
+                .rev()
+                .find(|(_, entry)| entry.name == name)
+                && !entry.arguments_complete()
+            {
+                return index;
+            }
+            return self.next_index();
+        }
+        self.order
+            .last()
+            .copied()
+            .unwrap_or_else(|| self.next_index())
+    }
+
+    fn finish(&self) -> Vec<ToolCall> {
+        self.order
+            .iter()
+            .filter_map(|index| {
+                let part = self.calls.get(index)?;
+                let arguments = match &part.object_arguments {
+                    Some(value) => value.clone(),
+                    None => {
+                        let trimmed = part.arguments.trim();
+                        if trimmed.is_empty() {
+                            json!({})
+                        } else {
+                            serde_json::from_str(trimmed)
+                                .unwrap_or_else(|_| Value::String(part.arguments.clone()))
+                        }
+                    }
+                };
+                Some(ToolCall {
+                    id: if part.id.is_empty() {
+                        format!("call_{index}")
+                    } else {
+                        part.id.clone()
+                    },
+                    name: part.name.clone(),
+                    arguments,
+                })
+            })
+            .collect()
+    }
+}
+
+fn conflicts(entry: &PartialCall, id: Option<&str>, name: Option<&str>) -> bool {
+    let id_conflict = id.is_some_and(|id| !entry.id.is_empty() && entry.id != id);
+    let name_conflict = name.is_some_and(|name| !entry.name.is_empty() && entry.name != name);
+    id_conflict || name_conflict
+}
+
+impl PartialCall {
+    fn arguments_complete(&self) -> bool {
+        if self.object_arguments.is_some() {
+            return true;
+        }
+        let trimmed = self.arguments.trim();
+        !trimmed.is_empty() && serde_json::from_str::<Value>(trimmed).is_ok()
+    }
+}
+
+#[derive(Default)]
+struct StreamState {
+    content: String,
+    saw_content: bool,
+    saw_data: bool,
+    saw_finish: bool,
+    calls: ToolCallAccumulator,
+}
+
+struct StreamedReply {
+    content: String,
+    tool_calls: Vec<ToolCall>,
+    saw_content: bool,
+}
+
 impl OpenAiCompatibleClient {
     /// `base_url` is the OpenAI-compatible API root, for example
     /// `https://api.openai.com/v1`.
@@ -69,14 +249,83 @@ impl OpenAiCompatibleClient {
             model: model.to_owned(),
         }
     }
+
+    async fn stream(
+        &self,
+        body: Value,
+        deltas: DeltaSender,
+    ) -> Result<StreamedReply, ProviderError> {
+        let request = stream_request(
+            &self.http,
+            &self.base_url,
+            self.api_key.as_deref(),
+            reqwest::Method::POST,
+            "/chat/completions",
+        )?
+        .header(CONTENT_TYPE, "application/json")
+        .body(body.to_string());
+        let mut response = answer(request).await?;
+        let mut buffer = Vec::new();
+        let mut raw = Vec::new();
+        let mut total = 0usize;
+        let mut state = StreamState::default();
+        let mut finished = false;
+        while !finished {
+            let Some(chunk) = next_chunk(&mut response).await? else {
+                break;
+            };
+            total += chunk.len();
+            if total > unseenarr_core::http::MAX_RESPONSE_BYTES {
+                return Err(ProviderError::Unavailable(
+                    "the answer was too large".to_owned(),
+                ));
+            }
+            buffer.extend_from_slice(&chunk);
+            if !state.saw_data {
+                raw.extend_from_slice(&chunk);
+            }
+            for line in take_lines(&mut buffer) {
+                if openai_line(&line, &deltas, &mut state)? {
+                    finished = true;
+                    break;
+                }
+            }
+            if state.saw_data && !raw.is_empty() {
+                raw.clear();
+            }
+        }
+        if !finished && !buffer.is_empty() {
+            let tail = String::from_utf8_lossy(&buffer).into_owned();
+            let tail = tail.trim();
+            if !tail.is_empty() && openai_line(tail, &deltas, &mut state)? {
+                finished = true;
+            }
+        }
+        if !state.saw_data {
+            if raw.iter().all(u8::is_ascii_whitespace) {
+                return Err(missing_reply());
+            }
+            let value: Value = serde_json::from_slice(&raw).map_err(|_| invalid_answer())?;
+            openai_value(&value, &deltas, &mut state)?;
+        } else if !finished && !state.saw_finish {
+            return Err(stream_truncated());
+        }
+        let calls = state.calls.finish();
+        if !state.saw_content && calls.is_empty() {
+            return Err(missing_reply());
+        }
+        Ok(StreamedReply {
+            content: state.content,
+            tool_calls: calls,
+            saw_content: state.saw_content,
+        })
+    }
 }
 
 fn openai_line(
     line: &str,
     deltas: &DeltaSender,
-    saw_data: &mut bool,
-    saw_content: &mut bool,
-    saw_finish: &mut bool,
+    state: &mut StreamState,
 ) -> Result<bool, ProviderError> {
     let Some(data) = line.trim_start().strip_prefix("data:") else {
         return Ok(false);
@@ -85,17 +334,26 @@ fn openai_line(
     if data.is_empty() {
         return Ok(false);
     }
-    *saw_data = true;
+    state.saw_data = true;
     if data == "[DONE]" {
         return Ok(true);
     }
     let value: serde_json::Value = serde_json::from_str(data).map_err(|_| invalid_answer())?;
+    openai_value(&value, deltas, state)?;
+    Ok(false)
+}
+
+fn openai_value(
+    value: &Value,
+    deltas: &DeltaSender,
+    state: &mut StreamState,
+) -> Result<(), ProviderError> {
     if value.get("error").is_some_and(|error| !error.is_null()) {
         return Err(provider_error());
     }
     for choice in value
         .get("choices")
-        .and_then(serde_json::Value::as_array)
+        .and_then(Value::as_array)
         .into_iter()
         .flatten()
     {
@@ -103,30 +361,85 @@ fn openai_line(
             .get("finish_reason")
             .is_some_and(|reason| !reason.is_null())
         {
-            *saw_finish = true;
+            state.saw_finish = true;
         }
-        let content = choice
-            .pointer("/delta/content")
-            .and_then(serde_json::Value::as_str)
-            .or_else(|| {
-                choice
-                    .pointer("/message/content")
-                    .and_then(serde_json::Value::as_str)
-            });
-        if let Some(content) = content {
-            *saw_content = true;
+        let (source, complete) = if let Some(delta) = choice.get("delta") {
+            (delta, false)
+        } else if let Some(message) = choice.get("message") {
+            (message, true)
+        } else {
+            continue;
+        };
+        if let Some(content) = source.get("content").and_then(Value::as_str) {
+            state.saw_content = true;
             if !content.is_empty() {
+                state.content.push_str(content);
                 let _ = deltas.send(content.to_owned());
             }
         }
+        if let Some(calls) = source.get("tool_calls").and_then(Value::as_array) {
+            for call in calls {
+                if complete {
+                    state.calls.add_complete(call);
+                } else {
+                    let index = call
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .and_then(|value| usize::try_from(value).ok());
+                    state.calls.add(index, call);
+                }
+            }
+        }
     }
-    Ok(false)
+    Ok(())
+}
+
+fn wire_tool_messages(messages: &[Message]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|message| match message {
+            Message::System(content) => json!({ "role": "system", "content": content }),
+            Message::User(content) => json!({ "role": "user", "content": content }),
+            Message::Assistant {
+                content,
+                tool_calls,
+            } => {
+                if tool_calls.is_empty() {
+                    json!({ "role": "assistant", "content": content })
+                } else {
+                    json!({
+                        "role": "assistant",
+                        "content": content,
+                        "tool_calls": tool_calls
+                            .iter()
+                            .map(|call| json!({
+                                "id": call.id,
+                                "type": "function",
+                                "function": {
+                                    "name": call.name,
+                                    "arguments": serde_json::to_string(&call.arguments)
+                                        .unwrap_or_else(|_| "{}".to_owned()),
+                                }
+                            }))
+                            .collect::<Vec<_>>(),
+                    })
+                }
+            }
+            Message::Tool {
+                call_id, content, ..
+            } => json!({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": content,
+            }),
+        })
+        .collect()
 }
 
 #[async_trait]
 impl Provider for OpenAiCompatibleClient {
     async fn chat(&self, messages: &[ChatMessage]) -> Result<String, ProviderError> {
-        let body = serde_json::json!({
+        let body = json!({
             "model": self.model,
             "messages": wire_messages(messages),
             "stream": false,
@@ -158,96 +471,37 @@ impl Provider for OpenAiCompatibleClient {
         messages: &[ChatMessage],
         deltas: DeltaSender,
     ) -> Result<(), ProviderError> {
-        let body = serde_json::json!({
+        let body = json!({
             "model": self.model,
             "messages": wire_messages(messages),
             "stream": true,
         });
-        let request = stream_request(
-            &self.http,
-            &self.base_url,
-            self.api_key.as_deref(),
-            reqwest::Method::POST,
-            "/chat/completions",
-        )?
-        .header(CONTENT_TYPE, "application/json")
-        .body(body.to_string());
-        let mut response = answer(request).await?;
-        let mut buffer = Vec::new();
-        let mut raw = Vec::new();
-        let mut total = 0usize;
-        let mut saw_data = false;
-        let mut saw_content = false;
-        let mut saw_finish = false;
-        let mut finished = false;
-        while !finished {
-            let Some(chunk) = next_chunk(&mut response).await? else {
-                break;
-            };
-            total += chunk.len();
-            if total > unseenarr_core::http::MAX_RESPONSE_BYTES {
-                return Err(ProviderError::Unavailable(
-                    "the answer was too large".to_owned(),
-                ));
-            }
-            buffer.extend_from_slice(&chunk);
-            if !saw_data {
-                raw.extend_from_slice(&chunk);
-            }
-            for line in take_lines(&mut buffer) {
-                if openai_line(
-                    &line,
-                    &deltas,
-                    &mut saw_data,
-                    &mut saw_content,
-                    &mut saw_finish,
-                )? {
-                    finished = true;
-                    break;
-                }
-            }
-            if saw_data && !raw.is_empty() {
-                raw.clear();
-            }
-        }
-        if !finished && !buffer.is_empty() {
-            let tail = String::from_utf8_lossy(&buffer).into_owned();
-            let tail = tail.trim();
-            if !tail.is_empty()
-                && openai_line(
-                    tail,
-                    &deltas,
-                    &mut saw_data,
-                    &mut saw_content,
-                    &mut saw_finish,
-                )?
-            {
-                finished = true;
-            }
-        }
-        if !saw_data {
-            if raw.iter().all(u8::is_ascii_whitespace) {
-                return Err(missing_reply());
-            }
-            let answer: ChatAnswer = serde_json::from_slice(&raw).map_err(|_| invalid_answer())?;
-            if answer.error.is_some() {
-                return Err(provider_error());
-            }
-            let content = answer
-                .choices
-                .into_iter()
-                .find_map(|choice| choice.message.and_then(|message| message.content))
-                .ok_or_else(missing_reply)?;
-            let _ = deltas.send(content);
-            return Ok(());
-        }
-        if !finished && !saw_finish {
-            return Err(stream_truncated());
-        }
-        if !saw_content {
+        let reply = self.stream(body, deltas).await?;
+        if !reply.saw_content {
             return Err(missing_reply());
         }
         Ok(())
+    }
+
+    async fn chat_stream_with_tools(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDef],
+        deltas: DeltaSender,
+    ) -> Result<ToolReply, ProviderError> {
+        let mut body = json!({
+            "model": self.model,
+            "messages": wire_tool_messages(messages),
+            "stream": true,
+        });
+        if !tools.is_empty() {
+            body["tools"] = json!(wire_tools(tools));
+        }
+        let reply = self.stream(body, deltas).await?;
+        Ok(ToolReply {
+            content: reply.content,
+            tool_calls: reply.tool_calls,
+        })
     }
 
     async fn test(&self) -> Result<ProviderTest, ProviderError> {
@@ -621,6 +875,400 @@ mod tests {
         assert_eq!(
             client.test().await,
             Err(ProviderError::Url(unseenarr_core::http::UrlError::Address))
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_with_tools_sends_schemas_and_collects_streamed_tool_calls() {
+        let server = MockServer::start().await;
+        let chunks = [
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "content": "Checking ",
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_abc",
+                                "type": "function",
+                                "function": { "name": "get_movie", "arguments": "{\"id\":" }
+                            }]
+                        }
+                    }]
+                })
+            ),
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "function": { "arguments": "7}" }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                })
+            ),
+            "data: [DONE]\n\n".to_owned(),
+        ]
+        .concat();
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(chunks))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tool = tools::catalog().get("get_movie").unwrap().clone();
+        let messages = vec![Message::User("which movie is 7?".to_owned())];
+        let (sender, mut deltas) = tokio::sync::mpsc::unbounded_channel();
+        let reply = client(&server, Some("secret-key"), "gpt-test")
+            .chat_stream_with_tools(&messages, &[tool], sender)
+            .await
+            .unwrap();
+        assert_eq!(reply.content, "Checking ");
+        assert_eq!(
+            reply.tool_calls,
+            vec![ToolCall {
+                id: "call_abc".into(),
+                name: "get_movie".into(),
+                arguments: json!({ "id": 7 }),
+            }]
+        );
+        assert_eq!(deltas.try_recv().ok().as_deref(), Some("Checking "));
+
+        let requests = server.received_requests().await.unwrap();
+        let body = requests[0].body_json::<serde_json::Value>().unwrap();
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["tools"][0]["type"], "function");
+        assert_eq!(body["tools"][0]["function"]["name"], "get_movie");
+        assert!(body["tools"][0]["function"]["parameters"]["properties"]["id"].is_object());
+        assert_eq!(
+            body["messages"],
+            json!([{ "role": "user", "content": "which movie is 7?" }])
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_with_tools_sends_tool_history_and_accepts_a_json_tool_reply() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "call_9",
+                            "type": "function",
+                            "function": { "name": "list_movies", "arguments": "{}" }
+                        }]
+                    }
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tool = tools::catalog().get("list_movies").unwrap().clone();
+        let messages = vec![
+            Message::User("movies?".to_owned()),
+            Message::Assistant {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "call_1".into(),
+                    name: "get_movie".into(),
+                    arguments: json!({ "id": 7 }),
+                }],
+            },
+            Message::Tool {
+                call_id: "call_1".into(),
+                name: "get_movie".into(),
+                content: "quoted result".into(),
+            },
+        ];
+        let (sender, _deltas) = tokio::sync::mpsc::unbounded_channel();
+        let reply = client(&server, None, "gpt-test")
+            .chat_stream_with_tools(&messages, &[tool], sender)
+            .await
+            .unwrap();
+        assert_eq!(reply.tool_calls.len(), 1);
+        assert_eq!(reply.tool_calls[0].id, "call_9");
+        assert_eq!(reply.tool_calls[0].name, "list_movies");
+
+        let requests = server.received_requests().await.unwrap();
+        let body = requests[0].body_json::<serde_json::Value>().unwrap();
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+        let wire = &body["messages"];
+        assert_eq!(wire[1]["role"], "assistant");
+        assert_eq!(wire[1]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(wire[1]["tool_calls"][0]["function"]["name"], "get_movie");
+        let arguments = wire[1]["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(arguments).unwrap(),
+            json!({ "id": 7 })
+        );
+        assert_eq!(wire[2]["role"], "tool");
+        assert_eq!(wire[2]["tool_call_id"], "call_1");
+        assert_eq!(wire[2]["content"], "quoted result");
+    }
+
+    #[tokio::test]
+    async fn chat_stream_with_tools_keeps_calls_without_an_index_apart() {
+        let server = MockServer::start().await;
+        let chunks = [
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "id": "call_a",
+                                "type": "function",
+                                "function": { "name": "get_movie", "arguments": "{\"id\":" }
+                            }]
+                        }
+                    }]
+                })
+            ),
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "function": { "arguments": "7}" }
+                            }]
+                        }
+                    }]
+                })
+            ),
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "id": "call_b",
+                                "type": "function",
+                                "function": { "name": "list_movies", "arguments": "{}" }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                })
+            ),
+            "data: [DONE]\n\n".to_owned(),
+        ]
+        .concat();
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(chunks))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tool = tools::catalog().get("get_movie").unwrap().clone();
+        let messages = vec![Message::User("movies?".to_owned())];
+        let (sender, _deltas) = tokio::sync::mpsc::unbounded_channel();
+        let reply = client(&server, None, "gpt-test")
+            .chat_stream_with_tools(&messages, &[tool], sender)
+            .await
+            .unwrap();
+        assert_eq!(
+            reply.tool_calls,
+            vec![
+                ToolCall {
+                    id: "call_a".into(),
+                    name: "get_movie".into(),
+                    arguments: json!({ "id": 7 }),
+                },
+                ToolCall {
+                    id: "call_b".into(),
+                    name: "list_movies".into(),
+                    arguments: json!({}),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_with_tools_keeps_complete_message_calls_without_an_index_apart() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [
+                            {
+                                "type": "function",
+                                "function": { "name": "get_movie", "arguments": "{\"id\":7}" }
+                            },
+                            {
+                                "type": "function",
+                                "function": { "name": "get_movie", "arguments": "{\"id\":7}" }
+                            }
+                        ]
+                    }
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tool = tools::catalog().get("get_movie").unwrap().clone();
+        let messages = vec![Message::User("movies?".to_owned())];
+        let (sender, _deltas) = tokio::sync::mpsc::unbounded_channel();
+        let reply = client(&server, None, "gpt-test")
+            .chat_stream_with_tools(&messages, &[tool], sender)
+            .await
+            .unwrap();
+        assert_eq!(
+            reply.tool_calls,
+            vec![
+                ToolCall {
+                    id: "call_0".into(),
+                    name: "get_movie".into(),
+                    arguments: json!({ "id": 7 }),
+                },
+                ToolCall {
+                    id: "call_1".into(),
+                    name: "get_movie".into(),
+                    arguments: json!({ "id": 7 }),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_with_tools_keeps_complete_unindexed_sse_calls_apart() {
+        let server = MockServer::start().await;
+        let chunks = [
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "type": "function",
+                                "function": { "name": "get_movie", "arguments": "{\"id\":7}" }
+                            }]
+                        }
+                    }]
+                })
+            ),
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "type": "function",
+                                "function": { "name": "get_movie", "arguments": "{\"id\":7}" }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                })
+            ),
+            "data: [DONE]\n\n".to_owned(),
+        ]
+        .concat();
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(chunks))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tool = tools::catalog().get("get_movie").unwrap().clone();
+        let messages = vec![Message::User("movies?".to_owned())];
+        let (sender, _deltas) = tokio::sync::mpsc::unbounded_channel();
+        let reply = client(&server, None, "gpt-test")
+            .chat_stream_with_tools(&messages, &[tool], sender)
+            .await
+            .unwrap();
+        assert_eq!(
+            reply.tool_calls,
+            vec![
+                ToolCall {
+                    id: "call_0".into(),
+                    name: "get_movie".into(),
+                    arguments: json!({ "id": 7 }),
+                },
+                ToolCall {
+                    id: "call_1".into(),
+                    name: "get_movie".into(),
+                    arguments: json!({ "id": 7 }),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_with_tools_joins_unindexed_argument_fragments() {
+        let server = MockServer::start().await;
+        let chunks = [
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "type": "function",
+                                "function": { "name": "get_movie", "arguments": "{\"id\":" }
+                            }]
+                        }
+                    }]
+                })
+            ),
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "type": "function",
+                                "function": { "name": "get_movie", "arguments": "7}" }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                })
+            ),
+            "data: [DONE]\n\n".to_owned(),
+        ]
+        .concat();
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(chunks))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tool = tools::catalog().get("get_movie").unwrap().clone();
+        let messages = vec![Message::User("movies?".to_owned())];
+        let (sender, _deltas) = tokio::sync::mpsc::unbounded_channel();
+        let reply = client(&server, None, "gpt-test")
+            .chat_stream_with_tools(&messages, &[tool], sender)
+            .await
+            .unwrap();
+        assert_eq!(
+            reply.tool_calls,
+            vec![ToolCall {
+                id: "call_0".into(),
+                name: "get_movie".into(),
+                arguments: json!({ "id": 7 }),
+            }]
         );
     }
 }

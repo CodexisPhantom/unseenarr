@@ -49,7 +49,7 @@ are configured with URL base `/radarr` or `/sonarr`.
 |---|---|---|
 | `core` | Domain logic, permission catalog, parsing, scoring, custom formats, traits for storage, metadata providers and external services | nothing in the workspace |
 | `tools` | Tool catalog, input schemas, required permission, risk class and executor trait for the AI agent and MCP | `core` |
-| `ai` | AI provider trait and streaming clients (OpenAI-compatible and Ollama); later the tool loop and rule filters | `core`, `tools` |
+| `ai` | AI provider trait, streaming clients (OpenAI-compatible and Ollama) and the tool loop | `core`, `tools` |
 | `db` | SeaORM entities, generated auth schema, queries, migrations | `core` |
 | `arr-compat` | Radarr/Sonarr v3 DTOs, mapping to and from core types, import client | `core` |
 | `api` | Axum routes, SSE, OpenAPI, auth wiring, permission extractor, static files, `main`, tool executor | `core`, `db`, `arr-compat`, `tools`, `ai` |

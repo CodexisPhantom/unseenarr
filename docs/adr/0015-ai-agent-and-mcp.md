@@ -2,7 +2,7 @@
 
 Status: accepted (2026-12-20). Design issue #518. Implementation: #519 to #529
 (listed under Consequences). Built so far: #519 (tool catalog), #520 (MCP
-endpoint), #521 (providers), #522 (chat) and #525 (events).
+endpoint), #521 (providers), #522 (chat), #523 (tool loop) and #525 (events).
 
 ## Context
 
