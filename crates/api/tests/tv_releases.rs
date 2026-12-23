@@ -115,7 +115,7 @@ async fn enable_episode_renaming(state: &AppState) {
         .unwrap();
 }
 
-async fn attach_show_profile(state: &AppState, show_id: i32) -> i32 {
+async fn attach_import_show_profile(state: &AppState, show_id: i32) -> i32 {
     let existing = db::shows::profiles_of(&state.db, show_id).await.unwrap();
     if let Some(link) = existing.first() {
         return link.id;
@@ -985,7 +985,7 @@ async fn a_season_pack_fixture_imports_every_episode_with_the_sonarr_names() {
     let library = tempfile::tempdir().unwrap();
     let downloads_dir = tempfile::tempdir().unwrap();
     let (show_id, episode_ids) = seed_show(&state, &library.path().to_string_lossy()).await;
-    let profile_id = attach_show_profile(&state, show_id).await;
+    let profile_id = attach_import_show_profile(&state, show_id).await;
     let pack = downloads_dir.path();
     for number in 1..=3 {
         std::fs::write(
@@ -1127,7 +1127,7 @@ async fn sab_pack_download(
     with_skipped: bool,
 ) -> (i32, Vec<i32>, i32) {
     let (show_id, episode_ids) = seed_show(state, &library.path().to_string_lossy()).await;
-    let profile_id = attach_show_profile(state, show_id).await;
+    let profile_id = attach_import_show_profile(state, show_id).await;
     let client_id = db::download_clients::create(
         &state.db,
         db::download_clients::Values {
@@ -1586,7 +1586,7 @@ async fn a_colliding_episode_target_is_removed_from_the_plan_and_not_claimed() {
     let library = tempfile::tempdir().unwrap();
     let downloads_dir = tempfile::tempdir().unwrap();
     let (show_id, episode_ids) = seed_show(&state, &library.path().to_string_lossy()).await;
-    let profile_id = attach_show_profile(&state, show_id).await;
+    let profile_id = attach_import_show_profile(&state, show_id).await;
     let show_dir = library.path().join("Example Show");
     let old_relative = "Season 1/Example Show - S01E01 - Episode 1 WEBDL-720p.mkv";
     let old_path = show_dir.join(old_relative);
@@ -1688,7 +1688,7 @@ async fn a_recovered_episode_row_finishes_replacing_the_old_file() {
     let library = tempfile::tempdir().unwrap();
     let downloads_dir = tempfile::tempdir().unwrap();
     let (show_id, episode_ids) = seed_show(&state, &library.path().to_string_lossy()).await;
-    let profile_id = attach_show_profile(&state, show_id).await;
+    let profile_id = attach_import_show_profile(&state, show_id).await;
     let show_dir = library.path().join("Example Show");
     let old_relative = "Season 1/Example Show - S01E01 - Episode 1 WEBDL-720p.mkv";
     let old_path = show_dir.join(old_relative);
@@ -1860,7 +1860,7 @@ async fn an_existing_unmanaged_episode_target_is_not_claimed() {
     let library = tempfile::tempdir().unwrap();
     let downloads_dir = tempfile::tempdir().unwrap();
     let (show_id, episode_ids) = seed_show(&state, &library.path().to_string_lossy()).await;
-    let profile_id = attach_show_profile(&state, show_id).await;
+    let profile_id = attach_import_show_profile(&state, show_id).await;
     let show_dir = library.path().join("Example Show");
     let relative = "Season 1/Example Show - S01E01 - Episode 1 WEBDL-1080p.mkv";
     let target = show_dir.join(relative);
@@ -2157,7 +2157,7 @@ async fn an_episode_upgrade_never_removes_a_file_outside_the_show_folder() {
     .await
     .unwrap();
     let title = "Example.Show.S01E01.1080p.WEBDL.x264-GRP";
-    let profile_id = attach_show_profile(&state, show_id).await;
+    let profile_id = attach_import_show_profile(&state, show_id).await;
     let source = outside.path().join(format!("{title}.mkv"));
     std::fs::write(&source, "new").unwrap();
     let download = db::downloads::create_for_show(
