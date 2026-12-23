@@ -1452,6 +1452,14 @@ async fn a_sabnzbd_pack_repairs_a_moved_file_without_a_row() {
     std::fs::create_dir_all(&season_dir).unwrap();
     let source = pack.join("Example.Show.S01E02.1080p.WEBDL.x264-GRP.mkv");
     let target = season_dir.join("Example Show - S01E02 - Episode 2 WEBDL-1080p.mkv");
+    let plan = serde_json::json!({ "files": [{
+        "source": source.to_string_lossy(),
+        "relative_path": "Season 1/Example Show - S01E02 - Episode 2 WEBDL-1080p.mkv",
+        "episode_ids": [episode_ids[1]],
+    }] });
+    db::downloads::set_import_plan(&state.db, download_id, Some(plan))
+        .await
+        .unwrap();
     std::fs::rename(&source, &target).unwrap();
 
     let summary = api::importer::run_pending(&state).await;

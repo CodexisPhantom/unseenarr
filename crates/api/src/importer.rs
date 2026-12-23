@@ -1229,95 +1229,6 @@ pub(crate) async fn import_with(
                     && movie_dir.join(&file.relative_path).exists()
             });
             let Some(candidate) = candidate.cloned() else {
-                // The row may be missing too when the attempt stopped right
-                // after the move. A file at the exact target name is this
-                // download's moved file.
-                if let Some(expected) = expected.as_deref() {
-                    let target = movie_dir.join(expected);
-                    let recorded = known
-                        .iter()
-                        .any(|file| same_name(&file.relative_path, expected));
-                    if target.exists() && !recorded {
-                        let size = std::fs::metadata(&target)
-                            .map(|meta| meta.len())
-                            .unwrap_or(0);
-                        let outcome = repair_movie_target(
-                            context,
-                            &download,
-                            MovieRepair {
-                                movie: &movie,
-                                profile_id,
-                                root_path: &root.path,
-                                movie_dir: &movie_dir,
-                                relative: expected,
-                                size,
-                                source_name: content_name.as_deref(),
-                            },
-                        )
-                        .await?;
-                        clear_import_plan(context.db, download.id).await;
-                        return Ok(outcome);
-                    }
-                }
-                // A folder source no longer names the moved file. A single
-                // unrecorded video whose name matches this download's target
-                // naming is the file the stopped attempt placed.
-                let mut unrecorded = Vec::new();
-                if let Ok(entries) = std::fs::read_dir(&movie_dir) {
-                    for entry in entries.flatten() {
-                        let Ok(file_type) = entry.file_type() else {
-                            continue;
-                        };
-                        if !file_type.is_file() {
-                            continue;
-                        }
-                        let name = entry.file_name().to_string_lossy().to_string();
-                        if !is_movie_video(&name) || is_sample(&name) {
-                            continue;
-                        }
-                        if known
-                            .iter()
-                            .any(|file| same_name(&file.relative_path, &name))
-                        {
-                            continue;
-                        }
-                        let computed = target_name_with(
-                            &context.naming,
-                            &movie.model,
-                            &download,
-                            &entry.path(),
-                            &target_facts,
-                        );
-                        if same_name(&computed, &name) {
-                            unrecorded.push(entry.path());
-                        }
-                    }
-                }
-                if let [target] = unrecorded.as_slice() {
-                    let relative = target
-                        .file_name()
-                        .map(|name| name.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    let size = std::fs::metadata(target)
-                        .map(|meta| meta.len())
-                        .unwrap_or(0);
-                    let outcome = repair_movie_target(
-                        context,
-                        &download,
-                        MovieRepair {
-                            movie: &movie,
-                            profile_id,
-                            root_path: &root.path,
-                            movie_dir: &movie_dir,
-                            relative: &relative,
-                            size,
-                            source_name: Some(&relative),
-                        },
-                    )
-                    .await?;
-                    clear_import_plan(context.db, download.id).await;
-                    return Ok(outcome);
-                }
                 return Err(error);
             };
             let target = movie_dir.join(&candidate.relative_path);
@@ -1455,7 +1366,7 @@ pub(crate) async fn import_with(
     let move_source = client
         .as_ref()
         .is_some_and(|client| client.model.kind == "sabnzbd");
-    let (size, placement, target) = tokio::task::spawn_blocking(move || {
+    let placed = tokio::task::spawn_blocking(move || {
         let mut target = target_for_placement;
         let mut placement = None;
         if let Some(found) = existing_target(&movie_dir_for_placement, &name_for_placement)? {
@@ -1507,7 +1418,18 @@ pub(crate) async fn import_with(
         ))
     })
     .await
-    .map_err(join_failed)??;
+    .map_err(join_failed)?;
+    let (size, placement, target) = match placed {
+        Ok(placed) => placed,
+        Err(error) => {
+            // The source is still there, so nothing was moved. A plan left
+            // behind could later claim a file that was already at the target.
+            if source.exists() {
+                clear_import_plan(context.db, download.id).await;
+            }
+            return Err(error);
+        }
+    };
     let sidecar_source = source.clone();
     let sidecar_target = target.clone();
     let extensions = context.extra_file_extensions.clone();
@@ -2373,141 +2295,6 @@ pub(crate) async fn import_tv_with(
 
     if let Some(error) = first_error {
         return Err(error);
-    }
-    // A move import can leave a file at its target path with no row when the
-    // attempt stopped between the move and the row and no plan was stored
-    // (older rows or a hand-simulated crash). Record any unrecorded video at
-    // a target path of this download instead of reporting the pack imported.
-    if move_source {
-        let scan_dir = show_dir.clone();
-        let library_videos = tokio::task::spawn_blocking(move || find_source_videos(&scan_dir))
-            .await
-            .map_err(join_failed)?;
-        let library_videos = match library_videos {
-            Ok(videos) => videos,
-            Err(ImportError::NotFound(_) | ImportError::NoVideo(_)) => Vec::new(),
-            Err(error) => return Err(error),
-        };
-        for candidate in library_videos {
-            if let Some(error) = first_error.take() {
-                return Err(error);
-            }
-            let relative = match candidate.strip_prefix(&show_dir) {
-                Ok(path) => path.to_string_lossy().replace('\\', "/"),
-                Err(_) => continue,
-            };
-            if relative.is_empty() {
-                continue;
-            }
-            let known = db::shows::files_of(context.db, show_id)
-                .await
-                .map_err(failed)?;
-            if known
-                .iter()
-                .any(|file| same_name(&file.relative_path, &relative))
-            {
-                continue;
-            }
-            let source_name = candidate
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let parsed = unseenarr_core::tv_release::parse(&source_name);
-            let mut ids = unseenarr_core::scoring::matched_episode_ids(&parsed, &tv_episodes);
-            if ids.is_empty()
-                && !parsed.episodes.is_empty()
-                && let Some(parent) = candidate.parent()
-                && let Some(season) = folder_season(
-                    &parent
-                        .file_name()
-                        .map_or_else(String::new, |name| name.to_string_lossy().to_string()),
-                )
-            {
-                ids = all_episodes
-                    .iter()
-                    .filter(|episode| {
-                        episode.season_number == season
-                            && parsed.episodes.contains(&(episode.episode_number as u16))
-                    })
-                    .map(|episode| episode.id)
-                    .collect();
-            }
-            if ids.is_empty() || !ids.iter().all(|id| target_ids.contains(id)) {
-                continue;
-            }
-            let mut needed = false;
-            for episode_id in &ids {
-                let covering = db::shows::files_of_episode(context.db, *episode_id)
-                    .await
-                    .map_err(failed)?;
-                if !covering.iter().any(|file| {
-                    file.show_profile_id == download.show_profile_id
-                        && file.scene_name.as_deref() == Some(download.release_title.as_str())
-                }) {
-                    needed = true;
-                    break;
-                }
-            }
-            if !needed {
-                continue;
-            }
-            let size = std::fs::metadata(&candidate)
-                .map(|meta| meta.len())
-                .unwrap_or(0);
-            let file = match db::shows::create_episode_file(
-                context.db,
-                &db::shows::NewEpisodeFile {
-                    show_id,
-                    show_profile_id: download.show_profile_id,
-                    relative_path: relative.clone(),
-                    size: i64::try_from(size).unwrap_or(i64::MAX),
-                    quality_id: download.quality_id,
-                    release_group: parsed.release_group.clone(),
-                    scene_name: Some(download.release_title.clone()),
-                    episode_ids: ids.clone(),
-                },
-            )
-            .await
-            {
-                Ok(file) => file,
-                Err(error) => {
-                    first_error = Some(failed(error));
-                    break;
-                }
-            };
-            let deleted_files = replace_covered_episodes(context, &show_dir, &file, &ids).await?;
-            let history = serde_json::json!({
-                "downloadId": download.id,
-                "clientDownloadId": download.client_download_id,
-                "sourcePath": content,
-                "relativePath": relative,
-                "episodeIds": &ids,
-                "qualityId": download.quality_id,
-                "size": size,
-                "hardlink": false,
-                "sidecars": [],
-            });
-            if let Err(error) = db::history::record_imported_show(
-                context.db,
-                Some(show_id),
-                ids.first().copied(),
-                history.to_string(),
-            )
-            .await
-            {
-                tracing::warn!(%error, file = file.id, "could not record the episode import");
-            }
-            placed.push(TvPlaced {
-                file_id: file.id,
-                target: candidate,
-                hardlinked: false,
-                already: false,
-                deleted_files,
-            });
-        }
-        if let Some(error) = first_error {
-            return Err(error);
-        }
     }
     if placed.is_empty() {
         // Every file left in a pack folder can be a skipped one (an episode
@@ -3639,6 +3426,17 @@ mod tests {
         }
     }
 
+    /// Stores the plan an attempt writes before it moves `source` to `target`.
+    async fn plan_move(db: &DatabaseConnection, download_id: i32, source: &Path, target: &Path) {
+        let plan = serde_json::json!({ "files": [{
+            "source": source.to_string_lossy(),
+            "relative_path": target.file_name().unwrap().to_string_lossy(),
+        }] });
+        db::downloads::set_import_plan(db, download_id, Some(plan))
+            .await
+            .unwrap();
+    }
+
     async fn sab_client(db: &DatabaseConnection) -> i32 {
         download_clients::ActiveModel {
             name: Set("SABnzbd".into()),
@@ -3818,6 +3616,7 @@ mod tests {
             &stored,
             &source,
         ));
+        plan_move(&db, download.id, &source, &target).await;
         fs::create_dir_all(target.parent().unwrap()).unwrap();
         fs::rename(&source, &target).unwrap();
 
@@ -4021,6 +3820,7 @@ mod tests {
             &stored,
             &source,
         ));
+        plan_move(&db, download.id, &source, &target).await;
         fs::create_dir_all(target.parent().unwrap()).unwrap();
         fs::rename(&source, &target).unwrap();
 
@@ -4031,6 +3831,60 @@ mod tests {
         let files = db::movies::files_of(&db, movie_id).await.unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].movie_profile_id, Some(profiles[0]));
+    }
+
+    #[tokio::test]
+    async fn an_unplanned_library_file_is_not_taken_for_the_download() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let profile = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[profile]).await;
+        let client = sab_client(&db).await;
+        let folder = downloads.path().join("The.Matrix.1999.1080p.BluRay");
+        fs::create_dir(&folder).unwrap();
+        let source = folder.join("The.Matrix.1999.1080p.BluRay.mkv");
+        fs::write(&source, b"movie").unwrap();
+        let download = db::downloads::create(
+            &db,
+            db::downloads::NewDownload {
+                movie_id,
+                movie_profile_id: Some(profiles[0]),
+                indexer_id: None,
+                download_client_id: Some(client),
+                client_download_id: "SABnzbd_nzo_folder_moved".into(),
+                release_title: "The.Matrix.1999.1080p.BluRay".into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 10_000_000_000,
+                state: "completed".into(),
+            },
+        )
+        .await
+        .unwrap();
+        db::downloads::set_content_path(&db, download.id, &folder.to_string_lossy())
+            .await
+            .unwrap();
+        let ctx = context(&db).await;
+        let movie = db::movies::find(&db, movie_id).await.unwrap().unwrap();
+        let stored = db::downloads::find(&db, download.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let target = library.path().join("The Matrix (1999)").join(target_name(
+            &ctx.naming,
+            &movie.model,
+            &stored,
+            &source,
+        ));
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::rename(&source, &target).unwrap();
+
+        import_with(&ctx, download.id).await.unwrap_err();
+
+        assert!(target.exists());
+        let files = db::movies::files_of(&db, movie_id).await.unwrap();
+        assert!(files.is_empty());
     }
 
     #[tokio::test]
