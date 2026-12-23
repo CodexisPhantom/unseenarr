@@ -7,6 +7,7 @@
 	import { Input } from '#lib/components/ui/input/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
 	import {
+		draftErrors,
 		draftOf,
 		draftProblem,
 		patchBody,
@@ -17,8 +18,9 @@
 
 	let {
 		open = $bindable(false),
-		source
-	}: { open: boolean; source: ImportSource | null } = $props();
+		source,
+		onsaved
+	}: { open: boolean; source: ImportSource | null; onsaved?: () => void } = $props();
 
 	let draft = $state<Draft>(draftOf(null));
 	let failure = $state('');
@@ -34,22 +36,47 @@
 		fieldErrors = {};
 	});
 
-	const problem = $derived(draftProblem(draft));
+	const fieldProblems = $derived(draftErrors(draft, source));
+	const problem = $derived(draftProblem(draft, source));
+	const urlChanged = $derived(source !== null && draft.url.trim() !== source.url.trim());
+	const apiKeyHint = $derived(
+		urlChanged
+			? source?.apiKeyMustBeReentered
+				? 'The stored API key cannot be read. Enter it again to change the URL.'
+				: 'Changing the URL requires entering the API key again.'
+			: source?.apiKeyMustBeReentered
+				? 'The stored API key cannot be read. Enter it again.'
+				: source?.hasApiKey
+					? 'The stored key is unchanged. Type a new key to replace it.'
+					: ''
+	);
+	const apiKeyHintClass = $derived(
+		urlChanged || source?.apiKeyMustBeReentered
+			? 'text-sm text-destructive'
+			: 'text-xs text-muted-foreground'
+	);
+
+	interface SaveInput {
+		id: number;
+		draft: Draft;
+	}
 
 	const save = createMutation(() => ({
-		mutationFn: async () => {
-			if (!source) throw new Error('No import source was chosen.');
+		mutationFn: async ({ id, draft }: SaveInput) => {
 			const { error } = await api.PATCH('/api/v1/import-sources/{id}', {
-				params: { path: { id: source.id } },
+				params: { path: { id } },
 				body: patchBody(draft)
 			});
 			if (error) throw problemError(error);
 		},
-		onSuccess: async () => {
+		onSuccess: async (_data, { id }) => {
 			await queryClient.invalidateQueries({ queryKey: ['import-sources'] });
+			if (!open || source?.id !== id) return;
+			onsaved?.();
 			open = false;
 		},
-		onError: (error) => {
+		onError: (error, { id }) => {
+			if (!open || source?.id !== id) return;
 			const applied = applyError(error, { fields: ['name', 'url', 'apiKey'] });
 			fieldErrors = applied.fields;
 			failure = applied.formError;
@@ -69,24 +96,22 @@
 			class="grid gap-4"
 			onsubmit={(event) => {
 				event.preventDefault();
-				if (!problem) save.mutate();
+				if (!problem && source) save.mutate({ id: source.id, draft: { ...draft } });
 			}}
 		>
 			<div class="grid gap-2">
 				<Label for="import-source-name">Name</Label>
-				<Input id="import-source-name" required maxlength={64} bind:value={draft.name} />
-				<FieldError message={fieldErrors.name} />
+				<Input id="import-source-name" bind:value={draft.name} />
+				<FieldError message={fieldProblems.name || fieldErrors.name} />
 			</div>
 			<div class="grid gap-2">
 				<Label for="import-source-url">URL</Label>
 				<Input
 					id="import-source-url"
-					required
-					type="url"
 					placeholder="http://radarr:7878"
 					bind:value={draft.url}
 				/>
-				<FieldError message={fieldErrors.url} />
+				<FieldError message={fieldProblems.url || fieldErrors.url} />
 			</div>
 			<div class="grid gap-2">
 				<Label for="import-source-api-key">API key</Label>
@@ -98,24 +123,28 @@
 					placeholder={source?.hasApiKey
 						? 'Leave empty to keep the stored key'
 						: 'Enter the API key'}
+					aria-describedby={apiKeyHint ? 'import-source-api-key-hint' : undefined}
 					bind:value={draft.apiKey}
 				/>
-				<FieldError message={fieldErrors.apiKey} />
-				{#if source?.apiKeyMustBeReentered}
-					<p class="text-sm text-destructive">
-						The stored API key cannot be read. Enter it again.
-					</p>
-				{:else if source?.hasApiKey}
-					<p class="text-xs text-muted-foreground">
-						The stored key is unchanged. Type a new key to replace it.
+				<FieldError message={fieldProblems.apiKey || fieldErrors.apiKey} />
+				{#if apiKeyHint}
+					<p id="import-source-api-key-hint" class={apiKeyHintClass}>
+						{apiKeyHint}
 					</p>
 				{/if}
 			</div>
-			{#if failure || problem}
-				<p role="alert" class="text-sm text-destructive">{failure || problem}</p>
+			{#if failure && !problem}
+				<p role="alert" class="text-sm text-destructive">{failure}</p>
 			{/if}
 			<Dialog.Footer>
-				<Button type="button" variant="outline" onclick={() => (open = false)}>Cancel</Button>
+				<Button
+					type="button"
+					variant="outline"
+					disabled={save.isPending}
+					onclick={() => (open = false)}
+				>
+					Cancel
+				</Button>
 				<Button type="submit" disabled={save.isPending || problem !== ''}>Save</Button>
 			</Dialog.Footer>
 		</form>

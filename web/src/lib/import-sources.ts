@@ -18,11 +18,24 @@ export function draftOf(source: ImportSource | null): Draft {
   };
 }
 
+/** Field errors for the form values, keyed by field. */
+export function draftErrors(
+  draft: Draft,
+  source: ImportSource | null = null
+): Record<string, string> {
+  const errors: Record<string, string> = {};
+  if (draft.name.trim() === '') errors.name = 'Enter a name.';
+  if (draft.url.trim() === '') {
+    errors.url = 'Enter the URL.';
+  } else if (source && draft.url.trim() !== source.url.trim() && draft.apiKey.trim() === '') {
+    errors.apiKey = 'Enter the API key again to change the URL.';
+  }
+  return errors;
+}
+
 /** Why the edit cannot be saved, or an empty string. */
-export function draftProblem(draft: Draft): string {
-  if (draft.name.trim() === '') return 'Enter a name.';
-  if (draft.url.trim() === '') return 'Enter the URL.';
-  return '';
+export function draftProblem(draft: Draft, source: ImportSource | null = null): string {
+  return Object.values(draftErrors(draft, source))[0] ?? '';
 }
 
 /**

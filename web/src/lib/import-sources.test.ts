@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vite-plus/test';
-import { draftOf, draftProblem, patchBody, type ImportSource } from './import-sources.js';
+import { draftErrors, draftOf, draftProblem, patchBody, type ImportSource } from './import-sources.js';
 
 const source: ImportSource = {
   id: 3,
@@ -42,8 +42,19 @@ describe('draftProblem', () => {
 
   it('allows editing without a new key when the stored key is unreadable', () => {
     const draft = draftOf({ ...source, hasApiKey: false, apiKeyMustBeReentered: true });
-    expect(draftProblem(draft)).toBe('');
-    expect(draftProblem({ ...draft, apiKey: 'fresh-key' })).toBe('');
+    expect(draftProblem(draft, source)).toBe('');
+    expect(draftProblem({ ...draft, apiKey: 'fresh-key' }, source)).toBe('');
+  });
+
+  it('requires the API key when the URL changes', () => {
+    const draft = draftOf(source);
+    const moved = { ...draft, url: 'http://elsewhere:7878' };
+    expect(draftProblem(moved, source)).toBe('Enter the API key again to change the URL.');
+    expect(draftErrors(moved, source)).toEqual({
+      apiKey: 'Enter the API key again to change the URL.'
+    });
+    expect(draftProblem({ ...moved, apiKey: 'fresh-key' }, source)).toBe('');
+    expect(draftProblem({ ...draft, url: ` ${source.url} ` }, source)).toBe('');
   });
 });
 

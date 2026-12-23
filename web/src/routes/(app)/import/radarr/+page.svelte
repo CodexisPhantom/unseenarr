@@ -354,6 +354,7 @@
 								<Button
 									variant="outline"
 									size="sm"
+									aria-label={`Edit ${source.name}`}
 									onclick={() => {
 										editing = source;
 										editOpen = true;
@@ -589,5 +590,9 @@
 		</AlertDialog.Content>
 	</AlertDialog.Root>
 
-	<ImportSourceEditDialog bind:open={editOpen} source={editing} />
+	<ImportSourceEditDialog
+		bind:open={editOpen}
+		source={editing}
+		onsaved={() => (failure = '')}
+	/>
 {/if}
