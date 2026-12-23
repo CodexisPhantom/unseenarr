@@ -280,6 +280,17 @@ impl App {
         .insert(&self.state.db)
         .await
         .unwrap();
+        let profiles = db::profiles::list_for_kind(&self.state.db, db::profiles::SHOW)
+            .await
+            .unwrap();
+        let profile = profiles
+            .iter()
+            .find(|profile| profile.name == "Any")
+            .or_else(|| profiles.first())
+            .expect("a show quality profile");
+        db::shows::add_profile(&self.state.db, show.id, profile.id)
+            .await
+            .unwrap();
         seasons::ActiveModel {
             show_id: Set(show.id),
             season_number: Set(1),
@@ -319,10 +330,16 @@ impl App {
         quality_id: i32,
         content: &std::path::Path,
     ) -> i32 {
+        let profile_id = db::shows::profiles_of(&self.state.db, show_id)
+            .await
+            .unwrap()
+            .first()
+            .expect("the show profile")
+            .id;
         let download = db::downloads::create_for_show(
             &self.state.db,
             db::downloads::NewShowDownload {
-                show_profile_id: None,
+                show_profile_id: Some(profile_id),
                 show_id,
                 episode_ids: vec![episode_id],
                 indexer_id: None,

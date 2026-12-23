@@ -209,9 +209,11 @@ the source (same inode for a hardlink, same size and first bytes for a copy)
 all count as placed. The rerun makes no second file and no duplicate row.
 For a Usenet (move) import the source file is gone once placed, so the
 recorded file of this profile at the target path is what counts on a rerun
-after a crash. A target recorded for another profile, and an unrecorded
-target that is a different file, still fail the import instead of being
-overwritten.
+after a crash. The import also stores its planned target paths on the
+download row before the move. A retry with a missing source finishes the
+record from that plan. A target recorded for another profile,
+and an unrecorded target that is a different file, still fail the import
+instead of being overwritten.
 
 ### Sidecar subtitles
 
@@ -428,7 +430,10 @@ not linked. A move takes the imported files out of the pack folder, so a
 rerun after a crash finds none of them there. Files this download recorded
 for every covered episode, still at their target paths, count as imported
 for the whole pack. A rerun with only some episodes recorded imports the
-files still in the pack folder and keeps the recorded ones. Step 5 applies
+files still in the pack folder and keeps the recorded ones. The planned
+target paths stored on the download row cover a file that moved without its
+row, so the retry records it; a planned file missing from its target fails
+the import instead of reporting the pack imported. Step 5 applies
 throughout: an existing target for other episodes, or for another profile,
 fails that file instead of overwriting it.
 

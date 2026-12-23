@@ -2988,6 +2988,88 @@
           }
         },
         "x-permission": "import:run"
+      },
+      "patch": {
+        "tags": [
+          "import-sources"
+        ],
+        "summary": "Changes an import source. It keeps its id, position and import map.",
+        "operationId": "update_source",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Import source id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SourcePatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The changed import source",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportSource"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such import source",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "An import of this source is running, or another source has this URL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is not valid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "import:run"
       }
     },
     "/api/v1/import-sources/{id}/preview": {
@@ -3032,6 +3114,16 @@
           },
           "404": {
             "description": "No such import source",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The stored API key cannot be read",
             "content": {
               "application/json": {
                 "schema": {
@@ -3105,7 +3197,7 @@
             }
           },
           "409": {
-            "description": "An import of this source is already running",
+            "description": "An import of this source is already running, or the stored API key cannot be read",
             "content": {
               "application/json": {
                 "schema": {
@@ -6755,7 +6847,7 @@
         "tags": [
           "queue"
         ],
-        "summary": "Removes an active download from the queue, optionally deleting it from the\ndownload client and/or adding its release to the blocklist.",
+        "summary": "Removes an active download from the queue, optionally deleting it from the\ndownload client and/or adding its release to the blocklist. A client item\nshared with an imported download is left in the client.",
         "operationId": "remove_queue_item",
         "parameters": [
           {
@@ -6771,7 +6863,7 @@
           {
             "name": "removeFromClient",
             "in": "query",
-            "description": "Also delete the item and its files from the download client (default true).",
+            "description": "Also delete the item and its files from the download client (default true). The item is left in the client when an imported download owns the same client item instance; an older imported row does not keep an item a later grab added after listing it absent (`downloads.client_item_added`).",
             "required": false,
             "schema": {
               "type": "boolean"
@@ -7022,7 +7114,7 @@
             }
           },
           "409": {
-            "description": "The movie profile already has an active download, or no enabled download client serves the movie",
+            "description": "The movie profile already has an active download, the download client already has an active download for the release, or no enabled download client serves the movie",
             "content": {
               "application/json": {
                 "schema": {
@@ -13830,14 +13922,24 @@
           "kind",
           "name",
           "url",
+          "hasApiKey",
+          "apiKeyMustBeReentered",
           "position",
           "resources",
           "importQualityDefinitions",
           "createdAt"
         ],
         "properties": {
+          "apiKeyMustBeReentered": {
+            "type": "boolean",
+            "description": "A key is stored but cannot be decrypted: enter it again."
+          },
           "createdAt": {
             "type": "string"
+          },
+          "hasApiKey": {
+            "type": "boolean",
+            "description": "The stored key is readable. The key itself is never returned."
           },
           "id": {
             "type": "integer",
@@ -18962,6 +19064,57 @@
               "format": "int32"
             },
             "description": "Every source id, once."
+          }
+        }
+      },
+      "SourcePatch": {
+        "type": "object",
+        "description": "Changes an import source. An absent field keeps its stored value; `null`\nclears `targetQualityProfileId`, `remotePath` and `localPath`. The other\nfields reject `null`. The kind, position and import map stay.",
+        "properties": {
+          "apiKey": {
+            "type": "string",
+            "format": "password",
+            "description": "A new key. Absent keeps the stored key; needed when `url` changes."
+          },
+          "importQualityDefinitions": {
+            "type": "boolean"
+          },
+          "localPath": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`null` clears the local path with `remotePath`."
+          },
+          "name": {
+            "type": "string",
+            "description": "Absent keeps the stored name."
+          },
+          "remotePath": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`null` clears the remote path with `localPath`."
+          },
+          "resources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Replaces the resource groups. An empty list imports every group."
+          },
+          "targetQualityProfileId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "`null` clears the target quality profile."
+          },
+          "url": {
+            "type": "string",
+            "description": "Absent keeps the stored URL. A different URL needs `apiKey`."
           }
         }
       },

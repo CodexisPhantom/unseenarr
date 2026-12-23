@@ -552,7 +552,7 @@ only path that meets them today, as a future one-off import, not a sync.
 | Auth | `X-Api-Key` header |
 | Rate limits | None |
 | Timeout and size | Each request uses `import.request_timeout_seconds` (default 300). `GET /movie` is parsed as a JSON array stream, one movie at a time, and is never collected into one `Vec` |
-| Failure | The run stops with `502 import_source_failed`. Writes already made stay and their `import_map` rows are kept. `lastImportAt` changes only after a completed run. A re-run is safe |
+| Failure | The run stops with `502 import_source_failed`, or `409 import_source_api_key_unreadable` when the stored key cannot be read and must be entered again. Writes already made stay and their `import_map` rows are kept. `lastImportAt` changes only after a completed run. A re-run is safe |
 | Mock | Recorded responses from a real Radarr, shared with the contract tests |
 
 The client exposes one `GET` method for each of the ten listed endpoints and no
@@ -574,7 +574,7 @@ credential.
 | Auth | `X-Api-Key` header |
 | Rate limits | None |
 | Timeout and size | Each request uses `import.request_timeout_seconds` (default 300). `GET /series` is parsed as a JSON array stream, one series at a time, and is never collected into one `Vec` |
-| Failure | The run stops with `502 import_source_failed`. Writes already made stay and their `import_map` rows are kept. `lastImportAt` changes only after a completed run. A re-run is safe |
+| Failure | The run stops with `502 import_source_failed`, or `409 import_source_api_key_unreadable` when the stored key cannot be read and must be entered again. Writes already made stay and their `import_map` rows are kept. `lastImportAt` changes only after a completed run. A re-run is safe |
 | Mock | Fixtures in `fixtures/sonarr/`, shaped from the pinned Sonarr OpenAPI document until `scripts/record_sonarr.py` records a real instance |
 
 Read-only against Sonarr. Imports root folders, show quality profiles, tags,

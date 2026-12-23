@@ -717,7 +717,8 @@ export interface paths {
         delete: operations["delete_source"];
         options?: never;
         head?: never;
-        patch?: never;
+        /** Changes an import source. It keeps its id, position and import map. */
+        patch: operations["update_source"];
         trace?: never;
     };
     "/api/v1/import-sources/{id}/preview": {
@@ -1679,7 +1680,8 @@ export interface paths {
         post?: never;
         /**
          * Removes an active download from the queue, optionally deleting it from the
-         *     download client and/or adding its release to the blocklist.
+         *     download client and/or adding its release to the blocklist. A client item
+         *     shared with an imported download is left in the client.
          */
         delete: operations["remove_queue_item"];
         options?: never;
@@ -3573,7 +3575,11 @@ export interface components {
         };
         /** @description A configured import source. The API key is never returned. */
         ImportSource: {
+            /** @description A key is stored but cannot be decrypted: enter it again. */
+            apiKeyMustBeReentered: boolean;
             createdAt: string;
+            /** @description The stored key is readable. The key itself is never returned. */
+            hasApiKey: boolean;
             /** Format: int32 */
             id: number;
             /** @description The source's global size limits are applied by a run. */
@@ -5476,6 +5482,34 @@ export interface components {
         SourceOrder: {
             /** @description Every source id, once. */
             ids: number[];
+        };
+        /**
+         * @description Changes an import source. An absent field keeps its stored value; `null`
+         *     clears `targetQualityProfileId`, `remotePath` and `localPath`. The other
+         *     fields reject `null`. The kind, position and import map stay.
+         */
+        SourcePatch: {
+            /**
+             * Format: password
+             * @description A new key. Absent keeps the stored key; needed when `url` changes.
+             */
+            apiKey?: string;
+            importQualityDefinitions?: boolean;
+            /** @description `null` clears the local path with `remotePath`. */
+            localPath?: string | null;
+            /** @description Absent keeps the stored name. */
+            name?: string;
+            /** @description `null` clears the remote path with `localPath`. */
+            remotePath?: string | null;
+            /** @description Replaces the resource groups. An empty list imports every group. */
+            resources?: string[];
+            /**
+             * Format: int32
+             * @description `null` clears the target quality profile.
+             */
+            targetQualityProfileId?: number | null;
+            /** @description Absent keeps the stored URL. A different URL needs `apiKey`. */
+            url?: string;
         };
         /**
          * @description One field of a custom format specification. Preserves extra Radarr metadata
@@ -8191,6 +8225,69 @@ export interface operations {
             };
         };
     };
+    update_source: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Import source id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SourcePatch"];
+            };
+        };
+        responses: {
+            /** @description The changed import source */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportSource"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such import source */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description An import of this source is running, or another source has this URL */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The request is not valid */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     preview_source: {
         parameters: {
             query?: never;
@@ -8223,6 +8320,15 @@ export interface operations {
             };
             /** @description No such import source */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The stored API key cannot be read */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -8280,7 +8386,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description An import of this source is already running */
+            /** @description An import of this source is already running, or the stored API key cannot be read */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -11137,7 +11243,7 @@ export interface operations {
     remove_queue_item: {
         parameters: {
             query?: {
-                /** @description Also delete the item and its files from the download client (default true). */
+                /** @description Also delete the item and its files from the download client (default true). The item is left in the client when an imported download owns the same client item instance; an older imported row does not keep an item a later grab added after listing it absent (`downloads.client_item_added`). */
                 removeFromClient?: boolean;
                 /** @description Add the release to the blocklist of its movie or show so it is not grabbed again (default false). */
                 blocklist?: boolean;
@@ -11340,7 +11446,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The movie profile already has an active download, or no enabled download client serves the movie */
+            /** @description The movie profile already has an active download, the download client already has an active download for the release, or no enabled download client serves the movie */
             409: {
                 headers: {
                     [name: string]: unknown;

@@ -652,7 +652,7 @@ pub fn routes() -> ApiRouter {
         )
         .require(
             Permission::ImportRun,
-            routes!(import_sources::delete_source),
+            routes!(import_sources::update_source, import_sources::delete_source),
         )
         .require(
             Permission::ImportRun,

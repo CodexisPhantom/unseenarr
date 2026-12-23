@@ -291,6 +291,15 @@ async fn last_import_at(app: &App, id: i32) -> Option<String> {
         .last_import_at
 }
 
+async fn make_key_unreadable(app: &App, id: i32) {
+    let other = db::secret::SecretKey::derive("another root secret");
+    let foreign = db::secret::encrypt(&other, &db::secret::Secret::new("foreign-key"));
+    let current = store::find(&app.state.db, id).await.unwrap().unwrap();
+    let mut row: db::entities::import_sources::ActiveModel = current.into();
+    row.api_key = Set(foreign);
+    row.update(&app.state.db).await.unwrap();
+}
+
 /// How many rows of each kind the library has.
 async fn rows(app: &App) -> [usize; 5] {
     let db = &app.state.db;
@@ -1671,6 +1680,327 @@ async fn import_request_timeout_seconds_bounds_every_source_request() {
         "sonarr connection test waited {:?}",
         started.elapsed()
     );
+}
+
+#[tokio::test]
+async fn an_unreadable_source_key_is_flagged_and_running_asks_for_it_again() {
+    let (app, _tmdb) = app().await;
+    for (kind, name, url) in [
+        ("radarr", "Radarr", "http://radarr:7878"),
+        ("sonarr", "Sonarr", "http://sonarr:8989"),
+        ("prowlarr", "Prowlarr", "http://prowlarr:9696"),
+    ] {
+        let body = json!({ "kind": kind, "name": name, "url": url, "apiKey": KEY });
+        let (status, created) = app.owner(Method::POST, SOURCES, Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["hasApiKey"], true, "{created}");
+        assert_eq!(created["apiKeyMustBeReentered"], false, "{created}");
+        assert!(!created.to_string().contains(KEY), "{created}");
+        let id = i32::try_from(created["id"].as_i64().unwrap()).unwrap();
+        make_key_unreadable(&app, id).await;
+
+        let (status, listed) = app.owner(Method::GET, SOURCES, None).await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        let listed_text = listed.to_string();
+        assert!(!listed_text.contains(KEY), "{listed}");
+        assert!(!listed_text.contains("foreign-key"), "{listed}");
+        assert!(!listed_text.contains("v1:"), "{listed}");
+        let source = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|source| source["id"].as_i64() == Some(i64::from(id)))
+            .unwrap();
+        assert_eq!(source["hasApiKey"], false, "{source}");
+        assert_eq!(source["apiKeyMustBeReentered"], true, "{source}");
+
+        for action in ["preview", "run"] {
+            let (status, reply) = app
+                .owner(Method::POST, &format!("{SOURCES}/{id}/{action}"), None)
+                .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{kind} {action}: {reply}");
+            assert_eq!(reply["code"], "import_source_api_key_unreadable", "{reply}");
+            let text = reply.to_string();
+            assert!(text.contains("enter it again"), "{reply}");
+            assert!(!text.contains(KEY), "{reply}");
+            assert!(!text.contains("v1:"), "{reply}");
+        }
+        assert_eq!(last_import_at(&app, id).await, None);
+    }
+}
+
+#[tokio::test]
+async fn editing_a_source_keeps_its_order_and_import_map() {
+    let (app, _tmdb) = app().await;
+    let radarr = MockServer::start().await;
+    let other = MockServer::start().await;
+    single(&fixture_profile(0), "/movies", "a.mkv", 1_000)
+        .mount(&radarr, 2)
+        .await;
+    let a = add_source(&app, "A", &radarr, None).await;
+    let b = add_source(&app, "B", &other, None).await;
+
+    let (status, body) = app
+        .owner(
+            Method::PATCH,
+            &format!("{SOURCES}/order"),
+            Some(json!({ "ids": [b, a] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let first = import(&app, a, "run").await;
+    assert!(created(&first, "movies") > 0, "{first}");
+    let rows_before = rows(&app).await;
+    let before_position = store::find(&app.state.db, a)
+        .await
+        .unwrap()
+        .unwrap()
+        .position;
+    let mut maps_before = Vec::new();
+    for resource in RESOURCES {
+        maps_before.push(store::map_for(&app.state.db, a, resource).await.unwrap());
+    }
+    let movie_map_before = store::map_for(&app.state.db, a, store::MOVIE)
+        .await
+        .unwrap();
+    assert!(
+        !movie_map_before.is_empty(),
+        "the source must have map rows before the edit"
+    );
+
+    make_key_unreadable(&app, a).await;
+    let (_, listed) = app.owner(Method::GET, SOURCES, None).await;
+    let listed_a = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|source| source["id"].as_i64() == Some(i64::from(a)))
+        .unwrap();
+    assert_eq!(listed_a["apiKeyMustBeReentered"], true, "{listed_a}");
+
+    let fresh_key = "fresh-source-key-0123456789";
+    let (status, updated) = app
+        .owner(
+            Method::PATCH,
+            &format!("{SOURCES}/{a}"),
+            Some(json!({ "name": "Renamed", "apiKey": fresh_key })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["id"], a, "{updated}");
+    assert_eq!(updated["name"], "Renamed", "{updated}");
+    assert_eq!(updated["position"], before_position, "{updated}");
+    assert_eq!(updated["hasApiKey"], true, "{updated}");
+    assert_eq!(updated["apiKeyMustBeReentered"], false, "{updated}");
+    assert!(!updated.to_string().contains(fresh_key), "{updated}");
+    assert_eq!(source_names(&app).await, ["B", "Renamed"]);
+
+    let mut maps_after = Vec::new();
+    for resource in RESOURCES {
+        maps_after.push(store::map_for(&app.state.db, a, resource).await.unwrap());
+    }
+    assert_eq!(maps_after, maps_before, "the edit must keep the import map");
+
+    let second = import(&app, a, "run").await;
+    for (kind, count) in all_created(&second) {
+        assert_eq!(count, 0, "{kind} created again after the edit: {second}");
+    }
+    assert_eq!(rows(&app).await, rows_before);
+    assert!(last_import_at(&app, a).await.is_some());
+
+    let (status, renamed_b) = app
+        .owner(
+            Method::PATCH,
+            &format!("{SOURCES}/{b}"),
+            Some(json!({ "name": "B renamed" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{renamed_b}");
+    assert_eq!(renamed_b["hasApiKey"], true, "{renamed_b}");
+    assert_eq!(renamed_b["apiKeyMustBeReentered"], false, "{renamed_b}");
+    assert_eq!(source_names(&app).await, ["B renamed", "Renamed"]);
+}
+
+#[tokio::test]
+async fn editing_a_source_validates_and_can_clear_optional_fields() {
+    let (app, _tmdb) = app().await;
+    let first_server = MockServer::start().await;
+    let second_server = MockServer::start().await;
+    let first = add_source_extra(
+        &app,
+        "First",
+        &first_server,
+        json!({ "remotePath": "/movies", "localPath": "/data/movies" }),
+    )
+    .await;
+    let second = add_source(&app, "Second", &second_server, None).await;
+
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("{SOURCES}/{first}"),
+            Some(json!({ "url": second_server.uri(), "apiKey": KEY })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "import_source_url_taken", "{reply}");
+
+    for (body, field) in [
+        (json!({ "apiKey": "  " }), "apiKey"),
+        (json!({ "name": "  " }), "name"),
+        (json!({ "url": " " }), "url"),
+        (json!({ "url": second_server.uri() }), "apiKey"),
+        (json!({ "name": null }), "name"),
+        (json!({ "url": null }), "url"),
+        (json!({ "apiKey": null }), "apiKey"),
+        (json!({ "resources": null }), "resources"),
+        (
+            json!({ "importQualityDefinitions": null }),
+            "importQualityDefinitions",
+        ),
+        (json!({ "remotePath": null }), "remotePath"),
+        (json!({ "resources": ["movies"] }), "resources"),
+    ] {
+        let (status, reply) = app
+            .owner(Method::PATCH, &format!("{SOURCES}/{first}"), Some(body))
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{field}: {reply}");
+        assert_eq!(reply["errors"][0]["field"], field, "{reply}");
+    }
+
+    let (status, _) = app
+        .owner(
+            Method::PATCH,
+            &format!("{SOURCES}/999999"),
+            Some(json!({ "name": "Missing" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (_, profiles) = app
+        .owner(Method::GET, "/api/v1/quality-profiles", None)
+        .await;
+    let show_profile = profiles
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|profile| profile["mediaKind"] == "show")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("{SOURCES}/{first}"),
+            Some(json!({ "targetQualityProfileId": show_profile })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(
+        reply["errors"][0]["field"], "targetQualityProfileId",
+        "{reply}"
+    );
+
+    let (status, cleared) = app
+        .owner(
+            Method::PATCH,
+            &format!("{SOURCES}/{first}"),
+            Some(json!({
+                "remotePath": null,
+                "localPath": null,
+                "targetQualityProfileId": null
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    assert!(cleared["remotePath"].is_null(), "{cleared}");
+    assert!(cleared["localPath"].is_null(), "{cleared}");
+    assert!(cleared["targetQualityProfileId"].is_null(), "{cleared}");
+    let (_, listed) = app.owner(Method::GET, SOURCES, None).await;
+    assert_eq!(listed[0]["id"].as_i64(), Some(i64::from(first)));
+    assert_eq!(listed[1]["id"].as_i64(), Some(i64::from(second)));
+}
+
+#[tokio::test]
+async fn changing_a_source_url_needs_its_api_key() {
+    let (app, _tmdb) = app().await;
+    let server = MockServer::start().await;
+    let attacker = MockServer::start().await;
+    let id = add_source(&app, "Main", &server, None).await;
+    let stored_url = server.uri();
+
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("{SOURCES}/{id}"),
+            Some(json!({ "url": attacker.uri() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "apiKey", "{reply}");
+    let stored = store::find(&app.state.db, id).await.unwrap().unwrap();
+    assert_eq!(stored.url, stored_url);
+    assert!(
+        attacker.received_requests().await.unwrap().is_empty(),
+        "the refused edit contacted the new URL"
+    );
+
+    let (status, same) = app
+        .owner(
+            Method::PATCH,
+            &format!("{SOURCES}/{id}"),
+            Some(json!({ "url": format!(" {stored_url} ") })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{same}");
+    assert_eq!(same["url"], stored_url, "{same}");
+
+    let (status, moved) = app
+        .owner(
+            Method::PATCH,
+            &format!("{SOURCES}/{id}"),
+            Some(json!({ "url": attacker.uri(), "apiKey": "new-key" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    assert_eq!(moved["url"], attacker.uri(), "{moved}");
+    assert_eq!(moved["hasApiKey"], true, "{moved}");
+}
+
+#[tokio::test]
+async fn editing_a_source_while_it_runs_answers_import_running() {
+    let (app, _tmdb) = app().await;
+    let slow = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/rootfolder"))
+        .respond_with(json_body(ROOT_FOLDERS, 200).set_delay(Duration::from_millis(500)))
+        .expect(1)
+        .mount(&slow)
+        .await;
+    let id = add_source_extra(&app, "Slow", &slow, json!({ "resources": ["rootFolders"] })).await;
+    let run_path = format!("{SOURCES}/{id}/run");
+    let patch_path = format!("{SOURCES}/{id}");
+    let edit = async {
+        loop {
+            if !slow.received_requests().await.unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        app.owner(
+            Method::PATCH,
+            &patch_path,
+            Some(json!({ "name": "Renamed" })),
+        )
+        .await
+    };
+    let ((run_status, run_report), (patch_status, patch_report)) =
+        tokio::join!(app.owner(Method::POST, &run_path, None), edit,);
+    assert_eq!(run_status, StatusCode::OK, "{run_report}");
+    assert_eq!(patch_status, StatusCode::CONFLICT, "{patch_report}");
+    assert_eq!(patch_report["code"], "import_running", "{patch_report}");
+    let stored = store::find(&app.state.db, id).await.unwrap().unwrap();
+    assert_eq!(stored.name, "Slow");
 }
 
 #[tokio::test]
