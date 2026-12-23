@@ -91,7 +91,9 @@ Rules that come with them:
   or loses a permission the rule's tools need.
 - Approving a pending call re-checks the approver's permissions at that moment.
 - MCP has no permission of its own: the API key's permission subset decides
-  what the key may do over MCP.
+  what the key may do over MCP. An allowed call is recorded as
+  `mcp.tool_called` and a refused call as `mcp.tool_denied`, both with the key
+  id.
 
 ## Import lists (design, ADR 0014)
 
@@ -203,7 +205,8 @@ A permission can be given to one user without creating a role, for example
   API key gets 403 with code `session_required` on those routes. Changing a
   password also needs a session and the current password.
 - Accepted as `X-Api-Key` header or `?apikey=` query on `/api/v1` and the
-  compat APIs.
+  compat APIs. `/mcp` accepts only `Authorization: Bearer <key>`; cookies,
+  `X-Api-Key` and `?apikey=` are refused there.
 
 ## Enforcement
 
