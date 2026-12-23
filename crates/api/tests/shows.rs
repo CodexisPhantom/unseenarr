@@ -658,6 +658,85 @@ async fn deleting_a_show_removes_it() {
 }
 
 #[tokio::test]
+async fn deleting_a_show_with_an_active_download_is_a_409_and_lists_it() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let show = add(&lib, "all").await;
+    let show_id = show["id"].as_i64().unwrap() as i32;
+    let episode_id = show["seasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|season| season["seasonNumber"] == 1)
+        .unwrap()["episodes"][0]["id"]
+        .as_i64()
+        .unwrap() as i32;
+    let folder = lib.dir.path().join(show["folderName"].as_str().unwrap());
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("ep.mkv"), b"video").unwrap();
+    let download = db::downloads::create_for_show(
+        &lib.app.state.db,
+        db::downloads::NewShowDownload {
+            show_id,
+            show_profile_id: None,
+            episode_ids: vec![episode_id],
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "active-show".into(),
+            release_title: "Test.Show.S01E01.1080p.WEB-DL-GRP".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 5,
+            state: "queued".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let path = format!("{SHOWS}/{show_id}");
+
+    let (status, reply) = lib
+        .app
+        .owner(Method::DELETE, &format!("{path}?deleteFiles=true"), None)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "active_downloads");
+    let detail = reply["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("Test.Show.S01E01.1080p.WEB-DL-GRP"),
+        "{detail}"
+    );
+    assert!(detail.contains("queued"), "{detail}");
+    // Nothing changed: the show, its download row and its folder survive.
+    let (status, _) = lib.app.owner(Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        db::downloads::find(&lib.app.state.db, download.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(folder.join("ep.mkv").exists());
+
+    // A finished download row does not block the delete, and goes with it.
+    db::downloads::mark_removed(&lib.app.state.db, download.id, false, "Removed from queue")
+        .await
+        .unwrap();
+    let (status, reply) = lib
+        .app
+        .owner(Method::DELETE, &format!("{path}?deleteFiles=true"), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(!folder.exists());
+    assert!(
+        db::downloads::find(&lib.app.state.db, download.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn a_failed_show_folder_discard_deletes_nothing_and_says_so() {
     let server = MockServer::start().await;
     tmdb_show(&server).await;

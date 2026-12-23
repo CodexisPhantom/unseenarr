@@ -17,6 +17,7 @@ use unseenarr_core::download::{
 
 use crate::AppState;
 use crate::download_clients::{ConnectedClient, connect};
+use crate::error::Problem;
 use crate::queue::{sab_post_processing, status_from_sab, status_from_torrent};
 
 /// Database setting for the stall limit, in minutes.
@@ -29,6 +30,25 @@ pub const COMPAT_REFRESH_INTERVAL_KEY: &str = "compat.refresh_interval_seconds";
 const DEFAULT_COMPAT_REFRESH_INTERVAL_SECONDS: i64 = 5;
 /// Largest accepted compat refresh interval, in seconds.
 const MAX_COMPAT_REFRESH_INTERVAL_SECONDS: i64 = 86_400;
+
+/// The 409 problem for deleting a movie or show that still has active
+/// (non-final) downloads. The detail names each release and its state.
+pub(crate) fn active_downloads_problem(
+    media: &str,
+    downloads: &[db::entities::downloads::Model],
+) -> Problem {
+    let title = format!("The {media} has active downloads");
+    let listed = downloads
+        .iter()
+        .map(|download| format!("{} ({})", download.release_title, download.state))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut problem = Problem::conflict("active_downloads", &title);
+    problem.detail = Some(format!(
+        "{title}. Remove or finish them in the queue first: {listed}."
+    ));
+    problem
+}
 
 /// The minimum interval between compat-triggered download client polls and
 /// the lifetime of a cached live status for the compat queue reads. Zero turns

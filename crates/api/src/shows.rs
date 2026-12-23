@@ -965,6 +965,7 @@ async fn root_path(state: &AppState, show: &shows::Model) -> Result<String, Prob
         (status = 204, description = "Deleted"),
         (status = 403, description = "Permission denied", body = Problem),
         (status = 404, description = "No such show", body = Problem),
+        (status = 409, description = "The show has active downloads (`active_downloads`)", body = Problem),
     )
 )]
 pub async fn delete_show(
@@ -982,6 +983,12 @@ pub async fn delete_show(
         show.root_folder_id,
     )
     .await?;
+    let active = db::downloads::list_active_for_show(&state.db, id)
+        .await
+        .map_err(failed)?;
+    if !active.is_empty() {
+        return Err(crate::downloads::active_downloads_problem("show", &active));
+    }
     let delete_files = params.delete_files.unwrap_or(false);
     if delete_files {
         let root = root_path(&state, &show).await?;

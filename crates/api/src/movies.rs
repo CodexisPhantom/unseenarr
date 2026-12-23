@@ -763,6 +763,7 @@ pub(crate) async fn root_path(state: &AppState, movie: &movies::Model) -> Result
         (status = 204, description = "Deleted"),
         (status = 403, description = "Permission denied", body = Problem),
         (status = 404, description = "No such movie", body = Problem),
+        (status = 409, description = "The movie has active downloads (`active_downloads`)", body = Problem),
     )
 )]
 pub async fn delete_movie(
@@ -780,6 +781,12 @@ pub async fn delete_movie(
         movie.root_folder_id,
     )
     .await?;
+    let active = db::downloads::list_active_for_movie(&state.db, id)
+        .await
+        .map_err(failed)?;
+    if !active.is_empty() {
+        return Err(crate::downloads::active_downloads_problem("movie", &active));
+    }
     let delete_files = params.delete_files.unwrap_or(false);
     if delete_files {
         let root = root_path(&state, &movie).await?;

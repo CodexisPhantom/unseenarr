@@ -1910,6 +1910,81 @@ async fn put_movie_second_profile_attach_needs_library_add() {
 }
 
 #[tokio::test]
+async fn delete_movie_with_active_download_is_a_409_and_lists_it() {
+    let (lib, _server) = write_lib(&["library:add", "library:delete", "library:read"]).await;
+    let created = lib
+        .app
+        .send(post_json(
+            "/radarr/api/v3/movie",
+            &lib.key,
+            seerr_add_body(&lib, true, false),
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.body["id"].as_i64().unwrap() as i32;
+    let path = created.body["path"].as_str().unwrap().to_owned();
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::write(format!("{path}/movie.mkv"), b"data").unwrap();
+    let download = db::downloads::create(
+        &lib.app.state.db,
+        db::downloads::NewDownload {
+            movie_id: id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "compat-active".into(),
+            release_title: "The.Matrix.1999.1080p.BluRay.x264-GRP".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 5,
+            state: "downloading".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let refused = lib
+        .app
+        .send(delete_req(
+            &format!("/radarr/api/v3/movie/{id}?deleteFiles=true"),
+            &lib.key,
+        ))
+        .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{refused:?}");
+    let message = refused.body["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("The.Matrix.1999.1080p.BluRay.x264-GRP"),
+        "{message}"
+    );
+    // Nothing changed: the movie, its download row and its folder survive.
+    let still = lib
+        .app
+        .send(req(&format!("/radarr/api/v3/movie/{id}"), &lib.key))
+        .await;
+    assert_eq!(still.status, StatusCode::OK, "{still:?}");
+    assert!(
+        db::downloads::find(&lib.app.state.db, download.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(std::path::Path::new(&path).join("movie.mkv").exists());
+
+    db::downloads::mark_removed(&lib.app.state.db, download.id, false, "Removed from queue")
+        .await
+        .unwrap();
+    let deleted = lib
+        .app
+        .send(delete_req(
+            &format!("/radarr/api/v3/movie/{id}?deleteFiles=true"),
+            &lib.key,
+        ))
+        .await;
+    assert_eq!(deleted.status, StatusCode::OK, "{deleted:?}");
+    assert!(!std::path::Path::new(&path).exists());
+}
+
+#[tokio::test]
 async fn delete_movie_respects_delete_files_and_permissions() {
     let (lib, _server) = write_lib(&["library:add", "library:delete", "library:read"]).await;
 

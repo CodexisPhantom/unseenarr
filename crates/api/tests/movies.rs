@@ -888,6 +888,74 @@ async fn files_are_listed_and_deleted_from_disk_and_library() {
 }
 
 #[tokio::test]
+async fn deleting_a_movie_with_an_active_download_is_a_409_and_lists_it() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let id = movie["id"].as_i64().unwrap() as i32;
+    let path = format!("{MOVIES}/{id}");
+    let (_, folder) = with_file(&lib, &movie, "Matrix.mkv", true).await;
+    let download = db::downloads::create(
+        &lib.app.state.db,
+        db::downloads::NewDownload {
+            movie_id: id,
+            movie_profile_id: Some(movie["profiles"][0]["id"].as_i64().unwrap() as i32),
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "active-movie".into(),
+            release_title: "The.Matrix.1999.1080p.BluRay.x264-GRP".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 5,
+            state: "downloading".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(Method::DELETE, &format!("{path}?deleteFiles=true"), None)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "active_downloads");
+    let detail = reply["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("The.Matrix.1999.1080p.BluRay.x264-GRP"),
+        "{detail}"
+    );
+    assert!(detail.contains("downloading"), "{detail}");
+    // Nothing changed: the movie, its download row and its folder survive.
+    let (status, _) = lib.app.owner(Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        db::downloads::find(&lib.app.state.db, download.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(folder.join("Matrix.mkv").exists());
+
+    // A finished download row does not block the delete, and goes with it.
+    db::downloads::mark_removed(&lib.app.state.db, download.id, false, "Removed from queue")
+        .await
+        .unwrap();
+    let (status, reply) = lib
+        .app
+        .owner(Method::DELETE, &format!("{path}?deleteFiles=true"), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(!folder.exists());
+    assert!(
+        db::downloads::find(&lib.app.state.db, download.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn deleting_without_files_leaves_the_folder_untouched() {
     let server = MockServer::start().await;
     tmdb_movie(&server).await;

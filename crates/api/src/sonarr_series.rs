@@ -1315,6 +1315,15 @@ pub async fn delete_series(
         show.root_folder_id,
     )
     .await?;
+    let active = db::downloads::list_active_for_show(&state.db, id)
+        .await
+        .map_err(db_failed)?;
+    if !active.is_empty() {
+        let problem = crate::downloads::active_downloads_problem("show", &active);
+        return Err(CompatError::conflict(
+            problem.detail.unwrap_or(problem.title),
+        ));
+    }
     let add_import_exclusion = params.add_import_exclusion.unwrap_or(false);
     let delete_files = params.delete_files.unwrap_or(false);
     // Resolve the folder before any change, so a bad path changes nothing.

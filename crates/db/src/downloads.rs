@@ -252,6 +252,32 @@ pub async fn find_by_ids(
         .await
 }
 
+/// Non-final downloads of a movie, oldest first.
+pub async fn list_active_for_movie(
+    db: &DatabaseConnection,
+    movie_id: i32,
+) -> Result<Vec<downloads::Model>, DbErr> {
+    downloads::Entity::find()
+        .filter(downloads::Column::MovieId.eq(movie_id))
+        .filter(downloads::Column::State.is_not_in(FINAL_STATES.iter().copied()))
+        .order_by_asc(downloads::Column::Id)
+        .all(db)
+        .await
+}
+
+/// Non-final downloads of a show, oldest first.
+pub async fn list_active_for_show(
+    db: &DatabaseConnection,
+    show_id: i32,
+) -> Result<Vec<downloads::Model>, DbErr> {
+    downloads::Entity::find()
+        .filter(downloads::Column::ShowId.eq(show_id))
+        .filter(downloads::Column::State.is_not_in(FINAL_STATES.iter().copied()))
+        .order_by_asc(downloads::Column::Id)
+        .all(db)
+        .await
+}
+
 /// Every non-final download, newest grabbed first, with its movie or show
 /// and client.
 pub async fn list_active(db: &DatabaseConnection) -> Result<Vec<QueuedDownload>, DbErr> {
