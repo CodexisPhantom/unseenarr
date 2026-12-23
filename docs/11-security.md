@@ -183,6 +183,18 @@ In order:
   while no user exists.
 - API-key requests have no cookie and need no CSRF check.
 
+## MCP
+
+- `/mcp` is Streamable HTTP. It accepts only `Authorization: Bearer <key>`;
+  session cookies, `X-Api-Key` and `?apikey=` do not authenticate it.
+- The `Host` header must match the host and port of `UNSEENARR_BASE_URL` when
+  that is set. Without a base URL it must be a valid authority.
+- A present `Origin` header must be an `http` or `https` origin matching
+  `UNSEENARR_BASE_URL`, or the request `Host` when no base URL is set. A
+  missing `Origin` is accepted for non-browser clients.
+- `mcp.enabled` (default `true`) turns the endpoint off; a disabled `/mcp`
+  answers 404. Every request still needs a key.
+
 ## Secrets at rest
 
 | Secret | Storage |
@@ -281,7 +293,8 @@ request is recorded like any approval.
 
 Each row has the time, the actor (user and, if used, API key), the action,
 the target, changed field names with old and new values, and the IP address.
-Secret values are never written, only the fact that a secret changed.
+Secret values are never written, only the fact that a secret changed. An MCP
+tool row targets the tool by name and carries the key id in `apiKeyId`.
 
 Action names are `area.verb`: `auth.sign_in`, `auth.sign_in_failed`,
 `auth.sign_out`, `setup.completed`, `user.created`, `user.updated`,
@@ -291,6 +304,7 @@ Action names are `area.verb`: `auth.sign_in`, `auth.sign_in_failed`,
 `quality_profile.deleted`, `root_folder.created`, `root_folder.deleted`,
 `ai.provider_created`, `ai.provider_updated`, `ai.provider_deleted`,
 `setting.updated`, `api_key.created`, `api_key.revoked`,
+`mcp.tool_called`, `mcp.tool_denied`,
 `notification.created`, `notification.updated`, `notification.deleted`,
 `request.created`, `request.approved`, `request.denied`, `request.cancelled`,
 `request.fulfilled`, `request.failed`, `request.expired` (M11, ADR 0013;
