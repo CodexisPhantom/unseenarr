@@ -1723,7 +1723,7 @@ async fn tag_ids_of_in(
 
 /// Deletes the show row; seasons, episodes, files, downloads and their links
 /// go with it through `ON DELETE CASCADE`.
-pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<(), ShowError> {
+pub async fn delete(db: &impl ConnectionTrait, id: i32) -> Result<(), ShowError> {
     if shows::Entity::delete_by_id(id)
         .exec(db)
         .await?

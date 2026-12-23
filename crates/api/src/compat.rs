@@ -91,6 +91,7 @@ pub enum CompatError {
     Forbidden(Permission),
     NotFound(String),
     BadRequest(String),
+    Conflict(String),
     Validation(Vec<ValidationFailure>),
     NotImplemented { method: Method, path: String },
     Internal,
@@ -125,6 +126,13 @@ impl CompatError {
     #[must_use]
     pub fn bad_request(message: impl Into<String>) -> Self {
         Self::BadRequest(message.into())
+    }
+
+    /// HTTP 409 with `{ "message": ... }` when a request conflicts with
+    /// server state, such as deleting a movie or show with active downloads.
+    #[must_use]
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::Conflict(message.into())
     }
 
     /// HTTP 400 with a validation error on a path id that is not an integer.
@@ -183,6 +191,9 @@ impl IntoResponse for CompatError {
             }
             Self::BadRequest(message) => {
                 (StatusCode::BAD_REQUEST, Json(json!({ "message": message }))).into_response()
+            }
+            Self::Conflict(message) => {
+                (StatusCode::CONFLICT, Json(json!({ "message": message }))).into_response()
             }
             Self::Validation(errors) => (StatusCode::BAD_REQUEST, Json(errors)).into_response(),
             Self::NotImplemented { method, path } => (
