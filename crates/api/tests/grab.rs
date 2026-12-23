@@ -1,5 +1,7 @@
 //! Sending a searched release to a download client (docs/05-api.md,
 //! docs/06-state-machines.md).
+use std::time::Duration;
+
 use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -815,4 +817,118 @@ async fn a_torrent_url_grab_that_never_appears_fails_and_records_nothing() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// A grab in the client add holds the title lock: a delete of the same movie
+/// waits for it, then answers 409 and leaves the new download row. Once the
+/// delete succeeds, a new grab of the movie answers 404 before it touches
+/// the client, so nothing is left to take back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_during_a_grab_waits_then_refuses_with_active_downloads() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "SID=abc; path=/")
+                .set_body_string("Ok."),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/categories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            CATEGORY: { "name": CATEGORY, "savePath": "/downloads" },
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .and(body_string_contains(CATEGORY))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("Ok.")
+                .set_delay(Duration::from_millis(500)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    app.add_client(&server).await;
+    app.state.search_cache.insert(
+        "rel1".into(),
+        cached_release(movie_id, movie_profile_id, true),
+    );
+
+    let grab = app.owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })));
+    let delete = async {
+        let mut seen = false;
+        for _ in 0..200 {
+            if server.received_requests().await.is_some_and(|requests| {
+                requests
+                    .iter()
+                    .any(|request| request.url.path() == "/api/v2/torrents/add")
+            }) {
+                seen = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(seen, "the add request never reached the client");
+        app.owner(Method::DELETE, &format!("/api/v1/movies/{movie_id}"), None)
+            .await
+    };
+    let ((grab_status, grab_reply), (delete_status, delete_reply)) = tokio::join!(grab, delete);
+    assert_eq!(grab_status, StatusCode::OK, "{grab_reply}");
+    assert_eq!(delete_status, StatusCode::CONFLICT, "{delete_reply}");
+    assert_eq!(delete_reply["code"], "active_downloads");
+    let detail = delete_reply["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("The.Matrix.1999.1080p.BluRay"), "{detail}");
+    assert!(detail.contains("queued"), "{detail}");
+    assert!(
+        db::movies::find(&app.state.db, movie_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let active = db::downloads::list_active(&app.state.db).await.unwrap();
+    assert_eq!(active.len(), 1);
+    let download_id = active[0].download.id;
+
+    db::downloads::mark_removed(&app.state.db, download_id, false, "Removed from queue")
+        .await
+        .unwrap();
+    let (status, reply) = app
+        .owner(Method::DELETE, &format!("/api/v1/movies/{movie_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(
+        db::movies::find(&app.state.db, movie_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    app.state.search_cache.insert(
+        "rel2".into(),
+        cached_release(movie_id, movie_profile_id, true),
+    );
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel2" })))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    assert!(
+        db::downloads::list_active(&app.state.db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    server.verify().await;
 }
