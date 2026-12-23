@@ -5,7 +5,7 @@ use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
-use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
+use better_auth::seaorm::sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, Set};
 use db::entities::{
     custom_formats, downloads, episode_files, episodes, quality_profile_custom_formats,
     quality_profiles, root_folders, seasons, show_aliases, shows,
@@ -1361,6 +1361,189 @@ async fn a_sabnzbd_pack_rerun_with_an_invalid_source_path_fails() {
         "{:?}",
         stored.error
     );
+}
+
+#[tokio::test]
+async fn a_sabnzbd_pack_records_a_moved_file_whose_write_failed() {
+    let (state, _dir) = direct_state().await;
+    enable_episode_renaming(&state).await;
+    let library = tempfile::tempdir().unwrap();
+    let downloads_dir = tempfile::tempdir().unwrap();
+    let (show_id, episode_ids, download_id) =
+        sab_pack_download(&state, &library, &downloads_dir, false).await;
+    state
+        .db
+        .execute_unprepared(
+            "CREATE TRIGGER fail_episode_file BEFORE INSERT ON episode_files \
+             WHEN NEW.relative_path LIKE '%S01E02%' \
+             BEGIN SELECT RAISE(ABORT, 'write failed'); END",
+        )
+        .await
+        .unwrap();
+
+    let summary = api::importer::run_pending(&state).await;
+
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 0,
+            failed: 1
+        }
+    );
+    let season_dir = library.path().join("Example Show").join("Season 1");
+    let moved = season_dir.join("Example Show - S01E02 - Episode 2 WEBDL-1080p.mkv");
+    assert_eq!(std::fs::read(&moved).unwrap(), b"episode 2");
+    let files = db::shows::files_of(&state.db, show_id).await.unwrap();
+    assert_eq!(files.len(), 2, "the second row failed after the move");
+    let stored = db::downloads::find(&state.db, download_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, "importFailed");
+    assert!(stored.import_plan.is_some(), "the planned targets are kept");
+
+    state
+        .db
+        .execute_unprepared("DROP TRIGGER fail_episode_file")
+        .await
+        .unwrap();
+    assert!(
+        db::downloads::claim_import_retry(&state.db, download_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let summary = api::importer::run_pending(&state).await;
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 1,
+            failed: 0
+        }
+    );
+    let files = db::shows::files_of(&state.db, show_id).await.unwrap();
+    assert_eq!(files.len(), 3, "every pack episode is recorded once");
+    for (index, file) in files.iter().enumerate() {
+        let linked = db::shows::episodes_of_file(&state.db, file.id)
+            .await
+            .unwrap();
+        assert_eq!(linked.len(), 1, "{}", file.relative_path);
+        assert_eq!(linked[0].id, episode_ids[index]);
+    }
+    assert_eq!(std::fs::read(&moved).unwrap(), b"episode 2");
+    let stored = db::downloads::find(&state.db, download_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, "imported");
+    assert!(stored.import_plan.is_none());
+}
+
+#[tokio::test]
+async fn a_sabnzbd_pack_repairs_a_moved_file_without_a_row() {
+    let (state, _dir) = direct_state().await;
+    enable_episode_renaming(&state).await;
+    let library = tempfile::tempdir().unwrap();
+    let downloads_dir = tempfile::tempdir().unwrap();
+    let pack = downloads_dir.path().to_path_buf();
+    let (show_id, episode_ids, download_id) =
+        sab_pack_download(&state, &library, &downloads_dir, false).await;
+    let season_dir = library.path().join("Example Show").join("Season 1");
+    std::fs::create_dir_all(&season_dir).unwrap();
+    let source = pack.join("Example.Show.S01E02.1080p.WEBDL.x264-GRP.mkv");
+    let target = season_dir.join("Example Show - S01E02 - Episode 2 WEBDL-1080p.mkv");
+    std::fs::rename(&source, &target).unwrap();
+
+    let summary = api::importer::run_pending(&state).await;
+
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 1,
+            failed: 0
+        }
+    );
+    let files = db::shows::files_of(&state.db, show_id).await.unwrap();
+    assert_eq!(files.len(), 3, "the moved file is recorded on the retry");
+    for (index, file) in files.iter().enumerate() {
+        let linked = db::shows::episodes_of_file(&state.db, file.id)
+            .await
+            .unwrap();
+        assert_eq!(linked.len(), 1, "{}", file.relative_path);
+        assert_eq!(linked[0].id, episode_ids[index]);
+    }
+    assert_eq!(std::fs::read(&target).unwrap(), b"episode 2");
+    let stored = db::downloads::find(&state.db, download_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, "imported");
+}
+
+#[tokio::test]
+async fn a_sabnzbd_pack_with_a_missing_planned_file_is_not_reported_as_imported() {
+    let (state, _dir) = direct_state().await;
+    enable_episode_renaming(&state).await;
+    let library = tempfile::tempdir().unwrap();
+    let downloads_dir = tempfile::tempdir().unwrap();
+    let (show_id, _episode_ids, download_id) =
+        sab_pack_download(&state, &library, &downloads_dir, false).await;
+    state
+        .db
+        .execute_unprepared(
+            "CREATE TRIGGER fail_episode_file BEFORE INSERT ON episode_files \
+             WHEN NEW.relative_path LIKE '%S01E02%' \
+             BEGIN SELECT RAISE(ABORT, 'write failed'); END",
+        )
+        .await
+        .unwrap();
+    let summary = api::importer::run_pending(&state).await;
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 0,
+            failed: 1
+        }
+    );
+    let moved = library
+        .path()
+        .join("Example Show")
+        .join("Season 1")
+        .join("Example Show - S01E02 - Episode 2 WEBDL-1080p.mkv");
+    std::fs::remove_file(&moved).unwrap();
+    state
+        .db
+        .execute_unprepared("DROP TRIGGER fail_episode_file")
+        .await
+        .unwrap();
+    assert!(
+        db::downloads::claim_import_retry(&state.db, download_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let summary = api::importer::run_pending(&state).await;
+
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 0,
+            failed: 1
+        }
+    );
+    let files = db::shows::files_of(&state.db, show_id).await.unwrap();
+    assert_eq!(
+        files.len(),
+        2,
+        "the unrecorded file is not reported imported"
+    );
+    let stored = db::downloads::find(&state.db, download_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, "importFailed");
+    assert!(stored.import_plan.is_some());
 }
 
 #[tokio::test]
