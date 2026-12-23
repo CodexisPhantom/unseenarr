@@ -4231,3 +4231,198 @@ async fn an_episode_upgrade_discards_old_subtitles_and_leaves_other_episodes() {
     paths.sort();
     assert_eq!(paths, [new_sub, other_sub]);
 }
+#[tokio::test]
+async fn an_episode_upgrade_with_the_same_stem_keeps_the_placed_sidecars() {
+    let (state, _dir) = direct_state().await;
+    let library = tempfile::tempdir().unwrap();
+    let downloads_dir = tempfile::tempdir().unwrap();
+    let (show_id, episode_ids) = seed_show(&state, &library.path().to_string_lossy()).await;
+    let profile_id = attach_import_show_profile(&state, show_id).await;
+    let show_dir = library.path().join("Example Show");
+    let season_dir = show_dir.join("Season 1");
+    std::fs::create_dir_all(&season_dir).unwrap();
+
+    let stem = "Example.Show.S01E01.1080p.WEBDL.x264-GRP";
+    let old_relative = format!("Season 1/{stem}.avi");
+    std::fs::write(show_dir.join(&old_relative), b"old episode").unwrap();
+    db::shows::create_episode_file(
+        &state.db,
+        &db::shows::NewEpisodeFile {
+            show_id,
+            show_profile_id: Some(profile_id),
+            relative_path: old_relative.clone(),
+            size: 11,
+            quality_id: 3,
+            release_group: None,
+            scene_name: None,
+            episode_ids: vec![episode_ids[0]],
+        },
+    )
+    .await
+    .unwrap();
+    let srt = format!("{stem}.en.srt");
+    let ass = format!("{stem}.en.ass");
+    db::history::record_imported_show(
+        &state.db,
+        Some(show_id),
+        Some(episode_ids[0]),
+        json!({
+            "relativePath": old_relative,
+            "sidecars": [srt, ass]
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+
+    let source = downloads_dir.path().join(format!("{stem}.mkv"));
+    std::fs::write(&source, b"new episode").unwrap();
+    std::fs::write(downloads_dir.path().join(&srt), b"new subtitle").unwrap();
+    std::fs::write(downloads_dir.path().join(&ass), b"new alternate").unwrap();
+    let download = db::downloads::create_for_show(
+        &state.db,
+        db::downloads::NewShowDownload {
+            show_profile_id: Some(profile_id),
+            show_id,
+            episode_ids: vec![episode_ids[0]],
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "hash-same-stem".into(),
+            release_title: stem.into(),
+            quality_id: 3,
+            custom_format_score: 0,
+            size: 11,
+            state: "completed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::downloads::set_content_path(&state.db, download.id, &source.to_string_lossy())
+        .await
+        .unwrap();
+
+    let summary = api::importer::run_pending(&state).await;
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 1,
+            failed: 0
+        }
+    );
+    assert!(!show_dir.join(&old_relative).exists());
+    assert!(season_dir.join(format!("{stem}.mkv")).exists());
+    assert!(season_dir.join(&srt).exists(), "the placed srt survives");
+    assert!(season_dir.join(&ass).exists(), "the placed ass survives");
+}
+
+#[tokio::test]
+async fn an_episode_upgrade_keeps_a_multi_episode_file_for_unreplaced_episodes() {
+    let (state, _dir) = direct_state().await;
+    let library = tempfile::tempdir().unwrap();
+    let downloads_dir = tempfile::tempdir().unwrap();
+    let (show_id, episode_ids) = seed_show(&state, &library.path().to_string_lossy()).await;
+    let profile_id = attach_import_show_profile(&state, show_id).await;
+    let show_dir = library.path().join("Example Show");
+    let season_dir = show_dir.join("Season 1");
+    std::fs::create_dir_all(&season_dir).unwrap();
+
+    let old_stem = "Example.Show.S01E01E02.720p.WEBDL.x264-GRP";
+    let old_relative = format!("Season 1/{old_stem}.mkv");
+    std::fs::write(show_dir.join(&old_relative), b"old episodes").unwrap();
+    let old = db::shows::create_episode_file(
+        &state.db,
+        &db::shows::NewEpisodeFile {
+            show_id,
+            show_profile_id: Some(profile_id),
+            relative_path: old_relative.clone(),
+            size: 12,
+            quality_id: 3,
+            release_group: None,
+            scene_name: None,
+            episode_ids: vec![episode_ids[0], episode_ids[1]],
+        },
+    )
+    .await
+    .unwrap();
+    let old_sub = format!("Season 1/{old_stem}.en.srt");
+    std::fs::write(show_dir.join(&old_sub), b"old subtitle").unwrap();
+    db::subtitles::record_external(
+        &state.db,
+        db::subtitles::Target::EpisodeFile(old.id),
+        &[db::subtitles::Found {
+            language: "en".into(),
+            kind: unseenarr_core::subtitle::Kind::Normal,
+            relative_path: old_sub.clone(),
+        }],
+    )
+    .await
+    .unwrap();
+
+    let new_stem = "Example.Show.S01E01.1080p.WEBDL.x264-GRP";
+    let source = downloads_dir.path().join(format!("{new_stem}.mkv"));
+    std::fs::write(&source, b"new episode").unwrap();
+    let download = db::downloads::create_for_show(
+        &state.db,
+        db::downloads::NewShowDownload {
+            show_profile_id: Some(profile_id),
+            show_id,
+            episode_ids: vec![episode_ids[0]],
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "hash-partial".into(),
+            release_title: new_stem.into(),
+            quality_id: 3,
+            custom_format_score: 0,
+            size: 11,
+            state: "completed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::downloads::set_content_path(&state.db, download.id, &source.to_string_lossy())
+        .await
+        .unwrap();
+
+    let summary = api::importer::run_pending(&state).await;
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 1,
+            failed: 0
+        }
+    );
+    assert!(show_dir.join(&old_relative).exists());
+    assert!(show_dir.join(&old_sub).exists());
+    assert!(season_dir.join(format!("{new_stem}.mkv")).exists());
+    let old_links = db::shows::episodes_of_file(&state.db, old.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        old_links
+            .iter()
+            .map(|episode| episode.id)
+            .collect::<Vec<_>>(),
+        [episode_ids[1]]
+    );
+    let new_file = db::shows::files_of(&state.db, show_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|file| file.relative_path == format!("Season 1/{new_stem}.mkv"))
+        .expect("the new episode file");
+    let new_links = db::shows::episodes_of_file(&state.db, new_file.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        new_links
+            .iter()
+            .map(|episode| episode.id)
+            .collect::<Vec<_>>(),
+        [episode_ids[0]]
+    );
+    let rows = db::subtitles::of_show(&state.db, show_id).await.unwrap();
+    assert!(
+        rows.iter().any(|row| row.relative_path == old_sub),
+        "the old subtitle row stays with its file"
+    );
+}

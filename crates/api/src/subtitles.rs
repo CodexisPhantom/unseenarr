@@ -3,7 +3,7 @@
 //! to a video are recorded when a library folder is adopted and when a
 //! movie is scanned again; nothing on disk is changed.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::path::{Path as FsPath, PathBuf};
@@ -56,6 +56,14 @@ pub(crate) enum HistoryOwner {
     Show(i32),
 }
 
+/// The video file whose subtitle files are discarded.
+#[derive(Clone, Copy)]
+pub(crate) struct VideoFile<'a> {
+    pub target: db::subtitles::Target,
+    pub relative_path: &'a str,
+    pub added_at: &'a str,
+}
+
 #[derive(Debug)]
 pub(crate) enum DiscardSubtitlesError {
     Lookup(String),
@@ -75,93 +83,185 @@ impl fmt::Display for DiscardSubtitlesError {
 
 impl std::error::Error for DiscardSubtitlesError {}
 
-/// Discards the files of the subtitle rows of a video file and the sidecars
-/// its import history recorded for that video. The rows are read before the
-/// video row is deleted, because that cascade removes them. History sidecars
-/// cover files with no row, such as a second sidecar of the same language and
-/// kind. Paths in `keep` belong to the replacement file and stay. A subtitle
-/// whose file is already gone loses only its row.
-pub(crate) async fn discard_subtitles(
-    db: &DatabaseConnection,
-    dir: &FsPath,
-    target: db::subtitles::Target,
-    video_relative: &str,
-    history: HistoryOwner,
-    keep: &[PathBuf],
-    discard: DiscardTarget<'_>,
-) -> Result<(), DiscardSubtitlesError> {
-    let rows = db::subtitles::of_file(db, target)
-        .await
+/// Subtitle files of a video file, checked before the video file is
+/// discarded and moved afterwards. The subtitle rows are removed by the
+/// foreign key cascade when the video row is deleted. This operation deletes
+/// no rows.
+pub(crate) struct SubtitleDiscard {
+    entries: Vec<(PathBuf, String)>,
+    bin: Option<PathBuf>,
+}
+
+impl SubtitleDiscard {
+    /// Reads the subtitle rows and import history of `video` and checks every
+    /// path and the recycle bin before the caller discards the video file.
+    /// History sidecars cover files with no row, such as a second sidecar of
+    /// the same language and kind. Paths in `keep` belong to the replacement
+    /// file and stay, as do paths a subtitle row of another video file of the
+    /// same owner still holds. History entries belong to `video` when they
+    /// record its id or are not older than its row.
+    pub(crate) async fn prepare(
+        db: &DatabaseConnection,
+        dir: &FsPath,
+        video: VideoFile<'_>,
+        history: HistoryOwner,
+        keep: &[PathBuf],
+        discard: DiscardTarget<'_>,
+    ) -> Result<Self, DiscardSubtitlesError> {
+        let target = video.target;
+        let rows = db::subtitles::of_file(db, target)
+            .await
+            .map_err(|error| DiscardSubtitlesError::Lookup(error.to_string()))?;
+        let mut relatives: BTreeMap<String, String> = BTreeMap::new();
+        let mut add = |relative: String| {
+            relatives.entry(relative.to_lowercase()).or_insert(relative);
+        };
+        for row in rows {
+            add(row.relative_path);
+        }
+
+        let other_rows = match history {
+            HistoryOwner::Movie(movie_id) => db::subtitles::of_movie(db, movie_id).await,
+            HistoryOwner::Show(show_id) => db::subtitles::of_show(db, show_id).await,
+        }
         .map_err(|error| DiscardSubtitlesError::Lookup(error.to_string()))?;
-    let mut relatives: BTreeSet<String> = rows.into_iter().map(|row| row.relative_path).collect();
-    let entries = match history {
-        HistoryOwner::Movie(movie_id) => db::history::imported(db, movie_id).await,
-        HistoryOwner::Show(show_id) => db::history::imported_show(db, show_id).await,
-    };
-    match entries {
-        Ok(entries) => {
-            for entry in entries {
-                let Ok(data) = serde_json::from_str::<serde_json::Value>(&entry.data) else {
-                    continue;
-                };
-                if data["relativePath"].as_str() != Some(video_relative) {
-                    continue;
-                }
-                for name in data["sidecars"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|name| name.as_str())
-                {
-                    let relative = match video_relative.rsplit_once('/') {
-                        Some((folder, _)) => format!("{folder}/{name}"),
-                        None => name.to_owned(),
+        let other_owned: HashSet<String> = other_rows
+            .into_iter()
+            .filter(|row| match target {
+                db::subtitles::Target::MovieFile(id) => row.movie_file_id != Some(id),
+                db::subtitles::Target::EpisodeFile(id) => row.episode_file_id != Some(id),
+            })
+            .map(|row| row.relative_path.to_lowercase())
+            .collect();
+
+        let entries = match history {
+            HistoryOwner::Movie(movie_id) => db::history::imported(db, movie_id).await,
+            HistoryOwner::Show(show_id) => db::history::imported_show(db, show_id).await,
+        };
+        match entries {
+            Ok(entries) => {
+                for entry in entries {
+                    let Ok(data) = serde_json::from_str::<serde_json::Value>(&entry.data) else {
+                        continue;
                     };
-                    relatives.insert(relative);
+                    match data.get("fileId").and_then(serde_json::Value::as_i64) {
+                        Some(file_id) if file_id != i64::from(target.file_id()) => continue,
+                        Some(_) => {}
+                        None if entry.created_at.as_str() < video.added_at => continue,
+                        None => {}
+                    }
+                    if !data["relativePath"]
+                        .as_str()
+                        .is_some_and(|path| same_name(path, video.relative_path))
+                    {
+                        continue;
+                    }
+                    for name in data["sidecars"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|name| name.as_str())
+                    {
+                        if !one_normal_component(name) {
+                            tracing::warn!(
+                                file = target.file_id(),
+                                name,
+                                "skipped an invalid subtitle sidecar name in the import history"
+                            );
+                            continue;
+                        }
+                        let relative = match video.relative_path.rsplit_once('/') {
+                            Some((folder, _)) => format!("{folder}/{name}"),
+                            None => name.to_owned(),
+                        };
+                        add(relative);
+                    }
                 }
             }
+            Err(error) => {
+                tracing::warn!(%error, "could not read the import history for subtitle files");
+            }
         }
-        Err(error) => {
-            tracing::warn!(%error, "could not read the import history for subtitle files");
+
+        let mut candidates = Vec::new();
+        for relative in relatives.into_values() {
+            let Some(path) = movie_file_path(dir, &relative) else {
+                return Err(DiscardSubtitlesError::UnsafePath(relative));
+            };
+            if other_owned.contains(&relative.to_lowercase()) {
+                continue;
+            }
+            if keep.iter().any(|kept| same_path(kept, &path)) {
+                continue;
+            }
+            candidates.push((path, relative));
         }
-    }
-    for relative in relatives {
-        let Some(path) = movie_file_path(dir, &relative) else {
-            return Err(DiscardSubtitlesError::UnsafePath(relative));
+
+        let bin = match discard {
+            DiscardTarget::State(state) => crate::recycle_bin::resolve(state)
+                .await
+                .map_err(DiscardSubtitlesError::Discard)?,
+            DiscardTarget::Bin(bin) => {
+                if let Some(bin) = bin {
+                    crate::recycle_bin::validate_bin(db, bin)
+                        .await
+                        .map_err(DiscardSubtitlesError::Discard)?;
+                }
+                bin.map(FsPath::to_path_buf)
+            }
         };
-        if keep.iter().any(|kept| kept == &path) {
-            continue;
+
+        Ok(Self {
+            entries: candidates,
+            bin,
+        })
+    }
+
+    /// Discards the prepared subtitle files. A file that is already gone is
+    /// skipped.
+    pub(crate) async fn execute(self) -> Result<(), DiscardSubtitlesError> {
+        if self.entries.is_empty() {
+            return Ok(());
         }
-        match discard {
-            DiscardTarget::State(state) => {
-                match tokio::fs::symlink_metadata(&path).await {
+        let bin = self.bin;
+        tokio::task::spawn_blocking(move || -> io::Result<()> {
+            for (path, relative) in self.entries {
+                match std::fs::symlink_metadata(&path) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(DiscardSubtitlesError::Discard(error)),
+                    Err(error) => return Err(error),
                     Ok(_) => {}
                 }
-                crate::recycle_bin::discard(state, path, &relative)
-                    .await
-                    .map_err(DiscardSubtitlesError::Discard)?;
+                crate::recycle_bin::discard_with(bin.as_deref(), &path, &relative)?;
             }
-            DiscardTarget::Bin(bin) => {
-                let bin = bin.map(FsPath::to_path_buf);
-                tokio::task::spawn_blocking(move || -> io::Result<()> {
-                    match std::fs::symlink_metadata(&path) {
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-                        Err(error) => return Err(error),
-                        Ok(_) => {}
-                    }
-                    crate::recycle_bin::discard_with(bin.as_deref(), &path, &relative)
-                })
-                .await
-                .map_err(|error| {
-                    DiscardSubtitlesError::Discard(io::Error::other(error.to_string()))
-                })?
-                .map_err(DiscardSubtitlesError::Discard)?;
-            }
-        }
+            Ok(())
+        })
+        .await
+        .map_err(|error| DiscardSubtitlesError::Discard(io::Error::other(error.to_string())))?
+        .map_err(DiscardSubtitlesError::Discard)
     }
-    Ok(())
+}
+
+fn same_name(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+fn same_path(a: &FsPath, b: &FsPath) -> bool {
+    let normalize = |path: &FsPath| path.to_string_lossy().replace('\\', "/");
+    same_name(&normalize(a), &normalize(b))
+}
+
+fn one_normal_component(name: &str) -> bool {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return false;
+    }
+    let mut parts = FsPath::new(name).components();
+    matches!(parts.next(), Some(std::path::Component::Normal(_))) && parts.next().is_none()
 }
 
 /// What a subtitle is for.

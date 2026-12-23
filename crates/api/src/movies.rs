@@ -1032,14 +1032,14 @@ pub async fn delete_file(
         .ok_or_else(|| failed(format!("unsafe folder name {:?}", movie.folder_name)))?;
     let path = movie_file_path(&dir, &file.relative_path)
         .ok_or_else(|| failed(format!("unsafe file path {:?}", file.relative_path)))?;
-    crate::recycle_bin::discard(&state, path, &file.relative_path)
-        .await
-        .map_err(crate::recycle_bin::discard_failed)?;
-    crate::subtitles::discard_subtitles(
+    let subtitles = crate::subtitles::SubtitleDiscard::prepare(
         &state.db,
         &dir,
-        db::subtitles::Target::MovieFile(fid),
-        &file.relative_path,
+        crate::subtitles::VideoFile {
+            target: db::subtitles::Target::MovieFile(fid),
+            relative_path: &file.relative_path,
+            added_at: &file.added_at,
+        },
         crate::subtitles::HistoryOwner::Movie(movie.id),
         &[],
         crate::subtitles::DiscardTarget::State(&state),
@@ -1051,6 +1051,17 @@ pub async fn delete_file(
         }
         error => failed(error),
     })?;
+    crate::recycle_bin::discard(&state, path, &file.relative_path)
+        .await
+        .map_err(crate::recycle_bin::discard_failed)?;
+    if let Err(error) = subtitles.execute().await {
+        tracing::warn!(
+            file = fid,
+            path = %file.relative_path,
+            %error,
+            "could not discard the deleted file's subtitles"
+        );
+    }
     db::movies::delete_file(&state.db, fid)
         .await
         .map_err(failed)?;

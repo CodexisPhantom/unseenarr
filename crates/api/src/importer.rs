@@ -1106,6 +1106,7 @@ async fn repair_movie_target(
         "clientDownloadId": download.client_download_id,
         "sourcePath": download.content_path,
         "relativePath": repair.relative,
+        "fileId": file_id,
         "qualityId": download.quality_id,
         "size": repair.size,
         "hardlink": false,
@@ -1567,6 +1568,7 @@ pub(crate) async fn import_with(
         "clientDownloadId": download.client_download_id,
         "sourcePath": content,
         "relativePath": relative,
+        "fileId": file_id,
         "qualityId": download.quality_id,
         "size": size,
         "hardlink": placement.hardlinked,
@@ -1987,7 +1989,7 @@ pub(crate) async fn import_tv_with(
                 linked.iter().map(|episode| episode.id).collect();
             if linked_ids == ids.iter().copied().collect() && target.exists() {
                 let deleted_files =
-                    match replace_covered_episodes(context, &show_dir, existing, &ids).await {
+                    match replace_covered_episodes(context, &show_dir, existing, &ids, &[]).await {
                         Ok(deleted_files) => deleted_files,
                         Err(error) => {
                             if first_error.is_none() {
@@ -2154,13 +2156,15 @@ pub(crate) async fn import_tv_with(
         )
         .await;
 
-        let deleted_files = replace_covered_episodes(context, &show_dir, &file, &ids).await?;
+        let deleted_files =
+            replace_covered_episodes(context, &show_dir, &file, &ids, &placed_sidecars).await?;
 
         let history = serde_json::json!({
             "downloadId": download.id,
             "clientDownloadId": download.client_download_id,
             "sourcePath": content,
             "relativePath": relative,
+            "fileId": file.id,
             "episodeIds": ids,
             "qualityId": download.quality_id,
             "size": size,
@@ -2243,6 +2247,7 @@ pub(crate) async fn import_tv_with(
                     &show_dir,
                     existing,
                     &entry.episode_ids,
+                    &[],
                 )
                 .await
                 {
@@ -2342,21 +2347,29 @@ pub(crate) async fn import_tv_with(
             &season_folder,
         )
         .await;
-        let deleted_files =
-            match replace_covered_episodes(context, &show_dir, &file, &entry.episode_ids).await {
-                Ok(deleted_files) => deleted_files,
-                Err(error) => {
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                    continue;
+        let deleted_files = match replace_covered_episodes(
+            context,
+            &show_dir,
+            &file,
+            &entry.episode_ids,
+            &placed_sidecars,
+        )
+        .await
+        {
+            Ok(deleted_files) => deleted_files,
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
                 }
-            };
+                continue;
+            }
+        };
         let history = serde_json::json!({
             "downloadId": download.id,
             "clientDownloadId": download.client_download_id,
             "sourcePath": content,
             "relativePath": relative,
+            "fileId": file.id,
             "episodeIds": &entry.episode_ids,
             "qualityId": download.quality_id,
             "size": size,
@@ -2458,8 +2471,9 @@ async fn replace_covered_episodes(
     show_dir: &Path,
     file: &db::entities::episode_files::Model,
     ids: &[i32],
+    placed_sidecars: &[PathBuf],
 ) -> Result<Vec<DeletedFile>, ImportError> {
-    let mut deleted_files = Vec::new();
+    let mut olds: Vec<db::entities::episode_files::Model> = Vec::new();
     for episode_id in ids {
         let covering = db::shows::files_of_episode(context.db, *episode_id)
             .await
@@ -2470,47 +2484,107 @@ async fn replace_covered_episodes(
                 // each profile holds its own file per episode.
                 continue;
             }
-            db::shows::unlink_episodes(context.db, old.id, &[*episode_id])
-                .await
-                .map_err(failed)?;
-            let remaining = db::shows::episodes_of_file(context.db, old.id)
-                .await
-                .map_err(failed)?;
-            if remaining.is_empty() {
-                // A file recorded outside the show folder is forgotten,
-                // but never removed from disk.
-                if let Some(old_path) = crate::movies::movie_file_path(show_dir, &old.relative_path)
-                {
-                    deleted_files.push(DeletedFile::of_episode(&old));
-                    let bin = context.recycle_bin.clone();
-                    let rel = old.relative_path.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        crate::recycle_bin::discard_with(bin.as_deref(), &old_path, &rel)
-                    })
-                    .await;
-                    let keep = [show_dir.join(&file.relative_path)];
-                    crate::subtitles::discard_subtitles(
-                        context.db,
-                        show_dir,
-                        db::subtitles::Target::EpisodeFile(old.id),
-                        &old.relative_path,
-                        crate::subtitles::HistoryOwner::Show(old.show_id),
-                        &keep,
-                        crate::subtitles::DiscardTarget::Bin(context.recycle_bin.as_deref()),
-                    )
-                    .await
-                    .map_err(|error| match error {
-                        crate::subtitles::DiscardSubtitlesError::Discard(error) => {
-                            ImportError::Io(error)
-                        }
-                        error => failed(error),
-                    })?;
-                } else {
-                    tracing::warn!(file = old.id, path = %old.relative_path, "kept a replaced file outside the show folder");
-                }
-                db::shows::delete_episode_file(context.db, old.id)
+            if !olds.iter().any(|existing| existing.id == old.id) {
+                olds.push(old);
+            }
+        }
+    }
+
+    let covered: std::collections::HashSet<i32> = ids.iter().copied().collect();
+    let keep: Vec<PathBuf> = std::iter::once(show_dir.join(&file.relative_path))
+        .chain(placed_sidecars.iter().cloned())
+        .collect();
+    enum Removal {
+        Kept,
+        Forgotten,
+        Removed {
+            path: PathBuf,
+            subtitles: crate::subtitles::SubtitleDiscard,
+        },
+    }
+
+    let mut plans: Vec<(db::entities::episode_files::Model, Removal)> = Vec::new();
+    for old in olds {
+        let linked = db::shows::episodes_of_file(context.db, old.id)
+            .await
+            .map_err(failed)?;
+        if linked.iter().any(|episode| !covered.contains(&episode.id)) {
+            plans.push((old, Removal::Kept));
+            continue;
+        }
+        // A file recorded outside the show folder is forgotten, but never
+        // removed from disk.
+        let Some(old_path) = crate::movies::movie_file_path(show_dir, &old.relative_path) else {
+            tracing::warn!(file = old.id, path = %old.relative_path, "kept a replaced file outside the show folder");
+            plans.push((old, Removal::Forgotten));
+            continue;
+        };
+        let subtitles = crate::subtitles::SubtitleDiscard::prepare(
+            context.db,
+            show_dir,
+            crate::subtitles::VideoFile {
+                target: db::subtitles::Target::EpisodeFile(old.id),
+                relative_path: &old.relative_path,
+                added_at: &old.added_at,
+            },
+            crate::subtitles::HistoryOwner::Show(old.show_id),
+            &keep,
+            crate::subtitles::DiscardTarget::Bin(context.recycle_bin.as_deref()),
+        )
+        .await
+        .map_err(|error| match error {
+            crate::subtitles::DiscardSubtitlesError::Discard(error) => ImportError::Io(error),
+            error => failed(error),
+        })?;
+        plans.push((
+            old,
+            Removal::Removed {
+                path: old_path,
+                subtitles,
+            },
+        ));
+    }
+
+    let mut deleted_files = Vec::new();
+    for (old, removal) in plans {
+        match removal {
+            Removal::Kept => {
+                db::shows::unlink_episodes(context.db, old.id, ids)
                     .await
                     .map_err(failed)?;
+            }
+            Removal::Forgotten => {
+                if let Err(error) = db::shows::delete_episode_file(context.db, old.id).await {
+                    tracing::warn!(file = old.id, %error, "could not forget the replaced file");
+                }
+            }
+            Removal::Removed { path, subtitles } => {
+                deleted_files.push(DeletedFile::of_episode(&old));
+                let log_path = path.clone();
+                let bin = context.recycle_bin.clone();
+                let relative = old.relative_path.clone();
+                let removed = tokio::task::spawn_blocking(move || {
+                    crate::recycle_bin::discard_with(bin.as_deref(), &path, &relative)
+                })
+                .await;
+                let gone = match removed {
+                    Ok(Ok(())) => true,
+                    Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => true,
+                    Ok(Err(error)) => {
+                        tracing::warn!(path = %log_path.display(), %error, "could not remove the replaced file");
+                        false
+                    }
+                    Err(error) => {
+                        tracing::warn!(path = %log_path.display(), %error, "could not remove the replaced file");
+                        false
+                    }
+                };
+                if gone && let Err(error) = subtitles.execute().await {
+                    tracing::warn!(file = old.id, path = %old.relative_path, %error, "could not remove the replaced file's subtitles");
+                }
+                if let Err(error) = db::shows::delete_episode_file(context.db, old.id).await {
+                    tracing::warn!(file = old.id, %error, "could not forget the replaced file");
+                }
             }
         }
     }
@@ -2713,6 +2787,26 @@ async fn remove_replaced(
         tracing::warn!(file = old.id, path = %old.relative_path, "kept a replaced file outside the movie folder");
         return;
     };
+    let subtitles = match crate::subtitles::SubtitleDiscard::prepare(
+        db,
+        &dir,
+        crate::subtitles::VideoFile {
+            target: db::subtitles::Target::MovieFile(old.id),
+            relative_path: &old.relative_path,
+            added_at: &old.added_at,
+        },
+        crate::subtitles::HistoryOwner::Movie(old.movie_id),
+        keep,
+        crate::subtitles::DiscardTarget::Bin(bin),
+    )
+    .await
+    {
+        Ok(subtitles) => subtitles,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "could not prepare to remove the replaced file's subtitles");
+            return;
+        }
+    };
     let removal = path.clone();
     let bin_for_removal = bin.map(Path::to_path_buf);
     let relative = old.relative_path.clone();
@@ -2731,19 +2825,8 @@ async fn remove_replaced(
             return;
         }
     }
-    if let Err(error) = crate::subtitles::discard_subtitles(
-        db,
-        &dir,
-        db::subtitles::Target::MovieFile(old.id),
-        &old.relative_path,
-        crate::subtitles::HistoryOwner::Movie(old.movie_id),
-        keep,
-        crate::subtitles::DiscardTarget::Bin(bin),
-    )
-    .await
-    {
+    if let Err(error) = subtitles.execute().await {
         tracing::warn!(path = %path.display(), %error, "could not remove the replaced file's subtitles");
-        return;
     }
     if let Err(error) = db::movies::delete_file(db, old.id).await {
         tracing::warn!(file = old.id, %error, "could not forget the replaced file");
