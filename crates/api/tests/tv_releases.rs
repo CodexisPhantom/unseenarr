@@ -115,6 +115,30 @@ async fn enable_episode_renaming(state: &AppState) {
         .unwrap();
 }
 
+async fn attach_show_profile(state: &AppState, show_id: i32) -> i32 {
+    let existing = db::shows::profiles_of(&state.db, show_id).await.unwrap();
+    if let Some(link) = existing.first() {
+        return link.id;
+    }
+    let profiles = db::profiles::list_for_kind(&state.db, db::profiles::SHOW)
+        .await
+        .unwrap();
+    let profile = profiles
+        .iter()
+        .find(|profile| profile.name == "Any")
+        .or_else(|| profiles.first())
+        .expect("a show quality profile");
+    db::shows::add_profile(&state.db, show_id, profile.id)
+        .await
+        .unwrap();
+    db::shows::profiles_of(&state.db, show_id)
+        .await
+        .unwrap()
+        .first()
+        .unwrap()
+        .id
+}
+
 /// A monitored show with season 1 holding three aired episodes.
 async fn seed_show(state: &AppState, root_path: &str) -> (i32, Vec<i32>) {
     let folder = root_folders::ActiveModel {
@@ -961,7 +985,7 @@ async fn a_season_pack_fixture_imports_every_episode_with_the_sonarr_names() {
     let library = tempfile::tempdir().unwrap();
     let downloads_dir = tempfile::tempdir().unwrap();
     let (show_id, episode_ids) = seed_show(&state, &library.path().to_string_lossy()).await;
-
+    let profile_id = attach_show_profile(&state, show_id).await;
     let pack = downloads_dir.path();
     for number in 1..=3 {
         std::fs::write(
@@ -990,7 +1014,7 @@ async fn a_season_pack_fixture_imports_every_episode_with_the_sonarr_names() {
     let download = db::downloads::create_for_show(
         &state.db,
         db::downloads::NewShowDownload {
-            show_profile_id: None,
+            show_profile_id: Some(profile_id),
             show_id,
             episode_ids: episode_ids.clone(),
             indexer_id: None,
@@ -1103,6 +1127,7 @@ async fn sab_pack_download(
     with_skipped: bool,
 ) -> (i32, Vec<i32>, i32) {
     let (show_id, episode_ids) = seed_show(state, &library.path().to_string_lossy()).await;
+    let profile_id = attach_show_profile(state, show_id).await;
     let client_id = db::download_clients::create(
         &state.db,
         db::download_clients::Values {
@@ -1149,7 +1174,7 @@ async fn sab_pack_download(
     let download = db::downloads::create_for_show(
         &state.db,
         db::downloads::NewShowDownload {
-            show_profile_id: None,
+            show_profile_id: Some(profile_id),
             show_id,
             episode_ids: episode_ids.clone(),
             indexer_id: None,
@@ -1555,6 +1580,422 @@ async fn a_sabnzbd_pack_with_a_missing_planned_file_is_not_reported_as_imported(
 }
 
 #[tokio::test]
+async fn a_colliding_episode_target_is_removed_from_the_plan_and_not_claimed() {
+    let (state, _dir) = direct_state().await;
+    enable_episode_renaming(&state).await;
+    let library = tempfile::tempdir().unwrap();
+    let downloads_dir = tempfile::tempdir().unwrap();
+    let (show_id, episode_ids) = seed_show(&state, &library.path().to_string_lossy()).await;
+    let profile_id = attach_show_profile(&state, show_id).await;
+    let show_dir = library.path().join("Example Show");
+    let old_relative = "Season 1/Example Show - S01E01 - Episode 1 WEBDL-720p.mkv";
+    let old_path = show_dir.join(old_relative);
+    std::fs::create_dir_all(old_path.parent().unwrap()).unwrap();
+    std::fs::write(&old_path, b"old episode").unwrap();
+    let old = db::shows::create_episode_file(
+        &state.db,
+        &db::shows::NewEpisodeFile {
+            show_id,
+            show_profile_id: Some(profile_id),
+            relative_path: old_relative.into(),
+            size: 11,
+            quality_id: 3,
+            release_group: None,
+            scene_name: Some("Example.Show.S01E01.720p.WEBDL.x264-GRP".into()),
+            episode_ids: vec![episode_ids[0]],
+        },
+    )
+    .await
+    .unwrap();
+    let foreign_relative = "Season 1/Example Show - S01E01 - Episode 1 WEBDL-1080p.mkv";
+    let foreign_path = show_dir.join(foreign_relative);
+    std::fs::write(&foreign_path, b"foreign episode").unwrap();
+    let source = downloads_dir
+        .path()
+        .join("Example.Show.S01E01.1080p.WEBDL.x264-GRP.mkv");
+    std::fs::write(&source, b"new episode").unwrap();
+    let download = db::downloads::create_for_show(
+        &state.db,
+        db::downloads::NewShowDownload {
+            show_profile_id: Some(profile_id),
+            show_id,
+            episode_ids: vec![episode_ids[0]],
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "hash-collision".into(),
+            release_title: "Example.Show.S01E01.1080p.WEBDL.x264-GRP".into(),
+            quality_id: 3,
+            custom_format_score: 0,
+            size: 11,
+            state: "completed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::downloads::set_content_path(
+        &state.db,
+        download.id,
+        &downloads_dir.path().to_string_lossy(),
+    )
+    .await
+    .unwrap();
+
+    let summary = api::importer::run_pending(&state).await;
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 0,
+            failed: 1
+        }
+    );
+    assert_eq!(std::fs::read(&foreign_path).unwrap(), b"foreign episode");
+    let stored = db::downloads::find(&state.db, download.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, "importFailed");
+    assert!(
+        stored.import_plan.is_none(),
+        "the failed placement is removed from the plan"
+    );
+
+    std::fs::remove_file(&source).unwrap();
+    assert!(
+        db::downloads::claim_import_retry(&state.db, download.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let summary = api::importer::run_pending(&state).await;
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 0,
+            failed: 1
+        }
+    );
+    assert_eq!(std::fs::read(&foreign_path).unwrap(), b"foreign episode");
+    let files = db::shows::files_of(&state.db, show_id).await.unwrap();
+    assert_eq!(files.len(), 1, "the foreign file is not claimed");
+    assert_eq!(files[0].id, old.id);
+    assert_eq!(std::fs::read(&old_path).unwrap(), b"old episode");
+}
+
+#[tokio::test]
+async fn a_recovered_episode_row_finishes_replacing_the_old_file() {
+    let (state, _dir) = direct_state().await;
+    enable_episode_renaming(&state).await;
+    let library = tempfile::tempdir().unwrap();
+    let downloads_dir = tempfile::tempdir().unwrap();
+    let (show_id, episode_ids) = seed_show(&state, &library.path().to_string_lossy()).await;
+    let profile_id = attach_show_profile(&state, show_id).await;
+    let show_dir = library.path().join("Example Show");
+    let old_relative = "Season 1/Example Show - S01E01 - Episode 1 WEBDL-720p.mkv";
+    let old_path = show_dir.join(old_relative);
+    std::fs::create_dir_all(old_path.parent().unwrap()).unwrap();
+    std::fs::write(&old_path, b"old episode").unwrap();
+    db::shows::create_episode_file(
+        &state.db,
+        &db::shows::NewEpisodeFile {
+            show_id,
+            show_profile_id: Some(profile_id),
+            relative_path: old_relative.into(),
+            size: 11,
+            quality_id: 3,
+            release_group: None,
+            scene_name: Some("Example.Show.S01E01.720p.WEBDL.x264-GRP".into()),
+            episode_ids: vec![episode_ids[0]],
+        },
+    )
+    .await
+    .unwrap();
+    let new_relative = "Season 1/Example Show - S01E01 - Episode 1 WEBDL-1080p.mkv";
+    let new_path = show_dir.join(new_relative);
+    std::fs::write(&new_path, b"new episode").unwrap();
+    let new = db::shows::create_episode_file(
+        &state.db,
+        &db::shows::NewEpisodeFile {
+            show_id,
+            show_profile_id: Some(profile_id),
+            relative_path: new_relative.into(),
+            size: 11,
+            quality_id: 3,
+            release_group: None,
+            scene_name: Some("Example.Show.S01E01.1080p.WEBDL.x264-GRP".into()),
+            episode_ids: vec![episode_ids[0]],
+        },
+    )
+    .await
+    .unwrap();
+    let plan = json!({"files": [{
+        "source": downloads_dir
+            .path()
+            .join("Example.Show.S01E01.1080p.WEBDL.x264-GRP.mkv")
+            .to_string_lossy(),
+        "relative_path": new_relative,
+        "episode_ids": [episode_ids[0]],
+    }]});
+    let download = db::downloads::create_for_show(
+        &state.db,
+        db::downloads::NewShowDownload {
+            show_profile_id: Some(profile_id),
+            show_id,
+            episode_ids: vec![episode_ids[0]],
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "hash-recover".into(),
+            release_title: "Example.Show.S01E01.1080p.WEBDL.x264-GRP".into(),
+            quality_id: 3,
+            custom_format_score: 0,
+            size: 11,
+            state: "completed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::downloads::set_content_path(
+        &state.db,
+        download.id,
+        &downloads_dir.path().to_string_lossy(),
+    )
+    .await
+    .unwrap();
+    db::downloads::set_import_plan(&state.db, download.id, Some(plan))
+        .await
+        .unwrap();
+
+    let summary = api::importer::run_pending(&state).await;
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 1,
+            failed: 0
+        }
+    );
+    assert!(!old_path.exists(), "the replaced file is removed");
+    assert_eq!(std::fs::read(&new_path).unwrap(), b"new episode");
+    let files = db::shows::files_of(&state.db, show_id).await.unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].id, new.id);
+    let linked = db::shows::episodes_of_file(&state.db, new.id)
+        .await
+        .unwrap();
+    assert_eq!(linked.len(), 1);
+    assert_eq!(linked[0].id, episode_ids[0]);
+    let stored = db::downloads::find(&state.db, download.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, "imported");
+    assert!(stored.import_plan.is_none());
+}
+
+#[tokio::test]
+async fn a_tv_import_requires_the_download_profile() {
+    let (state, _dir) = direct_state().await;
+    enable_episode_renaming(&state).await;
+    let library = tempfile::tempdir().unwrap();
+    let downloads_dir = tempfile::tempdir().unwrap();
+    let (show_id, episode_ids) = seed_show(&state, &library.path().to_string_lossy()).await;
+    let source = downloads_dir
+        .path()
+        .join("Example.Show.S01E01.1080p.WEBDL.x264-GRP.mkv");
+    std::fs::write(&source, b"episode 1").unwrap();
+    let download = db::downloads::create_for_show(
+        &state.db,
+        db::downloads::NewShowDownload {
+            show_profile_id: None,
+            show_id,
+            episode_ids: vec![episode_ids[0]],
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "hash-no-profile".into(),
+            release_title: "Example.Show.S01E01.1080p.WEBDL.x264-GRP".into(),
+            quality_id: 3,
+            custom_format_score: 0,
+            size: 11,
+            state: "completed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::downloads::set_content_path(&state.db, download.id, &source.to_string_lossy())
+        .await
+        .unwrap();
+
+    let summary = api::importer::run_pending(&state).await;
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 0,
+            failed: 1
+        }
+    );
+    let stored = db::downloads::find(&state.db, download.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        stored
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("no show profile"),
+        "{:?}",
+        stored.error
+    );
+    assert!(source.exists(), "the source is untouched");
+    assert!(
+        db::shows::files_of(&state.db, show_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn an_existing_unmanaged_episode_target_is_not_claimed() {
+    let (state, _dir) = direct_state().await;
+    enable_episode_renaming(&state).await;
+    let library = tempfile::tempdir().unwrap();
+    let downloads_dir = tempfile::tempdir().unwrap();
+    let (show_id, episode_ids) = seed_show(&state, &library.path().to_string_lossy()).await;
+    let profile_id = attach_show_profile(&state, show_id).await;
+    let show_dir = library.path().join("Example Show");
+    let relative = "Season 1/Example Show - S01E01 - Episode 1 WEBDL-1080p.mkv";
+    let target = show_dir.join(relative);
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::fs::write(&target, b"unmanaged").unwrap();
+    let existing = db::shows::create_episode_file(
+        &state.db,
+        &db::shows::NewEpisodeFile {
+            show_id,
+            show_profile_id: None,
+            relative_path: relative.into(),
+            size: 9,
+            quality_id: 3,
+            release_group: None,
+            scene_name: Some("Example.Show.S01E01.1080p.WEBDL.x264-GRP".into()),
+            episode_ids: vec![episode_ids[0]],
+        },
+    )
+    .await
+    .unwrap();
+    let source = downloads_dir
+        .path()
+        .join("Example.Show.S01E01.1080p.WEBDL.x264-GRP.mkv");
+    std::fs::write(&source, b"new episode").unwrap();
+    let download = db::downloads::create_for_show(
+        &state.db,
+        db::downloads::NewShowDownload {
+            show_profile_id: Some(profile_id),
+            show_id,
+            episode_ids: vec![episode_ids[0]],
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "hash-unmanaged".into(),
+            release_title: "Example.Show.S01E01.1080p.WEBDL.x264-GRP".into(),
+            quality_id: 3,
+            custom_format_score: 0,
+            size: 11,
+            state: "completed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::downloads::set_content_path(
+        &state.db,
+        download.id,
+        &downloads_dir.path().to_string_lossy(),
+    )
+    .await
+    .unwrap();
+
+    let summary = api::importer::run_pending(&state).await;
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 0,
+            failed: 1
+        }
+    );
+    assert!(source.exists());
+    assert_eq!(std::fs::read(&target).unwrap(), b"unmanaged");
+    let files = db::shows::files_of(&state.db, show_id).await.unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].id, existing.id);
+    assert_eq!(files[0].show_profile_id, None);
+}
+
+#[tokio::test]
+async fn a_failed_tv_plan_write_keeps_the_sources() {
+    let (state, _dir) = direct_state().await;
+    enable_episode_renaming(&state).await;
+    let library = tempfile::tempdir().unwrap();
+    let downloads_dir = tempfile::tempdir().unwrap();
+    let (show_id, _episode_ids, download_id) =
+        sab_pack_download(&state, &library, &downloads_dir, false).await;
+    state
+        .db
+        .execute_unprepared(
+            "CREATE TRIGGER fail_tv_plan BEFORE UPDATE OF import_plan ON downloads \
+             BEGIN SELECT RAISE(ABORT, 'plan write failed'); END",
+        )
+        .await
+        .unwrap();
+
+    let summary = api::importer::run_pending(&state).await;
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 0,
+            failed: 1
+        }
+    );
+    for number in 1..=3 {
+        let source = downloads_dir.path().join(format!(
+            "Example.Show.S01E{number:02}.1080p.WEBDL.x264-GRP.mkv"
+        ));
+        assert_eq!(
+            std::fs::read(&source).unwrap(),
+            format!("episode {number}").as_bytes()
+        );
+    }
+    let season_dir = library.path().join("Example Show").join("Season 1");
+    assert!(!season_dir.exists());
+    let stored = db::downloads::find(&state.db, download_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, "importFailed");
+    assert!(stored.import_plan.is_none());
+
+    state
+        .db
+        .execute_unprepared("DROP TRIGGER fail_tv_plan")
+        .await
+        .unwrap();
+    assert!(
+        db::downloads::claim_import_retry(&state.db, download_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let summary = api::importer::run_pending(&state).await;
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 1,
+            failed: 0
+        }
+    );
+    assert_eq!(
+        db::shows::files_of(&state.db, show_id).await.unwrap().len(),
+        3
+    );
+}
+
+#[tokio::test]
 async fn with_rename_episodes_off_an_imported_episode_keeps_its_original_name() {
     let (state, _dir) = direct_state().await;
     let library = tempfile::tempdir().unwrap();
@@ -1716,12 +2157,13 @@ async fn an_episode_upgrade_never_removes_a_file_outside_the_show_folder() {
     .await
     .unwrap();
     let title = "Example.Show.S01E01.1080p.WEBDL.x264-GRP";
+    let profile_id = attach_show_profile(&state, show_id).await;
     let source = outside.path().join(format!("{title}.mkv"));
     std::fs::write(&source, "new").unwrap();
     let download = db::downloads::create_for_show(
         &state.db,
         db::downloads::NewShowDownload {
-            show_profile_id: None,
+            show_profile_id: Some(profile_id),
             show_id,
             episode_ids: vec![episode_ids[0]],
             indexer_id: None,
@@ -1742,6 +2184,10 @@ async fn an_episode_upgrade_never_removes_a_file_outside_the_show_folder() {
     let summary = api::importer::run_pending(&state).await;
     assert_eq!(summary.imported, 1);
     let files = db::shows::files_of(&state.db, show_id).await.unwrap();
-    assert_eq!(files.len(), 1, "the upgrade replaced the recorded file");
+    assert_eq!(
+        files.len(),
+        2,
+        "the unmanaged file stays recorded and its file stays on disk"
+    );
     assert!(other.exists());
 }
