@@ -2554,6 +2554,9 @@ fn new_file(file: &MovieFileResource) -> NewFile {
             .iter()
             .filter_map(map::language_code)
             .collect(),
+        scene_name: non_empty(&file.scene_name),
+        release_group: non_empty(&file.release_group),
+        edition: non_empty(&file.edition),
     }
 }
 

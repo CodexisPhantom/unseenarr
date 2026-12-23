@@ -2529,3 +2529,126 @@ async fn a_5xx_indexer_is_backed_off() {
     );
     server.verify().await;
 }
+
+#[tokio::test]
+async fn an_imported_file_scores_the_same_as_the_release_it_came_from() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let now = db::now();
+    let group = custom_formats::ActiveModel {
+        name: Set("SPARKS".into()),
+        include_when_renaming: Set(false),
+        specifications: Set(json!([{
+            "name": "SPARKS",
+            "implementation": "ReleaseGroupSpecification",
+            "negate": false,
+            "required": true,
+            "fields": [{ "name": "value", "value": "^SPARKS$" }]
+        }])),
+        trash_id: Set(None),
+        trash_synced: Set(false),
+        created_at: Set(now.clone()),
+        updated_at: Set(now.clone()),
+        ..Default::default()
+    }
+    .insert(&fx.app.state.db)
+    .await
+    .unwrap();
+    let (status, profile) = fx
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/quality-profiles",
+            Some(json!({
+                "name": "Group Cutoff",
+                "upgradeAllowed": true,
+                "cutoff": 7,
+                "minFormatScore": 0,
+                "cutoffFormatScore": 200,
+                "minUpgradeFormatScore": 100,
+                "formatScores": [{ "customFormatId": group.id, "score": 100 }],
+                "items": [{ "type": "quality", "qualityId": 7, "allowed": true }]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{profile}");
+    let profile_id = profile["id"].as_i64().unwrap();
+    let movie = fx.add_matrix(&[profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap();
+    let movie_profile_id = movie["profiles"][0]["id"].as_i64().unwrap();
+
+    db::settings::set_bool(&fx.app.state.db, "naming.rename_movies", true)
+        .await
+        .unwrap();
+    let release_title = "The.Matrix.1999.1080p.BluRay.x264-SPARKS";
+    let source_dir = tempfile::tempdir().unwrap();
+    let source = source_dir.path().join(format!("{release_title}.mkv"));
+    std::fs::write(&source, b"movie").unwrap();
+    let download = db::downloads::create(
+        &fx.app.state.db,
+        db::downloads::NewDownload {
+            movie_id: movie_id as i32,
+            movie_profile_id: Some(movie_profile_id as i32),
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "group-score".into(),
+            release_title: release_title.into(),
+            quality_id: 7,
+            custom_format_score: 100,
+            size: 8000 * MIB as i64,
+            state: "completed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::downloads::set_content_path(&fx.app.state.db, download.id, &source.to_string_lossy())
+        .await
+        .unwrap();
+    api::importer::import_one(&fx.app.state, download.id)
+        .await
+        .unwrap();
+
+    let files = db::movies::files_of(&fx.app.state.db, movie_id as i32)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].release_group.as_deref(), Some("SPARKS"));
+
+    let server = MockServer::start().await;
+    mount_torznab(
+        &server,
+        "key",
+        torznab_feed(&[MockItem {
+            title: release_title,
+            guid: "same-release",
+            size: 8000 * MIB,
+            seeders: 10,
+            peers: 12,
+            download_url: Some("http://idx.test/same"),
+            magnet_url: None,
+            info_hash: None,
+            pub_date: None,
+        }]),
+    )
+    .await;
+    fx.add_indexer(json!({
+        "name": "Idx",
+        "url": server.uri(),
+        "apiKey": "key",
+    }))
+    .await;
+
+    let (status, reply) = fx
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{movie_id}/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let release = &reply["releases"][0];
+    assert_eq!(release["score"]["customFormatScore"], 100, "{reply}");
+    assert_eq!(release["accepted"], false, "{reply}");
+    assert_eq!(release["rejections"][0]["code"], "not_an_upgrade");
+}

@@ -415,6 +415,12 @@ pub struct NewFile {
     /// Lowercase ISO 639-1 language codes (or `"multi"`) parsed from the file or
     /// folder name.
     pub languages: Vec<String>,
+    /// The release name the file came from, when known.
+    pub scene_name: Option<String>,
+    /// The release group parsed from the release name or reported by the source.
+    pub release_group: Option<String>,
+    /// The edition parsed from the release name or reported by the source.
+    pub edition: Option<String>,
 }
 
 /// Adds a movie with its profiles (the first is primary) and tags in one
@@ -512,6 +518,9 @@ pub async fn create_with_files(
             relative_path: Set(file.relative_path.clone()),
             size: Set(file.size),
             quality_id: Set(file.quality_id),
+            release_group: Set(file.release_group.clone()),
+            edition: Set(file.edition.clone()),
+            scene_name: Set(file.scene_name.clone()),
             languages: Set(languages),
             movie_profile_id: Set(primary_profile.filter(|_| index == 0)),
             added_at: Set(crate::now()),
@@ -559,6 +568,9 @@ pub async fn adopt_files(
             relative_path: Set(file.relative_path.clone()),
             size: Set(file.size),
             quality_id: Set(file.quality_id),
+            release_group: Set(file.release_group.clone()),
+            edition: Set(file.edition.clone()),
+            scene_name: Set(file.scene_name.clone()),
             languages: Set(languages),
             movie_profile_id: Set(None),
             added_at: Set(crate::now()),
@@ -1160,6 +1172,9 @@ mod tests {
             size: 5,
             quality_id: 7,
             languages: vec!["en".into()],
+            scene_name: None,
+            release_group: None,
+            edition: None,
         }
     }
 
@@ -1183,6 +1198,31 @@ mod tests {
             adopt_files(&db, 999, &files).await,
             Err(MovieError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn adopted_files_keep_the_release_fields() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let id = movie(&db, 603, root).await.unwrap();
+        let file = NewFile {
+            relative_path: "a.mkv".into(),
+            size: 5,
+            quality_id: 7,
+            languages: Vec::new(),
+            scene_name: Some("The.Matrix.1999.Directors.Cut.1080p.BluRay.x264-SPARKS".into()),
+            release_group: Some("SPARKS".into()),
+            edition: Some("Directors Cut".into()),
+        };
+        adopt_files(&db, id, &[file]).await.unwrap();
+        let stored = files_of(&db, id).await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(
+            stored[0].scene_name.as_deref(),
+            Some("The.Matrix.1999.Directors.Cut.1080p.BluRay.x264-SPARKS")
+        );
+        assert_eq!(stored[0].release_group.as_deref(), Some("SPARKS"));
+        assert_eq!(stored[0].edition.as_deref(), Some("Directors Cut"));
     }
 
     #[tokio::test]

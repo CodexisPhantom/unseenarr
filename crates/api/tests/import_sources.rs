@@ -632,6 +632,63 @@ async fn two_sources_merge_into_one_movie_with_two_profiles_and_two_files() {
 }
 
 #[tokio::test]
+async fn a_radarr_import_keeps_the_movie_file_release_fields() {
+    let (app, _tmdb) = app().await;
+    let profile = fixture_profile(0);
+    let (first, second) = (MockServer::start().await, MockServer::start().await);
+    let mut movie = matrix(&profile, "/movies", "first.mkv", 1_000);
+    movie["movieFile"]["sceneName"] =
+        json!("The.Matrix.1999.Directors.Cut.1080p.BluRay.x264-SPARKS");
+    movie["movieFile"]["releaseGroup"] = json!("SPARKS");
+    movie["movieFile"]["edition"] = json!("Directors Cut");
+    single(&profile, "/movies", "first.mkv", 1_000)
+        .with("movie", json!([movie]))
+        .mount(&first, 1)
+        .await;
+    let mut merged = matrix(&profile, "/movies", "second.mkv", 2_000);
+    merged["movieFile"]["sceneName"] = json!("The.Matrix.1999.IMAX.1080p.BluRay.x264-SECOND");
+    merged["movieFile"]["releaseGroup"] = json!("SECOND");
+    merged["movieFile"]["edition"] = json!("IMAX");
+    single(&profile, "/movies", "second.mkv", 2_000)
+        .with("movie", json!([merged]))
+        .mount(&second, 1)
+        .await;
+    let source_a = add_source(&app, "First", &first, None).await;
+    let source_b = add_source(&app, "Second", &second, None).await;
+
+    let report = import(&app, source_a, "run").await;
+    assert_eq!(created(&report, "movies"), 1, "{report}");
+    let report = import(&app, source_b, "run").await;
+    assert_eq!(report["movies"]["matched"], 1, "{report}");
+
+    let movies = db::movies::list(&app.state.db).await.unwrap();
+    let files = db::movies::files_of(&app.state.db, movies[0].model.id)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 2);
+    let first_file = files
+        .iter()
+        .find(|f| f.relative_path == "first.mkv")
+        .unwrap();
+    assert_eq!(
+        first_file.scene_name.as_deref(),
+        Some("The.Matrix.1999.Directors.Cut.1080p.BluRay.x264-SPARKS")
+    );
+    assert_eq!(first_file.release_group.as_deref(), Some("SPARKS"));
+    assert_eq!(first_file.edition.as_deref(), Some("Directors Cut"));
+    let second_file = files
+        .iter()
+        .find(|f| f.relative_path == "second.mkv")
+        .unwrap();
+    assert_eq!(
+        second_file.scene_name.as_deref(),
+        Some("The.Matrix.1999.IMAX.1080p.BluRay.x264-SECOND")
+    );
+    assert_eq!(second_file.release_group.as_deref(), Some("SECOND"));
+    assert_eq!(second_file.edition.as_deref(), Some("IMAX"));
+}
+
+#[tokio::test]
 async fn two_sources_with_the_same_profile_keep_the_earlier_file_on_equal_size() {
     let (app, _tmdb) = app().await;
     let mut hd = fixture_profile(0);

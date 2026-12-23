@@ -1049,12 +1049,12 @@ async fn repair_movie_target(
     let inserted = db::movies::adopt_files(
         context.db,
         movie_id,
-        &[db::movies::NewFile {
-            relative_path: repair.relative.to_owned(),
-            size: i64::try_from(repair.size).unwrap_or(i64::MAX),
-            quality_id: download.quality_id,
+        &[movie_new_file(
+            download,
+            repair.relative.to_owned(),
+            i64::try_from(repair.size).unwrap_or(i64::MAX),
             languages,
-        }],
+        )],
     )
     .await
     .map_err(movie_failed)?;
@@ -1509,12 +1509,12 @@ pub(crate) async fn import_with(
     let inserted = db::movies::adopt_files(
         context.db,
         movie_id,
-        &[db::movies::NewFile {
-            relative_path: relative.clone(),
-            size: i64::try_from(size).unwrap_or(i64::MAX),
-            quality_id: download.quality_id,
+        &[movie_new_file(
+            &download,
+            relative.clone(),
+            i64::try_from(size).unwrap_or(i64::MAX),
             languages,
-        }],
+        )],
     )
     .await
     .map_err(movie_failed)?;
@@ -3116,6 +3116,28 @@ fn target_name_with(
     }
 }
 
+/// The file row of a movie import, with the release facts taken from the
+/// download's release title.
+fn movie_new_file(
+    download: &downloads::Model,
+    relative_path: String,
+    size: i64,
+    languages: Vec<String>,
+) -> db::movies::NewFile {
+    let parsed = release::parse(&download.release_title);
+    let scene_name =
+        (!download.release_title.trim().is_empty()).then(|| download.release_title.clone());
+    db::movies::NewFile {
+        relative_path,
+        size,
+        quality_id: download.quality_id,
+        languages,
+        scene_name,
+        release_group: parsed.release_group,
+        edition: parsed.edition,
+    }
+}
+
 fn same_name(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
@@ -4543,6 +4565,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_imported_file_keeps_the_release_name_group_and_edition() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let profile = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[profile]).await;
+        let release_title = "The.Matrix.1999.Directors.Cut.1080p.BluRay.x264-SPARKS";
+        let source = downloads.path().join(format!("{release_title}.mkv"));
+        fs::write(&source, b"movie").unwrap();
+        let download = db::downloads::create(
+            &db,
+            db::downloads::NewDownload {
+                movie_id,
+                movie_profile_id: Some(profiles[0]),
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "fields".into(),
+                release_title: release_title.to_owned(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 8_000_000_000,
+                state: "completed".into(),
+            },
+        )
+        .await
+        .unwrap();
+        db::downloads::set_content_path(&db, download.id, &source.to_string_lossy())
+            .await
+            .unwrap();
+
+        import_with(&context(&db).await, download.id).await.unwrap();
+
+        let files = db::movies::files_of(&db, movie_id).await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].scene_name.as_deref(), Some(release_title));
+        assert_eq!(files[0].release_group.as_deref(), Some("SPARKS"));
+        assert_eq!(files[0].edition.as_deref(), Some("Directors Cut"));
+    }
+
+    #[tokio::test]
     async fn a_fetch_after_import_stops_when_shutdown_begins() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -4600,6 +4662,9 @@ mod tests {
                 relative_path: other.to_string_lossy().replace('\\', "/"),
                 size: 8,
                 quality_id: 4,
+                scene_name: None,
+                release_group: None,
+                edition: None,
                 languages: Vec::new(),
             }],
         )
