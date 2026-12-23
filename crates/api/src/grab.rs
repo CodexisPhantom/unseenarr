@@ -18,7 +18,7 @@ use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use unseenarr_core::permission::Permission;
-use unseenarr_core::qbittorrent::QbClient;
+use unseenarr_core::qbittorrent::{QbClient, QbError};
 use unseenarr_core::search::{CachedRelease, CachedTarget};
 use utoipa::ToSchema;
 
@@ -36,17 +36,17 @@ const ADDED_TORRENT_ATTEMPTS: usize = 10;
 /// Pause between two listings of the category.
 const ADDED_TORRENT_DELAY: Duration = Duration::from_millis(500);
 
-/// One lock per movie profile or show, so that the one-active-download
-/// guard and the add cannot interleave with another grab of the same
-/// profile or show.
+/// One lock per movie profile, show or download client, so that the
+/// one-active-download guard, the add and a rollback cannot interleave
+/// with another grab of the same profile, show or client.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ProfileLocks {
     locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
 }
 
 impl ProfileLocks {
-    /// Waits for the turn of `key` (a movie profile or a show); dropping the
-    /// guard frees the next caller.
+    /// Waits for the turn of `key` (a movie profile, show or download
+    /// client); dropping the guard frees the next caller.
     pub(crate) async fn acquire(&self, key: &str) -> OwnedMutexGuard<()> {
         let lock = {
             let mut locks = self.locks.lock().expect("profile locks");
@@ -54,6 +54,13 @@ impl ProfileLocks {
         };
         lock.lock_owned().await
     }
+}
+
+/// The lock key for one download client's listing, add, insert and
+/// rollback. A grab holds its profile or show lock first and this lock
+/// second; callers that only take this lock cannot deadlock with a grab.
+pub(crate) fn client_lock_key(client_id: i32) -> String {
+    format!("client:{client_id}")
 }
 
 /// Body of `POST /api/v1/releases/grab`.
@@ -85,7 +92,7 @@ pub struct Grabbed {
         (status = 200, description = "The release was sent to the download client", body = Grabbed),
         (status = 403, description = "Permission denied", body = Problem),
         (status = 404, description = "The release id is unknown or the movie is gone", body = Problem),
-        (status = 409, description = "The movie profile already has an active download, or no enabled download client serves the movie", body = Problem),
+        (status = 409, description = "The movie profile already has an active download, the download client already has an active download for the release, or no enabled download client serves the movie", body = Problem),
         (status = 422, description = "The profile rejected the release", body = Problem),
         (status = 502, description = "The download client did not accept the release", body = Problem),
     )
@@ -291,6 +298,10 @@ pub(crate) async fn send_to_client(
         .or_else(|| unseenarr_core::qbittorrent::magnet_hash(&url));
     let category = client.model.category.clone();
     let connected = connect(state, &client.model)?;
+    // The per-client lock serializes the listing, add, insert and rollback.
+    // Grabs for different profiles hold different profile locks, so without
+    // this lock one could delete a torrent another grab is recording.
+    let client_guard = state.grabs.acquire(&client_lock_key(client.model.id)).await;
     if let ConnectedClient::Qbittorrent(_) = &connected
         && let Some(hash) = expected_hash.as_deref()
     {
@@ -304,13 +315,15 @@ pub(crate) async fn send_to_client(
     let (client_download_id, added_by_grab) = match &connected {
         ConnectedClient::Qbittorrent(qbittorrent) => {
             let listed = qbittorrent.torrents(&category).await;
+            // Only a known info hash can identify a torrent before the add.
+            // A name-only match could be another torrent with the same name.
             let existing_hash = match &listed {
-                Ok(torrents) => torrents
-                    .iter()
-                    .find(|torrent| {
-                        matches_torrent(torrent, expected_hash.as_deref(), &release.title)
-                    })
-                    .map(|torrent| torrent.hash.clone()),
+                Ok(torrents) => expected_hash.as_deref().and_then(|hash| {
+                    torrents
+                        .iter()
+                        .find(|torrent| torrent.hash.eq_ignore_ascii_case(hash))
+                        .map(|torrent| torrent.hash.clone())
+                }),
                 Err(_) => None,
             };
             let hash = match qbittorrent.add(&category, &url).await {
@@ -324,20 +337,21 @@ pub(crate) async fn send_to_client(
                             qbittorrent,
                             &category,
                             &release.title,
-                            release.info_hash.as_deref(),
+                            expected_hash.as_deref(),
                             ADDED_TORRENT_ATTEMPTS,
                             ADDED_TORRENT_DELAY,
                         )
                         .await?
                     }
                 },
-                // A duplicate magnet is refused by qBittorrent; the torrent
-                // already listed in the category is the one to reuse.
-                Err(error) => match existing_hash {
-                    Some(hash) => hash,
-                    None => return Err(qb_error(error)),
+                // qBittorrent refuses a duplicate magnet with `Fails.`. Only a
+                // known info hash can name the existing torrent to reuse.
+                Err(error) => match (expected_hash.as_deref(), existing_hash, error) {
+                    (Some(_), Some(hash), QbError::Rejected) => hash,
+                    (_, _, error) => return Err(qb_error(error)),
                 },
             };
+            let hash = hash.to_ascii_lowercase();
             // Decided on the resolved hash: the lookup above can find a torrent
             // by name that the listing did not match by hash.
             let added_by_grab = match &listed {
@@ -426,50 +440,21 @@ pub(crate) async fn send_to_client(
         }
     };
     let download = match inserted {
-        Ok(download) => download,
+        Ok(download) => {
+            drop(client_guard);
+            download
+        }
         Err(error) => {
-            let rows = db::downloads::list_for_client_item(
-                &state.db,
+            return Err(settle_insert_failure(
+                state,
+                &connected,
                 client.model.id,
+                &category,
                 &client_download_id,
+                added_by_grab,
+                error,
             )
-            .await
-            .unwrap_or_default();
-            if let Some(conflict) = existing_item_conflict(&rows) {
-                tracing::warn!(
-                    client_download_id = %client_download_id,
-                    "the client item is referenced by another download; leaving it in the client"
-                );
-                return Err(conflict);
-            }
-            if added_by_grab == AddedByGrab::Yes {
-                let taken_back = match &connected {
-                    ConnectedClient::Qbittorrent(qbittorrent) => qbittorrent
-                        .delete(
-                            &category,
-                            std::slice::from_ref(&client_download_id),
-                            true,
-                            |_| true,
-                        )
-                        .await
-                        .map(|_| ())
-                        .map_err(|error| error.to_string()),
-                    ConnectedClient::Sabnzbd(sabnzbd) => sabnzbd
-                        .delete(&category, std::slice::from_ref(&client_download_id), true)
-                        .await
-                        .map(|_| ())
-                        .map_err(|error| error.to_string()),
-                };
-                if let Err(error) = taken_back {
-                    tracing::error!(%error, "could not take the release back from the download client");
-                }
-            } else {
-                tracing::warn!(
-                    client_download_id = %client_download_id,
-                    "leaving a client item this grab did not add"
-                );
-            }
-            return Err(failed(error));
+            .await);
         }
     };
     let data = serde_json::json!({
@@ -593,16 +578,71 @@ enum AddedByGrab {
     Unknown,
 }
 
-/// Whether a listed torrent is the release being grabbed.
-fn matches_torrent(
-    torrent: &unseenarr_core::qbittorrent::Torrent,
-    hash: Option<&str>,
-    title: &str,
-) -> bool {
-    match hash {
-        Some(hash) => torrent.hash.eq_ignore_ascii_case(hash),
-        None => torrent.name == title,
+/// Handles a failed download insert: another active row means the item is a
+/// conflict, a lookup error leaves the item alone, and only an item this
+/// grab added is taken back. Runs under the client lock.
+async fn settle_insert_failure(
+    state: &AppState,
+    connected: &ConnectedClient,
+    client_id: i32,
+    category: &str,
+    client_download_id: &str,
+    added_by_grab: AddedByGrab,
+    insert_error: impl std::fmt::Display,
+) -> Problem {
+    let rows = match db::downloads::list_for_client_item(&state.db, client_id, client_download_id)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::error!(
+                %error,
+                client_id,
+                client_download_id,
+                "could not check whether the client item is referenced; leaving it in the client"
+            );
+            return failed(insert_error);
+        }
+    };
+    if let Some(conflict) = existing_item_conflict(&rows) {
+        tracing::warn!(
+            client_download_id,
+            "the client item is referenced by another download; leaving it in the client"
+        );
+        return conflict;
     }
+    match added_by_grab {
+        AddedByGrab::Yes => {
+            let ids = [client_download_id.to_owned()];
+            let taken_back = match connected {
+                ConnectedClient::Qbittorrent(qbittorrent) => qbittorrent
+                    .delete(category, &ids, true, |_| true)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| error.to_string()),
+                ConnectedClient::Sabnzbd(sabnzbd) => sabnzbd
+                    .delete(category, &ids, true)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| error.to_string()),
+            };
+            if let Err(error) = taken_back {
+                tracing::error!(
+                    %error,
+                    "could not take the release back from the download client"
+                );
+            }
+        }
+        AddedByGrab::No => tracing::warn!(
+            client_download_id,
+            "leaving a client item this grab did not add"
+        ),
+        AddedByGrab::Unknown => tracing::warn!(
+            client_download_id,
+            "the client listing failed, so the ownership of the client item is unknown; leaving it in the client"
+        ),
+    }
+    failed(insert_error)
 }
 
 /// An active row already owns the client item, so the grab is a conflict.
@@ -666,7 +706,9 @@ mod tests {
     use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    use super::{choose_client, find_added_torrent};
+    use super::{AddedByGrab, choose_client, find_added_torrent, settle_insert_failure};
+    use crate::download_clients::ConnectedClient;
+    use sea_orm::ConnectionTrait as _;
 
     fn stored_client(
         id: i32,
@@ -898,6 +940,38 @@ mod tests {
         let missing =
             find_added_torrent(&client(&server), CATEGORY, TITLE, None, 2, Duration::ZERO).await;
         assert_eq!(missing.unwrap_err().code, "client_torrent_missing");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_insert_with_a_lookup_error_leaves_the_client_item() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/delete"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let (db, _dir) = db::testing::temp_db().await;
+        let state = crate::AppState::new(db, "test secret", None).await.unwrap();
+        state
+            .db
+            .execute_unprepared("DROP TABLE downloads")
+            .await
+            .unwrap();
+        let connected = ConnectedClient::Qbittorrent(client(&server));
+        let problem = settle_insert_failure(
+            &state,
+            &connected,
+            1,
+            CATEGORY,
+            HASH,
+            AddedByGrab::Yes,
+            "insert failed",
+        )
+        .await;
+        assert_eq!(problem.status, 500);
+        assert_eq!(problem.code, "internal");
         server.verify().await;
     }
 }

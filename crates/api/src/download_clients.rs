@@ -485,7 +485,7 @@ pub(crate) fn qb_error(error: QbError) -> Problem {
             "client_banned",
             "The download client banned this address after failed logins",
         ),
-        QbError::Url(_) | QbError::Unavailable(_) => {
+        QbError::Url(_) | QbError::Unavailable(_) | QbError::Rejected => {
             ("client_unavailable", "The download client is not available")
         }
     };

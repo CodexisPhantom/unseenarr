@@ -36,6 +36,8 @@ pub enum QbError {
     ApiKey,
     /// qBittorrent banned this address after failed logins (HTTP 403).
     Banned,
+    /// qBittorrent answered the add call with `Fails.`.
+    Rejected,
     /// No answer, or an answer that is not from the WebUI API.
     Unavailable(String),
 }
@@ -47,6 +49,7 @@ impl fmt::Display for QbError {
             Self::Credentials => f.write_str("qBittorrent refused the username or password"),
             Self::ApiKey => f.write_str("qBittorrent refused the API key"),
             Self::Banned => f.write_str("qBittorrent banned this address after failed logins"),
+            Self::Rejected => f.write_str("qBittorrent refused the torrent"),
             Self::Unavailable(reason) => write!(f, "qBittorrent is not available: {reason}"),
         }
     }
@@ -410,9 +413,7 @@ impl QbClient {
             .await?;
         // qBittorrent answers 200 with `Ok.` or `Fails.`.
         if response.text().await.map_err(unavailable)?.trim() == "Fails." {
-            return Err(QbError::Unavailable(
-                "qBittorrent did not accept the torrent".to_owned(),
-            ));
+            return Err(QbError::Rejected);
         }
         Ok(magnet_hash(url))
     }
@@ -985,7 +986,7 @@ Found",
             client
                 .add("unseenarr", "https://example.org/1.torrent")
                 .await,
-            Err(QbError::Unavailable(_))
+            Err(QbError::Rejected)
         ));
         // A file path is never passed on to the client.
         assert!(client.add("unseenarr", "file:///etc/passwd").await.is_err());

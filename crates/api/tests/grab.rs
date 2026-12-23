@@ -7,6 +7,7 @@ use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
 use db::entities::{history, movie_tags, quality_profiles, root_folders, tags};
 use serde_json::{Value, json};
+use std::time::Duration;
 use tempfile::TempDir;
 use tower::ServiceExt;
 use unseenarr_core::search::{CachedRelease, CachedTarget, SearchCache};
@@ -826,9 +827,8 @@ async fn a_torrent_url_grab_that_never_appears_fails_and_records_nothing() {
     );
 }
 
-// REPRO: a final (failed) row keeps the unique (client, hash); re-grabbing the same hash must work.
 #[tokio::test]
-async fn repro_regrab_of_a_failed_download_with_the_same_hash() {
+async fn regrab_of_a_failed_download_with_the_same_hash() {
     let server = MockServer::start().await;
     mount_qbittorrent(&server, 200, 2).await;
     let app = App::new(SearchCache::new()).await;
@@ -870,9 +870,8 @@ async fn repro_regrab_of_a_failed_download_with_the_same_hash() {
     server.verify().await;
 }
 
-// REPRO: re-grabbing an imported release by torrent URL must not delete the seeding torrent.
 #[tokio::test]
-async fn repro_regrab_by_torrent_url_does_not_delete_the_seeding_torrent() {
+async fn regrab_by_torrent_url_does_not_delete_the_seeding_torrent() {
     let server = MockServer::start().await;
     mount_qbittorrent(&server, 200, 1).await;
     Mock::given(method("GET"))
@@ -1138,5 +1137,287 @@ async fn a_duplicate_magnet_refused_by_the_client_reuses_the_listed_torrent() {
             .len(),
         1
     );
+    server.verify().await;
+}
+
+/// Two grabs of the same hash for different profiles of one movie share the
+/// client lock, so the second waits, sees the active row before asking the
+/// client, and is refused as a conflict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_grabs_of_one_client_item_from_two_profiles_serialize() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/categories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            CATEGORY: { "name": CATEGORY, "savePath": "/downloads" },
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("Ok.")
+                .set_delay(Duration::from_millis(300)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, first_profile_id) = app.seed_movie().await;
+    app.add_client(&server).await;
+    let profile = quality_profiles::Entity::find()
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut second: quality_profiles::ActiveModel = profile.into();
+    second.id = Default::default();
+    second.name = Set("Second profile".into());
+    let second = second.insert(&app.state.db).await.unwrap();
+    let movie = db::movies::add_profile(&app.state.db, movie_id, second.id)
+        .await
+        .unwrap();
+    let second_profile_id = movie
+        .profiles
+        .iter()
+        .find(|profile| profile.id != first_profile_id)
+        .unwrap()
+        .id;
+    app.state.search_cache.insert(
+        "rel1".into(),
+        cached_release(movie_id, first_profile_id, true),
+    );
+    app.state.search_cache.insert(
+        "rel2".into(),
+        cached_release(movie_id, second_profile_id, true),
+    );
+    let (first, second) = tokio::join!(
+        app.owner(Method::POST, GRAB, Some(json!({ "id": "rel1" }))),
+        app.owner(Method::POST, GRAB, Some(json!({ "id": "rel2" }))),
+    );
+    let statuses = [first.0, second.0];
+    let ok = statuses
+        .iter()
+        .filter(|status| **status == StatusCode::OK)
+        .count();
+    let conflicts = statuses
+        .iter()
+        .filter(|status| **status == StatusCode::CONFLICT)
+        .count();
+    assert_eq!((ok, conflicts), (1, 1), "{first:?} {second:?}");
+    let conflict = if first.0 == StatusCode::CONFLICT {
+        &first.1
+    } else {
+        &second.1
+    };
+    assert_eq!(conflict["code"], "download_exists", "{conflict}");
+    assert_eq!(
+        db::downloads::list_active(&app.state.db)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    server.verify().await;
+}
+
+/// Any add error is a failure; only a duplicate refusal with a known hash
+/// lets the grab reuse the listed torrent.
+#[tokio::test]
+async fn a_client_add_error_that_is_not_a_duplicate_refusal_does_not_reuse_a_listed_torrent() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/categories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            CATEGORY: { "name": CATEGORY, "savePath": "/downloads" },
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "hash": HASH,
+            "name": "The.Matrix.1999.1080p.BluRay",
+            "category": CATEGORY,
+            "state": "uploading",
+            "progress": 1.0,
+        }])))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, profile_id) = app.seed_movie().await;
+    app.add_client(&server).await;
+    app.state
+        .search_cache
+        .insert("rel".into(), cached_release(movie_id, profile_id, true));
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel" })))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert!(
+        db::downloads::list_active(&app.state.db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    server.verify().await;
+}
+
+/// A duplicate refusal without a known hash does not reuse a torrent found
+/// only by name.
+#[tokio::test]
+async fn a_duplicate_refusal_without_a_known_hash_does_not_reuse_a_name_match() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/categories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            CATEGORY: { "name": CATEGORY, "savePath": "/downloads" },
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "hash": HASH,
+            "name": "The.Matrix.1999.1080p.BluRay",
+            "category": CATEGORY,
+            "state": "uploading",
+            "progress": 1.0,
+        }])))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Fails."))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, profile_id) = app.seed_movie().await;
+    app.add_client(&server).await;
+    let mut release = torrent_url_release(movie_id, profile_id);
+    release.info_hash = None;
+    app.state.search_cache.insert("rel".into(), release);
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel" })))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert!(
+        db::downloads::list_active(&app.state.db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    server.verify().await;
+}
+
+/// With no expected hash, a same-name torrent listed before the add does not
+/// short-circuit the search for the torrent this grab added.
+#[tokio::test]
+async fn a_name_only_listing_does_not_short_circuit_finding_the_added_torrent() {
+    let old_hash = "1111222233334444555566667777888899990000";
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/categories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            CATEGORY: { "name": CATEGORY, "savePath": "/downloads" },
+        })))
+        .mount(&server)
+        .await;
+    info_sequence(
+        &server,
+        json!([{
+            "hash": old_hash,
+            "name": "The.Matrix.1999.1080p.BluRay",
+            "category": CATEGORY,
+            "state": "uploading",
+            "progress": 1.0,
+        }]),
+        1,
+        json!([{
+            "hash": HASH,
+            "name": "The.Matrix.1999.1080p.BluRay",
+            "category": CATEGORY,
+            "state": "uploading",
+            "progress": 1.0,
+        }]),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, profile_id) = app.seed_movie().await;
+    app.add_client(&server).await;
+    let mut release = torrent_url_release(movie_id, profile_id);
+    release.info_hash = None;
+    app.state.search_cache.insert("rel".into(), release);
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["clientDownloadId"], HASH);
+    let rows = db::downloads::list_active(&app.state.db).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].download.client_download_id, HASH);
     server.verify().await;
 }
