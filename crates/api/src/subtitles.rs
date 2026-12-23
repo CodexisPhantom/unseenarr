@@ -656,13 +656,16 @@ pub async fn update_settings(
 ) -> Result<Json<SubtitleSettings>, Problem> {
     // A setting the environment sets is read-only, whatever the patch also
     // holds: refuse the whole change before anything is written.
+    let api_key_sent = body.api_key.is_some();
+    let username_sent = body.username.is_some();
+    let password_sent = body.password.is_some();
     let sent = [
         body.default_profile_id.is_some(),
         body.minimum_score.is_some(),
         body.exclude_machine_translated.is_some(),
-        body.api_key.is_some(),
-        body.username.is_some(),
-        body.password.is_some(),
+        api_key_sent,
+        username_sent,
+        password_sent,
     ];
     for ((_, key), sent) in FIELDS.iter().zip(sent) {
         if sent && state.settings_overrides.contains(key) {
@@ -681,6 +684,21 @@ pub async fn update_settings(
             "must be between 0 and 100",
         ));
     }
+    let before_api_key = if api_key_sent {
+        stored_secret(&state, API_KEY).await?
+    } else {
+        None
+    };
+    let before_username = if username_sent {
+        stored_secret(&state, USERNAME_KEY).await?
+    } else {
+        None
+    };
+    let before_password = if password_sent {
+        stored_secret(&state, PASSWORD_KEY).await?
+    } else {
+        None
+    };
     let before = settings_view(&state).await?;
     match body.default_profile_id {
         Some(Some(id)) => {
@@ -726,7 +744,12 @@ pub async fn update_settings(
         }
     }
     let after = settings_view(&state).await?;
-    let changes = Changes::new()
+    let api_key_changed = api_key_sent && before_api_key != stored_secret(&state, API_KEY).await?;
+    let username_changed =
+        username_sent && before_username != stored_secret(&state, USERNAME_KEY).await?;
+    let password_changed =
+        password_sent && before_password != stored_secret(&state, PASSWORD_KEY).await?;
+    let mut changes = Changes::new()
         .field(
             "defaultProfileId",
             before.default_profile_id,
@@ -738,6 +761,15 @@ pub async fn update_settings(
             before.exclude_machine_translated,
             after.exclude_machine_translated,
         );
+    if api_key_changed {
+        changes = changes.secret("apiKey");
+    }
+    if username_changed {
+        changes = changes.secret("username");
+    }
+    if password_changed {
+        changes = changes.secret("password");
+    }
     let event = Event::new("setting.updated")
         .target("setting", "subtitles")
         .data(changes.into_data());
