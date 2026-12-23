@@ -1271,3 +1271,58 @@ async fn delete_queue_item_removes_a_new_torrent_after_an_old_imported_download(
     assert_eq!(data["clientItemKept"], false);
     server.verify().await;
 }
+
+#[tokio::test]
+async fn delete_queue_item_without_a_client_does_not_keep_a_client_item() {
+    let app = App::new().await;
+    let movie_id = app.seed_movie().await;
+    let download = db::downloads::create(
+        &app.state.db,
+        NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "no-client".into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 10_000_000_000,
+            state: "importFailed".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let (status, body) = app
+        .owner(
+            Method::DELETE,
+            &format!("/api/v1/queue/{}?removeFromClient=true", download.id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(
+        db::downloads::find(&app.state.db, download.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "removed"
+    );
+    let (entries, _) = db::audit::list(
+        &app.state.db,
+        &db::audit::Filter {
+            action: Some("queue.removed".into()),
+            ..Default::default()
+        },
+        1,
+        50,
+    )
+    .await
+    .unwrap();
+    let data = entries[0].data.as_ref().expect("queue.removed payload");
+    assert_eq!(data["removeFromClient"], false);
+    assert_eq!(data["removeFromClientRequested"], true);
+    assert_eq!(data["clientItemKept"], false);
+}

@@ -11138,7 +11138,7 @@ export interface operations {
     remove_queue_item: {
         parameters: {
             query?: {
-                /** @description Also delete the item and its files from the download client (default true). The item is left in the client when an imported download references the same client item. */
+                /** @description Also delete the item and its files from the download client (default true). The item is left in the client when an imported download owns the same client item instance; an older imported row does not keep an item a later grab added after listing it absent (`downloads.client_item_added`). */
                 removeFromClient?: boolean;
                 /** @description Add the release to the blocklist of its movie or show so it is not grabbed again (default false). */
                 blocklist?: boolean;

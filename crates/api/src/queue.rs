@@ -69,7 +69,7 @@ fn default_true() -> bool {
 #[into_params(parameter_in = Query)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoveQueueQuery {
-    /// Also delete the item and its files from the download client (default true). The item is left in the client when an imported download references the same client item.
+    /// Also delete the item and its files from the download client (default true). The item is left in the client when an imported download owns the same client item instance; an older imported row does not keep an item a later grab added after listing it absent (`downloads.client_item_added`).
     #[serde(default = "default_true")]
     pub remove_from_client: bool,
     /// Add the release to the blocklist of its movie or show so it is not grabbed again (default false).
@@ -538,7 +538,9 @@ pub async fn remove_queue_item(
             "releaseTitle": previous.release_title,
             "removeFromClient": removed_from_client,
             "removeFromClientRequested": query.remove_from_client,
-            "clientItemKept": query.remove_from_client && !removed_from_client,
+            "clientItemKept": query.remove_from_client
+                && previous.download_client_id.is_some()
+                && !removed_from_client,
             "blocklist": query.blocklist,
         }));
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
@@ -551,6 +553,8 @@ pub async fn remove_queue_item(
 /// Removes one non-final download from the queue. The import claim keeps a
 /// concurrent importer from claiming the row while the client delete runs;
 /// the state machine records the `Removed` move after the client answers.
+/// The per-client lock stays held until that move commits, so a concurrent
+/// grab of the same hash waits and sees the row as `Removed`.
 async fn remove_download(
     state: &AppState,
     id: i32,
@@ -571,14 +575,16 @@ async fn remove_download(
         return Err(Problem::not_found());
     }
     let mut removed_from_client = false;
-    if remove_from_client
+    let _client_guard = if remove_from_client
         && let Some(client_id) = existing.download_client_id
         && let Some(stored_client) = db::download_clients::find(&state.db, client_id)
             .await
             .map_err(failed)?
     {
         let model = stored_client.model;
-        let _guard = state
+        // Keep this guard until the row is removed so a grab of the same
+        // hash cannot see it as active after the client delete succeeded.
+        let guard = state
             .grabs
             .acquire(&crate::grab::client_lock_key(client_id))
             .await;
@@ -609,7 +615,10 @@ async fn remove_download(
             }
             removed_from_client = true;
         }
-    }
+        Some(guard)
+    } else {
+        None
+    };
     let previous =
         db::downloads::mark_removed(&state.db, id, add_to_blocklist, "Removed from queue")
             .await
@@ -898,5 +907,181 @@ mod tests {
         let problem = remove_download(&state, 7, false, false).await.unwrap_err();
         assert_eq!(problem.status, 409);
         assert_eq!(problem.code, "import_in_progress");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remove_holds_the_client_lock_until_mark_removed_commits() {
+        use std::time::Duration;
+
+        use db::downloads::NewDownload;
+        use db::entities::{quality_profiles, root_folders};
+        use db::movies::{Metadata, NewMovie};
+        use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+        use serde_json::json;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const HASH: &str = "8c212779b4abde7c6bc608063a0d008b7e40ce32";
+
+        let (db, dir) = db::testing::temp_db().await;
+        let state = crate::AppState::new(db, "test secret", None).await.unwrap();
+        let folder = root_folders::ActiveModel {
+            path: Set("/movies".into()),
+            created_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&state.db)
+        .await
+        .unwrap();
+        let profile = quality_profiles::Entity::find()
+            .one(&state.db)
+            .await
+            .unwrap()
+            .unwrap();
+        let movie = db::movies::create(
+            &state.db,
+            NewMovie {
+                metadata: Metadata {
+                    tmdb_id: 603,
+                    imdb_id: None,
+                    title: "The Matrix".into(),
+                    original_title: None,
+                    original_language: None,
+                    sort_title: "matrix".into(),
+                    year: 1999,
+                    overview: None,
+                    runtime: Some(136),
+                    status: "released".into(),
+                    in_cinemas: None,
+                    digital_release: None,
+                    physical_release: None,
+                    poster_path: None,
+                    genres: Vec::new(),
+                },
+                collection_id: None,
+                root_folder_id: folder.id,
+                folder_name: "The Matrix (1999)".into(),
+                monitored: true,
+                minimum_availability: "released".into(),
+            },
+            &[profile.id],
+            &[],
+        )
+        .await
+        .unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/auth/login"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("set-cookie", "SID=abc; path=/")
+                    .set_body_string("Ok."),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/info"))
+            .and(query_param("category", "radarr"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+                "hash": HASH,
+                "name": "The.Matrix.1999.1080p.BluRay",
+                "category": "radarr",
+                "state": "downloading",
+                "progress": 0.5,
+                "size": 10_000_000_000_i64,
+                "amount_left": 5_000_000_000_i64,
+                "dlspeed": 1_000_000,
+                "eta": 120,
+            }])))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/delete"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = db::download_clients::create(
+            &state.db,
+            db::download_clients::Values {
+                name: "qBit".into(),
+                kind: "qbittorrent".into(),
+                url: server.uri(),
+                username: Some("admin".into()),
+                password: None,
+                api_key: None,
+                category: "radarr".into(),
+                remote_path: None,
+                local_path: None,
+                enabled: true,
+                remove_completed: false,
+                priority: 25,
+                tags: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        let download = db::downloads::create(
+            &state.db,
+            NewDownload {
+                movie_id: movie.model.id,
+                movie_profile_id: Some(profile.id),
+                indexer_id: None,
+                download_client_id: Some(client.model.id),
+                client_download_id: HASH.into(),
+                release_title: "The.Matrix.1999.1080p.BluRay".into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 10_000_000_000,
+                state: "downloading".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let blocker = db::connect(dir.path()).await.unwrap();
+        let write_lock = db::begin_immediate(&blocker).await.unwrap();
+        let runner = state.clone();
+        let id = download.id;
+        let task = tokio::spawn(async move { remove_download(&runner, id, true, false).await });
+
+        let mut deleted = false;
+        for _ in 0..200 {
+            if server.received_requests().await.is_some_and(|requests| {
+                requests
+                    .iter()
+                    .any(|request| request.url.path() == "/api/v2/torrents/delete")
+            }) {
+                deleted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(deleted, "the client delete did not run");
+
+        let lock_key = crate::grab::client_lock_key(client.model.id);
+        let guard = state.grabs.acquire(&lock_key);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), guard)
+                .await
+                .is_err(),
+            "the client lock was released before the row was removed"
+        );
+
+        write_lock.rollback().await.unwrap();
+        let (previous, removed_from_client) = task.await.unwrap().unwrap();
+        assert_eq!(previous.state, "downloading");
+        assert!(removed_from_client);
+        assert_eq!(
+            db::downloads::find(&state.db, download.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "removed"
+        );
+        let _guard = state.grabs.acquire(&lock_key).await;
+        server.verify().await;
+        let _ = blocker.close().await;
     }
 }
