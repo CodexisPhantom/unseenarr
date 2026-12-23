@@ -556,6 +556,9 @@ async fn a_grab_once_the_cutoff_is_met_is_refused() {
             relative_path: "The.Matrix.1999.1080p.mkv".into(),
             size: 5_000_000_000,
             quality_id: 7,
+            scene_name: None,
+            release_group: None,
+            edition: None,
             languages: Vec::new(),
         }],
     )
@@ -628,6 +631,9 @@ async fn a_refused_recheck_leaves_a_shared_client_item_and_sends_nothing() {
             relative_path: "The.Matrix.1999.1080p.BluRay.mkv".into(),
             size: 5_000_000_000,
             quality_id: 7,
+            scene_name: None,
+            release_group: None,
+            edition: None,
             languages: Vec::new(),
         }],
     )
@@ -693,6 +699,9 @@ async fn a_proper_grab_upgrades_a_movie_file_at_cutoff() {
             relative_path: "The.Matrix.1999.1080p.BluRay.mkv".into(),
             size: 5_000_000_000,
             quality_id: 7,
+            scene_name: None,
+            release_group: None,
+            edition: None,
             languages: Vec::new(),
         }],
     )
