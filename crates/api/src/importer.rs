@@ -177,6 +177,14 @@ fn movie_failed(error: db::movies::MovieError) -> ImportError {
     }
 }
 
+/// `ShowError` carries no message of its own yet.
+fn show_failed(error: db::shows::ShowError) -> ImportError {
+    match error {
+        db::shows::ShowError::Db(error) => failed(error),
+        other => ImportError::Failed(format!("{other:?}")),
+    }
+}
+
 /// A file the import replaced, for the webhook `deletedFiles` list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeletedFile {
@@ -2062,7 +2070,7 @@ pub(crate) async fn import_tv_with(
             .iter()
             .find(|file| same_name(&file.relative_path, &relative))
         {
-            if existing.show_profile_id != Some(profile_id) {
+            if existing.show_profile_id.is_some() && existing.show_profile_id != Some(profile_id) {
                 if first_error.is_none() {
                     first_error = Some(ImportError::Invalid(format!(
                         "the target {} already belongs to another profile of this show",
@@ -2078,6 +2086,60 @@ pub(crate) async fn import_tv_with(
             let linked_ids: std::collections::HashSet<i32> =
                 linked.iter().map(|episode| episode.id).collect();
             if linked_ids == ids.iter().copied().collect() && target.exists() {
+                if existing.show_profile_id.is_none() {
+                    if !same_placement(&source, &target) {
+                        if first_error.is_none() {
+                            first_error = Some(ImportError::Invalid(format!(
+                                "the target {} already exists",
+                                target.display()
+                            )));
+                        }
+                        not_moved.insert(source.to_string_lossy().to_string());
+                        continue;
+                    }
+                    let size = std::fs::metadata(&target)
+                        .map(|meta| meta.len())
+                        .unwrap_or(existing.size.max(0) as u64);
+                    let claimed = match db::shows::claim_episode_file(
+                        context.db,
+                        existing.id,
+                        profile_id,
+                        i64::try_from(size).unwrap_or(i64::MAX),
+                        download.quality_id,
+                        item.release_group.as_deref(),
+                        Some(download.release_title.as_str()),
+                    )
+                    .await
+                    {
+                        Ok(file) => file,
+                        Err(error) => {
+                            if first_error.is_none() {
+                                first_error = Some(show_failed(error));
+                            }
+                            not_moved.insert(source.to_string_lossy().to_string());
+                            continue;
+                        }
+                    };
+                    let deleted_files =
+                        match replace_covered_episodes(context, &show_dir, &claimed, &ids).await {
+                            Ok(deleted_files) => deleted_files,
+                            Err(error) => {
+                                if first_error.is_none() {
+                                    first_error = Some(error);
+                                }
+                                continue;
+                            }
+                        };
+                    let hardlinked = is_hardlink(&source, &target);
+                    placed.push(TvPlaced {
+                        file_id: existing.id,
+                        target,
+                        hardlinked,
+                        already: true,
+                        deleted_files,
+                    });
+                    continue;
+                }
                 if same_placement(&source, &target) {
                     let deleted_files =
                         match replace_covered_episodes(context, &show_dir, existing, &ids).await {
@@ -2414,7 +2476,7 @@ pub(crate) async fn import_tv_with(
             .iter()
             .find(|file| same_name(&file.relative_path, &relative))
         {
-            if existing.show_profile_id != Some(profile_id) {
+            if existing.show_profile_id.is_some() && existing.show_profile_id != Some(profile_id) {
                 if first_error.is_none() {
                     first_error = Some(ImportError::Invalid(format!(
                         "the target {} already belongs to another profile of this show",
@@ -2431,22 +2493,48 @@ pub(crate) async fn import_tv_with(
             let wanted: std::collections::HashSet<i32> =
                 entry.episode_ids.iter().copied().collect();
             if linked_ids == wanted {
-                let deleted_files = match replace_covered_episodes(
-                    context,
-                    &show_dir,
-                    existing,
-                    &entry.episode_ids,
-                )
-                .await
-                {
-                    Ok(deleted_files) => deleted_files,
-                    Err(error) => {
-                        if first_error.is_none() {
-                            first_error = Some(error);
+                let file = if existing.show_profile_id.is_none() {
+                    let size = std::fs::metadata(&target)
+                        .map(|meta| meta.len())
+                        .unwrap_or(existing.size.max(0) as u64);
+                    let scene_name = entry
+                        .scene_name
+                        .clone()
+                        .or_else(|| Some(download.release_title.clone()));
+                    match db::shows::claim_episode_file(
+                        context.db,
+                        existing.id,
+                        profile_id,
+                        i64::try_from(size).unwrap_or(i64::MAX),
+                        download.quality_id,
+                        entry.release_group.as_deref(),
+                        scene_name.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(file) => file,
+                        Err(error) => {
+                            if first_error.is_none() {
+                                first_error = Some(show_failed(error));
+                            }
+                            continue;
                         }
-                        continue;
                     }
+                } else {
+                    existing.clone()
                 };
+                let deleted_files =
+                    match replace_covered_episodes(context, &show_dir, &file, &entry.episode_ids)
+                        .await
+                    {
+                        Ok(deleted_files) => deleted_files,
+                        Err(error) => {
+                            if first_error.is_none() {
+                                first_error = Some(error);
+                            }
+                            continue;
+                        }
+                    };
                 placed.push(TvPlaced {
                     file_id: existing.id,
                     target,

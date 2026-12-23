@@ -654,6 +654,41 @@ pub async fn set_managed_file(
     Ok(())
 }
 
+/// Makes an unmanaged episode file the managed file of `show_profile_id`
+/// and stores the import metadata with it. The file keeps its id and
+/// episode links, and the profile's other episode files stay managed.
+pub async fn claim_episode_file(
+    db: &DatabaseConnection,
+    file_id: i32,
+    show_profile_id: i32,
+    size: i64,
+    quality_id: i32,
+    release_group: Option<&str>,
+    scene_name: Option<&str>,
+) -> Result<episode_files::Model, ShowError> {
+    let txn = crate::begin_immediate(db).await?;
+    let link = show_profiles::Entity::find_by_id(show_profile_id)
+        .one(&txn)
+        .await?
+        .ok_or(ShowError::NotFound)?;
+    let file = episode_files::Entity::find_by_id(file_id)
+        .one(&txn)
+        .await?
+        .ok_or(ShowError::NotFound)?;
+    if file.show_id != link.show_id {
+        return Err(ShowError::UnknownReference);
+    }
+    let mut target: episode_files::ActiveModel = file.into();
+    target.show_profile_id = Set(Some(show_profile_id));
+    target.size = Set(size);
+    target.quality_id = Set(quality_id);
+    target.release_group = Set(release_group.map(str::to_owned));
+    target.scene_name = Set(scene_name.map(str::to_owned));
+    let target = target.update(&txn).await?;
+    txn.commit().await?;
+    Ok(target)
+}
+
 /// Forgets one episode file; its episode links go with it.
 pub async fn delete_episode_file(db: &DatabaseConnection, file_id: i32) -> Result<(), DbErr> {
     episode_files::Entity::delete_by_id(file_id)
