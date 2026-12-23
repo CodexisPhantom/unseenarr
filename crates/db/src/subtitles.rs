@@ -492,6 +492,21 @@ pub async fn find_for_episode_file(
     find_for_target(db, Target::EpisodeFile(episode_file_id), language, kind).await
 }
 
+/// Every subtitle of one video file, by language and kind.
+pub async fn of_file(
+    db: &DatabaseConnection,
+    target: Target,
+) -> Result<Vec<subtitles::Model>, DbErr> {
+    let query = subtitles::Entity::find()
+        .order_by_asc(subtitles::Column::Language)
+        .order_by_asc(subtitles::Column::Kind);
+    let query = match target {
+        Target::MovieFile(id) => query.filter(subtitles::Column::MovieFileId.eq(id)),
+        Target::EpisodeFile(id) => query.filter(subtitles::Column::EpisodeFileId.eq(id)),
+    };
+    query.all(db).await
+}
+
 async fn find_for_target(
     db: &DatabaseConnection,
     target: Target,
