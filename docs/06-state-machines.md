@@ -158,7 +158,7 @@ off, as in Radarr.
   whatever the option says.
 - Deleting a movie or show with an active download is refused with 409
   `active_downloads` (docs/05-api.md, "Deleting movies and shows"). Finished
-  download rows do not block the delete. The torrent stays in the client
+  download rows do not block the delete. Their torrent stays in the client
   when the title is deleted, so seeding rules stay with the client.
 
 ## TV (M7)
