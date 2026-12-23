@@ -928,7 +928,7 @@ async fn changed_subtitle_secrets_are_audited_without_their_values() {
     for secret in [old_key, new_key, old_user, new_user, old_pass, new_pass] {
         assert!(
             !reply.to_string().contains(secret),
-            "{secret} leaked: {reply}"
+            "the reply holds a secret"
         );
     }
 
@@ -953,7 +953,7 @@ async fn changed_subtitle_secrets_are_audited_without_their_values() {
     assert_eq!(latest["data"]["minimumScore"]["new"], 75, "{latest}");
     let text = audit.to_string();
     for secret in [old_key, new_key, old_user, new_user, old_pass, new_pass] {
-        assert!(!text.contains(secret), "{secret} leaked: {audit}");
+        assert!(!text.contains(secret), "the audit log holds a secret");
     }
 }
 
