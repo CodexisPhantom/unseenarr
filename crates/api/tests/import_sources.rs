@@ -1020,8 +1020,73 @@ async fn source_changes_are_audited_without_the_key() {
     assert_eq!(deleted["data"]["kind"], "radarr", "{deleted}");
 
     for text in [report.to_string(), audit.to_string()] {
-        assert!(!text.contains(KEY), "initial key leaked: {text}");
-        assert!(!text.contains(fresh_key), "new key leaked: {text}");
+        assert!(!text.contains(KEY), "initial key leaked");
+        assert!(!text.contains(fresh_key), "new key leaked");
+    }
+}
+
+#[tokio::test]
+async fn source_url_changes_do_not_write_credentials_to_the_audit_log() {
+    let (app, _tmdb) = app().await;
+    let old_url = "http://old-user:old-pass@radarr.test:7878/api?apikey=old-query-secret";
+    let new_url = "http://new-user:new-pass@radarr.test:7878/api?apikey=new-query-secret";
+    let (status, created) = app
+        .owner(
+            Method::POST,
+            SOURCES,
+            Some(json!({
+                "kind": "radarr",
+                "name": "Main",
+                "url": old_url,
+                "apiKey": KEY,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "the source was not created");
+    let id = i32::try_from(created["id"].as_i64().unwrap()).unwrap();
+    let replacement_key = "replacement-key-0123456789";
+    let (status, _) = app
+        .owner(
+            Method::PATCH,
+            &format!("{SOURCES}/{id}"),
+            Some(json!({ "url": new_url, "apiKey": replacement_key })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "the source was not updated");
+
+    let (status, audit) = app
+        .owner(
+            Method::GET,
+            "/api/v1/audit-log?targetKind=import_source&pageSize=100",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "the audit log was not readable");
+    let updated = audit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["action"] == "import_source.updated")
+        .unwrap();
+    assert_eq!(
+        updated["data"]["url"], "changed",
+        "the URL was not marked changed"
+    );
+    let text = audit.to_string();
+    for credential in [
+        "old-user",
+        "old-pass",
+        "old-query-secret",
+        "new-user",
+        "new-pass",
+        "new-query-secret",
+        replacement_key,
+        KEY,
+    ] {
+        assert!(
+            !text.contains(credential),
+            "the audit log holds a credential"
+        );
     }
 }
 
@@ -2240,6 +2305,17 @@ async fn a_failed_run_keeps_earlier_writes_and_a_preview_writes_none() {
     )
     .await;
     let before = rows(&app).await;
+    let (_, before_preview) = app
+        .owner(
+            Method::GET,
+            "/api/v1/audit-log?action=import_source.run_failed",
+            None,
+        )
+        .await;
+    assert_eq!(
+        before_preview["total"], 0,
+        "no failed run was recorded before the run"
+    );
 
     let (status, body) = app
         .owner(Method::POST, &format!("{SOURCES}/{id}/preview"), None)
@@ -2254,6 +2330,17 @@ async fn a_failed_run_keeps_earlier_writes_and_a_preview_writes_none() {
             .is_empty()
     );
     assert_eq!(last_import_at(&app, id).await, None);
+    let (_, after_preview) = app
+        .owner(
+            Method::GET,
+            "/api/v1/audit-log?action=import_source.run_failed",
+            None,
+        )
+        .await;
+    assert_eq!(
+        after_preview["total"], 0,
+        "a failed preview wrote an audit row"
+    );
 
     let (status, body) = app
         .owner(Method::POST, &format!("{SOURCES}/{id}/run"), None)
@@ -2274,6 +2361,40 @@ async fn a_failed_run_keeps_earlier_writes_and_a_preview_writes_none() {
         None,
         "a failed run is not marked imported"
     );
+    let (status, audit) = app
+        .owner(
+            Method::GET,
+            "/api/v1/audit-log?action=import_source.run_failed",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "the audit log was not readable");
+    let entries = audit["items"].as_array().unwrap();
+    assert_eq!(
+        entries.len(),
+        1,
+        "the failed run was not audited exactly once"
+    );
+    assert_eq!(
+        entries[0]["targetKind"], "import_source",
+        "the failed run audit target kind is wrong"
+    );
+    assert_eq!(
+        entries[0]["targetId"],
+        json!(id.to_string()),
+        "the failed run audit target id is wrong"
+    );
+    assert_eq!(
+        entries[0]["data"],
+        json!({ "name": "Partial", "kind": "radarr", "code": "import_source_failed" }),
+        "the failed run audit data is wrong"
+    );
+    if let Some(detail) = body["detail"].as_str().filter(|detail| !detail.is_empty()) {
+        assert!(
+            !audit.to_string().contains(detail),
+            "the failure detail was audited"
+        );
+    }
 }
 
 #[tokio::test]

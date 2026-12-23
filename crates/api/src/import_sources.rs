@@ -3327,9 +3327,9 @@ pub async fn update_source(
     };
     let before = response(&state, current);
     let after = response(&state, updated);
+    let url_changed = before.url != after.url;
     let mut changes = Changes::new()
         .field("name", &before.name, &after.name)
-        .field("url", &before.url, &after.url)
         .field(
             "targetQualityProfileId",
             before.target_quality_profile_id,
@@ -3343,6 +3343,9 @@ pub async fn update_source(
             before.import_quality_definitions,
             after.import_quality_definitions,
         );
+    if url_changed {
+        changes = changes.secret("url");
+    }
     if api_key.is_some() {
         changes = changes.secret("apiKey");
     }
@@ -3578,7 +3581,20 @@ pub async fn run_source(
         )
     })?;
     let may_add_roots = may_add_roots(&state, &caller).await?;
-    let report = import(&state, &source, true, may_add_roots).await?;
+    let report = match import(&state, &source, true, may_add_roots).await {
+        Ok(report) => report,
+        Err(problem) => {
+            let event = Event::new("import_source.run_failed")
+                .target("import_source", id)
+                .data(json!({
+                    "name": &source.name,
+                    "kind": &source.kind,
+                    "code": &problem.code,
+                }));
+            record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+            return Err(problem);
+        }
+    };
     let event = Event::new("import_source.run")
         .target("import_source", id)
         .data(json!({ "name": &source.name, "kind": &source.kind }));
