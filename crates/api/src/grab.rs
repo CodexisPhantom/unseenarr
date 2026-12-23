@@ -188,8 +188,9 @@ pub(crate) async fn send_to_client(
         } => db::downloads::has_active_for_profile(&state.db, *movie_profile_id).await,
         CachedTarget::Tv {
             show_profile_id: Some(link),
+            episode_ids,
             ..
-        } => db::downloads::has_active_for_show_profile(&state.db, *link).await,
+        } => db::downloads::has_active_for_show_profile(&state.db, *link, episode_ids).await,
         CachedTarget::Tv { episode_ids, .. } => {
             db::downloads::has_active_for_episodes(&state.db, episode_ids).await
         }

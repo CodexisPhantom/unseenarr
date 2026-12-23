@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr,
     EntityTrait, QueryFilter, QueryOrder, Set, SqlErr, Statement, TransactionTrait,
-    sea_query::Expr,
+    sea_query::{Expr, Query},
 };
 
 use crate::entities::{blocklist, download_clients, download_episodes, downloads, movies, shows};
@@ -154,15 +154,31 @@ pub async fn create(db: &DatabaseConnection, new: NewDownload) -> Result<downloa
     .await
 }
 
-/// Whether a show profile already has a download outside the final
-/// states, which a new grab for that profile would duplicate.
+/// Whether a show profile already has a download outside the final states
+/// that covers one of `episode_ids`, which a new grab for that profile
+/// would duplicate (docs/06-state-machines.md, "TV").
 pub async fn has_active_for_show_profile(
     db: &DatabaseConnection,
     show_profile_id: i32,
+    episode_ids: &[i32],
 ) -> Result<bool, DbErr> {
+    if episode_ids.is_empty() {
+        return Ok(false);
+    }
     Ok(downloads::Entity::find()
         .filter(downloads::Column::ShowProfileId.eq(show_profile_id))
         .filter(downloads::Column::State.is_not_in(FINAL_STATES.iter().copied()))
+        .filter(
+            downloads::Column::Id.in_subquery(
+                Query::select()
+                    .column(download_episodes::Column::DownloadId)
+                    .from(download_episodes::Entity)
+                    .and_where(
+                        download_episodes::Column::EpisodeId.is_in(episode_ids.iter().copied()),
+                    )
+                    .to_owned(),
+            ),
+        )
         .one(db)
         .await?
         .is_some())
@@ -1331,6 +1347,106 @@ mod tests {
         assert_eq!(queued[0].movie_id, None);
         assert_eq!(queued[0].title, "Example Show");
         assert_eq!(queued[0].episode_ids, episode_ids);
+    }
+
+    #[tokio::test]
+    async fn has_active_for_show_profile_matches_profile_and_covered_episodes() {
+        use crate::entities::show_profiles;
+        let (db, _dir) = temp_db().await;
+        let (show_id, episode_ids) = seed_show(&db).await;
+        let any = quality_profiles::Entity::find()
+            .filter(quality_profiles::Column::MediaKind.eq("show"))
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut second: quality_profiles::ActiveModel = any.clone().into();
+        second.id = Default::default();
+        second.name = Set("Second".into());
+        let second = second.insert(&db).await.unwrap();
+        let first_link = show_profiles::ActiveModel {
+            show_id: Set(show_id),
+            quality_profile_id: Set(any.id),
+            is_primary: Set(true),
+            created_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let second_link = show_profiles::ActiveModel {
+            show_id: Set(show_id),
+            quality_profile_id: Set(second.id),
+            is_primary: Set(false),
+            created_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        create_for_show(
+            &db,
+            NewShowDownload {
+                show_id,
+                show_profile_id: Some(first_link.id),
+                episode_ids: vec![episode_ids[0]],
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "hash-single".into(),
+                release_title: "Example.Show.S01E01.1080p.WEBDL".into(),
+                quality_id: 3,
+                custom_format_score: 0,
+                size: 1_000_000_000,
+                state: "downloading".into(),
+            },
+        )
+        .await
+        .unwrap();
+        create_for_show(
+            &db,
+            NewShowDownload {
+                show_id,
+                show_profile_id: Some(second_link.id),
+                episode_ids: episode_ids.clone(),
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "hash-pack".into(),
+                release_title: "Example.Show.S01.1080p.WEBDL".into(),
+                quality_id: 3,
+                custom_format_score: 0,
+                size: 9_000_000_000,
+                state: "queued".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            has_active_for_show_profile(&db, first_link.id, &episode_ids[..1])
+                .await
+                .unwrap()
+        );
+        assert!(
+            !has_active_for_show_profile(&db, first_link.id, &episode_ids[1..])
+                .await
+                .unwrap()
+        );
+        assert!(
+            has_active_for_show_profile(&db, second_link.id, &episode_ids)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !has_active_for_show_profile(&db, second_link.id, &[9999])
+                .await
+                .unwrap()
+        );
+        assert!(
+            !has_active_for_show_profile(&db, second_link.id, &[])
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]

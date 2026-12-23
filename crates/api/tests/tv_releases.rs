@@ -1554,3 +1554,288 @@ async fn an_episode_upgrade_never_removes_a_file_outside_the_show_folder() {
     assert_eq!(files.len(), 1, "the upgrade replaced the recorded file");
     assert!(other.exists());
 }
+/// Attaches a show profile to a show and returns its `show_profiles` id.
+/// With a name, clones the seeded `Any` show profile as a second quality
+/// profile first; without one, uses `Any` and makes the link primary.
+async fn attach_show_profile(app: &App, show_id: i32, name: Option<&str>) -> i32 {
+    let any = db::profiles::list_for_kind(&app.state.db, db::profiles::SHOW)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|profile| profile.name == "Any")
+        .expect("the seeded Any show profile");
+    let quality_profile_id = match name {
+        None => any.id,
+        Some(name) => {
+            let mut second: quality_profiles::ActiveModel = any.into();
+            second.id = Default::default();
+            second.name = Set(name.to_owned());
+            second.insert(&app.state.db).await.unwrap().id
+        }
+    };
+    db::entities::show_profiles::ActiveModel {
+        show_id: Set(show_id),
+        quality_profile_id: Set(quality_profile_id),
+        is_primary: Set(name.is_none()),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap()
+    .id
+}
+
+fn cached_tv_release(
+    show_id: i32,
+    episode_ids: Vec<i32>,
+    quality_profile_id: i32,
+    show_profile_id: Option<i32>,
+    hash: &str,
+    title: &str,
+) -> unseenarr_core::search::CachedRelease {
+    unseenarr_core::search::CachedRelease {
+        target: unseenarr_core::search::CachedTarget::Tv {
+            show_id,
+            episode_ids,
+            quality_profile_id,
+            show_profile_id,
+        },
+        indexer_id: 1,
+        indexer_name: "Alpha".to_owned(),
+        guid: format!("guid-{hash}"),
+        title: title.to_owned(),
+        download_url: None,
+        magnet_url: Some(format!("magnet:?xt=urn:btih:{hash}&dn={title}")),
+        info_hash: Some(hash.to_owned()),
+        size: Some(5_000_000_000),
+        quality_id: 7,
+        custom_format_score: 0,
+        protocol: "torrent".to_owned(),
+        accepted: true,
+    }
+}
+
+async fn grab_cached(app: &App, id: &str) -> (StatusCode, Value) {
+    app.owner(
+        Method::POST,
+        "/api/v1/releases/grab",
+        Some(json!({ "id": id })),
+    )
+    .await
+}
+
+const HASH_ONE: &str = "1111111111111111111111111111111111111111";
+const HASH_TWO: &str = "2222222222222222222222222222222222222222";
+
+// REPRO: two different episodes of one show profile cannot download at the same time.
+#[tokio::test]
+async fn repro_two_episodes_of_one_show_profile_download_together() {
+    use better_auth::seaorm::sea_orm::{ColumnTrait, QueryFilter};
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 2).await;
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_show(&app.state, "/shows").await;
+    add_client(&app.state, &qbittorrent).await;
+    let profile = quality_profiles::Entity::find()
+        .filter(quality_profiles::Column::MediaKind.eq("show"))
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let link = db::entities::show_profiles::ActiveModel {
+        show_id: Set(show_id),
+        quality_profile_id: Set(profile.id),
+        is_primary: Set(true),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    for (n, hash) in [(0usize, HASH_ONE), (1, HASH_TWO)] {
+        let title = format!("Example.Show.S01E0{}.1080p.WEBDL.x264-GRP", n + 1);
+        app.state.search_cache.insert(
+            format!("rel{n}"),
+            cached_tv_release(
+                show_id,
+                vec![episode_ids[n]],
+                profile.id,
+                Some(link.id),
+                hash,
+                &title,
+            ),
+        );
+        let (status, reply) = grab_cached(&app, &format!("rel{n}")).await;
+        assert_eq!(status, StatusCode::OK, "episode {} grab: {reply}", n + 1);
+    }
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn overlapping_episodes_of_one_show_profile_are_refused() {
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_show(&app.state, "/shows").await;
+    add_client(&app.state, &qbittorrent).await;
+    let link = attach_show_profile(&app, show_id, None).await;
+    let title = "Example.Show.S01E01.1080p.WEBDL.x264-GRP";
+    app.state.search_cache.insert(
+        "first".into(),
+        cached_tv_release(
+            show_id,
+            vec![episode_ids[0]],
+            1,
+            Some(link),
+            HASH_ONE,
+            title,
+        ),
+    );
+    app.state.search_cache.insert(
+        "second".into(),
+        cached_tv_release(
+            show_id,
+            vec![episode_ids[0]],
+            1,
+            Some(link),
+            HASH_TWO,
+            title,
+        ),
+    );
+    let (status, reply) = grab_cached(&app, "first").await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (status, reply) = grab_cached(&app, "second").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "download_exists");
+    assert_eq!(
+        db::downloads::list_active(&app.state.db)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn a_pack_grab_is_refused_while_one_of_its_episodes_is_active() {
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_show(&app.state, "/shows").await;
+    add_client(&app.state, &qbittorrent).await;
+    let link = attach_show_profile(&app, show_id, None).await;
+    app.state.search_cache.insert(
+        "single".into(),
+        cached_tv_release(
+            show_id,
+            vec![episode_ids[0]],
+            1,
+            Some(link),
+            HASH_ONE,
+            "Example.Show.S01E01.1080p.WEBDL.x264-GRP",
+        ),
+    );
+    app.state.search_cache.insert(
+        "pack".into(),
+        cached_tv_release(
+            show_id,
+            episode_ids.clone(),
+            1,
+            Some(link),
+            HASH_TWO,
+            "Example.Show.S01.1080p.WEBDL.x264-GRP",
+        ),
+    );
+    let (status, reply) = grab_cached(&app, "single").await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (status, reply) = grab_cached(&app, "pack").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "download_exists");
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn an_episode_grab_is_refused_while_a_pack_covering_it_is_active() {
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_show(&app.state, "/shows").await;
+    add_client(&app.state, &qbittorrent).await;
+    let link = attach_show_profile(&app, show_id, None).await;
+    app.state.search_cache.insert(
+        "pack".into(),
+        cached_tv_release(
+            show_id,
+            episode_ids.clone(),
+            1,
+            Some(link),
+            HASH_ONE,
+            "Example.Show.S01.1080p.WEBDL.x264-GRP",
+        ),
+    );
+    app.state.search_cache.insert(
+        "single".into(),
+        cached_tv_release(
+            show_id,
+            vec![episode_ids[1]],
+            1,
+            Some(link),
+            HASH_TWO,
+            "Example.Show.S01E02.1080p.WEBDL.x264-GRP",
+        ),
+    );
+    let (status, reply) = grab_cached(&app, "pack").await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (status, reply) = grab_cached(&app, "single").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "download_exists");
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn two_show_profiles_of_one_show_do_not_block_each_other() {
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 2).await;
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_show(&app.state, "/shows").await;
+    add_client(&app.state, &qbittorrent).await;
+    let first = attach_show_profile(&app, show_id, None).await;
+    let second = attach_show_profile(&app, show_id, Some("Second")).await;
+    let title = "Example.Show.S01E01.1080p.WEBDL.x264-GRP";
+    app.state.search_cache.insert(
+        "first".into(),
+        cached_tv_release(
+            show_id,
+            vec![episode_ids[0]],
+            1,
+            Some(first),
+            HASH_ONE,
+            title,
+        ),
+    );
+    app.state.search_cache.insert(
+        "second".into(),
+        cached_tv_release(
+            show_id,
+            vec![episode_ids[0]],
+            2,
+            Some(second),
+            HASH_TWO,
+            title,
+        ),
+    );
+    let (status, reply) = grab_cached(&app, "first").await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (status, reply) = grab_cached(&app, "second").await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        db::downloads::list_active(&app.state.db)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    qbittorrent.verify().await;
+}
