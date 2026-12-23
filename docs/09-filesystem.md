@@ -17,7 +17,13 @@ Unseenarr copies instead. Unseenarr warns at startup and in settings when a root
 folder and a download path are on different filesystems.
 
 When Unseenarr and qBittorrent see the same folder under different paths, a
-remote path mapping per download client translates them, as in Radarr.
+remote path mapping per download client translates them, as in Radarr. A
+backslash is a separator only in Windows paths and mappings with a drive
+letter or UNC prefix. Those mappings match across `/` and `\` and write the
+mapped path with the separator style of the local path. A remote `/` root
+maps POSIX absolute paths and leaves UNC paths unchanged. Windows drive and
+UNC prefixes compare without case. POSIX paths stay case-sensitive and a
+backslash in a POSIX path is a literal character.
 
 ## Root folders
 
