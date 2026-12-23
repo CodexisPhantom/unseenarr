@@ -10,7 +10,7 @@ use db::entities::{quality_profiles, root_folders};
 use db::movies::{Metadata, NewMovie};
 use serde_json::json;
 use tempfile::TempDir;
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const TORRENT_HASH: &str = "8c212779b4abde7c6bc608063a0d008b7e40ce32";
@@ -1166,7 +1166,7 @@ async fn qbittorrent_5_2_password_login() {
         .await;
     Mock::given(method("GET"))
         .and(path("/api/v2/torrents/info"))
-        .and(wiremock::matchers::header("cookie", "QBT_SID_8080=abc123"))
+        .and(header("cookie", "QBT_SID_8080=abc123"))
         .respond_with(ResponseTemplate::new(200).set_body_json(qb_torrent(0.1, "downloading")))
         .mount(&server)
         .await;
