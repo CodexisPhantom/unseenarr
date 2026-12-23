@@ -1106,6 +1106,7 @@ async fn repair_movie_target(
         "clientDownloadId": download.client_download_id,
         "sourcePath": download.content_path,
         "relativePath": repair.relative,
+        "fileId": file_id,
         "qualityId": download.quality_id,
         "size": repair.size,
         "hardlink": false,
@@ -1567,6 +1568,7 @@ pub(crate) async fn import_with(
         "clientDownloadId": download.client_download_id,
         "sourcePath": content,
         "relativePath": relative,
+        "fileId": file_id,
         "qualityId": download.quality_id,
         "size": size,
         "hardlink": placement.hardlinked,
@@ -1995,7 +1997,7 @@ pub(crate) async fn import_tv_with(
                 linked.iter().map(|episode| episode.id).collect();
             if linked_ids == ids.iter().copied().collect() && target.exists() {
                 let deleted_files =
-                    match replace_covered_episodes(context, &show_dir, existing, &ids).await {
+                    match replace_covered_episodes(context, &show_dir, existing, &ids, &[]).await {
                         Ok(deleted_files) => deleted_files,
                         Err(error) => {
                             if first_error.is_none() {
@@ -2162,13 +2164,15 @@ pub(crate) async fn import_tv_with(
         )
         .await;
 
-        let deleted_files = replace_covered_episodes(context, &show_dir, &file, &ids).await?;
+        let deleted_files =
+            replace_covered_episodes(context, &show_dir, &file, &ids, &placed_sidecars).await?;
 
         let history = serde_json::json!({
             "downloadId": download.id,
             "clientDownloadId": download.client_download_id,
             "sourcePath": content,
             "relativePath": relative,
+            "fileId": file.id,
             "episodeIds": ids,
             "qualityId": download.quality_id,
             "size": size,
@@ -2251,6 +2255,7 @@ pub(crate) async fn import_tv_with(
                     &show_dir,
                     existing,
                     &entry.episode_ids,
+                    &[],
                 )
                 .await
                 {
@@ -2350,21 +2355,29 @@ pub(crate) async fn import_tv_with(
             &season_folder,
         )
         .await;
-        let deleted_files =
-            match replace_covered_episodes(context, &show_dir, &file, &entry.episode_ids).await {
-                Ok(deleted_files) => deleted_files,
-                Err(error) => {
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                    continue;
+        let deleted_files = match replace_covered_episodes(
+            context,
+            &show_dir,
+            &file,
+            &entry.episode_ids,
+            &placed_sidecars,
+        )
+        .await
+        {
+            Ok(deleted_files) => deleted_files,
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
                 }
-            };
+                continue;
+            }
+        };
         let history = serde_json::json!({
             "downloadId": download.id,
             "clientDownloadId": download.client_download_id,
             "sourcePath": content,
             "relativePath": relative,
+            "fileId": file.id,
             "episodeIds": &entry.episode_ids,
             "qualityId": download.quality_id,
             "size": size,
@@ -2466,8 +2479,9 @@ async fn replace_covered_episodes(
     show_dir: &Path,
     file: &db::entities::episode_files::Model,
     ids: &[i32],
+    placed_sidecars: &[PathBuf],
 ) -> Result<Vec<DeletedFile>, ImportError> {
-    let mut deleted_files = Vec::new();
+    let mut olds: Vec<db::entities::episode_files::Model> = Vec::new();
     for episode_id in ids {
         let covering = db::shows::files_of_episode(context.db, *episode_id)
             .await
@@ -2478,30 +2492,107 @@ async fn replace_covered_episodes(
                 // each profile holds its own file per episode.
                 continue;
             }
-            db::shows::unlink_episodes(context.db, old.id, &[*episode_id])
-                .await
-                .map_err(failed)?;
-            let remaining = db::shows::episodes_of_file(context.db, old.id)
-                .await
-                .map_err(failed)?;
-            if remaining.is_empty() {
-                // A file recorded outside the show folder is forgotten,
-                // but never removed from disk.
-                if let Some(old_path) = crate::movies::movie_file_path(show_dir, &old.relative_path)
-                {
-                    deleted_files.push(DeletedFile::of_episode(&old));
-                    let bin = context.recycle_bin.clone();
-                    let rel = old.relative_path.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        crate::recycle_bin::discard_with(bin.as_deref(), &old_path, &rel)
-                    })
-                    .await;
-                } else {
-                    tracing::warn!(file = old.id, path = %old.relative_path, "kept a replaced file outside the show folder");
-                }
-                db::shows::delete_episode_file(context.db, old.id)
+            if !olds.iter().any(|existing| existing.id == old.id) {
+                olds.push(old);
+            }
+        }
+    }
+
+    let covered: std::collections::HashSet<i32> = ids.iter().copied().collect();
+    let keep: Vec<PathBuf> = std::iter::once(show_dir.join(&file.relative_path))
+        .chain(placed_sidecars.iter().cloned())
+        .collect();
+    enum Removal {
+        Kept,
+        Forgotten,
+        Removed {
+            path: PathBuf,
+            subtitles: crate::subtitles::SubtitleDiscard,
+        },
+    }
+
+    let mut plans: Vec<(db::entities::episode_files::Model, Removal)> = Vec::new();
+    for old in olds {
+        let linked = db::shows::episodes_of_file(context.db, old.id)
+            .await
+            .map_err(failed)?;
+        if linked.iter().any(|episode| !covered.contains(&episode.id)) {
+            plans.push((old, Removal::Kept));
+            continue;
+        }
+        // A file recorded outside the show folder is forgotten, but never
+        // removed from disk.
+        let Some(old_path) = crate::movies::movie_file_path(show_dir, &old.relative_path) else {
+            tracing::warn!(file = old.id, path = %old.relative_path, "kept a replaced file outside the show folder");
+            plans.push((old, Removal::Forgotten));
+            continue;
+        };
+        let subtitles = crate::subtitles::SubtitleDiscard::prepare(
+            context.db,
+            show_dir,
+            crate::subtitles::VideoFile {
+                target: db::subtitles::Target::EpisodeFile(old.id),
+                relative_path: &old.relative_path,
+                added_at: &old.added_at,
+            },
+            crate::subtitles::HistoryOwner::Show(old.show_id),
+            &keep,
+            crate::subtitles::DiscardTarget::Bin(context.recycle_bin.as_deref()),
+        )
+        .await
+        .map_err(|error| match error {
+            crate::subtitles::DiscardSubtitlesError::Discard(error) => ImportError::Io(error),
+            error => failed(error),
+        })?;
+        plans.push((
+            old,
+            Removal::Removed {
+                path: old_path,
+                subtitles,
+            },
+        ));
+    }
+
+    let mut deleted_files = Vec::new();
+    for (old, removal) in plans {
+        match removal {
+            Removal::Kept => {
+                db::shows::unlink_episodes(context.db, old.id, ids)
                     .await
                     .map_err(failed)?;
+            }
+            Removal::Forgotten => {
+                if let Err(error) = db::shows::delete_episode_file(context.db, old.id).await {
+                    tracing::warn!(file = old.id, %error, "could not forget the replaced file");
+                }
+            }
+            Removal::Removed { path, subtitles } => {
+                deleted_files.push(DeletedFile::of_episode(&old));
+                let log_path = path.clone();
+                let bin = context.recycle_bin.clone();
+                let relative = old.relative_path.clone();
+                let removed = tokio::task::spawn_blocking(move || {
+                    crate::recycle_bin::discard_with(bin.as_deref(), &path, &relative)
+                })
+                .await;
+                let gone = match removed {
+                    Ok(Ok(())) => true,
+                    Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => true,
+                    Ok(Err(error)) => {
+                        tracing::warn!(path = %log_path.display(), %error, "could not remove the replaced file");
+                        false
+                    }
+                    Err(error) => {
+                        tracing::warn!(path = %log_path.display(), %error, "could not remove the replaced file");
+                        false
+                    }
+                };
+                if gone && let Err(error) = subtitles.execute().await {
+                    tracing::warn!(file = old.id, path = %old.relative_path, %error, "could not remove the replaced file's subtitles");
+                }
+                if let Err(error) = db::shows::delete_episode_file(context.db, old.id).await {
+                    tracing::warn!(file = old.id, %error, "could not forget the replaced file");
+                }
             }
         }
     }
@@ -2696,61 +2787,39 @@ async fn remove_replaced(
     keep: &[PathBuf],
     bin: Option<&Path>,
 ) {
-    let Some(path) = crate::movies::movie_dir(root, folder_name)
-        .and_then(|dir| crate::movies::movie_file_path(&dir, &old.relative_path))
-    else {
+    let Some(dir) = crate::movies::movie_dir(root, folder_name) else {
         tracing::warn!(file = old.id, path = %old.relative_path, "kept a replaced file outside the movie folder");
         return;
     };
-    let removal = path.clone();
-    let mut owned: Vec<String> = Vec::new();
+    let Some(path) = crate::movies::movie_file_path(&dir, &old.relative_path) else {
+        tracing::warn!(file = old.id, path = %old.relative_path, "kept a replaced file outside the movie folder");
+        return;
+    };
+    let subtitles = match crate::subtitles::SubtitleDiscard::prepare(
+        db,
+        &dir,
+        crate::subtitles::VideoFile {
+            target: db::subtitles::Target::MovieFile(old.id),
+            relative_path: &old.relative_path,
+            added_at: &old.added_at,
+        },
+        crate::subtitles::HistoryOwner::Movie(old.movie_id),
+        keep,
+        crate::subtitles::DiscardTarget::Bin(bin),
+    )
+    .await
     {
-        let movie_id = old.movie_id;
-        match db::history::imported(db, movie_id).await {
-            Ok(entries) => {
-                for entry in entries {
-                    let Ok(data) = serde_json::from_str::<serde_json::Value>(&entry.data) else {
-                        continue;
-                    };
-                    if data["relativePath"].as_str() != Some(old.relative_path.as_str()) {
-                        continue;
-                    }
-                    owned.extend(
-                        data["sidecars"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|name| name.as_str().map(str::to_owned)),
-                    );
-                }
-            }
-            Err(error) => {
-                tracing::warn!(movie = movie_id, %error, "could not read the import history");
-            }
+        Ok(subtitles) => subtitles,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "could not prepare to remove the replaced file's subtitles");
+            return;
         }
-    }
-    let keep = keep.to_vec();
-    let bin = bin.map(Path::to_path_buf);
+    };
+    let removal = path.clone();
+    let bin_for_removal = bin.map(Path::to_path_buf);
     let relative = old.relative_path.clone();
-    let removed = tokio::task::spawn_blocking(move || -> Result<(), ImportError> {
-        crate::recycle_bin::discard_with(bin.as_deref(), &removal, &relative)
-            .map_err(ImportError::Io)?;
-        let Some(dir) = removal.parent() else {
-            return Ok(());
-        };
-        for name in owned {
-            let sidecar = dir.join(&name);
-            if keep.contains(&sidecar) || !sidecar.exists() {
-                continue;
-            }
-            let sidecar_relative = Path::new(&relative)
-                .with_file_name(&name)
-                .to_string_lossy()
-                .into_owned();
-            crate::recycle_bin::discard_with(bin.as_deref(), &sidecar, &sidecar_relative)
-                .map_err(ImportError::Io)?;
-        }
-        Ok(())
+    let removed = tokio::task::spawn_blocking(move || {
+        crate::recycle_bin::discard_with(bin_for_removal.as_deref(), &removal, &relative)
     })
     .await;
     match removed {
@@ -2763,6 +2832,9 @@ async fn remove_replaced(
             tracing::warn!(path = %path.display(), %error, "could not remove the replaced file");
             return;
         }
+    }
+    if let Err(error) = subtitles.execute().await {
+        tracing::warn!(path = %path.display(), %error, "could not remove the replaced file's subtitles");
     }
     if let Err(error) = db::movies::delete_file(db, old.id).await {
         tracing::warn!(file = old.id, %error, "could not forget the replaced file");
@@ -4289,7 +4361,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_upgrade_removes_the_old_sidecar() {
+    async fn an_upgrade_removes_the_old_sidecars() {
         let (db, _dir) = temp_db().await;
         let library = tempfile::tempdir().unwrap();
         let downloads = tempfile::tempdir().unwrap();
@@ -4300,6 +4372,11 @@ mod tests {
         fs::write(
             downloads.path().join("The.Matrix.1999.1080p.BluRay.en.srt"),
             b"old",
+        )
+        .unwrap();
+        fs::write(
+            downloads.path().join("The.Matrix.1999.1080p.BluRay.en.ass"),
+            b"old alt",
         )
         .unwrap();
         let new_source = downloads.path().join("The.Matrix.1999.2160p.BluRay.mkv");
@@ -4630,5 +4707,100 @@ mod tests {
         for bad in ["..", "../other", "/etc", ""] {
             assert!(library_dir("/m", bad).is_err(), "{bad}");
         }
+    }
+
+    fn contains_file(dir: &Path, name: &str) -> bool {
+        fs::read_dir(dir).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                let path = entry.path();
+                if path.is_dir() {
+                    contains_file(&path, name)
+                } else {
+                    path.file_name().and_then(|entry| entry.to_str()) == Some(name)
+                }
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_discards_provider_subtitles_and_leaves_other_files() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let first = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
+        let old_source = downloads.path().join("The.Matrix.1999.1080p.BluRay.mkv");
+        fs::write(&old_source, b"hd").unwrap();
+        let one = add_download(&db, movie_id, profiles[0], 7, &old_source).await;
+        let mut context = context(&db).await;
+        context.recycle_bin = Some(bin.path().to_path_buf());
+        import_with(&context, one).await.unwrap();
+        let dir = library.path().join("The Matrix (1999)");
+        let old_file = db::movies::files_of(&db, movie_id).await.unwrap()[0].clone();
+        let old_provider = "The Matrix (1999) Bluray-1080p.es.srt";
+        fs::write(dir.join(old_provider), b"provider").unwrap();
+        db::subtitles::insert_provider(
+            &db,
+            db::subtitles::Downloaded {
+                target: db::subtitles::Target::MovieFile(old_file.id),
+                language: "es".into(),
+                kind: unseenarr_core::subtitle::Kind::Normal,
+                relative_path: old_provider.into(),
+                provider: "opensubtitles".into(),
+                provider_id: "1".into(),
+                score: 70,
+            },
+        )
+        .await
+        .unwrap();
+
+        fs::write(dir.join("Other.mkv"), b"other").unwrap();
+        fs::write(dir.join("Other.en.srt"), b"other subtitle").unwrap();
+        let other_id = db::movies::adopt_files(
+            &db,
+            movie_id,
+            &[db::movies::NewFile {
+                relative_path: "Other.mkv".into(),
+                size: 5,
+                quality_id: 4,
+                languages: Vec::new(),
+            }],
+        )
+        .await
+        .unwrap()[0];
+        db::subtitles::insert_provider(
+            &db,
+            db::subtitles::Downloaded {
+                target: db::subtitles::Target::MovieFile(other_id),
+                language: "en".into(),
+                kind: unseenarr_core::subtitle::Kind::Normal,
+                relative_path: "Other.en.srt".into(),
+                provider: "opensubtitles".into(),
+                provider_id: "2".into(),
+                score: 70,
+            },
+        )
+        .await
+        .unwrap();
+
+        let new_source = downloads.path().join("The.Matrix.1999.2160p.BluRay.mkv");
+        fs::write(&new_source, b"uhd").unwrap();
+        let two = add_download(&db, movie_id, profiles[0], 19, &new_source).await;
+        import_with(&context, two).await.unwrap();
+
+        for name in ["The Matrix (1999) Bluray-1080p.mkv", old_provider] {
+            assert!(!dir.join(name).exists(), "{name} should leave the folder");
+            assert!(
+                contains_file(bin.path(), name),
+                "{name} should be in the recycle bin"
+            );
+        }
+        assert!(dir.join("The Matrix (1999) Bluray-2160p.mkv").exists());
+        assert!(dir.join("Other.mkv").exists());
+        assert!(dir.join("Other.en.srt").exists());
+        let rows = db::subtitles::of_movie(&db, movie_id).await.unwrap();
+        let paths: Vec<&str> = rows.iter().map(|row| row.relative_path.as_str()).collect();
+        assert_eq!(paths, ["Other.en.srt"]);
     }
 }

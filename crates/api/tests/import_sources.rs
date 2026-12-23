@@ -887,6 +887,210 @@ async fn the_order_of_sources_can_be_changed() {
 }
 
 #[tokio::test]
+async fn source_changes_are_audited_without_the_key() {
+    let (app, _tmdb) = app().await;
+    let radarr = MockServer::start().await;
+    let other = MockServer::start().await;
+    single(&fixture_profile(0), "/movies", "hd.mkv", 1_000)
+        .mount(&radarr, 2)
+        .await;
+    let main = add_source(&app, "Main", &radarr, None).await;
+    let second = add_source(&app, "Second", &other, None).await;
+    let fresh_key = "fresh-source-key-0123456789";
+
+    let (status, updated_reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("{SOURCES}/{main}"),
+            Some(json!({ "name": "Renamed", "apiKey": fresh_key })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated_reply}");
+    assert!(
+        !updated_reply.to_string().contains(fresh_key),
+        "{updated_reply}"
+    );
+
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("{SOURCES}/order"),
+            Some(json!({ "ids": [second, main] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+
+    let (_, before_preview) = app
+        .owner(
+            Method::GET,
+            "/api/v1/audit-log?action=import_source.run",
+            None,
+        )
+        .await;
+    assert_eq!(before_preview["total"], 0, "{before_preview}");
+    import(&app, main, "preview").await;
+    let (_, after_preview) = app
+        .owner(
+            Method::GET,
+            "/api/v1/audit-log?action=import_source.run",
+            None,
+        )
+        .await;
+    assert_eq!(after_preview["total"], 0, "{after_preview}");
+
+    let report = import(&app, main, "run").await;
+
+    let (status, _) = app
+        .owner(Method::DELETE, &format!("{SOURCES}/{second}"), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, audit) = app
+        .owner(
+            Method::GET,
+            "/api/v1/audit-log?targetKind=import_source&pageSize=100",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{audit}");
+    let items = audit["items"].as_array().unwrap();
+    let actions: Vec<&str> = items
+        .iter()
+        .map(|entry| entry["action"].as_str().unwrap())
+        .collect();
+    for action in [
+        "import_source.created",
+        "import_source.updated",
+        "import_source.reordered",
+        "import_source.run",
+        "import_source.deleted",
+    ] {
+        assert!(actions.contains(&action), "missing {action}: {audit}");
+    }
+
+    let created: Vec<(&str, &str)> = items
+        .iter()
+        .filter(|entry| entry["action"] == "import_source.created")
+        .map(|entry| {
+            (
+                entry["data"]["name"].as_str().unwrap(),
+                entry["data"]["kind"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert!(created.contains(&("Main", "radarr")), "{audit}");
+    assert!(created.contains(&("Second", "radarr")), "{audit}");
+
+    let updated = items
+        .iter()
+        .find(|entry| entry["action"] == "import_source.updated")
+        .unwrap();
+    assert_eq!(updated["targetId"], json!(main.to_string()), "{updated}");
+    assert_eq!(updated["data"]["name"]["old"], "Main", "{updated}");
+    assert_eq!(updated["data"]["name"]["new"], "Renamed", "{updated}");
+    assert_eq!(updated["data"]["apiKey"], "changed", "{updated}");
+
+    let reordered = items
+        .iter()
+        .find(|entry| entry["action"] == "import_source.reordered")
+        .unwrap();
+    assert_eq!(
+        reordered["data"]["sources"],
+        json!([
+            { "id": second, "name": "Second", "kind": "radarr" },
+            { "id": main, "name": "Renamed", "kind": "radarr" },
+        ]),
+        "{reordered}"
+    );
+
+    let run = items
+        .iter()
+        .find(|entry| entry["action"] == "import_source.run")
+        .unwrap();
+    assert_eq!(run["targetId"], json!(main.to_string()), "{run}");
+    assert_eq!(run["data"]["name"], "Renamed", "{run}");
+    assert_eq!(run["data"]["kind"], "radarr", "{run}");
+
+    let deleted = items
+        .iter()
+        .find(|entry| entry["action"] == "import_source.deleted")
+        .unwrap();
+    assert_eq!(deleted["targetId"], json!(second.to_string()), "{deleted}");
+    assert_eq!(deleted["data"]["name"], "Second", "{deleted}");
+    assert_eq!(deleted["data"]["kind"], "radarr", "{deleted}");
+
+    for text in [report.to_string(), audit.to_string()] {
+        assert!(!text.contains(KEY), "initial key leaked");
+        assert!(!text.contains(fresh_key), "new key leaked");
+    }
+}
+
+#[tokio::test]
+async fn source_url_changes_do_not_write_credentials_to_the_audit_log() {
+    let (app, _tmdb) = app().await;
+    let old_url = "http://old-user:old-pass@radarr.test:7878/api?apikey=old-query-secret";
+    let new_url = "http://new-user:new-pass@radarr.test:7878/api?apikey=new-query-secret";
+    let (status, created) = app
+        .owner(
+            Method::POST,
+            SOURCES,
+            Some(json!({
+                "kind": "radarr",
+                "name": "Main",
+                "url": old_url,
+                "apiKey": KEY,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "the source was not created");
+    let id = i32::try_from(created["id"].as_i64().unwrap()).unwrap();
+    let replacement_key = "replacement-key-0123456789";
+    let (status, _) = app
+        .owner(
+            Method::PATCH,
+            &format!("{SOURCES}/{id}"),
+            Some(json!({ "url": new_url, "apiKey": replacement_key })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "the source was not updated");
+
+    let (status, audit) = app
+        .owner(
+            Method::GET,
+            "/api/v1/audit-log?targetKind=import_source&pageSize=100",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "the audit log was not readable");
+    let updated = audit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["action"] == "import_source.updated")
+        .unwrap();
+    assert_eq!(
+        updated["data"]["url"], "changed",
+        "the URL was not marked changed"
+    );
+    let text = audit.to_string();
+    for credential in [
+        "old-user",
+        "old-pass",
+        "old-query-secret",
+        "new-user",
+        "new-pass",
+        "new-query-secret",
+        replacement_key,
+        KEY,
+    ] {
+        assert!(
+            !text.contains(credential),
+            "the audit log holds a credential"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_prowlarr_source_is_ordered_with_the_radarr_ones_and_imports_indexers_only() {
     let (app, _tmdb) = app().await;
     let (radarr, prowlarr) = (MockServer::start().await, MockServer::start().await);
@@ -2101,6 +2305,17 @@ async fn a_failed_run_keeps_earlier_writes_and_a_preview_writes_none() {
     )
     .await;
     let before = rows(&app).await;
+    let (_, before_preview) = app
+        .owner(
+            Method::GET,
+            "/api/v1/audit-log?action=import_source.run_failed",
+            None,
+        )
+        .await;
+    assert_eq!(
+        before_preview["total"], 0,
+        "no failed run was recorded before the run"
+    );
 
     let (status, body) = app
         .owner(Method::POST, &format!("{SOURCES}/{id}/preview"), None)
@@ -2115,6 +2330,17 @@ async fn a_failed_run_keeps_earlier_writes_and_a_preview_writes_none() {
             .is_empty()
     );
     assert_eq!(last_import_at(&app, id).await, None);
+    let (_, after_preview) = app
+        .owner(
+            Method::GET,
+            "/api/v1/audit-log?action=import_source.run_failed",
+            None,
+        )
+        .await;
+    assert_eq!(
+        after_preview["total"], 0,
+        "a failed preview wrote an audit row"
+    );
 
     let (status, body) = app
         .owner(Method::POST, &format!("{SOURCES}/{id}/run"), None)
@@ -2135,6 +2361,40 @@ async fn a_failed_run_keeps_earlier_writes_and_a_preview_writes_none() {
         None,
         "a failed run is not marked imported"
     );
+    let (status, audit) = app
+        .owner(
+            Method::GET,
+            "/api/v1/audit-log?action=import_source.run_failed",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "the audit log was not readable");
+    let entries = audit["items"].as_array().unwrap();
+    assert_eq!(
+        entries.len(),
+        1,
+        "the failed run was not audited exactly once"
+    );
+    assert_eq!(
+        entries[0]["targetKind"], "import_source",
+        "the failed run audit target kind is wrong"
+    );
+    assert_eq!(
+        entries[0]["targetId"],
+        json!(id.to_string()),
+        "the failed run audit target id is wrong"
+    );
+    assert_eq!(
+        entries[0]["data"],
+        json!({ "name": "Partial", "kind": "radarr", "code": "import_source_failed" }),
+        "the failed run audit data is wrong"
+    );
+    if let Some(detail) = body["detail"].as_str().filter(|detail| !detail.is_empty()) {
+        assert!(
+            !audit.to_string().contains(detail),
+            "the failure detail was audited"
+        );
+    }
 }
 
 #[tokio::test]

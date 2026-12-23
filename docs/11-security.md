@@ -280,12 +280,12 @@ Recorded: sign-in and failed sign-in, sign-out, setup, ownership transfer;
 create, change, disable and delete of users, and every two-factor reset of a
 user; role and direct-grant changes;
 API key creation and revocation; settings changes; create, change and delete
-of indexers, download clients, import sources, AI providers, root folders,
-quality profiles and custom formats; create, change, delete and sync of import
-lists and the adds a sync makes (design, ADR 0014: the adds are the normal
-`movie.created` / `show.created` rows with the list id in `data`, and the
-Trakt client id is never in a row); movie deletion with files; backup and
-restore;
+of indexers, download clients, AI providers, root folders, quality profiles
+and custom formats; create, change, reorder, delete, run and failed run of
+import sources; create, change, delete and sync of import lists and the adds a
+sync makes (design, ADR 0014: the adds are the normal `movie.created` /
+`show.created` rows with the list id in `data`, and the Trakt client id is
+never in a row); movie deletion with files; backup and restore;
 and every request transition (M11, ADR 0013): created, approved, denied,
 cancelled, fulfilled, failed and expired, with the target ids, library and
 deny or failure reason where there is one. An Owner approving their own
@@ -308,10 +308,18 @@ Action names are `area.verb`: `auth.sign_in`, `auth.sign_in_failed`,
 `notification.created`, `notification.updated`, `notification.deleted`,
 `request.created`, `request.approved`, `request.denied`, `request.cancelled`,
 `request.fulfilled`, `request.failed`, `request.expired` (M11, ADR 0013;
-the expiry task's actor is the system), `import_list.created`,
-`import_list.updated`, `import_list.deleted`, `import_list.synced` (design,
-ADR 0014; a scheduled sync's actor is the system and its data carries
-counts only). A sign-in row carries the method
+the expiry task's actor is the system), `import_source.created`,
+`import_source.updated`, `import_source.deleted`, `import_source.reordered`,
+`import_source.run`, `import_source.run_failed` (created, deleted and run rows
+carry the source name and kind; an updated row carries changed fields with old
+and new values, a supplied `apiKey` and a changed `url` are recorded as
+`"changed"`; a reordered row carries `sources` with each source `id`, `name`
+and `kind` in the new order; a failed run carries the source name, kind and
+problem `code` and never its detail; no import source row carries its API key
+or URL credentials), `import_list.created`, `import_list.updated`,
+`import_list.deleted`, `import_list.synced` (design, ADR 0014; a scheduled
+sync's actor is the system and its data carries counts only). A sign-in row
+carries the method
 in `data`: `password`, `passkey`, `totp`, `backup_code` or `otp`. A
 password sign-in that stops at the two-factor challenge records nothing.
 The verify request that finishes it records the sign-in, and a wrong code
