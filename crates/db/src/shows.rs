@@ -654,6 +654,61 @@ pub async fn set_managed_file(
     Ok(())
 }
 
+/// Replaces the episode file row `old_id` with a new row and its episode
+/// links in one transaction. A failed insert keeps the old row.
+pub async fn replace_episode_file(
+    db: &DatabaseConnection,
+    old_id: i32,
+    new: &NewEpisodeFile,
+) -> Result<episode_files::Model, ShowError> {
+    let txn = crate::begin_immediate(db).await?;
+    let old = episode_files::Entity::find_by_id(old_id)
+        .one(&txn)
+        .await?
+        .ok_or(ShowError::NotFound)?;
+    if old.show_id != new.show_id {
+        return Err(ShowError::UnknownReference);
+    }
+    if let Some(profile_id) = new.show_profile_id {
+        let link = show_profiles::Entity::find_by_id(profile_id)
+            .one(&txn)
+            .await?
+            .ok_or(ShowError::NotFound)?;
+        if link.show_id != old.show_id {
+            return Err(ShowError::UnknownReference);
+        }
+    }
+    episode_files::Entity::delete_by_id(old.id)
+        .exec(&txn)
+        .await?;
+    let file = episode_files::ActiveModel {
+        show_id: Set(new.show_id),
+        relative_path: Set(new.relative_path.clone()),
+        size: Set(new.size),
+        quality_id: Set(new.quality_id),
+        release_group: Set(new.release_group.clone()),
+        scene_name: Set(new.scene_name.clone()),
+        show_profile_id: Set(new.show_profile_id),
+        added_at: Set(crate::now()),
+        ..Default::default()
+    }
+    .insert(&txn)
+    .await?;
+    let mut seen = std::collections::HashSet::new();
+    for episode_id in &new.episode_ids {
+        if seen.insert(*episode_id) {
+            episode_file_episodes::ActiveModel {
+                episode_file_id: Set(file.id),
+                episode_id: Set(*episode_id),
+            }
+            .insert(&txn)
+            .await?;
+        }
+    }
+    txn.commit().await?;
+    Ok(file)
+}
+
 /// Makes an unmanaged episode file the managed file of `show_profile_id`
 /// and stores the import metadata with it. The file keeps its id and
 /// episode links, and the profile's other episode files stay managed.
@@ -677,6 +732,9 @@ pub async fn claim_episode_file(
         .ok_or(ShowError::NotFound)?;
     if file.show_id != link.show_id {
         return Err(ShowError::UnknownReference);
+    }
+    if file.show_profile_id.is_some() {
+        return Err(ShowError::ProfileTaken);
     }
     let mut target: episode_files::ActiveModel = file.into();
     target.show_profile_id = Set(Some(show_profile_id));

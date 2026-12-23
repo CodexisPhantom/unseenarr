@@ -910,3 +910,55 @@ async fn patch_and_bulk_patch_change_the_series_type_and_season_folder() {
     assert_eq!(stored.series_type, "daily");
     assert!(stored.season_folder);
 }
+
+#[tokio::test]
+async fn claiming_an_episode_file_that_already_has_a_profile_is_refused() {
+    let server = MockServer::start().await;
+    mount_show(&server).await;
+    let (db, _dir) = temp_db().await;
+    let show = create_show(&db, &tmdb(&server)).await;
+    let episodes = db::shows::episodes_of(&db, show.id).await.unwrap();
+    let file = db::shows::create_episode_file(
+        &db,
+        &db::shows::NewEpisodeFile {
+            show_id: show.id,
+            show_profile_id: None,
+            relative_path: "Season 1/Test Show - S01E01.mkv".into(),
+            size: 10,
+            quality_id: 3,
+            release_group: None,
+            scene_name: None,
+            episode_ids: vec![episodes[0].id],
+        },
+    )
+    .await
+    .unwrap();
+    let profile_id = db::shows::profiles_of(&db, show.id).await.unwrap()[0].id;
+    db::shows::claim_episode_file(
+        &db,
+        file.id,
+        profile_id,
+        10,
+        3,
+        None,
+        Some("Test.Show.S01E01"),
+    )
+    .await
+    .unwrap();
+    let refused = db::shows::claim_episode_file(
+        &db,
+        file.id,
+        profile_id,
+        20,
+        7,
+        Some("OTHER"),
+        Some("Other.Show.S01E01"),
+    )
+    .await;
+    assert!(matches!(refused, Err(db::shows::ShowError::ProfileTaken)));
+    let stored = db::shows::files_of(&db, show.id).await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].size, 10);
+    assert_eq!(stored[0].quality_id, 3);
+    assert_eq!(stored[0].scene_name.as_deref(), Some("Test.Show.S01E01"));
+}

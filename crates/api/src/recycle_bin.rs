@@ -101,16 +101,14 @@ fn relative_target(relative: &str, source: &Path) -> PathBuf {
     target
 }
 
-/// Moves `source` into `bin` under a timestamp directory. When the rename
-/// is refused — the usual case when the bin is on another filesystem than
-/// the library, a common Docker split — the entry is copied recursively
-/// and the source removed after the copy, for folders as well as files.
-pub(crate) fn move_into(
+/// The path a discarded or backed-up entry takes inside `bin`, creating its
+/// timestamp folder and parent folders.
+fn reserve_with(
     bin: &Path,
     source: &Path,
     relative: &str,
     now: DateTime<Utc>,
-) -> io::Result<()> {
+) -> io::Result<PathBuf> {
     std::fs::create_dir_all(bin)?;
     let stamp = now.format(STAMP_FORMAT).to_string();
     let mut stamp_dir = bin.join(&stamp);
@@ -127,6 +125,26 @@ pub(crate) fn move_into(
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    Ok(target)
+}
+
+/// Reserves a path for a copy of `source` inside `bin`, keeping `source` in
+/// place. The caller hardlinks or copies the file into it.
+pub(crate) fn reserve_in_bin(bin: &Path, source: &Path, relative: &str) -> io::Result<PathBuf> {
+    reserve_with(bin, source, relative, Utc::now())
+}
+
+/// Moves `source` into `bin` under a timestamp directory. When the rename
+/// is refused — the usual case when the bin is on another filesystem than
+/// the library, a common Docker split — the entry is copied recursively
+/// and the source removed after the copy, for folders as well as files.
+pub(crate) fn move_into(
+    bin: &Path,
+    source: &Path,
+    relative: &str,
+    now: DateTime<Utc>,
+) -> io::Result<()> {
+    let target = reserve_with(bin, source, relative, now)?;
     rename_or_copy(source, &target, |from, to| std::fs::rename(from, to))
 }
 

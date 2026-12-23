@@ -217,6 +217,20 @@ impl SubtitleDiscard {
         })
     }
 
+    /// Whether `path` is one of the prepared subtitle files.
+    pub(crate) fn contains(&self, path: &FsPath) -> bool {
+        self.entries
+            .iter()
+            .any(|(candidate, _)| same_path(candidate, path))
+    }
+
+    /// Drops prepared files at `keep`, so a replacement sidecar at the same
+    /// path is not discarded by the old file's cleanup.
+    pub(crate) fn retain_outside(&mut self, keep: &[PathBuf]) {
+        self.entries
+            .retain(|(path, _)| !keep.iter().any(|kept| same_path(path, kept)));
+    }
+
     /// Discards the prepared subtitle files. A file that is already gone is
     /// skipped.
     pub(crate) async fn execute(self) -> Result<(), DiscardSubtitlesError> {

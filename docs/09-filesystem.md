@@ -221,15 +221,25 @@ same size and first bytes for a copy), an unmanaged file recorded at that
 path by an earlier attempt of this download, and an unrecorded target that
 is the same file as the source all count as placed. The rerun makes no
 second file and no duplicate row. A recorded file of the same profile whose
-content differs from the source is a same-name upgrade: the new file is
-placed under a temporary name first, the old file goes to the recycle bin
-when one is set, and the new file takes its place. For a Usenet (move)
-import the source file is gone once placed, so the recorded file of this
-profile at the target path is what counts on a rerun after a crash. The
-import also stores its planned target paths on the download row before the
-move. A retry with a missing source finishes the record from that plan. A
-target recorded for another profile, and an unrecorded target that is a
-different file, still fail the import instead of being overwritten.
+content differs from the source is a same-name upgrade. When a recycle bin
+is set, the old target is copied into it first. The new file then replaces
+the target without leaving the target path absent. A Usenet move on the
+same filesystem renames the source over the target. Across filesystems the
+source is copied to a marked temporary file, renamed over the target, and
+removed afterwards. A torrent is hardlinked or copied to the marked
+temporary file and renamed over the target, so the source stays seeding.
+The new sidecars replace sidecars of the old file after a copy of the old
+ones goes into the recycle bin when one is set. Other old sidecars are
+discarded after the new file and its sidecars are in place, and the new
+sidecars are kept. The database row of the old file changes only after the
+new file and sidecars are in place. The import stores its planned target
+paths and the old file row on the download row before the swap. A retry
+with a missing source finishes the record from that plan, including a swap
+interrupted after the new file reached the target. After a completed Usenet
+import the source file is gone, so the recorded file of this profile at the
+target path is what counts on a rerun after a crash. A target recorded for
+another profile, and an unrecorded target that is a different file, still
+fail the import instead of being overwritten.
 
 ### Sidecar subtitles
 
@@ -429,18 +439,25 @@ Extends the steps of "Import" above.
    when it does not exist.
 5. Hardlink each file, or copy on a cross-device error. A file with the target
    name already in the library for the same episodes and profile is the
-   upgrade case of step 7; when its content differs from the source, the new
-   file is staged under a temporary name and the old file is replaced through
-   the recycle bin when one is set. Any other existing target fails that file
-   with a clear error.
+   upgrade case of step 7. When its content differs from the source, the old
+   target is copied into the recycle bin first when one is set, then the new
+   file replaces it with the same swap as a movie upgrade, without leaving
+   the target path absent. Any other existing target fails that file with a
+   clear error.
 6. Import the sidecar subtitles of each file (rules above; names use the
-   episode file's base name, one set per file).
+   episode file's base name, one set per file). On a same-name upgrade the
+   new sidecars are placed after the new file is in place. A new sidecar with
+   the same name as an old sidecar replaces it, after a copy of the old one
+   goes into the recycle bin when one is set. Other old sidecars of the
+   replaced file are discarded after the new file and sidecars are in place,
+   and the new sidecars are recorded for the new file row.
 7. Upgrade: after the new file is in place, remove its episodes from the old
    managed file of the same show profile. An old file that covers no episode
    any more is deleted; a multi-episode file that still covers another
    episode stays. Files of other profiles and unmanaged files are not touched.
 8. Record the `episode_files` row and its links, and write a history event for
-   each file.
+   each file. On a same-name upgrade the old row is replaced only after the
+   new file and sidecars are in place.
 
 The download is `Imported` when every file was imported or skipped, and
 `ImportFailed` when a file failed (see
@@ -452,8 +469,10 @@ for every covered episode, still at their target paths, count as imported
 for the whole pack. A rerun with only some episodes recorded imports the
 files still in the pack folder and keeps the recorded ones. The planned
 target paths stored on the download row cover a file that moved without its
-row, so the retry records it; a planned file missing from its target fails
-the import instead of reporting the pack imported. Step 5 applies
+row, so the retry records it. A same-name upgrade also stores the old file
+row in the plan, and a retry finishes replacing that row after the new file
+reached the target and the source is gone. A planned file missing from its
+target fails the import instead of reporting the pack imported. Step 5 applies
 throughout: an existing target for other episodes, or for another profile,
 fails that file instead of overwriting it.
 
