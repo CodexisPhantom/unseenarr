@@ -891,6 +891,73 @@ async fn an_invalid_subtitle_change_writes_nothing() {
 }
 
 #[tokio::test]
+async fn changed_subtitle_secrets_are_audited_without_their_values() {
+    let server = MockServer::start().await;
+    let app = App::new(&server).await;
+    let old_key = "old-subtitle-key-0123456789";
+    let new_key = "new-subtitle-key-0123456789";
+    let old_user = "old-subtitle-user";
+    let new_user = "new-subtitle-user";
+    let old_pass = "old-subtitle-pass-0123456789";
+    let new_pass = "new-subtitle-pass-0123456789";
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/subtitles",
+            Some(json!({
+                "apiKey": old_key,
+                "username": old_user,
+                "password": old_pass,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/subtitles",
+            Some(json!({
+                "apiKey": new_key,
+                "username": new_user,
+                "password": new_pass,
+                "minimumScore": 75,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    for secret in [old_key, new_key, old_user, new_user, old_pass, new_pass] {
+        assert!(
+            !reply.to_string().contains(secret),
+            "{secret} leaked: {reply}"
+        );
+    }
+
+    let (status, audit) = app
+        .owner(
+            Method::GET,
+            "/api/v1/audit-log?action=setting.updated&targetKind=setting",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{audit}");
+    let latest = audit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["targetId"] == "subtitles")
+        .unwrap();
+    assert_eq!(latest["data"]["apiKey"], "changed", "{latest}");
+    assert_eq!(latest["data"]["username"], "changed", "{latest}");
+    assert_eq!(latest["data"]["password"], "changed", "{latest}");
+    assert_eq!(latest["data"]["minimumScore"]["old"], 60, "{latest}");
+    assert_eq!(latest["data"]["minimumScore"]["new"], 75, "{latest}");
+    let text = audit.to_string();
+    for secret in [old_key, new_key, old_user, new_user, old_pass, new_pass] {
+        assert!(!text.contains(secret), "{secret} leaked: {audit}");
+    }
+}
+
+#[tokio::test]
 async fn reading_needs_library_read_and_writing_needs_subtitles_manage() {
     let server = MockServer::start().await;
     let lib = library(&server, &[VIDEO]).await;

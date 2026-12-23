@@ -429,13 +429,16 @@ pub async fn update_settings(
 ) -> Result<Json<SubtitleSettings>, Problem> {
     // A setting the environment sets is read-only, whatever the patch also
     // holds: refuse the whole change before anything is written.
+    let api_key_changed = body.api_key.is_some();
+    let username_changed = body.username.is_some();
+    let password_changed = body.password.is_some();
     let sent = [
         body.default_profile_id.is_some(),
         body.minimum_score.is_some(),
         body.exclude_machine_translated.is_some(),
-        body.api_key.is_some(),
-        body.username.is_some(),
-        body.password.is_some(),
+        api_key_changed,
+        username_changed,
+        password_changed,
     ];
     for ((_, key), sent) in FIELDS.iter().zip(sent) {
         if sent && state.settings_overrides.contains(key) {
@@ -499,7 +502,7 @@ pub async fn update_settings(
         }
     }
     let after = settings_view(&state).await?;
-    let changes = Changes::new()
+    let mut changes = Changes::new()
         .field(
             "defaultProfileId",
             before.default_profile_id,
@@ -511,6 +514,15 @@ pub async fn update_settings(
             before.exclude_machine_translated,
             after.exclude_machine_translated,
         );
+    if api_key_changed {
+        changes = changes.secret("apiKey");
+    }
+    if username_changed {
+        changes = changes.secret("username");
+    }
+    if password_changed {
+        changes = changes.secret("password");
+    }
     let event = Event::new("setting.updated")
         .target("setting", "subtitles")
         .data(changes.into_data());
