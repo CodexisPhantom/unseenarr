@@ -1152,6 +1152,39 @@ async fn failed_download_is_removed_from_client_when_blocklisted() {
     server.verify().await;
 }
 
+// REPRO: qBittorrent 5.2+ names its session cookie QBT_SID_<port>.
+#[tokio::test]
+async fn repro_qbittorrent_5_2_password_login() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(204)
+                .insert_header("set-cookie", "QBT_SID_8080=abc123; HttpOnly; path=/"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .and(wiremock::matchers::header("cookie", "QBT_SID_8080=abc123"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(qb_torrent(0.1, "downloading")))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(403))
+        .with_priority(200)
+        .mount(&server)
+        .await;
+    let (movie_id, _) = app.seed_movie().await;
+    let client_id = app.qb_client(&server.uri(), true).await;
+    let id = app
+        .download(movie_id, Some(client_id), TORRENT_HASH, "queued")
+        .await;
+    Poller::new().poll(&app.state, 1000, 2).await.unwrap();
+    assert_eq!(app.state_of(id).await.0, "downloading");
+}
+
 #[tokio::test]
 async fn failed_download_is_removed_from_sabnzbd_when_blocklisted() {
     let app = App::new().await;
