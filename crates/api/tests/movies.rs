@@ -888,7 +888,7 @@ async fn files_are_listed_and_deleted_from_disk_and_library() {
 }
 
 #[tokio::test]
-async fn deleting_a_movie_with_an_active_download_is_a_409_and_lists_it() {
+async fn deleting_a_movie_with_an_import_failed_download_is_a_409_and_lists_it() {
     let server = MockServer::start().await;
     tmdb_movie(&server).await;
     let lib = library(&server).await;
@@ -908,7 +908,7 @@ async fn deleting_a_movie_with_an_active_download_is_a_409_and_lists_it() {
             quality_id: 7,
             custom_format_score: 0,
             size: 5,
-            state: "downloading".into(),
+            state: "importFailed".into(),
         },
     )
     .await
@@ -916,7 +916,11 @@ async fn deleting_a_movie_with_an_active_download_is_a_409_and_lists_it() {
 
     let (status, reply) = lib
         .app
-        .owner(Method::DELETE, &format!("{path}?deleteFiles=true"), None)
+        .owner(
+            Method::DELETE,
+            &format!("{path}?deleteFiles=true&addImportExclusion=true"),
+            None,
+        )
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
     assert_eq!(reply["code"], "active_downloads");
@@ -925,8 +929,9 @@ async fn deleting_a_movie_with_an_active_download_is_a_409_and_lists_it() {
         detail.contains("The.Matrix.1999.1080p.BluRay.x264-GRP"),
         "{detail}"
     );
-    assert!(detail.contains("downloading"), "{detail}");
-    // Nothing changed: the movie, its download row and its folder survive.
+    assert!(detail.contains("importFailed"), "{detail}");
+    // Nothing changed: the movie, its download row and its folder survive,
+    // and the exclusion is not recorded on a refused delete.
     let (status, _) = lib.app.owner(Method::GET, &path, None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(
@@ -936,6 +941,11 @@ async fn deleting_a_movie_with_an_active_download_is_a_409_and_lists_it() {
             .is_some()
     );
     assert!(folder.join("Matrix.mkv").exists());
+    assert!(
+        !db::import_exclusions::is_movie_excluded(&lib.app.state.db, 603)
+            .await
+            .unwrap()
+    );
 
     // A finished download row does not block the delete, and goes with it.
     db::downloads::mark_removed(&lib.app.state.db, download.id, false, "Removed from queue")
@@ -953,6 +963,52 @@ async fn deleting_a_movie_with_an_active_download_is_a_409_and_lists_it() {
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn imported_and_failed_download_rows_do_not_block_a_movie_delete() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let id = movie["id"].as_i64().unwrap() as i32;
+    let profile_id = movie["profiles"][0]["id"].as_i64().unwrap() as i32;
+    let mut finished = Vec::new();
+    for (client_id, state) in [("done-movie", "imported"), ("failed-movie", "failed")] {
+        let row = db::downloads::create(
+            &lib.app.state.db,
+            db::downloads::NewDownload {
+                movie_id: id,
+                movie_profile_id: Some(profile_id),
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: client_id.into(),
+                release_title: format!("The.Matrix.1999.1080p.{state}"),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 5,
+                state: state.into(),
+            },
+        )
+        .await
+        .unwrap();
+        finished.push(row.id);
+    }
+
+    let (status, reply) = lib
+        .app
+        .owner(Method::DELETE, &format!("{MOVIES}/{id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    for row in finished {
+        assert!(
+            db::downloads::find(&lib.app.state.db, row)
+                .await
+                .unwrap()
+                .is_none(),
+            "final download row {row} went with the movie"
+        );
+    }
 }
 
 #[tokio::test]

@@ -1946,7 +1946,7 @@ async fn delete_movie_with_active_download_is_a_409_and_lists_it() {
     let refused = lib
         .app
         .send(delete_req(
-            &format!("/radarr/api/v3/movie/{id}?deleteFiles=true"),
+            &format!("/radarr/api/v3/movie/{id}?deleteFiles=true&addImportExclusion=true"),
             &lib.key,
         ))
         .await;
@@ -1956,7 +1956,9 @@ async fn delete_movie_with_active_download_is_a_409_and_lists_it() {
         message.contains("The.Matrix.1999.1080p.BluRay.x264-GRP"),
         "{message}"
     );
-    // Nothing changed: the movie, its download row and its folder survive.
+    assert!(message.contains("downloading"), "{message}");
+    // Nothing changed: the movie, its download row and its folder survive,
+    // and the exclusion is not recorded on a refused delete.
     let still = lib
         .app
         .send(req(&format!("/radarr/api/v3/movie/{id}"), &lib.key))
@@ -1969,6 +1971,11 @@ async fn delete_movie_with_active_download_is_a_409_and_lists_it() {
             .is_some()
     );
     assert!(std::path::Path::new(&path).join("movie.mkv").exists());
+    assert!(
+        !db::import_exclusions::is_movie_excluded(&lib.app.state.db, 603)
+            .await
+            .unwrap()
+    );
 
     db::downloads::mark_removed(&lib.app.state.db, download.id, false, "Removed from queue")
         .await
@@ -1982,6 +1989,12 @@ async fn delete_movie_with_active_download_is_a_409_and_lists_it() {
         .await;
     assert_eq!(deleted.status, StatusCode::OK, "{deleted:?}");
     assert!(!std::path::Path::new(&path).exists());
+    assert!(
+        db::downloads::find(&lib.app.state.db, download.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]

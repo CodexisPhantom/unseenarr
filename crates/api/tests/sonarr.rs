@@ -3780,7 +3780,9 @@ async fn delete_series_with_active_download_is_a_409_and_lists_it() {
         .send(
             req(
                 Method::DELETE,
-                &format!("/sonarr/api/v3/series/{show_id}?deleteFiles=true"),
+                &format!(
+                    "/sonarr/api/v3/series/{show_id}?deleteFiles=true&addImportExclusion=true"
+                ),
             )
             .header("X-Api-Key", &key)
             .body(Body::empty())
@@ -3793,7 +3795,9 @@ async fn delete_series_with_active_download_is_a_409_and_lists_it() {
         message.contains("Breaking.Bad.S01E01.1080p.WEB-DL-GRP"),
         "{message}"
     );
-    // Nothing changed: the show, its download row and its folder survive.
+    assert!(message.contains("downloading"), "{message}");
+    // Nothing changed: the show, its download row and its folder survive,
+    // and the exclusion is not recorded on a refused delete.
     assert!(
         db::shows::find(&app.state.db, show_id)
             .await
@@ -3807,6 +3811,11 @@ async fn delete_series_with_active_download_is_a_409_and_lists_it() {
             .is_some()
     );
     assert!(show_dir.join("ep.mkv").exists());
+    assert!(
+        !db::import_exclusions::is_show_excluded(&app.state.db, None, Some(81189))
+            .await
+            .unwrap()
+    );
 
     db::downloads::mark_removed(&app.state.db, download.id, false, "Removed from queue")
         .await
@@ -3826,6 +3835,12 @@ async fn delete_series_with_active_download_is_a_409_and_lists_it() {
     assert!(!show_dir.exists());
     assert!(
         db::shows::find(&app.state.db, show_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db::downloads::find(&app.state.db, download.id)
             .await
             .unwrap()
             .is_none()
