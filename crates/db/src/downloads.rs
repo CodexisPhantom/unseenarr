@@ -235,6 +235,22 @@ pub async fn find(db: &DatabaseConnection, id: i32) -> Result<Option<downloads::
     downloads::Entity::find_by_id(id).one(db).await
 }
 
+/// Every download row of one client that references `client_download_id`,
+/// final rows included, newest first. A client item can have history rows in
+/// final states and at most one active row (docs/04-database.md).
+pub async fn list_for_client_item(
+    db: &DatabaseConnection,
+    download_client_id: i32,
+    client_download_id: &str,
+) -> Result<Vec<downloads::Model>, DbErr> {
+    downloads::Entity::find()
+        .filter(downloads::Column::DownloadClientId.eq(download_client_id))
+        .filter(downloads::Column::ClientDownloadId.eq(client_download_id))
+        .order_by_desc(downloads::Column::Id)
+        .all(db)
+        .await
+}
+
 /// Loads the downloads with one of `ids`, in no particular order. Ids with
 /// no row are skipped; an empty list loads nothing. One query however
 /// many ids, so a page of history rows enriches its downloads in bulk
@@ -1775,5 +1791,54 @@ mod tests {
         assert!(movie.await.unwrap().unwrap().is_none());
         assert!(find(&db, id).await.unwrap().is_none());
         assert!(set_movie(&db, 999, movie_id, 1).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn final_rows_allow_the_same_client_hash_but_active_rows_do_not() {
+        let (db, _dir) = temp_db().await;
+        let movie_id = seed_movie(&db).await;
+        let client_id = download_clients::ActiveModel {
+            name: Set("Local".into()),
+            kind: Set("qbittorrent".into()),
+            url: Set("http://localhost:8080".into()),
+            category: Set("movies".into()),
+            enabled: Set(true),
+            priority: Set(1),
+            created_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap()
+        .id;
+        let new_download = |state: &str| NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: Some(client_id),
+            client_download_id: "hash-regrab".into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 1_000,
+            state: state.into(),
+        };
+        let failed = create(&db, new_download("failed")).await.unwrap();
+        let removed = create(&db, new_download("removed")).await.unwrap();
+        let imported = create(&db, new_download("imported")).await.unwrap();
+        let active = create(&db, new_download("queued")).await.unwrap();
+        let duplicate = create(&db, new_download("downloading")).await;
+        assert!(
+            duplicate.is_err(),
+            "a second active row shares the client item"
+        );
+        let rows = list_for_client_item(&db, client_id, "hash-regrab")
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(
+            rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![active.id, imported.id, removed.id, failed.id]
+        );
     }
 }

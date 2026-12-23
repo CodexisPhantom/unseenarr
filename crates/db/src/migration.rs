@@ -54,6 +54,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0042DomainEvents),
             Box::new(M0043AiChatThreads),
             Box::new(M0044HistoryMediaKind),
+            Box::new(M0045DownloadActiveHashUnique),
         ]
     }
 }
@@ -3140,5 +3141,136 @@ impl MigrationTrait for M0044HistoryMediaKind {
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         drop_column_if_exists(manager, "history", "media_kind").await
+    }
+}
+
+struct M0045DownloadActiveHashUnique;
+
+impl MigrationName for M0045DownloadActiveHashUnique {
+    fn name(&self) -> &str {
+        "m0045_download_active_hash_unique"
+    }
+}
+
+/// A final download row keeps its client item id as history, so the unique
+/// constraint over every state blocked a new grab of the same hash and made
+/// the failed insert delete a seeding torrent (issue #537,
+/// docs/04-database.md). The rebuilt table keeps one active row per client
+/// item; `imported`, `failed` and `removed` rows may repeat the id.
+const M0045_UP: &str = r#"
+PRAGMA foreign_keys = OFF;
+BEGIN;
+
+DROP TABLE IF EXISTS downloads_new;
+CREATE TABLE downloads_new (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    movie_id integer REFERENCES movies (id) ON DELETE CASCADE,
+    show_id integer REFERENCES shows (id) ON DELETE CASCADE,
+    movie_profile_id integer REFERENCES movie_profiles (id) ON DELETE SET NULL,
+    show_profile_id integer REFERENCES show_profiles (id) ON DELETE SET NULL,
+    indexer_id integer REFERENCES indexers (id) ON DELETE SET NULL,
+    download_client_id integer REFERENCES download_clients (id) ON DELETE SET NULL,
+    client_download_id text NOT NULL,
+    release_title text NOT NULL,
+    quality_id integer NOT NULL,
+    custom_format_score integer NOT NULL DEFAULT 0,
+    size integer NOT NULL,
+    state text NOT NULL,
+    error text,
+    attempts integer NOT NULL DEFAULT 0,
+    grabbed_at text NOT NULL,
+    completed_at text,
+    imported_at text,
+    content_path text,
+    tracked_progress real NOT NULL DEFAULT 0,
+    last_progress_at integer,
+    missing_polls integer NOT NULL DEFAULT 0,
+    CHECK ((movie_id IS NOT NULL AND show_id IS NULL)
+        OR (movie_id IS NULL AND show_id IS NOT NULL))
+);
+INSERT INTO downloads_new (id, movie_id, show_id, movie_profile_id, show_profile_id, indexer_id, download_client_id,
+    client_download_id, release_title, quality_id, custom_format_score, size, state, error,
+    attempts, grabbed_at, completed_at, imported_at, content_path, tracked_progress, last_progress_at, missing_polls)
+SELECT id, movie_id, show_id, movie_profile_id, show_profile_id, indexer_id, download_client_id,
+    client_download_id, release_title, quality_id, custom_format_score, size, state, error,
+    attempts, grabbed_at, completed_at, imported_at, content_path, tracked_progress, last_progress_at, missing_polls
+FROM downloads;
+DROP TABLE downloads;
+ALTER TABLE downloads_new RENAME TO downloads;
+CREATE INDEX IF NOT EXISTS downloads_state_idx ON downloads (state);
+CREATE INDEX IF NOT EXISTS downloads_movie_id_idx ON downloads (movie_id);
+CREATE INDEX IF NOT EXISTS downloads_show_id_idx ON downloads (show_id);
+CREATE INDEX IF NOT EXISTS downloads_show_profile_id_idx ON downloads (show_profile_id);
+CREATE UNIQUE INDEX IF NOT EXISTS downloads_active_client_item_uniq
+    ON downloads (download_client_id, client_download_id)
+    WHERE state NOT IN ('imported', 'failed', 'removed');
+
+COMMIT;
+PRAGMA foreign_keys = ON;
+"#;
+
+const M0045_DOWN: &str = r#"
+PRAGMA foreign_keys = OFF;
+BEGIN;
+
+DROP TABLE IF EXISTS downloads_old;
+CREATE TABLE downloads_old (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    movie_id integer REFERENCES movies (id) ON DELETE CASCADE,
+    show_id integer REFERENCES shows (id) ON DELETE CASCADE,
+    movie_profile_id integer REFERENCES movie_profiles (id) ON DELETE SET NULL,
+    show_profile_id integer REFERENCES show_profiles (id) ON DELETE SET NULL,
+    indexer_id integer REFERENCES indexers (id) ON DELETE SET NULL,
+    download_client_id integer REFERENCES download_clients (id) ON DELETE SET NULL,
+    client_download_id text NOT NULL,
+    release_title text NOT NULL,
+    quality_id integer NOT NULL,
+    custom_format_score integer NOT NULL DEFAULT 0,
+    size integer NOT NULL,
+    state text NOT NULL,
+    error text,
+    attempts integer NOT NULL DEFAULT 0,
+    grabbed_at text NOT NULL,
+    completed_at text,
+    imported_at text,
+    content_path text,
+    tracked_progress real NOT NULL DEFAULT 0,
+    last_progress_at integer,
+    missing_polls integer NOT NULL DEFAULT 0,
+    UNIQUE (download_client_id, client_download_id),
+    CHECK ((movie_id IS NOT NULL AND show_id IS NULL)
+        OR (movie_id IS NULL AND show_id IS NOT NULL))
+);
+INSERT OR IGNORE INTO downloads_old (id, movie_id, show_id, movie_profile_id, show_profile_id, indexer_id, download_client_id,
+    client_download_id, release_title, quality_id, custom_format_score, size, state, error,
+    attempts, grabbed_at, completed_at, imported_at, content_path, tracked_progress, last_progress_at, missing_polls)
+SELECT id, movie_id, show_id, movie_profile_id, show_profile_id, indexer_id, download_client_id,
+    client_download_id, release_title, quality_id, custom_format_score, size, state, error,
+    attempts, grabbed_at, completed_at, imported_at, content_path, tracked_progress, last_progress_at, missing_polls
+FROM downloads
+ORDER BY id DESC;
+DROP TABLE downloads;
+ALTER TABLE downloads_old RENAME TO downloads;
+CREATE INDEX IF NOT EXISTS downloads_state_idx ON downloads (state);
+CREATE INDEX IF NOT EXISTS downloads_movie_id_idx ON downloads (movie_id);
+CREATE INDEX IF NOT EXISTS downloads_show_id_idx ON downloads (show_id);
+CREATE INDEX IF NOT EXISTS downloads_show_profile_id_idx ON downloads (show_profile_id);
+
+COMMIT;
+PRAGMA foreign_keys = ON;
+"#;
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0045DownloadActiveHashUnique {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        run_rebuild(manager, M0045_UP, "m0045_download_active_hash_unique").await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        run_rebuild(manager, M0045_DOWN, "m0045_download_active_hash_unique").await
     }
 }

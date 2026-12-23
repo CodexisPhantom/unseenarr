@@ -1209,6 +1209,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn m0045_keeps_download_rows_and_allows_a_new_grab_after_a_final_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        migration::Migrator::up(&db, Some(44)).await.unwrap();
+        let backend = db.get_database_backend();
+        for sql in [
+            "INSERT INTO root_folders (id, path, created_at) VALUES (1, '/media', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO movies (id, tmdb_id, title, sort_title, year, status, root_folder_id, folder_name, monitored, minimum_availability, added_at, updated_at) \
+             VALUES (1, 603, 'The Matrix', 'matrix', 1999, 'released', 1, 'The Matrix (1999)', 1, 'released', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO download_clients (id, name, kind, url, category, enabled, created_at) \
+             VALUES (1, 'Local', 'qbittorrent', 'http://localhost:8080', 'movies', 1, '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO downloads (id, movie_id, download_client_id, client_download_id, release_title, quality_id, size, state, grabbed_at) \
+             VALUES (1, 1, 1, 'hash-regrab', 'The.Matrix.1999.1080p.BluRay', 7, 1000, 'imported', '2026-01-01T00:00:00.000Z')",
+        ] {
+            db.execute_raw(Statement::from_string(backend, sql.to_owned()))
+                .await
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        db.close().await.unwrap();
+
+        let db = connect(dir.path()).await.unwrap();
+        let backend = db.get_database_backend();
+        let row = db
+            .query_one_raw(Statement::from_string(
+                backend,
+                "SELECT state FROM downloads WHERE id = 1".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .expect("the imported download is kept");
+        assert_eq!(row.try_get::<String>("", "state").unwrap(), "imported");
+        for (state, ok) in [("failed", true), ("queued", true), ("downloading", false)] {
+            let sql = format!(
+                "INSERT INTO downloads (movie_id, download_client_id, client_download_id, release_title, quality_id, size, state, grabbed_at) \
+                 VALUES (1, 1, 'hash-regrab', 'The.Matrix.1999.1080p.BluRay', 7, 1000, '{state}', '2026-01-01T00:00:00.000Z')"
+            );
+            let result = db.execute_raw(Statement::from_string(backend, sql)).await;
+            assert_eq!(result.is_ok(), ok, "state {state}: {result:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn m0044_history_media_kind_classifies_existing_rows() {
         let dir = tempfile::tempdir().unwrap();
         let db = open(dir.path()).await.unwrap();
