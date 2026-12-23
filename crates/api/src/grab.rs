@@ -4,9 +4,9 @@
 //! The release comes from the short-lived search cache (15 minutes by
 //! default), so a grab never asks an indexer again and the indexer's
 //! download URL stays on the server. The cached acceptance is a snapshot:
-//! a grab rechecks the blocklist and whether the movie profile is still
-//! wanted (no file, or below its cutoff) against the current database
-//! before anything is sent to a client.
+//! a grab rechecks the blocklist and whether the movie profile or the
+//! show's covered episodes are still wanted (no file, or below its cutoff)
+//! against the current database before anything is sent to a client.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use unseenarr_core::permission::Permission;
 use unseenarr_core::qbittorrent::QbClient;
+use unseenarr_core::quality::Quality;
 use unseenarr_core::search::{CachedRelease, CachedTarget};
 use utoipa::ToSchema;
 
@@ -247,18 +248,38 @@ pub(crate) async fn send_to_client(
         {
             return Err(Problem::validation("id", "the release is on the blocklist"));
         }
-        if !unseenarr_core::scoring::wants_file(
-            &input.profile,
-            input.upgrade_allowed,
-            input.existing,
-        ) {
-            return Err(Problem::validation(
-                "id",
-                "the movie profile already meets its cutoff",
-            ));
+        if let Some(existing) = input.existing {
+            if !input.upgrade_allowed {
+                return Err(Problem::validation(
+                    "id",
+                    "the movie profile does not allow upgrades",
+                ));
+            }
+            let quality = Quality::from_id(release.quality_id).unwrap_or(Quality::Unknown);
+            let version = unseenarr_core::release::parse(&release.title).version;
+            if !unseenarr_core::scoring::release_upgrades_file(
+                &input.profile,
+                input.upgrade_allowed,
+                existing,
+                quality,
+                release.custom_format_score,
+                version,
+            ) {
+                let message = if unseenarr_core::scoring::below_cutoff(&input.profile, existing) {
+                    "the release does not upgrade the existing movie file"
+                } else {
+                    "the movie profile already meets its cutoff"
+                };
+                return Err(Problem::validation("id", message));
+            }
         }
     }
-    if let CachedTarget::Tv { show_id, .. } = &release.target
+    if let CachedTarget::Tv {
+        show_id,
+        episode_ids,
+        quality_profile_id,
+        show_profile_id,
+    } = &release.target
         && let Resolved::Tv(_) = &resolved
     {
         let blocklisted = db::downloads::blocklisted_titles_for_show(&state.db, *show_id)
@@ -271,6 +292,15 @@ pub(crate) async fn send_to_client(
         {
             return Err(Problem::validation("id", "the release is on the blocklist"));
         }
+        ensure_tv_release_is_wanted(
+            state,
+            *show_id,
+            episode_ids,
+            *quality_profile_id,
+            *show_profile_id,
+            release,
+        )
+        .await?;
     }
     // Every database prerequisite is resolved before the client is asked, so a
     // failure here leaves the client untouched.
@@ -497,6 +527,127 @@ pub(crate) async fn send_to_client(
         download_client_id: client.model.id,
         client_download_id,
     })
+}
+
+/// Checks that the release is still wanted under its show profile
+/// (docs/05-api.md, "Release search and grab"). A pack is refused only when
+/// no covered episode is wanted. Every refusal names the `id` field, since
+/// the grab body carries only the cached release id.
+async fn ensure_tv_release_is_wanted(
+    state: &AppState,
+    show_id: i32,
+    episode_ids: &[i32],
+    quality_profile_id: i32,
+    show_profile_id: Option<i32>,
+    release: &CachedRelease,
+) -> Result<(), Problem> {
+    if quality_profile_id != 0 {
+        let model = db::profiles::find(&state.db, quality_profile_id)
+            .await
+            .map_err(failed)?;
+        let Some(model) = model else {
+            return Err(Problem::validation(
+                "id",
+                "the show quality profile was deleted",
+            ));
+        };
+        if model.media_kind != db::profiles::SHOW {
+            return Err(Problem::validation(
+                "id",
+                "the quality profile is no longer a show profile",
+            ));
+        }
+        let links = db::shows::profiles_of(&state.db, show_id)
+            .await
+            .map_err(failed)?;
+        let current = links
+            .iter()
+            .find(|link| link.quality_profile_id == quality_profile_id);
+        match (show_profile_id, current) {
+            (Some(_), None) => {
+                return Err(Problem::validation(
+                    "id",
+                    "the show quality profile is no longer attached to the show",
+                ));
+            }
+            (None, None) if !links.is_empty() => {
+                return Err(Problem::validation(
+                    "id",
+                    "the show quality profile is no longer attached to the show",
+                ));
+            }
+            (Some(link), Some(current)) if current.id != link => {
+                return Err(Problem::validation(
+                    "id",
+                    "the show profile changed since the search",
+                ));
+            }
+            _ => {}
+        }
+    }
+    let input = if quality_profile_id == 0 {
+        crate::tv_releases::default_tv_scoring_input(state).await?
+    } else {
+        crate::tv_releases::tv_scoring_input(state, show_id, Some(quality_profile_id)).await?
+    };
+    if input.quality_profile_id != quality_profile_id || input.show_profile_id != show_profile_id {
+        return Err(Problem::validation(
+            "id",
+            "the show profile changed since the search",
+        ));
+    }
+    let existing = crate::tv_releases::existing_episode_files(
+        state,
+        show_id,
+        input.show_profile_id,
+        &input.scored_formats,
+    )
+    .await?;
+    let quality = Quality::from_id(release.quality_id).unwrap_or(Quality::Unknown);
+    let version = unseenarr_core::tv_release::parse(&release.title).version;
+    let covered = episode_ids.len();
+    let mut wanted = false;
+    let mut all_cutoff_met = true;
+    let mut covers_blocked = false;
+    for id in episode_ids {
+        match existing.get(id) {
+            None => wanted = true,
+            Some(file) => {
+                let covers_ok = file.covers <= covered;
+                if !covers_ok {
+                    covers_blocked = true;
+                }
+                if covers_ok
+                    && unseenarr_core::scoring::release_upgrades_file(
+                        &input.profile,
+                        input.upgrade_allowed,
+                        file.existing,
+                        quality,
+                        release.custom_format_score,
+                        version,
+                    )
+                {
+                    wanted = true;
+                }
+                if unseenarr_core::scoring::below_cutoff(&input.profile, file.existing) {
+                    all_cutoff_met = false;
+                }
+            }
+        }
+    }
+    if wanted {
+        return Ok(());
+    }
+    let message = if !input.upgrade_allowed {
+        "the show profile does not allow upgrades"
+    } else if all_cutoff_met {
+        "the show profile already meets its cutoff"
+    } else if covers_blocked {
+        "the release covers fewer episodes than an existing file"
+    } else {
+        "the release does not upgrade the existing episode files"
+    };
+    Err(Problem::validation("id", message))
 }
 
 /// Finds the torrent qBittorrent added for a release whose add call reported
