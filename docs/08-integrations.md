@@ -300,6 +300,9 @@ Rules of the client in `core` (`qbittorrent.rs`):
   exact name. A torrent that never appears gets its entry deleted by its
   known info hash when it has one, so it does not stay in the category
   untracked. The delete keeps its files.
+- A torrent in `moving`, `checkingUP`, `checkingDL` or `checkingResumeData` is
+  an active download. The poller keeps it in `Downloading`, not completed and
+  not lost, and does not count its time toward the stall limit.
 - The session cookie is kept between calls and sent back under the name
   qBittorrent gave it: `SID` before 5.2, `QBT_SID_<port>` from 5.2 on. A login
   with no cookie works when qBittorrent bypasses authentication for the
