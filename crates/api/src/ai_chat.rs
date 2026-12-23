@@ -1057,6 +1057,8 @@ async fn run_turn(
     provider_key: Option<String>,
     ip: ClientIp,
 ) {
+    // Subscribe before the history read so a thread closed during it is not missed.
+    let mut closed = state.ai_chat.subscribe();
     let parts = match db::ai_chat::parts(&state.db, thread_id).await {
         Ok(parts) => parts,
         Err(error) => {
@@ -1095,7 +1097,6 @@ async fn run_turn(
     };
     let secrets: Vec<String> = provider_key.into_iter().collect();
     let (sender, mut receiver) = mpsc::unbounded_channel();
-    let mut closed = state.ai_chat.subscribe();
     let cancel = CancellationToken::new();
     let task_cancel = cancel.clone();
     let call = tokio::spawn(async move {
@@ -1386,5 +1387,127 @@ mod tests {
             .unwrap_err();
         assert_eq!(error, ::tools::ToolError::Forbidden);
         assert_eq!(error.to_string(), "permission denied");
+    }
+
+    #[tokio::test]
+    async fn a_thread_close_during_the_history_read_cancels_the_turn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use ai::{DeltaSender, ProviderError, ProviderTest, ToolReply};
+        use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set, TransactionTrait};
+        use db::entities::{role_permissions, roles, user_roles};
+
+        struct CountingProvider {
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl Provider for CountingProvider {
+            async fn chat(&self, _messages: &[ChatMessage]) -> Result<String, ProviderError> {
+                unreachable!()
+            }
+
+            async fn chat_stream_with_tools(
+                &self,
+                _messages: &[Message],
+                _tools: &[::tools::ToolDef],
+                _deltas: DeltaSender,
+            ) -> Result<ToolReply, ProviderError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(ToolReply {
+                    content: "late".into(),
+                    tool_calls: Vec::new(),
+                })
+            }
+
+            async fn test(&self) -> Result<ProviderTest, ProviderError> {
+                unreachable!()
+            }
+        }
+
+        let (db, _dir) = db::testing::temp_db().await;
+        db::testing::insert_user(&db, "u1").await;
+        let role = roles::ActiveModel {
+            name: Set("Reader".into()),
+            is_owner: Set(false),
+            created_at: Set(db::now()),
+            updated_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        role_permissions::ActiveModel {
+            role_id: Set(role.id),
+            permission: Set("ai:chat".into()),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        user_roles::ActiveModel {
+            user_id: Set("u1".into()),
+            role_id: Set(role.id),
+            all_libraries: Set(true),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        let thread = db::ai_chat::create_thread(&state.db, "u1", "New chat", None)
+            .await
+            .unwrap();
+        db::ai_chat::append_part(
+            &state.db,
+            thread.id,
+            db::ai_chat::ROLE_USER,
+            db::ai_chat::KIND_MESSAGE,
+            "hello",
+        )
+        .await
+        .unwrap();
+
+        let mut held = Vec::new();
+        while let Ok(Ok(txn)) =
+            tokio::time::timeout(Duration::from_millis(50), state.db.begin()).await
+        {
+            held.push(txn);
+        }
+        assert!(!held.is_empty(), "the pool held a connection");
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider_calls = Arc::clone(&calls);
+        let turn_state = state.clone();
+        let thread_id = thread.id;
+        let caller = Caller::new(
+            "u1",
+            EffectivePermissions::new(false, ["ai:chat"]),
+            None,
+            None,
+        );
+        let turn = tokio::spawn(async move {
+            run_turn(
+                &turn_state,
+                thread_id,
+                Box::new(CountingProvider {
+                    calls: provider_calls,
+                }),
+                caller,
+                None,
+                ClientIp::default(),
+            )
+            .await;
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        state.ai_chat.close(thread_id);
+        for txn in held {
+            txn.rollback().await.unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), turn)
+            .await
+            .expect("the closed turn ended")
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let parts = db::ai_chat::parts(&state.db, thread_id).await.unwrap();
+        assert_eq!(parts.len(), 1);
     }
 }
