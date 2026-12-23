@@ -218,6 +218,35 @@ pub(crate) async fn tv_scoring_input(
         }
         None => (0, default_tv_profile(), true, None),
     };
+    let show_profile_id = (quality_profile_id != 0)
+        .then(|| link_for(quality_profile_id))
+        .flatten();
+    build_tv_scoring_input(
+        state,
+        quality_profile_id,
+        show_profile_id,
+        profile,
+        upgrade_allowed,
+        stored_preference,
+    )
+    .await
+}
+
+/// Scoring input for the built-in default TV profile (`quality_profile_id`
+/// 0), so a grab of a release searched against it keeps using the same
+/// profile even when stored show profiles were added since.
+pub(crate) async fn default_tv_scoring_input(state: &AppState) -> Result<TvScoringInput, Problem> {
+    build_tv_scoring_input(state, 0, None, default_tv_profile(), true, None).await
+}
+
+async fn build_tv_scoring_input(
+    state: &AppState,
+    quality_profile_id: i32,
+    show_profile_id: Option<i32>,
+    profile: Profile,
+    upgrade_allowed: bool,
+    stored_preference: Option<String>,
+) -> Result<TvScoringInput, Problem> {
     let profile_preference = match stored_preference.as_deref() {
         Some(raw) => match ProtocolPreference::parse(raw) {
             Some(preference) => Some(preference),
@@ -237,9 +266,6 @@ pub(crate) async fn tv_scoring_input(
         crate::scoring_settings::protocol_preference(state).await,
     );
     let retention_days = crate::scoring_settings::retention_days(state).await;
-    let show_profile_id = (quality_profile_id != 0)
-        .then(|| link_for(quality_profile_id))
-        .flatten();
     let size_limits: HashMap<Quality, SizeLimits> =
         db::quality_definitions::list_for_kind(&state.db, db::quality_definitions::SHOW)
             .await
