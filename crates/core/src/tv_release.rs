@@ -300,7 +300,8 @@ static MINISERIES_X_OF_Y: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?i)[-. \s]+(\d{1,2})of(\d{1,2})(?:\b|$)"));
 static MINISERIES_E_SINGLE: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)[-. \s]+e(\d{2})(?:\b|$)"));
 /// A file name that starts with the episode number alone, such as
-/// `03 - Title.mkv`. The season comes from the folder when there is one.
+/// `03 - Title.mkv`. Only the narrow file-name helper uses it, when a season
+/// folder supplies the season.
 static LEADING_EPISODE: LazyLock<Regex> = LazyLock::new(|| re(r"^(\d{1,3})[ \t]*-[ \t]+"));
 
 static SEE_SINGLE: LazyLock<Regex> = LazyLock::new(|| re(r"[-.\s]+([1-9])([0-9]{2})(?:\b|$)"));
@@ -508,6 +509,95 @@ pub fn parse(name: &str) -> ParsedTvRelease {
     }
 }
 
+/// Parses an episode file name where a folder names the season.
+///
+/// Normal parsing wins when the name has a season, episode, absolute episode
+/// or air date. Only when it has none and `folder_season` is known does a
+/// file name that starts with the episode number alone (`03 - Title.mkv`)
+/// become that episode without a season, for the folder to supply. The rest
+/// of the name is the episode title and is not read as a release group,
+/// revision, quality or language tag. When `show_title` is given, a number
+/// followed by that title (`12 - Monkeys 1080p.mkv`) is not an episode.
+pub fn parse_episode_file(
+    name: &str,
+    folder_season: Option<i32>,
+    show_title: Option<&str>,
+) -> ParsedTvRelease {
+    let parsed = parse(name);
+    leading_episode_file(name, &parsed, folder_season, show_title).unwrap_or(parsed)
+}
+
+/// The narrow leading-episode result for a file name already parsed with
+/// [`parse`], or `None` when the rule does not apply.
+pub fn leading_episode_file(
+    name: &str,
+    parsed: &ParsedTvRelease,
+    folder_season: Option<i32>,
+    show_title: Option<&str>,
+) -> Option<ParsedTvRelease> {
+    folder_season?;
+    if !parsed.seasons.is_empty()
+        || !parsed.episodes.is_empty()
+        || !parsed.absolute_episodes.is_empty()
+        || parsed.air_date.is_some()
+    {
+        return None;
+    }
+    let raw = name.trim();
+    let ext = MEDIA_EXT.captures(raw).map(|c| c[1].to_ascii_lowercase());
+    let no_ext = MEDIA_EXT.replace(raw, "");
+    let work = no_ext.replace('【', "[").replace('】', "]");
+    let work = WEBSITE_PREFIX.replace(&work, "");
+    let work = WEBSITE_POSTFIX.replace(&work, "");
+    let work = TORRENT_SUFFIX.replace(&work, "");
+    let work = work.trim();
+    let (_leading_subgroup, body, _stripped_prefix) = extract_leading_subgroup(work);
+    let masked = mask_noise(body);
+    let captures = LEADING_EPISODE.captures(&masked)?;
+    let full = captures.get(0)?;
+    let episode: u16 = captures[1].parse().ok()?;
+    if episode == 0 {
+        return None;
+    }
+    let title = &body[full.end()..];
+    if show_title.is_some_and(|show| title_matches_show(title, show)) {
+        return None;
+    }
+    // Metadata comes from the extension alone. The text after the number is
+    // the episode title, so a word such as `French`, `Proper` or `Part-Two`
+    // in it is not a release tag.
+    let clean_name = match &ext {
+        Some(ext) => format!("x.{ext}"),
+        None => "x".to_owned(),
+    };
+    let mut clean = parse(&clean_name);
+    clean.title.clear();
+    clean.year = None;
+    clean.seasons.clear();
+    clean.episodes = vec![episode];
+    clean.absolute_episodes.clear();
+    clean.air_date = None;
+    clean.release_type = TvReleaseType::Episode;
+    clean.is_split_episode = false;
+    clean.is_special = false;
+    clean.is_partial_season = false;
+    clean.part = None;
+    Some(clean)
+}
+
+fn title_matches_show(title: &str, show_title: &str) -> bool {
+    let key = |text: &str| {
+        crate::naming::remove_diacritics(text)
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    let found = key(&parse(title).title);
+    let wanted = key(show_title);
+    !found.is_empty() && found == wanted
+}
+
 fn release_source(source: crate::quality::Source) -> Source {
     use crate::quality::Source as Q;
     match source {
@@ -632,9 +722,6 @@ fn match_numbering(body: &str, masked: &str, has_subgroup: bool) -> NumberingMat
         return m;
     }
     if let Some(m) = match_standard_se_glued(masked) {
-        return m;
-    }
-    if let Some(m) = match_leading_episode(masked) {
         return m;
     }
     fallback_numbering(body, masked)
@@ -1885,29 +1972,6 @@ fn word_number(word: &str) -> Option<u16> {
         "nine" => Some(9),
         _ => None,
     }
-}
-
-fn match_leading_episode(masked: &str) -> Option<NumberingMatch> {
-    let c = LEADING_EPISODE.captures(masked)?;
-    let full = c.get(0)?;
-    let ep: u16 = c[1].parse().ok()?;
-    if ep == 0 {
-        return None;
-    }
-    Some(NumberingMatch {
-        title_end: 0,
-        tags_start: full.end(),
-        quality_start: 0,
-        seasons: Vec::new(),
-        episodes: vec![ep],
-        absolute_episodes: Vec::new(),
-        air_date: None,
-        release_type: TvReleaseType::Episode,
-        is_split_episode: false,
-        is_special: false,
-        is_partial_season: false,
-        part: None,
-    })
 }
 
 fn fallback_numbering(body: &str, masked: &str) -> NumberingMatch {

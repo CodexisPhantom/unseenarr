@@ -526,12 +526,71 @@ fn special_edge_cases_revisions_dates_and_groups() {
 }
 
 #[test]
-fn a_leading_episode_number_has_no_season() {
-    let parsed = parse("03 - Title.mkv");
+fn the_general_parser_leaves_leading_episode_numbers_to_the_file_helper() {
+    for name in [
+        "03 - Title.mkv",
+        "00 - Title.mkv",
+        "12 - Monkeys 1080p.mkv",
+        "03 - French Lesson.mkv",
+        "03 - Proper Procedure.mkv",
+    ] {
+        let parsed = parse(name);
+        assert!(parsed.seasons.is_empty(), "{name}: {parsed:?}");
+        assert!(parsed.episodes.is_empty(), "{name}: {parsed:?}");
+        assert!(parsed.absolute_episodes.is_empty(), "{name}: {parsed:?}");
+        assert!(parsed.air_date.is_none(), "{name}: {parsed:?}");
+    }
+    assert!(parse("03 - French Lesson.mkv").languages.is_empty());
+    // `Part-Two` is the main parser's miniseries form; its title words still
+    // do not become release metadata.
+    let part = parse("03 - Part-Two.mkv");
+    assert_eq!(part.seasons, [1]);
+    assert_eq!(part.episodes, [2]);
+    assert_eq!(part.release_group, None);
+    assert!(part.languages.is_empty());
+}
+
+#[test]
+fn a_leading_episode_file_uses_the_folder_season_without_title_metadata() {
+    let parsed = parse_episode_file("03 - Title.mkv", Some(1), Some("Example Show"));
     assert_eq!(parsed.title, "");
     assert!(parsed.seasons.is_empty());
     assert_eq!(parsed.episodes, [3]);
     assert_eq!(parsed.release_type, TvReleaseType::Episode);
+    assert_eq!(
+        parse_episode_file("03 - Title.mkv", None, Some("Example Show")).episodes,
+        Vec::<u16>::new()
+    );
+
+    let french = parse_episode_file("03 - French Lesson.mkv", Some(1), Some("Example Show"));
+    assert_eq!(french.episodes, [3]);
+    assert!(french.languages.is_empty(), "{french:?}");
+
+    let proper = parse_episode_file("03 - Proper Procedure.mkv", Some(1), Some("Example Show"));
+    assert_eq!(proper.episodes, [3]);
+    assert!(!proper.proper, "{proper:?}");
+    assert!(!proper.repack, "{proper:?}");
+    assert_eq!(proper.version, 1);
+
+    let part = parse_episode_file("03 - Part-Two.mkv", Some(1), Some("Example Show"));
+    assert_eq!(part.seasons, [1]);
+    assert_eq!(part.episodes, [2]);
+    assert_eq!(part.release_group, None);
+    assert!(part.languages.is_empty());
+
+    assert!(
+        parse_episode_file("00 - Title.mkv", Some(1), Some("Example Show"))
+            .episodes
+            .is_empty()
+    );
+    let monkeys = parse_episode_file("12 - Monkeys 1080p.mkv", Some(1), Some("Monkeys"));
+    assert!(monkeys.episodes.is_empty(), "{monkeys:?}");
+    let other_show = parse_episode_file("12 - Monkeys 1080p.mkv", Some(1), Some("Other Show"));
+    assert_eq!(other_show.episodes, [12]);
+
+    let named = parse_episode_file("03 - Show S02E03.mkv", Some(1), Some("Show"));
+    assert_eq!(named.seasons, [2]);
+    assert_eq!(named.episodes, [3]);
 }
 
 #[test]
