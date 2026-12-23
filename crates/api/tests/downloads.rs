@@ -1207,3 +1207,75 @@ async fn failed_download_is_removed_from_sabnzbd_when_blocklisted() {
     assert!(error.unwrap().contains("Unpacking failed"));
     server.verify().await;
 }
+
+#[tokio::test]
+async fn content_path_follows_the_move_out_of_the_incomplete_folder() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    let mut first = qb_torrent(0.5, "downloading");
+    first[0]["content_path"] = json!("/data/incomplete/The.Matrix.mkv");
+    let mut second = qb_torrent(1.0, "uploading");
+    second[0]["content_path"] = json!("/data/torrents/The.Matrix.mkv");
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(first))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    mount_qb_torrents(&server, second).await;
+    let (movie_id, _) = app.seed_movie().await;
+    let client_id = app.qb_client(&server.uri(), true).await;
+    let id = app
+        .download(movie_id, Some(client_id), TORRENT_HASH, "queued")
+        .await;
+
+    let mut poller = Poller::new();
+    poller.poll(&app.state, 1000, 2).await.unwrap();
+    poller.poll(&app.state, 1005, 2).await.unwrap();
+
+    let row = db::downloads::find(&app.state.db, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, "completed");
+    assert_eq!(
+        row.content_path.as_deref(),
+        Some("/data/torrents/The.Matrix.mkv")
+    );
+}
+
+#[tokio::test]
+async fn a_client_answer_without_a_path_keeps_the_stored_content_path() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    let mut first = qb_torrent(0.5, "downloading");
+    first[0]["content_path"] = json!("/data/incomplete/The.Matrix.mkv");
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(first))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    mount_qb_torrents(&server, qb_torrent(0.6, "downloading")).await;
+    let (movie_id, _) = app.seed_movie().await;
+    let client_id = app.qb_client(&server.uri(), true).await;
+    let id = app
+        .download(movie_id, Some(client_id), TORRENT_HASH, "queued")
+        .await;
+
+    let mut poller = Poller::new();
+    poller.poll(&app.state, 1000, 2).await.unwrap();
+    poller.poll(&app.state, 1005, 2).await.unwrap();
+
+    let row = db::downloads::find(&app.state.db, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, "downloading");
+    assert_eq!(
+        row.content_path.as_deref(),
+        Some("/data/incomplete/The.Matrix.mkv")
+    );
+}

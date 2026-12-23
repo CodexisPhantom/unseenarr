@@ -162,10 +162,11 @@ impl Poller {
                         None => (Observation::Missing, None),
                     },
                 };
-                if row.download.content_path.is_none()
-                    && let Some(path) = &content_path
-                {
-                    db::downloads::set_content_path(&state.db, row.download.id, path).await?;
+                if let Some(path) = &content_path {
+                    let path = path.trim();
+                    if !path.is_empty() && row.download.content_path.as_deref() != Some(path) {
+                        db::downloads::set_content_path(&state.db, row.download.id, path).await?;
+                    }
                 }
                 let seen_progress = match &observation {
                     Observation::Present { progress, .. } => *progress,
