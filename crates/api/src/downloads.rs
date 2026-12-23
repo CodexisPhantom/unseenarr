@@ -17,7 +17,8 @@ use unseenarr_core::download::{
 
 use crate::AppState;
 use crate::download_clients::{ConnectedClient, connect};
-use crate::queue::{sab_post_processing, status_from_sab, status_from_torrent};
+use crate::error::Problem;
+use crate::queue::{qb_post_processing, sab_post_processing, status_from_sab, status_from_torrent};
 
 /// Database setting for the stall limit, in minutes.
 const STALLED_KEY: &str = "downloads.stalled_timeout_minutes";
@@ -29,6 +30,32 @@ pub const COMPAT_REFRESH_INTERVAL_KEY: &str = "compat.refresh_interval_seconds";
 const DEFAULT_COMPAT_REFRESH_INTERVAL_SECONDS: i64 = 5;
 /// Largest accepted compat refresh interval, in seconds.
 const MAX_COMPAT_REFRESH_INTERVAL_SECONDS: i64 = 86_400;
+
+/// The 409 detail for deleting a movie or show with downloads outside the
+/// final states. It names each release and its state.
+pub(crate) fn active_downloads_detail(
+    media: &str,
+    downloads: &[db::entities::downloads::Model],
+) -> String {
+    let listed = downloads
+        .iter()
+        .map(|download| format!("{} ({})", download.release_title, download.state))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("The {media} has active downloads. Remove or finish them in the queue first: {listed}.")
+}
+
+/// The 409 problem for deleting a movie or show with downloads outside the
+/// final states. The detail names each release and its state.
+pub(crate) fn active_downloads_problem(
+    media: &str,
+    downloads: &[db::entities::downloads::Model],
+) -> Problem {
+    let title = format!("The {media} has active downloads");
+    let mut problem = Problem::conflict("active_downloads", &title);
+    problem.detail = Some(active_downloads_detail(media, downloads));
+    problem
+}
 
 /// The minimum interval between compat-triggered download client polls and
 /// the lifetime of a cached live status for the compat queue reads. Zero turns
@@ -95,7 +122,8 @@ impl Poller {
         let mut kept: Vec<(db::downloads::QueuedDownload, DownloadState)> = Vec::new();
         for row in rows {
             if let Some(current) = DownloadState::parse(&row.download.state)
-                && current.is_polled()
+                && (current.is_polled()
+                    || (current == DownloadState::Completed && row.download.content_path.is_none()))
             {
                 kept.push((row, current));
             }
@@ -162,10 +190,14 @@ impl Poller {
                         None => (Observation::Missing, None),
                     },
                 };
-                if row.download.content_path.is_none()
-                    && let Some(path) = &content_path
+                if let Some(path) = content_path.as_deref().map(str::trim)
+                    && !path.is_empty()
+                    && row.download.content_path.as_deref() != Some(path)
                 {
                     db::downloads::set_content_path(&state.db, row.download.id, path).await?;
+                }
+                if *current == DownloadState::Completed {
+                    continue;
                 }
                 let seen_progress = match &observation {
                     Observation::Present { progress, .. } => *progress,
@@ -383,6 +415,7 @@ impl Poller {
                             && let Err(error) = crate::missing_search::search_tv_episodes(
                                 state,
                                 &row.episode_ids,
+                                row.download.show_profile_id,
                                 crate::events::SYSTEM_ACTOR,
                             )
                             .await
@@ -601,6 +634,51 @@ fn lookup_key(kind: &str, client_download_id: &str) -> String {
     }
 }
 
+/// Stores the path the client currently reports for one download row. The
+/// stored path is kept when the client has no path or cannot be reached.
+pub(crate) async fn refresh_content_path(
+    state: &AppState,
+    download: &db::entities::downloads::Model,
+) {
+    let Some(client_id) = download.download_client_id else {
+        return;
+    };
+    let client = match db::download_clients::find(&state.db, client_id).await {
+        Ok(Some(client)) if client.model.enabled => client.model,
+        Ok(_) => return,
+        Err(error) => {
+            tracing::warn!(
+                download = download.id,
+                %error,
+                "could not read the download client to refresh the content path"
+            );
+            return;
+        }
+    };
+    let key = lookup_key(&client.kind, &download.client_download_id);
+    let Some(observed) = observe(state, &client, &HashSet::from([key.clone()])).await else {
+        return;
+    };
+    let Some(path) = observed
+        .get(&key)
+        .and_then(|observed| observed.path.as_deref())
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    else {
+        return;
+    };
+    if download.content_path.as_deref() == Some(path) {
+        return;
+    }
+    if let Err(error) = db::downloads::set_content_path(&state.db, download.id, path).await {
+        tracing::warn!(
+            download = download.id,
+            %error,
+            "could not refresh the content path"
+        );
+    }
+}
+
 /// What one client answer says about one download: the state machine's
 /// observation and, when the client names it, the release's path.
 struct Observed {
@@ -664,7 +742,7 @@ async fn observe(
                                 queued: false,
                                 paused: false,
                                 complete: false,
-                                post_processing: false,
+                                post_processing: qb_post_processing(&torrent.state),
                                 speed: live.speed,
                                 eta: live.eta,
                                 error: None,

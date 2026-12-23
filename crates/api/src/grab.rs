@@ -37,17 +37,28 @@ const ADDED_TORRENT_ATTEMPTS: usize = 10;
 /// Pause between two listings of the category.
 const ADDED_TORRENT_DELAY: Duration = Duration::from_millis(500);
 
-/// One lock per movie profile or show, so that the one-active-download
-/// guard and the add cannot interleave with another grab of the same
-/// profile or show.
+/// Lock key for one movie title, shared by grabs and deletes of that movie.
+/// The `title:` prefix keeps it apart from the profile keys.
+pub(crate) fn movie_title_lock_key(id: i32) -> String {
+    format!("title:movie:{id}")
+}
+
+/// Lock key for one show title, shared by grabs and deletes of that show.
+pub(crate) fn show_title_lock_key(id: i32) -> String {
+    format!("title:show:{id}")
+}
+
+/// One lock per title, movie profile or show, so that the one-active-download
+/// guard and the add cannot interleave with another grab of the same profile
+/// or show, and a grab cannot interleave with a delete of the same title.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ProfileLocks {
     locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
 }
 
 impl ProfileLocks {
-    /// Waits for the turn of `key` (a movie profile or a show); dropping the
-    /// guard frees the next caller.
+    /// Waits for the turn of `key` (a title, movie profile or show); dropping
+    /// the guard frees the next caller.
     pub(crate) async fn acquire(&self, key: &str) -> OwnedMutexGuard<()> {
         let lock = {
             let mut locks = self.locks.lock().expect("profile locks");
@@ -147,6 +158,14 @@ pub(crate) async fn send_to_client(
         Movie(db::movies::Movie),
         Tv(db::entities::shows::Model),
     }
+    // The title lock comes before the profile lock and stays held through
+    // the client add and the insert, so a delete of the same title cannot
+    // remove the row this grab creates.
+    let title_key = match &release.target {
+        CachedTarget::Movie { movie_id, .. } => movie_title_lock_key(*movie_id),
+        CachedTarget::Tv { show_id, .. } => show_title_lock_key(*show_id),
+    };
+    let _title_guard = state.grabs.acquire(&title_key).await;
     let resolved = match &release.target {
         CachedTarget::Movie { movie_id, .. } => Resolved::Movie(
             db::movies::find(&state.db, *movie_id)
@@ -189,8 +208,9 @@ pub(crate) async fn send_to_client(
         } => db::downloads::has_active_for_profile(&state.db, *movie_profile_id).await,
         CachedTarget::Tv {
             show_profile_id: Some(link),
+            episode_ids,
             ..
-        } => db::downloads::has_active_for_show_profile(&state.db, *link).await,
+        } => db::downloads::has_active_for_show_profile(&state.db, *link, episode_ids).await,
         CachedTarget::Tv { episode_ids, .. } => {
             db::downloads::has_active_for_episodes(&state.db, episode_ids).await
         }
