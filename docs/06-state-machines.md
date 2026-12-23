@@ -92,7 +92,12 @@ Which failures blocklist a release is the table above, and nothing else:
 and a manual remove blocklists only when requested. On a failed download the
 release is removed from the download client when it is still there, the movie
 or show is searched again, and scoring rejects the release with reason
-`blocklisted` until the entry is deleted. A manual remove with
+`blocklisted` until the entry is deleted. The client item stays in the client
+when another row still owns it: an active row from a later grab, or an
+imported row for the same client item instance. An imported row is history
+and does not keep the item when the failed download's grab added it after the
+category listing proved it absent (`downloads.client_item_added`), because
+the imported row refers to an earlier torrent instance. A manual remove with
 `blocklist=true` adds the entry without starting a search and leaves the
 client copy alone when `removeFromClient=false`. The same rejection applies
 to a TV release against its show's blocklist, including the grab-time recheck
@@ -116,10 +121,16 @@ the same torrent retitled with different tokens can still be grabbed again.
 machine to `Removed`. It takes the same import claim as the importer, so a
 removal while an import runs answers 409 `import_in_progress` and changes
 nothing. `removeFromClient` defaults to true and deletes the item and its
-files from the client before the row becomes `Removed`; a client failure
-answers 502 and leaves the row unchanged. `blocklist` defaults to false and
-adds the release to the movie or show blocklist independently of
-`removeFromClient`. A manual removal does not start a search.
+files from the client before the row becomes `Removed`, unless an imported
+download owns the same client item instance. An older imported row does not
+keep an item that a later grab added after the category listing proved it
+absent (`downloads.client_item_added`). When the item stays, the client item
+remains in the client under the per-client lock shared with grabs, and the
+`queue.removed` audit event records `removeFromClient=false` with
+`clientItemKept=true`. A client failure answers 502 and leaves the row
+unchanged. `blocklist` defaults to false and adds the release to the movie or
+show blocklist independently of `removeFromClient`. A manual removal does not
+start a search.
 
 ## Restart
 
@@ -158,10 +169,13 @@ off, as in Radarr.
   is a hardlink or a copy and is not affected. The download poller runs this
   check on every poll, including the startup reconcile, so an imported
   torrent is removed on a later poll once its seeding limit is reached;
-  nothing runs at the moment of import itself. SABnzbd clients have no
-  seeding, so the option is always stored off for them.
+  nothing runs at the moment of import itself. When a grab holds the client
+  lock for its listing and add, the sweep skips that client instead of
+  waiting and retries on the next poll. SABnzbd clients have no seeding, so
+  the option is always stored off for them.
 - A failed download is removed from the client when it is blocklisted,
-  whatever the option says.
+  whatever the option says. The cleanup waits for the client lock because a
+  skipped cleanup would not run again on a later poll.
 - Deleting a movie or show with an active download is refused with 409
   `active_downloads`
   ([05-api.md](05-api.md#deleting-movies-and-shows)). Finished download rows

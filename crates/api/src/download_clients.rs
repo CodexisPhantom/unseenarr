@@ -485,7 +485,7 @@ pub(crate) fn qb_error(error: QbError) -> Problem {
             "client_banned",
             "The download client banned this address after failed logins",
         ),
-        QbError::Release(_) => (
+        QbError::Rejected | QbError::Release(_) => (
             "release_rejected",
             "The download client refused the release",
         ),

@@ -37,6 +37,8 @@ pub enum QbError {
     ApiKey,
     /// qBittorrent banned this address after failed logins (HTTP 403).
     Banned,
+    /// qBittorrent answered the add call with `Fails.`.
+    Rejected,
     /// qBittorrent refused the release itself. Another release can still use
     /// this client.
     Release(String),
@@ -51,6 +53,7 @@ impl fmt::Display for QbError {
             Self::Credentials => f.write_str("qBittorrent refused the username or password"),
             Self::ApiKey => f.write_str("qBittorrent refused the API key"),
             Self::Banned => f.write_str("qBittorrent banned this address after failed logins"),
+            Self::Rejected => f.write_str("qBittorrent refused the torrent"),
             Self::Release(reason) => write!(f, "qBittorrent refused the release: {reason}"),
             Self::Unavailable(reason) => write!(f, "qBittorrent is not available: {reason}"),
         }
@@ -458,9 +461,7 @@ impl QbClient {
             .await?;
         // qBittorrent answers 200 with `Ok.` or `Fails.`.
         if response.text().await.map_err(unavailable)?.trim() == "Fails." {
-            return Err(QbError::Release(
-                "qBittorrent did not accept the torrent".to_owned(),
-            ));
+            return Err(QbError::Rejected);
         }
         Ok(magnet_hash(url))
     }
@@ -564,7 +565,7 @@ fn check_category(category: &str) -> Result<(), QbError> {
 
 /// The info hash of a magnet link, lower case hex. The `btih` topic is 40 hex
 /// digits or 32 base32 characters.
-fn magnet_hash(link: &str) -> Option<String> {
+pub fn magnet_hash(link: &str) -> Option<String> {
     let link = Url::parse(link)
         .ok()
         .filter(|url| url.scheme() == "magnet")?;
@@ -1115,7 +1116,7 @@ Found",
             client
                 .add("unseenarr", "https://example.org/1.torrent")
                 .await,
-            Err(QbError::Release(_))
+            Err(QbError::Rejected)
         ));
         // A file path is never passed on to the client.
         assert!(matches!(

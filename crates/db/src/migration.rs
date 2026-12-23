@@ -55,6 +55,8 @@ impl MigratorTrait for Migrator {
             Box::new(M0043AiChatThreads),
             Box::new(M0044HistoryMediaKind),
             Box::new(M0045DownloadImportPlan),
+            Box::new(M0046DownloadActiveHashUnique),
+            Box::new(M0047DownloadClientItemAdded),
         ]
     }
 }
@@ -3172,5 +3174,188 @@ impl MigrationTrait for M0045DownloadImportPlan {
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         drop_column_if_exists(manager, "downloads", "import_plan").await
+    }
+}
+
+struct M0046DownloadActiveHashUnique;
+
+impl MigrationName for M0046DownloadActiveHashUnique {
+    fn name(&self) -> &str {
+        "m0046_download_active_hash_unique"
+    }
+}
+
+/// A final download row keeps its client item id as history, so the unique
+/// constraint over every state blocked a new grab of the same hash and made
+/// the failed insert delete a seeding torrent (issue #537,
+/// docs/04-database.md). The rebuilt table keeps one active row per client
+/// item; `imported`, `failed` and `removed` rows may repeat the id. Existing
+/// qBittorrent hashes are lower-cased and a duplicate active row left by
+/// case variants becomes `removed` history, so the unique index holds.
+const M0046_UP: &str = r#"
+PRAGMA foreign_keys = OFF;
+BEGIN;
+
+DROP TABLE IF EXISTS downloads_new;
+CREATE TABLE downloads_new (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    movie_id integer REFERENCES movies (id) ON DELETE CASCADE,
+    show_id integer REFERENCES shows (id) ON DELETE CASCADE,
+    movie_profile_id integer REFERENCES movie_profiles (id) ON DELETE SET NULL,
+    show_profile_id integer REFERENCES show_profiles (id) ON DELETE SET NULL,
+    indexer_id integer REFERENCES indexers (id) ON DELETE SET NULL,
+    download_client_id integer REFERENCES download_clients (id) ON DELETE SET NULL,
+    client_download_id text NOT NULL,
+    release_title text NOT NULL,
+    quality_id integer NOT NULL,
+    custom_format_score integer NOT NULL DEFAULT 0,
+    size integer NOT NULL,
+    state text NOT NULL,
+    error text,
+    attempts integer NOT NULL DEFAULT 0,
+    grabbed_at text NOT NULL,
+    completed_at text,
+    imported_at text,
+    content_path text,
+    tracked_progress real NOT NULL DEFAULT 0,
+    last_progress_at integer,
+    missing_polls integer NOT NULL DEFAULT 0,
+    import_plan json,
+    CHECK ((movie_id IS NOT NULL AND show_id IS NULL)
+        OR (movie_id IS NULL AND show_id IS NOT NULL))
+);
+INSERT INTO downloads_new (id, movie_id, show_id, movie_profile_id, show_profile_id, indexer_id, download_client_id,
+    client_download_id, release_title, quality_id, custom_format_score, size, state, error,
+    attempts, grabbed_at, completed_at, imported_at, content_path, tracked_progress, last_progress_at, missing_polls, import_plan)
+SELECT d.id, d.movie_id, d.show_id, d.movie_profile_id, d.show_profile_id, d.indexer_id, d.download_client_id,
+    CASE WHEN c.kind = 'qbittorrent' THEN lower(d.client_download_id) ELSE d.client_download_id END,
+    d.release_title, d.quality_id, d.custom_format_score, d.size, d.state, d.error,
+    d.attempts, d.grabbed_at, d.completed_at, d.imported_at, d.content_path, d.tracked_progress, d.last_progress_at, d.missing_polls, d.import_plan
+FROM downloads d
+LEFT JOIN download_clients c ON c.id = d.download_client_id;
+UPDATE downloads_new
+SET state = 'removed',
+    error = COALESCE(error, 'Duplicate client item after hash lower-casing')
+WHERE state NOT IN ('imported', 'failed', 'removed')
+  AND download_client_id IN (SELECT id FROM download_clients WHERE kind = 'qbittorrent')
+  AND id <> (
+      SELECT MAX(other.id)
+      FROM downloads_new AS other
+      WHERE other.download_client_id = downloads_new.download_client_id
+        AND other.client_download_id = downloads_new.client_download_id
+        AND other.state NOT IN ('imported', 'failed', 'removed')
+  );
+DROP TABLE downloads;
+ALTER TABLE downloads_new RENAME TO downloads;
+CREATE INDEX IF NOT EXISTS downloads_state_idx ON downloads (state);
+CREATE INDEX IF NOT EXISTS downloads_movie_id_idx ON downloads (movie_id);
+CREATE INDEX IF NOT EXISTS downloads_show_id_idx ON downloads (show_id);
+CREATE INDEX IF NOT EXISTS downloads_show_profile_id_idx ON downloads (show_profile_id);
+CREATE UNIQUE INDEX IF NOT EXISTS downloads_active_client_item_uniq
+    ON downloads (download_client_id, client_download_id)
+    WHERE state NOT IN ('imported', 'failed', 'removed');
+
+COMMIT;
+PRAGMA foreign_keys = ON;
+"#;
+
+const M0046_DOWN: &str = r#"
+PRAGMA foreign_keys = OFF;
+BEGIN;
+
+DROP TABLE IF EXISTS downloads_old;
+CREATE TABLE downloads_old (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    movie_id integer REFERENCES movies (id) ON DELETE CASCADE,
+    show_id integer REFERENCES shows (id) ON DELETE CASCADE,
+    movie_profile_id integer REFERENCES movie_profiles (id) ON DELETE SET NULL,
+    show_profile_id integer REFERENCES show_profiles (id) ON DELETE SET NULL,
+    indexer_id integer REFERENCES indexers (id) ON DELETE SET NULL,
+    download_client_id integer REFERENCES download_clients (id) ON DELETE SET NULL,
+    client_download_id text NOT NULL,
+    release_title text NOT NULL,
+    quality_id integer NOT NULL,
+    custom_format_score integer NOT NULL DEFAULT 0,
+    size integer NOT NULL,
+    state text NOT NULL,
+    error text,
+    attempts integer NOT NULL DEFAULT 0,
+    grabbed_at text NOT NULL,
+    completed_at text,
+    imported_at text,
+    content_path text,
+    tracked_progress real NOT NULL DEFAULT 0,
+    last_progress_at integer,
+    missing_polls integer NOT NULL DEFAULT 0,
+    import_plan json,
+    UNIQUE (download_client_id, client_download_id),
+    CHECK ((movie_id IS NOT NULL AND show_id IS NULL)
+        OR (movie_id IS NULL AND show_id IS NOT NULL))
+);
+INSERT OR IGNORE INTO downloads_old (id, movie_id, show_id, movie_profile_id, show_profile_id, indexer_id, download_client_id,
+    client_download_id, release_title, quality_id, custom_format_score, size, state, error,
+    attempts, grabbed_at, completed_at, imported_at, content_path, tracked_progress, last_progress_at, missing_polls, import_plan)
+SELECT id, movie_id, show_id, movie_profile_id, show_profile_id, indexer_id, download_client_id,
+    client_download_id, release_title, quality_id, custom_format_score, size, state, error,
+    attempts, grabbed_at, completed_at, imported_at, content_path, tracked_progress, last_progress_at, missing_polls, import_plan
+FROM downloads
+ORDER BY id DESC;
+DROP TABLE downloads;
+ALTER TABLE downloads_old RENAME TO downloads;
+DELETE FROM download_episodes WHERE download_id NOT IN (SELECT id FROM downloads);
+CREATE INDEX IF NOT EXISTS downloads_state_idx ON downloads (state);
+CREATE INDEX IF NOT EXISTS downloads_movie_id_idx ON downloads (movie_id);
+CREATE INDEX IF NOT EXISTS downloads_show_id_idx ON downloads (show_id);
+CREATE INDEX IF NOT EXISTS downloads_show_profile_id_idx ON downloads (show_profile_id);
+
+COMMIT;
+PRAGMA foreign_keys = ON;
+"#;
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0046DownloadActiveHashUnique {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        run_rebuild(manager, M0046_UP, "m0046_download_active_hash_unique").await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        run_rebuild(manager, M0046_DOWN, "m0046_download_active_hash_unique").await
+    }
+}
+
+struct M0047DownloadClientItemAdded;
+
+impl MigrationName for M0047DownloadClientItemAdded {
+    fn name(&self) -> &str {
+        "m0047_download_client_item_added"
+    }
+}
+
+/// Records that a grab added the client item after the category listing
+/// proved it absent (issue #537, docs/06-state-machines.md). Existing rows
+/// keep the conservative false value, so an imported row still keeps a
+/// client item when ownership cannot be told apart.
+#[async_trait::async_trait]
+impl MigrationTrait for M0047DownloadClientItemAdded {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        add_column_if_missing(
+            manager,
+            "downloads",
+            "client_item_added",
+            "ALTER TABLE downloads ADD COLUMN client_item_added boolean NOT NULL DEFAULT FALSE",
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "downloads", "client_item_added").await
     }
 }

@@ -22,6 +22,10 @@ pub struct Model {
     pub grabbed_at: String,
     pub completed_at: Option<String>,
     pub imported_at: Option<String>,
+    /// True when this row's grab added the client item after the category
+    /// listing proved it absent, so older imported rows cannot own the
+    /// current client item (docs/06-state-machines.md, "Blocklist").
+    pub client_item_added: bool,
     /// The file or folder of the completed release, as the download client
     /// reported it. Imports read from here (docs/09-filesystem.md, "Import").
     pub content_path: Option<String>,
