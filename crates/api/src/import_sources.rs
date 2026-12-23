@@ -2807,16 +2807,23 @@ pub struct NewSource {
 }
 
 /// Changes an import source. An absent field keeps its stored value; `null`
-/// clears `targetQualityProfileId`, `remotePath` and `localPath`. The kind,
-/// position and import map stay.
+/// clears `targetQualityProfileId`, `remotePath` and `localPath`. The other
+/// fields reject `null`. The kind, position and import map stay.
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SourcePatch {
-    name: Option<String>,
-    url: Option<String>,
-    /// A new key. Absent keeps the stored key.
-    #[schema(format = Password)]
-    api_key: Option<String>,
+    /// Absent keeps the stored name.
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<String>, nullable = false)]
+    name: Option<Option<String>>,
+    /// Absent keeps the stored URL. A different URL needs `apiKey`.
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<String>, nullable = false)]
+    url: Option<Option<String>>,
+    /// A new key. Absent keeps the stored key; needed when `url` changes.
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<String>, format = Password, nullable = false)]
+    api_key: Option<Option<String>>,
     /// `null` clears the target quality profile.
     #[serde(default, deserialize_with = "nullable")]
     #[schema(value_type = Option<i32>, nullable = true)]
@@ -2830,8 +2837,21 @@ pub struct SourcePatch {
     #[schema(value_type = Option<String>, nullable = true)]
     local_path: Option<Option<String>>,
     /// Replaces the resource groups. An empty list imports every group.
-    resources: Option<Vec<String>>,
-    import_quality_definitions: Option<bool>,
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<Vec<String>>, nullable = false)]
+    resources: Option<Option<Vec<String>>>,
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<bool>, nullable = false)]
+    import_quality_definitions: Option<Option<bool>>,
+}
+
+/// Rejects an explicit `null` for a field that cannot be cleared.
+fn patch_value<T>(field: &str, value: Option<Option<T>>) -> Result<Option<T>, Problem> {
+    match value {
+        None => Ok(None),
+        Some(None) => Err(Problem::validation(field, "must not be null")),
+        Some(Some(value)) => Ok(Some(value)),
+    }
 }
 
 /// Tells an absent field (`None`) from a `null` one (`Some(None)`).
@@ -3109,7 +3129,7 @@ pub async fn create_source(
         (status = 200, description = "The changed import source", body = ImportSource),
         (status = 403, description = "Permission denied", body = Problem),
         (status = 404, description = "No such import source", body = Problem),
-        (status = 409, description = "Another source has this URL", body = Problem),
+        (status = 409, description = "An import of this source is running, or another source has this URL", body = Problem),
         (status = 422, description = "The request is not valid", body = Problem),
     )
 )]
@@ -3119,7 +3139,19 @@ pub async fn update_source(
     UrlPath(id): UrlPath<i32>,
     Json(body): Json<SourcePatch>,
 ) -> Result<Json<ImportSource>, Problem> {
-    let new_api_key = match &body.api_key {
+    let name = patch_value("name", body.name)?;
+    let url = patch_value("url", body.url)?;
+    let api_key = patch_value("apiKey", body.api_key)?;
+    let resources = patch_value("resources", body.resources)?;
+    let import_quality_definitions =
+        patch_value("importQualityDefinitions", body.import_quality_definitions)?;
+    let _running = RunGuard::acquire(&state.import_runs, id).ok_or_else(|| {
+        Problem::conflict(
+            "import_running",
+            "An import of this source is already running",
+        )
+    })?;
+    let new_api_key = match &api_key {
         Some(key) => Some(encrypt_key(&state, key)?),
         None => None,
     };
@@ -3129,7 +3161,10 @@ pub async fn update_source(
             .await
             .map_err(failed)?
             .ok_or_else(Problem::not_found)?;
-        let (validation_resources, stored_resources) = match body.resources {
+        let url_changed = url
+            .as_deref()
+            .is_some_and(|url| url.trim() != current.url.trim());
+        let (validation_resources, stored_resources) = match resources {
             Some(groups) => {
                 let stored = (!groups.is_empty())
                     .then(|| serde_json::to_string(&groups).expect("a list of strings"));
@@ -3139,8 +3174,8 @@ pub async fn update_source(
         };
         let merged = NewSource {
             kind: current.kind.clone(),
-            name: body.name.unwrap_or_else(|| current.name.clone()),
-            url: body.url.unwrap_or_else(|| current.url.clone()),
+            name: name.unwrap_or_else(|| current.name.clone()),
+            url: url.unwrap_or_else(|| current.url.clone()),
             api_key: String::new(),
             target_quality_profile_id: match body.target_quality_profile_id {
                 Some(target) => target,
@@ -3155,11 +3190,16 @@ pub async fn update_source(
                 None => current.local_path.clone(),
             },
             resources: validation_resources,
-            import_quality_definitions: body
-                .import_quality_definitions
+            import_quality_definitions: import_quality_definitions
                 .unwrap_or(current.import_quality_definitions),
         };
         validate(&merged)?;
+        if url_changed && api_key.is_none() {
+            return Err(Problem::validation(
+                "apiKey",
+                "must be given when the URL changes",
+            ));
+        }
         check_target_profile(&txn, &merged.kind, merged.target_quality_profile_id).await?;
         let api_key = match new_api_key {
             Some(key) => key,

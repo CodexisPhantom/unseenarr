@@ -244,9 +244,11 @@ import; an empty list or absent field imports every group of that kind.
 and answers the source's `appName`, `instanceName` and `version`.
 `PATCH /api/v1/import-sources/{id}` changes an import source. A field that is
 absent keeps its stored value, and `null` clears `targetQualityProfileId`,
-`remotePath` and `localPath`. `apiKey` absent keeps the stored key; a new key
-is encrypted and never returned. The source keeps its id, kind, position and
-`import_map` rows. A duplicate URL answers 409 `import_source_url_taken`.
+`remotePath` and `localPath`; the other fields reject `null`. `apiKey` absent
+keeps the stored key; a new key is encrypted and never returned. A different
+URL needs `apiKey`. The source keeps its id, kind, position and `import_map`
+rows. A duplicate URL answers 409 `import_source_url_taken`; an edit of a
+running source answers 409 `import_running`.
 `PATCH /api/v1/import-sources/order` takes `ids` with every source id once and
 stores the order. The first source provides the primary profile, root folder,
 folder name and monitored state when titles merge.

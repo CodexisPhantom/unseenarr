@@ -1839,7 +1839,7 @@ async fn editing_a_source_validates_and_can_clear_optional_fields() {
         .owner(
             Method::PATCH,
             &format!("{SOURCES}/{first}"),
-            Some(json!({ "url": second_server.uri() })),
+            Some(json!({ "url": second_server.uri(), "apiKey": KEY })),
         )
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
@@ -1849,6 +1849,15 @@ async fn editing_a_source_validates_and_can_clear_optional_fields() {
         (json!({ "apiKey": "  " }), "apiKey"),
         (json!({ "name": "  " }), "name"),
         (json!({ "url": " " }), "url"),
+        (json!({ "url": second_server.uri() }), "apiKey"),
+        (json!({ "name": null }), "name"),
+        (json!({ "url": null }), "url"),
+        (json!({ "apiKey": null }), "apiKey"),
+        (json!({ "resources": null }), "resources"),
+        (
+            json!({ "importQualityDefinitions": null }),
+            "importQualityDefinitions",
+        ),
         (json!({ "remotePath": null }), "remotePath"),
         (json!({ "resources": ["movies"] }), "resources"),
     ] {
@@ -1910,6 +1919,88 @@ async fn editing_a_source_validates_and_can_clear_optional_fields() {
     let (_, listed) = app.owner(Method::GET, SOURCES, None).await;
     assert_eq!(listed[0]["id"].as_i64(), Some(i64::from(first)));
     assert_eq!(listed[1]["id"].as_i64(), Some(i64::from(second)));
+}
+
+#[tokio::test]
+async fn changing_a_source_url_needs_its_api_key() {
+    let (app, _tmdb) = app().await;
+    let server = MockServer::start().await;
+    let attacker = MockServer::start().await;
+    let id = add_source(&app, "Main", &server, None).await;
+    let stored_url = server.uri();
+
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("{SOURCES}/{id}"),
+            Some(json!({ "url": attacker.uri() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "apiKey", "{reply}");
+    let stored = store::find(&app.state.db, id).await.unwrap().unwrap();
+    assert_eq!(stored.url, stored_url);
+    assert!(
+        attacker.received_requests().await.unwrap().is_empty(),
+        "the refused edit contacted the new URL"
+    );
+
+    let (status, same) = app
+        .owner(
+            Method::PATCH,
+            &format!("{SOURCES}/{id}"),
+            Some(json!({ "url": format!(" {stored_url} ") })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{same}");
+    assert_eq!(same["url"], stored_url, "{same}");
+
+    let (status, moved) = app
+        .owner(
+            Method::PATCH,
+            &format!("{SOURCES}/{id}"),
+            Some(json!({ "url": attacker.uri(), "apiKey": "new-key" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    assert_eq!(moved["url"], attacker.uri(), "{moved}");
+    assert_eq!(moved["hasApiKey"], true, "{moved}");
+}
+
+#[tokio::test]
+async fn editing_a_source_while_it_runs_answers_import_running() {
+    let (app, _tmdb) = app().await;
+    let slow = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/rootfolder"))
+        .respond_with(json_body(ROOT_FOLDERS, 200).set_delay(Duration::from_millis(500)))
+        .expect(1)
+        .mount(&slow)
+        .await;
+    let id = add_source_extra(&app, "Slow", &slow, json!({ "resources": ["rootFolders"] })).await;
+    let run_path = format!("{SOURCES}/{id}/run");
+    let patch_path = format!("{SOURCES}/{id}");
+    let edit = async {
+        loop {
+            if !slow.received_requests().await.unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        app.owner(
+            Method::PATCH,
+            &patch_path,
+            Some(json!({ "name": "Renamed" })),
+        )
+        .await
+    };
+    let ((run_status, run_report), (patch_status, patch_report)) =
+        tokio::join!(app.owner(Method::POST, &run_path, None), edit,);
+    assert_eq!(run_status, StatusCode::OK, "{run_report}");
+    assert_eq!(patch_status, StatusCode::CONFLICT, "{patch_report}");
+    assert_eq!(patch_report["code"], "import_running", "{patch_report}");
+    let stored = store::find(&app.state.db, id).await.unwrap().unwrap();
+    assert_eq!(stored.name, "Slow");
 }
 
 #[tokio::test]
