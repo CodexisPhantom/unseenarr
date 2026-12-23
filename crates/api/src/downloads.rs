@@ -95,7 +95,8 @@ impl Poller {
         let mut kept: Vec<(db::downloads::QueuedDownload, DownloadState)> = Vec::new();
         for row in rows {
             if let Some(current) = DownloadState::parse(&row.download.state)
-                && current.is_polled()
+                && (current.is_polled()
+                    || (current == DownloadState::Completed && row.download.content_path.is_none()))
             {
                 kept.push((row, current));
             }
@@ -162,11 +163,14 @@ impl Poller {
                         None => (Observation::Missing, None),
                     },
                 };
-                if let Some(path) = &content_path
-                    && !path.trim().is_empty()
-                    && row.download.content_path.as_deref() != Some(path.as_str())
+                if let Some(path) = content_path.as_deref().map(str::trim)
+                    && !path.is_empty()
+                    && row.download.content_path.as_deref() != Some(path)
                 {
                     db::downloads::set_content_path(&state.db, row.download.id, path).await?;
+                }
+                if *current == DownloadState::Completed {
+                    continue;
                 }
                 let seen_progress = match &observation {
                     Observation::Present { progress, .. } => *progress,
@@ -599,6 +603,51 @@ fn lookup_key(kind: &str, client_download_id: &str) -> String {
         client_download_id.to_ascii_lowercase()
     } else {
         client_download_id.to_owned()
+    }
+}
+
+/// Stores the path the client currently reports for one download row. The
+/// stored path is kept when the client has no path or cannot be reached.
+pub(crate) async fn refresh_content_path(
+    state: &AppState,
+    download: &db::entities::downloads::Model,
+) {
+    let Some(client_id) = download.download_client_id else {
+        return;
+    };
+    let client = match db::download_clients::find(&state.db, client_id).await {
+        Ok(Some(client)) if client.model.enabled => client.model,
+        Ok(_) => return,
+        Err(error) => {
+            tracing::warn!(
+                download = download.id,
+                %error,
+                "could not read the download client to refresh the content path"
+            );
+            return;
+        }
+    };
+    let key = lookup_key(&client.kind, &download.client_download_id);
+    let Some(observed) = observe(state, &client, &HashSet::from([key.clone()])).await else {
+        return;
+    };
+    let Some(path) = observed
+        .get(&key)
+        .and_then(|observed| observed.path.as_deref())
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    else {
+        return;
+    };
+    if download.content_path.as_deref() == Some(path) {
+        return;
+    }
+    if let Err(error) = db::downloads::set_content_path(&state.db, download.id, path).await {
+        tracing::warn!(
+            download = download.id,
+            %error,
+            "could not refresh the content path"
+        );
     }
 }
 

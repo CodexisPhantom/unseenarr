@@ -699,6 +699,7 @@ async fn rerun_import(
         ));
     };
     state.publish_download_state_changed_in_library(id, &before.state, "importing", library_id);
+    crate::downloads::refresh_content_path(state, download).await;
 
     let plan = crate::importer::Plan::load(state).await;
     crate::importer::attempt(state, &plan, download, movie_title, Some(library_id)).await;
