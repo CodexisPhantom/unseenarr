@@ -1384,6 +1384,20 @@ mod tests {
         .insert(&db)
         .await
         .unwrap();
+        let third_episode = crate::entities::episodes::ActiveModel {
+            show_id: Set(show_id),
+            season_number: Set(1),
+            episode_number: Set(3),
+            title: Set("Episode 3".into()),
+            monitored: Set(true),
+            added_at: Set(crate::now()),
+            updated_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap()
+        .id;
 
         create_for_show(
             &db,
@@ -1421,6 +1435,26 @@ mod tests {
         )
         .await
         .unwrap();
+        for state in FINAL_STATES {
+            create_for_show(
+                &db,
+                NewShowDownload {
+                    show_id,
+                    show_profile_id: Some(first_link.id),
+                    episode_ids: vec![episode_ids[1]],
+                    indexer_id: None,
+                    download_client_id: None,
+                    client_download_id: format!("hash-{state}"),
+                    release_title: format!("Example.Show.S01E02.{state}"),
+                    quality_id: 3,
+                    custom_format_score: 0,
+                    size: 1_000_000_000,
+                    state: (*state).to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        }
 
         assert!(
             has_active_for_show_profile(&db, first_link.id, &episode_ids[..1])
@@ -1428,9 +1462,10 @@ mod tests {
                 .unwrap()
         );
         assert!(
-            !has_active_for_show_profile(&db, first_link.id, &episode_ids[1..])
+            !has_active_for_show_profile(&db, first_link.id, &[episode_ids[1]])
                 .await
-                .unwrap()
+                .unwrap(),
+            "final states do not count as active"
         );
         assert!(
             has_active_for_show_profile(&db, second_link.id, &episode_ids)
@@ -1446,6 +1481,37 @@ mod tests {
             !has_active_for_show_profile(&db, second_link.id, &[])
                 .await
                 .unwrap()
+        );
+
+        create_for_show(
+            &db,
+            NewShowDownload {
+                show_id,
+                show_profile_id: None,
+                episode_ids: vec![third_episode],
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "hash-unlinked-active".into(),
+                release_title: "Example.Show.S01E03.1080p.WEBDL".into(),
+                quality_id: 3,
+                custom_format_score: 0,
+                size: 1_000_000_000,
+                state: "downloading".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            has_active_for_episodes(&db, &[third_episode])
+                .await
+                .unwrap(),
+            "the unlinked download is active for its episode"
+        );
+        assert!(
+            !has_active_for_show_profile(&db, first_link.id, &[third_episode])
+                .await
+                .unwrap(),
+            "a download with no show profile does not belong to the profile"
         );
     }
 
