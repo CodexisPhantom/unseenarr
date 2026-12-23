@@ -959,8 +959,9 @@ export interface paths {
         put?: never;
         /**
          * Lists the folders of a root folder that no movie uses, with a proposed
-         *     TMDB match and the video files of each. Changes no library record, so it
-         *     can run again and again: adopted folders no longer appear.
+         *     TMDB match and the video files of each. Changes no library record and
+         *     removes stale temporary files, so it can run again and again: adopted
+         *     folders no longer appear.
          */
         post: operations["scan"];
         delete?: never;
@@ -983,8 +984,9 @@ export interface paths {
          *     folder name, its `Season N` layout and its file names. Every video
          *     file matched to episodes is stored with its links; a file that
          *     matches none is counted as unmatched and not stored. Nothing in the
-         *     library is moved, renamed or deleted; stale temporary files are removed.
-         *     A folder that cannot be adopted is reported and the others still are.
+         *     library is moved, renamed or deleted, so library files stay
+         *     byte-identical; stale temporary files are removed. A folder that cannot
+         *     be adopted is reported and the others still are.
          */
         post: operations["adopt_shows"];
         delete?: never;
@@ -1006,8 +1008,8 @@ export interface paths {
          * Lists the folders of a root folder that no show uses, with a proposed
          *     provider match for each and, for a match, the episodes every video
          *     file covers. Adoption never moves, renames or deletes library files, so
-         *     a Sonarr library stays byte-identical (docs/09-filesystem.md, "Adopting
-         *     a Sonarr library"); stale temporary files are removed.
+         *     those files stay byte-identical (docs/09-filesystem.md, "Adopting a
+         *     Sonarr library"); stale temporary files are removed.
          */
         post: operations["scan_shows"];
         delete?: never;

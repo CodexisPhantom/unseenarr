@@ -41,9 +41,10 @@ services:
       - unseenarr-data:/data
     ports:
       - "127.0.0.1:${UNSEENARR_PORT:-7979}:7979"
-    # Same grace period as the example stack: past Docker's default 10s
-    # SIGKILL, so the 10s shutdown drain is not cut short. Running imports
-    # and backups are interrupted by shutdown and recorded as failed.
+    # Same grace period as the example stack. Scheduler shutdown waits in up
+    # to three bounded 10s phases, and 30s raises Docker's default 10s
+    # SIGKILL. Running imports and backups are interrupted by shutdown and
+    # recorded as failed.
     stop_grace_period: 30s
     restart: unless-stopped
 

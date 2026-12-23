@@ -5,14 +5,15 @@
 //! leaves `Importing`, so a retry after any step finds the recorded file and
 //! does not place a second one.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::hash::{Hash, Hasher};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Condvar, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use better_auth::seaorm::sea_orm::DatabaseConnection;
 use db::entities::downloads;
@@ -3165,22 +3166,34 @@ fn is_cross_device(error: &io::Error) -> bool {
 const TEMP_SUFFIX: &str = ".unseenarr.tmp";
 /// The longest file name the filesystems the library supports accept.
 const MAX_FILE_NAME: usize = 255;
+#[cfg(windows)]
+const PATH_LIMIT: usize = 259;
+#[cfg(unix)]
+const PATH_LIMIT: usize = 4095;
 
-fn file_name_len(name: &str) -> usize {
+fn path_within_limits(path: &Path) -> bool {
     #[cfg(windows)]
     {
-        name.encode_utf16().count()
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str().encode_wide().count() <= PATH_LIMIT
+            && path
+                .components()
+                .all(|component| component.as_os_str().encode_wide().count() <= MAX_FILE_NAME)
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        name.len()
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().len() <= PATH_LIMIT
+            && path
+                .components()
+                .all(|component| component.as_os_str().as_bytes().len() <= MAX_FILE_NAME)
     }
 }
 
 /// The name a copy writes before renaming it to `target`: a hidden file in
 /// the target folder, so a partial copy never sits under the library name.
-/// A name near the filesystem limit falls back to a short hash-based name
-/// that still carries the marker.
+/// A name that does not fit the filesystem path limit falls back to a short
+/// hash-based name that still carries the marker.
 pub(crate) fn temp_path(target: &Path) -> io::Result<PathBuf> {
     let name = target
         .file_name()
@@ -3194,64 +3207,161 @@ pub(crate) fn temp_path(target: &Path) -> io::Result<PathBuf> {
                 ),
             )
         })?;
-    let candidate = format!(".{name}{TEMP_SUFFIX}");
-    let temp = if file_name_len(&candidate) <= MAX_FILE_NAME {
-        candidate
-    } else {
-        let mut hasher = DefaultHasher::new();
-        name.hash(&mut hasher);
-        format!(".unseenarr-{:016x}{TEMP_SUFFIX}", hasher.finish())
-    };
-    Ok(target.with_file_name(temp))
+    let candidate = target.with_file_name(format!(".{name}{TEMP_SUFFIX}"));
+    if path_within_limits(&candidate) {
+        return Ok(candidate);
+    }
+    let mut hasher = DefaultHasher::new();
+    name.hash(&mut hasher);
+    let hash = format!("{:016x}", hasher.finish());
+    let prefixed = target.with_file_name(format!(".unseenarr-{hash}{TEMP_SUFFIX}"));
+    if path_within_limits(&prefixed) {
+        return Ok(prefixed);
+    }
+    for length in (1..hash.len()).rev() {
+        let candidate = target.with_file_name(format!(".{}{TEMP_SUFFIX}", &hash[..length]));
+        if path_within_limits(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "cannot write {} through a temporary file: the temporary path would exceed the filesystem limit",
+            target.display()
+        ),
+    ))
 }
 
 /// Whether `name` is a temporary file this app writes before a rename.
 pub(crate) fn is_temp_file_name(name: &str) -> bool {
     name.strip_prefix('.')
         .and_then(|rest| rest.strip_suffix(TEMP_SUFFIX))
-        .is_some_and(|inner| !inner.is_empty())
+        .is_some_and(|inner| !inner.is_empty() && inner != "." && inner != "..")
 }
 
-static ACTIVE_TEMP_FILES: LazyLock<Mutex<HashSet<PathBuf>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TempClaimKind {
+    Writing,
+    Removing,
+}
 
-fn active_temp_files() -> std::sync::MutexGuard<'static, HashSet<PathBuf>> {
-    ACTIVE_TEMP_FILES
+struct TempClaims {
+    claims: Mutex<HashMap<PathBuf, TempClaimKind>>,
+    released: Condvar,
+}
+
+static TEMP_CLAIMS: LazyLock<TempClaims> = LazyLock::new(|| TempClaims {
+    claims: Mutex::new(HashMap::new()),
+    released: Condvar::new(),
+});
+
+fn temp_claims() -> std::sync::MutexGuard<'static, HashMap<PathBuf, TempClaimKind>> {
+    TEMP_CLAIMS
+        .claims
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn temp_key(path: &Path) -> PathBuf {
-    match (
-        path.parent().and_then(|parent| parent.canonicalize().ok()),
-        path.file_name(),
-    ) {
-        (Some(parent), Some(name)) => parent.join(name),
-        _ => path.to_path_buf(),
+    let Some(name) = path.file_name() else {
+        return path.to_path_buf();
+    };
+    let name = name.to_string_lossy().to_lowercase();
+    match path.parent().and_then(|parent| parent.canonicalize().ok()) {
+        Some(parent) => parent.join(name),
+        None => path.with_file_name(name),
     }
 }
 
-/// Marks a temporary file as being written, so a scan does not remove it.
-struct ActiveTemp {
+/// Claims a temporary file in this process, so cleanup and another writer
+/// leave it alone until the guard drops.
+struct TempClaim {
     key: PathBuf,
 }
 
-impl ActiveTemp {
-    fn new(path: &Path) -> Self {
+impl TempClaim {
+    fn writing(temp: &Path) -> io::Result<Self> {
+        let key = temp_key(temp);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut claims = temp_claims();
+        loop {
+            match claims.get(&key) {
+                None => {
+                    claims.insert(key.clone(), TempClaimKind::Writing);
+                    return Ok(Self { key });
+                }
+                Some(TempClaimKind::Writing) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("{} is already being written", temp.display()),
+                    ));
+                }
+                Some(TempClaimKind::Removing) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            format!("{} is being removed", temp.display()),
+                        ));
+                    }
+                    let (next, _) = TEMP_CLAIMS
+                        .released
+                        .wait_timeout(claims, remaining)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    claims = next;
+                }
+            }
+        }
+    }
+
+    fn removing(path: &Path) -> Option<Self> {
         let key = temp_key(path);
-        active_temp_files().insert(key.clone());
-        Self { key }
+        let mut claims = temp_claims();
+        if claims.contains_key(&key) {
+            return None;
+        }
+        claims.insert(key.clone(), TempClaimKind::Removing);
+        Some(Self { key })
     }
 }
 
-impl Drop for ActiveTemp {
+impl Drop for TempClaim {
     fn drop(&mut self) {
-        active_temp_files().remove(&self.key);
+        temp_claims().remove(&self.key);
+        TEMP_CLAIMS.released.notify_all();
     }
 }
 
-fn temp_is_active(path: &Path) -> bool {
-    active_temp_files().contains(&temp_key(path))
+#[cfg(windows)]
+#[expect(
+    clippy::permissions_set_readonly_false,
+    reason = "clears the Windows read-only attribute before deleting the file"
+)]
+fn clear_read_only(path: &Path) -> io::Result<()> {
+    let mut permissions = std::fs::metadata(path)?.permissions();
+    if !permissions.readonly() {
+        return Ok(());
+    }
+    permissions.set_readonly(false);
+    std::fs::set_permissions(path, permissions)
+}
+
+#[cfg(not(windows))]
+fn clear_read_only(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Removes `path`, clearing a read-only attribute first when the platform
+/// refuses to delete such a file.
+fn remove_file_clearing_readonly(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            clear_read_only(path)?;
+            std::fs::remove_file(path)
+        }
+        other => other,
+    }
 }
 
 /// Writes `target` through a temporary file in its folder, syncs it in
@@ -3261,32 +3371,27 @@ pub(crate) fn write_temp_file(
     write: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let temp = temp_path(target)?;
-    if temp_is_active(&temp) {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("{} is already being written", temp.display()),
-        ));
-    }
-    let _active = ActiveTemp::new(&temp);
-    match std::fs::remove_file(&temp) {
+    let _claim = TempClaim::writing(&temp)?;
+    match remove_file_clearing_readonly(&temp) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
     if let Err(error) = write(&temp).and_then(|()| std::fs::rename(&temp, target)) {
-        let _ = std::fs::remove_file(&temp);
+        let _ = remove_file_clearing_readonly(&temp);
         return Err(error);
     }
     Ok(())
 }
 
 /// Removes a temporary file a crashed copy left behind, unless a write in
-/// this process is using it now.
+/// this process is using it now. The claim stays held across the delete so
+/// a writer cannot start in between.
 pub(crate) fn remove_stale_temp_file(path: &Path) {
-    if temp_is_active(path) {
+    let Some(_claim) = TempClaim::removing(path) else {
         return;
-    }
-    match std::fs::remove_file(path) {
+    };
+    match remove_file_clearing_readonly(path) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => {
@@ -3469,7 +3574,7 @@ fn copy_then_remove_with(
 ) -> Result<Placement, ImportError> {
     let placement = copy_into_with(source, target, copy)?;
     if let Err(error) = remove_source(source) {
-        let _ = std::fs::remove_file(target);
+        let _ = remove_file_clearing_readonly(target);
         return Err(ImportError::Failed(format!(
             "could not remove moved source {}: {error}",
             source.display()
@@ -3482,20 +3587,15 @@ fn copy_into(source: &Path, target: &Path) -> Result<Placement, ImportError> {
     copy_into_with(source, target, copy_file)
 }
 
-/// Copies `source` into the temporary file beside `target`, flushes it to
-/// disk, and renames it into place.
+/// Copies `source` into the temporary file `temp`, keeps the source
+/// permissions on it, and flushes it to disk.
 fn copy_file(source: &Path, temp: &Path) -> io::Result<()> {
     let mut input = File::open(source)?;
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(temp)?;
+    let permissions = input.metadata()?.permissions();
+    let mut output = OpenOptions::new().write(true).create_new(true).open(temp)?;
     io::copy(&mut input, &mut output)?;
+    output.set_permissions(permissions)?;
     output.sync_all()?;
-    drop(output);
-    let permissions = std::fs::metadata(source)?.permissions();
-    std::fs::set_permissions(temp, permissions)?;
     Ok(())
 }
 
@@ -3623,6 +3723,199 @@ mod tests {
         assert!(!source.exists());
         assert_eq!(fs::read(&target).unwrap(), b"movie");
         assert_eq!(names(dir.path()), ["library.mkv"]);
+    }
+
+    fn set_read_only(path: &Path) {
+        let mut permissions = fs::metadata(path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(path, permissions).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn make_writable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(path).unwrap().permissions();
+        permissions.set_mode(permissions.mode() | 0o200);
+        fs::set_permissions(path, permissions).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[expect(
+        clippy::permissions_set_readonly_false,
+        reason = "clears the Windows read-only attribute before removing the test folder"
+    )]
+    fn make_writable(path: &Path) {
+        let mut permissions = fs::metadata(path).unwrap().permissions();
+        permissions.set_readonly(false);
+        fs::set_permissions(path, permissions).unwrap();
+    }
+
+    #[test]
+    fn temporary_file_name_boundaries() {
+        assert!(is_temp_file_name(".movie.mkv.unseenarr.tmp"));
+        assert!(is_temp_file_name(".a.unseenarr.tmp"));
+        assert!(is_temp_file_name(
+            ".unseenarr-0123456789abcdef.unseenarr.tmp"
+        ));
+        assert!(!is_temp_file_name(".unseenarr.tmp"));
+        assert!(!is_temp_file_name("movie.mkv.unseenarr.tmp"));
+        assert!(!is_temp_file_name(".movie.mkv.unseenarr.tmp.bak"));
+        assert!(!is_temp_file_name(".movie.mkv.tmp"));
+        assert!(!is_temp_file_name("..unseenarr.tmp"));
+        assert!(!is_temp_file_name("...unseenarr.tmp"));
+        assert!(!is_temp_file_name(""));
+    }
+
+    #[test]
+    fn temporary_file_keys_fold_case_like_same_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let upper = dir.path().join(".Movie.mkv.unseenarr.tmp");
+        let lower = dir.path().join(".movie.mkv.unseenarr.tmp");
+        assert!(same_name("Movie.mkv", "movie.mkv"));
+        assert_eq!(temp_key(&upper), temp_key(&lower));
+    }
+
+    #[test]
+    fn a_second_writer_is_rejected_and_cleanup_skips_an_active_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("library.mkv");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer_target = target.clone();
+        let handle = std::thread::spawn(move || {
+            write_temp_file(&writer_target, |temp| {
+                fs::write(temp, b"first")?;
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+        });
+        entered_rx.recv().unwrap();
+        let temp = temp_path(&target).unwrap();
+        assert!(temp.exists());
+
+        let second = write_temp_file(&target, |temp| fs::write(temp, b"second")).unwrap_err();
+        assert_eq!(second.kind(), io::ErrorKind::AlreadyExists, "{second}");
+        remove_stale_temp_file(&temp);
+        assert!(
+            temp.exists(),
+            "cleanup must not remove an active temporary file"
+        );
+
+        release_tx.send(()).unwrap();
+        handle.join().unwrap().unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+    }
+
+    #[test]
+    fn a_writer_waits_for_a_cleanup_claim_to_release_the_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("library.mkv");
+        let temp = temp_path(&target).unwrap();
+        let claim = TempClaim::removing(&temp).unwrap();
+        let writer_target = target.clone();
+        let handle = std::thread::spawn(move || {
+            write_temp_file(&writer_target, |temp| fs::write(temp, b"movie"))
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !handle.is_finished(),
+            "a writer must wait while cleanup holds the temporary file"
+        );
+        drop(claim);
+        handle.join().unwrap().unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"movie");
+    }
+
+    #[test]
+    fn a_read_only_source_copies_and_replaces_a_read_only_stale_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("release.mkv");
+        let target = dir.path().join("library.mkv");
+        fs::write(&source, b"movie").unwrap();
+        set_read_only(&source);
+        let temp = temp_path(&target).unwrap();
+        fs::write(&temp, b"partial").unwrap();
+        set_read_only(&temp);
+
+        let placement = place(&source, &target, false).unwrap();
+
+        assert!(!placement.hardlinked);
+        assert!(!temp.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"movie");
+        assert!(fs::metadata(&target).unwrap().permissions().readonly());
+        make_writable(&source);
+        make_writable(&target);
+    }
+
+    #[test]
+    fn a_failed_write_removes_a_read_only_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("library.mkv");
+        let error = write_temp_file(&target, |temp| {
+            fs::write(temp, b"partial")?;
+            set_read_only(temp);
+            Err(io::Error::other("interrupted"))
+        })
+        .unwrap_err();
+
+        assert!(error.to_string().contains("interrupted"), "{error}");
+        assert!(!temp_path(&target).unwrap().exists());
+        assert!(!target.exists());
+        write_temp_file(&target, |temp| fs::write(temp, b"done")).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"done");
+    }
+
+    #[test]
+    fn a_cross_device_move_rolls_back_a_read_only_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("release.mkv");
+        let target = dir.path().join("library.mkv");
+        fs::write(&source, b"movie").unwrap();
+        set_read_only(&source);
+        let result = copy_then_remove(&source, &target, |_| {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "read-only"))
+        });
+        assert!(result.is_err());
+        assert!(source.exists());
+        assert!(!target.exists(), "rollback must remove a read-only target");
+
+        let placement = copy_then_remove(&source, &target, |path| fs::remove_file(path)).unwrap();
+        assert!(placement.cross_device);
+        assert!(!source.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"movie");
+        make_writable(&target);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_temporary_path_fits_the_windows_limit_when_the_target_does() {
+        use std::os::windows::ffi::OsStrExt;
+        let mut dir = PathBuf::from("C:\\library");
+        let mut index = 0;
+        while dir.as_os_str().encode_wide().count() < 225 {
+            dir.push(format!("folder-{index:02}"));
+            index += 1;
+        }
+        let prefix = dir.as_os_str().encode_wide().count();
+        let remaining = PATH_LIMIT - prefix - 1;
+        let target = dir.join(format!("{}.mkv", "a".repeat(remaining - 4)));
+        assert!(path_within_limits(&target), "target must fit");
+        let temp = temp_path(&target).unwrap();
+        assert!(
+            path_within_limits(&temp),
+            "temporary path must fit: {}",
+            temp.display()
+        );
+        let temp_name = temp.file_name().unwrap().to_string_lossy();
+        assert!(is_temp_file_name(&temp_name), "{temp_name}");
+        assert_ne!(
+            temp_name,
+            format!(
+                ".{}.unseenarr.tmp",
+                target.file_name().unwrap().to_string_lossy()
+            )
+        );
     }
 
     #[test]

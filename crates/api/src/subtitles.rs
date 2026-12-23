@@ -2358,9 +2358,35 @@ fn write_subtitle(target: &FsPath, bytes: &[u8]) -> std::io::Result<bool> {
         return Ok(false);
     }
     crate::importer::write_temp_file(target, |temp| {
-        let mut file = std::fs::File::create(temp)?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(temp)?;
         file.write_all(bytes)?;
         file.sync_all()
     })?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn write_subtitle_uses_the_marker_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("Movie.en.srt");
+        let marker_temp = dir.path().join(".Movie.en.srt.unseenarr.tmp");
+        let old_temp = dir.path().join(".Movie.en.srt.tmp");
+        fs::write(&marker_temp, b"partial").unwrap();
+        fs::write(&old_temp, b"other").unwrap();
+
+        let written = write_subtitle(&target, b"subtitle").unwrap();
+
+        assert!(written);
+        assert_eq!(fs::read(&target).unwrap(), b"subtitle");
+        assert!(!marker_temp.exists());
+        assert_eq!(fs::read(&old_temp).unwrap(), b"other");
+    }
 }

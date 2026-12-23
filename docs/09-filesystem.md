@@ -148,10 +148,7 @@ Files changed outside Unseenarr are reconciled by a disk rescan:
 `POST /library/rescan` for one root folder (permission `import:run`), and
 the scheduled `library.disk_scan` task for every root folder. A rescan
 reads each movie folder the same way adoption does (samples and extras
-skipped) and changes only the library records. Temporary files this app
-writes carry the `.unseenarr.tmp` marker; scans ignore them, remove stale
-ones, and leave other `.tmp` files alone. No scan adopts a temporary file
-as a video or a subtitle:
+skipped) and changes only the library records:
 
 - A stored file that is gone from disk is removed, so its movie profile
   counts as missing and is searched again. Subtitles of a removed file go
@@ -166,6 +163,12 @@ as a video or a subtitle:
   `POST /movies/{id}/subtitles/scan`: new sidecars are recorded and
   sidecars gone from disk are forgotten; a subtitle with a provider is
   never changed.
+
+Temporary files this app writes carry the `.unseenarr.tmp` marker; scans
+ignore them, remove stale ones, and leave other `.tmp` files alone. No scan
+adopts a temporary file as a video or a subtitle. Active temporary file
+tracking is process-local, so run one Unseenarr process at a time against a
+library.
 
 A movie folder that cannot be read is skipped and left exactly as stored,
 so a disk that is offline for one run loses no records. An empty but
@@ -471,8 +474,8 @@ renames or deletes library files; it removes stale temporary files.
 6. The monitoring option of the add form applies as for a new show; `missing`
    skips the episodes that have a file.
 
-A library that follows Sonarr's default naming is matched completely and stays
-byte-identical, which is the test of #92.
+A library that follows Sonarr's default naming is matched completely and its
+library files stay byte-identical, which is the test of #92.
 
 ### TV decisions (2026-11-25)
 
