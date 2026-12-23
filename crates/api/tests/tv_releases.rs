@@ -1630,7 +1630,7 @@ const HASH_TWO: &str = "2222222222222222222222222222222222222222";
 
 // REPRO: two different episodes of one show profile cannot download at the same time.
 #[tokio::test]
-async fn repro_two_episodes_of_one_show_profile_download_together() {
+async fn two_episodes_of_one_show_profile_download_together() {
     use better_auth::seaorm::sea_orm::{ColumnTrait, QueryFilter};
     let qbittorrent = MockServer::start().await;
     mount_qbittorrent(&qbittorrent, 2).await;
