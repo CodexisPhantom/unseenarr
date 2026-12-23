@@ -31,22 +31,29 @@ const DEFAULT_COMPAT_REFRESH_INTERVAL_SECONDS: i64 = 5;
 /// Largest accepted compat refresh interval, in seconds.
 const MAX_COMPAT_REFRESH_INTERVAL_SECONDS: i64 = 86_400;
 
-/// The 409 problem for deleting a movie or show that still has active
-/// (non-final) downloads. The detail names each release and its state.
-pub(crate) fn active_downloads_problem(
+/// The 409 detail for deleting a movie or show with downloads outside the
+/// final states. It names each release and its state.
+pub(crate) fn active_downloads_detail(
     media: &str,
     downloads: &[db::entities::downloads::Model],
-) -> Problem {
-    let title = format!("The {media} has active downloads");
+) -> String {
     let listed = downloads
         .iter()
         .map(|download| format!("{} ({})", download.release_title, download.state))
         .collect::<Vec<_>>()
         .join(", ");
+    format!("The {media} has active downloads. Remove or finish them in the queue first: {listed}.")
+}
+
+/// The 409 problem for deleting a movie or show with downloads outside the
+/// final states. The detail names each release and its state.
+pub(crate) fn active_downloads_problem(
+    media: &str,
+    downloads: &[db::entities::downloads::Model],
+) -> Problem {
+    let title = format!("The {media} has active downloads");
     let mut problem = Problem::conflict("active_downloads", &title);
-    problem.detail = Some(format!(
-        "{title}. Remove or finish them in the queue first: {listed}."
-    ));
+    problem.detail = Some(active_downloads_detail(media, downloads));
     problem
 }
 

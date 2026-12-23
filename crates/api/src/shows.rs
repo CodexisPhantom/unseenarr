@@ -983,6 +983,10 @@ pub async fn delete_show(
         show.root_folder_id,
     )
     .await?;
+    let _title_guard = state
+        .grabs
+        .acquire(&crate::grab::show_title_lock_key(id))
+        .await;
     let active = db::downloads::list_active_for_show(&state.db, id)
         .await
         .map_err(failed)?;
@@ -998,7 +1002,24 @@ pub async fn delete_show(
             .await
             .map_err(crate::recycle_bin::discard_failed)?;
     }
-    db::shows::delete(&state.db, id).await.map_err(show_error)?;
+    let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
+    let deleted: Result<(), Problem> = async {
+        let active = db::downloads::list_active_for_show(&txn, id)
+            .await
+            .map_err(failed)?;
+        if !active.is_empty() {
+            return Err(crate::downloads::active_downloads_problem("show", &active));
+        }
+        db::shows::delete(&txn, id).await.map_err(show_error)
+    }
+    .await;
+    match deleted {
+        Ok(()) => txn.commit().await.map_err(failed)?,
+        Err(problem) => {
+            txn.rollback().await.map_err(failed)?;
+            return Err(problem);
+        }
+    }
     let add_import_exclusion = params.add_import_exclusion.unwrap_or(false);
     if add_import_exclusion {
         db::import_exclusions::exclude_show(&state.db, show.tmdb_id, show.tvdb_id, &show.title)

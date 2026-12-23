@@ -781,6 +781,10 @@ pub async fn delete_movie(
         movie.root_folder_id,
     )
     .await?;
+    let _title_guard = state
+        .grabs
+        .acquire(&crate::grab::movie_title_lock_key(id))
+        .await;
     let active = db::downloads::list_active_for_movie(&state.db, id)
         .await
         .map_err(failed)?;
@@ -796,9 +800,24 @@ pub async fn delete_movie(
             .await
             .map_err(crate::recycle_bin::discard_failed)?;
     }
-    db::movies::delete(&state.db, id)
-        .await
-        .map_err(movie_error)?;
+    let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
+    let deleted: Result<(), Problem> = async {
+        let active = db::downloads::list_active_for_movie(&txn, id)
+            .await
+            .map_err(failed)?;
+        if !active.is_empty() {
+            return Err(crate::downloads::active_downloads_problem("movie", &active));
+        }
+        db::movies::delete(&txn, id).await.map_err(movie_error)
+    }
+    .await;
+    match deleted {
+        Ok(()) => txn.commit().await.map_err(failed)?,
+        Err(problem) => {
+            txn.rollback().await.map_err(failed)?;
+            return Err(problem);
+        }
+    }
     let add_import_exclusion = params.add_import_exclusion.unwrap_or(false);
     if add_import_exclusion {
         db::import_exclusions::exclude_movie(&state.db, movie.tmdb_id, &movie.title)
