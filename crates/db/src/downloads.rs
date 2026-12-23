@@ -20,6 +20,34 @@ pub const FINAL_STATES: &[&str] = &["imported", "failed", "removed"];
 pub fn is_final_state(state: &str) -> bool {
     FINAL_STATES.contains(&state)
 }
+
+/// The stored form of a client download id: qBittorrent info hashes are
+/// lower case, SABnzbd ids keep their exact case.
+#[must_use]
+pub fn client_item_key(kind: &str, client_download_id: &str) -> String {
+    if kind == "qbittorrent" {
+        client_download_id.to_ascii_lowercase()
+    } else {
+        client_download_id.to_owned()
+    }
+}
+
+async fn normalize_new_client_item(
+    db: &impl ConnectionTrait,
+    download_client_id: Option<i32>,
+    client_download_id: String,
+) -> Result<String, DbErr> {
+    let Some(client_id) = download_client_id else {
+        return Ok(client_download_id);
+    };
+    let Some(client) = download_clients::Entity::find_by_id(client_id)
+        .one(db)
+        .await?
+    else {
+        return Ok(client_download_id);
+    };
+    Ok(client_item_key(&client.kind, &client_download_id))
+}
 /// Whether a movie profile already has a download outside the final states,
 /// which a new grab would duplicate (docs/06-state-machines.md).
 pub async fn has_active_for_profile(
@@ -130,6 +158,8 @@ pub struct NewDownload {
 
 /// Inserts a new download row and returns it.
 pub async fn create(db: &DatabaseConnection, new: NewDownload) -> Result<downloads::Model, DbErr> {
+    let client_download_id =
+        normalize_new_client_item(db, new.download_client_id, new.client_download_id).await?;
     downloads::ActiveModel {
         movie_id: Set(Some(new.movie_id)),
         show_id: Set(None),
@@ -137,7 +167,7 @@ pub async fn create(db: &DatabaseConnection, new: NewDownload) -> Result<downloa
         show_profile_id: Set(None),
         indexer_id: Set(new.indexer_id),
         download_client_id: Set(new.download_client_id),
-        client_download_id: Set(new.client_download_id),
+        client_download_id: Set(client_download_id),
         release_title: Set(new.release_title),
         quality_id: Set(new.quality_id),
         custom_format_score: Set(new.custom_format_score),
@@ -192,6 +222,8 @@ pub async fn create_for_show(
     db: &DatabaseConnection,
     new: NewShowDownload,
 ) -> Result<downloads::Model, DbErr> {
+    let client_download_id =
+        normalize_new_client_item(db, new.download_client_id, new.client_download_id).await?;
     let txn = db.begin().await?;
     let inserted = downloads::ActiveModel {
         movie_id: Set(None),
@@ -200,7 +232,7 @@ pub async fn create_for_show(
         show_profile_id: Set(new.show_profile_id),
         indexer_id: Set(new.indexer_id),
         download_client_id: Set(new.download_client_id),
-        client_download_id: Set(new.client_download_id),
+        client_download_id: Set(client_download_id),
         release_title: Set(new.release_title),
         quality_id: Set(new.quality_id),
         custom_format_score: Set(new.custom_format_score),
@@ -237,15 +269,38 @@ pub async fn find(db: &DatabaseConnection, id: i32) -> Result<Option<downloads::
 
 /// Every download row of one client that references `client_download_id`,
 /// final rows included, newest first. A client item can have history rows in
-/// final states and at most one active row (docs/04-database.md).
+/// final states and at most one active row (docs/04-database.md). The id is
+/// compared in the client's stored form: lower case for qBittorrent hashes,
+/// exact for SABnzbd ids.
 pub async fn list_for_client_item(
     db: &DatabaseConnection,
     download_client_id: i32,
     client_download_id: &str,
 ) -> Result<Vec<downloads::Model>, DbErr> {
+    let key = match download_clients::Entity::find_by_id(download_client_id)
+        .one(db)
+        .await?
+    {
+        Some(client) => client_item_key(&client.kind, client_download_id),
+        None => client_download_id.to_owned(),
+    };
     downloads::Entity::find()
         .filter(downloads::Column::DownloadClientId.eq(download_client_id))
-        .filter(downloads::Column::ClientDownloadId.eq(client_download_id))
+        .filter(downloads::Column::ClientDownloadId.eq(key))
+        .order_by_desc(downloads::Column::Id)
+        .all(db)
+        .await
+}
+
+/// Every non-final download row of one client, newest first. Used to
+/// re-check ownership of the client's items under the per-client lock.
+pub async fn list_active_for_client(
+    db: &DatabaseConnection,
+    download_client_id: i32,
+) -> Result<Vec<downloads::Model>, DbErr> {
+    downloads::Entity::find()
+        .filter(downloads::Column::DownloadClientId.eq(download_client_id))
+        .filter(downloads::Column::State.is_not_in(FINAL_STATES.iter().copied()))
         .order_by_desc(downloads::Column::Id)
         .all(db)
         .await
@@ -401,6 +456,24 @@ pub async fn list_imported_for_clients(
     if rows.is_empty() {
         return Ok(Vec::new());
     }
+    let client_map: HashMap<i32, download_clients::Model> = download_clients::Entity::find()
+        .filter(download_clients::Column::Id.is_in(client_ids.iter().copied()))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|client| (client.id, client))
+        .collect();
+    let item_key = |row: &downloads::Model| {
+        let key = match row
+            .download_client_id
+            .and_then(|id| client_map.get(&id))
+            .map(|client| client.kind.as_str())
+        {
+            Some(kind) => client_item_key(kind, &row.client_download_id),
+            None => row.client_download_id.clone(),
+        };
+        (row.download_client_id, key)
+    };
     // A later grab of the same hash owns the client item until it reaches a
     // final state, so its history rows must not offer it for removal.
     let in_use: HashSet<(Option<i32>, String)> = downloads::Entity::find()
@@ -408,38 +481,13 @@ pub async fn list_imported_for_clients(
         .filter(downloads::Column::DownloadClientId.is_in(client_ids.iter().copied()))
         .all(db)
         .await?
-        .into_iter()
-        .map(|row| {
-            (
-                row.download_client_id,
-                row.client_download_id.to_ascii_lowercase(),
-            )
-        })
+        .iter()
+        .map(item_key)
         .collect();
     let rows: Vec<downloads::Model> = rows
         .into_iter()
-        .filter(|row| {
-            !in_use.contains(&(
-                row.download_client_id,
-                row.client_download_id.to_ascii_lowercase(),
-            ))
-        })
+        .filter(|row| !in_use.contains(&item_key(row)))
         .collect();
-    let client_ids: Vec<i32> = rows
-        .iter()
-        .filter_map(|row| row.download_client_id)
-        .collect();
-    let client_map: HashMap<i32, download_clients::Model> = if client_ids.is_empty() {
-        HashMap::new()
-    } else {
-        download_clients::Entity::find()
-            .filter(download_clients::Column::Id.is_in(client_ids))
-            .all(db)
-            .await?
-            .into_iter()
-            .map(|client| (client.id, client))
-            .collect()
-    };
     Ok(rows
         .into_iter()
         .map(|download| {
@@ -1877,6 +1925,113 @@ mod tests {
         assert_eq!(
             rows.iter().map(|row| row.id).collect::<Vec<_>>(),
             vec![active.id, imported.id, removed.id, failed.id]
+        );
+    }
+
+    #[tokio::test]
+    async fn qbittorrent_client_items_lowercase_and_sabnzbd_ids_keep_their_case() {
+        let (db, _dir) = temp_db().await;
+        let movie_id = seed_movie(&db).await;
+        let qb_client = download_clients::ActiveModel {
+            name: Set("qBit".into()),
+            kind: Set("qbittorrent".into()),
+            url: Set("http://localhost:8080".into()),
+            category: Set("movies".into()),
+            enabled: Set(true),
+            priority: Set(1),
+            created_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap()
+        .id;
+        let sab_client = download_clients::ActiveModel {
+            name: Set("Sab".into()),
+            kind: Set("sabnzbd".into()),
+            url: Set("http://localhost:8081".into()),
+            category: Set("movies".into()),
+            enabled: Set(true),
+            priority: Set(1),
+            created_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap()
+        .id;
+        let new_download = |client_id: i32, item: &str, state: &str| NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: Some(client_id),
+            client_download_id: item.into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 1_000,
+            state: state.into(),
+        };
+
+        let imported = create(&db, new_download(qb_client, "Hash-Mixed", "imported"))
+            .await
+            .unwrap();
+        assert_eq!(imported.client_download_id, "hash-mixed");
+        let active = create(&db, new_download(qb_client, "HASH-MIXED", "queued"))
+            .await
+            .unwrap();
+        assert_eq!(active.client_download_id, "hash-mixed");
+        assert_eq!(
+            list_for_client_item(&db, qb_client, "HaSh-MiXeD")
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(
+            list_imported_for_clients(&db, &[qb_client])
+                .await
+                .unwrap()
+                .is_empty(),
+            "the active row excludes the imported row after case normalization"
+        );
+
+        let sab_imported = create(
+            &db,
+            new_download(sab_client, "SABnzbd_Nzo_Mixed", "imported"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sab_imported.client_download_id, "SABnzbd_Nzo_Mixed");
+        let sab_active = create(
+            &db,
+            new_download(sab_client, "sabnzbd_nzo_mixed", "downloading"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sab_active.client_download_id, "sabnzbd_nzo_mixed");
+        assert_eq!(
+            list_imported_for_clients(&db, &[sab_client])
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.download.id)
+                .collect::<Vec<_>>(),
+            vec![sab_imported.id],
+            "SABnzbd active ids match only their exact case"
+        );
+        assert_eq!(
+            list_for_client_item(&db, sab_client, "SABnzbd_Nzo_Mixed")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            list_for_client_item(&db, sab_client, "SABnzbd_NZO_MIXED")
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 }

@@ -1271,6 +1271,183 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn m0045_lowercases_qbittorrent_hashes_and_keeps_one_active_duplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        migration::Migrator::up(&db, Some(44)).await.unwrap();
+        let backend = db.get_database_backend();
+        for sql in [
+            "INSERT INTO root_folders (id, path, created_at) VALUES (1, '/media', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO movies (id, tmdb_id, title, sort_title, year, status, root_folder_id, folder_name, monitored, minimum_availability, added_at, updated_at) \
+             VALUES (1, 603, 'The Matrix', 'matrix', 1999, 'released', 1, 'The Matrix (1999)', 1, 'released', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO download_clients (id, name, kind, url, category, enabled, created_at) \
+             VALUES (1, 'qBit', 'qbittorrent', 'http://localhost:8080', 'movies', 1, '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO download_clients (id, name, kind, url, category, enabled, created_at) \
+             VALUES (2, 'Sab', 'sabnzbd', 'http://localhost:8081', 'movies', 1, '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO downloads (id, movie_id, download_client_id, client_download_id, release_title, quality_id, size, state, grabbed_at) \
+             VALUES (1, 1, 1, 'Hash-Imported', 'The.Matrix.1999.1080p.BluRay', 7, 1000, 'imported', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO downloads (id, movie_id, download_client_id, client_download_id, release_title, quality_id, size, state, grabbed_at) \
+             VALUES (2, 1, 1, 'HASH-FAILED', 'The.Matrix.1999.1080p.BluRay', 7, 1000, 'failed', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO downloads (id, movie_id, download_client_id, client_download_id, release_title, quality_id, size, state, grabbed_at) \
+             VALUES (3, 1, 1, 'Hash-Dup', 'The.Matrix.1999.1080p.BluRay', 7, 1000, 'downloading', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO downloads (id, movie_id, download_client_id, client_download_id, release_title, quality_id, size, state, grabbed_at) \
+             VALUES (4, 1, 1, 'hash-dup', 'The.Matrix.1999.1080p.BluRay', 7, 1000, 'queued', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO downloads (id, movie_id, download_client_id, client_download_id, release_title, quality_id, size, state, grabbed_at) \
+             VALUES (5, 1, 2, 'SABnzbd_Nzo_Mixed', 'The.Matrix.1999.1080p.BluRay', 7, 1000, 'downloading', '2026-01-01T00:00:00.000Z')",
+        ] {
+            db.execute_raw(Statement::from_string(backend, sql.to_owned()))
+                .await
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        db.close().await.unwrap();
+
+        let db = connect(dir.path()).await.unwrap();
+        let backend = db.get_database_backend();
+        let rows = db
+            .query_all_raw(Statement::from_string(
+                backend,
+                "SELECT id, client_download_id, state, error FROM downloads ORDER BY id".to_owned(),
+            ))
+            .await
+            .unwrap();
+        let summary: Vec<(i32, String, String, Option<String>)> = rows
+            .into_iter()
+            .map(|row| {
+                (
+                    row.try_get("", "id").unwrap(),
+                    row.try_get("", "client_download_id").unwrap(),
+                    row.try_get("", "state").unwrap(),
+                    row.try_get("", "error").unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(summary.len(), 5, "every download row is kept: {summary:?}");
+        assert_eq!(summary[0].1, "hash-imported");
+        assert_eq!(summary[1].1, "hash-failed");
+        assert_eq!(summary[2].1, "hash-dup");
+        assert_eq!(
+            summary[2].2, "removed",
+            "the older active duplicate is history"
+        );
+        assert!(
+            summary[2]
+                .3
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Duplicate"),
+            "{summary:?}"
+        );
+        assert_eq!(summary[3].1, "hash-dup");
+        assert_eq!(
+            summary[3].2, "queued",
+            "the newest active duplicate stays active"
+        );
+        assert_eq!(
+            summary[4].1, "SABnzbd_Nzo_Mixed",
+            "SABnzbd ids keep their case"
+        );
+        assert_eq!(summary[4].2, "downloading");
+
+        let duplicate_active = db
+            .execute_raw(Statement::from_string(
+                backend,
+                "INSERT INTO downloads (movie_id, download_client_id, client_download_id, release_title, quality_id, size, state, grabbed_at) \
+                 VALUES (1, 1, 'hash-dup', 'The.Matrix.1999.1080p.BluRay', 7, 1000, 'downloading', '2026-01-01T00:00:00.000Z')"
+                    .to_owned(),
+            ))
+            .await;
+        assert!(
+            duplicate_active.is_err(),
+            "one active row owns the normalized hash"
+        );
+        let final_after_import = db
+            .execute_raw(Statement::from_string(
+                backend,
+                "INSERT INTO downloads (movie_id, download_client_id, client_download_id, release_title, quality_id, size, state, grabbed_at) \
+                 VALUES (1, 1, 'hash-imported', 'The.Matrix.1999.1080p.BluRay', 7, 1000, 'queued', '2026-01-01T00:00:00.000Z')"
+                    .to_owned(),
+            ))
+            .await;
+        assert!(
+            final_after_import.is_ok(),
+            "a final row does not block a new grab"
+        );
+        let sab_case_variant = db
+            .execute_raw(Statement::from_string(
+                backend,
+                "INSERT INTO downloads (movie_id, download_client_id, client_download_id, release_title, quality_id, size, state, grabbed_at) \
+                 VALUES (1, 2, 'sabnzbd_nzo_mixed', 'The.Matrix.1999.1080p.BluRay', 7, 1000, 'queued', '2026-01-01T00:00:00.000Z')"
+                    .to_owned(),
+            ))
+            .await;
+        assert!(sab_case_variant.is_ok(), "SABnzbd ids are case sensitive");
+    }
+
+    #[tokio::test]
+    async fn m0045_down_restores_the_original_unique_constraint() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        migration::Migrator::up(&db, None).await.unwrap();
+        let backend = db.get_database_backend();
+        for sql in [
+            "INSERT INTO root_folders (id, path, created_at) VALUES (1, '/media', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO movies (id, tmdb_id, title, sort_title, year, status, root_folder_id, folder_name, monitored, minimum_availability, added_at, updated_at) \
+             VALUES (1, 603, 'The Matrix', 'matrix', 1999, 'released', 1, 'The Matrix (1999)', 1, 'released', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO download_clients (id, name, kind, url, category, enabled, created_at) \
+             VALUES (1, 'Local', 'qbittorrent', 'http://localhost:8080', 'movies', 1, '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO downloads (id, movie_id, download_client_id, client_download_id, release_title, quality_id, size, state, grabbed_at) \
+             VALUES (1, 1, 1, 'hash-dup', 'The.Matrix.1999.1080p.BluRay', 7, 1000, 'imported', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO downloads (id, movie_id, download_client_id, client_download_id, release_title, quality_id, size, state, grabbed_at) \
+             VALUES (2, 1, 1, 'hash-dup', 'The.Matrix.1999.1080p.BluRay', 7, 1000, 'failed', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO downloads (id, movie_id, download_client_id, client_download_id, release_title, quality_id, size, state, grabbed_at) \
+             VALUES (3, 1, 1, 'hash-dup', 'The.Matrix.1999.1080p.BluRay', 7, 1000, 'removed', '2026-01-01T00:00:00.000Z')",
+        ] {
+            db.execute_raw(Statement::from_string(backend, sql.to_owned()))
+                .await
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        let rows = db
+            .query_all_raw(Statement::from_string(
+                backend,
+                "SELECT id, state FROM downloads ORDER BY id".to_owned(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "the old unique constraint keeps one row per pair"
+        );
+        assert_eq!(rows[0].try_get::<i32>("", "id").unwrap(), 3);
+        assert_eq!(rows[0].try_get::<String>("", "state").unwrap(), "removed");
+        let duplicate = db
+            .execute_raw(Statement::from_string(
+                backend,
+                "INSERT INTO downloads (movie_id, download_client_id, client_download_id, release_title, quality_id, size, state, grabbed_at) \
+                 VALUES (1, 1, 'hash-dup', 'The.Matrix.1999.1080p.BluRay', 7, 1000, 'queued', '2026-01-01T00:00:00.000Z')"
+                    .to_owned(),
+            ))
+            .await;
+        assert!(
+            duplicate.is_err(),
+            "the original unique constraint is restored"
+        );
+        let other = db
+            .execute_raw(Statement::from_string(
+                backend,
+                "INSERT INTO downloads (movie_id, download_client_id, client_download_id, release_title, quality_id, size, state, grabbed_at) \
+                 VALUES (1, 1, 'hash-other', 'The.Matrix.1999.1080p.BluRay', 7, 1000, 'queued', '2026-01-01T00:00:00.000Z')"
+                    .to_owned(),
+            ))
+            .await;
+        assert!(
+            other.is_ok(),
+            "another hash still inserts after the rollback"
+        );
+    }
+
+    #[tokio::test]
     async fn m0044_history_media_kind_classifies_existing_rows() {
         let dir = tempfile::tempdir().unwrap();
         let db = open(dir.path()).await.unwrap();

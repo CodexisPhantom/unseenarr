@@ -3156,7 +3156,9 @@ impl MigrationName for M0045DownloadActiveHashUnique {
 /// constraint over every state blocked a new grab of the same hash and made
 /// the failed insert delete a seeding torrent (issue #537,
 /// docs/04-database.md). The rebuilt table keeps one active row per client
-/// item; `imported`, `failed` and `removed` rows may repeat the id.
+/// item; `imported`, `failed` and `removed` rows may repeat the id. Existing
+/// qBittorrent hashes are lower-cased and a duplicate active row left by
+/// case variants becomes `removed` history, so the unique index holds.
 const M0045_UP: &str = r#"
 PRAGMA foreign_keys = OFF;
 BEGIN;
@@ -3191,10 +3193,24 @@ CREATE TABLE downloads_new (
 INSERT INTO downloads_new (id, movie_id, show_id, movie_profile_id, show_profile_id, indexer_id, download_client_id,
     client_download_id, release_title, quality_id, custom_format_score, size, state, error,
     attempts, grabbed_at, completed_at, imported_at, content_path, tracked_progress, last_progress_at, missing_polls)
-SELECT id, movie_id, show_id, movie_profile_id, show_profile_id, indexer_id, download_client_id,
-    client_download_id, release_title, quality_id, custom_format_score, size, state, error,
-    attempts, grabbed_at, completed_at, imported_at, content_path, tracked_progress, last_progress_at, missing_polls
-FROM downloads;
+SELECT d.id, d.movie_id, d.show_id, d.movie_profile_id, d.show_profile_id, d.indexer_id, d.download_client_id,
+    CASE WHEN c.kind = 'qbittorrent' THEN lower(d.client_download_id) ELSE d.client_download_id END,
+    d.release_title, d.quality_id, d.custom_format_score, d.size, d.state, d.error,
+    d.attempts, d.grabbed_at, d.completed_at, d.imported_at, d.content_path, d.tracked_progress, d.last_progress_at, d.missing_polls
+FROM downloads d
+LEFT JOIN download_clients c ON c.id = d.download_client_id;
+UPDATE downloads_new
+SET state = 'removed',
+    error = COALESCE(error, 'Duplicate client item after hash lower-casing')
+WHERE state NOT IN ('imported', 'failed', 'removed')
+  AND download_client_id IN (SELECT id FROM download_clients WHERE kind = 'qbittorrent')
+  AND id <> (
+      SELECT MAX(other.id)
+      FROM downloads_new AS other
+      WHERE other.download_client_id = downloads_new.download_client_id
+        AND other.client_download_id = downloads_new.client_download_id
+        AND other.state NOT IN ('imported', 'failed', 'removed')
+  );
 DROP TABLE downloads;
 ALTER TABLE downloads_new RENAME TO downloads;
 CREATE INDEX IF NOT EXISTS downloads_state_idx ON downloads (state);
