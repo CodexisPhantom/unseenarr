@@ -21,8 +21,9 @@ services:
       # (for example "7979:7979") or put a reverse proxy in front — see
       # docs/13-deployment.md, "Reverse proxy".
       - "127.0.0.1:7979:7979"
-    # The app handles SIGTERM gracefully. 30s lets in-progress imports and
-    # backups finish instead of being cut off by Docker's default 10s SIGKILL.
+    # The app handles SIGTERM gracefully: running scheduler tasks stop and
+    # record their interrupted result, and the drain is bounded at 10s.
+    # 30s keeps Docker's default 10s SIGKILL from cutting that drain short.
     stop_grace_period: 30s
     restart: unless-stopped
 

@@ -42,7 +42,8 @@ services:
     ports:
       - "127.0.0.1:${UNSEENARR_PORT:-7979}:7979"
     # Same grace period as the example stack: past Docker's default 10s
-    # SIGKILL, so in-progress imports and backups can finish.
+    # SIGKILL, so the 10s shutdown drain is not cut short. Running imports
+    # and backups are interrupted by shutdown and recorded as failed.
     stop_grace_period: 30s
     restart: unless-stopped
 
