@@ -1562,6 +1562,89 @@ async fn a_subtitle_is_deleted_from_disk_and_forgotten() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+fn contains_file(dir: &std::path::Path, name: &str) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                contains_file(&path, name)
+            } else {
+                path.file_name().and_then(|entry| entry.to_str()) == Some(name)
+            }
+        })
+    })
+}
+
+#[tokio::test]
+async fn deleting_a_movie_file_discards_its_subtitles_and_leaves_other_files() {
+    let server = MockServer::start().await;
+    let lib = library(
+        &server,
+        &[
+            VIDEO,
+            "The Matrix (1999) Bluray-1080p.en.srt",
+            "The Matrix (1999) Bluray-1080p.pt-BR.srt",
+            "Other.mkv",
+            "Other.en.srt",
+        ],
+    )
+    .await;
+    let id = adopt(&lib).await;
+    let bin = tempfile::tempdir().unwrap();
+    db::settings::set_string(
+        &lib.app.state.db,
+        "recycle_bin.path",
+        &bin.path().to_string_lossy(),
+    )
+    .await
+    .unwrap();
+    let (_, files) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/movies/{id}/files"), None)
+        .await;
+    let fid = files
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["relativePath"] == VIDEO)
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("/api/v1/movies/{id}/files/{fid}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+
+    for name in [
+        VIDEO,
+        "The Matrix (1999) Bluray-1080p.en.srt",
+        "The Matrix (1999) Bluray-1080p.pt-BR.srt",
+    ] {
+        assert!(
+            !lib.movie_dir.join(name).exists(),
+            "{name} should leave the movie folder"
+        );
+        assert!(
+            contains_file(bin.path(), name),
+            "{name} should be in the recycle bin"
+        );
+    }
+    assert!(lib.movie_dir.join("Other.mkv").exists());
+    assert!(lib.movie_dir.join("Other.en.srt").exists());
+    let (status, reply) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/movies/{id}/subtitles"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(listed(&reply), ["en/normal/Other.en.srt"]);
+}
+
 const EPISODE_VIDEO: &str = "Example Show - S01E01 - Episode 1.mkv";
 const EPISODE_BASE: &str = "Example Show - S01E01 - Episode 1";
 

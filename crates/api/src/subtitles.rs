@@ -4,12 +4,15 @@
 //! movie is scanned again; nothing on disk is changed.
 
 use std::collections::HashMap;
+use std::fmt;
+use std::io;
 use std::path::{Path as FsPath, PathBuf};
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
+use db::DatabaseConnection;
 use db::entities::{episode_files, language_profiles, movie_files, movies, shows, subtitles};
 use db::secret::Secret;
 use db::settings::{SecretSetting, get_bool, get_i64, get_secret, get_string};
@@ -35,6 +38,87 @@ use crate::movies::{movie_dir, movie_file_path, root_path};
 fn failed(error: impl std::fmt::Display) -> Problem {
     tracing::error!(%error, "subtitles");
     Problem::internal()
+}
+
+/// Where a subtitle discard takes its recycle bin from.
+pub(crate) enum DiscardTarget<'a> {
+    /// An API request checks the configured bin against the root folders.
+    State(&'a AppState),
+    /// The importer uses the bin it loaded with its plan.
+    Bin(Option<&'a FsPath>),
+}
+
+#[derive(Debug)]
+pub(crate) enum DiscardSubtitlesError {
+    Lookup(String),
+    UnsafePath(String),
+    Discard(io::Error),
+}
+
+impl fmt::Display for DiscardSubtitlesError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Lookup(error) => write!(f, "could not read the subtitles: {error}"),
+            Self::UnsafePath(path) => write!(f, "unsafe subtitle path {path}"),
+            Self::Discard(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for DiscardSubtitlesError {}
+
+/// Discards the files of the subtitle rows of a video file. The rows are read
+/// before the video row is deleted, because that cascade removes them. Paths
+/// in `keep` belong to the replacement file and stay. A subtitle whose file
+/// is already gone loses only its row.
+pub(crate) async fn discard_subtitles(
+    db: &DatabaseConnection,
+    dir: &FsPath,
+    target: db::subtitles::Target,
+    keep: &[PathBuf],
+    discard: DiscardTarget<'_>,
+) -> Result<(), DiscardSubtitlesError> {
+    let rows = db::subtitles::of_file(db, target)
+        .await
+        .map_err(|error| DiscardSubtitlesError::Lookup(error.to_string()))?;
+    for row in rows {
+        let Some(path) = movie_file_path(dir, &row.relative_path) else {
+            return Err(DiscardSubtitlesError::UnsafePath(row.relative_path));
+        };
+        if keep.iter().any(|kept| kept == &path) {
+            continue;
+        }
+        match discard {
+            DiscardTarget::State(state) => {
+                match tokio::fs::symlink_metadata(&path).await {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(DiscardSubtitlesError::Discard(error)),
+                    Ok(_) => {}
+                }
+                crate::recycle_bin::discard(state, path, &row.relative_path)
+                    .await
+                    .map_err(DiscardSubtitlesError::Discard)?;
+            }
+            DiscardTarget::Bin(bin) => {
+                let bin = bin.map(FsPath::to_path_buf);
+                let relative = row.relative_path.clone();
+                tokio::task::spawn_blocking(move || -> io::Result<()> {
+                    match std::fs::symlink_metadata(&path) {
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                        Err(error) => return Err(error),
+                        Ok(_) => {}
+                    }
+                    crate::recycle_bin::discard_with(bin.as_deref(), &path, &relative)
+                })
+                .await
+                .map_err(|error| {
+                    DiscardSubtitlesError::Discard(io::Error::other(error.to_string()))
+                })?
+                .map_err(DiscardSubtitlesError::Discard)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What a subtitle is for.

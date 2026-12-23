@@ -2488,6 +2488,21 @@ async fn replace_covered_episodes(
                         crate::recycle_bin::discard_with(bin.as_deref(), &old_path, &rel)
                     })
                     .await;
+                    let keep = [show_dir.join(&file.relative_path)];
+                    crate::subtitles::discard_subtitles(
+                        context.db,
+                        show_dir,
+                        db::subtitles::Target::EpisodeFile(old.id),
+                        &keep,
+                        crate::subtitles::DiscardTarget::Bin(context.recycle_bin.as_deref()),
+                    )
+                    .await
+                    .map_err(|error| match error {
+                        crate::subtitles::DiscardSubtitlesError::Discard(error) => {
+                            ImportError::Io(error)
+                        }
+                        error => failed(error),
+                    })?;
                 } else {
                     tracing::warn!(file = old.id, path = %old.relative_path, "kept a replaced file outside the show folder");
                 }
@@ -2688,61 +2703,19 @@ async fn remove_replaced(
     keep: &[PathBuf],
     bin: Option<&Path>,
 ) {
-    let Some(path) = crate::movies::movie_dir(root, folder_name)
-        .and_then(|dir| crate::movies::movie_file_path(&dir, &old.relative_path))
-    else {
+    let Some(dir) = crate::movies::movie_dir(root, folder_name) else {
+        tracing::warn!(file = old.id, path = %old.relative_path, "kept a replaced file outside the movie folder");
+        return;
+    };
+    let Some(path) = crate::movies::movie_file_path(&dir, &old.relative_path) else {
         tracing::warn!(file = old.id, path = %old.relative_path, "kept a replaced file outside the movie folder");
         return;
     };
     let removal = path.clone();
-    let mut owned: Vec<String> = Vec::new();
-    {
-        let movie_id = old.movie_id;
-        match db::history::imported(db, movie_id).await {
-            Ok(entries) => {
-                for entry in entries {
-                    let Ok(data) = serde_json::from_str::<serde_json::Value>(&entry.data) else {
-                        continue;
-                    };
-                    if data["relativePath"].as_str() != Some(old.relative_path.as_str()) {
-                        continue;
-                    }
-                    owned.extend(
-                        data["sidecars"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|name| name.as_str().map(str::to_owned)),
-                    );
-                }
-            }
-            Err(error) => {
-                tracing::warn!(movie = movie_id, %error, "could not read the import history");
-            }
-        }
-    }
-    let keep = keep.to_vec();
-    let bin = bin.map(Path::to_path_buf);
+    let bin_for_removal = bin.map(Path::to_path_buf);
     let relative = old.relative_path.clone();
-    let removed = tokio::task::spawn_blocking(move || -> Result<(), ImportError> {
-        crate::recycle_bin::discard_with(bin.as_deref(), &removal, &relative)
-            .map_err(ImportError::Io)?;
-        let Some(dir) = removal.parent() else {
-            return Ok(());
-        };
-        for name in owned {
-            let sidecar = dir.join(&name);
-            if keep.contains(&sidecar) || !sidecar.exists() {
-                continue;
-            }
-            let sidecar_relative = Path::new(&relative)
-                .with_file_name(&name)
-                .to_string_lossy()
-                .into_owned();
-            crate::recycle_bin::discard_with(bin.as_deref(), &sidecar, &sidecar_relative)
-                .map_err(ImportError::Io)?;
-        }
-        Ok(())
+    let removed = tokio::task::spawn_blocking(move || {
+        crate::recycle_bin::discard_with(bin_for_removal.as_deref(), &removal, &relative)
     })
     .await;
     match removed {
@@ -2755,6 +2728,18 @@ async fn remove_replaced(
             tracing::warn!(path = %path.display(), %error, "could not remove the replaced file");
             return;
         }
+    }
+    if let Err(error) = crate::subtitles::discard_subtitles(
+        db,
+        &dir,
+        db::subtitles::Target::MovieFile(old.id),
+        keep,
+        crate::subtitles::DiscardTarget::Bin(bin),
+    )
+    .await
+    {
+        tracing::warn!(path = %path.display(), %error, "could not remove the replaced file's subtitles");
+        return;
     }
     if let Err(error) = db::movies::delete_file(db, old.id).await {
         tracing::warn!(file = old.id, %error, "could not forget the replaced file");
@@ -4622,5 +4607,100 @@ mod tests {
         for bad in ["..", "../other", "/etc", ""] {
             assert!(library_dir("/m", bad).is_err(), "{bad}");
         }
+    }
+
+    fn contains_file(dir: &Path, name: &str) -> bool {
+        fs::read_dir(dir).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                let path = entry.path();
+                if path.is_dir() {
+                    contains_file(&path, name)
+                } else {
+                    path.file_name().and_then(|entry| entry.to_str()) == Some(name)
+                }
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_discards_provider_subtitles_and_leaves_other_files() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let first = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
+        let old_source = downloads.path().join("The.Matrix.1999.1080p.BluRay.mkv");
+        fs::write(&old_source, b"hd").unwrap();
+        let one = add_download(&db, movie_id, profiles[0], 7, &old_source).await;
+        let mut context = context(&db).await;
+        context.recycle_bin = Some(bin.path().to_path_buf());
+        import_with(&context, one).await.unwrap();
+        let dir = library.path().join("The Matrix (1999)");
+        let old_file = db::movies::files_of(&db, movie_id).await.unwrap()[0].clone();
+        let old_provider = "The Matrix (1999) Bluray-1080p.es.srt";
+        fs::write(dir.join(old_provider), b"provider").unwrap();
+        db::subtitles::insert_provider(
+            &db,
+            db::subtitles::Downloaded {
+                target: db::subtitles::Target::MovieFile(old_file.id),
+                language: "es".into(),
+                kind: unseenarr_core::subtitle::Kind::Normal,
+                relative_path: old_provider.into(),
+                provider: "opensubtitles".into(),
+                provider_id: "1".into(),
+                score: 70,
+            },
+        )
+        .await
+        .unwrap();
+
+        fs::write(dir.join("Other.mkv"), b"other").unwrap();
+        fs::write(dir.join("Other.en.srt"), b"other subtitle").unwrap();
+        let other_id = db::movies::adopt_files(
+            &db,
+            movie_id,
+            &[db::movies::NewFile {
+                relative_path: "Other.mkv".into(),
+                size: 5,
+                quality_id: 4,
+                languages: Vec::new(),
+            }],
+        )
+        .await
+        .unwrap()[0];
+        db::subtitles::insert_provider(
+            &db,
+            db::subtitles::Downloaded {
+                target: db::subtitles::Target::MovieFile(other_id),
+                language: "en".into(),
+                kind: unseenarr_core::subtitle::Kind::Normal,
+                relative_path: "Other.en.srt".into(),
+                provider: "opensubtitles".into(),
+                provider_id: "2".into(),
+                score: 70,
+            },
+        )
+        .await
+        .unwrap();
+
+        let new_source = downloads.path().join("The.Matrix.1999.2160p.BluRay.mkv");
+        fs::write(&new_source, b"uhd").unwrap();
+        let two = add_download(&db, movie_id, profiles[0], 19, &new_source).await;
+        import_with(&context, two).await.unwrap();
+
+        for name in ["The Matrix (1999) Bluray-1080p.mkv", old_provider] {
+            assert!(!dir.join(name).exists(), "{name} should leave the folder");
+            assert!(
+                contains_file(bin.path(), name),
+                "{name} should be in the recycle bin"
+            );
+        }
+        assert!(dir.join("The Matrix (1999) Bluray-2160p.mkv").exists());
+        assert!(dir.join("Other.mkv").exists());
+        assert!(dir.join("Other.en.srt").exists());
+        let rows = db::subtitles::of_movie(&db, movie_id).await.unwrap();
+        let paths: Vec<&str> = rows.iter().map(|row| row.relative_path.as_str()).collect();
+        assert_eq!(paths, ["Other.en.srt"]);
     }
 }

@@ -4028,3 +4028,171 @@ async fn a_failed_download_is_not_replaced_while_its_own_profile_has_an_active_d
     );
     qbittorrent.verify().await;
 }
+
+fn contains_file(dir: &std::path::Path, name: &str) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                contains_file(&path, name)
+            } else {
+                path.file_name().and_then(|entry| entry.to_str()) == Some(name)
+            }
+        })
+    })
+}
+
+#[tokio::test]
+async fn an_episode_upgrade_discards_old_subtitles_and_leaves_other_episodes() {
+    let (state, _dir) = direct_state().await;
+    enable_episode_renaming(&state).await;
+    let library = tempfile::tempdir().unwrap();
+    let downloads_dir = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    db::settings::set_string(&state.db, "recycle_bin.path", &bin.path().to_string_lossy())
+        .await
+        .unwrap();
+    let (show_id, episode_ids) = seed_show(&state, &library.path().to_string_lossy()).await;
+    let profile_id = attach_import_show_profile(&state, show_id).await;
+    let show_dir = library.path().join("Example Show");
+    let season_dir = show_dir.join("Season 1");
+    std::fs::create_dir_all(&season_dir).unwrap();
+
+    let old_relative = "Season 1/Example Show - S01E01 - Episode 1 WEBDL-720p.mkv";
+    std::fs::write(show_dir.join(old_relative), b"old episode").unwrap();
+    let old = db::shows::create_episode_file(
+        &state.db,
+        &db::shows::NewEpisodeFile {
+            show_id,
+            show_profile_id: Some(profile_id),
+            relative_path: old_relative.into(),
+            size: 11,
+            quality_id: 3,
+            release_group: None,
+            scene_name: None,
+            episode_ids: vec![episode_ids[0]],
+        },
+    )
+    .await
+    .unwrap();
+    let old_external = "Season 1/Example Show - S01E01 - Episode 1 WEBDL-720p.en.srt";
+    let old_provider = "Season 1/Example Show - S01E01 - Episode 1 WEBDL-720p.fr.srt";
+    std::fs::write(show_dir.join(old_external), b"old external").unwrap();
+    std::fs::write(show_dir.join(old_provider), b"old provider").unwrap();
+    db::subtitles::record_external(
+        &state.db,
+        db::subtitles::Target::EpisodeFile(old.id),
+        &[db::subtitles::Found {
+            language: "en".into(),
+            kind: unseenarr_core::subtitle::Kind::Normal,
+            relative_path: old_external.into(),
+        }],
+    )
+    .await
+    .unwrap();
+    db::subtitles::insert_provider(
+        &state.db,
+        db::subtitles::Downloaded {
+            target: db::subtitles::Target::EpisodeFile(old.id),
+            language: "fr".into(),
+            kind: unseenarr_core::subtitle::Kind::Normal,
+            relative_path: old_provider.into(),
+            provider: "opensubtitles".into(),
+            provider_id: "1".into(),
+            score: 70,
+        },
+    )
+    .await
+    .unwrap();
+
+    let other_relative = "Season 1/Example Show - S01E02 - Episode 2 WEBDL-1080p.mkv";
+    std::fs::write(show_dir.join(other_relative), b"other episode").unwrap();
+    let other = db::shows::create_episode_file(
+        &state.db,
+        &db::shows::NewEpisodeFile {
+            show_id,
+            show_profile_id: Some(profile_id),
+            relative_path: other_relative.into(),
+            size: 13,
+            quality_id: 3,
+            release_group: None,
+            scene_name: None,
+            episode_ids: vec![episode_ids[1]],
+        },
+    )
+    .await
+    .unwrap();
+    let other_sub = "Season 1/Example Show - S01E02 - Episode 2 WEBDL-1080p.en.srt";
+    std::fs::write(show_dir.join(other_sub), b"other subtitle").unwrap();
+    db::subtitles::record_external(
+        &state.db,
+        db::subtitles::Target::EpisodeFile(other.id),
+        &[db::subtitles::Found {
+            language: "en".into(),
+            kind: unseenarr_core::subtitle::Kind::Normal,
+            relative_path: other_sub.into(),
+        }],
+    )
+    .await
+    .unwrap();
+
+    let title = "Example.Show.S01E01.1080p.WEBDL.x264-GRP";
+    let source = downloads_dir.path().join(format!("{title}.mkv"));
+    std::fs::write(&source, b"new episode").unwrap();
+    std::fs::write(
+        downloads_dir.path().join(format!("{title}.en.srt")),
+        b"new subtitle",
+    )
+    .unwrap();
+    let download = db::downloads::create_for_show(
+        &state.db,
+        db::downloads::NewShowDownload {
+            show_profile_id: Some(profile_id),
+            show_id,
+            episode_ids: vec![episode_ids[0]],
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "hash-episode-upgrade-subtitles".into(),
+            release_title: title.into(),
+            quality_id: 3,
+            custom_format_score: 0,
+            size: 11,
+            state: "completed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::downloads::set_content_path(&state.db, download.id, &source.to_string_lossy())
+        .await
+        .unwrap();
+
+    let summary = api::importer::run_pending(&state).await;
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 1,
+            failed: 0
+        }
+    );
+    let new_relative = "Season 1/Example Show - S01E01 - Episode 1 WEBDL-1080p.mkv";
+    let new_sub = "Season 1/Example Show - S01E01 - Episode 1 WEBDL-1080p.en.srt";
+    for name in [old_relative, old_external, old_provider] {
+        assert!(
+            !show_dir.join(name).exists(),
+            "{name} should leave the show folder"
+        );
+        let base = name.rsplit('/').next().unwrap();
+        assert!(
+            contains_file(bin.path(), base),
+            "{base} should be in the recycle bin"
+        );
+    }
+    assert!(show_dir.join(new_relative).exists());
+    assert!(show_dir.join(new_sub).exists());
+    assert!(show_dir.join(other_relative).exists());
+    assert!(show_dir.join(other_sub).exists());
+    let rows = db::subtitles::of_show(&state.db, show_id).await.unwrap();
+    let mut paths: Vec<&str> = rows.iter().map(|row| row.relative_path.as_str()).collect();
+    paths.sort();
+    assert_eq!(paths, [new_sub, other_sub]);
+}
