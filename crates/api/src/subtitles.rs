@@ -4,6 +4,7 @@
 //! movie is scanned again; nothing on disk is changed.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path as FsPath, PathBuf};
 
 use axum::Json;
@@ -1727,6 +1728,9 @@ fn sidecars_of(dir: &std::path::Path, relative_video: &str) -> std::io::Result<V
         if !entry.file_type()?.is_file() {
             continue;
         }
+        if crate::importer::is_temp_file_name(&name) {
+            continue;
+        }
         if let Some(sidecar) = subtitle::parse_sidecar(video_name, &name) {
             found.push(Found {
                 language: sidecar.language,
@@ -2353,15 +2357,10 @@ fn write_subtitle(target: &FsPath, bytes: &[u8]) -> std::io::Result<bool> {
     if target.exists() {
         return Ok(false);
     }
-    let dir = target
-        .parent()
-        .ok_or_else(|| std::io::Error::other("a subtitle without a folder"))?;
-    let name = target
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| std::io::Error::other("a subtitle without a name"))?;
-    let temp = dir.join(format!(".{name}.tmp"));
-    std::fs::write(&temp, bytes)?;
-    std::fs::rename(&temp, target)?;
+    crate::importer::write_temp_file(target, |temp| {
+        let mut file = std::fs::File::create(temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })?;
     Ok(true)
 }

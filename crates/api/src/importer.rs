@@ -5,9 +5,12 @@
 //! leaves `Importing`, so a retry after any step finds the recorded file and
 //! does not place a second one.
 
+use std::collections::HashSet;
 use std::fmt;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 use better_auth::seaorm::sea_orm::DatabaseConnection;
 use db::entities::downloads;
@@ -1422,6 +1425,7 @@ pub(crate) async fn import_with(
     let placed = tokio::task::spawn_blocking(move || {
         let mut target = target_for_placement;
         let mut placement = None;
+        cleanup_stale_temp_files(&movie_dir_for_placement);
         if let Some(found) = existing_target(&movie_dir_for_placement, &name_for_placement)? {
             if !same_placement(&source_for_placement, &found) {
                 return Err(ImportError::Invalid(format!(
@@ -1640,6 +1644,9 @@ fn walk_all_videos(dir: &Path, found: &mut Vec<PathBuf>) -> Result<(), ImportErr
         let entry = entry.map_err(ImportError::Io)?;
         let file_type = entry.file_type().map_err(ImportError::Io)?;
         let name = entry.file_name().to_string_lossy().to_string();
+        if is_temp_file_name(&name) {
+            continue;
+        }
         if file_type.is_dir() {
             if !is_extras_folder(&name) {
                 walk_all_videos(&entry.path(), found)?;
@@ -2023,6 +2030,7 @@ pub(crate) async fn import_tv_with(
         let skip_free_space = context.skip_free_space;
         let placement = tokio::task::spawn_blocking(move || {
             let target = target_for_placement.clone();
+            cleanup_stale_temp_files(&season_dir_for_placement);
             check_path(&target)?;
             let size = std::fs::metadata(&source_for_placement)
                 .map_err(|error| {
@@ -2582,6 +2590,9 @@ fn sidecars(
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
+        if is_temp_file_name(&name) {
+            continue;
+        }
         let Some(prefix) = name.get(..stem.len()) else {
             continue;
         };
@@ -2892,6 +2903,9 @@ fn walk_videos(dir: &Path, best: &mut Option<(u64, PathBuf)>) -> Result<(), Impo
         let entry = entry.map_err(ImportError::Io)?;
         let file_type = entry.file_type().map_err(ImportError::Io)?;
         let name = entry.file_name().to_string_lossy().to_string();
+        if is_temp_file_name(&name) {
+            continue;
+        }
         if file_type.is_dir() {
             if !is_extras_folder(&name) {
                 walk_videos(&entry.path(), best)?;
@@ -3128,7 +3142,12 @@ fn existing_target(dir: &Path, name: &str) -> Result<Option<PathBuf>, ImportErro
     };
     for entry in entries {
         let entry = entry.map_err(ImportError::Io)?;
-        if same_name(&entry.file_name().to_string_lossy(), name) {
+        let entry_name = entry.file_name();
+        let entry_name = entry_name.to_string_lossy();
+        if is_temp_file_name(&entry_name) {
+            continue;
+        }
+        if same_name(&entry_name, name) {
             return Ok(Some(entry.path()));
         }
     }
@@ -3137,6 +3156,137 @@ fn existing_target(dir: &Path, name: &str) -> Result<Option<PathBuf>, ImportErro
 
 fn is_cross_device(error: &io::Error) -> bool {
     error.raw_os_error() == Some(CROSS_DEVICE_ERROR)
+}
+
+/// The name a copy writes before renaming it to `target`: a hidden file in
+/// the target folder, so a partial copy never sits under the library name.
+pub(crate) fn temp_path(target: &Path) -> io::Result<PathBuf> {
+    let name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "cannot write {} through a temporary file: the name is not UTF-8",
+                    target.display()
+                ),
+            )
+        })?;
+    Ok(target.with_file_name(format!(".{name}.tmp")))
+}
+
+/// Whether `name` is a temporary file a copy writes before its rename.
+pub(crate) fn is_temp_file_name(name: &str) -> bool {
+    name.strip_prefix('.')
+        .is_some_and(|rest| rest.len() > 4 && rest.ends_with(".tmp"))
+}
+
+static ACTIVE_TEMP_FILES: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn active_temp_files() -> std::sync::MutexGuard<'static, HashSet<PathBuf>> {
+    ACTIVE_TEMP_FILES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn temp_key(path: &Path) -> PathBuf {
+    match (
+        path.parent().and_then(|parent| parent.canonicalize().ok()),
+        path.file_name(),
+    ) {
+        (Some(parent), Some(name)) => parent.join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Marks a temporary file as being written, so a scan does not remove it.
+struct ActiveTemp {
+    key: PathBuf,
+}
+
+impl ActiveTemp {
+    fn new(path: &Path) -> Self {
+        let key = temp_key(path);
+        active_temp_files().insert(key.clone());
+        Self { key }
+    }
+}
+
+impl Drop for ActiveTemp {
+    fn drop(&mut self) {
+        active_temp_files().remove(&self.key);
+    }
+}
+
+fn temp_is_active(path: &Path) -> bool {
+    active_temp_files().contains(&temp_key(path))
+}
+
+/// Writes `target` through a temporary file in its folder, syncs it in
+/// `write`, and renames it into place. A failure removes the temporary file.
+pub(crate) fn write_temp_file(
+    target: &Path,
+    write: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let temp = temp_path(target)?;
+    if temp_is_active(&temp) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} is already being written", temp.display()),
+        ));
+    }
+    let _active = ActiveTemp::new(&temp);
+    match std::fs::remove_file(&temp) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    if let Err(error) = write(&temp).and_then(|()| std::fs::rename(&temp, target)) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Removes a temporary file a crashed copy left behind, unless a write in
+/// this process is using it now.
+pub(crate) fn remove_stale_temp_file(path: &Path) {
+    if temp_is_active(path) {
+        return;
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "could not remove a stale temporary file");
+        }
+    }
+}
+
+/// Removes the stale temporary files directly inside `dir`.
+pub(crate) fn cleanup_stale_temp_files(dir: &Path) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+        Err(error) => {
+            tracing::warn!(path = %dir.display(), %error, "could not read a folder for stale temporary files");
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !is_temp_file_name(name) {
+            continue;
+        }
+        if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            remove_stale_temp_file(&entry.path());
+        }
+    }
 }
 
 /// Places `source` at `target`: a hardlink, or a copy when the filesystem
@@ -3278,7 +3428,16 @@ fn copy_then_remove(
     target: &Path,
     remove_source: impl FnOnce(&Path) -> io::Result<()>,
 ) -> Result<Placement, ImportError> {
-    let placement = copy_into(source, target)?;
+    copy_then_remove_with(source, target, remove_source, copy_file)
+}
+
+fn copy_then_remove_with(
+    source: &Path,
+    target: &Path,
+    remove_source: impl FnOnce(&Path) -> io::Result<()>,
+    copy: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> Result<Placement, ImportError> {
+    let placement = copy_into_with(source, target, copy)?;
     if let Err(error) = remove_source(source) {
         let _ = std::fs::remove_file(target);
         return Err(ImportError::Failed(format!(
@@ -3290,10 +3449,32 @@ fn copy_then_remove(
 }
 
 fn copy_into(source: &Path, target: &Path) -> Result<Placement, ImportError> {
-    if let Err(error) = std::fs::copy(source, target) {
-        let _ = std::fs::remove_file(target);
-        return Err(ImportError::Io(error));
-    }
+    copy_into_with(source, target, copy_file)
+}
+
+/// Copies `source` into the temporary file beside `target`, flushes it to
+/// disk, and renames it into place.
+fn copy_file(source: &Path, temp: &Path) -> io::Result<()> {
+    let mut input = File::open(source)?;
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(temp)?;
+    io::copy(&mut input, &mut output)?;
+    output.sync_all()?;
+    drop(output);
+    let permissions = std::fs::metadata(source)?.permissions();
+    std::fs::set_permissions(temp, permissions)?;
+    Ok(())
+}
+
+fn copy_into_with(
+    source: &Path,
+    target: &Path,
+    copy: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> Result<Placement, ImportError> {
+    write_temp_file(target, |temp| copy(source, temp)).map_err(ImportError::Io)?;
     Ok(Placement {
         hardlinked: false,
         cross_device: true,
@@ -3357,6 +3538,91 @@ mod tests {
         assert!(placement.cross_device);
         assert!(!source.exists());
         assert_eq!(fs::read(&target).unwrap(), b"movie");
+    }
+
+    #[test]
+    fn a_copy_removes_a_stale_temporary_file_and_leaves_only_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("release.mkv");
+        let target = dir.path().join("library.mkv");
+        fs::write(&source, b"movie").unwrap();
+        fs::write(dir.path().join(".library.mkv.tmp"), b"partial").unwrap();
+
+        let placement = place(&source, &target, false).unwrap();
+
+        assert!(!placement.hardlinked);
+        assert_eq!(fs::read(&target).unwrap(), b"movie");
+        assert_eq!(names(dir.path()), ["library.mkv", "release.mkv"]);
+    }
+
+    #[test]
+    fn a_cross_device_move_removes_a_stale_temporary_file_and_leaves_only_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("release.mkv");
+        let target = dir.path().join("library.mkv");
+        fs::write(&source, b"movie").unwrap();
+        fs::write(dir.path().join(".library.mkv.tmp"), b"partial").unwrap();
+
+        let placement = copy_then_remove(&source, &target, |path| fs::remove_file(path)).unwrap();
+
+        assert!(placement.cross_device);
+        assert!(!source.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"movie");
+        assert_eq!(names(dir.path()), ["library.mkv"]);
+    }
+
+    #[test]
+    fn an_interrupted_copy_leaves_no_partial_target_or_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("release.mkv");
+        let target = dir.path().join("library.mkv");
+        fs::write(&source, b"movie").unwrap();
+
+        let error = copy_into_with(&source, &target, |_, temp| {
+            fs::write(temp, b"part")?;
+            assert!(!target.exists(), "the copy must not touch the final name");
+            Err(io::Error::other("interrupted"))
+        })
+        .unwrap_err();
+
+        assert!(error.to_string().contains("interrupted"), "{error}");
+        assert!(!target.exists());
+        assert_eq!(names(dir.path()), ["release.mkv"]);
+        assert_eq!(fs::read(&source).unwrap(), b"movie");
+
+        copy_into(&source, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"movie");
+        assert_eq!(names(dir.path()), ["library.mkv", "release.mkv"]);
+    }
+
+    #[test]
+    fn an_interrupted_cross_device_move_keeps_the_source_and_leaves_no_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("release.mkv");
+        let target = dir.path().join("library.mkv");
+        fs::write(&source, b"movie").unwrap();
+
+        let error = copy_then_remove_with(
+            &source,
+            &target,
+            |path| fs::remove_file(path),
+            |_, temp| {
+                fs::write(temp, b"part")?;
+                assert!(!target.exists(), "the move must not touch the final name");
+                Err(io::Error::other("interrupted"))
+            },
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("interrupted"), "{error}");
+        assert!(!target.exists());
+        assert_eq!(names(dir.path()), ["release.mkv"]);
+        assert_eq!(fs::read(&source).unwrap(), b"movie");
+
+        copy_then_remove(&source, &target, |path| fs::remove_file(path)).unwrap();
+        assert!(!source.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"movie");
+        assert_eq!(names(dir.path()), ["library.mkv"]);
     }
 
     #[test]
@@ -4363,6 +4629,49 @@ mod tests {
             .unwrap()
             .count();
         assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn a_copy_import_removes_a_stale_temporary_file_and_succeeds() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let profile = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[profile]).await;
+        let source = downloads.path().join("The.Matrix.1999.1080p.BluRay.mkv");
+        fs::write(&source, b"movie").unwrap();
+        let download_id = add_download(&db, movie_id, profiles[0], 7, &source).await;
+        let mut context = context(&db).await;
+        context.use_hardlinks = false;
+        let movie = db::movies::find(&db, movie_id).await.unwrap().unwrap();
+        let stored = db::downloads::find(&db, download_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let target = library.path().join("The Matrix (1999)").join(target_name(
+            &context.naming,
+            &movie.model,
+            &stored,
+            &source,
+        ));
+        let dir = target.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&dir).unwrap();
+        let stale = dir.join(format!(
+            ".{}.tmp",
+            target.file_name().unwrap().to_string_lossy()
+        ));
+        fs::write(&stale, b"partial").unwrap();
+
+        let placed = import_with(&context, download_id).await.unwrap();
+
+        assert!(!stale.exists());
+        assert_eq!(placed.target.as_deref(), Some(target.as_path()));
+        assert_eq!(fs::read(&target).unwrap(), b"movie");
+        assert_eq!(
+            names(&dir),
+            [target.file_name().unwrap().to_string_lossy().into_owned()]
+        );
+        assert_eq!(db::movies::files_of(&db, movie_id).await.unwrap().len(), 1);
     }
 
     #[tokio::test]
