@@ -7,7 +7,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, Set};
 use db::entities::{
-    custom_formats, downloads, episode_files, episodes, quality_profile_custom_formats,
+    custom_formats, downloads, episode_files, episodes, history, quality_profile_custom_formats,
     quality_profiles, root_folders, seasons, show_aliases, shows,
 };
 use serde_json::{Value, json};
@@ -165,6 +165,17 @@ async fn attach_second_import_show_profile(state: &AppState, show_id: i32) -> i3
 
 /// A monitored show with season 1 holding three aired episodes.
 async fn seed_show(state: &AppState, root_path: &str) -> (i32, Vec<i32>) {
+    seed_show_titled(state, root_path, "Example Show", &[1, 2, 3]).await
+}
+
+/// A monitored show with season 1 holding `numbers`, with `title` as its
+/// title and folder name.
+async fn seed_show_titled(
+    state: &AppState,
+    root_path: &str,
+    title: &str,
+    numbers: &[i32],
+) -> (i32, Vec<i32>) {
     let folder = root_folders::ActiveModel {
         path: Set(root_path.to_owned()),
         created_at: Set(db::now()),
@@ -178,9 +189,9 @@ async fn seed_show(state: &AppState, root_path: &str) -> (i32, Vec<i32>) {
         tmdb_id: Set(Some(1399)),
         imdb_id: Set(Some("tt0944947".into())),
         metadata_provider: Set("tvdb".into()),
-        title: Set("Example Show".into()),
+        title: Set(title.into()),
         original_title: Set(None),
-        sort_title: Set("example show".into()),
+        sort_title: Set(title.to_lowercase()),
         year: Set(2026),
         overview: Set(None),
         runtime: Set(Some(60)),
@@ -190,7 +201,7 @@ async fn seed_show(state: &AppState, root_path: &str) -> (i32, Vec<i32>) {
         poster_path: Set(None),
         season_folder: Set(true),
         root_folder_id: Set(folder.id),
-        folder_name: Set("Example Show".into()),
+        folder_name: Set(title.into()),
         monitored: Set(true),
         monitor_new_items: Set("all".into()),
         refreshed_at: Set(None),
@@ -210,7 +221,7 @@ async fn seed_show(state: &AppState, root_path: &str) -> (i32, Vec<i32>) {
     .await
     .unwrap();
     let mut episode_ids = Vec::new();
-    for number in 1..=3 {
+    for &number in numbers {
         let episode = episodes::ActiveModel {
             show_id: Set(show.id),
             season_number: Set(1),
@@ -2388,6 +2399,290 @@ async fn a_season_pack_fixture_imports_every_episode_with_the_sonarr_names() {
         .one(&state.db)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_file_naming_another_season_is_not_imported_for_the_folder() {
+    let (state, _dir) = direct_state().await;
+    enable_episode_renaming(&state).await;
+    let library = tempfile::tempdir().unwrap();
+    let downloads_dir = tempfile::tempdir().unwrap();
+    let (show_id, episode_ids) = seed_show(&state, &library.path().to_string_lossy()).await;
+    let profile_id = attach_import_show_profile(&state, show_id).await;
+    let pack = downloads_dir.path();
+    let season_dir = pack.join("Season 1");
+    std::fs::create_dir_all(&season_dir).unwrap();
+    std::fs::write(
+        season_dir.join("Example.Show.S01E01.1080p.WEBDL.x264-GRP.mkv"),
+        "episode 1",
+    )
+    .unwrap();
+    std::fs::write(
+        season_dir.join("Example.Show.S02E03.1080p.WEBDL.x264-GRP.mkv"),
+        "season 2 episode 3",
+    )
+    .unwrap();
+    std::fs::write(season_dir.join("03 - Title.mkv"), "title 3").unwrap();
+    let download = db::downloads::create_for_show(
+        &state.db,
+        db::downloads::NewShowDownload {
+            show_profile_id: Some(profile_id),
+            show_id,
+            episode_ids: episode_ids.clone(),
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "hash-season-folder".into(),
+            release_title: "Example.Show.S01.1080p.WEBDL.x264-GRP".into(),
+            quality_id: 3,
+            custom_format_score: 0,
+            size: 9_000_000_000,
+            state: "completed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::downloads::set_content_path(&state.db, download.id, &pack.to_string_lossy())
+        .await
+        .unwrap();
+
+    let summary = api::importer::run_pending(&state).await;
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 1,
+            failed: 0
+        }
+    );
+
+    let target_dir = library.path().join("Example Show").join("Season 1");
+    assert_eq!(
+        std::fs::read_to_string(
+            target_dir.join("Example Show - S01E01 - Episode 1 WEBDL-1080p.mkv")
+        )
+        .unwrap(),
+        "episode 1"
+    );
+    assert_eq!(
+        std::fs::read_to_string(
+            target_dir.join("Example Show - S01E03 - Episode 3 WEBDL-1080p.mkv")
+        )
+        .unwrap(),
+        "title 3",
+        "the file with no season in its name must take episode 3 from the folder"
+    );
+    assert!(
+        !target_dir
+            .join("Example Show - S01E02 - Episode 2 WEBDL-1080p.mkv")
+            .exists()
+    );
+    assert!(
+        !std::fs::read_dir(&target_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains("S02E03")),
+        "a file naming season 2 must not be imported under season 1"
+    );
+
+    let files = db::shows::files_of(&state.db, show_id).await.unwrap();
+    let mut relative_paths: Vec<String> = files
+        .iter()
+        .map(|file| file.relative_path.clone())
+        .collect();
+    relative_paths.sort();
+    assert_eq!(
+        relative_paths,
+        [
+            "Season 1/Example Show - S01E01 - Episode 1 WEBDL-1080p.mkv",
+            "Season 1/Example Show - S01E03 - Episode 3 WEBDL-1080p.mkv",
+        ]
+    );
+    let episode_three = files
+        .iter()
+        .find(|file| file.relative_path.contains("S01E03"))
+        .unwrap();
+    let linked = db::shows::episodes_of_file(&state.db, episode_three.id)
+        .await
+        .unwrap();
+    assert_eq!(linked.len(), 1);
+    assert_eq!(linked[0].id, episode_ids[2]);
+
+    let rows = history::Entity::find().all(&state.db).await.unwrap();
+    let skipped: Vec<String> = rows
+        .iter()
+        .filter(|row| row.event == "imported")
+        .filter_map(|row| serde_json::from_str::<Value>(&row.data).ok())
+        .filter_map(|data| data.get("skipped").and_then(Value::as_array).cloned())
+        .flatten()
+        .filter_map(|entry| entry.as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        skipped.iter().any(|entry| {
+            entry.contains("Example.Show.S02E03.1080p.WEBDL.x264-GRP.mkv")
+                && entry.contains("no episode matched")
+        }),
+        "the skipped file must be listed in the history, got {skipped:?}"
+    );
+    assert!(
+        !skipped.iter().any(|entry| entry.contains("03 - Title.mkv")),
+        "the imported title episode is not a skipped file, got {skipped:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_leading_episode_file_with_a_revision_word_imports_without_its_title_metadata() {
+    let (state, _dir) = direct_state().await;
+    enable_episode_renaming(&state).await;
+    let library = tempfile::tempdir().unwrap();
+    let downloads_dir = tempfile::tempdir().unwrap();
+    let (show_id, episode_ids) = seed_show_titled(
+        &state,
+        &library.path().to_string_lossy(),
+        "Example Show",
+        &[3],
+    )
+    .await;
+    let profile_id = attach_import_show_profile(&state, show_id).await;
+    let season_dir = downloads_dir.path().join("Season 1");
+    std::fs::create_dir_all(&season_dir).unwrap();
+    std::fs::write(season_dir.join("03 - Proper Procedure.mkv"), "proper").unwrap();
+    let download = db::downloads::create_for_show(
+        &state.db,
+        db::downloads::NewShowDownload {
+            show_profile_id: Some(profile_id),
+            show_id,
+            episode_ids: episode_ids.clone(),
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "hash-leading-proper".into(),
+            release_title: "Example.Show.S01.1080p.WEBDL.x264-GRP".into(),
+            quality_id: 3,
+            custom_format_score: 0,
+            size: 9_000_000_000,
+            state: "completed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::downloads::set_content_path(
+        &state.db,
+        download.id,
+        &downloads_dir.path().to_string_lossy(),
+    )
+    .await
+    .unwrap();
+
+    let summary = api::importer::run_pending(&state).await;
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 1,
+            failed: 0
+        }
+    );
+
+    let files = db::shows::files_of(&state.db, show_id).await.unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].release_group, None);
+    let linked = db::shows::episodes_of_file(&state.db, files[0].id)
+        .await
+        .unwrap();
+    assert_eq!(linked.len(), 1);
+    assert_eq!(linked[0].id, episode_ids[0]);
+}
+
+#[tokio::test]
+async fn a_number_followed_by_the_show_title_is_not_imported_as_an_episode() {
+    let (state, _dir) = direct_state().await;
+    enable_episode_renaming(&state).await;
+    let library = tempfile::tempdir().unwrap();
+    let downloads_dir = tempfile::tempdir().unwrap();
+    let (show_id, episode_ids) = seed_show_titled(
+        &state,
+        &library.path().to_string_lossy(),
+        "Monkeys",
+        &[1, 12],
+    )
+    .await;
+    let profile_id = attach_import_show_profile(&state, show_id).await;
+    let season_dir = downloads_dir.path().join("Season 1");
+    std::fs::create_dir_all(&season_dir).unwrap();
+    std::fs::write(
+        season_dir.join("Monkeys.S01E01.1080p.WEBDL.x264-GRP.mkv"),
+        "episode 1",
+    )
+    .unwrap();
+    std::fs::write(season_dir.join("12 - Monkeys 1080p.mkv"), "wrong").unwrap();
+    let download = db::downloads::create_for_show(
+        &state.db,
+        db::downloads::NewShowDownload {
+            show_profile_id: Some(profile_id),
+            show_id,
+            episode_ids: episode_ids.clone(),
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "hash-monkeys-name".into(),
+            release_title: "Monkeys.S01.1080p.WEBDL.x264-GRP".into(),
+            quality_id: 3,
+            custom_format_score: 0,
+            size: 9_000_000_000,
+            state: "completed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::downloads::set_content_path(
+        &state.db,
+        download.id,
+        &downloads_dir.path().to_string_lossy(),
+    )
+    .await
+    .unwrap();
+
+    let summary = api::importer::run_pending(&state).await;
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 1,
+            failed: 0
+        }
+    );
+
+    let target_dir = library.path().join("Monkeys").join("Season 1");
+    assert_eq!(
+        std::fs::read_to_string(target_dir.join("Monkeys - S01E01 - Episode 1 WEBDL-1080p.mkv"))
+            .unwrap(),
+        "episode 1"
+    );
+    assert!(
+        !std::fs::read_dir(&target_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains("S01E12")),
+        "a number followed by the show title is not episode 12"
+    );
+    let files = db::shows::files_of(&state.db, show_id).await.unwrap();
+    assert_eq!(files.len(), 1);
+    let linked = db::shows::episodes_of_file(&state.db, files[0].id)
+        .await
+        .unwrap();
+    assert_eq!(linked.len(), 1);
+    assert_eq!(linked[0].id, episode_ids[0]);
+
+    let rows = history::Entity::find().all(&state.db).await.unwrap();
+    let skipped: Vec<String> = rows
+        .iter()
+        .filter(|row| row.event == "imported")
+        .filter_map(|row| serde_json::from_str::<Value>(&row.data).ok())
+        .filter_map(|data| data.get("skipped").and_then(Value::as_array).cloned())
+        .flatten()
+        .filter_map(|entry| entry.as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        skipped.iter().any(|entry| {
+            entry.contains("12 - Monkeys 1080p.mkv") && entry.contains("no episode matched")
+        }),
+        "the skipped file must be listed in the history, got {skipped:?}"
+    );
 }
 
 async fn episode_download(

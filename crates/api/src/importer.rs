@@ -2258,16 +2258,24 @@ pub(crate) async fn import_tv_with(
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_default();
-        let parsed = unseenarr_core::tv_release::parse(&source_name);
+        let season_folder = source
+            .parent()
+            .map(|parent| {
+                parent
+                    .file_name()
+                    .map_or_else(String::new, |name| name.to_string_lossy().to_string())
+            })
+            .and_then(|name| folder_season(&name));
+        let parsed = unseenarr_core::tv_release::parse_episode_file(
+            &source_name,
+            season_folder,
+            Some(&show.title),
+        );
         let mut ids = unseenarr_core::scoring::matched_episode_ids(&parsed, &tv_episodes);
         if ids.is_empty()
+            && parsed.seasons.is_empty()
             && !parsed.episodes.is_empty()
-            && let Some(parent) = source.parent()
-            && let Some(season) = folder_season(
-                &parent
-                    .file_name()
-                    .map_or_else(String::new, |name| name.to_string_lossy().to_string()),
-            )
+            && let Some(season) = season_folder
         {
             ids = all_episodes
                 .iter()
