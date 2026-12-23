@@ -154,11 +154,29 @@ fn is_drive_path(path: &str) -> bool {
     bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic()) && bytes.next() == Some(b':')
 }
 
+fn is_unc_path(path: &str) -> bool {
+    path.starts_with("\\\\") || path.starts_with("//")
+}
+
+fn is_windows_path(path: &str) -> bool {
+    is_drive_path(path) || is_unc_path(path)
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = path.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(&path[prefix.len()..])
+    } else {
+        None
+    }
+}
+
 /// The path on this machine for a path the source reports. The prefixes are
 /// the source's and the local one; a path outside the source prefix is kept.
-/// Separators are normalized for matching and output, a remote `/` root maps
-/// every absolute path, and drive-letter prefixes match case-insensitively.
-/// POSIX paths stay case-sensitive.
+/// A remote `/` root maps POSIX absolute paths and leaves UNC paths unchanged.
+/// A backslash separates path parts only in Windows paths and mappings, which
+/// have a drive letter or UNC prefix. Windows drive and UNC prefixes match
+/// case-insensitively; POSIX paths stay case-sensitive.
 pub(crate) fn local_path(
     remote_path: Option<&str>,
     local_path: Option<&str>,
@@ -167,19 +185,42 @@ pub(crate) fn local_path(
     let (Some(remote), Some(local)) = (remote_path, local_path) else {
         return path.to_owned();
     };
-    let separator = if local.contains('\\') { '\\' } else { '/' };
-    let local_norm = local.replace('\\', "/");
-    let local_trimmed = trim_separators(&local_norm);
+    let mapping_windows = is_windows_path(remote) || is_windows_path(local);
+    let windows = mapping_windows || is_windows_path(path);
+    let local_windows = is_windows_path(local);
+    let separator = if local_windows && local.contains('\\') {
+        '\\'
+    } else {
+        '/'
+    };
+    let local_norm = if local_windows {
+        local.replace('\\', "/")
+    } else {
+        local.to_owned()
+    };
+    let local_trimmed = local_norm.trim_end_matches('/');
     let local_out = if separator == '\\' {
         local_trimmed.replace('/', "\\")
     } else {
         local_trimmed.to_owned()
     };
-    let path_norm = path.replace('\\', "/");
-    let remote_norm = remote.replace('\\', "/");
-    let remote_trimmed = trim_separators(&remote_norm);
-    let rest = if remote_trimmed.is_empty() {
-        if !remote_norm.starts_with('/') {
+    let local_is_root = local_trimmed.is_empty()
+        || (is_drive_path(local_trimmed)
+            && local_trimmed.len() == 2
+            && local_norm.len() > local_trimmed.len());
+    let remote_norm = if windows {
+        remote.replace('\\', "/")
+    } else {
+        remote.to_owned()
+    };
+    let remote_trimmed = remote_norm.trim_end_matches('/');
+    let path_norm = if windows {
+        path.replace('\\', "/")
+    } else {
+        path.to_owned()
+    };
+    let rest = if remote == "/" {
+        if is_windows_path(path) || path_norm.starts_with("//") {
             return path.to_owned();
         }
         let Some(rest) = path_norm.strip_prefix('/') else {
@@ -187,20 +228,16 @@ pub(crate) fn local_path(
         };
         rest
     } else {
-        let rest = if is_drive_path(remote_trimmed) {
-            let prefix_len = remote_trimmed.len();
-            if path_norm.len() < prefix_len
-                || !path_norm.is_char_boundary(prefix_len)
-                || !path_norm[..prefix_len].eq_ignore_ascii_case(remote_trimmed)
-            {
-                return path.to_owned();
-            }
-            &path_norm[prefix_len..]
+        if remote_trimmed.is_empty() {
+            return path.to_owned();
+        }
+        let rest = if is_drive_path(remote) || is_unc_path(remote) {
+            strip_prefix_ignore_ascii_case(&path_norm, remote_trimmed)
         } else {
-            let Some(rest) = path_norm.strip_prefix(remote_trimmed) else {
-                return path.to_owned();
-            };
-            rest
+            path_norm.strip_prefix(remote_trimmed)
+        };
+        let Some(rest) = rest else {
+            return path.to_owned();
         };
         if !rest.is_empty() && !rest.starts_with('/') {
             return path.to_owned();
@@ -209,7 +246,11 @@ pub(crate) fn local_path(
     };
     let rest = rest.trim_start_matches('/');
     if rest.is_empty() {
-        return local_out;
+        return if local_is_root {
+            format!("{local_out}{separator}")
+        } else {
+            local_out
+        };
     }
     let rest = if separator == '\\' {
         rest.replace('/', "\\")
@@ -3499,8 +3540,8 @@ mod tests {
             "/data/films/a"
         );
         assert_eq!(
-            local_path(Some("/movies\\"), Some("/data/"), "/movies"),
-            "/data"
+            local_path(Some("D:\\Movies\\"), Some("E:\\Films\\"), "D:\\Movies"),
+            "E:\\Films"
         );
     }
 
@@ -3517,14 +3558,34 @@ mod tests {
     }
 
     #[test]
-    fn local_path_matches_across_separator_styles() {
+    fn local_path_matches_across_windows_separator_styles() {
         assert_eq!(
             local_path(Some("D:\\Movies"), Some("/data"), "D:/Movies/Dune/a.mkv"),
             "/data/Dune/a.mkv"
         );
         assert_eq!(
-            local_path(Some("/movies"), Some("/data"), "/movies\\Dune\\a.mkv"),
+            local_path(Some("D:/Movies"), Some("/data"), "D:\\Movies\\Dune\\a.mkv"),
             "/data/Dune/a.mkv"
+        );
+        assert_eq!(
+            local_path(Some("/movies"), Some("E:\\Films"), "/movies\\Dune\\a.mkv"),
+            "E:\\Films\\Dune\\a.mkv"
+        );
+    }
+
+    #[test]
+    fn local_path_keeps_backslashes_in_posix_paths() {
+        assert_eq!(
+            local_path(Some("/movies"), Some("/data"), "/movies\\Dune\\a.mkv"),
+            "/movies\\Dune\\a.mkv"
+        );
+        assert_eq!(
+            local_path(Some("/movies"), Some("/data"), "/movies/Dune\\a.mkv"),
+            "/data/Dune\\a.mkv"
+        );
+        assert_eq!(
+            local_path(Some("/movies"), Some("/data/we\\ird"), "/movies/a"),
+            "/data/we\\ird/a"
         );
     }
 
@@ -3539,6 +3600,35 @@ mod tests {
             local_path(Some("/"), Some("E:\\Films"), "/movies/a"),
             "E:\\Films\\movies\\a"
         );
+        assert_eq!(
+            local_path(Some("/"), Some("/data"), "\\\\server\\share\\a"),
+            "\\\\server\\share\\a"
+        );
+        assert_eq!(
+            local_path(Some("/"), Some("/data"), "//server/share/a"),
+            "//server/share/a"
+        );
+        assert_eq!(
+            local_path(Some("/"), Some("E:\\Films"), "\\\\server\\share\\a"),
+            "\\\\server\\share\\a"
+        );
+    }
+
+    #[test]
+    fn local_path_keeps_a_root_local_path() {
+        assert_eq!(local_path(Some("/"), Some("/"), "/"), "/");
+        assert_eq!(local_path(Some("/movies"), Some("/"), "/movies"), "/");
+        assert_eq!(local_path(Some("/movies"), Some("/"), "/movies/a"), "/a");
+        assert_eq!(local_path(Some("D:\\"), Some("D:\\"), "D:\\"), "D:\\");
+        assert_eq!(
+            local_path(Some("D:\\Movies"), Some("D:\\"), "D:\\Movies"),
+            "D:\\"
+        );
+        assert_eq!(
+            local_path(Some("D:\\Movies"), Some("D:\\"), "d:/movies/a"),
+            "D:\\a"
+        );
+        assert_eq!(local_path(Some("D:\\Movies"), Some("/"), "D:\\Movies"), "/");
     }
 
     #[test]
@@ -3554,6 +3644,42 @@ mod tests {
         assert_eq!(
             local_path(Some("D:\\Movies"), Some("/data"), "D:\\Movies2\\a.mkv"),
             "D:\\Movies2\\a.mkv"
+        );
+    }
+
+    #[test]
+    fn local_path_matches_unc_prefixes_case_insensitively() {
+        assert_eq!(
+            local_path(
+                Some("\\\\Server\\Share"),
+                Some("/data"),
+                "\\\\server\\share\\Dune\\a.mkv"
+            ),
+            "/data/Dune/a.mkv"
+        );
+        assert_eq!(
+            local_path(Some("\\\\server\\share"), Some("/data"), "//SERVER/share"),
+            "/data"
+        );
+        assert_eq!(
+            local_path(
+                Some("\\\\server\\share"),
+                Some("E:\\Films"),
+                "\\\\SERVER\\share\\Dune"
+            ),
+            "E:\\Films\\Dune"
+        );
+        assert_eq!(
+            local_path(
+                Some("\\\\server\\share"),
+                Some("/data"),
+                "\\\\server\\share2\\a.mkv"
+            ),
+            "\\\\server\\share2\\a.mkv"
+        );
+        assert_eq!(
+            local_path(Some("/movies"), Some("/data"), "\\\\server\\share\\a"),
+            "\\\\server\\share\\a"
         );
     }
 
