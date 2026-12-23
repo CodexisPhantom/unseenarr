@@ -383,6 +383,7 @@ impl Poller {
                             && let Err(error) = crate::missing_search::search_tv_episodes(
                                 state,
                                 &row.episode_ids,
+                                row.download.show_profile_id,
                                 crate::events::SYSTEM_ACTOR,
                             )
                             .await
