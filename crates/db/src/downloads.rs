@@ -853,6 +853,21 @@ pub async fn set_content_path(
     Ok(())
 }
 
+/// Stores the planned placements of an import before files move, or clears
+/// them (`None`) once the import is recorded.
+pub async fn set_import_plan(
+    db: &DatabaseConnection,
+    id: i32,
+    plan: Option<serde_json::Value>,
+) -> Result<(), DbErr> {
+    downloads::Entity::update_many()
+        .col_expr(downloads::Column::ImportPlan, Expr::value(plan))
+        .filter(downloads::Column::Id.eq(id))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
 /// Stores one poll's tracking on the download row so the stall clock and
 /// the missing-poll count survive a restart (docs/06-state-machines.md,
 /// "Restart"). Rows that are gone are ignored.

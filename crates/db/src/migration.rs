@@ -54,8 +54,9 @@ impl MigratorTrait for Migrator {
             Box::new(M0042DomainEvents),
             Box::new(M0043AiChatThreads),
             Box::new(M0044HistoryMediaKind),
-            Box::new(M0045DownloadActiveHashUnique),
-            Box::new(M0046DownloadClientItemAdded),
+            Box::new(M0045DownloadImportPlan),
+            Box::new(M0046DownloadActiveHashUnique),
+            Box::new(M0047DownloadClientItemAdded),
         ]
     }
 }
@@ -3145,11 +3146,42 @@ impl MigrationTrait for M0044HistoryMediaKind {
     }
 }
 
-struct M0045DownloadActiveHashUnique;
+struct M0045DownloadImportPlan;
 
-impl MigrationName for M0045DownloadActiveHashUnique {
+impl MigrationName for M0045DownloadImportPlan {
     fn name(&self) -> &str {
-        "m0045_download_active_hash_unique"
+        "m0045_download_import_plan"
+    }
+}
+
+/// Planned file placements of an import (issue #556). Stored before a move
+/// starts; a retry reads it to finish a record whose source is already gone.
+#[async_trait::async_trait]
+impl MigrationTrait for M0045DownloadImportPlan {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        add_column_if_missing(
+            manager,
+            "downloads",
+            "import_plan",
+            "ALTER TABLE downloads ADD COLUMN import_plan json",
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "downloads", "import_plan").await
+    }
+}
+
+struct M0046DownloadActiveHashUnique;
+
+impl MigrationName for M0046DownloadActiveHashUnique {
+    fn name(&self) -> &str {
+        "m0046_download_active_hash_unique"
     }
 }
 
@@ -3160,7 +3192,7 @@ impl MigrationName for M0045DownloadActiveHashUnique {
 /// item; `imported`, `failed` and `removed` rows may repeat the id. Existing
 /// qBittorrent hashes are lower-cased and a duplicate active row left by
 /// case variants becomes `removed` history, so the unique index holds.
-const M0045_UP: &str = r#"
+const M0046_UP: &str = r#"
 PRAGMA foreign_keys = OFF;
 BEGIN;
 
@@ -3188,16 +3220,17 @@ CREATE TABLE downloads_new (
     tracked_progress real NOT NULL DEFAULT 0,
     last_progress_at integer,
     missing_polls integer NOT NULL DEFAULT 0,
+    import_plan json,
     CHECK ((movie_id IS NOT NULL AND show_id IS NULL)
         OR (movie_id IS NULL AND show_id IS NOT NULL))
 );
 INSERT INTO downloads_new (id, movie_id, show_id, movie_profile_id, show_profile_id, indexer_id, download_client_id,
     client_download_id, release_title, quality_id, custom_format_score, size, state, error,
-    attempts, grabbed_at, completed_at, imported_at, content_path, tracked_progress, last_progress_at, missing_polls)
+    attempts, grabbed_at, completed_at, imported_at, content_path, tracked_progress, last_progress_at, missing_polls, import_plan)
 SELECT d.id, d.movie_id, d.show_id, d.movie_profile_id, d.show_profile_id, d.indexer_id, d.download_client_id,
     CASE WHEN c.kind = 'qbittorrent' THEN lower(d.client_download_id) ELSE d.client_download_id END,
     d.release_title, d.quality_id, d.custom_format_score, d.size, d.state, d.error,
-    d.attempts, d.grabbed_at, d.completed_at, d.imported_at, d.content_path, d.tracked_progress, d.last_progress_at, d.missing_polls
+    d.attempts, d.grabbed_at, d.completed_at, d.imported_at, d.content_path, d.tracked_progress, d.last_progress_at, d.missing_polls, d.import_plan
 FROM downloads d
 LEFT JOIN download_clients c ON c.id = d.download_client_id;
 UPDATE downloads_new
@@ -3226,7 +3259,7 @@ COMMIT;
 PRAGMA foreign_keys = ON;
 "#;
 
-const M0045_DOWN: &str = r#"
+const M0046_DOWN: &str = r#"
 PRAGMA foreign_keys = OFF;
 BEGIN;
 
@@ -3254,16 +3287,17 @@ CREATE TABLE downloads_old (
     tracked_progress real NOT NULL DEFAULT 0,
     last_progress_at integer,
     missing_polls integer NOT NULL DEFAULT 0,
+    import_plan json,
     UNIQUE (download_client_id, client_download_id),
     CHECK ((movie_id IS NOT NULL AND show_id IS NULL)
         OR (movie_id IS NULL AND show_id IS NOT NULL))
 );
 INSERT OR IGNORE INTO downloads_old (id, movie_id, show_id, movie_profile_id, show_profile_id, indexer_id, download_client_id,
     client_download_id, release_title, quality_id, custom_format_score, size, state, error,
-    attempts, grabbed_at, completed_at, imported_at, content_path, tracked_progress, last_progress_at, missing_polls)
+    attempts, grabbed_at, completed_at, imported_at, content_path, tracked_progress, last_progress_at, missing_polls, import_plan)
 SELECT id, movie_id, show_id, movie_profile_id, show_profile_id, indexer_id, download_client_id,
     client_download_id, release_title, quality_id, custom_format_score, size, state, error,
-    attempts, grabbed_at, completed_at, imported_at, content_path, tracked_progress, last_progress_at, missing_polls
+    attempts, grabbed_at, completed_at, imported_at, content_path, tracked_progress, last_progress_at, missing_polls, import_plan
 FROM downloads
 ORDER BY id DESC;
 DROP TABLE downloads;
@@ -3279,25 +3313,25 @@ PRAGMA foreign_keys = ON;
 "#;
 
 #[async_trait::async_trait]
-impl MigrationTrait for M0045DownloadActiveHashUnique {
+impl MigrationTrait for M0046DownloadActiveHashUnique {
     fn use_transaction(&self) -> Option<bool> {
         Some(false)
     }
 
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        run_rebuild(manager, M0045_UP, "m0045_download_active_hash_unique").await
+        run_rebuild(manager, M0046_UP, "m0046_download_active_hash_unique").await
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        run_rebuild(manager, M0045_DOWN, "m0045_download_active_hash_unique").await
+        run_rebuild(manager, M0046_DOWN, "m0046_download_active_hash_unique").await
     }
 }
 
-struct M0046DownloadClientItemAdded;
+struct M0047DownloadClientItemAdded;
 
-impl MigrationName for M0046DownloadClientItemAdded {
+impl MigrationName for M0047DownloadClientItemAdded {
     fn name(&self) -> &str {
-        "m0046_download_client_item_added"
+        "m0047_download_client_item_added"
     }
 }
 
@@ -3306,7 +3340,7 @@ impl MigrationName for M0046DownloadClientItemAdded {
 /// keep the conservative false value, so an imported row still keeps a
 /// client item when ownership cannot be told apart.
 #[async_trait::async_trait]
-impl MigrationTrait for M0046DownloadClientItemAdded {
+impl MigrationTrait for M0047DownloadClientItemAdded {
     fn use_transaction(&self) -> Option<bool> {
         Some(true)
     }

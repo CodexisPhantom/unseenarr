@@ -145,8 +145,10 @@ On startup, before the scheduler runs:
    hardlink that already exists with the same inode counts as success. For
    a Usenet (move) import the source file is gone after the move, so a
    file this download already recorded for its profile at the target path
-   counts as placed instead. A target that belongs to another profile, or
-   to other episodes, still fails the import.
+   counts as placed instead. The planned targets stored on the download row
+   before the move let the retry finish a record whose row write did not
+   run. A target that belongs to another profile, or to other episodes,
+   still fails the import.
 
 Poll tracking is stored on the rows: `downloads.tracked_progress`,
 `downloads.last_progress_at` (null until the first poll of a new row) and
