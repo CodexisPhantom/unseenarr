@@ -1679,7 +1679,8 @@ export interface paths {
         post?: never;
         /**
          * Removes an active download from the queue, optionally deleting it from the
-         *     download client and/or adding its release to the blocklist.
+         *     download client and/or adding its release to the blocklist. A client item
+         *     shared with an imported download is left in the client.
          */
         delete: operations["remove_queue_item"];
         options?: never;
@@ -11128,7 +11129,7 @@ export interface operations {
     remove_queue_item: {
         parameters: {
             query?: {
-                /** @description Also delete the item and its files from the download client (default true). */
+                /** @description Also delete the item and its files from the download client (default true). The item is left in the client when an imported download references the same client item. */
                 removeFromClient?: boolean;
                 /** @description Add the release to the blocklist of its movie or show so it is not grabbed again (default false). */
                 blocklist?: boolean;
@@ -11331,7 +11332,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The movie profile already has an active download, or no enabled download client serves the movie */
+            /** @description The movie profile already has an active download, the download client already has an active download for the release, or no enabled download client serves the movie */
             409: {
                 headers: {
                     [name: string]: unknown;

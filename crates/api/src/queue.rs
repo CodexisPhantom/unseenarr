@@ -69,7 +69,7 @@ fn default_true() -> bool {
 #[into_params(parameter_in = Query)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoveQueueQuery {
-    /// Also delete the item and its files from the download client (default true).
+    /// Also delete the item and its files from the download client (default true). The item is left in the client when an imported download references the same client item.
     #[serde(default = "default_true")]
     pub remove_from_client: bool,
     /// Add the release to the blocklist of its movie or show so it is not grabbed again (default false).
@@ -428,7 +428,8 @@ async fn active_queue_items_with(
 }
 
 /// Removes an active download from the queue, optionally deleting it from the
-/// download client and/or adding its release to the blocklist.
+/// download client and/or adding its release to the blocklist. A client item
+/// shared with an imported download is left in the client.
 #[utoipa::path(
     delete,
     path = "/api/v1/queue/{id}",
@@ -564,17 +565,34 @@ async fn remove_download(
             .map_err(failed)?
     {
         let model = stored_client.model;
-        let ids = [existing.client_download_id.clone()];
-        match connect(state, &model)? {
-            ConnectedClient::Qbittorrent(qb) => {
-                qb.delete(&model.category, &ids, true, |_| true)
-                    .await
-                    .map_err(qb_error)?;
-            }
-            ConnectedClient::Sabnzbd(sab) => {
-                sab.delete(&model.category, &ids, true)
-                    .await
-                    .map_err(sab_error)?;
+        let _guard = state
+            .grabs
+            .acquire(&crate::grab::client_lock_key(client_id))
+            .await;
+        let rows =
+            db::downloads::list_for_client_item(&state.db, client_id, &existing.client_download_id)
+                .await
+                .map_err(failed)?;
+        if rows.iter().any(|row| row.state == "imported") {
+            tracing::warn!(
+                download_id = id,
+                client_id,
+                client_download_id = %existing.client_download_id,
+                "the client item is referenced by an imported download; leaving it in the client"
+            );
+        } else {
+            let ids = [existing.client_download_id.clone()];
+            match connect(state, &model)? {
+                ConnectedClient::Qbittorrent(qb) => {
+                    qb.delete(&model.category, &ids, true, |_| true)
+                        .await
+                        .map_err(qb_error)?;
+                }
+                ConnectedClient::Sabnzbd(sab) => {
+                    sab.delete(&model.category, &ids, true)
+                        .await
+                        .map_err(sab_error)?;
+                }
             }
         }
     }

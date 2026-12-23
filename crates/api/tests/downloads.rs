@@ -1207,3 +1207,93 @@ async fn failed_download_is_removed_from_sabnzbd_when_blocklisted() {
     assert!(error.unwrap().contains("Unpacking failed"));
     server.verify().await;
 }
+
+#[tokio::test]
+async fn failed_download_cleanup_leaves_a_torrent_shared_with_an_imported_download() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    mount_qb_torrents(&server, qb_torrent(0.2, "error")).await;
+    mount_qb_delete(&server, 0).await;
+
+    let (movie_id, _) = app.seed_movie().await;
+    let client_id = app.qb_client(&server.uri(), true).await;
+    let imported = app
+        .download(movie_id, Some(client_id), TORRENT_HASH, "imported")
+        .await;
+    let active = app
+        .download(movie_id, Some(client_id), TORRENT_HASH, "queued")
+        .await;
+
+    let mut poller = Poller::new();
+    poller.poll(&app.state, 1000, 2).await.unwrap();
+    assert_eq!(app.state_of(active).await.0, "failed");
+    assert_eq!(app.state_of(imported).await.0, "imported");
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remove_completed_skips_a_torrent_regrabbed_before_the_delete() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .and(query_param("category", CATEGORY))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(completed_torrent("stoppedUP", 1.5, 1.0))
+                .set_delay(std::time::Duration::from_millis(400)),
+        )
+        .mount(&server)
+        .await;
+    mount_qb_delete(&server, 0).await;
+
+    let (movie_id, _) = app.seed_movie().await;
+    let client_id = app.qb_client_remove_completed(&server.uri()).await;
+    app.download(movie_id, Some(client_id), TORRENT_HASH, "imported")
+        .await;
+
+    let mut poller = Poller::new();
+    let insert_active = async {
+        loop {
+            let seen = server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .any(|request| request.url.path() == "/api/v2/torrents/info");
+            if seen {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        db::downloads::create(
+            &app.state.db,
+            NewDownload {
+                movie_id,
+                movie_profile_id: None,
+                indexer_id: None,
+                download_client_id: Some(client_id),
+                client_download_id: TORRENT_HASH.into(),
+                release_title: "The.Matrix.1999.1080p.BluRay".into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 10_000_000_000,
+                state: "queued".into(),
+            },
+        )
+        .await
+        .unwrap();
+    };
+    let (polled, ()) = tokio::join!(poller.poll(&app.state, 1000, 2), insert_active);
+    polled.unwrap();
+    assert_eq!(
+        db::downloads::list_active(&app.state.db)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    server.verify().await;
+}

@@ -253,15 +253,14 @@ impl Poller {
                         failed += 1;
                         if let (Some(client), Observation::Present { .. }) =
                             (row.client.as_ref(), &observation)
-                            && let Err(error) =
-                                delete_from_client(state, client, &row.download.client_download_id)
-                                    .await
                         {
-                            tracing::warn!(
-                                download_id = row.download.id,
-                                %error,
-                                "failed download was blocklisted but not removed from the client"
-                            );
+                            remove_failed_from_client(
+                                state,
+                                client,
+                                row.download.id,
+                                &row.download.client_download_id,
+                            )
+                            .await;
                         }
                         let failed_payload = match (row.movie_id, row.show_id) {
                             (Some(movie_id), _) => serde_json::json!({
@@ -491,6 +490,56 @@ async fn delete_from_client(
     Ok(())
 }
 
+/// Removes a failed download's client item with its data unless another row
+/// still shares the item: an imported row keeps seeding its data, and an
+/// active row belongs to a later grab. A lookup error also leaves the item in
+/// the client. Runs under the per-client lock used by grabs.
+async fn remove_failed_from_client(
+    state: &AppState,
+    client: &download_clients::Model,
+    download_id: i32,
+    client_download_id: &str,
+) {
+    let _guard = state
+        .grabs
+        .acquire(&crate::grab::client_lock_key(client.id))
+        .await;
+    let rows = match db::downloads::list_for_client_item(&state.db, client.id, client_download_id)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(
+                download_id,
+                client_id = client.id,
+                %error,
+                "could not check whether the failed download shares its client item; leaving it in the client"
+            );
+            return;
+        }
+    };
+    let shared = rows.iter().any(|other| {
+        other.id != download_id
+            && (other.state == "imported" || !db::downloads::is_final_state(&other.state))
+    });
+    if shared {
+        tracing::warn!(
+            download_id,
+            client_id = client.id,
+            client_download_id,
+            "the failed download's client item is shared; leaving it in the client"
+        );
+        return;
+    }
+    if let Err(error) = delete_from_client(state, client, client_download_id).await {
+        tracing::warn!(
+            download_id,
+            %error,
+            "failed download was blocklisted but not removed from the client"
+        );
+    }
+}
+
 /// Deletes imported torrents whose seeding limits are reached, for clients
 /// with `remove_completed` on: their imported rows are matched against what
 /// the client still holds, so the load stays with the opted-in clients.
@@ -564,6 +613,29 @@ async fn remove_completed(state: &AppState) {
             .collect();
         finished.sort();
         finished.dedup();
+        if finished.is_empty() {
+            continue;
+        }
+        let _guard = state
+            .grabs
+            .acquire(&crate::grab::client_lock_key(client.id))
+            .await;
+        let active = match db::downloads::list_active_for_client(&state.db, client.id).await {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(
+                    client_id = client.id,
+                    %error,
+                    "remove completed sweep cannot re-check active downloads"
+                );
+                continue;
+            }
+        };
+        let active_hashes: HashSet<String> = active
+            .iter()
+            .map(|row| db::downloads::client_item_key(&client.kind, &row.client_download_id))
+            .collect();
+        finished.retain(|hash| !active_hashes.contains(hash));
         if finished.is_empty() {
             continue;
         }
@@ -849,6 +921,47 @@ pub async fn reconcile_on_startup(state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_failed_download_cleanup_lookup_error_leaves_the_client_item() {
+        use sea_orm::ConnectionTrait as _;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let (db, _dir) = db::testing::temp_db().await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        state
+            .db
+            .execute_unprepared("DROP TABLE downloads")
+            .await
+            .unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/delete"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = download_clients::Model {
+            id: 1,
+            name: "qBit".into(),
+            kind: "qbittorrent".into(),
+            url: server.uri(),
+            username: None,
+            password: None,
+            api_key: None,
+            category: "unseenarr".into(),
+            remote_path: None,
+            local_path: None,
+            remove_completed: false,
+            priority: 25,
+            enabled: true,
+            unreachable_polls: 0,
+            created_at: db::now(),
+        };
+        remove_failed_from_client(&state, &client, 1, "hash").await;
+        server.verify().await;
+    }
 
     #[tokio::test]
     async fn compat_refresh_interval_falls_back_outside_the_range() {

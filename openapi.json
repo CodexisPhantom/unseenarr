@@ -6745,7 +6745,7 @@
         "tags": [
           "queue"
         ],
-        "summary": "Removes an active download from the queue, optionally deleting it from the\ndownload client and/or adding its release to the blocklist.",
+        "summary": "Removes an active download from the queue, optionally deleting it from the\ndownload client and/or adding its release to the blocklist. A client item\nshared with an imported download is left in the client.",
         "operationId": "remove_queue_item",
         "parameters": [
           {
@@ -6761,7 +6761,7 @@
           {
             "name": "removeFromClient",
             "in": "query",
-            "description": "Also delete the item and its files from the download client (default true).",
+            "description": "Also delete the item and its files from the download client (default true). The item is left in the client when an imported download references the same client item.",
             "required": false,
             "schema": {
               "type": "boolean"
@@ -7012,7 +7012,7 @@
             }
           },
           "409": {
-            "description": "The movie profile already has an active download, or no enabled download client serves the movie",
+            "description": "The movie profile already has an active download, the download client already has an active download for the release, or no enabled download client serves the movie",
             "content": {
               "application/json": {
                 "schema": {

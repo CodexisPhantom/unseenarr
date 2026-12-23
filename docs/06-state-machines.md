@@ -112,10 +112,12 @@ the same torrent retitled with different tokens can still be grabbed again.
 machine to `Removed`. It takes the same import claim as the importer, so a
 removal while an import runs answers 409 `import_in_progress` and changes
 nothing. `removeFromClient` defaults to true and deletes the item and its
-files from the client before the row becomes `Removed`; a client failure
-answers 502 and leaves the row unchanged. `blocklist` defaults to false and
-adds the release to the movie or show blocklist independently of
-`removeFromClient`. A manual removal does not start a search.
+files from the client before the row becomes `Removed`, unless an imported
+download references the same client item. Then the client item stays in the
+client under the per-client lock shared with grabs. A client failure answers
+502 and leaves the row unchanged. `blocklist` defaults to false and adds the
+release to the movie or show blocklist independently of `removeFromClient`.
+A manual removal does not start a search.
 
 ## Restart
 
