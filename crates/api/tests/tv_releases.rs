@@ -242,7 +242,7 @@ async fn add_sab_client(state: &AppState, server: &MockServer) {
 }
 
 async fn add_client(state: &AppState, server: &MockServer) -> i32 {
-    add_client_with(state, server, "good", true).await
+    add_client_with(state, server, Default::default(), true).await
 }
 
 async fn add_client_with(
@@ -1049,7 +1049,7 @@ async fn rss_credential_error_keeps_the_tv_marker_and_attempts_one_login_per_run
     .await
     .unwrap();
     add_indexer_kind(&state, &torznab, "torznab", json!([]), json!([])).await;
-    let client_id = add_client_with(&state, &qbittorrent, "bad", true).await;
+    let client_id = add_client_with(&state, &qbittorrent, Default::default(), true).await;
 
     api::rss::run(&state).await.unwrap();
     assert_eq!(
@@ -1066,7 +1066,7 @@ async fn rss_credential_error_keeps_the_tv_marker_and_attempts_one_login_per_run
 
     qbittorrent.reset().await;
     mount_qbittorrent(&qbittorrent, 2).await;
-    update_client(&state, client_id, "good", true).await;
+    update_client(&state, client_id, Default::default(), true).await;
     api::rss::run(&state).await.unwrap();
     let rows = downloads::Entity::find().all(&state.db).await.unwrap();
     assert_eq!(rows.len(), 2, "the next run grabs both seasons");
@@ -1092,7 +1092,7 @@ async fn rss_disabled_client_keeps_the_tv_marker_until_it_is_enabled() {
     let (state, _dir) = direct_state().await;
     let (show_id, _episode_ids) = seed_show(&state, "/shows-rss-disabled").await;
     add_indexer_kind(&state, &torznab, "torznab", json!([]), json!([])).await;
-    let client_id = add_client_with(&state, &qbittorrent, "good", false).await;
+    let client_id = add_client_with(&state, &qbittorrent, Default::default(), false).await;
 
     api::rss::run(&state).await.unwrap();
     assert_eq!(
@@ -1107,7 +1107,7 @@ async fn rss_disabled_client_keeps_the_tv_marker_until_it_is_enabled() {
     assert_eq!(indexer.model.rss_last_seen_guid, None);
 
     mount_qbittorrent(&qbittorrent, 1).await;
-    update_client(&state, client_id, "good", true).await;
+    update_client(&state, client_id, Default::default(), true).await;
     api::rss::run(&state).await.unwrap();
     let rows = downloads::Entity::find().all(&state.db).await.unwrap();
     assert_eq!(rows.len(), 1);
@@ -1132,8 +1132,7 @@ async fn rss_release_refused_for_its_own_sake_does_not_hold_the_tv_marker() {
         ),
     )
     .await;
-    let qbittorrent = MockServer::start().await;
-    mount_qbittorrent(&qbittorrent, 0).await;
+    let sabnzbd = MockServer::start().await;
 
     let (state, _dir) = direct_state().await;
     let (show_id, episode_ids) = seed_show(&state, "/shows-rss-refused").await;
@@ -1156,7 +1155,7 @@ async fn rss_release_refused_for_its_own_sake_does_not_hold_the_tv_marker() {
     .await
     .unwrap();
     add_indexer_kind(&state, &torznab, "torznab", json!([]), json!([])).await;
-    add_client(&state, &qbittorrent).await;
+    add_sab_client(&state, &sabnzbd).await;
 
     api::rss::run(&state).await.unwrap();
     let rows = downloads::Entity::find().all(&state.db).await.unwrap();
@@ -1166,7 +1165,7 @@ async fn rss_release_refused_for_its_own_sake_does_not_hold_the_tv_marker() {
         indexer.model.rss_last_seen_guid.as_deref(),
         Some("guid-rss-tv-refused")
     );
-    qbittorrent.verify().await;
+    assert!(sabnzbd.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]
