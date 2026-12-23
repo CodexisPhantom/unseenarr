@@ -101,16 +101,49 @@ fn relative_target(relative: &str, source: &Path) -> PathBuf {
     target
 }
 
-/// Moves `source` into `bin` under a timestamp directory. When the rename
-/// is refused — the usual case when the bin is on another filesystem than
-/// the library, a common Docker split — the entry is copied recursively
-/// and the source removed after the copy, for folders as well as files.
-pub(crate) fn move_into(
+/// A reserved path in the recycle bin. Dropping it removes its timestamp
+/// folder when nothing was committed to it.
+pub(crate) struct BinReservation {
+    target: PathBuf,
+    stamp_dir: PathBuf,
+    keep: bool,
+}
+
+impl BinReservation {
+    pub(crate) fn target(&self) -> &Path {
+        &self.target
+    }
+
+    pub(crate) fn commit(mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for BinReservation {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        if let Err(error) = std::fs::remove_dir_all(&self.stamp_dir)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                path = %self.stamp_dir.display(),
+                %error,
+                "could not remove an empty recycle bin timestamp folder"
+            );
+        }
+    }
+}
+
+/// The path a discarded or backed-up entry takes inside `bin`, creating its
+/// timestamp folder and parent folders.
+fn reserve_with(
     bin: &Path,
     source: &Path,
     relative: &str,
     now: DateTime<Utc>,
-) -> io::Result<()> {
+) -> io::Result<BinReservation> {
     std::fs::create_dir_all(bin)?;
     let stamp = now.format(STAMP_FORMAT).to_string();
     let mut stamp_dir = bin.join(&stamp);
@@ -124,10 +157,55 @@ pub(crate) fn move_into(
         }
     }
     let target = stamp_dir.join(relative_target(relative, source));
-    if let Some(parent) = target.parent() {
+    let reservation = BinReservation {
+        target,
+        stamp_dir,
+        keep: false,
+    };
+    if let Some(parent) = reservation.target.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    rename_or_copy(source, &target, |from, to| std::fs::rename(from, to))
+    Ok(reservation)
+}
+
+/// Reserves a path for a copy of `source` inside `bin`, keeping `source` in
+/// place. The caller hardlinks or copies the file into it.
+pub(crate) fn reserve_in_bin(
+    bin: &Path,
+    source: &Path,
+    relative: &str,
+) -> io::Result<BinReservation> {
+    reserve_with(bin, source, relative, Utc::now())
+}
+
+/// Moves `source` into `bin` under a timestamp directory. When the rename
+/// is refused — the usual case when the bin is on another filesystem than
+/// the library, a common Docker split — the entry is copied recursively
+/// and the source removed after the copy, for folders as well as files.
+pub(crate) fn move_into(
+    bin: &Path,
+    source: &Path,
+    relative: &str,
+    now: DateTime<Utc>,
+) -> io::Result<()> {
+    let reservation = reserve_with(bin, source, relative, now)?;
+    rename_or_copy(source, reservation.target(), |from, to| {
+        std::fs::rename(from, to)
+    })?;
+    reservation.commit();
+    Ok(())
+}
+
+/// Removes a partial target after a failed recycle bin move and logs when
+/// even that cleanup fails.
+fn remove_failed_target(target: &Path) {
+    if let Err(error) = remove(target) {
+        tracing::warn!(
+            path = %target.display(),
+            %error,
+            "could not remove a partial recycle bin target"
+        );
+    }
 }
 
 /// Renames `source` to `target`, falling back to copy-then-remove when the
@@ -143,11 +221,11 @@ fn rename_or_copy(
         return Ok(());
     }
     if let Err(error) = copy_tree(source, target) {
-        let _ = remove(target);
+        remove_failed_target(target);
         return Err(error);
     }
     if let Err(error) = remove(source) {
-        let _ = remove(target);
+        remove_failed_target(target);
         return Err(io::Error::other(format!(
             "could not remove source {}: {error}",
             source.display()

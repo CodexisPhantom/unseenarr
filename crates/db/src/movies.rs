@@ -605,6 +605,60 @@ pub async fn adopt_files(
     Ok(inserted)
 }
 
+/// Replaces the movie file row `old_id` with a new managed row for
+/// `profile_id` in one transaction. The file is already at its target on
+/// disk. A failed insert keeps the old row.
+pub async fn replace_file(
+    db: &DatabaseConnection,
+    old_id: i32,
+    profile_id: i32,
+    file: &NewFile,
+) -> Result<i32, MovieError> {
+    let txn = crate::begin_immediate(db).await?;
+    let old = movie_files::Entity::find_by_id(old_id)
+        .one(&txn)
+        .await?
+        .ok_or(MovieError::NotFound)?;
+    let link = movie_profiles::Entity::find_by_id(profile_id)
+        .one(&txn)
+        .await?
+        .ok_or(MovieError::NotFound)?;
+    if link.movie_id != old.movie_id {
+        return Err(MovieError::UnknownReference);
+    }
+    for other in movie_files::Entity::find()
+        .filter(movie_files::Column::MovieProfileId.eq(profile_id))
+        .all(&txn)
+        .await?
+    {
+        if other.id == old.id {
+            continue;
+        }
+        let mut other: movie_files::ActiveModel = other.into();
+        other.movie_profile_id = Set(None);
+        other.update(&txn).await?;
+    }
+    movie_files::Entity::delete_by_id(old.id).exec(&txn).await?;
+    let languages = (!file.languages.is_empty()).then(|| serde_json::json!(file.languages));
+    let row = movie_files::ActiveModel {
+        movie_id: Set(old.movie_id),
+        relative_path: Set(file.relative_path.clone()),
+        size: Set(file.size),
+        quality_id: Set(file.quality_id),
+        release_group: Set(file.release_group.clone()),
+        edition: Set(file.edition.clone()),
+        scene_name: Set(file.scene_name.clone()),
+        languages: Set(languages),
+        movie_profile_id: Set(Some(profile_id)),
+        added_at: Set(crate::now()),
+        ..Default::default()
+    }
+    .insert(&txn)
+    .await?;
+    txn.commit().await?;
+    Ok(row.id)
+}
+
 /// Makes `file_id` the managed file of the movie profile `profile_id` and
 /// clears the previous one; `None` only clears. The file must belong to the
 /// profile's movie.
