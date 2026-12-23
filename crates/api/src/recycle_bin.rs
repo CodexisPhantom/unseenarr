@@ -236,23 +236,34 @@ pub(crate) fn discard_with(bin: Option<&Path>, source: &Path, relative: &str) ->
     }
 }
 
-/// Discards a file or folder according to the current settings.
-pub async fn discard(state: &AppState, source: PathBuf, relative: &str) -> io::Result<()> {
+/// Checks that `bin` does not overlap a library root folder.
+pub(crate) async fn validate_bin(db: &db::DatabaseConnection, bin: &Path) -> io::Result<()> {
+    let roots = db::root_folders::list(db).await.map_err(io::Error::other)?;
+    if roots
+        .iter()
+        .any(|root| paths_overlap(bin, Path::new(&root.path)))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "recycle bin path overlaps a library root folder",
+        ));
+    }
+    Ok(())
+}
+
+/// Resolves the configured recycle bin once and checks it against the root
+/// folders.
+pub(crate) async fn resolve(state: &AppState) -> io::Result<Option<PathBuf>> {
     let bin = path(state).await;
     if let Some(bin) = &bin {
-        let roots = db::root_folders::list(&state.db)
-            .await
-            .map_err(io::Error::other)?;
-        if roots
-            .iter()
-            .any(|root| paths_overlap(bin, Path::new(&root.path)))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "recycle bin path overlaps a library root folder",
-            ));
-        }
+        validate_bin(&state.db, bin).await?;
     }
+    Ok(bin)
+}
+
+/// Discards a file or folder according to the current settings.
+pub async fn discard(state: &AppState, source: PathBuf, relative: &str) -> io::Result<()> {
+    let bin = resolve(state).await?;
     let relative = relative.to_owned();
     tokio::task::spawn_blocking(move || discard_with(bin.as_deref(), &source, &relative))
         .await
