@@ -5170,6 +5170,9 @@ mod tests {
                 size: 5,
                 quality_id: 4,
                 languages: Vec::new(),
+                scene_name: None,
+                release_group: None,
+                edition: None,
             }],
         )
         .await
