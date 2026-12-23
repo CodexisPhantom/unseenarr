@@ -717,7 +717,8 @@ export interface paths {
         delete: operations["delete_source"];
         options?: never;
         head?: never;
-        patch?: never;
+        /** Changes an import source. It keeps its id, position and import map. */
+        patch: operations["update_source"];
         trace?: never;
     };
     "/api/v1/import-sources/{id}/preview": {
@@ -3573,7 +3574,11 @@ export interface components {
         };
         /** @description A configured import source. The API key is never returned. */
         ImportSource: {
+            /** @description A key is stored but cannot be decrypted: enter it again. */
+            apiKeyMustBeReentered: boolean;
             createdAt: string;
+            /** @description The stored key is readable. The key itself is never returned. */
+            hasApiKey: boolean;
             /** Format: int32 */
             id: number;
             /** @description The source's global size limits are applied by a run. */
@@ -5476,6 +5481,32 @@ export interface components {
         SourceOrder: {
             /** @description Every source id, once. */
             ids: number[];
+        };
+        /**
+         * @description Changes an import source. An absent field keeps its stored value; `null`
+         *     clears `targetQualityProfileId`, `remotePath` and `localPath`. The kind,
+         *     position and import map stay.
+         */
+        SourcePatch: {
+            /**
+             * Format: password
+             * @description A new key. Absent keeps the stored key.
+             */
+            apiKey?: string | null;
+            importQualityDefinitions?: boolean | null;
+            /** @description `null` clears the local path with `remotePath`. */
+            localPath?: string | null;
+            name?: string | null;
+            /** @description `null` clears the remote path with `localPath`. */
+            remotePath?: string | null;
+            /** @description Replaces the resource groups. An empty list imports every group. */
+            resources?: string[] | null;
+            /**
+             * Format: int32
+             * @description `null` clears the target quality profile.
+             */
+            targetQualityProfileId?: number | null;
+            url?: string | null;
         };
         /**
          * @description One field of a custom format specification. Preserves extra Radarr metadata
@@ -8191,6 +8222,69 @@ export interface operations {
             };
         };
     };
+    update_source: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Import source id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SourcePatch"];
+            };
+        };
+        responses: {
+            /** @description The changed import source */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportSource"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such import source */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Another source has this URL */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The request is not valid */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     preview_source: {
         parameters: {
             query?: never;
@@ -8223,6 +8317,15 @@ export interface operations {
             };
             /** @description No such import source */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The stored API key cannot be read */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -8280,7 +8383,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description An import of this source is already running */
+            /** @description An import of this source is already running, or the stored API key cannot be read */
             409: {
                 headers: {
                     [name: string]: unknown;
