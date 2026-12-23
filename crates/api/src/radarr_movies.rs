@@ -1219,6 +1219,18 @@ pub async fn delete_movie(
         movie.root_folder_id,
     )
     .await?;
+    let _title_guard = state
+        .grabs
+        .acquire(&crate::grab::movie_title_lock_key(id))
+        .await;
+    let active = db::downloads::list_active_for_movie(&state.db, id)
+        .await
+        .map_err(db_failed)?;
+    if !active.is_empty() {
+        return Err(CompatError::conflict(
+            crate::downloads::active_downloads_detail("movie", &active),
+        ));
+    }
     let add_import_exclusion = params.add_import_exclusion.unwrap_or(false);
     let delete_files = params.delete_files.unwrap_or(false);
     // Resolve the folder before any change, so a bad path changes nothing.
@@ -1244,16 +1256,35 @@ pub async fn delete_movie(
     // entry whose files were already destroyed. A failed discard below only
     // leaves an orphan folder on disk, logged with its path, while the movie
     // is gone; the response then reports that partial failure.
-    db::movies::delete(&state.db, id)
-        .await
-        .map_err(|error| match error {
-            db::movies::MovieError::NotFound => CompatError::not_found(),
-            db::movies::MovieError::Db(error) => db_failed(error),
-            _ => {
-                tracing::error!("radarr compat movie delete: unexpected delete error");
-                CompatError::internal()
-            }
-        })?;
+    let txn = db::begin_immediate(&state.db).await.map_err(db_failed)?;
+    let deleted: Result<(), CompatError> = async {
+        let active = db::downloads::list_active_for_movie(&txn, id)
+            .await
+            .map_err(db_failed)?;
+        if !active.is_empty() {
+            return Err(CompatError::conflict(
+                crate::downloads::active_downloads_detail("movie", &active),
+            ));
+        }
+        db::movies::delete(&txn, id)
+            .await
+            .map_err(|error| match error {
+                db::movies::MovieError::NotFound => CompatError::not_found(),
+                db::movies::MovieError::Db(error) => db_failed(error),
+                _ => {
+                    tracing::error!("radarr compat movie delete: unexpected delete error");
+                    CompatError::internal()
+                }
+            })
+    }
+    .await;
+    match deleted {
+        Ok(()) => txn.commit().await.map_err(db_failed)?,
+        Err(error) => {
+            txn.rollback().await.map_err(db_failed)?;
+            return Err(error);
+        }
+    }
     // Recorded right after the library record goes, so a failed folder
     // discard below does not lose the exclusion.
     if add_import_exclusion {
