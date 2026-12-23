@@ -632,7 +632,7 @@ async fn two_sources_merge_into_one_movie_with_two_profiles_and_two_files() {
 }
 
 #[tokio::test]
-async fn a_radarr_import_keeps_the_movie_file_release_fields() {
+async fn a_radarr_import_keeps_the_movie_file_scene_name_release_group_and_edition() {
     let (app, _tmdb) = app().await;
     let profile = fixture_profile(0);
     let (first, second) = (MockServer::start().await, MockServer::start().await);
@@ -686,6 +686,57 @@ async fn a_radarr_import_keeps_the_movie_file_release_fields() {
     );
     assert_eq!(second_file.release_group.as_deref(), Some("SECOND"));
     assert_eq!(second_file.edition.as_deref(), Some("IMAX"));
+}
+
+#[tokio::test]
+async fn a_radarr_import_stores_blank_release_values_as_null_and_fills_missing_values_on_merge() {
+    let (app, _tmdb) = app().await;
+    let profile = fixture_profile(0);
+    let (first, second) = (MockServer::start().await, MockServer::start().await);
+    let mut blank = matrix(&profile, "/movies", "first.mkv", 1_000);
+    blank["movieFile"]["sceneName"] = json!("   ");
+    blank["movieFile"]["releaseGroup"] = json!("");
+    blank["movieFile"]["edition"] = json!(" \t ");
+    single(&profile, "/movies", "first.mkv", 1_000)
+        .with("movie", json!([blank]))
+        .mount(&first, 1)
+        .await;
+    let mut merged = matrix(&profile, "/movies", "first.mkv", 1_000);
+    merged["movieFile"]["sceneName"] =
+        json!("The.Matrix.1999.Directors.Cut.1080p.BluRay.x264-SPARKS");
+    merged["movieFile"]["releaseGroup"] = json!("SPARKS");
+    merged["movieFile"]["edition"] = json!("Directors Cut");
+    single(&profile, "/movies", "first.mkv", 1_000)
+        .with("movie", json!([merged]))
+        .mount(&second, 1)
+        .await;
+    let source_a = add_source(&app, "First", &first, None).await;
+    let source_b = add_source(&app, "Second", &second, None).await;
+
+    import(&app, source_a, "run").await;
+    let movies = db::movies::list(&app.state.db).await.unwrap();
+    let movie_id = movies
+        .iter()
+        .find(|movie| movie.model.tmdb_id == 603)
+        .unwrap()
+        .model
+        .id;
+    let files = db::movies::files_of(&app.state.db, movie_id).await.unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].scene_name, None);
+    assert_eq!(files[0].release_group, None);
+    assert_eq!(files[0].edition, None);
+
+    let report = import(&app, source_b, "run").await;
+    assert_eq!(report["movies"]["matched"], 1, "{report}");
+    let files = db::movies::files_of(&app.state.db, movie_id).await.unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        files[0].scene_name.as_deref(),
+        Some("The.Matrix.1999.Directors.Cut.1080p.BluRay.x264-SPARKS")
+    );
+    assert_eq!(files[0].release_group.as_deref(), Some("SPARKS"));
+    assert_eq!(files[0].edition.as_deref(), Some("Directors Cut"));
 }
 
 #[tokio::test]
