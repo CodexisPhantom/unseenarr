@@ -147,6 +147,40 @@ pub async fn create(
     Ok(source)
 }
 
+/// Replaces every editable field and keeps the id, kind, position and map.
+pub async fn update(
+    db: &DatabaseConnection,
+    id: i32,
+    values: Values,
+) -> Result<import_sources::Model, SourceError> {
+    let txn = crate::begin_immediate(db).await?;
+    let updated = update_in(&txn, id, values).await?;
+    txn.commit().await?;
+    Ok(updated)
+}
+
+/// [`update`] on an existing transaction. The caller commits or rolls back.
+pub async fn update_in(
+    db: &impl ConnectionTrait,
+    id: i32,
+    values: Values,
+) -> Result<import_sources::Model, SourceError> {
+    check_api_key(&values.api_key)?;
+    let current = find(db, id).await?.ok_or(SourceError::NotFound)?;
+    let mut row: import_sources::ActiveModel = current.into();
+    row.name = Set(values.name);
+    row.url = Set(values.url);
+    row.api_key = Set(values.api_key);
+    row.target_quality_profile_id = Set(values.target_quality_profile_id);
+    row.remote_path = Set(values.remote_path);
+    row.local_path = Set(values.local_path);
+    row.resources = Set(values.resources);
+    row.import_quality_definitions = Set(values.import_quality_definitions);
+    row.updated_at = Set(crate::now());
+    row.update(db).await?;
+    find(db, id).await?.ok_or(SourceError::NotFound)
+}
+
 pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<(), SourceError> {
     if import_sources::Entity::delete_by_id(id)
         .exec(db)
@@ -371,6 +405,48 @@ mod tests {
             model_debug.contains(crate::secret::REDACTED),
             "{model_debug}"
         );
+    }
+
+    #[tokio::test]
+    async fn updating_a_source_keeps_its_id_position_and_map() {
+        let (db, _dir) = temp_db().await;
+        let first = create(&db, values("http://radarr:7878")).await.unwrap();
+        let second = create(&db, values("http://radarr:7879")).await.unwrap();
+        reorder(&db, &[second.id, first.id]).await.unwrap();
+        let first = find(&db, first.id).await.unwrap().unwrap();
+        map_put(&db, first.id, MOVIE, 1, 10).await.unwrap();
+
+        let mut changed = values("http://radarr:7880");
+        changed.name = "Changed".to_owned();
+        changed.api_key = "v1:needle-3457:y".to_owned();
+        changed.resources = Some("[\"movies\"]".to_owned());
+        let updated = update(&db, first.id, changed).await.unwrap();
+        assert_eq!(updated.id, first.id);
+        assert_eq!(updated.position, first.position);
+        assert_eq!(updated.kind, first.kind);
+        assert_eq!(updated.name, "Changed");
+        assert_eq!(updated.url, "http://radarr:7880");
+        assert_eq!(updated.api_key, "v1:needle-3457:y");
+        assert_eq!(updated.resources.as_deref(), Some("[\"movies\"]"));
+        assert_eq!(updated.created_at, first.created_at);
+        assert_eq!(map_get(&db, first.id, MOVIE, 1).await.unwrap(), Some(10));
+
+        assert!(matches!(
+            update(&db, first.id, values("http://radarr:7879")).await,
+            Err(SourceError::UrlTaken)
+        ));
+        assert!(matches!(
+            update(&db, 999_999, values("http://radarr:7881")).await,
+            Err(SourceError::NotFound)
+        ));
+        let mut plain = values("http://radarr:7882");
+        plain.api_key = "hunter2-plain".to_owned();
+        let refused = update(&db, first.id, plain).await.unwrap_err();
+        assert!(
+            !format!("{refused:?}").contains("hunter2-plain"),
+            "{refused:?}"
+        );
+        assert!(matches!(refused, SourceError::Db(_)));
     }
 
     #[tokio::test]

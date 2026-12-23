@@ -91,7 +91,9 @@ Rules that come with them:
   or loses a permission the rule's tools need.
 - Approving a pending call re-checks the approver's permissions at that moment.
 - MCP has no permission of its own: the API key's permission subset decides
-  what the key may do over MCP.
+  what the key may do over MCP. An allowed call is recorded as
+  `mcp.tool_called` and a refused call as `mcp.tool_denied`, both with the key
+  id.
 
 ## Import lists (design, ADR 0014)
 
@@ -203,7 +205,8 @@ A permission can be given to one user without creating a role, for example
   API key gets 403 with code `session_required` on those routes. Changing a
   password also needs a session and the current password.
 - Accepted as `X-Api-Key` header or `?apikey=` query on `/api/v1` and the
-  compat APIs.
+  compat APIs. `/mcp` accepts only `Authorization: Bearer <key>`; cookies,
+  `X-Api-Key` and `?apikey=` are refused there.
 
 ## Enforcement
 
@@ -266,7 +269,7 @@ reachable during sign-in and enrolment ([11-security.md](11-security.md)).
 | `GET /settings/auth`, `GET /settings/import`, `GET /settings/naming`, `POST /settings/naming/preview`, `GET /settings/proxy`, `GET /settings/recycle-bin`, `GET /settings/scoring`, `GET /settings/tmdb`, `GET /settings/tvdb`, `GET /settings/backup`, `GET /settings/logs`, `GET /settings/retention` | `settings:read` |
 | `POST /root-folders`, `PATCH /root-folders/{id}`, `DELETE /root-folders/{id}`, `POST /libraries`, `PATCH /libraries/{id}`, `DELETE /libraries/{id}`, `GET /filesystem` | `settings:manage` |
 | `PUT /settings/auth`, `PUT /settings/import`, `PUT /settings/naming`, `PUT /settings/proxy`, `POST /settings/proxy/test`, `PUT /settings/recycle-bin`, `PUT /settings/scoring`, `PUT /settings/tmdb`, `PUT /settings/tvdb`, `PUT /settings/backup`, `PUT /settings/logs`, `PUT /settings/retention` | `settings:manage` |
-| `POST /library/scan`, `POST /library/adopt`, `POST /library/rescan`, `POST /library/shows/scan`, `POST /library/shows/adopt`, `GET /import-sources`, `POST /import-sources`, `POST /import-sources/test`, `PATCH /import-sources/order`, `DELETE /import-sources/{id}`, `POST /import-sources/{id}/preview`, `POST /import-sources/{id}/run` | `import:run` |
+| `POST /library/scan`, `POST /library/adopt`, `POST /library/rescan`, `POST /library/shows/scan`, `POST /library/shows/adopt`, `GET /import-sources`, `POST /import-sources`, `PATCH /import-sources/{id}`, `POST /import-sources/test`, `PATCH /import-sources/order`, `DELETE /import-sources/{id}`, `POST /import-sources/{id}/preview`, `POST /import-sources/{id}/run` | `import:run` |
 | `GET /indexers`, `GET /indexers/{id}` | `indexers:read` |
 | `POST /indexers`, `PATCH /indexers/{id}`, `DELETE /indexers/{id}`, `POST /indexers/{id}/test` | `indexers:manage` |
 | `GET /movies/{id}/releases`, `POST /movies/{id}/search`, `GET /episodes/{episode_id}/releases`, `GET /shows/{id}/seasons/{season_number}/releases`, `POST /shows/{id}/search` | `search:run` |

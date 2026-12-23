@@ -582,6 +582,44 @@ async fn a_grab_once_the_cutoff_is_met_is_refused() {
     server.verify().await;
 }
 
+/// A PROPER of the same quality and format score replaces a file at the
+/// cutoff, so its grab passes the recheck.
+#[tokio::test]
+async fn a_proper_grab_upgrades_a_movie_file_at_cutoff() {
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 1).await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    app.add_client(&server).await;
+    let file_ids = db::movies::adopt_files(
+        &app.state.db,
+        movie_id,
+        &[db::movies::NewFile {
+            relative_path: "The.Matrix.1999.1080p.BluRay.mkv".into(),
+            size: 5_000_000_000,
+            quality_id: 7,
+            languages: Vec::new(),
+        }],
+    )
+    .await
+    .unwrap();
+    db::movies::set_managed_file(&app.state.db, movie_profile_id, Some(file_ids[0]))
+        .await
+        .unwrap();
+    let mut release = cached_release(movie_id, movie_profile_id, true);
+    release.title = "The.Matrix.1999.PROPER.1080p.BluRay".into();
+    release.magnet_url = Some(format!(
+        "magnet:?xt=urn:btih:{HASH}&dn=The.Matrix.1999.PROPER.1080p.BluRay"
+    ));
+    app.state.search_cache.insert("rel1".into(), release);
+
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    server.verify().await;
+}
+
 /// Two grabs of one movie profile run at the same time: the second waits for
 /// the first, sees its download, and is refused, so the client is asked once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -802,7 +840,7 @@ async fn a_torrent_url_grab_that_never_appears_fails_and_records_nothing() {
         .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
         .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
-    assert_eq!(reply["code"], "client_torrent_missing");
+    assert_eq!(reply["code"], "release_torrent_missing");
     assert!(app.state.search_cache.get("rel1").is_some());
     assert!(
         db::downloads::list_active(&app.state.db)

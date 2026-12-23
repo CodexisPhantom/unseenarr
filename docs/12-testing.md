@@ -137,8 +137,11 @@ digests with cosign in both registries.
 Not in the workflow yet:
 
 - The importer tests on Windows ([09-filesystem.md](09-filesystem.md)).
-Publishing already happens from release tags in
-`.github/workflows/release.yml` (see [13-deployment.md](13-deployment.md)).
+
+The release workflow in `.github/workflows/release.yml` builds the
+multi-arch image and pushes it to two registries, scans both platform
+images with Trivy, and signs the digests with cosign when a version tag is
+pushed. No image is published yet (see [13-deployment.md](13-deployment.md)).
 
 The compat contract tests (#80 for Radarr, #96 for Sonarr) run in the Rust
 coverage job: they need no Radarr or Sonarr instance, only the pinned documents and

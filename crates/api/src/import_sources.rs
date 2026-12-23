@@ -27,7 +27,8 @@ use db::{
     collections, custom_formats, download_clients, indexers, movies, profiles, quality_definitions,
     root_folders, shows, tags,
 };
-use serde::{Deserialize, Serialize};
+use sea_orm::ConnectionTrait;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use unseenarr_core::custom_format::{
     CustomFormat as CoreCustomFormat, MediaKind, Specification as CoreSpecification,
@@ -100,6 +101,13 @@ pub struct Report {
 fn failed(error: impl std::fmt::Debug) -> Problem {
     tracing::error!(?error, "radarr import");
     Problem::internal()
+}
+
+fn key_unreadable() -> Problem {
+    Problem::conflict(
+        "import_source_api_key_unreadable",
+        "The stored API key cannot be read; enter it again",
+    )
 }
 
 fn sonarr_failed(error: SonarrError) -> Problem {
@@ -2603,6 +2611,24 @@ fn groups_of(source: &Source) -> Option<HashSet<String>> {
     (!groups.is_empty()).then_some(groups)
 }
 
+fn default_groups(kind: &str) -> Vec<String> {
+    let all: &[&str] = if kind == "prowlarr" {
+        &PROWLARR_GROUPS
+    } else if kind == "sonarr" {
+        &SONARR_GROUPS
+    } else {
+        &GROUPS
+    };
+    all.iter().map(|group| (*group).to_owned()).collect()
+}
+
+fn resources_of(row: &Source) -> Vec<String> {
+    row.resources
+        .as_deref()
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_else(|| default_groups(&row.kind))
+}
+
 /// Reads the source and merges it into the library. With `apply == false`
 /// nothing is written and the source is not marked as imported.
 ///
@@ -2629,7 +2655,7 @@ async fn import_sonarr(
     apply: bool,
     may_add_roots: bool,
 ) -> Result<Report, Problem> {
-    let key = db::secret::decrypt(&state.secrets, &source.api_key).map_err(failed)?;
+    let key = db::secret::decrypt(&state.secrets, &source.api_key).map_err(|_| key_unreadable())?;
     let timeout = import_timeout(state).await;
     let client =
         SonarrClient::new(state.http.clone(), &source.url, key.expose()).with_timeout(timeout);
@@ -2682,7 +2708,7 @@ async fn import_prowlarr(
     source: &Source,
     apply: bool,
 ) -> Result<Report, Problem> {
-    let key = db::secret::decrypt(&state.secrets, &source.api_key).map_err(failed)?;
+    let key = db::secret::decrypt(&state.secrets, &source.api_key).map_err(|_| key_unreadable())?;
     let timeout = import_timeout(state).await;
     let client =
         ProwlarrClient::new(state.http.clone(), &source.url, key.expose()).with_timeout(timeout);
@@ -2717,7 +2743,7 @@ async fn import_radarr(
     apply: bool,
     may_add_roots: bool,
 ) -> Result<Report, Problem> {
-    let key = db::secret::decrypt(&state.secrets, &source.api_key).map_err(failed)?;
+    let key = db::secret::decrypt(&state.secrets, &source.api_key).map_err(|_| key_unreadable())?;
     let timeout = import_timeout(state).await;
     let client =
         RadarrClient::new(state.http.clone(), &source.url, key.expose()).with_timeout(timeout);
@@ -2799,6 +2825,10 @@ pub struct ImportSource {
     kind: String,
     name: String,
     url: String,
+    /// The stored key is readable. The key itself is never returned.
+    has_api_key: bool,
+    /// A key is stored but cannot be decrypted: enter it again.
+    api_key_must_be_reentered: bool,
     target_quality_profile_id: Option<i32>,
     remote_path: Option<String>,
     local_path: Option<String>,
@@ -2812,37 +2842,24 @@ pub struct ImportSource {
     created_at: String,
 }
 
-impl From<Source> for ImportSource {
-    fn from(row: Source) -> Self {
-        let prowlarr = row.kind == "prowlarr";
-        let sonarr = row.kind == "sonarr";
-        Self {
-            id: row.id,
-            kind: row.kind,
-            name: row.name,
-            url: row.url,
-            target_quality_profile_id: row.target_quality_profile_id,
-            remote_path: row.remote_path,
-            local_path: row.local_path,
-            position: row.position,
-            resources: row
-                .resources
-                .as_deref()
-                .and_then(|text| serde_json::from_str(text).ok())
-                .unwrap_or_else(|| {
-                    let all: &[&str] = if prowlarr {
-                        &PROWLARR_GROUPS
-                    } else if sonarr {
-                        &SONARR_GROUPS
-                    } else {
-                        &GROUPS
-                    };
-                    all.iter().map(|group| (*group).to_owned()).collect()
-                }),
-            import_quality_definitions: row.import_quality_definitions,
-            last_import_at: row.last_import_at,
-            created_at: row.created_at,
-        }
+fn response(state: &AppState, row: Source) -> ImportSource {
+    let readable = db::secret::decrypt(&state.secrets, &row.api_key).is_ok();
+    let resources = resources_of(&row);
+    ImportSource {
+        id: row.id,
+        kind: row.kind,
+        name: row.name,
+        url: row.url,
+        has_api_key: readable,
+        api_key_must_be_reentered: !readable,
+        target_quality_profile_id: row.target_quality_profile_id,
+        remote_path: row.remote_path,
+        local_path: row.local_path,
+        position: row.position,
+        resources,
+        import_quality_definitions: row.import_quality_definitions,
+        last_import_at: row.last_import_at,
+        created_at: row.created_at,
     }
 }
 
@@ -2871,6 +2888,74 @@ pub struct NewSource {
     /// Apply the source's quality definitions to the global size limits.
     #[serde(default)]
     import_quality_definitions: bool,
+}
+
+/// Changes an import source. An absent field keeps its stored value; `null`
+/// clears `targetQualityProfileId`, `remotePath` and `localPath`. The other
+/// fields reject `null`. The kind, position and import map stay.
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SourcePatch {
+    /// Absent keeps the stored name.
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<String>, nullable = false)]
+    name: Option<Option<String>>,
+    /// Absent keeps the stored URL. A different URL needs `apiKey`.
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<String>, nullable = false)]
+    url: Option<Option<String>>,
+    /// A new key. Absent keeps the stored key; needed when `url` changes.
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<String>, format = Password, nullable = false)]
+    api_key: Option<Option<String>>,
+    /// `null` clears the target quality profile.
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<i32>, nullable = true)]
+    target_quality_profile_id: Option<Option<i32>>,
+    /// `null` clears the remote path with `localPath`.
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<String>, nullable = true)]
+    remote_path: Option<Option<String>>,
+    /// `null` clears the local path with `remotePath`.
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<String>, nullable = true)]
+    local_path: Option<Option<String>>,
+    /// Replaces the resource groups. An empty list imports every group.
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<Vec<String>>, nullable = false)]
+    resources: Option<Option<Vec<String>>>,
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<bool>, nullable = false)]
+    import_quality_definitions: Option<Option<bool>>,
+}
+
+/// Rejects an explicit `null` for a field that cannot be cleared.
+fn patch_value<T>(field: &str, value: Option<Option<T>>) -> Result<Option<T>, Problem> {
+    match value {
+        None => Ok(None),
+        Some(None) => Err(Problem::validation(field, "must not be null")),
+        Some(Some(value)) => Ok(Some(value)),
+    }
+}
+
+/// Tells an absent field (`None`) from a `null` one (`Some(None)`).
+fn nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+fn encrypt_key(state: &AppState, key: &str) -> Result<String, Problem> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Err(Problem::validation("apiKey", "must not be empty"));
+    }
+    Ok(db::secret::encrypt(
+        &state.secrets,
+        &db::secret::Secret::new(key),
+    ))
 }
 
 /// Checks a request before it reaches the database.
@@ -2999,6 +3084,44 @@ fn validate(body: &NewSource) -> Result<(), Problem> {
     Ok(())
 }
 
+async fn check_target_profile(
+    db: &impl ConnectionTrait,
+    kind: &str,
+    target: Option<i32>,
+) -> Result<(), Problem> {
+    let Some(target) = target else {
+        return Ok(());
+    };
+    if kind == "prowlarr" {
+        return Ok(());
+    }
+    let wanted = if kind == "sonarr" {
+        profiles::SHOW
+    } else {
+        profiles::MOVIE
+    };
+    let profile = profiles::find(db, target)
+        .await
+        .map_err(failed)?
+        .ok_or_else(|| {
+            Problem::validation(
+                "targetQualityProfileId",
+                "must be the id of a quality profile",
+            )
+        })?;
+    if profile.media_kind != wanted {
+        return Err(Problem::validation(
+            "targetQualityProfileId",
+            if wanted == profiles::SHOW {
+                "must be the id of a show quality profile"
+            } else {
+                "must be the id of a movie quality profile"
+            },
+        ));
+    }
+    Ok(())
+}
+
 fn source_error(error: store::SourceError) -> Problem {
     match error {
         store::SourceError::NotFound => Problem::not_found(),
@@ -3036,7 +3159,9 @@ pub async fn list_sources(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<ImportSource>>, Problem> {
     let rows = store::list(&state.db).await.map_err(failed)?;
-    Ok(Json(rows.into_iter().map(ImportSource::from).collect()))
+    Ok(Json(
+        rows.into_iter().map(|row| response(&state, row)).collect(),
+    ))
 }
 
 /// Adds an import source. The key is stored encrypted.
@@ -3058,34 +3183,7 @@ pub async fn create_source(
     Json(body): Json<NewSource>,
 ) -> Result<(StatusCode, Json<ImportSource>), Problem> {
     validate(&body)?;
-    if let Some(target) = body.target_quality_profile_id
-        && body.kind != "prowlarr"
-    {
-        let wanted = if body.kind == "sonarr" {
-            profiles::SHOW
-        } else {
-            profiles::MOVIE
-        };
-        let profile = profiles::find(&state.db, target)
-            .await
-            .map_err(failed)?
-            .ok_or_else(|| {
-                Problem::validation(
-                    "targetQualityProfileId",
-                    "must be the id of a quality profile",
-                )
-            })?;
-        if profile.media_kind != wanted {
-            return Err(Problem::validation(
-                "targetQualityProfileId",
-                if wanted == profiles::SHOW {
-                    "must be the id of a show quality profile"
-                } else {
-                    "must be the id of a movie quality profile"
-                },
-            ));
-        }
-    }
+    check_target_profile(&state.db, &body.kind, body.target_quality_profile_id).await?;
     let values = store::Values {
         kind: body.kind,
         name: body.name.trim().to_owned(),
@@ -3101,7 +3199,125 @@ pub async fn create_source(
     let row = store::create(&state.db, values)
         .await
         .map_err(source_error)?;
-    Ok((StatusCode::CREATED, Json(row.into())))
+    Ok((StatusCode::CREATED, Json(response(&state, row))))
+}
+
+/// Changes an import source. It keeps its id, position and import map.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/import-sources/{id}",
+    tag = "import-sources",
+    params(("id" = i32, Path, description = "Import source id")),
+    request_body = SourcePatch,
+    responses(
+        (status = 200, description = "The changed import source", body = ImportSource),
+        (status = 403, description = "Permission denied", body = Problem),
+        (status = 404, description = "No such import source", body = Problem),
+        (status = 409, description = "An import of this source is running, or another source has this URL", body = Problem),
+        (status = 422, description = "The request is not valid", body = Problem),
+    )
+)]
+pub async fn update_source(
+    _caller: Require<ImportRun>,
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<i32>,
+    Json(body): Json<SourcePatch>,
+) -> Result<Json<ImportSource>, Problem> {
+    let name = patch_value("name", body.name)?;
+    let url = patch_value("url", body.url)?;
+    let api_key = patch_value("apiKey", body.api_key)?;
+    let resources = patch_value("resources", body.resources)?;
+    let import_quality_definitions =
+        patch_value("importQualityDefinitions", body.import_quality_definitions)?;
+    let _running = RunGuard::acquire(&state.import_runs, id).ok_or_else(|| {
+        Problem::conflict(
+            "import_running",
+            "An import of this source is already running",
+        )
+    })?;
+    let new_api_key = match &api_key {
+        Some(key) => Some(encrypt_key(&state, key)?),
+        None => None,
+    };
+    let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
+    let result: Result<Source, Problem> = async {
+        let current = store::find(&txn, id)
+            .await
+            .map_err(failed)?
+            .ok_or_else(Problem::not_found)?;
+        let url_changed = url
+            .as_deref()
+            .is_some_and(|url| url.trim() != current.url.trim());
+        let (validation_resources, stored_resources) = match resources {
+            Some(groups) => {
+                let stored = (!groups.is_empty())
+                    .then(|| serde_json::to_string(&groups).expect("a list of strings"));
+                (groups, stored)
+            }
+            None => (resources_of(&current), current.resources.clone()),
+        };
+        let merged = NewSource {
+            kind: current.kind.clone(),
+            name: name.unwrap_or_else(|| current.name.clone()),
+            url: url.unwrap_or_else(|| current.url.clone()),
+            api_key: String::new(),
+            target_quality_profile_id: match body.target_quality_profile_id {
+                Some(target) => target,
+                None => current.target_quality_profile_id,
+            },
+            remote_path: match body.remote_path {
+                Some(path) => path,
+                None => current.remote_path.clone(),
+            },
+            local_path: match body.local_path {
+                Some(path) => path,
+                None => current.local_path.clone(),
+            },
+            resources: validation_resources,
+            import_quality_definitions: import_quality_definitions
+                .unwrap_or(current.import_quality_definitions),
+        };
+        validate(&merged)?;
+        if url_changed && api_key.is_none() {
+            return Err(Problem::validation(
+                "apiKey",
+                "must be given when the URL changes",
+            ));
+        }
+        check_target_profile(&txn, &merged.kind, merged.target_quality_profile_id).await?;
+        let api_key = match new_api_key {
+            Some(key) => key,
+            None => current.api_key.clone(),
+        };
+        let values = store::Values {
+            kind: merged.kind,
+            name: merged.name.trim().to_owned(),
+            url: merged.url.trim().to_owned(),
+            api_key,
+            target_quality_profile_id: merged.target_quality_profile_id,
+            remote_path: merged.remote_path,
+            local_path: merged.local_path,
+            resources: stored_resources,
+            import_quality_definitions: merged.import_quality_definitions,
+        };
+        store::update_in(&txn, id, values)
+            .await
+            .map_err(source_error)
+    }
+    .await;
+    let updated = match result {
+        Ok(updated) => {
+            txn.commit().await.map_err(failed)?;
+            updated
+        }
+        Err(problem) => {
+            if let Err(error) = txn.rollback().await {
+                tracing::error!(%error, "rollback import source update");
+            }
+            return Err(problem);
+        }
+    };
+    Ok(Json(response(&state, updated)))
 }
 
 /// What a source's URL and key reach. Nothing is stored.
@@ -3264,6 +3480,7 @@ async fn may_add_roots(state: &AppState, caller: &Caller) -> Result<bool, Proble
         (status = 200, description = "What a run would do", body = Report),
         (status = 403, description = "Permission denied", body = Problem),
         (status = 404, description = "No such import source", body = Problem),
+        (status = 409, description = "The stored API key cannot be read", body = Problem),
         (status = 502, description = "The source did not answer", body = Problem),
     )
 )]
@@ -3287,7 +3504,7 @@ pub async fn preview_source(
         (status = 200, description = "What the run did", body = Report),
         (status = 403, description = "Permission denied", body = Problem),
         (status = 404, description = "No such import source", body = Problem),
-        (status = 409, description = "An import of this source is already running", body = Problem),
+        (status = 409, description = "An import of this source is already running, or the stored API key cannot be read", body = Problem),
         (status = 502, description = "The source did not answer", body = Problem),
     )
 )]

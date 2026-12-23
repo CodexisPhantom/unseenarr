@@ -31,6 +31,7 @@ mod libraries;
 mod library;
 pub mod logs;
 mod lookup;
+pub mod mcp;
 mod me;
 mod metrics;
 pub mod missing_search;
@@ -651,7 +652,7 @@ pub fn routes() -> ApiRouter {
         )
         .require(
             Permission::ImportRun,
-            routes!(import_sources::delete_source),
+            routes!(import_sources::update_source, import_sources::delete_source),
         )
         .require(
             Permission::ImportRun,
@@ -1059,6 +1060,7 @@ pub fn router(state: AppState) -> Router {
     let radarr_feed_fallback = radarr_feed.clone();
     let sonarr_feed = sonarr_feed_routes().into_service(&state);
     let sonarr_feed_fallback = sonarr_feed.clone();
+    let mcp = mcp::router(&state);
     let web_state = state.clone();
     let app = api
         .nest("/api/auth", auth)
@@ -1066,6 +1068,7 @@ pub fn router(state: AppState) -> Router {
         .nest_service(sonarr::API_BASE, sonarr)
         .nest_service(radarr::FEED_BASE, radarr_feed)
         .nest_service(sonarr::FEED_BASE, sonarr_feed)
+        .merge(mcp)
         .fallback(move |req: axum::extract::Request| {
             let radarr = radarr_fallback.clone();
             let sonarr = sonarr_fallback.clone();
