@@ -146,7 +146,9 @@ is unaffected.
 A preview writes no library row, no `import_map` row, no `lastImportAt` value
 and no audit row, and it does not call TMDB for a new collection. A preview
 and a run that fail while reading the source both answer
-`502 import_source_failed`. A failed run does not roll back: writes made before
+`502 import_source_failed`, unless the stored API key cannot be read: both
+answer `409 import_source_api_key_unreadable` and the key is entered again
+with `PATCH /api/v1/import-sources/{id}`. A failed run does not roll back: writes made before
 the failed source request stay committed with their `import_map` rows, and
 `lastImportAt` changes only after a run finishes. Re-running matches the
 committed rows and continues with the rest.
