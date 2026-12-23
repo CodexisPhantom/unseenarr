@@ -179,23 +179,28 @@ impl Actor {
             _ => Self {
                 user_id: None,
                 name: caller.user_id().to_owned(),
-                api_key: caller.api_key(),
+                api_key: None,
                 agent: caller.agent().map(str::to_owned),
             },
         }
     }
 
     /// Like [`Actor::of`], with a name captured earlier. When the user row is
-    /// gone the name is kept and `user_id` is `None`.
+    /// gone the name is kept, `user_id` is `None` and so is `api_key` because
+    /// its row went with the user.
     pub async fn named(state: &AppState, caller: &Caller, name: &str) -> Self {
-        let user_id = match db::users::find(&state.db, caller.user_id()).await {
-            Ok(Some(_)) => Some(caller.user_id().to_owned()),
-            _ => None,
-        };
+        let user_exists = matches!(
+            db::users::find(&state.db, caller.user_id()).await,
+            Ok(Some(_))
+        );
         Self {
-            user_id,
+            user_id: if user_exists {
+                Some(caller.user_id().to_owned())
+            } else {
+                None
+            },
             name: name.to_owned(),
-            api_key: caller.api_key(),
+            api_key: if user_exists { caller.api_key() } else { None },
             agent: caller.agent().map(str::to_owned),
         }
     }
@@ -849,5 +854,41 @@ mod tests {
             ..Actor::user("user-1", "Ada")
         };
         assert_eq!(agent.event_actor(), "agent:assistant");
+    }
+
+    #[tokio::test]
+    async fn a_deleted_user_clears_the_api_key_from_both_actor_constructors() {
+        use unseenarr_core::permission::EffectivePermissions;
+
+        let (db, _dir) = db::testing::temp_db().await;
+        db::testing::insert_user(&db, "u1").await;
+        let key = db::api_keys::create(
+            &db,
+            "u1",
+            "Key",
+            "hash",
+            "prefix",
+            &std::collections::BTreeSet::new(),
+        )
+        .await
+        .unwrap();
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        let caller = Caller::new(
+            "u1",
+            EffectivePermissions::new(true, Vec::<&str>::new()),
+            Some(key.id),
+            None,
+        );
+        db::users::delete(&state.db, "u1").await.unwrap();
+
+        let named = Actor::named(&state, &caller, "Ada").await;
+        assert_eq!(named.user_id, None);
+        assert_eq!(named.name, "Ada");
+        assert_eq!(named.api_key, None);
+
+        let of = Actor::of(&state, &caller).await;
+        assert_eq!(of.user_id, None);
+        assert_eq!(of.name, "u1");
+        assert_eq!(of.api_key, None);
     }
 }

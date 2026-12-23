@@ -1862,6 +1862,87 @@ async fn deleting_the_user_mid_turn_keeps_the_audit_row() {
 }
 
 #[tokio::test]
+async fn deleting_the_user_of_an_api_key_mid_turn_keeps_the_audit_row() {
+    let app = App::new().await;
+    seed_movie(&app, "The Matrix").await;
+    let (user_id, cookie) = app
+        .member("key-deleted-mid@example.com", &["ai:chat", "library:read"])
+        .await;
+    let (status, _, created) = app
+        .send(
+            Method::POST,
+            "/api/v1/me/api-keys",
+            Some(&cookie),
+            Some(json!({ "name": "Chat", "permissions": ["ai:chat", "library:read"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let key = created["key"].as_str().unwrap().to_owned();
+    let key_id = created["apiKey"]["id"].as_i64().unwrap() as i32;
+    let state = app.state.clone();
+    let deleted = user_id.clone();
+    let provider = scripted_provider_with_hook(
+        vec![
+            vec![
+                sse_tool_call("call_1", "list_movies", "{}"),
+                "data: [DONE]\n\n".into(),
+            ],
+            vec![sse_chunk("never"), "data: [DONE]\n\n".into()],
+        ],
+        on_request(move |request| {
+            let state = state.clone();
+            let deleted = deleted.clone();
+            async move {
+                if request == 0 {
+                    db::users::delete(&state.db, &deleted).await.unwrap();
+                    state.policy.disable(&deleted);
+                }
+            }
+        }),
+    )
+    .await;
+    app.add_provider(&provider.url).await;
+    let (status, created) = app
+        .send_with_key(Method::POST, THREADS, &key, Some(json!({})))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_i64().unwrap();
+    let (status, queued) = app
+        .send_with_key(
+            Method::POST,
+            &format!("{THREADS}/{id}/messages"),
+            &key,
+            Some(json!({ "content": "list movies" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+
+    let mut rows = Vec::new();
+    for _ in 0..200 {
+        rows = tool_audit_rows(&app).await;
+        if !rows.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].action, "ai.tool_denied");
+    assert_eq!(rows[0].actor_user_id, None);
+    assert_eq!(rows[0].actor_name, "Member");
+    assert_eq!(rows[0].api_key_id, None);
+    assert_eq!(rows[0].data.as_ref().unwrap()["outcome"], "denied");
+    assert!(
+        db::api_keys::find(&app.state.db, key_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    provider.handle.abort();
+}
+
+#[tokio::test]
 async fn deleting_the_thread_mid_turn_cancels_the_worker() {
     let app = App::new().await;
     let id = app.add_thread(json!({})).await;
