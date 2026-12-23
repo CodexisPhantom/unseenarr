@@ -203,17 +203,20 @@ apart.
 
 That failure is for a target that belongs to something else. Running the
 import again is idempotent. A file already recorded for the same profile at
-the target path, an unmanaged file recorded at that path by an earlier
-attempt of this download, and an unrecorded target that is the same file as
-the source (same inode for a hardlink, same size and first bytes for a copy)
-all count as placed. The rerun makes no second file and no duplicate row.
-For a Usenet (move) import the source file is gone once placed, so the
-recorded file of this profile at the target path is what counts on a rerun
-after a crash. The import also stores its planned target paths on the
-download row before the move. A retry with a missing source finishes the
-record from that plan. A target recorded for another profile,
-and an unrecorded target that is a different file, still fail the import
-instead of being overwritten.
+the target path whose content matches the source (same inode for a hardlink,
+same size and first bytes for a copy), an unmanaged file recorded at that
+path by an earlier attempt of this download, and an unrecorded target that
+is the same file as the source all count as placed. The rerun makes no
+second file and no duplicate row. A recorded file of the same profile whose
+content differs from the source is a same-name upgrade: the new file is
+placed under a temporary name first, the old file goes to the recycle bin
+when one is set, and the new file takes its place. For a Usenet (move)
+import the source file is gone once placed, so the recorded file of this
+profile at the target path is what counts on a rerun after a crash. The
+import also stores its planned target paths on the download row before the
+move. A retry with a missing source finishes the record from that plan. A
+target recorded for another profile, and an unrecorded target that is a
+different file, still fail the import instead of being overwritten.
 
 ### Sidecar subtitles
 
@@ -411,8 +414,10 @@ Extends the steps of "Import" above.
    when it does not exist.
 5. Hardlink each file, or copy on a cross-device error. A file with the target
    name already in the library for the same episodes and profile is the
-   upgrade case of step 7; any other existing target fails that file with a
-   clear error.
+   upgrade case of step 7; when its content differs from the source, the new
+   file is staged under a temporary name and the old file is replaced through
+   the recycle bin when one is set. Any other existing target fails that file
+   with a clear error.
 6. Import the sidecar subtitles of each file (rules above; names use the
    episode file's base name, one set per file).
 7. Upgrade: after the new file is in place, remove its episodes from the old
