@@ -415,6 +415,12 @@ pub struct NewFile {
     /// Lowercase ISO 639-1 language codes (or `"multi"`) parsed from the file or
     /// folder name.
     pub languages: Vec<String>,
+    /// The release name the file came from, when known.
+    pub scene_name: Option<String>,
+    /// The release group parsed from the release name or reported by the source.
+    pub release_group: Option<String>,
+    /// The edition parsed from the release name or reported by the source.
+    pub edition: Option<String>,
 }
 
 /// Adds a movie with its profiles (the first is primary) and tags in one
@@ -512,6 +518,9 @@ pub async fn create_with_files(
             relative_path: Set(file.relative_path.clone()),
             size: Set(file.size),
             quality_id: Set(file.quality_id),
+            release_group: Set(file.release_group.clone()),
+            edition: Set(file.edition.clone()),
+            scene_name: Set(file.scene_name.clone()),
             languages: Set(languages),
             movie_profile_id: Set(primary_profile.filter(|_| index == 0)),
             added_at: Set(crate::now()),
@@ -526,8 +535,9 @@ pub async fn create_with_files(
 }
 
 /// Stores `files` of an existing movie as unmanaged files and returns the ids
-/// it inserted. A file whose path the movie has already is skipped, so a
-/// second call with the same files adds nothing.
+/// it inserted. A file whose path the movie has already stays, with its
+/// missing scene name, release group and edition filled from `files`; stored
+/// values are kept. A second call with the same files adds nothing.
 pub async fn adopt_files(
     db: &DatabaseConnection,
     movie_id: i32,
@@ -541,16 +551,34 @@ pub async fn adopt_files(
     {
         return Err(MovieError::NotFound);
     }
-    let mut known: Vec<String> = movie_files::Entity::find()
+    let mut known: Vec<movie_files::Model> = movie_files::Entity::find()
         .filter(movie_files::Column::MovieId.eq(movie_id))
         .all(&txn)
-        .await?
-        .into_iter()
-        .map(|file| file.relative_path)
-        .collect();
+        .await?;
     let mut inserted = Vec::new();
     for file in files {
-        if known.contains(&file.relative_path) {
+        if let Some(index) = known
+            .iter()
+            .position(|row| row.relative_path == file.relative_path)
+        {
+            let existing = known[index].clone();
+            let mut update: movie_files::ActiveModel = existing.clone().into();
+            let mut changed = false;
+            if existing.scene_name.is_none() && file.scene_name.is_some() {
+                update.scene_name = Set(file.scene_name.clone());
+                changed = true;
+            }
+            if existing.release_group.is_none() && file.release_group.is_some() {
+                update.release_group = Set(file.release_group.clone());
+                changed = true;
+            }
+            if existing.edition.is_none() && file.edition.is_some() {
+                update.edition = Set(file.edition.clone());
+                changed = true;
+            }
+            if changed {
+                known[index] = update.update(&txn).await?;
+            }
             continue;
         }
         let languages = (!file.languages.is_empty()).then(|| serde_json::json!(file.languages));
@@ -559,6 +587,9 @@ pub async fn adopt_files(
             relative_path: Set(file.relative_path.clone()),
             size: Set(file.size),
             quality_id: Set(file.quality_id),
+            release_group: Set(file.release_group.clone()),
+            edition: Set(file.edition.clone()),
+            scene_name: Set(file.scene_name.clone()),
             languages: Set(languages),
             movie_profile_id: Set(None),
             added_at: Set(crate::now()),
@@ -566,8 +597,9 @@ pub async fn adopt_files(
         }
         .insert(&txn)
         .await?;
-        known.push(file.relative_path.clone());
-        inserted.push(row.id);
+        let id = row.id;
+        known.push(row);
+        inserted.push(id);
     }
     txn.commit().await?;
     Ok(inserted)
@@ -1160,6 +1192,9 @@ mod tests {
             size: 5,
             quality_id: 7,
             languages: vec!["en".into()],
+            scene_name: None,
+            release_group: None,
+            edition: None,
         }
     }
 
@@ -1183,6 +1218,117 @@ mod tests {
             adopt_files(&db, 999, &files).await,
             Err(MovieError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn adopted_files_keep_the_scene_name_release_group_and_edition() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let id = movie(&db, 603, root).await.unwrap();
+        let file = NewFile {
+            relative_path: "a.mkv".into(),
+            size: 5,
+            quality_id: 7,
+            languages: Vec::new(),
+            scene_name: Some("The.Matrix.1999.Directors.Cut.1080p.BluRay.x264-SPARKS".into()),
+            release_group: Some("SPARKS".into()),
+            edition: Some("Directors Cut".into()),
+        };
+        adopt_files(&db, id, &[file]).await.unwrap();
+        let stored = files_of(&db, id).await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(
+            stored[0].scene_name.as_deref(),
+            Some("The.Matrix.1999.Directors.Cut.1080p.BluRay.x264-SPARKS")
+        );
+        assert_eq!(stored[0].release_group.as_deref(), Some("SPARKS"));
+        assert_eq!(stored[0].edition.as_deref(), Some("Directors Cut"));
+    }
+
+    #[tokio::test]
+    async fn adopting_an_existing_file_fills_only_missing_release_values() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let id = movie(&db, 603, root).await.unwrap();
+        let release =
+            |path: &str, scene: Option<&str>, group: Option<&str>, edition: Option<&str>| NewFile {
+                relative_path: path.into(),
+                size: 5,
+                quality_id: 7,
+                languages: Vec::new(),
+                scene_name: scene.map(str::to_owned),
+                release_group: group.map(str::to_owned),
+                edition: edition.map(str::to_owned),
+            };
+        adopt_files(
+            &db,
+            id,
+            &[
+                release("a.mkv", None, None, None),
+                release("b.mkv", Some("Stored.Scene"), None, None),
+            ],
+        )
+        .await
+        .unwrap();
+        let inserted = adopt_files(
+            &db,
+            id,
+            &[
+                release(
+                    "a.mkv",
+                    Some("The.Matrix.1999.Directors.Cut.1080p.BluRay.x264-SPARKS"),
+                    Some("SPARKS"),
+                    Some("Directors Cut"),
+                ),
+                release("b.mkv", Some("New.Scene"), Some("NEW"), Some("Extended")),
+            ],
+        )
+        .await
+        .unwrap();
+        assert!(inserted.is_empty());
+        let stored = files_of(&db, id).await.unwrap();
+        assert_eq!(stored.len(), 2);
+        let a = stored
+            .iter()
+            .find(|file| file.relative_path == "a.mkv")
+            .unwrap();
+        assert_eq!(
+            a.scene_name.as_deref(),
+            Some("The.Matrix.1999.Directors.Cut.1080p.BluRay.x264-SPARKS")
+        );
+        assert_eq!(a.release_group.as_deref(), Some("SPARKS"));
+        assert_eq!(a.edition.as_deref(), Some("Directors Cut"));
+        let b = stored
+            .iter()
+            .find(|file| file.relative_path == "b.mkv")
+            .unwrap();
+        assert_eq!(b.scene_name.as_deref(), Some("Stored.Scene"));
+        assert_eq!(b.release_group.as_deref(), Some("NEW"));
+        assert_eq!(b.edition.as_deref(), Some("Extended"));
+
+        adopt_files(
+            &db,
+            id,
+            &[release(
+                "a.mkv",
+                Some("Other"),
+                Some("OTHER"),
+                Some("Other Edition"),
+            )],
+        )
+        .await
+        .unwrap();
+        let stored = files_of(&db, id).await.unwrap();
+        let a = stored
+            .iter()
+            .find(|file| file.relative_path == "a.mkv")
+            .unwrap();
+        assert_eq!(
+            a.scene_name.as_deref(),
+            Some("The.Matrix.1999.Directors.Cut.1080p.BluRay.x264-SPARKS")
+        );
+        assert_eq!(a.release_group.as_deref(), Some("SPARKS"));
+        assert_eq!(a.edition.as_deref(), Some("Directors Cut"));
     }
 
     #[tokio::test]

@@ -601,6 +601,9 @@ pub async fn adopt(
                 size: i64::try_from(file.size).unwrap_or(i64::MAX),
                 quality_id: file_quality(&file.relative_path, &item.folder_name).id(),
                 languages: file_languages(&file.relative_path, &item.folder_name),
+                scene_name: None,
+                release_group: None,
+                edition: None,
             })
             .collect();
         let created = db::movies::create_with_files(
@@ -1486,6 +1489,9 @@ async fn reconcile_movie(
                 size: i64::try_from(file.size).unwrap_or(i64::MAX),
                 quality_id: file_quality(&file.relative_path, &movie.folder_name).id(),
                 languages: file_languages(&file.relative_path, &movie.folder_name),
+                scene_name: None,
+                release_group: None,
+                edition: None,
             })
             .collect();
         let inserted = db::movies::adopt_files(&state.db, movie.id, &add)
