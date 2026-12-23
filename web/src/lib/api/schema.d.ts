@@ -9997,6 +9997,15 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            /** @description The movie has active downloads (`active_downloads`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
         };
     };
     update_movie: {
@@ -13959,6 +13968,15 @@ export interface operations {
             };
             /** @description No such show */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The show has active downloads (`active_downloads`) */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

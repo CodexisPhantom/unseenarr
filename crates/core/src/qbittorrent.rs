@@ -9,11 +9,12 @@
 //! torrent and never sets a path.
 //!
 //! Two ways to authenticate. With a username and a password the client logs
-//! in and keeps the session cookie. qBittorrent answers a login with HTTP 200
-//! and the body `Ok.` or `Fails.`, so the status code alone does not tell a
-//! wrong password from a good one. With an API key (qBittorrent 5.2 or later)
-//! every request carries `Authorization: Bearer <key>` and there is no login:
-//! a key cannot call the auth endpoints.
+//! in and keeps the session cookie (`SID` before 5.2, `QBT_SID_<port>` in
+//! 5.2 and later). qBittorrent answers a login with HTTP 200 and the body
+//! `Ok.` or `Fails.`, so the status code alone does not tell a wrong password
+//! from a good one. With an API key (qBittorrent 5.2 or later) every request
+//! carries `Authorization: Bearer <key>` and there is no login: a key cannot
+//! call the auth endpoints.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
@@ -36,6 +37,9 @@ pub enum QbError {
     ApiKey,
     /// qBittorrent banned this address after failed logins (HTTP 403).
     Banned,
+    /// qBittorrent refused the release itself. Another release can still use
+    /// this client.
+    Release(String),
     /// No answer, or an answer that is not from the WebUI API.
     Unavailable(String),
 }
@@ -47,6 +51,7 @@ impl fmt::Display for QbError {
             Self::Credentials => f.write_str("qBittorrent refused the username or password"),
             Self::ApiKey => f.write_str("qBittorrent refused the API key"),
             Self::Banned => f.write_str("qBittorrent banned this address after failed logins"),
+            Self::Release(reason) => write!(f, "qBittorrent refused the release: {reason}"),
             Self::Unavailable(reason) => write!(f, "qBittorrent is not available: {reason}"),
         }
     }
@@ -73,9 +78,9 @@ pub struct QbClient {
     http: OutboundClient,
     base_url: String,
     auth: QbAuth,
-    /// The session cookie of the last login (`SID=...`, empty when
-    /// qBittorrent let this address in without one). Shared by every call, so
-    /// a poll and an add do not each log in.
+    /// The session cookie of the last login (`SID=...` or `QBT_SID_<port>=...`,
+    /// empty when qBittorrent let this address in without one). Shared by
+    /// every call, so a poll and an add do not each log in.
     session: Mutex<Option<String>>,
 }
 
@@ -179,6 +184,10 @@ impl fmt::Debug for QbClient {
 /// first words of a text answer, which tells a qBittorrent message from a
 /// proxy page.
 async fn unexpected(step: &str, response: reqwest::Response) -> QbError {
+    unexpected_answer(step, response, false).await
+}
+
+async fn unexpected_answer(step: &str, response: reqwest::Response, release: bool) -> QbError {
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
     let body: String = body
@@ -188,16 +197,34 @@ async fn unexpected(step: &str, response: reqwest::Response) -> QbError {
         .chars()
         .take(80)
         .collect();
-    QbError::Unavailable(if body.is_empty() {
+    let reason = if body.is_empty() {
         format!("{step} answered HTTP {status}")
     } else {
         format!("{step} answered HTTP {status}: {body}")
-    })
+    };
+    if release {
+        QbError::Release(reason)
+    } else {
+        QbError::Unavailable(reason)
+    }
 }
 
 fn unavailable(error: reqwest::Error) -> QbError {
     // `without_url`: the reason must not echo the address with credentials.
     QbError::Unavailable(error.without_url().to_string())
+}
+
+/// The `name=value` pair of a session cookie from one `Set-Cookie` header.
+/// The name is `SID` or starts with `QBT_SID_`, and a clearing cookie with an
+/// empty value is skipped.
+fn session_cookie(header: &str) -> Option<String> {
+    let pair = header.split(';').next()?.trim();
+    let (name, value) = pair.split_once('=')?;
+    if value.trim().is_empty() {
+        return None;
+    }
+    let name = name.trim();
+    (name == "SID" || name.starts_with("QBT_SID_")).then(|| pair.to_owned())
 }
 
 impl QbClient {
@@ -211,7 +238,8 @@ impl QbClient {
         }
     }
 
-    /// Logs in and returns the session cookie (`SID=...`).
+    /// Logs in and returns the session cookie (`SID=...` or
+    /// `QBT_SID_<port>=...`, under the name qBittorrent gave it).
     async fn login(&self, username: &str, password: &str) -> Result<String, QbError> {
         let response = self
             .http
@@ -239,13 +267,11 @@ impl QbClient {
             .get_all(SET_COOKIE)
             .iter()
             .filter_map(|value| value.to_str().ok())
-            .find(|cookie| cookie.starts_with("SID="))
-            .and_then(|cookie| cookie.split(';').next())
-            .map(str::to_owned);
-        let body = response.text().await.map_err(unavailable)?;
+            .find_map(session_cookie);
         if status == StatusCode::NO_CONTENT {
             return Ok(cookie.unwrap_or_default());
         }
+        let body = response.text().await.map_err(unavailable)?;
         match (body.trim(), cookie) {
             ("Fails.", _) => Err(QbError::Credentials),
             // With "bypass authentication for localhost" there is no cookie.
@@ -306,6 +332,19 @@ impl QbClient {
         path: &str,
         build: impl Fn(RequestBuilder) -> RequestBuilder,
     ) -> Result<Response, QbError> {
+        self.call_with(step, method, path, build, false).await
+    }
+
+    /// `call`, with `release_refusals` set for calls that add one release:
+    /// a 4xx answer to those is about the release, not the client.
+    async fn call_with(
+        &self,
+        step: &str,
+        method: Method,
+        path: &str,
+        build: impl Fn(RequestBuilder) -> RequestBuilder,
+        release_refusals: bool,
+    ) -> Result<Response, QbError> {
         let url = format!("{}{path}", self.base_url);
         let mut stale: Option<String> = None;
         loop {
@@ -337,7 +376,10 @@ impl QbClient {
                 (StatusCode::FORBIDDEN, QbAuth::Password { .. }) => {
                     return Err(QbError::Credentials);
                 }
-                _ => return Err(unexpected(step, response).await),
+                _ => {
+                    let release = release_refusals && response.status().is_client_error();
+                    return Err(unexpected_answer(step, response, release).await);
+                }
             }
         }
     }
@@ -394,23 +436,29 @@ impl QbClient {
             // qBittorrent fetches a torrent URL itself, so an http(s) URL
             // passes the forwarded URL check (docs/11) before it is sent on.
             Ok("http" | "https") => {
-                check_forwarded_url(url).await?;
+                check_forwarded_url(url)
+                    .await
+                    .map_err(|error| QbError::Release(error.to_string()))?;
             }
             _ => {
-                return Err(QbError::Unavailable(
+                return Err(QbError::Release(
                     "only a magnet link or an http(s) torrent URL can be added".to_owned(),
                 ));
             }
         }
         self.ensure_category(category).await?;
         let response = self
-            .call("the add call", Method::POST, "/api/v2/torrents/add", |r| {
-                r.form(&[("urls", url), ("category", category)])
-            })
+            .call_with(
+                "the add call",
+                Method::POST,
+                "/api/v2/torrents/add",
+                |r| r.form(&[("urls", url), ("category", category)]),
+                true,
+            )
             .await?;
         // qBittorrent answers 200 with `Ok.` or `Fails.`.
         if response.text().await.map_err(unavailable)?.trim() == "Fails." {
-            return Err(QbError::Unavailable(
+            return Err(QbError::Release(
                 "qBittorrent did not accept the torrent".to_owned(),
             ));
         }
@@ -678,6 +726,88 @@ mod tests {
             client(&server, "x").test().await,
             Err(QbError::Unavailable(_))
         ));
+    }
+
+    #[test]
+    fn a_session_cookie_is_a_trimmed_name_value_pair() {
+        assert_eq!(
+            session_cookie("SID=abc; HttpOnly; path=/").as_deref(),
+            Some("SID=abc")
+        );
+        assert_eq!(
+            session_cookie("  QBT_SID_8080=abc123 ; path=/").as_deref(),
+            Some("QBT_SID_8080=abc123")
+        );
+        assert_eq!(session_cookie("SID="), None);
+        assert_eq!(session_cookie("QBT_SID_8080=; path=/"), None);
+        assert_eq!(session_cookie("SID"), None);
+        assert_eq!(session_cookie("OTHER=abc; path=/"), None);
+        assert_eq!(session_cookie("OTHER; SID=abc"), None);
+    }
+
+    #[tokio::test]
+    async fn a_5_2_login_cookie_is_kept_under_its_own_name() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/auth/login"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .append_header("set-cookie", "PROXY_SESSION=proxy; path=/")
+                    .append_header("set-cookie", "QBT_SID_8080=abc123; HttpOnly; path=/")
+                    .set_body_string("Ok."),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/app/version"))
+            .and(header("cookie", "QBT_SID_8080=abc123"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("v5.2.0"))
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client(&server, Default::default()).test().await.as_deref(),
+            Ok("v5.2.0")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_clearing_cookie_before_the_real_one_is_skipped() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/auth/login"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .append_header("set-cookie", "QBT_SID_8080=; HttpOnly; path=/")
+                    .append_header("set-cookie", "QBT_SID_8080=abc123; HttpOnly; path=/")
+                    .set_body_string("Ok."),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/app/version"))
+            .and(header("cookie", "QBT_SID_8080=abc123"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("v5.2.0"))
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client(&server, Default::default()).test().await.as_deref(),
+            Ok("v5.2.0")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_204_login_without_a_cookie_works_for_localhost_bypass() {
+        let server = MockServer::start().await;
+        login_answer(&server, ResponseTemplate::new(204)).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/app/version"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("v5.2.0"))
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client(&server, Default::default()).test().await.as_deref(),
+            Ok("v5.2.0")
+        );
     }
 
     #[tokio::test]
@@ -972,7 +1102,7 @@ Found",
     }
 
     #[tokio::test]
-    async fn a_refused_or_unsupported_add_is_an_error() {
+    async fn a_refused_or_unsupported_add_is_a_release_error() {
         let server = MockServer::start().await;
         let client = logged_in(&server).await;
         categories_answer(&server, CATEGORIES).await;
@@ -985,11 +1115,17 @@ Found",
             client
                 .add("unseenarr", "https://example.org/1.torrent")
                 .await,
-            Err(QbError::Unavailable(_))
+            Err(QbError::Release(_))
         ));
         // A file path is never passed on to the client.
-        assert!(client.add("unseenarr", "file:///etc/passwd").await.is_err());
-        assert!(client.add("unseenarr", "not a url").await.is_err());
+        assert!(matches!(
+            client.add("unseenarr", "file:///etc/passwd").await,
+            Err(QbError::Release(_))
+        ));
+        assert!(matches!(
+            client.add("unseenarr", "not a url").await,
+            Err(QbError::Release(_))
+        ));
         // qBittorrent fetches a torrent URL itself, so a URL in a blocked
         // address class never reaches it (docs/11).
         for url in [
@@ -1002,11 +1138,37 @@ Found",
         ] {
             assert_eq!(
                 client.add("unseenarr", url).await,
-                Err(QbError::Url(UrlError::Address)),
+                Err(QbError::Release(UrlError::Address.to_string())),
                 "{url}"
             );
         }
         assert_eq!(requests_to(&server, "/api/v2/torrents/add").await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_add_4xx_is_a_release_error_and_a_5xx_is_unavailable() {
+        for (status, release) in [(415, true), (500, false)] {
+            let server = MockServer::start().await;
+            let client = logged_in(&server).await;
+            categories_answer(&server, CATEGORIES).await;
+            Mock::given(method("POST"))
+                .and(path("/api/v2/torrents/add"))
+                .respond_with(ResponseTemplate::new(status).set_body_string("no"))
+                .mount(&server)
+                .await;
+            let error = client
+                .add("unseenarr", "https://example.org/1.torrent")
+                .await
+                .unwrap_err();
+            if release {
+                assert!(matches!(error, QbError::Release(_)), "{status}: {error}");
+            } else {
+                assert!(
+                    matches!(error, QbError::Unavailable(_)),
+                    "{status}: {error}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -1119,6 +1281,47 @@ Found",
         client.torrents("unseenarr").await.unwrap();
         client.torrents("unseenarr").await.unwrap();
         assert_eq!(client.test().await.as_deref(), Ok("v5.0.0"));
+    }
+
+    #[tokio::test]
+    async fn a_403_on_a_5_2_cookie_logs_in_again() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/auth/login"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("set-cookie", "QBT_SID_8080=old; path=/")
+                    .set_body_string("Ok."),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/auth/login"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("set-cookie", "QBT_SID_8080=new; path=/")
+                    .set_body_string("Ok."),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/info"))
+            .and(header("cookie", "QBT_SID_8080=old"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("Forbidden"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/info"))
+            .and(header("cookie", "QBT_SID_8080=new"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(INFO))
+            .mount(&server)
+            .await;
+        let client = client(&server, Default::default());
+        assert_eq!(client.torrents("unseenarr").await.unwrap().len(), 2);
+        assert_eq!(client.torrents("unseenarr").await.unwrap().len(), 2);
     }
 
     #[tokio::test]

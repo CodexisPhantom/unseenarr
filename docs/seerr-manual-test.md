@@ -39,7 +39,8 @@ docker compose -f docker-compose.seerr.yml up --build
 ```
 
 The Unseenarr image builds from this checkout, so the run tests the code in
-the tree, not the published image. Ports bind `127.0.0.1` only
+the tree, not a release image. No release image is published yet. Ports
+bind `127.0.0.1` only
 (`UNSEENARR_PORT`, `SEERR_PORT` and `QBITTORRENT_PORT` override the host
 side). On a fresh data volume, create the library and download folders once
 (the app user cannot write to a root-owned volume):

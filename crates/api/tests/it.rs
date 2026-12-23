@@ -30,6 +30,7 @@ mod library;
 mod library_access_scope;
 mod logs;
 mod lookup;
+mod mcp;
 mod me;
 mod metrics;
 mod missing_search;

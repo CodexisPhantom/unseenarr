@@ -91,6 +91,7 @@ Settings. A missing row means the default below.
 | `tasks.backup_interval_hours` | `24` | `settings:manage` |
 | `auth.session_days` | `30`; sliding session lifetime in days (1 to 3650). Read at startup, so a change applies after a restart | `settings:manage` |
 | `auth.require_two_factor` | `off` (`off`, `owners`, `all`) | `settings:manage` |
+| `mcp.enabled` | `true`; when `false`, `/mcp` answers 404. Read from `UNSEENARR_SETTING_MCP_ENABLED` or the `settings` table only; there is no settings API route yet | not editable through the API |
 | `subtitles.default_profile_id` | none | `subtitles:manage` |
 | `subtitles.minimum_score` | `60` | `subtitles:manage` |
 | `subtitles.exclude_machine_translated` | `true` | `subtitles:manage` |

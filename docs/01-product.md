@@ -59,9 +59,10 @@ Milestones M0 to M11 are shipped. They contain:
 - Compatibility: import from running Radarr, Sonarr and Prowlarr instances,
   the Radarr and Sonarr API subsets that Seerr needs, and the Recyclarr
   endpoints.
-- Operations: one Docker image, published to two registries; integration
-  secrets encrypted at rest; two-factor authentication and passkeys; a
-  request and approval flow; a recycle bin; sub-path hosting.
+- Operations: one Docker image, with publication to two registries pending
+  the first successful release; integration secrets encrypted at rest;
+  two-factor authentication and passkeys; a request and approval flow; a
+  recycle bin; sub-path hosting.
 
 V1 itself was milestones M0 to M6. Still out of scope: delay profiles and
 import lists (design: ADR 0014, #462).
@@ -76,7 +77,7 @@ import lists (design: ADR 0014, #462).
 | M3 | Torznab indexers, proxy, SSRF check on outbound URLs, quality size limits, custom formats, manual search, scored results |
 | M4 | qBittorrent handoff, live queue, import with Radarr naming, sidecar subtitles, removal after seeding |
 | M5 | Scheduler, RSS sync, automatic search, upgrades, blocklist, new movies of monitored collections, TRaSH guides, log viewer |
-| M6 | Import from Radarr, `/radarr/api/v3` subset, Seerr verified, images published |
+| M6 | Import from Radarr, `/radarr/api/v3` subset, Seerr verified, image publication pending the first successful release |
 | M7 | Shows, seasons, episodes, season packs, TVDB as a second metadata provider |
 | M8 | Adopt and import Sonarr, `/sonarr/api/v3` subset |
 | M9 | Newznab, SABnzbd |

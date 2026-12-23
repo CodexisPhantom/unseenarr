@@ -22,6 +22,9 @@ the design document that owns the topic.
 You need:
 
 - Docker with the Compose plugin.
+- Git, to clone the repository.
+- Network access, a few GB of disk space, and a few GB of RAM for the
+  first source build.
 - Disk space for downloads and the library. Keep both under one folder,
   `/data` in the example compose file, so imports can hardlink instead of
   copying. See [09-filesystem.md](09-filesystem.md).
@@ -36,8 +39,15 @@ You need:
 
 ## Install with Docker Compose
 
-The repository root holds `docker-compose.example.yml`. Copy it to
-`docker-compose.yml` next to where you keep your stack, then adjust:
+Unseenarr has no published image yet, so the example builds from source.
+Clone the repository, then copy the example to `docker-compose.yml` in the
+checkout root and adjust it:
+
+```bash
+git clone https://github.com/CodexisPhantom/unseenarr.git
+cd unseenarr
+cp docker-compose.example.yml docker-compose.yml
+```
 
 1. Set `PUID` and `PGID` on the Unseenarr, qBittorrent, and SABnzbd
    services to a host user and group that can write to your `/data`
@@ -61,14 +71,19 @@ The repository root holds `docker-compose.example.yml`. Copy it to
 5. Start the stack:
 
    ```bash
-   docker compose up -d
+   docker compose up -d --build
    ```
 
-The example pulls `ghcr.io/codexisphantom/unseenarr:latest`. To build from
-a checkout instead, replace the `image` line on the Unseenarr service with
-`build: .` and put the compose file at the checkout root, or point `build:`
-at the checkout path, for example `build: /path/to/checkout`. Then run
-`docker compose up -d --build`.
+Run the commands from the checkout root. The `build: .` line on the
+Unseenarr service uses that directory as the build context. The first build
+compiles the frontend and the Rust binary, so it takes several minutes and
+needs network access, a few GB of disk space, and a few GB of RAM. Later
+starts reuse the image. Run `docker compose up -d --build` again after you
+pull changes to the checkout.
+
+No prebuilt image is published yet. When a release image is published,
+[13-deployment.md](13-deployment.md) records its registry path and tags.
+Until then, the example and this guide build from source.
 
 Publish ports bind `127.0.0.1` on purpose. Unseenarr answers at
 `http://localhost:7979`, qBittorrent at `http://localhost:8080`, and
@@ -767,7 +782,7 @@ tasks and runs one now. Intervals live in settings. See the tasks rows in
 | An API key from Seerr shows up in a proxy access log | Treat the log as secret-bearing. Revoke the key, create a new one in Unseenarr, and put the new key in Seerr. Change the proxy to log the path without the query string |
 | Radarr import report shows skipped or failed rows | Read the notes in the report. Fix the source, the key, or the path mapping, then run the import again. Re-running creates nothing twice |
 | Sonarr import report shows skipped or failed rows | Read the notes in the report. Fix the source, the key, or the path mapping, then run the import again. Re-running creates nothing twice |
-| Startup refuses a database or says downgrades are not supported | The database or backup is from a newer schema than this build supports. Update the image, or restore the pre-migration backup. See [Backup and restore](#backup-and-restore) |
+| Startup refuses a database or says downgrades are not supported | The database or backup is from a newer schema than this build supports. Update the checkout and rebuild, or once a published image exists, pull the new image and restart. Otherwise restore the pre-migration backup. See [Backup and restore](#backup-and-restore) |
 
 Still stuck? Download a log file from System, Logs and open an issue with
 it. No secret should appear in the file. Take the `?apikey=` warning in
@@ -779,7 +794,7 @@ Run this list in a clean environment to verify a new install. You need
 your own TMDB key, an indexer, and a download client for the steps that
 say so.
 
-- [ ] `docker compose up -d` starts the stack. `http://localhost:7979`
+- [ ] `docker compose up -d --build` starts the stack. `http://localhost:7979`
   shows the setup page. Create the Owner account. The setup page never
   shows again.
 - [ ] Under Settings, set the TMDB key. Add the `/data/movies` root

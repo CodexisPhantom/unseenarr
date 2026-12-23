@@ -4,9 +4,9 @@
 //! The release comes from the short-lived search cache (15 minutes by
 //! default), so a grab never asks an indexer again and the indexer's
 //! download URL stays on the server. The cached acceptance is a snapshot:
-//! a grab rechecks the blocklist and whether the movie profile is still
-//! wanted (no file, or below its cutoff) against the current database
-//! before anything is sent to a client.
+//! a grab rechecks the blocklist and whether the movie profile or the
+//! show's covered episodes are still wanted (no file, or below its cutoff)
+//! against the current database before anything is sent to a client.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use unseenarr_core::permission::Permission;
 use unseenarr_core::qbittorrent::QbClient;
+use unseenarr_core::quality::Quality;
 use unseenarr_core::search::{CachedRelease, CachedTarget};
 use utoipa::ToSchema;
 
@@ -26,6 +27,41 @@ use crate::AppState;
 use crate::access::{ReleaseGrab, Require, ensure_root_folder_access};
 use crate::download_clients::{ConnectedClient, connect, qb_error, sab_error};
 use crate::error::Problem;
+
+/// The URL the download client is sent: the magnet link when there is one,
+/// else the torrent or NZB URL.
+pub(crate) fn download_link(release: &CachedRelease) -> Option<&str> {
+    release
+        .magnet_url
+        .as_deref()
+        .or(release.download_url.as_deref())
+}
+
+/// The message when the release's movie profile or show episodes already have
+/// an active download; the grab is refused before the client is asked.
+pub(crate) async fn active_download(
+    state: &AppState,
+    release: &CachedRelease,
+) -> Result<Option<&'static str>, Problem> {
+    let already_active = match &release.target {
+        CachedTarget::Movie {
+            movie_profile_id, ..
+        } => db::downloads::has_active_for_profile(&state.db, *movie_profile_id).await,
+        CachedTarget::Tv {
+            show_profile_id: Some(link),
+            episode_ids,
+            ..
+        } => db::downloads::has_active_for_show_profile(&state.db, *link, episode_ids).await,
+        CachedTarget::Tv { episode_ids, .. } => {
+            db::downloads::has_active_for_episodes(&state.db, episode_ids).await
+        }
+    }
+    .map_err(failed)?;
+    Ok(already_active.then_some(match &release.target {
+        CachedTarget::Movie { .. } => "The movie profile already has an active download",
+        CachedTarget::Tv { .. } => "An episode in this release already has an active download",
+    }))
+}
 
 /// SABnzbd's client kind; every other kind speaks qBittorrent.
 const SABNZBD: &str = "sabnzbd";
@@ -36,17 +72,28 @@ const ADDED_TORRENT_ATTEMPTS: usize = 10;
 /// Pause between two listings of the category.
 const ADDED_TORRENT_DELAY: Duration = Duration::from_millis(500);
 
-/// One lock per movie profile or show, so that the one-active-download
-/// guard and the add cannot interleave with another grab of the same
-/// profile or show.
+/// Lock key for one movie title, shared by grabs and deletes of that movie.
+/// The `title:` prefix keeps it apart from the profile keys.
+pub(crate) fn movie_title_lock_key(id: i32) -> String {
+    format!("title:movie:{id}")
+}
+
+/// Lock key for one show title, shared by grabs and deletes of that show.
+pub(crate) fn show_title_lock_key(id: i32) -> String {
+    format!("title:show:{id}")
+}
+
+/// One lock per title, movie profile or show, so that the one-active-download
+/// guard and the add cannot interleave with another grab of the same profile
+/// or show, and a grab cannot interleave with a delete of the same title.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ProfileLocks {
     locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
 }
 
 impl ProfileLocks {
-    /// Waits for the turn of `key` (a movie profile or a show); dropping the
-    /// guard frees the next caller.
+    /// Waits for the turn of `key` (a title, movie profile or show); dropping
+    /// the guard frees the next caller.
     pub(crate) async fn acquire(&self, key: &str) -> OwnedMutexGuard<()> {
         let lock = {
             let mut locks = self.locks.lock().expect("profile locks");
@@ -146,6 +193,14 @@ pub(crate) async fn send_to_client(
         Movie(db::movies::Movie),
         Tv(db::entities::shows::Model),
     }
+    // The title lock comes before the profile lock and stays held through
+    // the client add and the insert, so a delete of the same title cannot
+    // remove the row this grab creates.
+    let title_key = match &release.target {
+        CachedTarget::Movie { movie_id, .. } => movie_title_lock_key(*movie_id),
+        CachedTarget::Tv { show_id, .. } => show_title_lock_key(*show_id),
+    };
+    let _title_guard = state.grabs.acquire(&title_key).await;
     let resolved = match &release.target {
         CachedTarget::Movie { movie_id, .. } => Resolved::Movie(
             db::movies::find(&state.db, *movie_id)
@@ -182,24 +237,7 @@ pub(crate) async fn send_to_client(
         },
     };
     let _guard = state.grabs.acquire(&lock_key).await;
-    let already_active = match &release.target {
-        CachedTarget::Movie {
-            movie_profile_id, ..
-        } => db::downloads::has_active_for_profile(&state.db, *movie_profile_id).await,
-        CachedTarget::Tv {
-            show_profile_id: Some(link),
-            ..
-        } => db::downloads::has_active_for_show_profile(&state.db, *link).await,
-        CachedTarget::Tv { episode_ids, .. } => {
-            db::downloads::has_active_for_episodes(&state.db, episode_ids).await
-        }
-    }
-    .map_err(failed)?;
-    if already_active {
-        let message = match &release.target {
-            CachedTarget::Movie { .. } => "The movie profile already has an active download",
-            CachedTarget::Tv { .. } => "An episode in this release already has an active download",
-        };
+    if let Some(message) = active_download(state, release).await? {
         return Err(Problem::conflict("download_exists", message));
     }
     // The cached `accepted` flag is a snapshot from search time and can be
@@ -227,18 +265,38 @@ pub(crate) async fn send_to_client(
         {
             return Err(Problem::validation("id", "the release is on the blocklist"));
         }
-        if !unseenarr_core::scoring::wants_file(
-            &input.profile,
-            input.upgrade_allowed,
-            input.existing,
-        ) {
-            return Err(Problem::validation(
-                "id",
-                "the movie profile already meets its cutoff",
-            ));
+        if let Some(existing) = input.existing {
+            if !input.upgrade_allowed {
+                return Err(Problem::validation(
+                    "id",
+                    "the movie profile does not allow upgrades",
+                ));
+            }
+            let quality = Quality::from_id(release.quality_id).unwrap_or(Quality::Unknown);
+            let version = unseenarr_core::release::parse(&release.title).version;
+            if !unseenarr_core::scoring::release_upgrades_file(
+                &input.profile,
+                input.upgrade_allowed,
+                existing,
+                quality,
+                release.custom_format_score,
+                version,
+            ) {
+                let message = if unseenarr_core::scoring::below_cutoff(&input.profile, existing) {
+                    "the release does not upgrade the existing movie file"
+                } else {
+                    "the movie profile already meets its cutoff"
+                };
+                return Err(Problem::validation("id", message));
+            }
         }
     }
-    if let CachedTarget::Tv { show_id, .. } = &release.target
+    if let CachedTarget::Tv {
+        show_id,
+        episode_ids,
+        quality_profile_id,
+        show_profile_id,
+    } = &release.target
         && let Resolved::Tv(_) = &resolved
     {
         let blocklisted = db::downloads::blocklisted_titles_for_show(&state.db, *show_id)
@@ -251,6 +309,15 @@ pub(crate) async fn send_to_client(
         {
             return Err(Problem::validation("id", "the release is on the blocklist"));
         }
+        ensure_tv_release_is_wanted(
+            state,
+            *show_id,
+            episode_ids,
+            *quality_profile_id,
+            *show_profile_id,
+            release,
+        )
+        .await?;
     }
     // Every database prerequisite is resolved before the client is asked, so a
     // failure here leaves the client untouched.
@@ -279,11 +346,9 @@ pub(crate) async fn send_to_client(
         };
         Problem::conflict("no_download_client", message)
     })?;
-    let url = release
-        .magnet_url
-        .clone()
-        .or_else(|| release.download_url.clone())
-        .ok_or_else(|| Problem::validation("id", "the release has no download link"))?;
+    let url = download_link(release)
+        .ok_or_else(|| Problem::validation("id", "the release has no download link"))?
+        .to_owned();
     let category = client.model.category.clone();
     let connected = connect(state, &client.model)?;
     let client_download_id = match &connected {
@@ -479,6 +544,127 @@ pub(crate) async fn send_to_client(
     })
 }
 
+/// Checks that the release is still wanted under its show profile
+/// (docs/05-api.md, "Release search and grab"). A pack is refused only when
+/// no covered episode is wanted. Every refusal names the `id` field, since
+/// the grab body carries only the cached release id.
+async fn ensure_tv_release_is_wanted(
+    state: &AppState,
+    show_id: i32,
+    episode_ids: &[i32],
+    quality_profile_id: i32,
+    show_profile_id: Option<i32>,
+    release: &CachedRelease,
+) -> Result<(), Problem> {
+    if quality_profile_id != 0 {
+        let model = db::profiles::find(&state.db, quality_profile_id)
+            .await
+            .map_err(failed)?;
+        let Some(model) = model else {
+            return Err(Problem::validation(
+                "id",
+                "the show quality profile was deleted",
+            ));
+        };
+        if model.media_kind != db::profiles::SHOW {
+            return Err(Problem::validation(
+                "id",
+                "the quality profile is no longer a show profile",
+            ));
+        }
+        let links = db::shows::profiles_of(&state.db, show_id)
+            .await
+            .map_err(failed)?;
+        let current = links
+            .iter()
+            .find(|link| link.quality_profile_id == quality_profile_id);
+        match (show_profile_id, current) {
+            (Some(_), None) => {
+                return Err(Problem::validation(
+                    "id",
+                    "the show quality profile is no longer attached to the show",
+                ));
+            }
+            (None, None) if !links.is_empty() => {
+                return Err(Problem::validation(
+                    "id",
+                    "the show quality profile is no longer attached to the show",
+                ));
+            }
+            (Some(link), Some(current)) if current.id != link => {
+                return Err(Problem::validation(
+                    "id",
+                    "the show profile changed since the search",
+                ));
+            }
+            _ => {}
+        }
+    }
+    let input = if quality_profile_id == 0 {
+        crate::tv_releases::default_tv_scoring_input(state).await?
+    } else {
+        crate::tv_releases::tv_scoring_input(state, show_id, Some(quality_profile_id)).await?
+    };
+    if input.quality_profile_id != quality_profile_id || input.show_profile_id != show_profile_id {
+        return Err(Problem::validation(
+            "id",
+            "the show profile changed since the search",
+        ));
+    }
+    let existing = crate::tv_releases::existing_episode_files(
+        state,
+        show_id,
+        input.show_profile_id,
+        &input.scored_formats,
+    )
+    .await?;
+    let quality = Quality::from_id(release.quality_id).unwrap_or(Quality::Unknown);
+    let version = unseenarr_core::tv_release::parse(&release.title).version;
+    let covered = episode_ids.len();
+    let mut wanted = false;
+    let mut all_cutoff_met = true;
+    let mut covers_blocked = false;
+    for id in episode_ids {
+        match existing.get(id) {
+            None => wanted = true,
+            Some(file) => {
+                let covers_ok = file.covers <= covered;
+                if !covers_ok {
+                    covers_blocked = true;
+                }
+                if covers_ok
+                    && unseenarr_core::scoring::release_upgrades_file(
+                        &input.profile,
+                        input.upgrade_allowed,
+                        file.existing,
+                        quality,
+                        release.custom_format_score,
+                        version,
+                    )
+                {
+                    wanted = true;
+                }
+                if unseenarr_core::scoring::below_cutoff(&input.profile, file.existing) {
+                    all_cutoff_met = false;
+                }
+            }
+        }
+    }
+    if wanted {
+        return Ok(());
+    }
+    let message = if !input.upgrade_allowed {
+        "the show profile does not allow upgrades"
+    } else if all_cutoff_met {
+        "the show profile already meets its cutoff"
+    } else if covers_blocked {
+        "the release covers fewer episodes than an existing file"
+    } else {
+        "the release does not upgrade the existing episode files"
+    };
+    Err(Problem::validation("id", message))
+}
+
 /// Finds the torrent qBittorrent added for a release whose add call reported
 /// no hash. It lists the category until the torrent appears, by the release
 /// info hash when one is known and otherwise by an exact name match. When
@@ -519,7 +705,7 @@ async fn find_added_torrent(
     }
     Err(Problem::new(
         StatusCode::BAD_GATEWAY,
-        "client_torrent_missing",
+        "release_torrent_missing",
         "The client accepted the release but did not list it",
     ))
 }
@@ -537,7 +723,7 @@ fn serves(client: &db::download_clients::Client, target_tags: &[i32]) -> bool {
 /// number wins; equal priorities fall back to name order, which is the
 /// order `list` returns and the choice before priority existed. No match
 /// is `None`, and the caller refuses the grab.
-fn choose_client<'a>(
+pub(crate) fn choose_client<'a>(
     clients: &'a [db::download_clients::Client],
     usenet: bool,
     target_tags: &[i32],
@@ -780,7 +966,7 @@ mod tests {
             Duration::ZERO,
         )
         .await;
-        assert_eq!(missing.unwrap_err().code, "client_torrent_missing");
+        assert_eq!(missing.unwrap_err().code, "release_torrent_missing");
         server.verify().await;
     }
 
@@ -801,7 +987,7 @@ mod tests {
             .await;
         let missing =
             find_added_torrent(&client(&server), CATEGORY, TITLE, None, 2, Duration::ZERO).await;
-        assert_eq!(missing.unwrap_err().code, "client_torrent_missing");
+        assert_eq!(missing.unwrap_err().code, "release_torrent_missing");
         server.verify().await;
     }
 }

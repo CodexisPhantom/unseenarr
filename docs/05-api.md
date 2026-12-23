@@ -123,6 +123,20 @@ the movie itself. Removing the primary profile answers 409
 cannot be removed (`last_profile`), so a movie always has exactly one
 primary profile.
 
+## Deleting movies and shows
+
+`DELETE /api/v1/movies/{id}` and `DELETE /api/v1/shows/{id}`
+(`library:delete`) refuse with 409 `active_downloads` while the title has a
+download outside the final states (`imported`, `failed`, `removed`). The
+problem detail lists each active release title and its state. The request
+changes nothing, including the folder when `deleteFiles=true` and the
+import exclusion when `addImportExclusion=true`. Remove or finish the
+downloads in the queue first. Rows in a final state do not block the delete
+and are removed with the title. A torrent that finished importing and is
+still seeding stays in the download client; deleting the title does not
+remove it. The Radarr and Sonarr compatible deletes follow the same rule
+([14-compatibility.md](14-compatibility.md)).
+
 ## History
 
 `GET /api/v1/history` (`queue:read`) returns one page of history rows,
@@ -314,11 +328,14 @@ by a successful grab; a failed grab leaves it usable until it expires.
 Acceptance is judged at search time. A later grab rechecks only the facts
 that can change while the cache entry lives: the profile must still have
 no active download, the release must not have been blocklisted since, and
-the profile must still be wanted (no file, or a file below its cutoff
-while upgrades are allowed). A grab that fails these rechecks answers 422
-and sends nothing to a download client, whatever the cached verdict was.
-The RSS sync and the automatic searches grab only freshly scored releases,
-per wanted movie profile; they go through the same rechecks.
+the profile must still be wanted: no file, or a file the release upgrades
+under the profile's upgrade rules, including a higher revision of the same
+quality and format score. A TV pack grab is refused only when no covered
+episode is wanted under its show profile. A grab that fails these rechecks
+answers 422 and sends nothing to a download client, whatever the cached
+verdict was. The RSS sync and the automatic searches grab only freshly
+scored releases, per wanted movie profile; they go through the same
+rechecks.
 
 `searchOnAdd` on `POST /movies` (and `searchForMovie` in the compat API)
 runs a search only when the caller also holds `search:run` in the new
