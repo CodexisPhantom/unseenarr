@@ -138,7 +138,25 @@ pub async fn list(db: &DatabaseConnection, user_id: Option<&str>) -> Result<Vec<
 }
 
 pub async fn find(db: &DatabaseConnection, id: i32) -> Result<Option<ApiKey>, DbErr> {
-    Ok(list(db, None).await?.into_iter().find(|key| key.id == id))
+    let sql = format!("{SELECT} AND k.id = ? ORDER BY k.id");
+    let Some(row) = db
+        .query_one_raw(statement(db, &sql, vec![id.into()]))
+        .await?
+    else {
+        return Ok(None);
+    };
+    let mut key = key_from(&row)?;
+    key.permissions = db
+        .query_all_raw(statement(
+            db,
+            "SELECT permission FROM api_key_permissions WHERE api_key_id = ?",
+            vec![key.id.into()],
+        ))
+        .await?
+        .iter()
+        .map(|row| row.try_get("", "permission"))
+        .collect::<Result<_, _>>()?;
+    Ok(Some(key))
 }
 
 /// Revokes a key. Returns false when there is no such key or it was revoked.
@@ -256,6 +274,25 @@ mod tests {
         let second = find(&db, key.id).await.unwrap().unwrap().last_used_at;
         assert!(first.is_some());
         assert_eq!(first, second);
+    }
+
+    #[tokio::test]
+    async fn find_loads_only_the_requested_key() {
+        let (db, _dir) = temp_db().await;
+        insert_user(&db, "u1").await;
+        insert_user(&db, "u2").await;
+        let first = create(&db, "u1", "A", "h1", "p1", &set(&["library:read"]))
+            .await
+            .unwrap();
+        create(&db, "u2", "B", "h2", "p2", &set(&["queue:read"]))
+            .await
+            .unwrap();
+
+        let found = find(&db, first.id).await.unwrap().unwrap();
+        assert_eq!(found.id, first.id);
+        assert_eq!(found.user_id, "u1");
+        assert_eq!(found.permissions, set(&["library:read"]));
+        assert!(find(&db, 999_999).await.unwrap().is_none());
     }
 
     #[tokio::test]
