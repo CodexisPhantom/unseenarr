@@ -5484,29 +5484,31 @@ export interface components {
         };
         /**
          * @description Changes an import source. An absent field keeps its stored value; `null`
-         *     clears `targetQualityProfileId`, `remotePath` and `localPath`. The kind,
-         *     position and import map stay.
+         *     clears `targetQualityProfileId`, `remotePath` and `localPath`. The other
+         *     fields reject `null`. The kind, position and import map stay.
          */
         SourcePatch: {
             /**
              * Format: password
-             * @description A new key. Absent keeps the stored key.
+             * @description A new key. Absent keeps the stored key; needed when `url` changes.
              */
-            apiKey?: string | null;
-            importQualityDefinitions?: boolean | null;
+            apiKey?: string;
+            importQualityDefinitions?: boolean;
             /** @description `null` clears the local path with `remotePath`. */
             localPath?: string | null;
-            name?: string | null;
+            /** @description Absent keeps the stored name. */
+            name?: string;
             /** @description `null` clears the remote path with `localPath`. */
             remotePath?: string | null;
             /** @description Replaces the resource groups. An empty list imports every group. */
-            resources?: string[] | null;
+            resources?: string[];
             /**
              * Format: int32
              * @description `null` clears the target quality profile.
              */
             targetQualityProfileId?: number | null;
-            url?: string | null;
+            /** @description Absent keeps the stored URL. A different URL needs `apiKey`. */
+            url?: string;
         };
         /**
          * @description One field of a custom format specification. Preserves extra Radarr metadata
@@ -8265,7 +8267,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Another source has this URL */
+            /** @description An import of this source is running, or another source has this URL */
             409: {
                 headers: {
                     [name: string]: unknown;

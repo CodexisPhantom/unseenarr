@@ -3049,7 +3049,7 @@
             }
           },
           "409": {
-            "description": "Another source has this URL",
+            "description": "An import of this source is running, or another source has this URL",
             "content": {
               "application/json": {
                 "schema": {
@@ -19049,21 +19049,15 @@
       },
       "SourcePatch": {
         "type": "object",
-        "description": "Changes an import source. An absent field keeps its stored value; `null`\nclears `targetQualityProfileId`, `remotePath` and `localPath`. The kind,\nposition and import map stay.",
+        "description": "Changes an import source. An absent field keeps its stored value; `null`\nclears `targetQualityProfileId`, `remotePath` and `localPath`. The other\nfields reject `null`. The kind, position and import map stay.",
         "properties": {
           "apiKey": {
-            "type": [
-              "string",
-              "null"
-            ],
+            "type": "string",
             "format": "password",
-            "description": "A new key. Absent keeps the stored key."
+            "description": "A new key. Absent keeps the stored key; needed when `url` changes."
           },
           "importQualityDefinitions": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           },
           "localPath": {
             "type": [
@@ -19073,10 +19067,8 @@
             "description": "`null` clears the local path with `remotePath`."
           },
           "name": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string",
+            "description": "Absent keeps the stored name."
           },
           "remotePath": {
             "type": [
@@ -19086,10 +19078,7 @@
             "description": "`null` clears the remote path with `localPath`."
           },
           "resources": {
-            "type": [
-              "array",
-              "null"
-            ],
+            "type": "array",
             "items": {
               "type": "string"
             },
@@ -19104,10 +19093,8 @@
             "description": "`null` clears the target quality profile."
           },
           "url": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string",
+            "description": "Absent keeps the stored URL. A different URL needs `apiKey`."
           }
         }
       },
