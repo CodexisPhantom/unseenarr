@@ -421,6 +421,15 @@ turn left open without a terminal part is closed with an `error` part on
 startup, before the next user message, or when the thread is read with no
 turn running.
 
+During a chat turn the model receives only the catalog's read tools the caller
+may use, with their input schemas. Tool calls run in process with the caller
+attached, and the caller's live permissions and library scope are checked when
+the tool executes. Results return to the model as quoted data with a source
+label, truncated to 8,000 characters, with the provider API key redacted. A
+turn runs at most 8 tool iterations, and an identical repeated call is refused
+in the turn. Each executed call writes an `ai.tool_called` audit row with the
+thread id as target and the tool name in `data`.
+
 `GET /api/v1/ai/threads/{id}/stream?after=seq` is `text/event-stream`. It
 replays stored parts with `seq` greater than `after` (default 0), then
 follows live; every frame has `id: <seq>`, `event: part` and data

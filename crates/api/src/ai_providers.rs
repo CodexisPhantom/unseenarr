@@ -219,11 +219,12 @@ fn checked(
 }
 
 /// Builds the provider client from a stored row, decrypting the key when one
-/// is stored.
+/// is stored. Returns the decrypted key so the chat loop can redact it from
+/// tool results sent back to the model.
 pub(crate) fn build_provider(
     state: &AppState,
     model: &db::entities::ai_providers::Model,
-) -> Result<Box<dyn Provider>, Problem> {
+) -> Result<(Box<dyn Provider>, Option<String>), Problem> {
     let key = match &model.api_key {
         Some(stored) => Some(
             decrypt(&state.secrets, stored)
@@ -238,14 +239,15 @@ pub(crate) fn build_provider(
         ),
         None => None,
     };
-    client(
+    let provider = client(
         &model.kind,
         state.http.clone(),
         &model.url,
         key.as_deref(),
         &model.model,
     )
-    .ok_or_else(|| failed(format!("unknown AI provider kind `{}`", model.kind)))
+    .ok_or_else(|| failed(format!("unknown AI provider kind `{}`", model.kind)))?;
+    Ok((provider, key))
 }
 
 /// Every AI provider, ordered by name.
@@ -463,7 +465,7 @@ pub async fn test_provider(
     Path(id): Path<i32>,
 ) -> Result<Json<AiProviderTestResult>, Problem> {
     let model = load(&state.db, id).await?;
-    let provider = build_provider(&state, &model)?;
+    let (provider, _) = build_provider(&state, &model)?;
     let found = provider.test().await.map_err(provider_error)?;
     Ok(Json(AiProviderTestResult {
         ok: true,

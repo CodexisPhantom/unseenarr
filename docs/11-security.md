@@ -290,7 +290,7 @@ Action names are `area.verb`: `auth.sign_in`, `auth.sign_in_failed`,
 `role.deleted`, `quality_profile.created`, `quality_profile.updated`,
 `quality_profile.deleted`, `root_folder.created`, `root_folder.deleted`,
 `ai.provider_created`, `ai.provider_updated`, `ai.provider_deleted`,
-`setting.updated`, `api_key.created`, `api_key.revoked`,
+`ai.tool_called`, `setting.updated`, `api_key.created`, `api_key.revoked`,
 `notification.created`, `notification.updated`, `notification.deleted`,
 `request.created`, `request.approved`, `request.denied`, `request.cancelled`,
 `request.fulfilled`, `request.failed`, `request.expired` (M11, ADR 0013;

@@ -8,7 +8,7 @@ use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ai::{ChatMessage, Provider, Role};
+use ai::{ChatMessage, Message, Provider, Role, run_tool_loop};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, StatusCode};
@@ -20,11 +20,12 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
-use unseenarr_core::permission::Permission;
+use unseenarr_core::permission::{EffectivePermissions, Permission};
 use utoipa::{IntoParams, ToSchema};
 
 use crate::AppState;
-use crate::access::{AiChat, Require};
+use crate::access::{AiChat, Caller, Require};
+use crate::audit::{Actor, ClientIp, Event as AuditEvent, record};
 use crate::error::Problem;
 use crate::events::AppEvent;
 use crate::shutdown::ShutdownToken;
@@ -653,13 +654,15 @@ pub async fn delete_thread(
 pub async fn post_message(
     caller: Require<AiChat>,
     State(state): State<AppState>,
+    ip: ClientIp,
     Path(id): Path<i32>,
     Json(body): Json<NewMessage>,
 ) -> Result<(StatusCode, Json<MessagePart>), Problem> {
     let thread = load_owned(&state, id, caller.user_id()).await?;
     let content = checked_content(&body.content)?;
     let provider_model = provider_for_thread(&state, &thread).await?;
-    let provider = crate::ai_providers::build_provider(&state, &provider_model)?;
+    let (provider, provider_key) = crate::ai_providers::build_provider(&state, &provider_model)?;
+    let worker_caller = caller.clone().into_caller();
     let Some(guard) = state.ai_turns.try_start(thread.id) else {
         return Err(Problem::conflict(
             "turn_in_progress",
@@ -691,7 +694,15 @@ pub async fn post_message(
         }
     }
     state.ai_chat.notify(thread.id);
-    spawn_turn(state.clone(), thread.id, provider, guard);
+    spawn_turn(
+        state.clone(),
+        thread.id,
+        provider,
+        guard,
+        worker_caller,
+        provider_key,
+        ip,
+    );
     Ok((StatusCode::ACCEPTED, Json(MessagePart::from(part))))
 }
 
@@ -896,15 +907,130 @@ fn thread_stream(
     })
 }
 
-fn spawn_turn(state: AppState, thread_id: i32, provider: Box<dyn Provider>, guard: TurnGuard) {
+fn spawn_turn(
+    state: AppState,
+    thread_id: i32,
+    provider: Box<dyn Provider>,
+    guard: TurnGuard,
+    caller: Caller,
+    provider_key: Option<String>,
+    ip: ClientIp,
+) {
     let turns = state.ai_turns.clone();
     turns.spawn(async move {
         let _guard = guard;
-        run_turn(&state, thread_id, provider).await;
+        run_turn(&state, thread_id, provider, caller, provider_key, ip).await;
     });
 }
 
-async fn run_turn(state: &AppState, thread_id: i32, provider: Box<dyn Provider>) {
+fn read_tools_for(caller: &Caller) -> Vec<::tools::ToolDef> {
+    crate::tools::catalog_for(caller)
+        .into_iter()
+        .filter(|tool| tool.risk == ::tools::Risk::Read)
+        .collect()
+}
+
+struct ChatToolExecutor {
+    state: AppState,
+    inner: crate::tools::ApiToolExecutor,
+    thread_id: i32,
+    ip: ClientIp,
+}
+
+#[async_trait::async_trait]
+impl ::tools::ToolExecutor for ChatToolExecutor {
+    type Caller = Caller;
+
+    async fn execute(
+        &self,
+        name: &str,
+        args: serde_json::Value,
+        caller: &Caller,
+    ) -> Result<serde_json::Value, ::tools::ToolError> {
+        let fresh = refreshed_caller(&self.state, caller).await;
+        let result = match &fresh {
+            Some(fresh) => {
+                let agent = fresh.clone().with_agent("assistant");
+                self.inner.execute(name, args, &agent).await
+            }
+            None => Err(::tools::ToolError::Forbidden),
+        };
+        let actor_caller = fresh.as_ref().unwrap_or(caller);
+        let event = AuditEvent::new("ai.tool_called")
+            .target("ai_thread", self.thread_id)
+            .data(serde_json::json!({ "tool": name }));
+        record(
+            &self.state,
+            &Actor::of(&self.state, actor_caller).await,
+            &self.ip,
+            event,
+        )
+        .await;
+        result
+    }
+}
+
+/// Reloads live grants, session and API key subset before a tool executes.
+async fn refreshed_caller(state: &AppState, caller: &Caller) -> Option<Caller> {
+    let grants = db::access::grants_of_user(&state.db, caller.user_id())
+        .await
+        .ok()?;
+    if grants.disabled || state.policy.is_disabled(caller.user_id()) {
+        return None;
+    }
+    if let Some(id) = caller.session_id() {
+        use better_auth::seaorm::sea_orm::EntityTrait;
+
+        match db::auth_schema::session::Entity::find_by_id(id)
+            .one(&state.db)
+            .await
+        {
+            Ok(Some(session))
+                if session.user_id == caller.user_id()
+                    && session.expires_at > chrono::Utc::now() => {}
+            _ => return None,
+        }
+    }
+    let permissions = match caller.api_key() {
+        Some(key_id) => {
+            let key = db::api_keys::find(&state.db, key_id).await.ok()??;
+            if key.user_id != caller.user_id() {
+                return None;
+            }
+            let available =
+                EffectivePermissions::from_scoped(grants.is_owner, grants.scoped_permissions);
+            let narrowed = key
+                .permissions
+                .iter()
+                .filter_map(|name| name.parse::<Permission>().ok())
+                .filter_map(|permission| {
+                    available
+                        .scope(permission)
+                        .map(|scope| (permission.as_str(), scope.clone()))
+                });
+            EffectivePermissions::from_scoped(false, narrowed)
+        }
+        None => EffectivePermissions::from_scoped(grants.is_owner, grants.scoped_permissions),
+    };
+    if !permissions.has(Permission::AiChat) {
+        return None;
+    }
+    Some(Caller::new(
+        caller.user_id(),
+        permissions,
+        caller.api_key(),
+        caller.session_id().map(str::to_owned),
+    ))
+}
+
+async fn run_turn(
+    state: &AppState,
+    thread_id: i32,
+    provider: Box<dyn Provider>,
+    caller: Caller,
+    provider_key: Option<String>,
+    ip: ClientIp,
+) {
     let parts = match db::ai_chat::parts(&state.db, thread_id).await {
         Ok(parts) => parts,
         Err(error) => {
@@ -926,9 +1052,32 @@ async fn run_turn(state: &AppState, thread_id: i32, provider: Box<dyn Provider>)
     if parts.is_empty() {
         return;
     }
-    let messages = conversation(&parts);
+    let mut messages: Vec<Message> = conversation(&parts)
+        .into_iter()
+        .map(Message::from)
+        .collect();
+    let tools = read_tools_for(&caller);
+    let executor = ChatToolExecutor {
+        state: state.clone(),
+        inner: crate::tools::ApiToolExecutor::new(state.clone()),
+        thread_id,
+        ip,
+    };
+    let secrets: Vec<String> = provider_key.into_iter().collect();
     let (sender, mut receiver) = mpsc::unbounded_channel();
-    let call = tokio::spawn(async move { provider.chat_stream(&messages, sender).await });
+    let call = tokio::spawn(async move {
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        run_tool_loop(
+            &*provider,
+            &executor,
+            &caller,
+            &tools,
+            &mut messages,
+            sender,
+            &secret_refs,
+        )
+        .await
+    });
     let mut interrupted = false;
     loop {
         tokio::select! {
