@@ -35,6 +35,7 @@ flowchart LR
 /                   UI (static files embedded in the binary, SPA fallback)
 /api/v1/...         Unseenarr API. OpenAPI is the source of truth.
 /api/auth/...       Better Auth RS endpoints
+/mcp                MCP Streamable HTTP (Authorization: Bearer API key)
 /radarr/api/v3/...  Radarr-compatible subset
 /sonarr/api/v3/...  Sonarr-compatible subset (M8)
 ```

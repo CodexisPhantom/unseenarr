@@ -21,8 +21,9 @@ name: unseenarr-seerr-test
 services:
   unseenarr:
     # Built from this checkout so the manual test runs the code under test,
-    # not whatever the published image holds. To test the published image
-    # instead, replace `build: .` with `image: ghcr.io/codexisphantom/unseenarr:latest`.
+    # not whichever release image is current. To test a published image
+    # instead, replace `build: .` with the image reference in
+    # docs/13-deployment.md once one is published.
     build: .
     environment:
       - PUID=${PUID:-1000}
