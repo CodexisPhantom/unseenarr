@@ -958,6 +958,92 @@ async fn changed_subtitle_secrets_are_audited_without_their_values() {
 }
 
 #[tokio::test]
+async fn subtitle_secrets_are_marked_changed_only_when_the_stored_value_changes() {
+    let server = MockServer::start().await;
+    let app = App::new(&server).await;
+    let key = "subtitle-key-0123456789";
+    let user = "subtitle-user";
+    let pass = "subtitle-pass-0123456789";
+
+    let (status, _) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/subtitles",
+            Some(json!({ "apiKey": "", "username": "", "password": "" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "clearing unset secrets failed");
+
+    let (status, _) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/subtitles",
+            Some(json!({ "apiKey": key, "username": user, "password": pass })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "setting secrets failed");
+
+    let (status, _) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/subtitles",
+            Some(json!({ "apiKey": key, "username": user, "password": pass })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "re-sending the secrets failed");
+
+    let (status, cleared) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/subtitles",
+            Some(json!({ "apiKey": "", "username": "", "password": "" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "clearing set secrets failed");
+    assert_eq!(cleared["hasApiKey"], false, "the API key was not cleared");
+    assert_eq!(
+        cleared["hasCredentials"], false,
+        "the credentials were not cleared"
+    );
+
+    let (status, audit) = app
+        .owner(
+            Method::GET,
+            "/api/v1/audit-log?action=setting.updated&targetKind=setting",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "the audit log was not readable");
+    let items = audit["items"].as_array().unwrap();
+    assert_eq!(
+        items.len(),
+        4,
+        "every subtitle setting change must be audited"
+    );
+    // Newest first: clearing set secrets, re-sending the same values, setting
+    // fresh values, clearing unset secrets.
+    for index in [0, 2] {
+        for field in ["apiKey", "username", "password"] {
+            assert_eq!(
+                items[index]["data"][field], "changed",
+                "a real secret change was not marked changed"
+            );
+        }
+    }
+    for index in [1, 3] {
+        assert_eq!(
+            items[index]["data"],
+            json!({}),
+            "a no-op secret change was marked changed"
+        );
+    }
+    let text = audit.to_string();
+    for secret in [key, user, pass] {
+        assert!(!text.contains(secret), "the audit log holds a secret");
+    }
+}
+
+#[tokio::test]
 async fn reading_needs_library_read_and_writing_needs_subtitles_manage() {
     let server = MockServer::start().await;
     let lib = library(&server, &[VIDEO]).await;
