@@ -1152,9 +1152,8 @@ async fn failed_download_is_removed_from_client_when_blocklisted() {
     server.verify().await;
 }
 
-// REPRO: qBittorrent 5.2+ names its session cookie QBT_SID_<port>.
 #[tokio::test]
-async fn repro_qbittorrent_5_2_password_login() {
+async fn qbittorrent_5_2_password_login() {
     let app = App::new().await;
     let server = MockServer::start().await;
     Mock::given(method("POST"))
