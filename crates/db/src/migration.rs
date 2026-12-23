@@ -54,6 +54,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0042DomainEvents),
             Box::new(M0043AiChatThreads),
             Box::new(M0044HistoryMediaKind),
+            Box::new(M0045DownloadImportPlan),
         ]
     }
 }
@@ -3140,5 +3141,36 @@ impl MigrationTrait for M0044HistoryMediaKind {
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         drop_column_if_exists(manager, "history", "media_kind").await
+    }
+}
+
+struct M0045DownloadImportPlan;
+
+impl MigrationName for M0045DownloadImportPlan {
+    fn name(&self) -> &str {
+        "m0045_download_import_plan"
+    }
+}
+
+/// Planned file placements of an import (issue #556). Stored before a move
+/// starts; a retry reads it to finish a record whose source is already gone.
+#[async_trait::async_trait]
+impl MigrationTrait for M0045DownloadImportPlan {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        add_column_if_missing(
+            manager,
+            "downloads",
+            "import_plan",
+            "ALTER TABLE downloads ADD COLUMN import_plan json",
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "downloads", "import_plan").await
     }
 }

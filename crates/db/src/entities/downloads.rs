@@ -33,6 +33,10 @@ pub struct Model {
     pub last_progress_at: Option<i64>,
     /// Consecutive polls missing from the client.
     pub missing_polls: i32,
+    /// Planned placements of an import, written before any file moves so a
+    /// retry can finish the record after a stop or a failed write (issue
+    /// #556).
+    pub import_plan: Option<Json>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
