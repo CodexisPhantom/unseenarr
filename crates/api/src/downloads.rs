@@ -17,6 +17,7 @@ use unseenarr_core::download::{
 
 use crate::AppState;
 use crate::download_clients::{ConnectedClient, connect};
+use crate::error::Problem;
 use crate::queue::{qb_post_processing, sab_post_processing, status_from_sab, status_from_torrent};
 
 /// Database setting for the stall limit, in minutes.
@@ -29,6 +30,32 @@ pub const COMPAT_REFRESH_INTERVAL_KEY: &str = "compat.refresh_interval_seconds";
 const DEFAULT_COMPAT_REFRESH_INTERVAL_SECONDS: i64 = 5;
 /// Largest accepted compat refresh interval, in seconds.
 const MAX_COMPAT_REFRESH_INTERVAL_SECONDS: i64 = 86_400;
+
+/// The 409 detail for deleting a movie or show with downloads outside the
+/// final states. It names each release and its state.
+pub(crate) fn active_downloads_detail(
+    media: &str,
+    downloads: &[db::entities::downloads::Model],
+) -> String {
+    let listed = downloads
+        .iter()
+        .map(|download| format!("{} ({})", download.release_title, download.state))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("The {media} has active downloads. Remove or finish them in the queue first: {listed}.")
+}
+
+/// The 409 problem for deleting a movie or show with downloads outside the
+/// final states. The detail names each release and its state.
+pub(crate) fn active_downloads_problem(
+    media: &str,
+    downloads: &[db::entities::downloads::Model],
+) -> Problem {
+    let title = format!("The {media} has active downloads");
+    let mut problem = Problem::conflict("active_downloads", &title);
+    problem.detail = Some(active_downloads_detail(media, downloads));
+    problem
+}
 
 /// The minimum interval between compat-triggered download client polls and
 /// the lifetime of a cached live status for the compat queue reads. Zero turns
@@ -388,6 +415,7 @@ impl Poller {
                             && let Err(error) = crate::missing_search::search_tv_episodes(
                                 state,
                                 &row.episode_ids,
+                                row.download.show_profile_id,
                                 crate::events::SYSTEM_ACTOR,
                             )
                             .await
