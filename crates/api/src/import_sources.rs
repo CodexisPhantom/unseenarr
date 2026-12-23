@@ -42,6 +42,7 @@ use utoipa::ToSchema;
 
 use crate::AppState;
 use crate::access::{Caller, ImportRun, Require};
+use crate::audit::{Actor, Changes, ClientIp, Event, record};
 use crate::error::Problem;
 use crate::tmdb;
 
@@ -3178,8 +3179,9 @@ pub async fn list_sources(
     )
 )]
 pub async fn create_source(
-    _caller: Require<ImportRun>,
+    caller: Require<ImportRun>,
     State(state): State<AppState>,
+    ip: ClientIp,
     Json(body): Json<NewSource>,
 ) -> Result<(StatusCode, Json<ImportSource>), Problem> {
     validate(&body)?;
@@ -3199,6 +3201,10 @@ pub async fn create_source(
     let row = store::create(&state.db, values)
         .await
         .map_err(source_error)?;
+    let event = Event::new("import_source.created")
+        .target("import_source", row.id)
+        .data(json!({ "name": &row.name, "kind": &row.kind }));
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     Ok((StatusCode::CREATED, Json(response(&state, row))))
 }
 
@@ -3218,8 +3224,9 @@ pub async fn create_source(
     )
 )]
 pub async fn update_source(
-    _caller: Require<ImportRun>,
+    caller: Require<ImportRun>,
     State(state): State<AppState>,
+    ip: ClientIp,
     UrlPath(id): UrlPath<i32>,
     Json(body): Json<SourcePatch>,
 ) -> Result<Json<ImportSource>, Problem> {
@@ -3240,7 +3247,7 @@ pub async fn update_source(
         None => None,
     };
     let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
-    let result: Result<Source, Problem> = async {
+    let result: Result<(Source, Source), Problem> = async {
         let current = store::find(&txn, id)
             .await
             .map_err(failed)?
@@ -3300,15 +3307,16 @@ pub async fn update_source(
             resources: stored_resources,
             import_quality_definitions: merged.import_quality_definitions,
         };
-        store::update_in(&txn, id, values)
+        let updated = store::update_in(&txn, id, values)
             .await
-            .map_err(source_error)
+            .map_err(source_error)?;
+        Ok((current, updated))
     }
     .await;
-    let updated = match result {
-        Ok(updated) => {
+    let (current, updated) = match result {
+        Ok(pair) => {
             txn.commit().await.map_err(failed)?;
-            updated
+            pair
         }
         Err(problem) => {
             if let Err(error) = txn.rollback().await {
@@ -3317,7 +3325,35 @@ pub async fn update_source(
             return Err(problem);
         }
     };
-    Ok(Json(response(&state, updated)))
+    let before = response(&state, current);
+    let after = response(&state, updated);
+    let url_changed = before.url != after.url;
+    let mut changes = Changes::new()
+        .field("name", &before.name, &after.name)
+        .field(
+            "targetQualityProfileId",
+            before.target_quality_profile_id,
+            after.target_quality_profile_id,
+        )
+        .field("remotePath", &before.remote_path, &after.remote_path)
+        .field("localPath", &before.local_path, &after.local_path)
+        .field("resources", &before.resources, &after.resources)
+        .field(
+            "importQualityDefinitions",
+            before.import_quality_definitions,
+            after.import_quality_definitions,
+        );
+    if url_changed {
+        changes = changes.secret("url");
+    }
+    if api_key.is_some() {
+        changes = changes.secret("apiKey");
+    }
+    let event = Event::new("import_source.updated")
+        .target("import_source", id)
+        .data(changes.into_data());
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    Ok(Json(after))
 }
 
 /// What a source's URL and key reach. Nothing is stored.
@@ -3420,8 +3456,9 @@ pub struct SourceOrder {
     )
 )]
 pub async fn order_sources(
-    _caller: Require<ImportRun>,
+    caller: Require<ImportRun>,
     State(state): State<AppState>,
+    ip: ClientIp,
     Json(body): Json<SourceOrder>,
 ) -> Result<StatusCode, Problem> {
     let known = store::list(&state.db).await.map_err(failed)?;
@@ -3439,6 +3476,22 @@ pub async fn order_sources(
     store::reorder(&state.db, &body.ids)
         .await
         .map_err(source_error)?;
+    let sources: Vec<Value> = body
+        .ids
+        .iter()
+        .filter_map(|id| known.iter().find(|row| row.id == *id))
+        .map(|row| {
+            json!({
+                "id": row.id,
+                "name": &row.name,
+                "kind": &row.kind,
+            })
+        })
+        .collect();
+    let event = Event::new("import_source.reordered")
+        .target("import_source", "order")
+        .data(json!({ "sources": sources }));
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -3455,11 +3508,17 @@ pub async fn order_sources(
     )
 )]
 pub async fn delete_source(
-    _caller: Require<ImportRun>,
+    caller: Require<ImportRun>,
     State(state): State<AppState>,
+    ip: ClientIp,
     UrlPath(id): UrlPath<i32>,
 ) -> Result<StatusCode, Problem> {
+    let source = load(&state, id).await?;
     store::delete(&state.db, id).await.map_err(source_error)?;
+    let event = Event::new("import_source.deleted")
+        .target("import_source", id)
+        .data(json!({ "name": &source.name, "kind": &source.kind }));
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -3511,6 +3570,7 @@ pub async fn preview_source(
 pub async fn run_source(
     caller: Require<ImportRun>,
     State(state): State<AppState>,
+    ip: ClientIp,
     UrlPath(id): UrlPath<i32>,
 ) -> Result<Json<Report>, Problem> {
     let source = load(&state, id).await?;
@@ -3521,7 +3581,25 @@ pub async fn run_source(
         )
     })?;
     let may_add_roots = may_add_roots(&state, &caller).await?;
-    Ok(Json(import(&state, &source, true, may_add_roots).await?))
+    let report = match import(&state, &source, true, may_add_roots).await {
+        Ok(report) => report,
+        Err(problem) => {
+            let event = Event::new("import_source.run_failed")
+                .target("import_source", id)
+                .data(json!({
+                    "name": &source.name,
+                    "kind": &source.kind,
+                    "code": &problem.code,
+                }));
+            record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+            return Err(problem);
+        }
+    };
+    let event = Event::new("import_source.run")
+        .target("import_source", id)
+        .data(json!({ "name": &source.name, "kind": &source.kind }));
+    record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
+    Ok(Json(report))
 }
 
 #[cfg(test)]

@@ -177,14 +177,6 @@ fn movie_failed(error: db::movies::MovieError) -> ImportError {
     }
 }
 
-/// `ShowError` carries no message of its own yet.
-fn show_failed(error: db::shows::ShowError) -> ImportError {
-    match error {
-        db::shows::ShowError::Db(error) => failed(error),
-        other => ImportError::Failed(format!("{other:?}")),
-    }
-}
-
 /// A file the import replaced, for the webhook `deletedFiles` list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeletedFile {
@@ -1008,7 +1000,7 @@ async fn repair_movie_target(
             let mut deleted_files = Vec::new();
             if let Some(old) = old.as_ref() {
                 deleted_files.push(DeletedFile::of(old));
-                let _ = remove_replaced(
+                remove_replaced(
                     context.db,
                     repair.root_path,
                     &repair.movie.model.folder_name,
@@ -1099,7 +1091,7 @@ async fn repair_movie_target(
     let mut deleted_files = Vec::new();
     if let Some(old) = old {
         deleted_files.push(DeletedFile::of(&old));
-        let _ = remove_replaced(
+        remove_replaced(
             context.db,
             repair.root_path,
             &repair.movie.model.folder_name,
@@ -1114,6 +1106,7 @@ async fn repair_movie_target(
         "clientDownloadId": download.client_download_id,
         "sourcePath": download.content_path,
         "relativePath": repair.relative,
+        "fileId": file_id,
         "qualityId": download.quality_id,
         "size": repair.size,
         "hardlink": false,
@@ -1307,7 +1300,7 @@ pub(crate) async fn import_with(
                     .cloned();
                 if let Some(old) = old.as_ref() {
                     deleted_files.push(DeletedFile::of(old));
-                    let _ = remove_replaced(
+                    remove_replaced(
                         context.db,
                         &root.path,
                         &movie.model.folder_name,
@@ -1344,102 +1337,23 @@ pub(crate) async fn import_with(
     let existing = files
         .iter()
         .find(|file| same_name(&file.relative_path, &relative));
-    let use_hardlinks = context.use_hardlinks;
-    let skip_free_space = context.skip_free_space;
-    // Usenet clients keep the release in their own folder and never seed, so
-    // the import moves it. Torrents keep seeding: hardlink or copy.
-    let move_source = client
-        .as_ref()
-        .is_some_and(|client| client.model.kind == "sabnzbd");
-    let mut existing_old: Option<db::entities::movie_files::Model> = None;
-    let mut staged: Option<(u64, Placement, PathBuf)> = None;
 
     if let Some(existing) = existing {
         let target = movie_dir.join(&existing.relative_path);
         if target.exists() {
             if existing.movie_profile_id == Some(profile_id) {
-                if same_placement(&source, &target) {
-                    clear_import_plan(context.db, download.id).await?;
-                    return Ok(Outcome {
-                        movie_id,
-                        file_id: Some(existing.id),
-                        target: Some(target),
-                        hardlinked: false,
-                        already: true,
-                        deleted_files: Vec::new(),
-                        skipped_sidecars: Vec::new(),
-                    });
-                }
-                let old = existing.clone();
-                let plan = ImportPlan {
-                    files: vec![PlannedFile {
-                        source: source.to_string_lossy().to_string(),
-                        relative_path: name.clone(),
-                        episode_ids: Vec::new(),
-                        release_group: None,
-                        scene_name: None,
-                    }],
-                };
-                save_import_plan(context.db, download.id, &plan).await?;
-                let source_for_stage = source.clone();
-                let target_for_stage = target.clone();
-                let movie_dir_for_stage = movie_dir.clone();
-                let stage = tokio::task::spawn_blocking(move || {
-                    stage_temporary(
-                        &source_for_stage,
-                        &target_for_stage,
-                        &movie_dir_for_stage,
-                        use_hardlinks,
-                        skip_free_space,
-                        move_source,
-                    )
-                })
-                .await;
-                let (size, temp, placement) = match stage {
-                    Ok(Ok(staged)) => staged,
-                    Ok(Err(error)) => {
-                        clear_plan_unless_source_gone(context.db, download.id, &source).await?;
-                        return Err(error);
-                    }
-                    Err(error) => {
-                        clear_plan_unless_source_gone(context.db, download.id, &source).await?;
-                        return Err(join_failed(error));
-                    }
-                };
-                if let Err(error) = remove_replaced(
-                    context.db,
-                    &root.path,
-                    &movie.model.folder_name,
-                    &old,
-                    &[],
-                    context.recycle_bin.as_deref(),
-                )
-                .await
-                {
-                    discard_staged(&temp, &source, move_source);
-                    clear_plan_unless_source_gone(context.db, download.id, &source).await?;
-                    return Err(error);
-                }
-                let temp_for_rename = temp.clone();
-                let target_for_rename = target.clone();
-                let renamed = tokio::task::spawn_blocking(move || {
-                    std::fs::rename(&temp_for_rename, &target_for_rename).map_err(ImportError::Io)
-                })
-                .await;
-                match renamed {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        clear_plan_unless_source_gone(context.db, download.id, &source).await?;
-                        return Err(error);
-                    }
-                    Err(error) => {
-                        clear_plan_unless_source_gone(context.db, download.id, &source).await?;
-                        return Err(join_failed(error));
-                    }
-                }
-                existing_old = Some(old);
-                staged = Some((size, placement, target));
-            } else if existing.movie_profile_id.is_none() {
+                clear_import_plan(context.db, download.id).await?;
+                return Ok(Outcome {
+                    movie_id,
+                    file_id: Some(existing.id),
+                    target: Some(target),
+                    hardlinked: false,
+                    already: true,
+                    deleted_files: Vec::new(),
+                    skipped_sidecars: Vec::new(),
+                });
+            }
+            if existing.movie_profile_id.is_none() {
                 db::movies::set_managed_file(context.db, profile_id, Some(existing.id))
                     .await
                     .map_err(movie_failed)?;
@@ -1450,7 +1364,7 @@ pub(crate) async fn import_with(
                     })
                     .cloned();
                 if let Some(old) = deleted.as_ref() {
-                    let _ = remove_replaced(
+                    remove_replaced(
                         context.db,
                         &root.path,
                         &movie.model.folder_name,
@@ -1473,18 +1387,16 @@ pub(crate) async fn import_with(
                         .collect(),
                     skipped_sidecars: Vec::new(),
                 });
-            } else {
-                return Err(ImportError::Invalid(format!(
-                    "the target {} already belongs to another profile of this movie",
-                    target.display()
-                )));
             }
-        } else {
             return Err(ImportError::Invalid(format!(
-                "the recorded file {} is missing",
+                "the target {} already belongs to another profile of this movie",
                 target.display()
             )));
         }
+        return Err(ImportError::Invalid(format!(
+            "the recorded file {} is missing",
+            target.display()
+        )));
     }
 
     let plan = ImportPlan {
@@ -1496,80 +1408,81 @@ pub(crate) async fn import_with(
             scene_name: None,
         }],
     };
-    if staged.is_none() {
-        save_import_plan(context.db, download.id, &plan).await?;
-    }
-    let (size, placement, target) = if let Some(staged) = staged {
-        staged
-    } else {
-        let source_for_placement = source.clone();
-        let movie_dir_for_placement = movie_dir.clone();
-        let name_for_placement = name.clone();
-        let target_for_placement = movie_dir.join(&name);
-        let placed = tokio::task::spawn_blocking(move || {
-            let mut target = target_for_placement;
-            let mut placement = None;
-            if let Some(found) = existing_target(&movie_dir_for_placement, &name_for_placement)? {
-                if !same_placement(&source_for_placement, &found) {
-                    return Err(ImportError::Invalid(format!(
-                        "the target {} already exists",
-                        found.display()
-                    )));
-                }
-                target = found;
-                placement = Some(Placement {
-                    hardlinked: is_hardlink(&source_for_placement, &target),
-                    cross_device: false,
-                });
+    save_import_plan(context.db, download.id, &plan).await?;
+    let source_for_placement = source.clone();
+    let movie_dir_for_placement = movie_dir.clone();
+    let name_for_placement = name.clone();
+    let target_for_placement = movie_dir.join(&name);
+    let use_hardlinks = context.use_hardlinks;
+    let skip_free_space = context.skip_free_space;
+    // Usenet clients keep the release in their own folder and never seed, so
+    // the import moves it. Torrents keep seeding: hardlink or copy.
+    let move_source = client
+        .as_ref()
+        .is_some_and(|client| client.model.kind == "sabnzbd");
+    let placed = tokio::task::spawn_blocking(move || {
+        let mut target = target_for_placement;
+        let mut placement = None;
+        if let Some(found) = existing_target(&movie_dir_for_placement, &name_for_placement)? {
+            if !same_placement(&source_for_placement, &found) {
+                return Err(ImportError::Invalid(format!(
+                    "the target {} already exists",
+                    found.display()
+                )));
             }
-            check_path(&target)?;
-            let size = std::fs::metadata(&source_for_placement)
-                .map_err(|error| {
-                    ImportError::Io(io::Error::new(
-                        error.kind(),
-                        format!("{}: {error}", source_for_placement.display()),
-                    ))
-                })?
-                .len();
-            if placement.is_none() {
-                std::fs::create_dir_all(&movie_dir_for_placement).map_err(|error| {
-                    ImportError::Io(io::Error::new(
-                        error.kind(),
-                        format!("{}: {error}", movie_dir_for_placement.display()),
-                    ))
-                })?;
-                placement = Some(place_checked(
-                    &source_for_placement,
-                    &target,
-                    &movie_dir_for_placement,
-                    size,
-                    use_hardlinks,
-                    skip_free_space,
-                    move_source,
-                )?);
-            }
-            Ok((
+            target = found;
+            placement = Some(Placement {
+                hardlinked: is_hardlink(&source_for_placement, &target),
+                cross_device: false,
+            });
+        }
+        check_path(&target)?;
+        let size = std::fs::metadata(&source_for_placement)
+            .map_err(|error| {
+                ImportError::Io(io::Error::new(
+                    error.kind(),
+                    format!("{}: {error}", source_for_placement.display()),
+                ))
+            })?
+            .len();
+        if placement.is_none() {
+            std::fs::create_dir_all(&movie_dir_for_placement).map_err(|error| {
+                ImportError::Io(io::Error::new(
+                    error.kind(),
+                    format!("{}: {error}", movie_dir_for_placement.display()),
+                ))
+            })?;
+            placement = Some(place_checked(
+                &source_for_placement,
+                &target,
+                &movie_dir_for_placement,
                 size,
-                placement.unwrap_or(Placement {
-                    hardlinked: false,
-                    cross_device: false,
-                }),
-                target,
-            ))
-        })
-        .await;
-        match placed {
-            Ok(Ok(placed)) => placed,
-            Ok(Err(error)) => {
-                // The source is still there, so nothing was moved. A plan left
-                // behind could later claim a file that was already at the target.
-                clear_plan_unless_source_gone(context.db, download.id, &source).await?;
-                return Err(error);
-            }
-            Err(error) => {
-                clear_plan_unless_source_gone(context.db, download.id, &source).await?;
-                return Err(join_failed(error));
-            }
+                use_hardlinks,
+                skip_free_space,
+                move_source,
+            )?);
+        }
+        Ok((
+            size,
+            placement.unwrap_or(Placement {
+                hardlinked: false,
+                cross_device: false,
+            }),
+            target,
+        ))
+    })
+    .await;
+    let (size, placement, target) = match placed {
+        Ok(Ok(placed)) => placed,
+        Ok(Err(error)) => {
+            // The source is still there, so nothing was moved. A plan left
+            // behind could later claim a file that was already at the target.
+            clear_plan_unless_source_gone(context.db, download.id, &source).await?;
+            return Err(error);
+        }
+        Err(error) => {
+            clear_plan_unless_source_gone(context.db, download.id, &source).await?;
+            return Err(join_failed(error));
         }
     };
     let sidecar_source = source.clone();
@@ -1629,24 +1542,17 @@ pub(crate) async fn import_with(
         "",
     )
     .await;
-    let old = if existing_old.is_none() {
-        files
-            .iter()
-            .find(|file| file.movie_profile_id == Some(profile_id) && file.id != file_id)
-            .cloned()
-    } else {
-        None
-    };
+    let old = files
+        .iter()
+        .find(|file| file.movie_profile_id == Some(profile_id) && file.id != file_id)
+        .cloned();
     db::movies::set_managed_file(context.db, profile_id, Some(file_id))
         .await
         .map_err(movie_failed)?;
     let mut deleted_files = Vec::new();
-    if let Some(old) = existing_old {
-        deleted_files.push(DeletedFile::of(&old));
-    }
     if let Some(old) = old {
         deleted_files.push(DeletedFile::of(&old));
-        let _ = remove_replaced(
+        remove_replaced(
             context.db,
             &root.path,
             &movie.model.folder_name,
@@ -1662,6 +1568,7 @@ pub(crate) async fn import_with(
         "clientDownloadId": download.client_download_id,
         "sourcePath": content,
         "relativePath": relative,
+        "fileId": file_id,
         "qualityId": download.quality_id,
         "size": size,
         "hardlink": placement.hardlinked,
@@ -1944,7 +1851,7 @@ pub(crate) async fn import_tv_with(
             file: FileFacts {
                 quality: Quality::from_id(download.quality_id).map(|quality| QualityFacts {
                     title: quality.name().to_owned(),
-                    version: parsed.version,
+                    version: 1,
                 }),
                 release_group: parsed.release_group.clone(),
                 scene_name: Some(download.release_title.clone()),
@@ -2056,13 +1963,8 @@ pub(crate) async fn import_tv_with(
         let season_folder = item.season_folder.clone();
         let season_dir = item.season_dir.clone();
         let target = item.target.clone();
-        let use_hardlinks = context.use_hardlinks;
-        let skip_free_space = context.skip_free_space;
-        let mut upgraded_old: Option<db::entities::episode_files::Model> = None;
-        let mut staged: Option<(PathBuf, Placement, u64)> = None;
 
-        // A file already recorded for this path is the retry case, unless
-        // the source is a different file and replaces it as an upgrade.
+        // A file already recorded for this path is the retry case.
         let known = db::shows::files_of(context.db, show_id)
             .await
             .map_err(failed)?;
@@ -2070,7 +1972,7 @@ pub(crate) async fn import_tv_with(
             .iter()
             .find(|file| same_name(&file.relative_path, &relative))
         {
-            if existing.show_profile_id.is_some() && existing.show_profile_id != Some(profile_id) {
+            if existing.show_profile_id != Some(profile_id) {
                 if first_error.is_none() {
                     first_error = Some(ImportError::Invalid(format!(
                         "the target {} already belongs to another profile of this show",
@@ -2086,265 +1988,113 @@ pub(crate) async fn import_tv_with(
             let linked_ids: std::collections::HashSet<i32> =
                 linked.iter().map(|episode| episode.id).collect();
             if linked_ids == ids.iter().copied().collect() && target.exists() {
-                if existing.show_profile_id.is_none() {
-                    if !same_placement(&source, &target) {
-                        if first_error.is_none() {
-                            first_error = Some(ImportError::Invalid(format!(
-                                "the target {} already exists",
-                                target.display()
-                            )));
-                        }
-                        not_moved.insert(source.to_string_lossy().to_string());
-                        continue;
-                    }
-                    let size = std::fs::metadata(&target)
-                        .map(|meta| meta.len())
-                        .unwrap_or(existing.size.max(0) as u64);
-                    let claimed = match db::shows::claim_episode_file(
-                        context.db,
-                        existing.id,
-                        profile_id,
-                        i64::try_from(size).unwrap_or(i64::MAX),
-                        download.quality_id,
-                        item.release_group.as_deref(),
-                        Some(download.release_title.as_str()),
-                    )
-                    .await
-                    {
-                        Ok(file) => file,
+                let deleted_files =
+                    match replace_covered_episodes(context, &show_dir, existing, &ids, &[]).await {
+                        Ok(deleted_files) => deleted_files,
                         Err(error) => {
                             if first_error.is_none() {
-                                first_error = Some(show_failed(error));
+                                first_error = Some(error);
                             }
-                            not_moved.insert(source.to_string_lossy().to_string());
                             continue;
                         }
                     };
-                    let deleted_files =
-                        match replace_covered_episodes(context, &show_dir, &claimed, &ids).await {
-                            Ok(deleted_files) => deleted_files,
-                            Err(error) => {
-                                if first_error.is_none() {
-                                    first_error = Some(error);
-                                }
-                                continue;
-                            }
-                        };
-                    let hardlinked = is_hardlink(&source, &target);
-                    placed.push(TvPlaced {
-                        file_id: existing.id,
-                        target,
-                        hardlinked,
-                        already: true,
-                        deleted_files,
-                    });
-                    continue;
-                }
-                if same_placement(&source, &target) {
-                    let deleted_files =
-                        match replace_covered_episodes(context, &show_dir, existing, &ids).await {
-                            Ok(deleted_files) => deleted_files,
-                            Err(error) => {
-                                if first_error.is_none() {
-                                    first_error = Some(error);
-                                }
-                                continue;
-                            }
-                        };
-                    let hardlinked = is_hardlink(&source, &target);
-                    placed.push(TvPlaced {
-                        file_id: existing.id,
-                        target,
-                        hardlinked,
-                        already: true,
-                        deleted_files,
-                    });
-                    continue;
-                }
-                let source_for_stage = source.clone();
-                let target_for_stage = target.clone();
-                let season_dir_for_stage = season_dir.clone();
-                let stage = tokio::task::spawn_blocking(move || {
-                    stage_temporary(
-                        &source_for_stage,
-                        &target_for_stage,
-                        &season_dir_for_stage,
-                        use_hardlinks,
-                        skip_free_space,
-                        move_source,
-                    )
-                })
-                .await;
-                let (size, temp, placement) = match stage {
-                    Ok(Ok(staged)) => staged,
-                    Ok(Err(error)) => {
-                        not_moved.insert(source.to_string_lossy().to_string());
-                        if first_error.is_none() {
-                            first_error = Some(error);
-                        }
-                        continue;
-                    }
-                    Err(error) => {
-                        if !source_gone(&source) {
-                            not_moved.insert(source.to_string_lossy().to_string());
-                        }
-                        if first_error.is_none() {
-                            first_error = Some(join_failed(error));
-                        }
-                        continue;
-                    }
-                };
-                let old_relative = existing.relative_path.clone();
-                let recycle_bin = context.recycle_bin.clone();
-                let discard_target = target.clone();
-                let discarded = tokio::task::spawn_blocking(move || {
-                    crate::recycle_bin::discard_with(
-                        recycle_bin.as_deref(),
-                        &discard_target,
-                        &old_relative,
-                    )
-                })
-                .await;
-                match discarded {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        discard_staged(&temp, &source, move_source);
-                        not_moved.insert(source.to_string_lossy().to_string());
-                        if first_error.is_none() {
-                            first_error = Some(ImportError::Io(error));
-                        }
-                        continue;
-                    }
-                    Err(error) => {
-                        discard_staged(&temp, &source, move_source);
-                        if !source_gone(&source) {
-                            not_moved.insert(source.to_string_lossy().to_string());
-                        }
-                        if first_error.is_none() {
-                            first_error = Some(join_failed(error));
-                        }
-                        continue;
-                    }
-                }
-                if let Err(error) = db::shows::delete_episode_file(context.db, existing.id).await {
-                    if first_error.is_none() {
-                        first_error = Some(failed(error));
-                    }
-                    continue;
-                }
-                let temp_for_rename = temp.clone();
-                let target_for_rename = target.clone();
-                let renamed = tokio::task::spawn_blocking(move || {
-                    std::fs::rename(&temp_for_rename, &target_for_rename).map_err(ImportError::Io)
-                })
-                .await;
-                match renamed {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        if first_error.is_none() {
-                            first_error = Some(error);
-                        }
-                        continue;
-                    }
-                    Err(error) => {
-                        if first_error.is_none() {
-                            first_error = Some(join_failed(error));
-                        }
-                        continue;
-                    }
-                }
-                upgraded_old = Some(existing.clone());
-                staged = Some((target.clone(), placement, size));
-            } else {
-                if first_error.is_none() {
-                    first_error = Some(ImportError::Invalid(format!(
-                        "the target {} already exists for other episodes",
+                let hardlinked = is_hardlink(&source, &target);
+                placed.push(TvPlaced {
+                    file_id: existing.id,
+                    target,
+                    hardlinked,
+                    already: true,
+                    deleted_files,
+                });
+                continue;
+            }
+            if first_error.is_none() {
+                first_error = Some(ImportError::Invalid(format!(
+                    "the target {} already exists for other episodes",
+                    target.display()
+                )));
+            }
+            not_moved.insert(source.to_string_lossy().to_string());
+            continue;
+        }
+
+        let source_for_placement = source.clone();
+        let target_for_placement = target.clone();
+        let season_dir_for_placement = season_dir.clone();
+        let use_hardlinks = context.use_hardlinks;
+        let skip_free_space = context.skip_free_space;
+        let placement = tokio::task::spawn_blocking(move || {
+            let target = target_for_placement.clone();
+            check_path(&target)?;
+            let size = std::fs::metadata(&source_for_placement)
+                .map_err(|error| {
+                    ImportError::Io(io::Error::new(
+                        error.kind(),
+                        format!("{}: {error}", source_for_placement.display()),
+                    ))
+                })?
+                .len();
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    ImportError::Io(io::Error::new(
+                        error.kind(),
+                        format!("{}: {error}", parent.display()),
+                    ))
+                })?;
+            }
+            // Same placement retry: an earlier attempt placed the file but
+            // its database write did not finish.
+            if target.exists() {
+                if !same_placement(&source_for_placement, &target) {
+                    return Err(ImportError::Invalid(format!(
+                        "the target {} already exists",
                         target.display()
                     )));
                 }
+                let hardlinked = is_hardlink(&source_for_placement, &target);
+                return Ok((
+                    target,
+                    Placement {
+                        hardlinked,
+                        cross_device: false,
+                    },
+                    size,
+                ));
+            }
+            let placement = place_checked(
+                &source_for_placement,
+                &target,
+                &season_dir_for_placement,
+                size,
+                use_hardlinks,
+                skip_free_space,
+                move_source,
+            )?;
+            Ok((target_for_placement, placement, size))
+        })
+        .await
+        .map_err(join_failed);
+        let (target, placement, size) = match placement {
+            Ok(Ok(placed_file)) => placed_file,
+            Ok(Err(error)) => {
                 not_moved.insert(source.to_string_lossy().to_string());
+                if first_error.is_none() {
+                    // Collision and path problems name their reason; keep the
+                    // first failure and carry on with the other files so a
+                    // retry finds them in place.
+                    tracing::warn!(file = %source.display(), %error, "episode file import failed");
+                    first_error = Some(error);
+                }
                 continue;
             }
-        }
-
-        let (target, placement, size) = if let Some(staged) = staged {
-            staged
-        } else {
-            let source_for_placement = source.clone();
-            let target_for_placement = target.clone();
-            let season_dir_for_placement = season_dir.clone();
-            let placed = tokio::task::spawn_blocking(move || {
-                let target = target_for_placement.clone();
-                check_path(&target)?;
-                let size = std::fs::metadata(&source_for_placement)
-                    .map_err(|error| {
-                        ImportError::Io(io::Error::new(
-                            error.kind(),
-                            format!("{}: {error}", source_for_placement.display()),
-                        ))
-                    })?
-                    .len();
-                if let Some(parent) = target.parent() {
-                    std::fs::create_dir_all(parent).map_err(|error| {
-                        ImportError::Io(io::Error::new(
-                            error.kind(),
-                            format!("{}: {error}", parent.display()),
-                        ))
-                    })?;
-                }
-                // Same placement retry: an earlier attempt placed the file but
-                // its database write did not finish.
-                if target.exists() {
-                    if !same_placement(&source_for_placement, &target) {
-                        return Err(ImportError::Invalid(format!(
-                            "the target {} already exists",
-                            target.display()
-                        )));
-                    }
-                    let hardlinked = is_hardlink(&source_for_placement, &target);
-                    return Ok((
-                        target,
-                        Placement {
-                            hardlinked,
-                            cross_device: false,
-                        },
-                        size,
-                    ));
-                }
-                let placement = place_checked(
-                    &source_for_placement,
-                    &target,
-                    &season_dir_for_placement,
-                    size,
-                    use_hardlinks,
-                    skip_free_space,
-                    move_source,
-                )?;
-                Ok((target_for_placement, placement, size))
-            })
-            .await;
-            match placed {
-                Ok(Ok(placed_file)) => placed_file,
-                Ok(Err(error)) => {
+            Err(error) => {
+                if !source_gone(&source) {
                     not_moved.insert(source.to_string_lossy().to_string());
-                    if first_error.is_none() {
-                        // Collision and path problems name their reason; keep the
-                        // first failure and carry on with the other files so a
-                        // retry finds them in place.
-                        tracing::warn!(file = %source.display(), %error, "episode file import failed");
-                        first_error = Some(error);
-                    }
-                    continue;
                 }
-                Err(error) => {
-                    if !source_gone(&source) {
-                        not_moved.insert(source.to_string_lossy().to_string());
-                    }
-                    if first_error.is_none() {
-                        first_error = Some(join_failed(error));
-                    }
-                    continue;
+                if first_error.is_none() {
+                    first_error = Some(error);
                 }
+                continue;
             }
         };
 
@@ -2406,16 +2156,15 @@ pub(crate) async fn import_tv_with(
         )
         .await;
 
-        let mut deleted_files = replace_covered_episodes(context, &show_dir, &file, &ids).await?;
-        if let Some(old) = upgraded_old {
-            deleted_files.insert(0, DeletedFile::of_episode(&old));
-        }
+        let deleted_files =
+            replace_covered_episodes(context, &show_dir, &file, &ids, &placed_sidecars).await?;
 
         let history = serde_json::json!({
             "downloadId": download.id,
             "clientDownloadId": download.client_download_id,
             "sourcePath": content,
             "relativePath": relative,
+            "fileId": file.id,
             "episodeIds": ids,
             "qualityId": download.quality_id,
             "size": size,
@@ -2476,7 +2225,7 @@ pub(crate) async fn import_tv_with(
             .iter()
             .find(|file| same_name(&file.relative_path, &relative))
         {
-            if existing.show_profile_id.is_some() && existing.show_profile_id != Some(profile_id) {
+            if existing.show_profile_id != Some(profile_id) {
                 if first_error.is_none() {
                     first_error = Some(ImportError::Invalid(format!(
                         "the target {} already belongs to another profile of this show",
@@ -2493,48 +2242,23 @@ pub(crate) async fn import_tv_with(
             let wanted: std::collections::HashSet<i32> =
                 entry.episode_ids.iter().copied().collect();
             if linked_ids == wanted {
-                let file = if existing.show_profile_id.is_none() {
-                    let size = std::fs::metadata(&target)
-                        .map(|meta| meta.len())
-                        .unwrap_or(existing.size.max(0) as u64);
-                    let scene_name = entry
-                        .scene_name
-                        .clone()
-                        .or_else(|| Some(download.release_title.clone()));
-                    match db::shows::claim_episode_file(
-                        context.db,
-                        existing.id,
-                        profile_id,
-                        i64::try_from(size).unwrap_or(i64::MAX),
-                        download.quality_id,
-                        entry.release_group.as_deref(),
-                        scene_name.as_deref(),
-                    )
-                    .await
-                    {
-                        Ok(file) => file,
-                        Err(error) => {
-                            if first_error.is_none() {
-                                first_error = Some(show_failed(error));
-                            }
-                            continue;
+                let deleted_files = match replace_covered_episodes(
+                    context,
+                    &show_dir,
+                    existing,
+                    &entry.episode_ids,
+                    &[],
+                )
+                .await
+                {
+                    Ok(deleted_files) => deleted_files,
+                    Err(error) => {
+                        if first_error.is_none() {
+                            first_error = Some(error);
                         }
+                        continue;
                     }
-                } else {
-                    existing.clone()
                 };
-                let deleted_files =
-                    match replace_covered_episodes(context, &show_dir, &file, &entry.episode_ids)
-                        .await
-                    {
-                        Ok(deleted_files) => deleted_files,
-                        Err(error) => {
-                            if first_error.is_none() {
-                                first_error = Some(error);
-                            }
-                            continue;
-                        }
-                    };
                 placed.push(TvPlaced {
                     file_id: existing.id,
                     target,
@@ -2623,21 +2347,29 @@ pub(crate) async fn import_tv_with(
             &season_folder,
         )
         .await;
-        let deleted_files =
-            match replace_covered_episodes(context, &show_dir, &file, &entry.episode_ids).await {
-                Ok(deleted_files) => deleted_files,
-                Err(error) => {
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                    continue;
+        let deleted_files = match replace_covered_episodes(
+            context,
+            &show_dir,
+            &file,
+            &entry.episode_ids,
+            &placed_sidecars,
+        )
+        .await
+        {
+            Ok(deleted_files) => deleted_files,
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
                 }
-            };
+                continue;
+            }
+        };
         let history = serde_json::json!({
             "downloadId": download.id,
             "clientDownloadId": download.client_download_id,
             "sourcePath": content,
             "relativePath": relative,
+            "fileId": file.id,
             "episodeIds": &entry.episode_ids,
             "qualityId": download.quality_id,
             "size": size,
@@ -2739,8 +2471,9 @@ async fn replace_covered_episodes(
     show_dir: &Path,
     file: &db::entities::episode_files::Model,
     ids: &[i32],
+    placed_sidecars: &[PathBuf],
 ) -> Result<Vec<DeletedFile>, ImportError> {
-    let mut deleted_files = Vec::new();
+    let mut olds: Vec<db::entities::episode_files::Model> = Vec::new();
     for episode_id in ids {
         let covering = db::shows::files_of_episode(context.db, *episode_id)
             .await
@@ -2751,30 +2484,107 @@ async fn replace_covered_episodes(
                 // each profile holds its own file per episode.
                 continue;
             }
-            db::shows::unlink_episodes(context.db, old.id, &[*episode_id])
-                .await
-                .map_err(failed)?;
-            let remaining = db::shows::episodes_of_file(context.db, old.id)
-                .await
-                .map_err(failed)?;
-            if remaining.is_empty() {
-                // A file recorded outside the show folder is forgotten,
-                // but never removed from disk.
-                if let Some(old_path) = crate::movies::movie_file_path(show_dir, &old.relative_path)
-                {
-                    deleted_files.push(DeletedFile::of_episode(&old));
-                    let bin = context.recycle_bin.clone();
-                    let rel = old.relative_path.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        crate::recycle_bin::discard_with(bin.as_deref(), &old_path, &rel)
-                    })
-                    .await;
-                } else {
-                    tracing::warn!(file = old.id, path = %old.relative_path, "kept a replaced file outside the show folder");
-                }
-                db::shows::delete_episode_file(context.db, old.id)
+            if !olds.iter().any(|existing| existing.id == old.id) {
+                olds.push(old);
+            }
+        }
+    }
+
+    let covered: std::collections::HashSet<i32> = ids.iter().copied().collect();
+    let keep: Vec<PathBuf> = std::iter::once(show_dir.join(&file.relative_path))
+        .chain(placed_sidecars.iter().cloned())
+        .collect();
+    enum Removal {
+        Kept,
+        Forgotten,
+        Removed {
+            path: PathBuf,
+            subtitles: crate::subtitles::SubtitleDiscard,
+        },
+    }
+
+    let mut plans: Vec<(db::entities::episode_files::Model, Removal)> = Vec::new();
+    for old in olds {
+        let linked = db::shows::episodes_of_file(context.db, old.id)
+            .await
+            .map_err(failed)?;
+        if linked.iter().any(|episode| !covered.contains(&episode.id)) {
+            plans.push((old, Removal::Kept));
+            continue;
+        }
+        // A file recorded outside the show folder is forgotten, but never
+        // removed from disk.
+        let Some(old_path) = crate::movies::movie_file_path(show_dir, &old.relative_path) else {
+            tracing::warn!(file = old.id, path = %old.relative_path, "kept a replaced file outside the show folder");
+            plans.push((old, Removal::Forgotten));
+            continue;
+        };
+        let subtitles = crate::subtitles::SubtitleDiscard::prepare(
+            context.db,
+            show_dir,
+            crate::subtitles::VideoFile {
+                target: db::subtitles::Target::EpisodeFile(old.id),
+                relative_path: &old.relative_path,
+                added_at: &old.added_at,
+            },
+            crate::subtitles::HistoryOwner::Show(old.show_id),
+            &keep,
+            crate::subtitles::DiscardTarget::Bin(context.recycle_bin.as_deref()),
+        )
+        .await
+        .map_err(|error| match error {
+            crate::subtitles::DiscardSubtitlesError::Discard(error) => ImportError::Io(error),
+            error => failed(error),
+        })?;
+        plans.push((
+            old,
+            Removal::Removed {
+                path: old_path,
+                subtitles,
+            },
+        ));
+    }
+
+    let mut deleted_files = Vec::new();
+    for (old, removal) in plans {
+        match removal {
+            Removal::Kept => {
+                db::shows::unlink_episodes(context.db, old.id, ids)
                     .await
                     .map_err(failed)?;
+            }
+            Removal::Forgotten => {
+                if let Err(error) = db::shows::delete_episode_file(context.db, old.id).await {
+                    tracing::warn!(file = old.id, %error, "could not forget the replaced file");
+                }
+            }
+            Removal::Removed { path, subtitles } => {
+                deleted_files.push(DeletedFile::of_episode(&old));
+                let log_path = path.clone();
+                let bin = context.recycle_bin.clone();
+                let relative = old.relative_path.clone();
+                let removed = tokio::task::spawn_blocking(move || {
+                    crate::recycle_bin::discard_with(bin.as_deref(), &path, &relative)
+                })
+                .await;
+                let gone = match removed {
+                    Ok(Ok(())) => true,
+                    Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => true,
+                    Ok(Err(error)) => {
+                        tracing::warn!(path = %log_path.display(), %error, "could not remove the replaced file");
+                        false
+                    }
+                    Err(error) => {
+                        tracing::warn!(path = %log_path.display(), %error, "could not remove the replaced file");
+                        false
+                    }
+                };
+                if gone && let Err(error) = subtitles.execute().await {
+                    tracing::warn!(file = old.id, path = %old.relative_path, %error, "could not remove the replaced file's subtitles");
+                }
+                if let Err(error) = db::shows::delete_episode_file(context.db, old.id).await {
+                    tracing::warn!(file = old.id, %error, "could not forget the replaced file");
+                }
             }
         }
     }
@@ -2968,83 +2778,59 @@ async fn remove_replaced(
     old: &db::entities::movie_files::Model,
     keep: &[PathBuf],
     bin: Option<&Path>,
-) -> Result<(), ImportError> {
-    let Some(path) = crate::movies::movie_dir(root, folder_name)
-        .and_then(|dir| crate::movies::movie_file_path(&dir, &old.relative_path))
-    else {
+) {
+    let Some(dir) = crate::movies::movie_dir(root, folder_name) else {
         tracing::warn!(file = old.id, path = %old.relative_path, "kept a replaced file outside the movie folder");
-        return Err(ImportError::Invalid(format!(
-            "kept a replaced file outside the movie folder: {}",
-            old.relative_path
-        )));
+        return;
+    };
+    let Some(path) = crate::movies::movie_file_path(&dir, &old.relative_path) else {
+        tracing::warn!(file = old.id, path = %old.relative_path, "kept a replaced file outside the movie folder");
+        return;
+    };
+    let subtitles = match crate::subtitles::SubtitleDiscard::prepare(
+        db,
+        &dir,
+        crate::subtitles::VideoFile {
+            target: db::subtitles::Target::MovieFile(old.id),
+            relative_path: &old.relative_path,
+            added_at: &old.added_at,
+        },
+        crate::subtitles::HistoryOwner::Movie(old.movie_id),
+        keep,
+        crate::subtitles::DiscardTarget::Bin(bin),
+    )
+    .await
+    {
+        Ok(subtitles) => subtitles,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "could not prepare to remove the replaced file's subtitles");
+            return;
+        }
     };
     let removal = path.clone();
-    let mut owned: Vec<String> = Vec::new();
-    {
-        let movie_id = old.movie_id;
-        match db::history::imported(db, movie_id).await {
-            Ok(entries) => {
-                for entry in entries {
-                    let Ok(data) = serde_json::from_str::<serde_json::Value>(&entry.data) else {
-                        continue;
-                    };
-                    if data["relativePath"].as_str() != Some(old.relative_path.as_str()) {
-                        continue;
-                    }
-                    owned.extend(
-                        data["sidecars"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|name| name.as_str().map(str::to_owned)),
-                    );
-                }
-            }
-            Err(error) => {
-                tracing::warn!(movie = movie_id, %error, "could not read the import history");
-            }
-        }
-    }
-    let keep = keep.to_vec();
-    let bin = bin.map(Path::to_path_buf);
+    let bin_for_removal = bin.map(Path::to_path_buf);
     let relative = old.relative_path.clone();
-    let removed = tokio::task::spawn_blocking(move || -> Result<(), ImportError> {
-        crate::recycle_bin::discard_with(bin.as_deref(), &removal, &relative)
-            .map_err(ImportError::Io)?;
-        let Some(dir) = removal.parent() else {
-            return Ok(());
-        };
-        for name in owned {
-            let sidecar = dir.join(&name);
-            if keep.contains(&sidecar) || !sidecar.exists() {
-                continue;
-            }
-            let sidecar_relative = Path::new(&relative)
-                .with_file_name(&name)
-                .to_string_lossy()
-                .into_owned();
-            crate::recycle_bin::discard_with(bin.as_deref(), &sidecar, &sidecar_relative)
-                .map_err(ImportError::Io)?;
-        }
-        Ok(())
+    let removed = tokio::task::spawn_blocking(move || {
+        crate::recycle_bin::discard_with(bin_for_removal.as_deref(), &removal, &relative)
     })
     .await;
     match removed {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
             tracing::warn!(path = %path.display(), %error, "could not remove the replaced file");
-            return Err(error);
+            return;
         }
         Err(error) => {
             tracing::warn!(path = %path.display(), %error, "could not remove the replaced file");
-            return Err(join_failed(error));
+            return;
         }
+    }
+    if let Err(error) = subtitles.execute().await {
+        tracing::warn!(path = %path.display(), %error, "could not remove the replaced file's subtitles");
     }
     if let Err(error) = db::movies::delete_file(db, old.id).await {
         tracing::warn!(file = old.id, %error, "could not forget the replaced file");
-        return Err(failed(error));
     }
-    Ok(())
 }
 
 /// Checks the platform path limit before anything is written.
@@ -3473,74 +3259,6 @@ fn place_checked(
         }
         Err(error) => Err(ImportError::Io(error)),
     }
-}
-
-/// A temporary sibling of `target` on the same filesystem. The swap renames
-/// it over `target` once the old file is out of the way.
-fn temporary_target(target: &Path) -> PathBuf {
-    let name = target
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let pid = std::process::id();
-    let mut candidate = target.with_file_name(format!(".{name}.{pid}.import.tmp"));
-    let mut number = 1u32;
-    while candidate.exists() {
-        candidate = target.with_file_name(format!(".{name}.{pid}.{number}.import.tmp"));
-        number += 1;
-    }
-    candidate
-}
-
-/// Places `source` next to `target` under a temporary name. The caller moves
-/// the old target out of the way and renames this file into place.
-fn stage_temporary(
-    source: &Path,
-    target: &Path,
-    folder: &Path,
-    use_hardlinks: bool,
-    skip_free_space: bool,
-    move_source: bool,
-) -> Result<(u64, PathBuf, Placement), ImportError> {
-    check_path(target)?;
-    let size = std::fs::metadata(source)
-        .map_err(|error| {
-            ImportError::Io(io::Error::new(
-                error.kind(),
-                format!("{}: {error}", source.display()),
-            ))
-        })?
-        .len();
-    std::fs::create_dir_all(folder).map_err(|error| {
-        ImportError::Io(io::Error::new(
-            error.kind(),
-            format!("{}: {error}", folder.display()),
-        ))
-    })?;
-    let temp = temporary_target(target);
-    check_path(&temp)?;
-    let placement = place_checked(
-        source,
-        &temp,
-        folder,
-        size,
-        use_hardlinks,
-        skip_free_space,
-        move_source,
-    )?;
-    Ok((size, temp, placement))
-}
-
-/// Drops a staged temporary file after a failed swap. A move import takes
-/// the source, so put it back when the old target stays in place.
-fn discard_staged(temp: &Path, source: &Path, move_source: bool) {
-    if move_source && !source.exists() {
-        if std::fs::rename(temp, source).is_err() {
-            let _ = copy_then_remove(temp, source, |path| std::fs::remove_file(path));
-        }
-        return;
-    }
-    let _ = std::fs::remove_file(temp);
 }
 
 /// Whether a target already on disk is this source placed by an earlier
@@ -4635,7 +4353,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_upgrade_removes_the_old_sidecar() {
+    async fn an_upgrade_removes_the_old_sidecars() {
         let (db, _dir) = temp_db().await;
         let library = tempfile::tempdir().unwrap();
         let downloads = tempfile::tempdir().unwrap();
@@ -4646,6 +4364,11 @@ mod tests {
         fs::write(
             downloads.path().join("The.Matrix.1999.1080p.BluRay.en.srt"),
             b"old",
+        )
+        .unwrap();
+        fs::write(
+            downloads.path().join("The.Matrix.1999.1080p.BluRay.en.ass"),
+            b"old alt",
         )
         .unwrap();
         let new_source = downloads.path().join("The.Matrix.1999.2160p.BluRay.mkv");
@@ -4938,81 +4661,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_same_name_movie_upgrade_replaces_the_file_and_recycles_the_old_one() {
-        let (db, _dir) = temp_db().await;
-        let library = tempfile::tempdir().unwrap();
-        let downloads = tempfile::tempdir().unwrap();
-        let bin = tempfile::tempdir().unwrap();
-        let first = quality_profile(&db, "First HD").await;
-        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
-        let old_source = downloads.path().join("The.Matrix.1999.1080p.BluRay.mkv");
-        fs::write(&old_source, b"old movie").unwrap();
-        let new_source = downloads
-            .path()
-            .join("The.Matrix.1999.1080p.BluRay.REPACK.mkv");
-        fs::write(&new_source, b"new movie").unwrap();
-        let one = add_download(&db, movie_id, profiles[0], 7, &old_source).await;
-        let two = add_download(&db, movie_id, profiles[0], 7, &new_source).await;
-        let mut context = context(&db).await;
-        context.recycle_bin = Some(bin.path().to_path_buf());
-
-        let old = import_with(&context, one).await.unwrap();
-        let target = old.target.expect("the old movie target");
-        assert_eq!(fs::read(&target).unwrap(), b"old movie");
-
-        let upgraded = import_with(&context, two).await.unwrap();
-
-        assert!(!upgraded.already);
-        assert_eq!(upgraded.target.as_deref(), Some(target.as_path()));
-        assert_eq!(fs::read(&target).unwrap(), b"new movie");
-        assert_eq!(upgraded.deleted_files.len(), 1);
-        assert_eq!(upgraded.deleted_files[0].id, old.file_id.unwrap());
-        let files = db::movies::files_of(&db, movie_id).await.unwrap();
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].id, upgraded.file_id.unwrap());
-        assert_eq!(files[0].movie_profile_id, Some(profiles[0]));
-        let stamp = fs::read_dir(bin.path())
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        let recycled = stamp.join(target.file_name().unwrap());
-        assert_eq!(fs::read(recycled).unwrap(), b"old movie");
-    }
-
-    #[tokio::test]
-    async fn a_retry_of_a_same_name_movie_upgrade_is_already_imported() {
-        let (db, _dir) = temp_db().await;
-        let library = tempfile::tempdir().unwrap();
-        let downloads = tempfile::tempdir().unwrap();
-        let first = quality_profile(&db, "First HD").await;
-        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
-        let old_source = downloads.path().join("The.Matrix.1999.1080p.BluRay.mkv");
-        fs::write(&old_source, b"old movie").unwrap();
-        let new_source = downloads
-            .path()
-            .join("The.Matrix.1999.1080p.BluRay.REPACK.mkv");
-        fs::write(&new_source, b"new movie").unwrap();
-        let one = add_download(&db, movie_id, profiles[0], 7, &old_source).await;
-        let two = add_download(&db, movie_id, profiles[0], 7, &new_source).await;
-        let context = context(&db).await;
-
-        import_with(&context, one).await.unwrap();
-        let upgraded = import_with(&context, two).await.unwrap();
-        let target = upgraded.target.clone().expect("the upgraded target");
-
-        let retry = import_with(&context, two).await.unwrap();
-
-        assert!(retry.already);
-        assert_eq!(retry.file_id, upgraded.file_id);
-        assert_eq!(fs::read(&target).unwrap(), b"new movie");
-        let files = db::movies::files_of(&db, movie_id).await.unwrap();
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].id, upgraded.file_id.unwrap());
-    }
-
-    #[tokio::test]
     async fn an_upgrade_never_removes_a_file_outside_the_movie_folder() {
         let (db, _dir) = temp_db().await;
         let library = tempfile::tempdir().unwrap();
@@ -5051,5 +4699,100 @@ mod tests {
         for bad in ["..", "../other", "/etc", ""] {
             assert!(library_dir("/m", bad).is_err(), "{bad}");
         }
+    }
+
+    fn contains_file(dir: &Path, name: &str) -> bool {
+        fs::read_dir(dir).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                let path = entry.path();
+                if path.is_dir() {
+                    contains_file(&path, name)
+                } else {
+                    path.file_name().and_then(|entry| entry.to_str()) == Some(name)
+                }
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_discards_provider_subtitles_and_leaves_other_files() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let first = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
+        let old_source = downloads.path().join("The.Matrix.1999.1080p.BluRay.mkv");
+        fs::write(&old_source, b"hd").unwrap();
+        let one = add_download(&db, movie_id, profiles[0], 7, &old_source).await;
+        let mut context = context(&db).await;
+        context.recycle_bin = Some(bin.path().to_path_buf());
+        import_with(&context, one).await.unwrap();
+        let dir = library.path().join("The Matrix (1999)");
+        let old_file = db::movies::files_of(&db, movie_id).await.unwrap()[0].clone();
+        let old_provider = "The Matrix (1999) Bluray-1080p.es.srt";
+        fs::write(dir.join(old_provider), b"provider").unwrap();
+        db::subtitles::insert_provider(
+            &db,
+            db::subtitles::Downloaded {
+                target: db::subtitles::Target::MovieFile(old_file.id),
+                language: "es".into(),
+                kind: unseenarr_core::subtitle::Kind::Normal,
+                relative_path: old_provider.into(),
+                provider: "opensubtitles".into(),
+                provider_id: "1".into(),
+                score: 70,
+            },
+        )
+        .await
+        .unwrap();
+
+        fs::write(dir.join("Other.mkv"), b"other").unwrap();
+        fs::write(dir.join("Other.en.srt"), b"other subtitle").unwrap();
+        let other_id = db::movies::adopt_files(
+            &db,
+            movie_id,
+            &[db::movies::NewFile {
+                relative_path: "Other.mkv".into(),
+                size: 5,
+                quality_id: 4,
+                languages: Vec::new(),
+            }],
+        )
+        .await
+        .unwrap()[0];
+        db::subtitles::insert_provider(
+            &db,
+            db::subtitles::Downloaded {
+                target: db::subtitles::Target::MovieFile(other_id),
+                language: "en".into(),
+                kind: unseenarr_core::subtitle::Kind::Normal,
+                relative_path: "Other.en.srt".into(),
+                provider: "opensubtitles".into(),
+                provider_id: "2".into(),
+                score: 70,
+            },
+        )
+        .await
+        .unwrap();
+
+        let new_source = downloads.path().join("The.Matrix.1999.2160p.BluRay.mkv");
+        fs::write(&new_source, b"uhd").unwrap();
+        let two = add_download(&db, movie_id, profiles[0], 19, &new_source).await;
+        import_with(&context, two).await.unwrap();
+
+        for name in ["The Matrix (1999) Bluray-1080p.mkv", old_provider] {
+            assert!(!dir.join(name).exists(), "{name} should leave the folder");
+            assert!(
+                contains_file(bin.path(), name),
+                "{name} should be in the recycle bin"
+            );
+        }
+        assert!(dir.join("The Matrix (1999) Bluray-2160p.mkv").exists());
+        assert!(dir.join("Other.mkv").exists());
+        assert!(dir.join("Other.en.srt").exists());
+        let rows = db::subtitles::of_movie(&db, movie_id).await.unwrap();
+        let paths: Vec<&str> = rows.iter().map(|row| row.relative_path.as_str()).collect();
+        assert_eq!(paths, ["Other.en.srt"]);
     }
 }
