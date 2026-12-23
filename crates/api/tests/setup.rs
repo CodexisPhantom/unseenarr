@@ -144,6 +144,19 @@ async fn api_answers_setup_required_until_the_owner_exists() {
 }
 
 #[tokio::test]
+async fn mcp_answers_setup_required_until_the_owner_exists() {
+    let app = App::new().await;
+    let request = Request::post("/mcp")
+        .header(header::HOST, HOST)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    let reply = app.send(request).await;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply.body["code"], "setup_required");
+}
+
+#[tokio::test]
 async fn refused_password_creates_no_user_and_keeps_setup_open() {
     let app = App::new().await;
     let reply = app.setup("owner@example.com", "123456789").await;

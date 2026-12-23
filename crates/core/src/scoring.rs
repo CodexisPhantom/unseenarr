@@ -653,6 +653,37 @@ pub fn wants_file(profile: &Profile, upgrade_allowed: bool, existing: Option<Exi
     existing.is_none_or(|existing| upgrade_allowed && below_cutoff(profile, existing))
 }
 
+/// Whether a release of `quality` with `custom_format_score` and `version`
+/// replaces the existing file under the profile's upgrade rules (docs/07,
+/// "Upgrade rules"). False when upgrades are disabled, the quality is not
+/// allowed by the profile, or the release is not an upgrade. TV callers also
+/// check that the existing file covers no more episodes than the release.
+#[must_use]
+pub fn release_upgrades_file(
+    profile: &Profile,
+    upgrade_allowed: bool,
+    existing: Existing,
+    quality: Quality,
+    custom_format_score: i32,
+    version: u8,
+) -> bool {
+    if !upgrade_allowed {
+        return false;
+    }
+    let Some((rank, allowed)) = find_item(profile, quality) else {
+        return false;
+    };
+    allowed
+        && is_upgrade(
+            profile,
+            upgrade_allowed,
+            existing,
+            rank,
+            custom_format_score,
+            version,
+        )
+}
+
 /// Judges one release: parses it and lists every rule it breaks.
 pub fn evaluate<'a>(ctx: &Context<'a>, candidate: Candidate<'a>) -> Decision<'a> {
     let release = candidate.release;
