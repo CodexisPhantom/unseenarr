@@ -359,11 +359,15 @@ fn client_failure(problem: &Problem) -> bool {
         || problem.code.starts_with("client_")
 }
 
-/// True when the failed client must not be used again in this run, so one
-/// run makes at most one login attempt against a client that rejects the
-/// credentials. qBittorrent bans repeated failed logins.
+/// True when the client refused to let us in, so one run makes at most one
+/// login attempt against it. qBittorrent bans repeated failed logins. Other
+/// client errors can be about one release, such as a torrent that qBittorrent
+/// does not list, so they leave the client in use.
 fn disables_client(problem: &Problem) -> bool {
-    problem.code == "no_download_client" || problem.code.starts_with("client_")
+    matches!(
+        problem.code.as_str(),
+        "client_credentials_rejected" | "client_api_key_rejected" | "client_banned"
+    )
 }
 
 /// The download clients of one RSS run and the ones already found unusable.
@@ -1100,10 +1104,13 @@ mod tests {
             "client_credentials_rejected",
             "The download client refused the username or password",
         )));
-        assert!(disables_client(&Problem::conflict(
-            "no_download_client",
-            "No enabled download client serves this movie",
-        )));
+        for code in ["client_torrent_missing", "client_unavailable"] {
+            assert!(!disables_client(&Problem::new(
+                StatusCode::BAD_GATEWAY,
+                code,
+                "The download client failed for this release",
+            )));
+        }
         assert!(!disables_client(&Problem::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
