@@ -17,7 +17,11 @@ Unseenarr copies instead. Unseenarr warns at startup and in settings when a root
 folder and a download path are on different filesystems.
 
 When Unseenarr and qBittorrent see the same folder under different paths, a
-remote path mapping per download client translates them, as in Radarr.
+remote path mapping per download client translates them, as in Radarr. The
+mapping compares `/` and `\` as the same separator, writes the mapped path
+with the separator style of the local path, maps a remote `/` root to the
+local path, and compares Windows drive-letter prefixes without case. POSIX
+paths stay case-sensitive.
 
 ## Root folders
 
