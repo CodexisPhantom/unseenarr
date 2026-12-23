@@ -1222,6 +1222,13 @@ mod tests {
              VALUES (1, 'Local', 'qbittorrent', 'http://localhost:8080', 'movies', 1, '2026-01-01T00:00:00.000Z')",
             "INSERT INTO downloads (id, movie_id, download_client_id, client_download_id, release_title, quality_id, size, state, grabbed_at) \
              VALUES (1, 1, 1, 'hash-regrab', 'The.Matrix.1999.1080p.BluRay', 7, 1000, 'imported', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO shows (id, tvdb_id, metadata_provider, title, sort_title, year, status, series_type, root_folder_id, folder_name, monitored, monitor_new_items, added_at, updated_at) \
+             VALUES (1, 78804, 'tvdb', 'Example Show', 'example show', 2026, 'continuing', 'standard', 1, 'Example Show', 1, 'all', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO seasons (show_id, season_number, monitored) VALUES (1, 1, 1)",
+            "INSERT INTO episodes (id, show_id, season_number, episode_number, title, monitored, added_at, updated_at) VALUES (1, 1, 1, 1, 'Pilot', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO downloads (id, show_id, download_client_id, client_download_id, release_title, quality_id, size, state, grabbed_at) \
+             VALUES (2, 1, 1, 'hash-show', 'Example.Show.S01E01', 7, 1000, 'downloading', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO download_episodes (download_id, episode_id) VALUES (2, 1)",
         ] {
             db.execute_raw(Statement::from_string(backend, sql.to_owned()))
                 .await
@@ -1240,6 +1247,19 @@ mod tests {
             .unwrap()
             .expect("the imported download is kept");
         assert_eq!(row.try_get::<String>("", "state").unwrap(), "imported");
+        let links = db
+            .query_one_raw(Statement::from_string(
+                backend,
+                "SELECT COUNT(*) AS count FROM download_episodes WHERE download_id = 2".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .expect("a count row");
+        assert_eq!(
+            links.try_get::<i64>("", "count").unwrap(),
+            1,
+            "the table rebuild keeps the episode links"
+        );
         for (state, ok) in [("failed", true), ("queued", true), ("downloading", false)] {
             let sql = format!(
                 "INSERT INTO downloads (movie_id, download_client_id, client_download_id, release_title, quality_id, size, state, grabbed_at) \

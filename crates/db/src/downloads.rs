@@ -1,7 +1,7 @@
 //! Active downloads and release blocklist (docs/04-database.md,
 //! docs/06-state-machines.md).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr,
@@ -401,6 +401,30 @@ pub async fn list_imported_for_clients(
     if rows.is_empty() {
         return Ok(Vec::new());
     }
+    // A later grab of the same hash owns the client item until it reaches a
+    // final state, so its history rows must not offer it for removal.
+    let in_use: HashSet<(Option<i32>, String)> = downloads::Entity::find()
+        .filter(downloads::Column::State.is_not_in(FINAL_STATES.iter().copied()))
+        .filter(downloads::Column::DownloadClientId.is_in(client_ids.iter().copied()))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|row| {
+            (
+                row.download_client_id,
+                row.client_download_id.to_ascii_lowercase(),
+            )
+        })
+        .collect();
+    let rows: Vec<downloads::Model> = rows
+        .into_iter()
+        .filter(|row| {
+            !in_use.contains(&(
+                row.download_client_id,
+                row.client_download_id.to_ascii_lowercase(),
+            ))
+        })
+        .collect();
     let client_ids: Vec<i32> = rows
         .iter()
         .filter_map(|row| row.download_client_id)
@@ -1826,7 +1850,21 @@ mod tests {
         let failed = create(&db, new_download("failed")).await.unwrap();
         let removed = create(&db, new_download("removed")).await.unwrap();
         let imported = create(&db, new_download("imported")).await.unwrap();
+        assert_eq!(
+            list_imported_for_clients(&db, &[client_id])
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
         let active = create(&db, new_download("queued")).await.unwrap();
+        assert!(
+            list_imported_for_clients(&db, &[client_id])
+                .await
+                .unwrap()
+                .is_empty(),
+            "an active grab keeps its torrent out of remove completed"
+        );
         let duplicate = create(&db, new_download("downloading")).await;
         assert!(
             duplicate.is_err(),

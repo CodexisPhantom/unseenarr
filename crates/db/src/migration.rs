@@ -3251,6 +3251,7 @@ FROM downloads
 ORDER BY id DESC;
 DROP TABLE downloads;
 ALTER TABLE downloads_old RENAME TO downloads;
+DELETE FROM download_episodes WHERE download_id NOT IN (SELECT id FROM downloads);
 CREATE INDEX IF NOT EXISTS downloads_state_idx ON downloads (state);
 CREATE INDEX IF NOT EXISTS downloads_movie_id_idx ON downloads (movie_id);
 CREATE INDEX IF NOT EXISTS downloads_show_id_idx ON downloads (show_id);
