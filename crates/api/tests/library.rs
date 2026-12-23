@@ -599,10 +599,14 @@ async fn a_scan_ignores_and_removes_stale_temporary_files() {
     tmdb(&server).await;
     let lib = library(&server).await;
     tree(lib.dir.path());
-    let stale = "The Matrix (1999)/.The Matrix (1999) Bluray-1080p.mkv.tmp";
+    let stale = "The Matrix (1999)/.The Matrix (1999) Bluray-1080p.mkv.unseenarr.tmp";
     write(lib.dir.path(), stale, 100);
-    let subtitle_stale = "The Matrix (1999)/.The Matrix (1999) Bluray-1080p.en.srt.tmp";
+    let subtitle_stale = "The Matrix (1999)/.The Matrix (1999) Bluray-1080p.en.srt.unseenarr.tmp";
     write(lib.dir.path(), subtitle_stale, 20);
+    let foreign_hidden = "The Matrix (1999)/.something.tmp";
+    write(lib.dir.path(), foreign_hidden, 30);
+    let foreign_import = "The Matrix (1999)/.name.123.import.tmp";
+    write(lib.dir.path(), foreign_import, 40);
 
     let reply = scan(&lib).await;
 
@@ -622,6 +626,8 @@ async fn a_scan_ignores_and_removes_stale_temporary_files() {
     );
     assert!(!lib.dir.path().join(stale).exists());
     assert!(!lib.dir.path().join(subtitle_stale).exists());
+    assert!(lib.dir.path().join(foreign_hidden).exists());
+    assert!(lib.dir.path().join(foreign_import).exists());
 }
 
 #[tokio::test]
@@ -631,14 +637,20 @@ async fn a_rescan_removes_a_stale_temporary_file_without_adding_a_file() {
     let lib = library(&server).await;
     tree(lib.dir.path());
     let movie_id = adopt_matrix(&lib).await;
-    let stale = "The Matrix (1999)/.The Matrix (1999) Bluray-1080p.mkv.tmp";
+    let stale = "The Matrix (1999)/.The Matrix (1999) Bluray-1080p.mkv.unseenarr.tmp";
     write(lib.dir.path(), stale, 100);
+    let foreign_hidden = "The Matrix (1999)/.something.tmp";
+    write(lib.dir.path(), foreign_hidden, 30);
+    let foreign_import = "The Matrix (1999)/.name.123.import.tmp";
+    write(lib.dir.path(), foreign_import, 40);
 
     let summary = rescan(&lib).await;
 
     assert_eq!(summary["filesAdded"], 0);
     assert_eq!(summary["filesRemoved"], 0);
     assert!(!lib.dir.path().join(stale).exists());
+    assert!(lib.dir.path().join(foreign_hidden).exists());
+    assert!(lib.dir.path().join(foreign_import).exists());
     assert_eq!(movie_files(&lib, movie_id).await.len(), 2);
 }
 
@@ -1261,7 +1273,7 @@ async fn a_show_scan_removes_a_stale_temporary_file() {
     tmdb_tv(&server).await;
     let lib = library(&server).await;
     show_tree(lib.dir.path());
-    let stale = "Test Show/Season 1/.Test Show - S01E04 - Stale WEBDL-1080p.mkv.tmp";
+    let stale = "Test Show/Season 1/.Test Show - S01E04 - Stale WEBDL-1080p.mkv.unseenarr.tmp";
     write(lib.dir.path(), stale, 100);
 
     let reply = scan_shows(&lib).await;

@@ -148,8 +148,9 @@ Files changed outside Unseenarr are reconciled by a disk rescan:
 `POST /library/rescan` for one root folder (permission `import:run`), and
 the scheduled `library.disk_scan` task for every root folder. A rescan
 reads each movie folder the same way adoption does (samples and extras
-skipped) and changes only the library records. Temporary files a crash
-left in a visited folder are removed, and no scan adopts a temporary file
+skipped) and changes only the library records. Temporary files this app
+writes carry the `.unseenarr.tmp` marker; scans ignore them, remove stale
+ones, and leave other `.tmp` files alone. No scan adopts a temporary file
 as a video or a subtitle:
 
 - A stored file that is gone from disk is removed, so its movie profile
@@ -184,11 +185,12 @@ yet.
    without the extension, cleaned with the naming rules (see "Naming
    templates" above); its sidecars are then named after that kept name.
 3. Hardlink. If the hardlink fails with a cross-device error, copy.
-   A copy writes to a hidden temporary name in the target folder, syncs it
-   and renames it into place, so a stop during the copy leaves no file
-   under the library name. The next import replaces or removes the
-   leftover temporary file. A Usenet move across filesystems writes the
-   copy the same way before it removes the source.
+   A copy writes to a hidden temporary name carrying the `.unseenarr.tmp`
+   marker in the target folder, syncs it and renames it into place, so a
+   stop during the copy leaves no file under the library name. The next
+   import replaces or removes the leftover temporary file. A Usenet move
+   across filesystems writes the copy the same way before it removes the
+   source.
 4. Import sidecar subtitle files (see below).
 5. For an upgrade: remove the old file of the same movie profile after the
    new one is in place. Files of other profiles and unmanaged files are not
@@ -253,8 +255,9 @@ Subtitle names are `<video base name>.<language>[.<kind>].<extension>`:
 - A downloaded file is always UTF-8 text with the provider's extension
   (`srt`, `ass`). It is written to a temporary name in the movie folder,
   synced and renamed, so a media server never sees a half file. An existing
-  file with the target name is never overwritten. A stale temporary file is
-  removed by the next import or library scan.
+  file with the target name is never overwritten. A stale temporary file
+  with the `.unseenarr.tmp` marker is removed by the next import or library
+  scan.
 - When the video is renamed or upgraded, its subtitles are renamed with it
   and keep their language and kind. They are deleted with the video.
 - Several movie profiles of one movie have separate video names, so each

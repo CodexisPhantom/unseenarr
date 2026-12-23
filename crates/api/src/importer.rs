@@ -6,8 +6,10 @@
 //! does not place a second one.
 
 use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
 use std::fmt;
 use std::fs::{File, OpenOptions};
+use std::hash::{Hash, Hasher};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -3158,8 +3160,27 @@ fn is_cross_device(error: &io::Error) -> bool {
     error.raw_os_error() == Some(CROSS_DEVICE_ERROR)
 }
 
+/// The suffix of a temporary file this app writes before a rename. The
+/// marker keeps scans and cleanups from touching other programs' temp files.
+const TEMP_SUFFIX: &str = ".unseenarr.tmp";
+/// The longest file name the filesystems the library supports accept.
+const MAX_FILE_NAME: usize = 255;
+
+fn file_name_len(name: &str) -> usize {
+    #[cfg(windows)]
+    {
+        name.encode_utf16().count()
+    }
+    #[cfg(not(windows))]
+    {
+        name.len()
+    }
+}
+
 /// The name a copy writes before renaming it to `target`: a hidden file in
 /// the target folder, so a partial copy never sits under the library name.
+/// A name near the filesystem limit falls back to a short hash-based name
+/// that still carries the marker.
 pub(crate) fn temp_path(target: &Path) -> io::Result<PathBuf> {
     let name = target
         .file_name()
@@ -3173,13 +3194,22 @@ pub(crate) fn temp_path(target: &Path) -> io::Result<PathBuf> {
                 ),
             )
         })?;
-    Ok(target.with_file_name(format!(".{name}.tmp")))
+    let candidate = format!(".{name}{TEMP_SUFFIX}");
+    let temp = if file_name_len(&candidate) <= MAX_FILE_NAME {
+        candidate
+    } else {
+        let mut hasher = DefaultHasher::new();
+        name.hash(&mut hasher);
+        format!(".unseenarr-{:016x}{TEMP_SUFFIX}", hasher.finish())
+    };
+    Ok(target.with_file_name(temp))
 }
 
-/// Whether `name` is a temporary file a copy writes before its rename.
+/// Whether `name` is a temporary file this app writes before a rename.
 pub(crate) fn is_temp_file_name(name: &str) -> bool {
     name.strip_prefix('.')
-        .is_some_and(|rest| rest.len() > 4 && rest.ends_with(".tmp"))
+        .and_then(|rest| rest.strip_suffix(TEMP_SUFFIX))
+        .is_some_and(|inner| !inner.is_empty())
 }
 
 static ACTIVE_TEMP_FILES: LazyLock<Mutex<HashSet<PathBuf>>> =
@@ -3546,7 +3576,7 @@ mod tests {
         let source = dir.path().join("release.mkv");
         let target = dir.path().join("library.mkv");
         fs::write(&source, b"movie").unwrap();
-        fs::write(dir.path().join(".library.mkv.tmp"), b"partial").unwrap();
+        fs::write(dir.path().join(".library.mkv.unseenarr.tmp"), b"partial").unwrap();
 
         let placement = place(&source, &target, false).unwrap();
 
@@ -3556,12 +3586,36 @@ mod tests {
     }
 
     #[test]
+    fn a_long_target_name_uses_a_temporary_file_that_fits_the_name_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("release.mkv");
+        fs::write(&source, b"movie").unwrap();
+        let name = format!("{}.mkv", "a".repeat(244));
+        let target = dir.path().join(&name);
+        let temp = temp_path(&target).unwrap();
+        let temp_name = temp.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(is_temp_file_name(&temp_name), "{temp_name}");
+        #[cfg(windows)]
+        assert!(temp_name.encode_utf16().count() <= 255, "{temp_name}");
+        #[cfg(not(windows))]
+        assert!(temp_name.len() <= 255, "{temp_name}");
+        assert_ne!(temp_name, format!(".{name}.unseenarr.tmp"));
+        fs::write(&temp, b"partial").unwrap();
+
+        let placement = place(&source, &target, false).unwrap();
+
+        assert!(!placement.hardlinked);
+        assert!(!temp.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"movie");
+    }
+
+    #[test]
     fn a_cross_device_move_removes_a_stale_temporary_file_and_leaves_only_the_target() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("release.mkv");
         let target = dir.path().join("library.mkv");
         fs::write(&source, b"movie").unwrap();
-        fs::write(dir.path().join(".library.mkv.tmp"), b"partial").unwrap();
+        fs::write(dir.path().join(".library.mkv.unseenarr.tmp"), b"partial").unwrap();
 
         let placement = copy_then_remove(&source, &target, |path| fs::remove_file(path)).unwrap();
 
@@ -4657,19 +4711,32 @@ mod tests {
         let dir = target.parent().unwrap().to_path_buf();
         fs::create_dir_all(&dir).unwrap();
         let stale = dir.join(format!(
-            ".{}.tmp",
+            ".{}.unseenarr.tmp",
             target.file_name().unwrap().to_string_lossy()
         ));
         fs::write(&stale, b"partial").unwrap();
+        let foreign_hidden = dir.join(".something.tmp");
+        fs::write(&foreign_hidden, b"user file").unwrap();
+        let foreign_import = dir.join(".name.123.import.tmp");
+        fs::write(&foreign_import, b"another program's temp").unwrap();
 
         let placed = import_with(&context, download_id).await.unwrap();
 
         assert!(!stale.exists());
         assert_eq!(placed.target.as_deref(), Some(target.as_path()));
         assert_eq!(fs::read(&target).unwrap(), b"movie");
+        assert_eq!(fs::read(&foreign_hidden).unwrap(), b"user file");
+        assert_eq!(
+            fs::read(&foreign_import).unwrap(),
+            b"another program's temp"
+        );
         assert_eq!(
             names(&dir),
-            [target.file_name().unwrap().to_string_lossy().into_owned()]
+            [
+                ".name.123.import.tmp",
+                ".something.tmp",
+                target.file_name().unwrap().to_str().unwrap()
+            ]
         );
         assert_eq!(db::movies::files_of(&db, movie_id).await.unwrap().len(), 1);
     }
