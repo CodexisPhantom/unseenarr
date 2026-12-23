@@ -1020,6 +1020,46 @@ async fn an_existing_client_torrent_without_a_row_survives_a_failed_insert() {
     server.verify().await;
 }
 
+/// The same holds when the indexer's info hash is wrong and the torrent is only
+/// found again by its name.
+#[tokio::test]
+async fn an_existing_torrent_found_by_name_survives_a_failed_insert() {
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 1).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "hash": HASH,
+            "name": "The.Matrix.1999.1080p.BluRay",
+            "category": CATEGORY,
+            "state": "uploading",
+            "progress": 1.0,
+        }])))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, _) = app.seed_movie().await;
+    app.add_client(&server).await;
+    // A missing profile makes the insert fail after the existing torrent was
+    // found in the client.
+    let mut release = cached_release(movie_id, 9999, true);
+    release.info_hash = Some("f".repeat(40));
+    release.magnet_url = None;
+    release.download_url = Some("http://indexer.invalid/rel1.torrent".to_owned());
+    app.state.search_cache.insert("rel1".into(), release);
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+    server.verify().await;
+}
+
 /// qBittorrent refuses a duplicate magnet with `Fails.`; the torrent already
 /// listed in the category is reused and nothing is deleted.
 #[tokio::test]

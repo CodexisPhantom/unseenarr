@@ -313,11 +313,6 @@ pub(crate) async fn send_to_client(
                     .map(|torrent| torrent.hash.clone()),
                 Err(_) => None,
             };
-            let added_by_grab = match &listed {
-                Ok(_) if existing_hash.is_some() => AddedByGrab::No,
-                Ok(_) => AddedByGrab::Yes,
-                Err(_) => AddedByGrab::Unknown,
-            };
             let hash = match qbittorrent.add(&category, &url).await {
                 Ok(Some(hash)) => hash,
                 // qBittorrent fetches a torrent URL itself and reports no hash,
@@ -342,6 +337,19 @@ pub(crate) async fn send_to_client(
                     Some(hash) => hash,
                     None => return Err(qb_error(error)),
                 },
+            };
+            // Decided on the resolved hash: the lookup above can find a torrent
+            // by name that the listing did not match by hash.
+            let added_by_grab = match &listed {
+                Ok(torrents)
+                    if torrents
+                        .iter()
+                        .any(|torrent| torrent.hash.eq_ignore_ascii_case(&hash)) =>
+                {
+                    AddedByGrab::No
+                }
+                Ok(_) => AddedByGrab::Yes,
+                Err(_) => AddedByGrab::Unknown,
             };
             (hash, added_by_grab)
         }
