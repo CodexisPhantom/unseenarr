@@ -584,6 +584,297 @@ async fn a_season_search_grabs_a_pack_covering_every_episode() {
 }
 
 #[tokio::test]
+async fn a_grab_for_an_episode_at_its_cutoff_is_refused() {
+    let torznab = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &torznab,
+        feed(
+            "Example.Show.S01E02.1080p.Bluray.x264-GRP",
+            "guid-ep2-cutoff",
+            5_000_000_000,
+        ),
+        1,
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 0).await;
+
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_show(&app.state, "/shows-cutoff").await;
+    add_indexer(&app.state, &torznab).await;
+    add_client(&app.state, &qbittorrent).await;
+    let episode_id = episode_ids[1];
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/episodes/{episode_id}/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let release_id = reply["releases"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(reply["releases"][0]["accepted"], true, "{reply}");
+
+    // Another download imports a file that meets the default TV cutoff of
+    // Bluray-1080p (quality 7) before the cached release is grabbed.
+    db::shows::adopt_episode_files(
+        &app.state.db,
+        show_id,
+        &[db::shows::AdoptedEpisodeFile {
+            relative_path: "Season 1/Example.Show.S01E02.1080p.Bluray.x264-GRP.mkv".into(),
+            size: 5_000_000_000,
+            quality_id: 7,
+            release_group: Some("GRP".into()),
+            scene_name: Some("Example.Show.S01E02.1080p.Bluray.x264-GRP".into()),
+            languages: Vec::new(),
+            episodes: vec![(1, 2)],
+        }],
+    )
+    .await
+    .unwrap();
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": release_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["code"], "validation", "{reply}");
+    assert!(
+        reply["detail"].as_str().unwrap().contains("cutoff"),
+        "{reply}"
+    );
+    assert!(
+        downloads::Entity::find()
+            .all(&app.state.db)
+            .await
+            .unwrap()
+            .is_empty(),
+        "no download was recorded"
+    );
+    assert!(
+        app.state.search_cache.get(&release_id).is_some(),
+        "a refused grab keeps the cache entry"
+    );
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn a_pack_grab_is_accepted_while_one_covered_episode_is_wanted() {
+    let torznab = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &torznab,
+        feed(
+            "Example.Show.S01.1080p.Bluray.x264-GRP",
+            "guid-pack-partial",
+            15_000_000_000,
+        ),
+        1,
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_show(&app.state, "/shows-pack-partial").await;
+    add_indexer(&app.state, &torznab).await;
+    add_client(&app.state, &qbittorrent).await;
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/shows/{show_id}/seasons/1/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let release_id = reply["releases"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(reply["releases"][0]["accepted"], true, "{reply}");
+
+    // Two covered episodes already have their cutoff file; the third is
+    // still missing and wanted.
+    db::shows::adopt_episode_files(
+        &app.state.db,
+        show_id,
+        &[
+            db::shows::AdoptedEpisodeFile {
+                relative_path: "Season 1/Example.Show.S01E01.1080p.Bluray.x264-GRP.mkv".into(),
+                size: 5_000_000_000,
+                quality_id: 7,
+                release_group: Some("GRP".into()),
+                scene_name: Some("Example.Show.S01E01.1080p.Bluray.x264-GRP".into()),
+                languages: Vec::new(),
+                episodes: vec![(1, 1)],
+            },
+            db::shows::AdoptedEpisodeFile {
+                relative_path: "Season 1/Example.Show.S01E02.1080p.Bluray.x264-GRP.mkv".into(),
+                size: 5_000_000_000,
+                quality_id: 7,
+                release_group: Some("GRP".into()),
+                scene_name: Some("Example.Show.S01E02.1080p.Bluray.x264-GRP".into()),
+                languages: Vec::new(),
+                episodes: vec![(1, 2)],
+            },
+        ],
+    )
+    .await
+    .unwrap();
+
+    let (status, grabbed) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": release_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{grabbed}");
+    let download_id = grabbed["downloadId"].as_i64().unwrap() as i32;
+    let linked = db::shows::episodes_of_download(&app.state.db, download_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        linked.iter().map(|e| e.id).collect::<Vec<_>>(),
+        episode_ids,
+        "the accepted pack still covers every episode"
+    );
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn a_pack_grab_is_refused_when_no_covered_episode_is_wanted() {
+    let torznab = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &torznab,
+        feed(
+            "Example.Show.S01.1080p.Bluray.x264-GRP",
+            "guid-pack-cutoff",
+            15_000_000_000,
+        ),
+        1,
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 0).await;
+
+    let app = App::new().await;
+    let (show_id, _episode_ids) = seed_show(&app.state, "/shows-pack-cutoff").await;
+    add_indexer(&app.state, &torznab).await;
+    add_client(&app.state, &qbittorrent).await;
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/shows/{show_id}/seasons/1/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let release_id = reply["releases"][0]["id"].as_str().unwrap().to_owned();
+
+    let files: Vec<_> = (1..=3)
+        .map(|number| db::shows::AdoptedEpisodeFile {
+            relative_path: format!(
+                "Season 1/Example.Show.S01E{number:02}.1080p.Bluray.x264-GRP.mkv"
+            ),
+            size: 5_000_000_000,
+            quality_id: 7,
+            release_group: Some("GRP".into()),
+            scene_name: Some(format!(
+                "Example.Show.S01E{number:02}.1080p.Bluray.x264-GRP"
+            )),
+            languages: Vec::new(),
+            episodes: vec![(1, number)],
+        })
+        .collect();
+    db::shows::adopt_episode_files(&app.state.db, show_id, &files)
+        .await
+        .unwrap();
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": release_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["code"], "validation", "{reply}");
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn a_grab_that_is_still_a_valid_upgrade_is_accepted() {
+    let torznab = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &torznab,
+        feed(
+            "Example.Show.S01E02.1080p.Bluray.x264-GRP",
+            "guid-ep2-upgrade",
+            5_000_000_000,
+        ),
+        1,
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_show(&app.state, "/shows-upgrade").await;
+    add_indexer(&app.state, &torznab).await;
+    add_client(&app.state, &qbittorrent).await;
+    let episode_id = episode_ids[1];
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/episodes/{episode_id}/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let release_id = reply["releases"][0]["id"].as_str().unwrap().to_owned();
+
+    // The episode has a WEBDL-1080p file (quality 3), below the default
+    // Bluray-1080p cutoff, while upgrades are allowed.
+    db::shows::adopt_episode_files(
+        &app.state.db,
+        show_id,
+        &[db::shows::AdoptedEpisodeFile {
+            relative_path: "Season 1/Example.Show.S01E02.1080p.WEBDL.x264-GRP.mkv".into(),
+            size: 4_000_000_000,
+            quality_id: 3,
+            release_group: Some("GRP".into()),
+            scene_name: Some("Example.Show.S01E02.1080p.WEBDL.x264-GRP".into()),
+            languages: Vec::new(),
+            episodes: vec![(1, 2)],
+        }],
+    )
+    .await
+    .unwrap();
+
+    let (status, grabbed) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": release_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{grabbed}");
+    let download_id = grabbed["downloadId"].as_i64().unwrap() as i32;
+    let linked = db::shows::episodes_of_download(&app.state.db, download_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        linked.iter().map(|e| e.id).collect::<Vec<_>>(),
+        [episode_id]
+    );
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
 async fn a_season_search_scores_a_pack_with_a_show_custom_format() {
     let torznab = MockServer::start().await;
     mount_torznab_tvsearch(

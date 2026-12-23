@@ -4,9 +4,9 @@
 //! The release comes from the short-lived search cache (15 minutes by
 //! default), so a grab never asks an indexer again and the indexer's
 //! download URL stays on the server. The cached acceptance is a snapshot:
-//! a grab rechecks the blocklist and whether the movie profile is still
-//! wanted (no file, or below its cutoff) against the current database
-//! before anything is sent to a client.
+//! a grab rechecks the blocklist and whether the movie profile or the
+//! show's covered episodes are still wanted (no file, or below its cutoff)
+//! against the current database before anything is sent to a client.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -238,7 +238,12 @@ pub(crate) async fn send_to_client(
             ));
         }
     }
-    if let CachedTarget::Tv { show_id, .. } = &release.target
+    if let CachedTarget::Tv {
+        show_id,
+        episode_ids,
+        quality_profile_id,
+        show_profile_id,
+    } = &release.target
         && let Resolved::Tv(_) = &resolved
     {
         let blocklisted = db::downloads::blocklisted_titles_for_show(&state.db, *show_id)
@@ -250,6 +255,20 @@ pub(crate) async fn send_to_client(
             .any(|title| unseenarr_core::scoring::normalize_release_title(title) == normalized)
         {
             return Err(Problem::validation("id", "the release is on the blocklist"));
+        }
+        if !tv_release_is_wanted(
+            state,
+            *show_id,
+            episode_ids,
+            *quality_profile_id,
+            *show_profile_id,
+        )
+        .await?
+        {
+            return Err(Problem::validation(
+                "id",
+                "the show profile already meets its cutoff",
+            ));
         }
     }
     // Every database prerequisite is resolved before the client is asked, so a
@@ -477,6 +496,41 @@ pub(crate) async fn send_to_client(
         download_client_id: client.model.id,
         client_download_id,
     })
+}
+
+/// Whether at least one covered episode still has a wanted file under its
+/// show profile (docs/05-api.md, "Release search and grab"). A pack is
+/// refused only when no covered episode is wanted.
+async fn tv_release_is_wanted(
+    state: &AppState,
+    show_id: i32,
+    episode_ids: &[i32],
+    quality_profile_id: i32,
+    show_profile_id: Option<i32>,
+) -> Result<bool, Problem> {
+    let input = crate::tv_releases::tv_scoring_input(
+        state,
+        show_id,
+        (quality_profile_id != 0).then_some(quality_profile_id),
+    )
+    .await?;
+    if input.show_profile_id != show_profile_id {
+        return Ok(false);
+    }
+    let existing = crate::tv_releases::existing_episode_files(
+        state,
+        show_id,
+        input.show_profile_id,
+        &input.scored_formats,
+    )
+    .await?;
+    Ok(episode_ids.iter().any(|id| {
+        unseenarr_core::scoring::wants_file(
+            &input.profile,
+            input.upgrade_allowed,
+            existing.get(id).map(|file| file.existing),
+        )
+    }))
 }
 
 /// Finds the torrent qBittorrent added for a release whose add call reported
