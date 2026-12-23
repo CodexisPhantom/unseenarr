@@ -5094,6 +5094,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "The movie has active downloads (`active_downloads`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         },
         "x-permission": "library:delete"
@@ -10056,6 +10066,16 @@
           },
           "404": {
             "description": "No such show",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The show has active downloads (`active_downloads`)",
             "content": {
               "application/json": {
                 "schema": {

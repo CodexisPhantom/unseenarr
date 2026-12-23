@@ -799,7 +799,7 @@ pub async fn bulk_update(
 }
 
 /// Deletes the movie row; tag links, profiles and files go with it.
-pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<(), MovieError> {
+pub async fn delete(db: &impl ConnectionTrait, id: i32) -> Result<(), MovieError> {
     if movies::Entity::delete_by_id(id)
         .exec(db)
         .await?

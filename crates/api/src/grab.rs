@@ -36,16 +36,32 @@ const ADDED_TORRENT_ATTEMPTS: usize = 10;
 /// Pause between two listings of the category.
 const ADDED_TORRENT_DELAY: Duration = Duration::from_millis(500);
 
-/// One lock per movie profile, show or download client, so that the
-/// one-active-download guard, the add and a rollback cannot interleave
-/// with another grab of the same profile, show or client.
+/// Lock key for one movie title, shared by grabs and deletes of that movie.
+/// The `title:` prefix keeps it apart from the profile and client keys.
+pub(crate) fn movie_title_lock_key(id: i32) -> String {
+    format!("title:movie:{id}")
+}
+
+/// Lock key for one show title, shared by grabs and deletes of that show.
+/// The `title:` prefix keeps it apart from the profile and client keys.
+pub(crate) fn show_title_lock_key(id: i32) -> String {
+    format!("title:show:{id}")
+}
+
+/// One lock per title, movie profile, show or download client, so that the
+/// one-active-download guard, the add and a rollback cannot interleave with
+/// another grab of the same title, profile, show or client, and a grab cannot
+/// interleave with a delete of the same title.
+///
+/// Callers take the locks in one order: title, then profile or show, then
+/// client.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ProfileLocks {
     locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
 }
 
 impl ProfileLocks {
-    /// Waits for the turn of `key` (a movie profile, show or download
+    /// Waits for the turn of `key` (a title, movie profile, show or download
     /// client); dropping the guard frees the next caller.
     pub(crate) async fn acquire(&self, key: &str) -> OwnedMutexGuard<()> {
         let lock = {
@@ -57,8 +73,9 @@ impl ProfileLocks {
 }
 
 /// The lock key for one download client's listing, add, insert and
-/// rollback. A grab holds its profile or show lock first and this lock
-/// second; callers that only take this lock cannot deadlock with a grab.
+/// rollback. A grab holds its title lock, then its profile or show lock, and
+/// this lock last; callers that only take this lock cannot deadlock with a
+/// grab.
 pub(crate) fn client_lock_key(client_id: i32) -> String {
     format!("client:{client_id}")
 }
@@ -153,6 +170,14 @@ pub(crate) async fn send_to_client(
         Movie(db::movies::Movie),
         Tv(db::entities::shows::Model),
     }
+    // The title lock comes before the profile lock and stays held through
+    // the client add and the insert, so a delete of the same title cannot
+    // remove the row this grab creates.
+    let title_key = match &release.target {
+        CachedTarget::Movie { movie_id, .. } => movie_title_lock_key(*movie_id),
+        CachedTarget::Tv { show_id, .. } => show_title_lock_key(*show_id),
+    };
+    let _title_guard = state.grabs.acquire(&title_key).await;
     let resolved = match &release.target {
         CachedTarget::Movie { movie_id, .. } => Resolved::Movie(
             db::movies::find(&state.db, *movie_id)
