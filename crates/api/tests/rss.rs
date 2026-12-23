@@ -166,7 +166,11 @@ impl Fixture {
         .unwrap();
     }
 
-    async fn add_client(&self, server: &MockServer) {
+    async fn add_client(&self, server: &MockServer) -> i32 {
+        self.add_client_with(server, "good", true).await
+    }
+
+    async fn add_client_with(&self, server: &MockServer, password: &str, enabled: bool) -> i32 {
         db::download_clients::create(
             &self.state.db,
             db::download_clients::Values {
@@ -176,16 +180,49 @@ impl Fixture {
                 username: Some("admin".into()),
                 password: Some(db::secret::encrypt(
                     &self.state.secrets,
-                    &db::secret::Secret::new("good"),
+                    &db::secret::Secret::new(password),
                 )),
                 api_key: None,
                 category: CATEGORY.into(),
                 remote_path: None,
                 local_path: None,
-                enabled: true,
+                enabled,
                 remove_completed: false,
                 priority: 25,
                 tags: Vec::new(),
+            },
+        )
+        .await
+        .unwrap()
+        .model
+        .id
+    }
+
+    async fn update_client(&self, id: i32, password: &str, enabled: bool) {
+        let current = db::download_clients::find(&self.state.db, id)
+            .await
+            .unwrap()
+            .unwrap();
+        db::download_clients::update(
+            &self.state.db,
+            id,
+            db::download_clients::Values {
+                name: current.model.name,
+                kind: current.model.kind,
+                url: current.model.url,
+                username: current.model.username,
+                password: Some(db::secret::encrypt(
+                    &self.state.secrets,
+                    &db::secret::Secret::new(password),
+                )),
+                api_key: current.model.api_key,
+                category: current.model.category,
+                remote_path: current.model.remote_path,
+                local_path: current.model.local_path,
+                enabled,
+                remove_completed: current.model.remove_completed,
+                priority: current.model.priority,
+                tags: current.tags,
             },
         )
         .await
@@ -258,6 +295,15 @@ async fn mount_torznab(server: &MockServer, feed_body: String) {
         .and(path("/api"))
         .and(query_param("t", "movie"))
         .respond_with(ResponseTemplate::new(200).set_body_string(feed_body))
+        .mount(server)
+        .await;
+}
+
+async fn mount_rejected_login(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Fails."))
+        .expect(1)
         .mount(server)
         .await;
 }
@@ -446,6 +492,175 @@ async fn a_failed_client_grab_keeps_the_feed_marker_for_the_next_run() {
     mount_qbittorrent(&qbittorrent, 1).await;
     api::rss::run(&fixture.state).await.unwrap();
     assert_eq!(fixture.download_count().await, 1);
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn a_credential_error_keeps_the_marker_and_attempts_one_login_per_run() {
+    let torznab = MockServer::start().await;
+    let feed_body = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+<channel>
+<title>Test</title>
+<item>
+  <title>The.Matrix.1999.1080p.BluRay.x264-GROUP</title>
+  <guid>guid-bluray</guid>
+  <pubDate>Mon, 30 Nov 2026 10:00:00 +0000</pubDate>
+  <torznab:attr name="seeders" value="10"/>
+  <torznab:attr name="peers" value="20"/>
+  <torznab:attr name="infohash" value="{HASH}"/>
+  <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:{HASH}"/>
+</item>
+<item>
+  <title>The.Matrix.1999.1080p.WEB-DL.x264-GROUP</title>
+  <guid>guid-webdl</guid>
+  <pubDate>Mon, 30 Nov 2026 09:00:00 +0000</pubDate>
+  <torznab:attr name="seeders" value="10"/>
+  <torznab:attr name="peers" value="20"/>
+  <torznab:attr name="infohash" value="{HASH2}"/>
+  <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:{HASH2}"/>
+</item>
+</channel></rss>"#
+    );
+    mount_torznab(&torznab, feed_body).await;
+    let qbittorrent = MockServer::start().await;
+    mount_rejected_login(&qbittorrent).await;
+
+    let fixture = Fixture::new().await;
+    fixture.seed_movie_two_profiles("The Matrix", 1999).await;
+    fixture.add_indexer(&torznab).await;
+    let client_id = fixture.add_client_with(&qbittorrent, "bad", true).await;
+
+    api::rss::run(&fixture.state).await.unwrap();
+    assert_eq!(fixture.download_count().await, 0);
+    let indexer = db::indexers::list(&fixture.state.db)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(indexer.model.rss_last_seen_guid, None);
+    qbittorrent.verify().await;
+
+    qbittorrent.reset().await;
+    mount_qbittorrent(&qbittorrent, 2).await;
+    fixture.update_client(client_id, "good", true).await;
+    api::rss::run(&fixture.state).await.unwrap();
+    assert_eq!(
+        fixture.download_count().await,
+        2,
+        "the next run grabs both wanted profiles"
+    );
+    let indexer = db::indexers::list(&fixture.state.db)
+        .await
+        .unwrap()
+        .remove(0);
+    assert!(indexer.model.rss_last_seen_guid.is_some());
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn a_disabled_client_keeps_the_marker_until_it_is_enabled() {
+    let torznab = MockServer::start().await;
+    mount_torznab(
+        &torznab,
+        feed(&[(
+            "The.Matrix.1999.1080p.BluRay.x264-GROUP",
+            "guid-matrix",
+            "Mon, 30 Nov 2026 10:00:00 +0000",
+        )]),
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+
+    let fixture = Fixture::new().await;
+    fixture
+        .seed_movie("The Matrix", 1999, true, Some("1999-03-31"))
+        .await;
+    fixture.add_indexer(&torznab).await;
+    let client_id = fixture.add_client_with(&qbittorrent, "good", false).await;
+
+    api::rss::run(&fixture.state).await.unwrap();
+    assert_eq!(fixture.download_count().await, 0);
+    let indexer = db::indexers::list(&fixture.state.db)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(indexer.model.rss_last_seen_guid, None);
+
+    mount_qbittorrent(&qbittorrent, 1).await;
+    fixture.update_client(client_id, "good", true).await;
+    api::rss::run(&fixture.state).await.unwrap();
+    assert_eq!(fixture.download_count().await, 1);
+    let indexer = db::indexers::list(&fixture.state.db)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        indexer.model.rss_last_seen_guid.as_deref(),
+        Some("guid-matrix")
+    );
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn a_grab_refused_for_the_release_does_not_hold_the_marker() {
+    let torznab = MockServer::start().await;
+    mount_torznab(
+        &torznab,
+        feed(&[(
+            "The.Matrix.1999.1080p.BluRay.x264-GROUP",
+            "guid-matrix",
+            "Mon, 30 Nov 2026 10:00:00 +0000",
+        )]),
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 0).await;
+
+    let fixture = Fixture::new().await;
+    let movie_id = fixture
+        .seed_movie("The Matrix", 1999, true, Some("1999-03-31"))
+        .await;
+    let profile_id = db::movies::find(&fixture.state.db, movie_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .profiles[0]
+        .id;
+    db::downloads::create(
+        &fixture.state.db,
+        db::downloads::NewDownload {
+            movie_id,
+            movie_profile_id: Some(profile_id),
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "already-active".into(),
+            release_title: "Already.Active.Release".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 100,
+            state: "queued".into(),
+        },
+    )
+    .await
+    .unwrap();
+    fixture.add_indexer(&torznab).await;
+    fixture.add_client(&qbittorrent).await;
+
+    api::rss::run(&fixture.state).await.unwrap();
+    assert_eq!(
+        fixture.download_count().await,
+        1,
+        "the active download refuses the new grab"
+    );
+    let indexer = db::indexers::list(&fixture.state.db)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        indexer.model.rss_last_seen_guid.as_deref(),
+        Some("guid-matrix")
+    );
     qbittorrent.verify().await;
 }
 

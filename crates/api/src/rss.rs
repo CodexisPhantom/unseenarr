@@ -5,7 +5,7 @@
 //! movies by title and year, scores them against each wanted movie profile
 //! of the movie, and grabs the best accepted release per wanted profile.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use db::entities::movies;
@@ -20,7 +20,9 @@ use unseenarr_core::search::{CachedRelease, CachedTarget};
 use unseenarr_core::torznab::{Release as TorznabRelease, TorznabClient};
 
 use crate::AppState;
-use crate::grab::send_to_client;
+use crate::download_clients::connect;
+use crate::error::Problem;
+use crate::grab::{choose_client, send_to_client};
 use crate::indexer_backoff::{
     IndexerFailure, pace, record_failure, record_success, skipped_message,
 };
@@ -348,6 +350,71 @@ async fn fetch_indexer(
     })
 }
 
+/// True when a failed grab is about the download client or the absence of a
+/// usable one, not the release. The feed marker stays then, so the next run
+/// offers the release again.
+fn client_failure(problem: &Problem) -> bool {
+    problem.status >= 500
+        || problem.code == "no_download_client"
+        || problem.code.starts_with("client_")
+}
+
+/// True when the failed client must not be used again in this run, so one
+/// run makes at most one login attempt against a client that rejects the
+/// credentials. qBittorrent bans repeated failed logins.
+fn disables_client(problem: &Problem) -> bool {
+    problem.code == "no_download_client" || problem.code.starts_with("client_")
+}
+
+/// The download clients of one RSS run and the ones already found unusable.
+/// A client whose stored secret cannot be read is skipped before any grab,
+/// and a client that fails during the run is not asked again.
+struct RunClients {
+    clients: Vec<db::download_clients::Client>,
+    unusable: HashSet<i32>,
+}
+
+impl RunClients {
+    async fn load(state: &AppState) -> Result<Self, String> {
+        let clients = db::download_clients::list(&state.db)
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut unusable = HashSet::new();
+        for client in &clients {
+            if !client.model.enabled {
+                continue;
+            }
+            if let Err(problem) = connect(state, &client.model) {
+                tracing::warn!(
+                    client = %client.model.name,
+                    error = %problem.title,
+                    "RSS sync cannot use the download client"
+                );
+                unusable.insert(client.model.id);
+            }
+        }
+        Ok(Self { clients, unusable })
+    }
+
+    /// True while at least one enabled client can be used this run.
+    fn has_usable(&self) -> bool {
+        self.clients
+            .iter()
+            .any(|client| client.model.enabled && !self.unusable.contains(&client.model.id))
+    }
+
+    /// The usable client a grab would send to for the protocol and tags.
+    fn chosen(&self, usenet: bool, tags: &[i32]) -> Option<i32> {
+        choose_client(&self.clients, usenet, tags)
+            .filter(|client| !self.unusable.contains(&client.model.id))
+            .map(|client| client.model.id)
+    }
+
+    fn mark_unusable(&mut self, client_id: i32) {
+        self.unusable.insert(client_id);
+    }
+}
+
 /// Scores the candidates of one movie against each of its wanted profiles
 /// and grabs the best accepted release per wanted profile. A wanted profile
 /// has no file, or a file below its cutoff while upgrades are allowed — the
@@ -359,6 +426,7 @@ async fn grab_movie(
     movie: &db::movies::Movie,
     candidates: &[Candidate],
     now: DateTime<Utc>,
+    clients: &mut RunClients,
 ) -> Result<(usize, Option<i32>), String> {
     let mut grabbed = 0usize;
     let mut retry_indexer = None;
@@ -415,6 +483,17 @@ async fn grab_movie(
             decision.quality.id(),
             decision.custom_format_score(),
         );
+        let Some(client_id) = clients.chosen(cached.protocol == "usenet", &movie.tags) else {
+            tracing::warn!(
+                movie_id = movie.model.id,
+                movie_profile_id = profile.id,
+                "RSS sync skipped the grab because no usable download client serves the release"
+            );
+            if retry_indexer.is_none() {
+                retry_indexer = Some(best.indexer_id);
+            }
+            continue;
+        };
         match send_to_client(state, &cached, crate::events::SYSTEM_ACTOR).await {
             Ok(download) => {
                 tracing::info!(
@@ -432,14 +511,13 @@ async fn grab_movie(
                     error = %problem.title,
                     "RSS sync could not grab the release"
                 );
-                if retry_indexer.is_none() {
-                    retry_indexer = (problem.code == "client_unavailable"
-                        || (problem.status >= 500
-                            && !matches!(
-                                problem.code.as_str(),
-                                "client_credentials_rejected" | "client_api_key_rejected"
-                            )))
-                    .then_some(best.indexer_id);
+                if client_failure(&problem) {
+                    if retry_indexer.is_none() {
+                        retry_indexer = Some(best.indexer_id);
+                    }
+                    if disables_client(&problem) {
+                        clients.mark_unusable(client_id);
+                    }
                 }
             }
         }
@@ -475,6 +553,7 @@ async fn grab_show_season(
     season: i32,
     candidates: &[Candidate],
     now: DateTime<Utc>,
+    clients: &mut RunClients,
 ) -> Result<(bool, Option<i32>), String> {
     let input = tv_scoring_input(state, show.id, None)
         .await
@@ -556,6 +635,17 @@ async fn grab_show_season(
         decision.quality.id(),
         decision.custom_format_score(),
     );
+    let tag_ids = db::shows::tag_ids_of(&state.db, show.id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some(client_id) = clients.chosen(cached.protocol == "usenet", &tag_ids) else {
+        tracing::warn!(
+            show_id = show.id,
+            season,
+            "RSS sync skipped the grab because no usable download client serves the release"
+        );
+        return Ok((false, Some(best.indexer_id)));
+    };
     match send_to_client(state, &cached, crate::events::SYSTEM_ACTOR).await {
         Ok(download) => {
             tracing::info!(
@@ -573,14 +663,11 @@ async fn grab_show_season(
                 error = %problem.title,
                 "RSS sync could not grab the TV release"
             );
-            let retry_indexer = (problem.code == "client_unavailable"
-                || (problem.status >= 500
-                    && !matches!(
-                        problem.code.as_str(),
-                        "client_credentials_rejected" | "client_api_key_rejected"
-                    )))
-            .then_some(best.indexer_id);
-            Ok((false, retry_indexer))
+            let retry = client_failure(&problem);
+            if retry && disables_client(&problem) {
+                clients.mark_unusable(client_id);
+            }
+            Ok((false, retry.then_some(best.indexer_id)))
         }
     }
 }
@@ -645,6 +732,19 @@ pub async fn run(state: &AppState) -> Result<(), String> {
         }
     }
 
+    let has_payloads = fetched.iter().any(|feed| !feed.payloads.is_empty());
+    let mut clients = if has_payloads {
+        RunClients::load(state).await?
+    } else {
+        RunClients {
+            clients: Vec::new(),
+            unusable: HashSet::new(),
+        }
+    };
+    if has_payloads && !clients.has_usable() {
+        tracing::warn!("RSS sync skipped the grabs because no usable download client exists");
+    }
+
     // Every indexer's items compete together, so the best release of a movie
     // wins whatever indexer returned it.
     let mut by_movie: HashMap<i32, Vec<Candidate>> = HashMap::new();
@@ -669,12 +769,15 @@ pub async fn run(state: &AppState) -> Result<(), String> {
 
     let now = Utc::now();
     let mut grabbed = 0usize;
-    let mut retry_indexers = std::collections::HashSet::new();
+    let mut retry_indexers = HashSet::new();
     for (movie_id, candidates) in by_movie {
+        if !clients.has_usable() {
+            break;
+        }
         let Some(movie) = wanted.iter().find(|movie| movie.model.id == movie_id) else {
             continue;
         };
-        match grab_movie(state, movie, &candidates, now).await {
+        match grab_movie(state, movie, &candidates, now, &mut clients).await {
             Ok((count, retry_indexer)) => {
                 grabbed += count;
                 if let Some(indexer_id) = retry_indexer {
@@ -747,13 +850,26 @@ pub async fn run(state: &AppState) -> Result<(), String> {
             }
         }
         for ((show_id, season), candidates) in by_season {
+            if !clients.has_usable() {
+                break;
+            }
             let Some(show) = monitored_shows.iter().find(|show| show.id == show_id) else {
                 continue;
             };
             let Some(episodes) = episodes_by_show.get(&show_id) else {
                 continue;
             };
-            match grab_show_season(state, show, episodes, season, &candidates, now).await {
+            match grab_show_season(
+                state,
+                show,
+                episodes,
+                season,
+                &candidates,
+                now,
+                &mut clients,
+            )
+            .await
+            {
                 Ok((true, _)) => grabbed += 1,
                 Ok((false, Some(indexer_id))) => {
                     retry_indexers.insert(indexer_id);
@@ -763,6 +879,13 @@ pub async fn run(state: &AppState) -> Result<(), String> {
                     tracing::warn!(show_id, season, %message, "RSS sync cannot score the show");
                 }
             }
+        }
+    }
+
+    // A run that lost its last usable client must not mark any release seen.
+    if has_payloads && !clients.has_usable() {
+        for feed in &fetched {
+            retry_indexers.insert(feed.indexer_id);
         }
     }
 
@@ -938,5 +1061,57 @@ mod tests {
             payload("second", "Second.Movie.2020.1080p.BluRay", None),
         ];
         assert_eq!(newest(&undated).unwrap().guid(), "first");
+    }
+
+    #[test]
+    fn a_client_failure_keeps_the_marker_while_a_release_refusal_does_not() {
+        use axum::http::StatusCode;
+        assert!(client_failure(&Problem::new(
+            StatusCode::BAD_GATEWAY,
+            "client_credentials_rejected",
+            "The download client refused the username or password",
+        )));
+        assert!(client_failure(&Problem::new(
+            StatusCode::BAD_GATEWAY,
+            "client_unavailable",
+            "The download client is not available",
+        )));
+        assert!(client_failure(&Problem::conflict(
+            "no_download_client",
+            "No enabled download client serves this movie",
+        )));
+        assert!(client_failure(&Problem::internal()));
+        assert!(!client_failure(&Problem::validation(
+            "id",
+            "the release is on the blocklist",
+        )));
+        assert!(!client_failure(&Problem::conflict(
+            "download_exists",
+            "The movie profile already has an active download",
+        )));
+        assert!(!client_failure(&Problem::not_found()));
+    }
+
+    #[test]
+    fn a_rejected_credential_disables_the_client_for_the_rest_of_the_run() {
+        use axum::http::StatusCode;
+        assert!(disables_client(&Problem::new(
+            StatusCode::BAD_GATEWAY,
+            "client_credentials_rejected",
+            "The download client refused the username or password",
+        )));
+        assert!(disables_client(&Problem::conflict(
+            "no_download_client",
+            "No enabled download client serves this movie",
+        )));
+        assert!(!disables_client(&Problem::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Internal server error",
+        )));
+        assert!(!disables_client(&Problem::validation(
+            "id",
+            "the quality profile rejected this release",
+        )));
     }
 }

@@ -537,7 +537,7 @@ fn serves(client: &db::download_clients::Client, target_tags: &[i32]) -> bool {
 /// number wins; equal priorities fall back to name order, which is the
 /// order `list` returns and the choice before priority existed. No match
 /// is `None`, and the caller refuses the grab.
-fn choose_client<'a>(
+pub(crate) fn choose_client<'a>(
     clients: &'a [db::download_clients::Client],
     usenet: bool,
     target_tags: &[i32],
