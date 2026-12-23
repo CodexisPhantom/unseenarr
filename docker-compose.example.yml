@@ -2,8 +2,10 @@
 # See docs/13-deployment.md. Copy to docker-compose.yml and adjust.
 services:
   unseenarr:
-    image: ghcr.io/codexisphantom/unseenarr:latest
-    # To build from source instead of pulling: replace `image` with `build: .`
+    # No image is published yet. Build from the checkout that holds this file.
+    build: .
+    # After a release image is published, replace `build: .` with the image
+    # reference in docs/13-deployment.md.
     environment:
       - PUID=1000
       - PGID=1000

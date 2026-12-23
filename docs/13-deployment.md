@@ -7,7 +7,8 @@ Status: reviewed (2026-12-06).
 ```yaml
 services:
   unseenarr:
-    image: ghcr.io/codexisphantom/unseenarr:latest
+    # No image is published yet. Builds from the checkout root.
+    build: .
     environment:
       - PUID=1000
       - PGID=1000
@@ -58,7 +59,9 @@ services:
     restart: unless-stopped
 ```
 
-The published ports bind `127.0.0.1` on purpose. Finish first setup at
+The Unseenarr service builds from the checkout root with `build: .`.
+No image is published yet. Run `docker compose up -d --build` from that
+root. The published ports bind `127.0.0.1` on purpose. Finish first setup at
 `http://localhost:7979` before exposing the server anywhere else: while no
 user exists, only the setup endpoint answers (see
 [11-security.md](11-security.md), "Network exposure"). After setup, widen
@@ -320,15 +323,22 @@ not provide.
 
 ## Images
 
-Published to two registries with the same tags (`latest`, `x.y.z`, `x.y`):
+No Unseenarr image is published yet, so there are no pullable tags. The
+example compose file builds from source with `build: .`; see
+[user-guide.md](user-guide.md), "Install with Docker Compose".
+
+The release workflow (`.github/workflows/release.yml`) pushes to two
+registries when a version tag is published:
 
 - GitHub Container Registry: `ghcr.io/codexisphantom/unseenarr`
 - Docker Hub: `codexisphantom/unseenarr`
 
-Each tag is a multi-arch image index with `linux/amd64` and `linux/arm64`
-variants under the same tag. A host pulls the variant for its platform
-from that tag: amd64 on an x86 host, arm64 on an ARM host such as a
-Raspberry Pi or an ARM NAS.
+A published tag is a multi-arch image index with `linux/amd64` and
+`linux/arm64` variants under the same tag. A host pulls the variant for its
+platform from that tag: amd64 on an x86 host, arm64 on an ARM host such as
+a Raspberry Pi or an ARM NAS. Tags come from the version tag pushed; a
+prerelease gets only its own version tag. Nothing can be pulled until the
+first release succeeds.
 
 The image must contain the OpenSSL 3 and ICU 78 shared libraries: the
 binary links both (ADR 0006).
@@ -350,8 +360,8 @@ The `Dockerfile` has three stages: frontend build (Bun), binary build and
 runtime (both Ubuntu 26.04, which ships these libraries). The image is about
 180 MB. The entrypoint gives `/config` to `PUID:PGID`, applies `UMASK` and
 starts `unseenarr` as that user. `docker-compose.example.yml` in the repository
-root is the example above; use `build: .` in place of `image` to build from
-source.
+root is the example above. It uses `build: .`, so it builds from source
+until a release image is published; run it from the checkout root.
 
 Docker is the only supported install for now. No plain binary download and
 no systemd unit yet.
@@ -365,7 +375,9 @@ no systemd unit yet.
 
 ## Upgrades and migrations
 
-- Pull the new image and restart. Migrations run at startup.
+- Update the checkout and rebuild with `docker compose up -d --build`, or
+  pull a published image and restart once one exists. Migrations run at
+  startup.
 - Before pending migrations run on an existing database, Unseenarr copies it
   with `VACUUM INTO` to
   `/config/backups/pre-migration-<schema-version>-<timestamp>.db`, where
