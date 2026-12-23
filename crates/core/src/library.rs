@@ -199,16 +199,22 @@ impl KnownEpisode {
     }
 }
 
-/// The episodes a parsed file name covers, as `(season, episode)` pairs in
+/// The episodes an episode file covers, as `(season, episode)` pairs in
 /// show order. The number and air-date rules are
 /// [`matched_episode_ids`], as at download import; when the name carries
-/// episode numbers but no season, the season folder supplies it.
-/// A partial-season or unnumbered name matches nothing.
+/// episode numbers but no season, the season folder supplies it. A file
+/// name that starts with the episode number alone (`03 - Title.mkv`) uses
+/// the narrow file-name helper when the folder supplies a season. A
+/// partial-season or unnumbered name matches nothing.
 pub fn match_episode_file(
+    name: &str,
     parsed: &ParsedTvRelease,
     episodes: &[KnownEpisode],
     folder_season: Option<i32>,
+    show_title: Option<&str>,
 ) -> Vec<(i32, i32)> {
+    let leading = crate::tv_release::leading_episode_file(name, parsed, folder_season, show_title);
+    let parsed = leading.as_ref().unwrap_or(parsed);
     let known: Vec<TvEpisode<'_>> = episodes
         .iter()
         .enumerate()
@@ -231,7 +237,9 @@ pub fn match_episode_file(
             .map(|episode| (episode.season_number, episode.episode_number))
             .collect();
     }
-    let Some(season) = folder_season.filter(|_| !parsed.episodes.is_empty()) else {
+    let Some(season) =
+        folder_season.filter(|_| parsed.seasons.is_empty() && !parsed.episodes.is_empty())
+    else {
         return Vec::new();
     };
     episodes
@@ -455,7 +463,8 @@ mod tests {
             KnownEpisode::new(2, 1),
         ];
         let matched = |name: &str, folder: Option<i32>| {
-            match_episode_file(&crate::tv_release::parse(name), &episodes, folder)
+            let parsed = crate::tv_release::parse(name);
+            match_episode_file(name, &parsed, &episodes, folder, None)
         };
         assert_eq!(
             matched("Test Show - S01E02 - Second WEBDL-1080p.mkv", None),
@@ -473,12 +482,49 @@ mod tests {
         let mut seasonless = crate::tv_release::parse("Test Show - S01E03.mkv");
         seasonless.seasons.clear();
         assert_eq!(
-            match_episode_file(&seasonless, &episodes, Some(1)),
+            match_episode_file(
+                "Test Show - S01E03.mkv",
+                &seasonless,
+                &episodes,
+                Some(1),
+                None
+            ),
             [(1, 3)]
         );
-        assert!(match_episode_file(&seasonless, &episodes, None).is_empty());
+        assert!(
+            match_episode_file("Test Show - S01E03.mkv", &seasonless, &episodes, None, None)
+                .is_empty()
+        );
+        // A season in the name wins over the season folder.
+        assert!(matched("Test Show - S02E03.mkv", Some(1)).is_empty());
+        // A bare episode number takes the season folder's.
+        assert_eq!(matched("03 - Title.mkv", Some(1)), [(1, 3)]);
+        assert!(matched("00 - Title.mkv", Some(1)).is_empty());
         assert!(matched("random.mkv", Some(1)).is_empty());
         assert!(matched("Test Show - S09E01.mkv", None).is_empty());
+        // A number followed by the show title is not an episode.
+        let monkeys = [KnownEpisode::new(1, 12)];
+        let parsed = crate::tv_release::parse("12 - Monkeys 1080p.mkv");
+        assert!(
+            match_episode_file(
+                "12 - Monkeys 1080p.mkv",
+                &parsed,
+                &monkeys,
+                Some(1),
+                Some("Monkeys")
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            match_episode_file(
+                "12 - Monkeys 1080p.mkv",
+                &parsed,
+                &monkeys,
+                Some(1),
+                Some("Other Show")
+            ),
+            [(1, 12)]
+        );
     }
 
     #[test]
@@ -487,6 +533,15 @@ mod tests {
         episode.air_date = Some("2024-05-17".to_owned());
         let episodes = [KnownEpisode::new(1, 3), episode];
         let parsed = crate::tv_release::parse("Daily Show 2024-05-17 - Episode WEBDL-1080p.mkv");
-        assert_eq!(match_episode_file(&parsed, &episodes, None), [(1, 4)]);
+        assert_eq!(
+            match_episode_file(
+                "Daily Show 2024-05-17 - Episode WEBDL-1080p.mkv",
+                &parsed,
+                &episodes,
+                None,
+                None
+            ),
+            [(1, 4)]
+        );
     }
 }

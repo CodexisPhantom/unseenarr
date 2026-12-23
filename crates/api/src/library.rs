@@ -771,7 +771,11 @@ fn in_season_folder(relative_path: &str) -> bool {
         .is_some()
 }
 
-fn scanned_files(files: &[DiskFile], episodes: &[KnownEpisode]) -> Vec<ShowScanFile> {
+fn scanned_files(
+    files: &[DiskFile],
+    episodes: &[KnownEpisode],
+    show_title: Option<&str>,
+) -> Vec<ShowScanFile> {
     files
         .iter()
         .map(|file| {
@@ -781,10 +785,11 @@ fn scanned_files(files: &[DiskFile], episodes: &[KnownEpisode]) -> Vec<ShowScanF
                 .next()
                 .unwrap_or(&file.relative_path);
             let parsed = tv_release::parse(name);
+            let folder_season = file_season(&file.relative_path);
             ShowScanFile {
                 relative_path: file.relative_path.clone(),
                 size: i64::try_from(file.size).unwrap_or(i64::MAX),
-                episodes: match_episode_file(&parsed, episodes, file_season(&file.relative_path))
+                episodes: match_episode_file(name, &parsed, episodes, folder_season, show_title)
                     .into_iter()
                     .map(|(season_number, episode_number)| ShowScanEpisode {
                         season_number,
@@ -1001,6 +1006,7 @@ pub async fn scan_shows(
             _ => ShowScanStatus::Matched,
         };
         let mapped = matches!(status, ShowScanStatus::Matched);
+        let show_title = matched.as_ref().map(|show| show.title.clone());
         folders.push(ShowScanFolder {
             folder_name: name,
             title: guess.title,
@@ -1008,11 +1014,15 @@ pub async fn scan_shows(
             status,
             tmdb_id,
             tvdb_id,
-            match_title: matched.as_ref().map(|show| show.title.clone()),
+            match_title: show_title.clone(),
             match_year: matched.as_ref().and_then(ShowSummary::year),
             poster_path: matched.and_then(|show| show.poster_path),
             season_folder,
-            files: scanned_files(&files, if mapped { &known } else { &[] }),
+            files: scanned_files(
+                &files,
+                if mapped { &known } else { &[] },
+                show_title.as_deref(),
+            ),
         });
     }
     Ok(Json(ShowScanResult { folders }))
@@ -1244,8 +1254,18 @@ pub async fn adopt_shows(
                 .rsplit('/')
                 .next()
                 .unwrap_or(&file.relative_path);
-            let parsed = tv_release::parse(name);
-            let episodes = match_episode_file(&parsed, &known, file_season(&file.relative_path));
+            let folder_season = file_season(&file.relative_path);
+            let normal = tv_release::parse(name);
+            let leading = tv_release::leading_episode_file(
+                name,
+                &normal,
+                folder_season,
+                Some(&metadata.title),
+            );
+            let bare_leading = leading.is_some();
+            let parsed = leading.as_ref().unwrap_or(&normal);
+            let episodes =
+                match_episode_file(name, parsed, &known, folder_season, Some(&metadata.title));
             if episodes.is_empty() {
                 unmatched_file_count += 1;
                 continue;
@@ -1255,13 +1275,20 @@ pub async fn adopt_shows(
             } else {
                 parsed.quality
             };
+            let languages = if bare_leading {
+                // The text after the episode number is a title, not a
+                // language tag; only the show folder name can name one.
+                file_languages("", &item.folder_name)
+            } else {
+                file_languages(&file.relative_path, &item.folder_name)
+            };
             stored.push(db::shows::AdoptedEpisodeFile {
                 relative_path: file.relative_path.clone(),
                 size: i64::try_from(file.size).unwrap_or(i64::MAX),
                 quality_id: quality.id(),
                 release_group: parsed.release_group.clone(),
                 scene_name: None,
-                languages: file_languages(&file.relative_path, &item.folder_name),
+                languages,
                 episodes,
             });
         }
