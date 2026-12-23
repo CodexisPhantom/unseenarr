@@ -17,7 +17,7 @@ use unseenarr_core::download::{
 
 use crate::AppState;
 use crate::download_clients::{ConnectedClient, connect};
-use crate::queue::{sab_post_processing, status_from_sab, status_from_torrent};
+use crate::queue::{qb_post_processing, sab_post_processing, status_from_sab, status_from_torrent};
 
 /// Database setting for the stall limit, in minutes.
 const STALLED_KEY: &str = "downloads.stalled_timeout_minutes";
@@ -665,7 +665,7 @@ async fn observe(
                                 queued: false,
                                 paused: false,
                                 complete: false,
-                                post_processing: false,
+                                post_processing: qb_post_processing(&torrent.state),
                                 speed: live.speed,
                                 eta: live.eta,
                                 error: None,

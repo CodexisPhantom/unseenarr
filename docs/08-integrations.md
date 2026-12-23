@@ -300,6 +300,9 @@ Rules of the client in `core` (`qbittorrent.rs`):
   exact name. A torrent that never appears gets its entry deleted by its
   known info hash when it has one, so it does not stay in the category
   untracked. The delete keeps its files.
+- A torrent in `moving`, `checkingUP`, `checkingDL` or `checkingResumeData` is
+  an active download. The poller keeps it in `Downloading`, not completed and
+  not lost, and does not count its time toward the stall limit.
 - The session cookie is kept between calls. A 403 on a call logs in again once
   and repeats the call; a second 403 is `Credentials`. An API key never logs in.
 - Seeding finished, for the per-client `remove_completed` option, means:

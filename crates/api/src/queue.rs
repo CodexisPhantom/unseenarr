@@ -147,13 +147,25 @@ fn failed(error: impl std::fmt::Display) -> Problem {
 fn map_qb_state(raw: &str) -> Option<&'static str> {
     match raw {
         "pausedDL" | "stoppedDL" => Some("paused"),
-        "queuedDL" | "allocating" | "checkingDL" | "checkingResumeData" | "metaDL"
-        | "forcedMetaDL" => Some("queued"),
-        "downloading" | "forcedDL" | "stalledDL" => Some("downloading"),
-        "uploading" | "stalledUP" | "pausedUP" | "stoppedUP" | "queuedUP" | "forcedUP"
-        | "checkingUP" => Some("completed"),
+        "queuedDL" | "allocating" | "metaDL" | "forcedMetaDL" => Some("queued"),
+        "downloading" | "forcedDL" | "stalledDL" | "moving" | "checkingDL" | "checkingUP"
+        | "checkingResumeData" => Some("downloading"),
+        "uploading" | "stalledUP" | "pausedUP" | "stoppedUP" | "queuedUP" | "forcedUP" => {
+            Some("completed")
+        }
         _ => None,
     }
+}
+
+/// qBittorrent states where the bytes are there but the files are still being
+/// checked or moved. Progress does not move, so like SABnzbd post-processing
+/// they stay `Downloading`, are not completed, and the stall clock does not
+/// run (docs/06-state-machines.md, "Download").
+pub(crate) fn qb_post_processing(raw: &str) -> bool {
+    matches!(
+        raw,
+        "moving" | "checkingUP" | "checkingDL" | "checkingResumeData"
+    )
 }
 
 /// SABnzbd statuses for work after the bytes arrive. The percentage stays
@@ -810,7 +822,22 @@ pub async fn match_queue_item(
 
 #[cfg(test)]
 mod tests {
-    use super::{map_sab_state, remove_download, sab_post_processing};
+    use super::{
+        map_qb_state, map_sab_state, qb_post_processing, remove_download, sab_post_processing,
+    };
+
+    #[test]
+    fn qbittorrent_move_and_check_states_are_post_processing() {
+        for state in ["moving", "checkingUP", "checkingDL", "checkingResumeData"] {
+            assert_eq!(map_qb_state(state), Some("downloading"), "{state}");
+            assert!(qb_post_processing(state), "{state}");
+        }
+        for state in ["downloading", "uploading", "pausedDL", "stalledUP"] {
+            assert!(!qb_post_processing(state), "{state}");
+        }
+        assert_eq!(map_qb_state("uploading"), Some("completed"));
+        assert_eq!(map_qb_state("checkingUP"), Some("downloading"));
+    }
 
     #[test]
     fn every_sab_post_processing_status_stays_downloading() {
