@@ -66,6 +66,13 @@ impl Drop for InFlightGuard {
     }
 }
 
+fn episode_search_key(show_profile_id: Option<i32>, episode_id: i32) -> String {
+    match show_profile_id {
+        Some(link) => format!("show-profile:{link}:episode:{episode_id}"),
+        None => format!("episode:{episode_id}"),
+    }
+}
+
 /// What one search did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -309,10 +316,18 @@ pub(crate) async fn search_show_missing(
             if summary.searched as usize >= max_searches {
                 break;
             }
-            let Some(_guard) = InFlightGuard::claim(format!("episode:{}", episode.id)) else {
+            let Some(_guard) =
+                InFlightGuard::claim(episode_search_key(input.show_profile_id, episode.id))
+            else {
                 continue;
             };
-            match db::downloads::has_active_for_episodes(&state.db, &[episode.id]).await {
+            let active = match input.show_profile_id {
+                Some(link) => {
+                    db::downloads::has_active_for_show_profile(&state.db, link, &[episode.id]).await
+                }
+                None => db::downloads::has_active_for_episodes(&state.db, &[episode.id]).await,
+            };
+            match active {
                 Ok(true) => continue,
                 Ok(false) => {}
                 Err(error) => {
@@ -351,21 +366,28 @@ pub(crate) async fn search_show_missing(
 
 /// Searches the given episodes now, whatever their wanted state beyond
 /// having aired: used to replace a failed show download. Each episode is
-/// searched on its own and its best accepted release is grabbed.
+/// checked against active downloads of the failed download's show profile,
+/// searched with that profile's quality profile, and its best accepted
+/// release is grabbed.
 pub(crate) async fn search_tv_episodes(
     state: &AppState,
     episode_ids: &[i32],
+    show_profile_id: Option<i32>,
     actor: &str,
 ) -> Result<SearchSummary, String> {
     let mut summary = SearchSummary::default();
     for episode_id in episode_ids {
-        let Some(_guard) = InFlightGuard::claim(format!("episode:{episode_id}")) else {
+        let Some(_guard) = InFlightGuard::claim(episode_search_key(show_profile_id, *episode_id))
+        else {
             continue;
         };
-        if db::downloads::has_active_for_episodes(&state.db, &[*episode_id])
-            .await
-            .map_err(|error| error.to_string())?
-        {
+        let active = match show_profile_id {
+            Some(link) => {
+                db::downloads::has_active_for_show_profile(&state.db, link, &[*episode_id]).await
+            }
+            None => db::downloads::has_active_for_episodes(&state.db, &[*episode_id]).await,
+        };
+        if active.map_err(|error| error.to_string())? {
             continue;
         }
         let Some(episode) = db::shows::episodes_by_ids(&state.db, &[*episode_id])
@@ -384,13 +406,22 @@ pub(crate) async fn search_tv_episodes(
         let episodes = db::shows::episodes_of(&state.db, show.id)
             .await
             .map_err(|error| error.to_string())?;
+        let quality_profile_id = match show_profile_id {
+            Some(link) => db::shows::profiles_of(&state.db, show.id)
+                .await
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .find(|profile| profile.id == link)
+                .map(|profile| profile.quality_profile_id),
+            None => None,
+        };
         summary.searched += 1;
         match search_tv(
             state.clone(),
             show,
             episodes,
             TvTarget::Episode(*episode_id),
-            None,
+            quality_profile_id,
             false,
             actor,
         )

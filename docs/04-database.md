@@ -156,7 +156,10 @@ every run of non-alphanumeric characters replaced by one space (see
 keeps the first seen original title for display.
 | `history` | `id` int PK, `movie_id` int null FK set null, `show_id` int null FK set null, `episode_id` int null FK set null, `media_kind` text (`movie`, `show`) default `movie`, `event` text, `data` json, `created_at` | index(`movie_id`, `created_at`); index(`show_id`, `created_at`); index(`episode_id`) |
 
-Deleting a movie deletes its download rows. Deleting a download client keeps
+Deleting a movie or show deletes its download rows after the API refuses
+the delete while any row is active (see [05-api.md](05-api.md#deleting-movies-and-shows)).
+Rows in the final states `imported`, `failed` and `removed` go with the
+title. Deleting a download client keeps
 its download rows as history, with `download_client_id` null; the API refuses
 the delete while one of its downloads is still active.
 
@@ -444,7 +447,8 @@ Notes:
 - A show has no `quality_profile_id`: its profiles are in `show_profiles`.
   The compat API shows the primary one.
 - Deleting a show deletes its seasons, episodes, episode file rows, link rows
-  and download rows. It never deletes files on disk. Deleting a show profile
+  and download rows after the active-download check. It never deletes files
+  on disk. Deleting a show profile
   sets `episode_files.show_profile_id` to null: the files become unmanaged.
 - Subtitles: the subtitle migration (#105) runs after this one. It creates
   `subtitles` with both `movie_file_id` and `episode_file_id` (each int null,

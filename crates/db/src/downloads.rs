@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr,
     EntityTrait, QueryFilter, QueryOrder, Set, SqlErr, Statement, TransactionTrait,
-    sea_query::Expr,
+    sea_query::{Expr, Query},
 };
 
 use crate::entities::{blocklist, download_clients, download_episodes, downloads, movies, shows};
@@ -154,15 +154,31 @@ pub async fn create(db: &DatabaseConnection, new: NewDownload) -> Result<downloa
     .await
 }
 
-/// Whether a show profile already has a download outside the final
-/// states, which a new grab for that profile would duplicate.
+/// Whether a show profile already has a download outside the final states
+/// that covers one of `episode_ids`, which a new grab for that profile
+/// would duplicate (docs/06-state-machines.md, "TV").
 pub async fn has_active_for_show_profile(
     db: &DatabaseConnection,
     show_profile_id: i32,
+    episode_ids: &[i32],
 ) -> Result<bool, DbErr> {
+    if episode_ids.is_empty() {
+        return Ok(false);
+    }
     Ok(downloads::Entity::find()
         .filter(downloads::Column::ShowProfileId.eq(show_profile_id))
         .filter(downloads::Column::State.is_not_in(FINAL_STATES.iter().copied()))
+        .filter(
+            downloads::Column::Id.in_subquery(
+                Query::select()
+                    .column(download_episodes::Column::DownloadId)
+                    .from(download_episodes::Entity)
+                    .and_where(
+                        download_episodes::Column::EpisodeId.is_in(episode_ids.iter().copied()),
+                    )
+                    .to_owned(),
+            ),
+        )
         .one(db)
         .await?
         .is_some())
@@ -250,6 +266,35 @@ pub async fn find_by_ids(
         .filter(downloads::Column::Id.is_in(ids.iter().copied()))
         .all(db)
         .await
+}
+
+async fn list_active_for(
+    db: &impl ConnectionTrait,
+    column: downloads::Column,
+    id: i32,
+) -> Result<Vec<downloads::Model>, DbErr> {
+    downloads::Entity::find()
+        .filter(column.eq(id))
+        .filter(downloads::Column::State.is_not_in(FINAL_STATES.iter().copied()))
+        .order_by_asc(downloads::Column::Id)
+        .all(db)
+        .await
+}
+
+/// Non-final downloads of a movie, oldest first.
+pub async fn list_active_for_movie(
+    db: &impl ConnectionTrait,
+    movie_id: i32,
+) -> Result<Vec<downloads::Model>, DbErr> {
+    list_active_for(db, downloads::Column::MovieId, movie_id).await
+}
+
+/// Non-final downloads of a show, oldest first.
+pub async fn list_active_for_show(
+    db: &impl ConnectionTrait,
+    show_id: i32,
+) -> Result<Vec<downloads::Model>, DbErr> {
+    list_active_for(db, downloads::Column::ShowId, show_id).await
 }
 
 /// Every non-final download, newest grabbed first, with its movie or show
@@ -1346,6 +1391,172 @@ mod tests {
         assert_eq!(queued[0].movie_id, None);
         assert_eq!(queued[0].title, "Example Show");
         assert_eq!(queued[0].episode_ids, episode_ids);
+    }
+
+    #[tokio::test]
+    async fn has_active_for_show_profile_matches_profile_and_covered_episodes() {
+        use crate::entities::show_profiles;
+        let (db, _dir) = temp_db().await;
+        let (show_id, episode_ids) = seed_show(&db).await;
+        let any = quality_profiles::Entity::find()
+            .filter(quality_profiles::Column::MediaKind.eq("show"))
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut second: quality_profiles::ActiveModel = any.clone().into();
+        second.id = Default::default();
+        second.name = Set("Second".into());
+        let second = second.insert(&db).await.unwrap();
+        let first_link = show_profiles::ActiveModel {
+            show_id: Set(show_id),
+            quality_profile_id: Set(any.id),
+            is_primary: Set(true),
+            created_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let second_link = show_profiles::ActiveModel {
+            show_id: Set(show_id),
+            quality_profile_id: Set(second.id),
+            is_primary: Set(false),
+            created_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let third_episode = crate::entities::episodes::ActiveModel {
+            show_id: Set(show_id),
+            season_number: Set(1),
+            episode_number: Set(3),
+            title: Set("Episode 3".into()),
+            monitored: Set(true),
+            added_at: Set(crate::now()),
+            updated_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap()
+        .id;
+
+        create_for_show(
+            &db,
+            NewShowDownload {
+                show_id,
+                show_profile_id: Some(first_link.id),
+                episode_ids: vec![episode_ids[0]],
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "hash-single".into(),
+                release_title: "Example.Show.S01E01.1080p.WEBDL".into(),
+                quality_id: 3,
+                custom_format_score: 0,
+                size: 1_000_000_000,
+                state: "downloading".into(),
+            },
+        )
+        .await
+        .unwrap();
+        create_for_show(
+            &db,
+            NewShowDownload {
+                show_id,
+                show_profile_id: Some(second_link.id),
+                episode_ids: episode_ids.clone(),
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "hash-pack".into(),
+                release_title: "Example.Show.S01.1080p.WEBDL".into(),
+                quality_id: 3,
+                custom_format_score: 0,
+                size: 9_000_000_000,
+                state: "queued".into(),
+            },
+        )
+        .await
+        .unwrap();
+        for state in FINAL_STATES {
+            create_for_show(
+                &db,
+                NewShowDownload {
+                    show_id,
+                    show_profile_id: Some(first_link.id),
+                    episode_ids: vec![episode_ids[1]],
+                    indexer_id: None,
+                    download_client_id: None,
+                    client_download_id: format!("hash-{state}"),
+                    release_title: format!("Example.Show.S01E02.{state}"),
+                    quality_id: 3,
+                    custom_format_score: 0,
+                    size: 1_000_000_000,
+                    state: (*state).to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        assert!(
+            has_active_for_show_profile(&db, first_link.id, &episode_ids[..1])
+                .await
+                .unwrap()
+        );
+        assert!(
+            !has_active_for_show_profile(&db, first_link.id, &[episode_ids[1]])
+                .await
+                .unwrap(),
+            "final states do not count as active"
+        );
+        assert!(
+            has_active_for_show_profile(&db, second_link.id, &episode_ids)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !has_active_for_show_profile(&db, second_link.id, &[9999])
+                .await
+                .unwrap()
+        );
+        assert!(
+            !has_active_for_show_profile(&db, second_link.id, &[])
+                .await
+                .unwrap()
+        );
+
+        create_for_show(
+            &db,
+            NewShowDownload {
+                show_id,
+                show_profile_id: None,
+                episode_ids: vec![third_episode],
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "hash-unlinked-active".into(),
+                release_title: "Example.Show.S01E03.1080p.WEBDL".into(),
+                quality_id: 3,
+                custom_format_score: 0,
+                size: 1_000_000_000,
+                state: "downloading".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            has_active_for_episodes(&db, &[third_episode])
+                .await
+                .unwrap(),
+            "the unlinked download is active for its episode"
+        );
+        assert!(
+            !has_active_for_show_profile(&db, first_link.id, &[third_episode])
+                .await
+                .unwrap(),
+            "a download with no show profile does not belong to the profile"
+        );
     }
 
     #[tokio::test]
