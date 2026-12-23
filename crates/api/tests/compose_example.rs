@@ -84,9 +84,6 @@ fn sidecar_images_are_pinned_to_exact_tags() {
     for line in text.lines() {
         let image = line.trim().strip_prefix("image:").map(str::trim);
         let Some(image) = image else { continue };
-        if image.contains("unseenarr") {
-            continue; // the app's own image may float on `latest`
-        }
         let tag = image.rsplit(':').next().expect("image has a tag separator");
         assert!(
             image.contains(':') && !tag.contains('/') && tag != "latest" && !tag.is_empty(),
