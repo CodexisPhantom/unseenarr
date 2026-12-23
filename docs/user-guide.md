@@ -22,6 +22,9 @@ the design document that owns the topic.
 You need:
 
 - Docker with the Compose plugin.
+- Git, to clone the repository.
+- Network access, a few GB of disk space, and a few GB of RAM for the
+  first source build.
 - Disk space for downloads and the library. Keep both under one folder,
   `/data` in the example compose file, so imports can hardlink instead of
   copying. See [09-filesystem.md](09-filesystem.md).
