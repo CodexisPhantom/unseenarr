@@ -205,8 +205,7 @@ For a Usenet (move) import the source file is gone once placed, so the
 recorded file of this profile at the target path is what counts on a rerun
 after a crash. The import also stores its planned target paths on the
 download row before the move. A retry with a missing source finishes the
-record from that plan, or adopts the moved file at its target path when the
-plan from an older row has no entry. A target recorded for another profile,
+record from that plan. A target recorded for another profile,
 and an unrecorded target that is a different file, still fail the import
 instead of being overwritten.
 
