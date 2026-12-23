@@ -20,6 +20,9 @@ pub enum SabError {
     Url(UrlError),
     /// SABnzbd answered and refused the API key (HTTP 401/403).
     ApiKey,
+    /// SABnzbd refused the release itself. Another release can still use this
+    /// client.
+    Release(String),
     /// No answer, or an answer that is not the SABnzbd API.
     Unavailable(String),
 }
@@ -29,6 +32,7 @@ impl fmt::Display for SabError {
         match self {
             Self::Url(error) => write!(f, "{error}"),
             Self::ApiKey => f.write_str("SABnzbd refused the API key"),
+            Self::Release(reason) => write!(f, "SABnzbd refused the release: {reason}"),
             Self::Unavailable(reason) => write!(f, "SABnzbd is not available: {reason}"),
         }
     }
@@ -92,7 +96,7 @@ impl fmt::Debug for SabClient {
 
 /// The step of the call, so an error says where it happened. The body is the
 /// first words of a text answer.
-async fn unexpected(step: &str, response: reqwest::Response) -> SabError {
+async fn unexpected(step: &str, response: reqwest::Response, release: bool) -> SabError {
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
     let body: String = body
@@ -102,11 +106,16 @@ async fn unexpected(step: &str, response: reqwest::Response) -> SabError {
         .chars()
         .take(80)
         .collect();
-    SabError::Unavailable(if body.is_empty() {
+    let reason = if body.is_empty() {
         format!("{step} answered HTTP {status}")
     } else {
         format!("{step} answered HTTP {status}: {body}")
-    })
+    };
+    if release {
+        SabError::Release(reason)
+    } else {
+        SabError::Unavailable(reason)
+    }
 }
 
 fn unavailable(error: reqwest::Error) -> SabError {
@@ -172,6 +181,17 @@ impl SabClient {
         step: &str,
         params: &[(&str, &str)],
     ) -> Result<serde_json::Value, SabError> {
+        self.api_with(step, params, false).await
+    }
+
+    /// `api`, with `release_refusals` set for calls that add one release:
+    /// a 4xx answer or `status: false` is about the release, not the client.
+    async fn api_with(
+        &self,
+        step: &str,
+        params: &[(&str, &str)],
+        release_refusals: bool,
+    ) -> Result<serde_json::Value, SabError> {
         let url = format!("{}/api", self.base_url);
         let mut request = self.http.get(&url)?;
         request = request.query(&[("output", "json"), ("apikey", self.api_key.as_str())]);
@@ -181,7 +201,10 @@ impl SabClient {
         let response = request.send().await.map_err(unavailable)?;
         match response.status() {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(SabError::ApiKey),
-            status if !status.is_success() => return Err(unexpected(step, response).await),
+            status if !status.is_success() => {
+                let release = release_refusals && status.is_client_error();
+                return Err(unexpected(step, response, release).await);
+            }
             _ => {}
         }
         let text = response.text().await.map_err(unavailable)?;
@@ -195,10 +218,15 @@ impl SabClient {
             if is_api_key_error(error) {
                 return Err(SabError::ApiKey);
             }
-            if error.is_empty() {
-                return Err(SabError::Unavailable(format!("{step} reported a failure")));
+            let reason = if error.is_empty() {
+                format!("{step} reported a failure")
+            } else {
+                format!("{step}: {error}")
+            };
+            if release_refusals {
+                return Err(SabError::Release(reason));
             }
-            return Err(SabError::Unavailable(format!("{step}: {error}")));
+            return Err(SabError::Unavailable(reason));
         }
         Ok(json)
     }
@@ -238,13 +266,15 @@ impl SabClient {
         // SABnzbd fetches this URL itself, so it passes the forwarded URL
         // check (docs/11): http(s) only, and no blocked address class,
         // literal or resolved.
-        check_forwarded_url(url).await?;
+        check_forwarded_url(url)
+            .await
+            .map_err(|error| SabError::Release(error.to_string()))?;
         let nzbname = name.filter(|n| !n.trim().is_empty());
         let mut params = vec![("mode", "addurl"), ("name", url), ("cat", category)];
         if let Some(nzbname) = nzbname {
             params.push(("nzbname", nzbname));
         }
-        let json = self.api("the add call", &params).await?;
+        let json = self.api_with("the add call", &params, true).await?;
         let answer: AddAnswer = serde_json::from_value(json).map_err(|_| {
             SabError::Unavailable("the add call did not answer with JSON".to_owned())
         })?;
@@ -481,8 +511,33 @@ mod tests {
             client(&server)
                 .add("radarr", "https://indexer.example/dl/1.nzb", None)
                 .await,
-            Err(SabError::Unavailable(_))
+            Err(SabError::Release(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn an_add_4xx_is_a_release_error_and_a_5xx_is_unavailable() {
+        for (status, release) in [(415, true), (500, false)] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/api"))
+                .and(query_param("mode", "addurl"))
+                .respond_with(ResponseTemplate::new(status).set_body_string("no"))
+                .mount(&server)
+                .await;
+            let error = client(&server)
+                .add("radarr", "https://indexer.example/dl/1.nzb", None)
+                .await
+                .unwrap_err();
+            if release {
+                assert!(matches!(error, SabError::Release(_)), "{status}: {error}");
+            } else {
+                assert!(
+                    matches!(error, SabError::Unavailable(_)),
+                    "{status}: {error}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -501,19 +556,18 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(
-            client
-                .add("radarr", "magnet:?xt=urn:btih:abc", None)
-                .await
-                .is_err()
-        );
-        assert!(
-            client
-                .add("radarr", "file:///etc/passwd", None)
-                .await
-                .is_err()
-        );
-        assert!(client.add("radarr", "not a url", None).await.is_err());
+        assert!(matches!(
+            client.add("radarr", "magnet:?xt=urn:btih:abc", None).await,
+            Err(SabError::Release(_))
+        ));
+        assert!(matches!(
+            client.add("radarr", "file:///etc/passwd", None).await,
+            Err(SabError::Release(_))
+        ));
+        assert!(matches!(
+            client.add("radarr", "not a url", None).await,
+            Err(SabError::Release(_))
+        ));
         // One URL of every blocked address class: SABnzbd would fetch the
         // NZB itself, so none of these may reach it (docs/11).
         for url in [
@@ -529,7 +583,7 @@ mod tests {
         ] {
             assert_eq!(
                 client.add("radarr", url, None).await,
-                Err(SabError::Url(UrlError::Address)),
+                Err(SabError::Release(UrlError::Address.to_string())),
                 "{url}"
             );
         }
