@@ -1939,6 +1939,9 @@ async fn deleting_a_movie_file_ignores_older_history_for_a_reused_path() {
             size: 1,
             quality_id: 4,
             languages: Vec::new(),
+            scene_name: None,
+            release_group: None,
+            edition: None,
         }],
     )
     .await

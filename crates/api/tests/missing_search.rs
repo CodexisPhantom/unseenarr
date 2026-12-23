@@ -209,6 +209,9 @@ impl App {
                 relative_path: "The Matrix (1999)/The.Matrix.1999.1080p.mkv".into(),
                 size: 5_000 * MIB as i64,
                 quality_id,
+                scene_name: None,
+                release_group: None,
+                edition: None,
                 languages: Vec::new(),
             }],
         )

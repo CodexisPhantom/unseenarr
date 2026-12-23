@@ -1026,9 +1026,14 @@ async fn repair_movie_target(
             });
         }
         if existing.movie_profile_id.is_none() {
-            db::movies::set_managed_file(context.db, repair.profile_id, Some(existing.id))
-                .await
-                .map_err(movie_failed)?;
+            promote_movie_file(
+                context,
+                repair.profile_id,
+                download,
+                repair.source,
+                existing,
+            )
+            .await?;
             let old = files
                 .iter()
                 .find(|file| {
@@ -1087,12 +1092,13 @@ async fn repair_movie_target(
     let inserted = db::movies::adopt_files(
         context.db,
         movie_id,
-        &[db::movies::NewFile {
-            relative_path: repair.relative.to_owned(),
-            size: i64::try_from(repair.size).unwrap_or(i64::MAX),
-            quality_id: download.quality_id,
+        &[movie_new_file(
+            download,
+            repair.source,
+            repair.relative.to_owned(),
+            i64::try_from(repair.size).unwrap_or(i64::MAX),
             languages,
-        }],
+        )],
     )
     .await
     .map_err(movie_failed)?;
@@ -1288,19 +1294,16 @@ async fn import_movie_upgrade(
             .unwrap_or_default();
         languages = file_languages(&source_name, &download.release_title);
     }
-    let file_id = db::movies::replace_file(
-        context.db,
-        old.id,
-        profile_id,
-        &db::movies::NewFile {
-            relative_path: relative.to_owned(),
-            size: i64::try_from(size).unwrap_or(i64::MAX),
-            quality_id: download.quality_id,
-            languages,
-        },
-    )
-    .await
-    .map_err(movie_failed)?;
+    let file = movie_new_file(
+        download,
+        source,
+        relative.to_owned(),
+        i64::try_from(size).unwrap_or(i64::MAX),
+        languages,
+    );
+    let file_id = db::movies::replace_file(context.db, old.id, profile_id, &file)
+        .await
+        .map_err(movie_failed)?;
     record_placed_sidecars(
         context.db,
         db::subtitles::Target::MovieFile(file_id),
@@ -1498,9 +1501,14 @@ pub(crate) async fn import_with(
             let target = movie_dir.join(&candidate.relative_path);
             let mut deleted_files = Vec::new();
             if candidate.movie_profile_id.is_none() {
-                db::movies::set_managed_file(context.db, profile_id, Some(candidate.id))
-                    .await
-                    .map_err(movie_failed)?;
+                promote_movie_file(
+                    context,
+                    profile_id,
+                    &download,
+                    Path::new(&content),
+                    &candidate,
+                )
+                .await?;
                 let old = known
                     .iter()
                     .find(|file| {
@@ -1576,9 +1584,7 @@ pub(crate) async fn import_with(
                 }
                 upgrade_old = Some(existing.clone());
             } else if existing.movie_profile_id.is_none() {
-                db::movies::set_managed_file(context.db, profile_id, Some(existing.id))
-                    .await
-                    .map_err(movie_failed)?;
+                promote_movie_file(context, profile_id, &download, &source, existing).await?;
                 let deleted = files
                     .iter()
                     .find(|file| {
@@ -1757,12 +1763,13 @@ pub(crate) async fn import_with(
     let inserted = db::movies::adopt_files(
         context.db,
         movie_id,
-        &[db::movies::NewFile {
-            relative_path: relative.clone(),
-            size: i64::try_from(size).unwrap_or(i64::MAX),
-            quality_id: download.quality_id,
+        &[movie_new_file(
+            &download,
+            &source,
+            relative.clone(),
+            i64::try_from(size).unwrap_or(i64::MAX),
             languages,
-        }],
+        )],
     )
     .await
     .map_err(movie_failed)?;
@@ -3914,6 +3921,62 @@ fn target_name_with(
     }
 }
 
+/// The file row of a movie import, with the scene name, release group and
+/// edition from the download's release title or the source file stem.
+fn movie_new_file(
+    download: &downloads::Model,
+    source: &Path,
+    relative_path: String,
+    size: i64,
+    languages: Vec<String>,
+) -> db::movies::NewFile {
+    let title = download.release_title.trim();
+    let stem = source
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string());
+    let release_name = if title.is_empty() {
+        stem.as_deref().unwrap_or_default()
+    } else {
+        title
+    };
+    let parsed = release::parse(release_name);
+    let scene_name = (!release_name.is_empty()).then(|| release_name.to_owned());
+    db::movies::NewFile {
+        relative_path,
+        size,
+        quality_id: download.quality_id,
+        languages,
+        scene_name,
+        release_group: parsed.release_group,
+        edition: parsed.edition,
+    }
+}
+
+/// Fills the missing scene name, release group and edition of an unmanaged
+/// file from `download` and makes it the managed file of `profile_id`.
+async fn promote_movie_file(
+    context: &Context<'_>,
+    profile_id: i32,
+    download: &downloads::Model,
+    source: &Path,
+    existing: &db::entities::movie_files::Model,
+) -> Result<(), ImportError> {
+    let file = movie_new_file(
+        download,
+        source,
+        existing.relative_path.clone(),
+        existing.size,
+        Vec::new(),
+    );
+    db::movies::adopt_files(context.db, existing.movie_id, &[file])
+        .await
+        .map_err(movie_failed)?;
+    db::movies::set_managed_file(context.db, profile_id, Some(existing.id))
+        .await
+        .map_err(movie_failed)?;
+    Ok(())
+}
+
 fn same_name(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
@@ -5630,7 +5693,8 @@ mod tests {
         let profile = quality_profile(&db, "First HD").await;
         let (movie_id, profiles) = seed(&db, library.path(), &[profile]).await;
         let client = sab_client(&db).await;
-        let source = downloads.path().join("The.Matrix.1999.1080p.BluRay.mkv");
+        let release_title = "The.Matrix.1999.Directors.Cut.1080p.BluRay.x264-SPARKS";
+        let source = downloads.path().join(format!("{release_title}.mkv"));
         fs::write(&source, b"movie").unwrap();
         let download = db::downloads::create(
             &db,
@@ -5640,7 +5704,7 @@ mod tests {
                 indexer_id: None,
                 download_client_id: Some(client),
                 client_download_id: "SABnzbd_nzo_moved".into(),
-                release_title: "The.Matrix.1999.1080p.BluRay".into(),
+                release_title: release_title.into(),
                 quality_id: 7,
                 custom_format_score: 0,
                 size: 10_000_000_000,
@@ -5665,7 +5729,7 @@ mod tests {
             &source,
         ));
         fs::write(
-            downloads.path().join("The.Matrix.1999.1080p.BluRay.en.srt"),
+            downloads.path().join(format!("{release_title}.en.srt")),
             b"english",
         )
         .unwrap();
@@ -5693,11 +5757,229 @@ mod tests {
         let files = db::movies::files_of(&db, movie_id).await.unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(outcome.file_id, Some(files[0].id));
+        assert_eq!(files[0].scene_name.as_deref(), Some(release_title));
+        assert_eq!(files[0].release_group.as_deref(), Some("SPARKS"));
+        assert_eq!(files[0].edition.as_deref(), Some("Directors Cut"));
         let stored = db::downloads::find(&db, download.id)
             .await
             .unwrap()
             .unwrap();
         assert!(stored.import_plan.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_moved_file_retry_fills_the_release_values_of_an_unmanaged_row() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let profile = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[profile]).await;
+        let client = sab_client(&db).await;
+        let release_title = "The.Matrix.1999.Directors.Cut.1080p.BluRay.x264-SPARKS";
+        let source = downloads.path().join(format!("{release_title}.mkv"));
+        fs::write(&source, b"movie").unwrap();
+        let download = db::downloads::create(
+            &db,
+            db::downloads::NewDownload {
+                movie_id,
+                movie_profile_id: Some(profiles[0]),
+                indexer_id: None,
+                download_client_id: Some(client),
+                client_download_id: "SABnzbd_nzo_moved_unmanaged".into(),
+                release_title: release_title.into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 10_000_000_000,
+                state: "completed".into(),
+            },
+        )
+        .await
+        .unwrap();
+        db::downloads::set_content_path(&db, download.id, &source.to_string_lossy())
+            .await
+            .unwrap();
+        let ctx = context(&db).await;
+        let movie = db::movies::find(&db, movie_id).await.unwrap().unwrap();
+        let stored = db::downloads::find(&db, download.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let target = library.path().join("The Matrix (1999)").join(target_name(
+            &ctx.naming,
+            &movie.model,
+            &stored,
+            &source,
+        ));
+        db::movies::adopt_files(
+            &db,
+            movie_id,
+            &[db::movies::NewFile {
+                relative_path: target.file_name().unwrap().to_string_lossy().to_string(),
+                size: 5,
+                quality_id: 7,
+                languages: Vec::new(),
+                scene_name: None,
+                release_group: None,
+                edition: None,
+            }],
+        )
+        .await
+        .unwrap();
+        plan_move(&db, download.id, &source, &target).await;
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::rename(&source, &target).unwrap();
+
+        let outcome = import_with(&ctx, download.id).await.unwrap();
+
+        assert!(outcome.already);
+        let files = db::movies::files_of(&db, movie_id).await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].movie_profile_id, Some(profiles[0]));
+        assert_eq!(files[0].scene_name.as_deref(), Some(release_title));
+        assert_eq!(files[0].release_group.as_deref(), Some("SPARKS"));
+        assert_eq!(files[0].edition.as_deref(), Some("Directors Cut"));
+    }
+
+    #[tokio::test]
+    async fn an_import_with_a_missing_source_fills_the_release_values_of_an_unmanaged_row() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let profile = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[profile]).await;
+        let release_title = "The.Matrix.1999.Directors.Cut.1080p.BluRay.x264-SPARKS";
+        let source = downloads.path().join(format!("{release_title}.mkv"));
+        fs::write(&source, b"movie").unwrap();
+        let download = db::downloads::create(
+            &db,
+            db::downloads::NewDownload {
+                movie_id,
+                movie_profile_id: Some(profiles[0]),
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "missing_source_unmanaged".into(),
+                release_title: release_title.into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 10_000_000_000,
+                state: "completed".into(),
+            },
+        )
+        .await
+        .unwrap();
+        db::downloads::set_content_path(&db, download.id, &source.to_string_lossy())
+            .await
+            .unwrap();
+        let ctx = context(&db).await;
+        let movie = db::movies::find(&db, movie_id).await.unwrap().unwrap();
+        let stored = db::downloads::find(&db, download.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let target = library.path().join("The Matrix (1999)").join(target_name(
+            &ctx.naming,
+            &movie.model,
+            &stored,
+            &source,
+        ));
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::rename(&source, &target).unwrap();
+        db::movies::adopt_files(
+            &db,
+            movie_id,
+            &[db::movies::NewFile {
+                relative_path: target.file_name().unwrap().to_string_lossy().to_string(),
+                size: 5,
+                quality_id: 7,
+                languages: Vec::new(),
+                scene_name: None,
+                release_group: None,
+                edition: None,
+            }],
+        )
+        .await
+        .unwrap();
+
+        let outcome = import_with(&ctx, download.id).await.unwrap();
+
+        assert!(outcome.already);
+        let files = db::movies::files_of(&db, movie_id).await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].movie_profile_id, Some(profiles[0]));
+        assert_eq!(files[0].scene_name.as_deref(), Some(release_title));
+        assert_eq!(files[0].release_group.as_deref(), Some("SPARKS"));
+        assert_eq!(files[0].edition.as_deref(), Some("Directors Cut"));
+    }
+
+    #[tokio::test]
+    async fn an_import_at_an_unmanaged_target_fills_the_release_values() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let profile = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[profile]).await;
+        let release_title = "The.Matrix.1999.Directors.Cut.1080p.BluRay.x264-SPARKS";
+        let source = downloads.path().join(format!("{release_title}.mkv"));
+        fs::write(&source, b"movie").unwrap();
+        let download = db::downloads::create(
+            &db,
+            db::downloads::NewDownload {
+                movie_id,
+                movie_profile_id: Some(profiles[0]),
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "unmanaged_target".into(),
+                release_title: release_title.into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 10_000_000_000,
+                state: "completed".into(),
+            },
+        )
+        .await
+        .unwrap();
+        db::downloads::set_content_path(&db, download.id, &source.to_string_lossy())
+            .await
+            .unwrap();
+        let ctx = context(&db).await;
+        let movie = db::movies::find(&db, movie_id).await.unwrap().unwrap();
+        let stored = db::downloads::find(&db, download.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let target = library.path().join("The Matrix (1999)").join(target_name(
+            &ctx.naming,
+            &movie.model,
+            &stored,
+            &source,
+        ));
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, b"movie").unwrap();
+        db::movies::adopt_files(
+            &db,
+            movie_id,
+            &[db::movies::NewFile {
+                relative_path: target.file_name().unwrap().to_string_lossy().to_string(),
+                size: 5,
+                quality_id: 7,
+                languages: Vec::new(),
+                scene_name: None,
+                release_group: None,
+                edition: None,
+            }],
+        )
+        .await
+        .unwrap();
+
+        let outcome = import_with(&ctx, download.id).await.unwrap();
+
+        assert!(outcome.already);
+        let files = db::movies::files_of(&db, movie_id).await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].movie_profile_id, Some(profiles[0]));
+        assert_eq!(files[0].scene_name.as_deref(), Some(release_title));
+        assert_eq!(files[0].release_group.as_deref(), Some("SPARKS"));
+        assert_eq!(files[0].edition.as_deref(), Some("Directors Cut"));
     }
 
     #[tokio::test]
@@ -6536,6 +6818,131 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_imported_file_keeps_the_release_name_group_and_edition() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let profile = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[profile]).await;
+        let release_title = "The.Matrix.1999.Directors.Cut.1080p.BluRay.x264-SPARKS";
+        let source = downloads.path().join(format!("{release_title}.mkv"));
+        fs::write(&source, b"movie").unwrap();
+        let download = db::downloads::create(
+            &db,
+            db::downloads::NewDownload {
+                movie_id,
+                movie_profile_id: Some(profiles[0]),
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "fields".into(),
+                release_title: release_title.to_owned(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 8_000_000_000,
+                state: "completed".into(),
+            },
+        )
+        .await
+        .unwrap();
+        db::downloads::set_content_path(&db, download.id, &source.to_string_lossy())
+            .await
+            .unwrap();
+
+        import_with(&context(&db).await, download.id).await.unwrap();
+
+        let files = db::movies::files_of(&db, movie_id).await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].scene_name.as_deref(), Some(release_title));
+        assert_eq!(files[0].release_group.as_deref(), Some("SPARKS"));
+        assert_eq!(files[0].edition.as_deref(), Some("Directors Cut"));
+    }
+
+    #[tokio::test]
+    async fn an_imported_file_stores_the_trimmed_release_name() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let profile = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[profile]).await;
+        let release_title = "  The.Matrix.1999.Directors.Cut.1080p.BluRay.x264-SPARKS  ";
+        let source = downloads
+            .path()
+            .join("The.Matrix.1999.Directors.Cut.1080p.BluRay.x264-SPARKS.mkv");
+        fs::write(&source, b"movie").unwrap();
+        let download = db::downloads::create(
+            &db,
+            db::downloads::NewDownload {
+                movie_id,
+                movie_profile_id: Some(profiles[0]),
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "trimmed".into(),
+                release_title: release_title.to_owned(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 8_000_000_000,
+                state: "completed".into(),
+            },
+        )
+        .await
+        .unwrap();
+        db::downloads::set_content_path(&db, download.id, &source.to_string_lossy())
+            .await
+            .unwrap();
+
+        import_with(&context(&db).await, download.id).await.unwrap();
+
+        let files = db::movies::files_of(&db, movie_id).await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            files[0].scene_name.as_deref(),
+            Some("The.Matrix.1999.Directors.Cut.1080p.BluRay.x264-SPARKS")
+        );
+        assert_eq!(files[0].release_group.as_deref(), Some("SPARKS"));
+        assert_eq!(files[0].edition.as_deref(), Some("Directors Cut"));
+    }
+
+    #[tokio::test]
+    async fn an_imported_file_with_a_blank_release_title_uses_the_source_file_stem() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let profile = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[profile]).await;
+        let release_title = "The.Matrix.1999.Directors.Cut.1080p.BluRay.x264-SPARKS";
+        let source = downloads.path().join(format!("{release_title}.mkv"));
+        fs::write(&source, b"movie").unwrap();
+        let download = db::downloads::create(
+            &db,
+            db::downloads::NewDownload {
+                movie_id,
+                movie_profile_id: Some(profiles[0]),
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "blank".into(),
+                release_title: " \t ".into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 8_000_000_000,
+                state: "completed".into(),
+            },
+        )
+        .await
+        .unwrap();
+        db::downloads::set_content_path(&db, download.id, &source.to_string_lossy())
+            .await
+            .unwrap();
+
+        import_with(&context(&db).await, download.id).await.unwrap();
+
+        let files = db::movies::files_of(&db, movie_id).await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].scene_name.as_deref(), Some(release_title));
+        assert_eq!(files[0].release_group.as_deref(), Some("SPARKS"));
+        assert_eq!(files[0].edition.as_deref(), Some("Directors Cut"));
+    }
+
+    #[tokio::test]
     async fn a_fetch_after_import_stops_when_shutdown_begins() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -6593,6 +7000,9 @@ mod tests {
                 relative_path: other.to_string_lossy().replace('\\', "/"),
                 size: 8,
                 quality_id: 4,
+                scene_name: None,
+                release_group: None,
+                edition: None,
                 languages: Vec::new(),
             }],
         )
@@ -6673,6 +7083,9 @@ mod tests {
                 size: 5,
                 quality_id: 4,
                 languages: Vec::new(),
+                scene_name: None,
+                release_group: None,
+                edition: None,
             }],
         )
         .await
