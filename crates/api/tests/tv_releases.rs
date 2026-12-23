@@ -2803,6 +2803,43 @@ async fn a_sabnzbd_season_pack_moves_each_episode_out_of_the_pack_folder() {
 }
 
 #[tokio::test]
+async fn a_tv_import_removes_a_stale_temporary_file() {
+    let (state, _dir) = direct_state().await;
+    enable_episode_renaming(&state).await;
+    let library = tempfile::tempdir().unwrap();
+    let downloads_dir = tempfile::tempdir().unwrap();
+    let (show_id, _episode_ids, _download_id) =
+        sab_pack_download(&state, &library, &downloads_dir, false).await;
+    let season_dir = library.path().join("Example Show").join("Season 1");
+    std::fs::create_dir_all(&season_dir).unwrap();
+    let stale = season_dir.join(".Example Show - S01E01 - Episode 1 WEBDL-1080p.mkv.unseenarr.tmp");
+    std::fs::write(&stale, b"partial").unwrap();
+    let foreign = season_dir.join(".something.tmp");
+    std::fs::write(&foreign, b"other").unwrap();
+
+    let summary = api::importer::run_pending(&state).await;
+
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 1,
+            failed: 0
+        }
+    );
+    assert!(!stale.exists());
+    assert!(foreign.exists());
+    assert_eq!(
+        std::fs::read(season_dir.join("Example Show - S01E01 - Episode 1 WEBDL-1080p.mkv"))
+            .unwrap(),
+        b"episode 1"
+    );
+    assert_eq!(
+        db::shows::files_of(&state.db, show_id).await.unwrap().len(),
+        3
+    );
+}
+
+#[tokio::test]
 async fn a_sabnzbd_pack_rerun_after_the_move_records_no_second_files() {
     let (state, _dir) = direct_state().await;
     let library = tempfile::tempdir().unwrap();
