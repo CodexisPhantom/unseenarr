@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path as FsPath, PathBuf};
 
 use axum::Json;
@@ -1986,6 +1986,9 @@ fn sidecars_of(dir: &std::path::Path, relative_video: &str) -> std::io::Result<V
         if !entry.file_type()?.is_file() {
             continue;
         }
+        if crate::importer::is_temp_file_name(&name) {
+            continue;
+        }
         if let Some(sidecar) = subtitle::parse_sidecar(video_name, &name) {
             found.push(Found {
                 language: sidecar.language,
@@ -2612,15 +2615,36 @@ fn write_subtitle(target: &FsPath, bytes: &[u8]) -> std::io::Result<bool> {
     if target.exists() {
         return Ok(false);
     }
-    let dir = target
-        .parent()
-        .ok_or_else(|| std::io::Error::other("a subtitle without a folder"))?;
-    let name = target
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| std::io::Error::other("a subtitle without a name"))?;
-    let temp = dir.join(format!(".{name}.tmp"));
-    std::fs::write(&temp, bytes)?;
-    std::fs::rename(&temp, target)?;
+    crate::importer::write_temp_file(target, |temp| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn write_subtitle_uses_the_marker_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("Movie.en.srt");
+        let marker_temp = dir.path().join(".Movie.en.srt.unseenarr.tmp");
+        let old_temp = dir.path().join(".Movie.en.srt.tmp");
+        fs::write(&marker_temp, b"partial").unwrap();
+        fs::write(&old_temp, b"other").unwrap();
+
+        let written = write_subtitle(&target, b"subtitle").unwrap();
+
+        assert!(written);
+        assert_eq!(fs::read(&target).unwrap(), b"subtitle");
+        assert!(!marker_temp.exists());
+        assert_eq!(fs::read(&old_temp).unwrap(), b"other");
+    }
 }
