@@ -1,17 +1,19 @@
 //! The Ollama provider client: `GET /api/tags` for the test button and
-//! `POST /api/chat` for chat.
+//! `POST /api/chat` for chat and tool calls.
 
 use std::fmt;
 
 use async_trait::async_trait;
 use reqwest::header::CONTENT_TYPE;
 use serde::Deserialize;
+use serde_json::{Value, json};
+use tools::ToolDef;
 use unseenarr_core::http::OutboundClient;
 
 use crate::{
-    ChatMessage, DeltaSender, Provider, ProviderError, ProviderTest, answer, invalid_answer,
-    missing_reply, next_chunk, provider_error, read_answer, request, stream_request,
-    stream_truncated, take_lines, wire_messages,
+    ChatMessage, DeltaSender, Message, Provider, ProviderError, ProviderTest, ToolCall, ToolReply,
+    answer, invalid_answer, missing_reply, next_chunk, provider_error, read_answer, request,
+    stream_request, stream_truncated, take_lines, wire_messages, wire_tools,
 };
 
 pub struct OllamaClient {
@@ -53,6 +55,20 @@ struct ChatMessageAnswer {
     content: Option<String>,
 }
 
+#[derive(Default)]
+struct StreamState {
+    content: String,
+    saw_content: bool,
+    saw_done: bool,
+    calls: Vec<ToolCall>,
+}
+
+struct StreamedReply {
+    content: String,
+    tool_calls: Vec<ToolCall>,
+    saw_content: bool,
+}
+
 impl OllamaClient {
     /// `base_url` is the Ollama root, for example `http://ollama:11434`.
     pub fn new(http: OutboundClient, base_url: &str, api_key: Option<&str>, model: &str) -> Self {
@@ -70,42 +86,181 @@ impl OllamaClient {
                 .strip_prefix(&self.model)
                 .is_some_and(|rest| rest.starts_with(':'))
     }
+
+    async fn stream(
+        &self,
+        body: Value,
+        deltas: DeltaSender,
+    ) -> Result<StreamedReply, ProviderError> {
+        let request = stream_request(
+            &self.http,
+            &self.base_url,
+            self.api_key.as_deref(),
+            reqwest::Method::POST,
+            "/api/chat",
+        )?
+        .header(CONTENT_TYPE, "application/json")
+        .body(body.to_string());
+        let mut response = answer(request).await?;
+        let mut buffer = Vec::new();
+        let mut total = 0usize;
+        let mut state = StreamState::default();
+        loop {
+            let Some(chunk) = next_chunk(&mut response).await? else {
+                break;
+            };
+            total += chunk.len();
+            if total > unseenarr_core::http::MAX_RESPONSE_BYTES {
+                return Err(ProviderError::Unavailable(
+                    "the answer was too large".to_owned(),
+                ));
+            }
+            buffer.extend_from_slice(&chunk);
+            for line in take_lines(&mut buffer) {
+                if ollama_line(&line, &deltas, &mut state)? {
+                    break;
+                }
+            }
+            if state.saw_done {
+                break;
+            }
+        }
+        if !state.saw_done && !buffer.is_empty() {
+            let tail = String::from_utf8_lossy(&buffer).into_owned();
+            let tail = tail.trim();
+            if !tail.is_empty() {
+                let _ = ollama_line(tail, &deltas, &mut state)?;
+            }
+        }
+        if !state.saw_done {
+            return Err(stream_truncated());
+        }
+        if !state.saw_content && state.calls.is_empty() {
+            return Err(missing_reply());
+        }
+        Ok(StreamedReply {
+            content: state.content,
+            tool_calls: state.calls,
+            saw_content: state.saw_content,
+        })
+    }
+}
+
+fn ollama_arguments(value: Option<&Value>) -> Value {
+    match value {
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(trimmed).unwrap_or_else(|_| Value::String(text.clone()))
+            }
+        }
+        Some(Value::Null) | None => json!({}),
+        Some(other) => other.clone(),
+    }
+}
+
+fn ollama_tool_call(position: usize, value: &Value) -> Option<ToolCall> {
+    let function = value.get("function")?;
+    let name = function
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let arguments = ollama_arguments(function.get("arguments"));
+    let id = value
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("ollama_{position}"));
+    Some(ToolCall {
+        id,
+        name,
+        arguments,
+    })
 }
 
 fn ollama_line(
     line: &str,
     deltas: &DeltaSender,
-    saw_content: &mut bool,
-    saw_done: &mut bool,
+    state: &mut StreamState,
 ) -> Result<bool, ProviderError> {
     let line = line.trim();
     if line.is_empty() {
         return Ok(false);
     }
-    let value: serde_json::Value = serde_json::from_str(line).map_err(|_| invalid_answer())?;
+    let value: Value = serde_json::from_str(line).map_err(|_| invalid_answer())?;
     if value.get("error").is_some_and(|error| !error.is_null()) {
         return Err(provider_error());
     }
-    if let Some(content) = value
-        .pointer("/message/content")
-        .and_then(serde_json::Value::as_str)
-    {
-        *saw_content = true;
+    if let Some(content) = value.pointer("/message/content").and_then(Value::as_str) {
+        state.saw_content = true;
         if !content.is_empty() {
+            state.content.push_str(content);
             let _ = deltas.send(content.to_owned());
         }
     }
-    if value.get("done").and_then(serde_json::Value::as_bool) == Some(true) {
-        *saw_done = true;
+    if let Some(calls) = value
+        .pointer("/message/tool_calls")
+        .and_then(Value::as_array)
+    {
+        let base = state.calls.len();
+        for (position, call) in calls.iter().enumerate() {
+            if let Some(parsed) = ollama_tool_call(base + position, call) {
+                state.calls.push(parsed);
+            }
+        }
+    }
+    if value.get("done").and_then(Value::as_bool) == Some(true) {
+        state.saw_done = true;
         return Ok(true);
     }
     Ok(false)
 }
 
+fn wire_tool_messages(messages: &[Message]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|message| match message {
+            Message::System(content) => json!({ "role": "system", "content": content }),
+            Message::User(content) => json!({ "role": "user", "content": content }),
+            Message::Assistant {
+                content,
+                tool_calls,
+            } => {
+                if tool_calls.is_empty() {
+                    json!({ "role": "assistant", "content": content })
+                } else {
+                    json!({
+                        "role": "assistant",
+                        "content": content,
+                        "tool_calls": tool_calls
+                            .iter()
+                            .map(|call| json!({
+                                "function": {
+                                    "name": call.name,
+                                    "arguments": call.arguments,
+                                }
+                            }))
+                            .collect::<Vec<_>>(),
+                    })
+                }
+            }
+            Message::Tool { name, content, .. } => json!({
+                "role": "tool",
+                "content": content,
+                "tool_name": name,
+            }),
+        })
+        .collect()
+}
+
 #[async_trait]
 impl Provider for OllamaClient {
     async fn chat(&self, messages: &[ChatMessage]) -> Result<String, ProviderError> {
-        let body = serde_json::json!({
+        let body = json!({
             "model": self.model,
             "messages": wire_messages(messages),
             "stream": false,
@@ -136,59 +291,37 @@ impl Provider for OllamaClient {
         messages: &[ChatMessage],
         deltas: DeltaSender,
     ) -> Result<(), ProviderError> {
-        let body = serde_json::json!({
+        let body = json!({
             "model": self.model,
             "messages": wire_messages(messages),
             "stream": true,
         });
-        let request = stream_request(
-            &self.http,
-            &self.base_url,
-            self.api_key.as_deref(),
-            reqwest::Method::POST,
-            "/api/chat",
-        )?
-        .header(CONTENT_TYPE, "application/json")
-        .body(body.to_string());
-        let mut response = answer(request).await?;
-        let mut buffer = Vec::new();
-        let mut total = 0usize;
-        let mut saw_content = false;
-        let mut saw_done = false;
-        loop {
-            let Some(chunk) = next_chunk(&mut response).await? else {
-                break;
-            };
-            total += chunk.len();
-            if total > unseenarr_core::http::MAX_RESPONSE_BYTES {
-                return Err(ProviderError::Unavailable(
-                    "the answer was too large".to_owned(),
-                ));
-            }
-            buffer.extend_from_slice(&chunk);
-            for line in take_lines(&mut buffer) {
-                if ollama_line(&line, &deltas, &mut saw_content, &mut saw_done)? {
-                    break;
-                }
-            }
-            if saw_done {
-                break;
-            }
-        }
-        if !saw_done && !buffer.is_empty() {
-            let tail = String::from_utf8_lossy(&buffer).into_owned();
-            let tail = tail.trim();
-            if !tail.is_empty() {
-                let _ = ollama_line(tail, &deltas, &mut saw_content, &mut saw_done)?;
-            }
-        }
-        if !saw_done {
-            return Err(stream_truncated());
-        }
-        if !saw_content {
+        let reply = self.stream(body, deltas).await?;
+        if !reply.saw_content {
             return Err(missing_reply());
         }
         Ok(())
+    }
+
+    async fn chat_stream_with_tools(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDef],
+        deltas: DeltaSender,
+    ) -> Result<ToolReply, ProviderError> {
+        let mut body = json!({
+            "model": self.model,
+            "messages": wire_tool_messages(messages),
+            "stream": true,
+        });
+        if !tools.is_empty() {
+            body["tools"] = json!(wire_tools(tools));
+        }
+        let reply = self.stream(body, deltas).await?;
+        Ok(ToolReply {
+            content: reply.content,
+            tool_calls: reply.tool_calls,
+        })
     }
 
     async fn test(&self) -> Result<ProviderTest, ProviderError> {
@@ -469,5 +602,113 @@ mod tests {
             .await;
         let error = client(&server, None, "llama3.2").test().await.unwrap_err();
         assert!(!error.to_string().contains("secret-raw-body"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn chat_stream_with_tools_sends_schemas_and_collects_tool_calls() {
+        let server = MockServer::start().await;
+        let body = [
+            format!(
+                "{}\n",
+                json!({
+                    "message": {
+                        "role": "assistant",
+                        "content": "Checking",
+                        "tool_calls": [{
+                            "function": { "name": "get_movie", "arguments": { "id": 7 } }
+                        }]
+                    },
+                    "done": false
+                })
+            ),
+            format!("{}\n", json!({ "done": true })),
+        ]
+        .concat();
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tool = tools::catalog().get("get_movie").unwrap().clone();
+        let messages = vec![Message::User("movies?".to_owned())];
+        let (sender, mut deltas) = tokio::sync::mpsc::unbounded_channel();
+        let reply = client(&server, None, "llama3.2")
+            .chat_stream_with_tools(&messages, &[tool], sender)
+            .await
+            .unwrap();
+        assert_eq!(reply.content, "Checking");
+        assert_eq!(reply.tool_calls.len(), 1);
+        assert_eq!(reply.tool_calls[0].id, "ollama_0");
+        assert_eq!(reply.tool_calls[0].name, "get_movie");
+        assert_eq!(reply.tool_calls[0].arguments, json!({ "id": 7 }));
+        assert_eq!(deltas.try_recv().ok().as_deref(), Some("Checking"));
+
+        let requests = server.received_requests().await.unwrap();
+        let body = requests[0].body_json::<serde_json::Value>().unwrap();
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["tools"][0]["type"], "function");
+        assert_eq!(body["tools"][0]["function"]["name"], "get_movie");
+        assert!(body["tools"][0]["function"]["parameters"]["properties"]["id"].is_object());
+        assert_eq!(
+            body["messages"],
+            json!([{ "role": "user", "content": "movies?" }])
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_with_tools_sends_tool_history() {
+        let server = MockServer::start().await;
+        let body = format!(
+            "{}\n{}\n",
+            json!({ "message": { "content": "ok" }, "done": false }),
+            json!({ "done": true })
+        );
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tool = tools::catalog().get("list_movies").unwrap().clone();
+        let messages = vec![
+            Message::User("movies?".to_owned()),
+            Message::Assistant {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "call_1".into(),
+                    name: "get_movie".into(),
+                    arguments: json!({ "id": 7 }),
+                }],
+            },
+            Message::Tool {
+                call_id: "call_1".into(),
+                name: "get_movie".into(),
+                content: "quoted result".into(),
+            },
+        ];
+        let (sender, mut deltas) = tokio::sync::mpsc::unbounded_channel();
+        let reply = client(&server, None, "llama3.2")
+            .chat_stream_with_tools(&messages, &[tool], sender)
+            .await
+            .unwrap();
+        assert_eq!(reply.content, "ok");
+        assert!(reply.tool_calls.is_empty());
+        assert_eq!(deltas.try_recv().ok().as_deref(), Some("ok"));
+
+        let requests = server.received_requests().await.unwrap();
+        let body = requests[0].body_json::<serde_json::Value>().unwrap();
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+        let wire = &body["messages"];
+        assert_eq!(wire[1]["role"], "assistant");
+        assert_eq!(
+            wire[1]["tool_calls"][0]["function"]["arguments"],
+            json!({ "id": 7 })
+        );
+        assert_eq!(wire[2]["role"], "tool");
+        assert_eq!(wire[2]["tool_name"], "get_movie");
+        assert_eq!(wire[2]["content"], "quoted result");
     }
 }
