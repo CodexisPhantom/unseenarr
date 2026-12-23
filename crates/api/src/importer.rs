@@ -2493,6 +2493,8 @@ async fn replace_covered_episodes(
                         context.db,
                         show_dir,
                         db::subtitles::Target::EpisodeFile(old.id),
+                        &old.relative_path,
+                        crate::subtitles::HistoryOwner::Show(old.show_id),
                         &keep,
                         crate::subtitles::DiscardTarget::Bin(context.recycle_bin.as_deref()),
                     )
@@ -2733,6 +2735,8 @@ async fn remove_replaced(
         db,
         &dir,
         db::subtitles::Target::MovieFile(old.id),
+        &old.relative_path,
+        crate::subtitles::HistoryOwner::Movie(old.movie_id),
         keep,
         crate::subtitles::DiscardTarget::Bin(bin),
     )
@@ -4266,7 +4270,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_upgrade_removes_the_old_sidecar() {
+    async fn an_upgrade_removes_the_old_sidecars() {
         let (db, _dir) = temp_db().await;
         let library = tempfile::tempdir().unwrap();
         let downloads = tempfile::tempdir().unwrap();
@@ -4277,6 +4281,11 @@ mod tests {
         fs::write(
             downloads.path().join("The.Matrix.1999.1080p.BluRay.en.srt"),
             b"old",
+        )
+        .unwrap();
+        fs::write(
+            downloads.path().join("The.Matrix.1999.1080p.BluRay.en.ass"),
+            b"old alt",
         )
         .unwrap();
         let new_source = downloads.path().join("The.Matrix.1999.2160p.BluRay.mkv");

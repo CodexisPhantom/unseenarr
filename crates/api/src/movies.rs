@@ -1039,6 +1039,8 @@ pub async fn delete_file(
         &state.db,
         &dir,
         db::subtitles::Target::MovieFile(fid),
+        &file.relative_path,
+        crate::subtitles::HistoryOwner::Movie(movie.id),
         &[],
         crate::subtitles::DiscardTarget::State(&state),
     )

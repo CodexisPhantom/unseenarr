@@ -1645,6 +1645,79 @@ async fn deleting_a_movie_file_discards_its_subtitles_and_leaves_other_files() {
     assert_eq!(listed(&reply), ["en/normal/Other.en.srt"]);
 }
 
+#[tokio::test]
+async fn deleting_a_movie_file_discards_two_history_sidecars_of_the_same_language() {
+    let server = MockServer::start().await;
+    let lib = library(
+        &server,
+        &[
+            VIDEO,
+            "The Matrix (1999) Bluray-1080p.en.srt",
+            "The Matrix (1999) Bluray-1080p.en.ass",
+        ],
+    )
+    .await;
+    let id = adopt(&lib).await;
+    let bin = tempfile::tempdir().unwrap();
+    db::settings::set_string(
+        &lib.app.state.db,
+        "recycle_bin.path",
+        &bin.path().to_string_lossy(),
+    )
+    .await
+    .unwrap();
+    db::history::record_imported(
+        &lib.app.state.db,
+        id as i32,
+        json!({
+            "relativePath": VIDEO,
+            "sidecars": [
+                "The Matrix (1999) Bluray-1080p.en.srt",
+                "The Matrix (1999) Bluray-1080p.en.ass"
+            ]
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    let (_, files) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/movies/{id}/files"), None)
+        .await;
+    let fid = files
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["relativePath"] == VIDEO)
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("/api/v1/movies/{id}/files/{fid}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+
+    for name in [
+        "The Matrix (1999) Bluray-1080p.en.srt",
+        "The Matrix (1999) Bluray-1080p.en.ass",
+    ] {
+        assert!(
+            !lib.movie_dir.join(name).exists(),
+            "{name} should leave the movie folder"
+        );
+        assert!(
+            contains_file(bin.path(), name),
+            "{name} should be in the recycle bin"
+        );
+    }
+}
+
 const EPISODE_VIDEO: &str = "Example Show - S01E01 - Episode 1.mkv";
 const EPISODE_BASE: &str = "Example Show - S01E01 - Episode 1";
 

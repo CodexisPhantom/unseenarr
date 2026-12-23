@@ -104,6 +104,19 @@ pub async fn imported(
         .await
 }
 
+/// The imported entries of a show, oldest first.
+pub async fn imported_show(
+    db: &DatabaseConnection,
+    show_id: i32,
+) -> Result<Vec<history::Model>, DbErr> {
+    history::Entity::find()
+        .filter(history::Column::ShowId.eq(show_id))
+        .filter(history::Column::Event.eq("imported"))
+        .order_by_asc(history::Column::Id)
+        .all(db)
+        .await
+}
+
 /// Deletes rows created before `cutoff`, in the stored timestamp format
 /// (`crate::now`). Returns the number of rows deleted. The daily retention
 /// task calls it, and only when `history.retention_days` is above zero.

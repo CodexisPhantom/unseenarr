@@ -4077,8 +4077,10 @@ async fn an_episode_upgrade_discards_old_subtitles_and_leaves_other_episodes() {
     .unwrap();
     let old_external = "Season 1/Example Show - S01E01 - Episode 1 WEBDL-720p.en.srt";
     let old_provider = "Season 1/Example Show - S01E01 - Episode 1 WEBDL-720p.fr.srt";
+    let old_alt = "Season 1/Example Show - S01E01 - Episode 1 WEBDL-720p.en.ass";
     std::fs::write(show_dir.join(old_external), b"old external").unwrap();
     std::fs::write(show_dir.join(old_provider), b"old provider").unwrap();
+    std::fs::write(show_dir.join(old_alt), b"old alternate").unwrap();
     db::subtitles::record_external(
         &state.db,
         db::subtitles::Target::EpisodeFile(old.id),
@@ -4104,6 +4106,21 @@ async fn an_episode_upgrade_discards_old_subtitles_and_leaves_other_episodes() {
     )
     .await
     .unwrap();
+    db::history::record_imported_show(
+        &state.db,
+        Some(show_id),
+        Some(episode_ids[0]),
+        json!({
+            "relativePath": old_relative,
+            "sidecars": [
+                "Example Show - S01E01 - Episode 1 WEBDL-720p.en.srt",
+                "Example Show - S01E01 - Episode 1 WEBDL-720p.en.ass"
+            ]
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
 
     let other_relative = "Season 1/Example Show - S01E02 - Episode 2 WEBDL-1080p.mkv";
     std::fs::write(show_dir.join(other_relative), b"other episode").unwrap();
@@ -4123,7 +4140,9 @@ async fn an_episode_upgrade_discards_old_subtitles_and_leaves_other_episodes() {
     .await
     .unwrap();
     let other_sub = "Season 1/Example Show - S01E02 - Episode 2 WEBDL-1080p.en.srt";
+    let other_alt = "Season 1/Example Show - S01E02 - Episode 2 WEBDL-1080p.en.ass";
     std::fs::write(show_dir.join(other_sub), b"other subtitle").unwrap();
+    std::fs::write(show_dir.join(other_alt), b"other alternate").unwrap();
     db::subtitles::record_external(
         &state.db,
         db::subtitles::Target::EpisodeFile(other.id),
@@ -4132,6 +4151,21 @@ async fn an_episode_upgrade_discards_old_subtitles_and_leaves_other_episodes() {
             kind: unseenarr_core::subtitle::Kind::Normal,
             relative_path: other_sub.into(),
         }],
+    )
+    .await
+    .unwrap();
+    db::history::record_imported_show(
+        &state.db,
+        Some(show_id),
+        Some(episode_ids[1]),
+        json!({
+            "relativePath": other_relative,
+            "sidecars": [
+                "Example Show - S01E02 - Episode 2 WEBDL-1080p.en.srt",
+                "Example Show - S01E02 - Episode 2 WEBDL-1080p.en.ass"
+            ]
+        })
+        .to_string(),
     )
     .await
     .unwrap();
@@ -4176,7 +4210,7 @@ async fn an_episode_upgrade_discards_old_subtitles_and_leaves_other_episodes() {
     );
     let new_relative = "Season 1/Example Show - S01E01 - Episode 1 WEBDL-1080p.mkv";
     let new_sub = "Season 1/Example Show - S01E01 - Episode 1 WEBDL-1080p.en.srt";
-    for name in [old_relative, old_external, old_provider] {
+    for name in [old_relative, old_external, old_provider, old_alt] {
         assert!(
             !show_dir.join(name).exists(),
             "{name} should leave the show folder"
@@ -4191,6 +4225,7 @@ async fn an_episode_upgrade_discards_old_subtitles_and_leaves_other_episodes() {
     assert!(show_dir.join(new_sub).exists());
     assert!(show_dir.join(other_relative).exists());
     assert!(show_dir.join(other_sub).exists());
+    assert!(show_dir.join(other_alt).exists());
     let rows = db::subtitles::of_show(&state.db, show_id).await.unwrap();
     let mut paths: Vec<&str> = rows.iter().map(|row| row.relative_path.as_str()).collect();
     paths.sort();
