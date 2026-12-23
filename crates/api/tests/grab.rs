@@ -626,15 +626,19 @@ async fn concurrent_grabs_of_one_profile_add_once() {
 async fn a_failed_download_insert_takes_the_release_back() {
     let server = MockServer::start().await;
     mount_qbittorrent(&server, 200, 1).await;
-    Mock::given(method("GET"))
-        .and(path("/api/v2/torrents/info"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+    // The listing before the add is empty; the delete listing sees the
+    // torrent this grab added.
+    info_sequence(
+        &server,
+        json!([]),
+        1,
+        json!([{
             "hash": HASH,
             "name": "The.Matrix.1999.1080p.BluRay",
             "category": CATEGORY,
-        }])))
-        .mount(&server)
-        .await;
+        }]),
+    )
+    .await;
     Mock::given(method("POST"))
         .and(path("/api/v2/torrents/delete"))
         .and(body_string_contains(HASH))
@@ -662,13 +666,13 @@ async fn a_failed_download_insert_takes_the_release_back() {
     );
 }
 
-/// The same release grabbed for a second profile of the movie: the insert
-/// fails on the unique (client, hash), and the client item — now the first
-/// download's — is not taken back.
+/// The same release grabbed for a second profile of the movie: the active
+/// download still owns the client item, so the second grab is refused as a
+/// conflict and the item is not taken back.
 #[tokio::test]
 async fn a_second_profile_grab_of_the_same_release_leaves_the_client_item() {
     let server = MockServer::start().await;
-    mount_qbittorrent(&server, 200, 2).await;
+    mount_qbittorrent(&server, 200, 1).await;
     Mock::given(method("POST"))
         .and(path("/api/v2/torrents/delete"))
         .respond_with(ResponseTemplate::new(200))
@@ -711,7 +715,8 @@ async fn a_second_profile_grab_of_the_same_release_leaves_the_client_item() {
     let (status, reply) = app
         .owner(Method::POST, GRAB, Some(json!({ "id": "rel2" })))
         .await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "download_exists");
     assert_eq!(
         db::downloads::list_active(&app.state.db)
             .await
@@ -719,6 +724,10 @@ async fn a_second_profile_grab_of_the_same_release_leaves_the_client_item() {
             .len(),
         1,
         "only the first profile's download is recorded"
+    );
+    assert!(
+        app.state.search_cache.get("rel2").is_some(),
+        "the refused grab keeps the cached release"
     );
     server.verify().await;
 }
@@ -815,4 +824,279 @@ async fn a_torrent_url_grab_that_never_appears_fails_and_records_nothing() {
             .unwrap()
             .is_empty()
     );
+}
+
+// REPRO: a final (failed) row keeps the unique (client, hash); re-grabbing the same hash must work.
+#[tokio::test]
+async fn repro_regrab_of_a_failed_download_with_the_same_hash() {
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 2).await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, profile_id) = app.seed_movie().await;
+    app.add_client(&server).await;
+    app.state
+        .search_cache
+        .insert("rel1".into(), cached_release(movie_id, profile_id, true));
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let row = db::entities::downloads::Entity::find()
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut row: db::entities::downloads::ActiveModel = row.into();
+    row.state = Set("failed".into());
+    row.update(&app.state.db).await.unwrap();
+    app.state
+        .search_cache
+        .insert("rel2".into(), cached_release(movie_id, profile_id, true));
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel2" })))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "re-grab of the same hash after a failure: {reply}"
+    );
+    let rows = db::entities::downloads::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2, "the failed row is kept as history: {rows:?}");
+    assert_eq!(rows.iter().filter(|row| row.state == "failed").count(), 1);
+    assert_eq!(rows.iter().filter(|row| row.state == "queued").count(), 1);
+    server.verify().await;
+}
+
+// REPRO: re-grabbing an imported release by torrent URL must not delete the seeding torrent.
+#[tokio::test]
+async fn repro_regrab_by_torrent_url_does_not_delete_the_seeding_torrent() {
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 1).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "hash": HASH, "name": "The.Matrix.1999.1080p.BluRay", "category": CATEGORY,
+            "state": "uploading", "progress": 1.0,
+        }])))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, profile_id) = app.seed_movie().await;
+    let client_id = app.add_client(&server).await;
+    db::downloads::create(
+        &app.state.db,
+        db::downloads::NewDownload {
+            movie_id,
+            movie_profile_id: Some(profile_id),
+            indexer_id: None,
+            download_client_id: Some(client_id as i32),
+            client_download_id: HASH.into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 1,
+            state: "imported".into(),
+        },
+    )
+    .await
+    .unwrap();
+    app.state
+        .search_cache
+        .insert("rel".into(), torrent_url_release(movie_id, profile_id));
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let deletes: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.url.path().ends_with("/torrents/delete"))
+        .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+        .collect();
+    assert!(
+        deletes.is_empty(),
+        "status {status} {reply}, delete calls: {deletes:?}"
+    );
+}
+
+/// A removed row is history: grabbing the same hash again records a new
+/// active row and leaves the removed row in place.
+#[tokio::test]
+async fn regrabbing_a_removed_download_records_a_new_active_row() {
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 2).await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, profile_id) = app.seed_movie().await;
+    app.add_client(&server).await;
+    app.state
+        .search_cache
+        .insert("rel1".into(), cached_release(movie_id, profile_id, true));
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let row = db::entities::downloads::Entity::find()
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut row: db::entities::downloads::ActiveModel = row.into();
+    row.state = Set("removed".into());
+    row.update(&app.state.db).await.unwrap();
+    app.state
+        .search_cache
+        .insert("rel2".into(), cached_release(movie_id, profile_id, true));
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel2" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let rows = db::entities::downloads::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2, "the removed row stays as history: {rows:?}");
+    assert_eq!(rows.iter().filter(|row| row.state == "removed").count(), 1);
+    assert_eq!(
+        db::downloads::list_active(&app.state.db)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    server.verify().await;
+}
+
+/// A torrent that already exists in the client without a download row is not
+/// taken back when this grab's insert fails for another reason.
+#[tokio::test]
+async fn an_existing_client_torrent_without_a_row_survives_a_failed_insert() {
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 1).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "hash": HASH,
+            "name": "The.Matrix.1999.1080p.BluRay",
+            "category": CATEGORY,
+            "state": "uploading",
+            "progress": 1.0,
+        }])))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, _) = app.seed_movie().await;
+    app.add_client(&server).await;
+    // A missing profile makes the insert fail after the existing torrent was
+    // found in the client.
+    app.state
+        .search_cache
+        .insert("rel1".into(), cached_release(movie_id, 9999, true));
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+    server.verify().await;
+}
+
+/// qBittorrent refuses a duplicate magnet with `Fails.`; the torrent already
+/// listed in the category is reused and nothing is deleted.
+#[tokio::test]
+async fn a_duplicate_magnet_refused_by_the_client_reuses_the_listed_torrent() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "SID=abc; path=/")
+                .set_body_string("Ok."),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/categories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            CATEGORY: { "name": CATEGORY, "savePath": "/downloads" },
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Fails."))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "hash": HASH,
+            "name": "The.Matrix.1999.1080p.BluRay",
+            "category": CATEGORY,
+            "state": "uploading",
+            "progress": 1.0,
+        }])))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, profile_id) = app.seed_movie().await;
+    let client_id = app.add_client(&server).await;
+    db::downloads::create(
+        &app.state.db,
+        db::downloads::NewDownload {
+            movie_id,
+            movie_profile_id: Some(profile_id),
+            indexer_id: None,
+            download_client_id: Some(client_id as i32),
+            client_download_id: HASH.into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 1,
+            state: "imported".into(),
+        },
+    )
+    .await
+    .unwrap();
+    app.state
+        .search_cache
+        .insert("rel".into(), cached_release(movie_id, profile_id, true));
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        db::downloads::list_active(&app.state.db)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    server.verify().await;
 }

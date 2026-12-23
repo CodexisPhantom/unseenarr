@@ -284,39 +284,91 @@ pub(crate) async fn send_to_client(
         .clone()
         .or_else(|| release.download_url.clone())
         .ok_or_else(|| Problem::validation("id", "the release has no download link"))?;
+    let expected_hash = release
+        .info_hash
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .or_else(|| unseenarr_core::qbittorrent::magnet_hash(&url));
     let category = client.model.category.clone();
     let connected = connect(state, &client.model)?;
-    let client_download_id = match &connected {
+    if let ConnectedClient::Qbittorrent(_) = &connected
+        && let Some(hash) = expected_hash.as_deref()
+    {
+        let rows = db::downloads::list_for_client_item(&state.db, client.model.id, hash)
+            .await
+            .map_err(failed)?;
+        if let Some(conflict) = existing_item_conflict(&rows) {
+            return Err(conflict);
+        }
+    }
+    let (client_download_id, added_by_grab) = match &connected {
         ConnectedClient::Qbittorrent(qbittorrent) => {
-            match qbittorrent.add(&category, &url).await.map_err(qb_error)? {
-                Some(hash) => hash,
+            let listed = qbittorrent.torrents(&category).await;
+            let existing_hash = match &listed {
+                Ok(torrents) => torrents
+                    .iter()
+                    .find(|torrent| {
+                        matches_torrent(torrent, expected_hash.as_deref(), &release.title)
+                    })
+                    .map(|torrent| torrent.hash.clone()),
+                Err(_) => None,
+            };
+            let added_by_grab = match &listed {
+                Ok(_) if existing_hash.is_some() => AddedByGrab::No,
+                Ok(_) => AddedByGrab::Yes,
+                Err(_) => AddedByGrab::Unknown,
+            };
+            let hash = match qbittorrent.add(&category, &url).await {
+                Ok(Some(hash)) => hash,
                 // qBittorrent fetches a torrent URL itself and reports no hash,
                 // so the torrent is found again in the list of the category.
-                None => {
-                    find_added_torrent(
-                        qbittorrent,
-                        &category,
-                        &release.title,
-                        release.info_hash.as_deref(),
-                        ADDED_TORRENT_ATTEMPTS,
-                        ADDED_TORRENT_DELAY,
-                    )
-                    .await?
-                }
-            }
+                Ok(None) => match existing_hash {
+                    Some(hash) => hash,
+                    None => {
+                        find_added_torrent(
+                            qbittorrent,
+                            &category,
+                            &release.title,
+                            release.info_hash.as_deref(),
+                            ADDED_TORRENT_ATTEMPTS,
+                            ADDED_TORRENT_DELAY,
+                        )
+                        .await?
+                    }
+                },
+                // A duplicate magnet is refused by qBittorrent; the torrent
+                // already listed in the category is the one to reuse.
+                Err(error) => match existing_hash {
+                    Some(hash) => hash,
+                    None => return Err(qb_error(error)),
+                },
+            };
+            (hash, added_by_grab)
         }
-        ConnectedClient::Sabnzbd(sabnzbd) => sabnzbd
-            .add(&category, &url, Some(&release.title))
-            .await
-            .map_err(sab_error)?
-            .ok_or_else(|| {
-                Problem::new(
-                    StatusCode::BAD_GATEWAY,
-                    "client_download_id_missing",
-                    "SABnzbd accepted the NZB but returned no id",
-                )
-            })?,
+        ConnectedClient::Sabnzbd(sabnzbd) => {
+            let id = sabnzbd
+                .add(&category, &url, Some(&release.title))
+                .await
+                .map_err(sab_error)?
+                .ok_or_else(|| {
+                    Problem::new(
+                        StatusCode::BAD_GATEWAY,
+                        "client_download_id_missing",
+                        "SABnzbd accepted the NZB but returned no id",
+                    )
+                })?;
+            (id, AddedByGrab::Yes)
+        }
     };
+    // A hash learned only from the client (a torrent URL without an indexer
+    // info hash) still has to respect a row that already references it.
+    let existing =
+        db::downloads::list_for_client_item(&state.db, client.model.id, &client_download_id)
+            .await
+            .map_err(failed)?;
+    if let Some(conflict) = existing_item_conflict(&existing) {
+        return Err(conflict);
+    }
     let size = i64::try_from(release.size.unwrap_or(0)).unwrap_or(i64::MAX);
     let inserted = match &release.target {
         CachedTarget::Movie {
@@ -368,47 +420,46 @@ pub(crate) async fn send_to_client(
     let download = match inserted {
         Ok(download) => download,
         Err(error) => {
-            // The client already holds the release: take it back, so the queue
-            // has no orphan and a retry is not refused as a duplicate. But
-            // when the insert failed because another download already
-            // references this client item (the same release grabbed for a
-            // second profile of the movie), the item belongs to that
-            // download: leave it in the client.
-            let referenced_elsewhere = db::downloads::list_active(&state.db)
-                .await
-                .map(|rows| {
-                    rows.iter().any(|row| {
-                        row.download.client_download_id == client_download_id
-                            && row.download.download_client_id == Some(client.model.id)
-                    })
-                })
-                .unwrap_or(false);
-            if referenced_elsewhere {
+            let rows = db::downloads::list_for_client_item(
+                &state.db,
+                client.model.id,
+                &client_download_id,
+            )
+            .await
+            .unwrap_or_default();
+            if let Some(conflict) = existing_item_conflict(&rows) {
                 tracing::warn!(
                     client_download_id = %client_download_id,
                     "the client item is referenced by another download; leaving it in the client"
                 );
-                return Err(failed(error));
+                return Err(conflict);
             }
-            let taken_back = match &connected {
-                ConnectedClient::Qbittorrent(qbittorrent) => qbittorrent
-                    .delete(
-                        &category,
-                        std::slice::from_ref(&client_download_id),
-                        true,
-                        |_| true,
-                    )
-                    .await
-                    .map(|_| ())
-                    .map_err(|error| error.to_string()),
-                ConnectedClient::Sabnzbd(sabnzbd) => sabnzbd
-                    .delete(&category, std::slice::from_ref(&client_download_id), true)
-                    .await
-                    .map(|_| ())
-                    .map_err(|error| error.to_string()),
-            };
-            if let Err(error) = taken_back {
-                tracing::error!(%error, "could not take the release back from the download client");
+            if added_by_grab == AddedByGrab::Yes {
+                let taken_back = match &connected {
+                    ConnectedClient::Qbittorrent(qbittorrent) => qbittorrent
+                        .delete(
+                            &category,
+                            std::slice::from_ref(&client_download_id),
+                            true,
+                            |_| true,
+                        )
+                        .await
+                        .map(|_| ())
+                        .map_err(|error| error.to_string()),
+                    ConnectedClient::Sabnzbd(sabnzbd) => sabnzbd
+                        .delete(&category, std::slice::from_ref(&client_download_id), true)
+                        .await
+                        .map(|_| ())
+                        .map_err(|error| error.to_string()),
+                };
+                if let Err(error) = taken_back {
+                    tracing::error!(%error, "could not take the release back from the download client");
+                }
+            } else {
+                tracing::warn!(
+                    client_download_id = %client_download_id,
+                    "leaving a client item this grab did not add"
+                );
             }
             return Err(failed(error));
         }
@@ -522,6 +573,43 @@ async fn find_added_torrent(
         "client_torrent_missing",
         "The client accepted the release but did not list it",
     ))
+}
+
+/// Whether this grab added the client item, as far as the category listing
+/// before the add could tell. The insert error path deletes only an item the
+/// grab added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddedByGrab {
+    Yes,
+    No,
+    Unknown,
+}
+
+/// Whether a listed torrent is the release being grabbed.
+fn matches_torrent(
+    torrent: &unseenarr_core::qbittorrent::Torrent,
+    hash: Option<&str>,
+    title: &str,
+) -> bool {
+    match hash {
+        Some(hash) => torrent.hash.eq_ignore_ascii_case(hash),
+        None => torrent.name == title,
+    }
+}
+
+/// An active row already owns the client item, so the grab is a conflict.
+/// Final rows are history that a new grab may follow.
+fn existing_item_conflict(rows: &[db::entities::downloads::Model]) -> Option<Problem> {
+    if rows
+        .iter()
+        .any(|row| !db::downloads::is_final_state(&row.state))
+    {
+        return Some(Problem::conflict(
+            "download_exists",
+            "The download client already has an active download for this release",
+        ));
+    }
+    None
 }
 
 /// The tag rule (docs/04-database.md): a client without tags serves every

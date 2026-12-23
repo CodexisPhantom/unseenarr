@@ -516,7 +516,7 @@ fn check_category(category: &str) -> Result<(), QbError> {
 
 /// The info hash of a magnet link, lower case hex. The `btih` topic is 40 hex
 /// digits or 32 base32 characters.
-fn magnet_hash(link: &str) -> Option<String> {
+pub fn magnet_hash(link: &str) -> Option<String> {
     let link = Url::parse(link)
         .ok()
         .filter(|url| url.scheme() == "magnet")?;
