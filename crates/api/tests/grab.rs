@@ -581,6 +581,140 @@ async fn a_grab_once_the_cutoff_is_met_is_refused() {
     server.verify().await;
 }
 
+/// A recheck that refuses a grab stops before the download client, so it
+/// neither adds a torrent nor deletes one that another download still needs.
+#[tokio::test]
+async fn a_refused_recheck_leaves_a_shared_client_item_and_sends_nothing() {
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 0).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "hash": HASH,
+            "name": "The.Matrix.1999.1080p.BluRay",
+            "category": CATEGORY,
+            "state": "uploading",
+            "progress": 1.0,
+        }])))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    let client_id = app.add_client(&server).await;
+    let profile = quality_profiles::Entity::find()
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut profile: quality_profiles::ActiveModel = profile.into();
+    profile.upgrade_allowed = Set(true);
+    profile.cutoff_quality_id = Set(7);
+    profile.items = Set(json!([
+        { "type": "quality", "qualityId": 3, "allowed": true },
+        { "type": "quality", "qualityId": 7, "allowed": true }
+    ]));
+    profile.update(&app.state.db).await.unwrap();
+    let file_ids = db::movies::adopt_files(
+        &app.state.db,
+        movie_id,
+        &[db::movies::NewFile {
+            relative_path: "The.Matrix.1999.1080p.BluRay.mkv".into(),
+            size: 5_000_000_000,
+            quality_id: 7,
+            languages: Vec::new(),
+        }],
+    )
+    .await
+    .unwrap();
+    db::movies::set_managed_file(&app.state.db, movie_profile_id, Some(file_ids[0]))
+        .await
+        .unwrap();
+    db::downloads::create(
+        &app.state.db,
+        db::downloads::NewDownload {
+            movie_id,
+            movie_profile_id: Some(movie_profile_id),
+            indexer_id: None,
+            download_client_id: Some(client_id as i32),
+            client_download_id: HASH.into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 1,
+            state: "imported".into(),
+        },
+    )
+    .await
+    .unwrap();
+    app.state.search_cache.insert(
+        "rel1".into(),
+        cached_release(movie_id, movie_profile_id, true),
+    );
+
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert!(
+        reply["detail"].as_str().unwrap().contains("cutoff"),
+        "{reply}"
+    );
+    let rows = db::entities::downloads::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "the shared imported row stays");
+    assert_eq!(rows[0].state, "imported");
+    assert!(app.state.search_cache.get("rel1").is_some());
+    server.verify().await;
+}
+
+/// A PROPER of the same quality and format score replaces a file at the
+/// cutoff, so its grab passes the recheck.
+#[tokio::test]
+async fn a_proper_grab_upgrades_a_movie_file_at_cutoff() {
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 1).await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    app.add_client(&server).await;
+    let file_ids = db::movies::adopt_files(
+        &app.state.db,
+        movie_id,
+        &[db::movies::NewFile {
+            relative_path: "The.Matrix.1999.1080p.BluRay.mkv".into(),
+            size: 5_000_000_000,
+            quality_id: 7,
+            languages: Vec::new(),
+        }],
+    )
+    .await
+    .unwrap();
+    db::movies::set_managed_file(&app.state.db, movie_profile_id, Some(file_ids[0]))
+        .await
+        .unwrap();
+    let mut release = cached_release(movie_id, movie_profile_id, true);
+    release.title = "The.Matrix.1999.PROPER.1080p.BluRay".into();
+    release.magnet_url = Some(format!(
+        "magnet:?xt=urn:btih:{HASH}&dn=The.Matrix.1999.PROPER.1080p.BluRay"
+    ));
+    app.state.search_cache.insert("rel1".into(), release);
+
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    server.verify().await;
+}
+
 /// Two grabs of one movie profile run at the same time: the second waits for
 /// the first, sees its download, and is refused, so the client is asked once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
