@@ -175,8 +175,12 @@ authentication) return `501` with `{ "message": "Not implemented", "method": ...
 and log one `warn` entry with method and path. Errors use Radarr-style JSON
 bodies (`application/json`): `401` returns `{ "error": "Unauthorized" }`,
 `403` returns `{ "message": "Forbidden", "description": ..., "requiredPermission": ... }`,
-`404` returns `{ "message": "NotFound" }`, and `400` validation errors return
+`404` returns `{ "message": "NotFound" }`, `409` returns
+`{ "message": ... }`, and `400` validation errors return
 an array of `{ propertyName, errorMessage, attemptedValue, severity, errorCode }`.
+The Radarr and Sonarr deletes answer `409` while the movie or show has active
+downloads, with the release titles listed in the message
+(docs/05-api.md, "Deleting movies and shows").
 That includes request bodies that fail to parse (malformed JSON, a wrong field
 type, an unknown enum value such as a bad `minimumAvailability`): they return a
 one-element array whose `propertyName` is the failing field path where the
