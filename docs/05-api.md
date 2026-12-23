@@ -33,7 +33,7 @@ This document explains the conventions. The compat APIs are in
 | Events | `/events` (SSE) | M4 |
 | Tasks | `/tasks`, `/tasks/{name}/run` | M5 |
 | Blocklist, history | `/blocklist`, `/history` | M5 |
-| Import sources | `/import-sources`, `/import-sources/test`, `/import-sources/order`, `/import-sources/{id}/preview`, `/import-sources/{id}/run` | M6 |
+| Import sources | `/import-sources`, `/import-sources/test`, `/import-sources/order`, `/import-sources/{id}`, `/import-sources/{id}/preview`, `/import-sources/{id}/run` | M6 |
 | Import exclusions | `/import-exclusions` | #355 |
 | Settings | `/settings/auth`, `/settings/import`, `/settings/naming`, `/settings/naming/preview`, `/settings/proxy`, `/settings/proxy/test`, `/settings/recycle-bin`, `/settings/scoring`, `/settings/tmdb`, `/settings/tvdb`, `/settings/subtitles`, `/settings/backup`, `/settings/logs`, `/settings/retention` | M2 onward |
 | Notification targets and delivery settings | `/settings/notifications`, `/settings/notifications/{id}`, `/settings/notifications/{id}/test`, `/settings/notifications/delivery` | M11 |
@@ -229,7 +229,8 @@ saved sources in `position` order. Each item carries `id`, `kind` (`radarr`,
 `prowlarr` or `sonarr`), `name`, `url`, `targetQualityProfileId`,
 `remotePath`, `localPath`, `position`, `resources`,
 `importQualityDefinitions`, `lastImportAt` and `createdAt`. `apiKey` is
-encrypted, write-only and never returned.
+encrypted, write-only and never returned. `hasApiKey` is false when the stored
+key cannot be decrypted, and `apiKeyMustBeReentered` is true then.
 
 `POST /api/v1/import-sources` accepts `kind`, `name`, `url`, `apiKey` and the
 optional per-source fields. `resources` is the list of resource groups to
@@ -241,6 +242,11 @@ import; an empty list or absent field imports every group of that kind.
 `POST /api/v1/import-sources/test` takes `kind` (`radarr`, the default, or
 `sonarr`; `prowlarr` is rejected with 422), `url` and `apiKey`, stores nothing
 and answers the source's `appName`, `instanceName` and `version`.
+`PATCH /api/v1/import-sources/{id}` changes an import source. A field that is
+absent keeps its stored value, and `null` clears `targetQualityProfileId`,
+`remotePath` and `localPath`. `apiKey` absent keeps the stored key; a new key
+is encrypted and never returned. The source keeps its id, kind, position and
+`import_map` rows. A duplicate URL answers 409 `import_source_url_taken`.
 `PATCH /api/v1/import-sources/order` takes `ids` with every source id once and
 stores the order. The first source provides the primary profile, root folder,
 folder name and monitored state when titles merge.
@@ -248,7 +254,9 @@ folder name and monitored state when titles merge.
 writes no library row, no `import_map` row, no `lastImportAt` and no audit row,
 and makes no TMDB call. `POST /api/v1/import-sources/{id}/run` applies the
 import and answers the same report; a second run of the same source while one
-is in flight answers `409 import_running`. Both answer `502
+is in flight answers `409 import_running`. Both answer `409
+import_source_api_key_unreadable` when the stored API key cannot be decrypted;
+the user enters the key again with `PATCH`. Both answer `502
 import_source_failed` when the source fails, and a failed run keeps the writes
 already made. `DELETE /api/v1/import-sources/{id}` removes the source and its
 `import_map` rows; imported library rows stay.

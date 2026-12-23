@@ -617,7 +617,9 @@ A backup holds encrypted integration secrets. The secret is the file
 `secret` in the data directory, or the `UNSEENARR_SECRET` environment
 variable. Restore the backup on an instance with the same secret file, or
 the integration secrets must be entered again. The app still starts, and
-the UI shows which secrets cannot be read.
+the UI shows which secrets cannot be read. On Import, a source with an unreadable
+key shows `API key must be re-entered`; press Edit and enter the key again. The
+source keeps its order and its import map.
 
 Schema versions travel inside the database file. A backup from a newer
 schema than the running build supports is refused. Downgrades are not
