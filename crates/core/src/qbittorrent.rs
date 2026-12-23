@@ -39,6 +39,9 @@ pub enum QbError {
     Banned,
     /// qBittorrent answered the add call with `Fails.`.
     Rejected,
+    /// qBittorrent refused the release itself. Another release can still use
+    /// this client.
+    Release(String),
     /// No answer, or an answer that is not from the WebUI API.
     Unavailable(String),
 }
@@ -51,6 +54,7 @@ impl fmt::Display for QbError {
             Self::ApiKey => f.write_str("qBittorrent refused the API key"),
             Self::Banned => f.write_str("qBittorrent banned this address after failed logins"),
             Self::Rejected => f.write_str("qBittorrent refused the torrent"),
+            Self::Release(reason) => write!(f, "qBittorrent refused the release: {reason}"),
             Self::Unavailable(reason) => write!(f, "qBittorrent is not available: {reason}"),
         }
     }
@@ -183,6 +187,10 @@ impl fmt::Debug for QbClient {
 /// first words of a text answer, which tells a qBittorrent message from a
 /// proxy page.
 async fn unexpected(step: &str, response: reqwest::Response) -> QbError {
+    unexpected_answer(step, response, false).await
+}
+
+async fn unexpected_answer(step: &str, response: reqwest::Response, release: bool) -> QbError {
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
     let body: String = body
@@ -192,11 +200,16 @@ async fn unexpected(step: &str, response: reqwest::Response) -> QbError {
         .chars()
         .take(80)
         .collect();
-    QbError::Unavailable(if body.is_empty() {
+    let reason = if body.is_empty() {
         format!("{step} answered HTTP {status}")
     } else {
         format!("{step} answered HTTP {status}: {body}")
-    })
+    };
+    if release {
+        QbError::Release(reason)
+    } else {
+        QbError::Unavailable(reason)
+    }
 }
 
 fn unavailable(error: reqwest::Error) -> QbError {
@@ -322,6 +335,19 @@ impl QbClient {
         path: &str,
         build: impl Fn(RequestBuilder) -> RequestBuilder,
     ) -> Result<Response, QbError> {
+        self.call_with(step, method, path, build, false).await
+    }
+
+    /// `call`, with `release_refusals` set for calls that add one release:
+    /// a 4xx answer to those is about the release, not the client.
+    async fn call_with(
+        &self,
+        step: &str,
+        method: Method,
+        path: &str,
+        build: impl Fn(RequestBuilder) -> RequestBuilder,
+        release_refusals: bool,
+    ) -> Result<Response, QbError> {
         let url = format!("{}{path}", self.base_url);
         let mut stale: Option<String> = None;
         loop {
@@ -353,7 +379,10 @@ impl QbClient {
                 (StatusCode::FORBIDDEN, QbAuth::Password { .. }) => {
                     return Err(QbError::Credentials);
                 }
-                _ => return Err(unexpected(step, response).await),
+                _ => {
+                    let release = release_refusals && response.status().is_client_error();
+                    return Err(unexpected_answer(step, response, release).await);
+                }
             }
         }
     }
@@ -410,19 +439,25 @@ impl QbClient {
             // qBittorrent fetches a torrent URL itself, so an http(s) URL
             // passes the forwarded URL check (docs/11) before it is sent on.
             Ok("http" | "https") => {
-                check_forwarded_url(url).await?;
+                check_forwarded_url(url)
+                    .await
+                    .map_err(|error| QbError::Release(error.to_string()))?;
             }
             _ => {
-                return Err(QbError::Unavailable(
+                return Err(QbError::Release(
                     "only a magnet link or an http(s) torrent URL can be added".to_owned(),
                 ));
             }
         }
         self.ensure_category(category).await?;
         let response = self
-            .call("the add call", Method::POST, "/api/v2/torrents/add", |r| {
-                r.form(&[("urls", url), ("category", category)])
-            })
+            .call_with(
+                "the add call",
+                Method::POST,
+                "/api/v2/torrents/add",
+                |r| r.form(&[("urls", url), ("category", category)]),
+                true,
+            )
             .await?;
         // qBittorrent answers 200 with `Ok.` or `Fails.`.
         if response.text().await.map_err(unavailable)?.trim() == "Fails." {
@@ -1068,7 +1103,7 @@ Found",
     }
 
     #[tokio::test]
-    async fn a_refused_or_unsupported_add_is_an_error() {
+    async fn a_refused_or_unsupported_add_is_a_release_error() {
         let server = MockServer::start().await;
         let client = logged_in(&server).await;
         categories_answer(&server, CATEGORIES).await;
@@ -1084,8 +1119,14 @@ Found",
             Err(QbError::Rejected)
         ));
         // A file path is never passed on to the client.
-        assert!(client.add("unseenarr", "file:///etc/passwd").await.is_err());
-        assert!(client.add("unseenarr", "not a url").await.is_err());
+        assert!(matches!(
+            client.add("unseenarr", "file:///etc/passwd").await,
+            Err(QbError::Release(_))
+        ));
+        assert!(matches!(
+            client.add("unseenarr", "not a url").await,
+            Err(QbError::Release(_))
+        ));
         // qBittorrent fetches a torrent URL itself, so a URL in a blocked
         // address class never reaches it (docs/11).
         for url in [
@@ -1098,11 +1139,37 @@ Found",
         ] {
             assert_eq!(
                 client.add("unseenarr", url).await,
-                Err(QbError::Url(UrlError::Address)),
+                Err(QbError::Release(UrlError::Address.to_string())),
                 "{url}"
             );
         }
         assert_eq!(requests_to(&server, "/api/v2/torrents/add").await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_add_4xx_is_a_release_error_and_a_5xx_is_unavailable() {
+        for (status, release) in [(415, true), (500, false)] {
+            let server = MockServer::start().await;
+            let client = logged_in(&server).await;
+            categories_answer(&server, CATEGORIES).await;
+            Mock::given(method("POST"))
+                .and(path("/api/v2/torrents/add"))
+                .respond_with(ResponseTemplate::new(status).set_body_string("no"))
+                .mount(&server)
+                .await;
+            let error = client
+                .add("unseenarr", "https://example.org/1.torrent")
+                .await
+                .unwrap_err();
+            if release {
+                assert!(matches!(error, QbError::Release(_)), "{status}: {error}");
+            } else {
+                assert!(
+                    matches!(error, QbError::Unavailable(_)),
+                    "{status}: {error}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

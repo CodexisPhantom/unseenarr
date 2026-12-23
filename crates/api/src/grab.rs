@@ -28,6 +28,41 @@ use crate::access::{ReleaseGrab, Require, ensure_root_folder_access};
 use crate::download_clients::{ConnectedClient, connect, qb_error, sab_error};
 use crate::error::Problem;
 
+/// The URL the download client is sent: the magnet link when there is one,
+/// else the torrent or NZB URL.
+pub(crate) fn download_link(release: &CachedRelease) -> Option<&str> {
+    release
+        .magnet_url
+        .as_deref()
+        .or(release.download_url.as_deref())
+}
+
+/// The message when the release's movie profile or show episodes already have
+/// an active download; the grab is refused before the client is asked.
+pub(crate) async fn active_download(
+    state: &AppState,
+    release: &CachedRelease,
+) -> Result<Option<&'static str>, Problem> {
+    let already_active = match &release.target {
+        CachedTarget::Movie {
+            movie_profile_id, ..
+        } => db::downloads::has_active_for_profile(&state.db, *movie_profile_id).await,
+        CachedTarget::Tv {
+            show_profile_id: Some(link),
+            episode_ids,
+            ..
+        } => db::downloads::has_active_for_show_profile(&state.db, *link, episode_ids).await,
+        CachedTarget::Tv { episode_ids, .. } => {
+            db::downloads::has_active_for_episodes(&state.db, episode_ids).await
+        }
+    }
+    .map_err(failed)?;
+    Ok(already_active.then_some(match &release.target {
+        CachedTarget::Movie { .. } => "The movie profile already has an active download",
+        CachedTarget::Tv { .. } => "An episode in this release already has an active download",
+    }))
+}
+
 /// SABnzbd's client kind; every other kind speaks qBittorrent.
 const SABNZBD: &str = "sabnzbd";
 /// qBittorrent's client kind, whose info hashes are stored lower case.
@@ -228,25 +263,7 @@ pub(crate) async fn send_to_client(
         },
     };
     let _guard = state.grabs.acquire(&lock_key).await;
-    let already_active = match &release.target {
-        CachedTarget::Movie {
-            movie_profile_id, ..
-        } => db::downloads::has_active_for_profile(&state.db, *movie_profile_id).await,
-        CachedTarget::Tv {
-            show_profile_id: Some(link),
-            episode_ids,
-            ..
-        } => db::downloads::has_active_for_show_profile(&state.db, *link, episode_ids).await,
-        CachedTarget::Tv { episode_ids, .. } => {
-            db::downloads::has_active_for_episodes(&state.db, episode_ids).await
-        }
-    }
-    .map_err(failed)?;
-    if already_active {
-        let message = match &release.target {
-            CachedTarget::Movie { .. } => "The movie profile already has an active download",
-            CachedTarget::Tv { .. } => "An episode in this release already has an active download",
-        };
+    if let Some(message) = active_download(state, release).await? {
         return Err(Problem::conflict("download_exists", message));
     }
     // The cached `accepted` flag is a snapshot from search time and can be
@@ -355,11 +372,9 @@ pub(crate) async fn send_to_client(
         };
         Problem::conflict("no_download_client", message)
     })?;
-    let url = release
-        .magnet_url
-        .clone()
-        .or_else(|| release.download_url.clone())
-        .ok_or_else(|| Problem::validation("id", "the release has no download link"))?;
+    let url = download_link(release)
+        .ok_or_else(|| Problem::validation("id", "the release has no download link"))?
+        .to_owned();
     let expected_hash = release
         .info_hash
         .as_deref()
@@ -383,7 +398,15 @@ pub(crate) async fn send_to_client(
     }
     let (client_download_id, added_by_grab) = match &connected {
         ConnectedClient::Qbittorrent(qbittorrent) => {
-            let listed = qbittorrent.torrents(&category).await;
+            let listed = match qbittorrent.torrents(&category).await {
+                Ok(torrents) => Ok(torrents),
+                // A refused login or key is about the client, not this
+                // listing: stop here instead of logging in again for the add.
+                Err(error @ (QbError::Credentials | QbError::ApiKey | QbError::Banned)) => {
+                    return Err(qb_error(error));
+                }
+                Err(error) => Err(error),
+            };
             // Only a known info hash can identify a torrent before the add.
             // A name-only match could be another torrent with the same name.
             let existing_hash = match &listed {
@@ -756,7 +779,7 @@ async fn find_added_torrent(
     }
     Err(Problem::new(
         StatusCode::BAD_GATEWAY,
-        "client_torrent_missing",
+        "release_torrent_missing",
         "The client accepted the release but did not list it",
     ))
 }
@@ -866,7 +889,7 @@ fn serves(client: &db::download_clients::Client, target_tags: &[i32]) -> bool {
 /// number wins; equal priorities fall back to name order, which is the
 /// order `list` returns and the choice before priority existed. No match
 /// is `None`, and the caller refuses the grab.
-fn choose_client<'a>(
+pub(crate) fn choose_client<'a>(
     clients: &'a [db::download_clients::Client],
     usenet: bool,
     target_tags: &[i32],
@@ -1111,7 +1134,7 @@ mod tests {
             Duration::ZERO,
         )
         .await;
-        assert_eq!(missing.unwrap_err().code, "client_torrent_missing");
+        assert_eq!(missing.unwrap_err().code, "release_torrent_missing");
         server.verify().await;
     }
 
@@ -1132,7 +1155,7 @@ mod tests {
             .await;
         let missing =
             find_added_torrent(&client(&server), CATEGORY, TITLE, None, 2, Duration::ZERO).await;
-        assert_eq!(missing.unwrap_err().code, "client_torrent_missing");
+        assert_eq!(missing.unwrap_err().code, "release_torrent_missing");
         server.verify().await;
     }
 

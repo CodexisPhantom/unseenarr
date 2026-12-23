@@ -944,7 +944,7 @@ async fn a_torrent_url_grab_that_never_appears_fails_and_records_nothing() {
         .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
         .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
-    assert_eq!(reply["code"], "client_torrent_missing");
+    assert_eq!(reply["code"], "release_torrent_missing");
     assert!(app.state.search_cache.get("rel1").is_some());
     assert!(
         db::downloads::list_active(&app.state.db)
@@ -1480,6 +1480,7 @@ async fn a_duplicate_refusal_without_a_known_hash_does_not_reuse_a_name_match() 
         .owner(Method::POST, GRAB, Some(json!({ "id": "rel" })))
         .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(reply["code"], "release_rejected", "{reply}");
     assert!(
         db::downloads::list_active(&app.state.db)
             .await

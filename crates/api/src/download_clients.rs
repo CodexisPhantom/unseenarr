@@ -485,7 +485,11 @@ pub(crate) fn qb_error(error: QbError) -> Problem {
             "client_banned",
             "The download client banned this address after failed logins",
         ),
-        QbError::Url(_) | QbError::Unavailable(_) | QbError::Rejected => {
+        QbError::Rejected | QbError::Release(_) => (
+            "release_rejected",
+            "The download client refused the release",
+        ),
+        QbError::Url(_) | QbError::Unavailable(_) => {
             ("client_unavailable", "The download client is not available")
         }
     };
@@ -500,6 +504,10 @@ pub(crate) fn sab_error(error: SabError) -> Problem {
         SabError::ApiKey => (
             "client_api_key_rejected",
             "The download client refused the API key",
+        ),
+        SabError::Release(_) => (
+            "release_rejected",
+            "The download client refused the release",
         ),
         SabError::Url(_) | SabError::Unavailable(_) => {
             ("client_unavailable", "The download client is not available")
