@@ -1130,12 +1130,11 @@ async fn a_duplicate_magnet_refused_by_the_client_reuses_the_listed_torrent() {
         .owner(Method::POST, GRAB, Some(json!({ "id": "rel" })))
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
-    assert_eq!(
-        db::downloads::list_active(&app.state.db)
-            .await
-            .unwrap()
-            .len(),
-        1
+    let active = db::downloads::list_active(&app.state.db).await.unwrap();
+    assert_eq!(active.len(), 1);
+    assert!(
+        !active[0].download.client_item_added,
+        "the duplicate grab reused a listed torrent"
     );
     server.verify().await;
 }
@@ -1419,6 +1418,10 @@ async fn a_name_only_listing_does_not_short_circuit_finding_the_added_torrent() 
     let rows = db::downloads::list_active(&app.state.db).await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].download.client_download_id, HASH);
+    assert!(
+        rows[0].download.client_item_added,
+        "the grab added the torrent after the listing proved it absent"
+    );
     server.verify().await;
 }
 

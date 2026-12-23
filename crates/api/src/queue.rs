@@ -367,11 +367,8 @@ async fn active_queue_items_with(
         .map(|row| {
             let dl = row.download;
             let live = dl.download_client_id.and_then(|client_id| {
-                let key = if row.client.as_ref().is_some_and(|c| c.kind == "qbittorrent") {
-                    dl.client_download_id.to_ascii_lowercase()
-                } else {
-                    dl.client_download_id.clone()
-                };
+                let client = row.client.as_ref()?;
+                let key = db::downloads::client_item_key(&client.kind, &dl.client_download_id);
                 live_by_client.get(&client_id)?.get(&key)
             });
 
@@ -493,7 +490,8 @@ pub async fn remove_queue_item(
     let library_id =
         ensure_root_folder_access(&state, &caller, Permission::QueueManage, root_folder_id).await?;
 
-    let previous = remove_download(&state, id, query.remove_from_client, query.blocklist).await?;
+    let (previous, removed_from_client) =
+        remove_download(&state, id, query.remove_from_client, query.blocklist).await?;
 
     // A blocklisting from the queue belongs in the history trail too.
     if query.blocklist
@@ -538,7 +536,9 @@ pub async fn remove_queue_item(
         .target("download", id)
         .data(json!({
             "releaseTitle": previous.release_title,
-            "removeFromClient": query.remove_from_client,
+            "removeFromClient": removed_from_client,
+            "removeFromClientRequested": query.remove_from_client,
+            "clientItemKept": query.remove_from_client && !removed_from_client,
             "blocklist": query.blocklist,
         }));
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
@@ -556,7 +556,7 @@ async fn remove_download(
     id: i32,
     remove_from_client: bool,
     add_to_blocklist: bool,
-) -> Result<db::entities::downloads::Model, Problem> {
+) -> Result<(db::entities::downloads::Model, bool), Problem> {
     let _claim = crate::importer::ImportClaim::try_new(state, id).ok_or_else(|| {
         Problem::conflict(
             "import_in_progress",
@@ -570,6 +570,7 @@ async fn remove_download(
     if db::downloads::is_final_state(&existing.state) {
         return Err(Problem::not_found());
     }
+    let mut removed_from_client = false;
     if remove_from_client
         && let Some(client_id) = existing.download_client_id
         && let Some(stored_client) = db::download_clients::find(&state.db, client_id)
@@ -585,12 +586,12 @@ async fn remove_download(
             db::downloads::list_for_client_item(&state.db, client_id, &existing.client_download_id)
                 .await
                 .map_err(failed)?;
-        if rows.iter().any(|row| row.state == "imported") {
+        if db::downloads::client_item_shared(&rows, existing.id) {
             tracing::warn!(
                 download_id = id,
                 client_id,
                 client_download_id = %existing.client_download_id,
-                "the client item is referenced by an imported download; leaving it in the client"
+                "the client item is shared with an imported download; leaving it in the client"
             );
         } else {
             let ids = [existing.client_download_id.clone()];
@@ -606,12 +607,15 @@ async fn remove_download(
                         .map_err(sab_error)?;
                 }
             }
+            removed_from_client = true;
         }
     }
-    db::downloads::mark_removed(&state.db, id, add_to_blocklist, "Removed from queue")
-        .await
-        .map_err(failed)?
-        .ok_or_else(Problem::not_found)
+    let previous =
+        db::downloads::mark_removed(&state.db, id, add_to_blocklist, "Removed from queue")
+            .await
+            .map_err(failed)?
+            .ok_or_else(Problem::not_found)?;
+    Ok((previous, removed_from_client))
 }
 
 /// What a manual import retry did.

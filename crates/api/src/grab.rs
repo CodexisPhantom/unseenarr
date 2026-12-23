@@ -29,6 +29,8 @@ use crate::error::Problem;
 
 /// SABnzbd's client kind; every other kind speaks qBittorrent.
 const SABNZBD: &str = "sabnzbd";
+/// qBittorrent's client kind, whose info hashes are stored lower case.
+const QBITTORRENT: &str = "qbittorrent";
 /// The protocol of Usenet releases.
 const USENET: &str = "usenet";
 /// Listings to try while qBittorrent fetches a torrent URL itself.
@@ -69,6 +71,17 @@ impl ProfileLocks {
             Arc::clone(locks.entry(key.to_owned()).or_default())
         };
         lock.lock_owned().await
+    }
+
+    /// Takes the turn of `key` only when it is free. A poll sweep uses this
+    /// to skip work it retries on a later poll instead of waiting for a grab
+    /// that holds the client lock across its client calls.
+    pub(crate) fn try_acquire(&self, key: &str) -> Option<OwnedMutexGuard<()>> {
+        let lock = {
+            let mut locks = self.locks.lock().expect("profile locks");
+            Arc::clone(locks.entry(key.to_owned()).or_default())
+        };
+        lock.try_lock_owned().ok()
     }
 }
 
@@ -320,7 +333,7 @@ pub(crate) async fn send_to_client(
     let expected_hash = release
         .info_hash
         .as_deref()
-        .map(str::to_ascii_lowercase)
+        .map(|hash| db::downloads::client_item_key(QBITTORRENT, hash))
         .or_else(|| unseenarr_core::qbittorrent::magnet_hash(&url));
     let category = client.model.category.clone();
     let connected = connect(state, &client.model)?;
@@ -377,7 +390,7 @@ pub(crate) async fn send_to_client(
                     (_, _, error) => return Err(qb_error(error)),
                 },
             };
-            let hash = hash.to_ascii_lowercase();
+            let hash = db::downloads::client_item_key(QBITTORRENT, &hash);
             // Decided on the resolved hash: the lookup above can find a torrent
             // by name that the listing did not match by hash.
             let added_by_grab = match &listed {
@@ -418,12 +431,13 @@ pub(crate) async fn send_to_client(
         return Err(conflict);
     }
     let size = i64::try_from(release.size.unwrap_or(0)).unwrap_or(i64::MAX);
+    let client_item_added = added_by_grab == AddedByGrab::Yes;
     let inserted = match &release.target {
         CachedTarget::Movie {
             movie_id,
             movie_profile_id,
         } => {
-            db::downloads::create(
+            db::downloads::create_with_client_item_added(
                 &state.db,
                 db::downloads::NewDownload {
                     movie_id: *movie_id,
@@ -437,6 +451,7 @@ pub(crate) async fn send_to_client(
                     size,
                     state: "queued".into(),
                 },
+                client_item_added,
             )
             .await
         }
@@ -446,7 +461,7 @@ pub(crate) async fn send_to_client(
             episode_ids,
             ..
         } => {
-            db::downloads::create_for_show(
+            db::downloads::create_for_show_with_client_item_added(
                 &state.db,
                 db::downloads::NewShowDownload {
                     show_id: *show_id,
@@ -461,6 +476,7 @@ pub(crate) async fn send_to_client(
                     size,
                     state: "queued".into(),
                 },
+                client_item_added,
             )
             .await
         }
@@ -566,7 +582,7 @@ async fn find_added_torrent(
     attempts: usize,
     delay: Duration,
 ) -> Result<String, Problem> {
-    let wanted = info_hash.map(str::to_ascii_lowercase);
+    let wanted = info_hash.map(|hash| db::downloads::client_item_key(QBITTORRENT, hash));
     for attempt in 0..attempts {
         let torrents = qbittorrent.torrents(category).await.map_err(qb_error)?;
         let found = wanted

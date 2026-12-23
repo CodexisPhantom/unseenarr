@@ -147,13 +147,17 @@ missing movie.
 | `indexer_tags` | `indexer_id` FK cascade, `tag_id` FK cascade | PK(`indexer_id`, `tag_id`); index(`tag_id`) |
 | `download_clients` | `id` int PK, `name`, `kind` text (`qbittorrent`, `sabnzbd`), `url`, `username` null, `password` null (secret), `api_key` null (secret; required for sabnzbd), `category` text, `remote_path` text null, `local_path` text null, `remove_completed` bool default false, `priority` int default 25, `enabled` bool, `unreachable_polls` int default 0, `created_at` | unique(`name`) |
 | `download_client_tags` | `download_client_id` FK cascade, `tag_id` FK cascade | PK(`download_client_id`, `tag_id`); index(`tag_id`) |
-| `downloads` | `id` int PK, `movie_id` int FK cascade, `show_id` int null FK cascade, `movie_profile_id` int null FK set null, `show_profile_id` int null FK set null, `indexer_id` int null FK set null, `download_client_id` int null FK set null, `client_download_id` text (qBittorrent hash lower case, SABnzbd id exact), `release_title`, `quality_id` int, `custom_format_score` int default 0, `size` int, `state` text, `error` null, `attempts` int default 0, `grabbed_at`, `completed_at` null, `imported_at` null, `content_path` text null, `tracked_progress` real default 0, `last_progress_at` int null, `missing_polls` int default 0 | partial unique(`download_client_id`, `client_download_id`) where `state` not in (`imported`, `failed`, `removed`); index(`state`); index(`movie_id`); index(`show_id`) |
+| `downloads` | `id` int PK, `movie_id` int FK cascade, `show_id` int null FK cascade, `movie_profile_id` int null FK set null, `show_profile_id` int null FK set null, `indexer_id` int null FK set null, `download_client_id` int null FK set null, `client_download_id` text (qBittorrent hash lower case, SABnzbd id exact), `release_title`, `quality_id` int, `custom_format_score` int default 0, `size` int, `state` text, `error` null, `attempts` int default 0, `grabbed_at`, `completed_at` null, `imported_at` null, `client_item_added` bool default false, `content_path` text null, `tracked_progress` real default 0, `last_progress_at` int null, `missing_polls` int default 0 | partial unique(`download_client_id`, `client_download_id`) where `state` not in (`imported`, `failed`, `removed`); index(`state`); index(`movie_id`); index(`show_id`) |
 | `blocklist` | `id` int PK, `movie_id` int null FK cascade, `show_id` int null FK cascade, `release_title`, `release_title_normalized`, `indexer_id` int null FK set null, `reason`, `created_at` | check: exactly one of `movie_id` and `show_id` is set; partial unique(`movie_id`, `release_title_normalized`) where `movie_id` is not null; partial unique(`show_id`, `release_title_normalized`) where `show_id` is not null; index(`movie_id`); index(`show_id`) |
 
 `release_title_normalized` is the blocklist key: the title lower-cased with
 every run of non-alphanumeric characters replaced by one space (see
 [06-state-machines.md](06-state-machines.md#blocklist)). `release_title`
-keeps the first seen original title for display.
+keeps the first seen original title for display. `downloads.client_item_added`,
+added by `m0046_download_client_item_added`, is true when the grab added the
+client item after the category listing proved it absent. Existing rows
+default to false, so they keep a shared client item when ownership is not
+known.
 | `history` | `id` int PK, `movie_id` int null FK set null, `show_id` int null FK set null, `episode_id` int null FK set null, `media_kind` text (`movie`, `show`) default `movie`, `event` text, `data` json, `created_at` | index(`movie_id`, `created_at`); index(`show_id`, `created_at`); index(`episode_id`) |
 
 Deleting a movie or show deletes its download rows after the API refuses

@@ -55,6 +55,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0043AiChatThreads),
             Box::new(M0044HistoryMediaKind),
             Box::new(M0045DownloadActiveHashUnique),
+            Box::new(M0046DownloadClientItemAdded),
         ]
     }
 }
@@ -3289,5 +3290,38 @@ impl MigrationTrait for M0045DownloadActiveHashUnique {
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         run_rebuild(manager, M0045_DOWN, "m0045_download_active_hash_unique").await
+    }
+}
+
+struct M0046DownloadClientItemAdded;
+
+impl MigrationName for M0046DownloadClientItemAdded {
+    fn name(&self) -> &str {
+        "m0046_download_client_item_added"
+    }
+}
+
+/// Records that a grab added the client item after the category listing
+/// proved it absent (issue #537, docs/06-state-machines.md). Existing rows
+/// keep the conservative false value, so an imported row still keeps a
+/// client item when ownership cannot be told apart.
+#[async_trait::async_trait]
+impl MigrationTrait for M0046DownloadClientItemAdded {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        add_column_if_missing(
+            manager,
+            "downloads",
+            "client_item_added",
+            "ALTER TABLE downloads ADD COLUMN client_item_added boolean NOT NULL DEFAULT FALSE",
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "downloads", "client_item_added").await
     }
 }

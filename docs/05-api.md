@@ -162,15 +162,22 @@ speed and ETA from the client. Rows are scoped to the caller's libraries.
 `DELETE /api/v1/queue/{id}` (`queue:manage`, scoped to the download's
 library) removes one active download. `removeFromClient` defaults to true and
 deletes the item and its files from the download client. The client item is
-left in the client when an imported download references the same client item.
-`blocklist` defaults to false and adds the release to the blocklist of its
-movie or show. The two options are independent: `blocklist=true` adds the
-entry even when `removeFromClient=false`, and a removal does not start a
-search. The blocklist entry uses the same key as scoring: the row's movie or
-show and its normalized release title. The download moves to `Removed` through
-the state machine. A removal while an import is in progress answers 409
-`import_in_progress` and changes nothing; a missing or final row answers 404;
-a failure to delete from the client answers 502 and leaves the row unchanged.
+left in the client when an imported download owns the same client item
+instance; an older imported row does not keep an item a later grab added
+after listing it absent (`downloads.client_item_added`). `blocklist` defaults
+to false and adds the release to the blocklist of its movie or show. The two
+options are independent: `blocklist=true` adds the entry even when
+`removeFromClient=false`, and a removal does not start a search. The blocklist
+entry uses the same key as scoring: the row's movie or show and its normalized
+release title. The download moves to `Removed` through the state machine. A
+removal while an import is in progress answers 409 `import_in_progress` and
+changes nothing; a missing or final row answers 404; a failure to delete from
+the client answers 502 and leaves the row unchanged. The 204 response has no
+body and does not say whether the client item was kept, so the remove dialog
+cannot show that difference without an API change. The `queue.removed` audit
+event records `removeFromClient` as whether the item was deleted,
+`removeFromClientRequested` as the request value, and `clientItemKept` when a
+requested delete left the item in the client.
 
 ## Permissions per route
 

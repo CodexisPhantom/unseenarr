@@ -1406,7 +1406,7 @@ mod tests {
                 .await
                 .unwrap_or_else(|error| panic!("{sql}: {error}"));
         }
-        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        migration::Migrator::down(&db, Some(2)).await.unwrap();
         let rows = db
             .query_all_raw(Statement::from_string(
                 backend,
@@ -1467,40 +1467,29 @@ mod tests {
                 .await
                 .unwrap_or_else(|error| panic!("{sql}: {error}"));
         }
-        let download = crate::downloads::create_for_show(
-            &db,
-            crate::downloads::NewShowDownload {
-                show_id: 1,
-                show_profile_id: None,
-                episode_ids: vec![1],
-                indexer_id: None,
-                download_client_id: None,
-                client_download_id: "show-hash".into(),
-                release_title: "Example.Show.S01E01".into(),
-                quality_id: 3,
-                custom_format_score: 0,
-                size: 1_000,
-                state: "downloading".into(),
-            },
-        )
-        .await
-        .unwrap();
+        for sql in [
+            "INSERT INTO downloads (id, show_id, download_client_id, client_download_id, release_title, quality_id, size, state, grabbed_at) \
+             VALUES (1, 1, NULL, 'show-hash', 'Example.Show.S01E01', 3, 1000, 'downloading', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO download_episodes (download_id, episode_id) VALUES (1, 1)",
+        ] {
+            db.execute_raw(Statement::from_string(backend, sql.to_owned()))
+                .await
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
         db.execute_raw(Statement::from_string(
             backend,
-            format!(
-                "INSERT INTO history (id, movie_id, show_id, episode_id, event, data, created_at) VALUES \
-                 (1, 1, NULL, NULL, 'grabbed', '{{}}', '2026-01-01T00:00:00.000Z'), \
-                 (2, NULL, NULL, NULL, 'grabbed', '{{\"movieTitle\":\"The Matrix\"}}', '2026-01-01T00:00:00.000Z'), \
-                 (3, NULL, NULL, NULL, 'failed', '{{\"movieId\":null,\"movieTitle\":null,\"showId\":null,\"showTitle\":null,\"releaseTitle\":\"The.Matrix\"}}', '2026-01-01T00:00:00.000Z'), \
-                 (4, NULL, NULL, NULL, 'grabbed', 'not json', '2026-01-01T00:00:00.000Z'), \
-                 (5, NULL, NULL, NULL, 'grabbed', '{{}}', '2026-01-01T00:00:00.000Z'), \
-                 (6, NULL, 1, NULL, 'grabbed', '{{}}', '2026-01-01T00:00:00.000Z'), \
-                 (7, NULL, NULL, 1, 'grabbed', '{{}}', '2026-01-01T00:00:00.000Z'), \
-                 (8, NULL, NULL, NULL, 'failed', '{{\"showId\":1,\"showTitle\":\"Example Show\"}}', '2026-01-01T00:00:00.000Z'), \
-                 (9, NULL, NULL, NULL, 'imported', '{{\"episodeIds\":[1]}}', '2026-01-01T00:00:00.000Z'), \
-                 (10, NULL, NULL, NULL, 'grabbed', '{{\"downloadId\":{}}}', '2026-01-01T00:00:00.000Z');",
-                download.id
-            ),
+            "INSERT INTO history (id, movie_id, show_id, episode_id, event, data, created_at) VALUES \
+             (1, 1, NULL, NULL, 'grabbed', '{}', '2026-01-01T00:00:00.000Z'), \
+             (2, NULL, NULL, NULL, 'grabbed', '{\"movieTitle\":\"The Matrix\"}', '2026-01-01T00:00:00.000Z'), \
+             (3, NULL, NULL, NULL, 'failed', '{\"movieId\":null,\"movieTitle\":null,\"showId\":null,\"showTitle\":null,\"releaseTitle\":\"The.Matrix\"}', '2026-01-01T00:00:00.000Z'), \
+             (4, NULL, NULL, NULL, 'grabbed', 'not json', '2026-01-01T00:00:00.000Z'), \
+             (5, NULL, NULL, NULL, 'grabbed', '{}', '2026-01-01T00:00:00.000Z'), \
+             (6, NULL, 1, NULL, 'grabbed', '{}', '2026-01-01T00:00:00.000Z'), \
+             (7, NULL, NULL, 1, 'grabbed', '{}', '2026-01-01T00:00:00.000Z'), \
+             (8, NULL, NULL, NULL, 'failed', '{\"showId\":1,\"showTitle\":\"Example Show\"}', '2026-01-01T00:00:00.000Z'), \
+             (9, NULL, NULL, NULL, 'imported', '{\"episodeIds\":[1]}', '2026-01-01T00:00:00.000Z'), \
+             (10, NULL, NULL, NULL, 'grabbed', '{\"downloadId\":1}', '2026-01-01T00:00:00.000Z');"
+                .to_owned(),
         ))
         .await
         .unwrap();

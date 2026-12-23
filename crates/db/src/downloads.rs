@@ -21,6 +21,27 @@ pub fn is_final_state(state: &str) -> bool {
     FINAL_STATES.contains(&state)
 }
 
+/// Whether the client item of `owner_id` is still owned by another row in
+/// `rows`. A non-final row belongs to a later grab. An imported row shares
+/// the item unless `owner_id` recorded that its grab added the item after the
+/// category listing proved it absent and the imported row is older history.
+#[must_use]
+pub fn client_item_shared(rows: &[downloads::Model], owner_id: i32) -> bool {
+    let added_by_owner = rows
+        .iter()
+        .find(|row| row.id == owner_id)
+        .is_some_and(|row| row.client_item_added);
+    rows.iter().any(|other| {
+        if other.id == owner_id {
+            return false;
+        }
+        if !is_final_state(&other.state) {
+            return true;
+        }
+        other.state == "imported" && !(added_by_owner && other.id < owner_id)
+    })
+}
+
 /// The stored form of a client download id: qBittorrent info hashes are
 /// lower case, SABnzbd ids keep their exact case.
 #[must_use]
@@ -158,6 +179,16 @@ pub struct NewDownload {
 
 /// Inserts a new download row and returns it.
 pub async fn create(db: &DatabaseConnection, new: NewDownload) -> Result<downloads::Model, DbErr> {
+    create_with_client_item_added(db, new, false).await
+}
+
+/// Inserts a new download row that records whether its grab added the client
+/// item after the category listing proved it absent.
+pub async fn create_with_client_item_added(
+    db: &DatabaseConnection,
+    new: NewDownload,
+    client_item_added: bool,
+) -> Result<downloads::Model, DbErr> {
     let client_download_id =
         normalize_new_client_item(db, new.download_client_id, new.client_download_id).await?;
     downloads::ActiveModel {
@@ -178,6 +209,7 @@ pub async fn create(db: &DatabaseConnection, new: NewDownload) -> Result<downloa
         grabbed_at: Set(crate::now()),
         completed_at: Set(None),
         imported_at: Set(None),
+        client_item_added: Set(client_item_added),
         ..Default::default()
     }
     .insert(db)
@@ -238,6 +270,16 @@ pub async fn create_for_show(
     db: &DatabaseConnection,
     new: NewShowDownload,
 ) -> Result<downloads::Model, DbErr> {
+    create_for_show_with_client_item_added(db, new, false).await
+}
+
+/// Inserts a show download and its episode links, recording whether its grab
+/// added the client item after the category listing proved it absent.
+pub async fn create_for_show_with_client_item_added(
+    db: &DatabaseConnection,
+    new: NewShowDownload,
+    client_item_added: bool,
+) -> Result<downloads::Model, DbErr> {
     let client_download_id =
         normalize_new_client_item(db, new.download_client_id, new.client_download_id).await?;
     let txn = db.begin().await?;
@@ -259,6 +301,7 @@ pub async fn create_for_show(
         grabbed_at: Set(crate::now()),
         completed_at: Set(None),
         imported_at: Set(None),
+        client_item_added: Set(client_item_added),
         ..Default::default()
     }
     .insert(&txn)

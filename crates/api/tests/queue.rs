@@ -1160,5 +1160,114 @@ async fn delete_queue_item_leaves_a_client_item_shared_with_an_imported_download
             .state,
         "imported"
     );
+    let (entries, _) = db::audit::list(
+        &app.state.db,
+        &db::audit::Filter {
+            action: Some("queue.removed".into()),
+            ..Default::default()
+        },
+        1,
+        50,
+    )
+    .await
+    .unwrap();
+    let data = entries[0].data.as_ref().expect("queue.removed payload");
+    assert_eq!(data["removeFromClient"], false);
+    assert_eq!(data["removeFromClientRequested"], true);
+    assert_eq!(data["clientItemKept"], true);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn delete_queue_item_removes_a_new_torrent_after_an_old_imported_download() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    mount_qb_torrents(&server, 0.5, 1_000_000, 120, "downloading").await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .and(body_string_contains(TORRENT_HASH))
+        .and(body_string_contains("deleteFiles=true"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let movie_id = app.seed_movie().await;
+    let client_id = app.create_qb_client(&server.uri()).await;
+    let imported = db::downloads::create(
+        &app.state.db,
+        NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: Some(client_id),
+            client_download_id: TORRENT_HASH.into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 10_000_000_000,
+            state: "imported".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let active = db::downloads::create_with_client_item_added(
+        &app.state.db,
+        NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: Some(client_id),
+            client_download_id: TORRENT_HASH.into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 10_000_000_000,
+            state: "downloading".into(),
+        },
+        true,
+    )
+    .await
+    .unwrap();
+
+    let (status, body) = app
+        .owner(
+            Method::DELETE,
+            &format!("/api/v1/queue/{}", active.id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(
+        db::downloads::find(&app.state.db, active.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "removed"
+    );
+    assert_eq!(
+        db::downloads::find(&app.state.db, imported.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "imported"
+    );
+    let (entries, _) = db::audit::list(
+        &app.state.db,
+        &db::audit::Filter {
+            action: Some("queue.removed".into()),
+            ..Default::default()
+        },
+        1,
+        50,
+    )
+    .await
+    .unwrap();
+    let data = entries[0].data.as_ref().expect("queue.removed payload");
+    assert_eq!(data["removeFromClient"], true);
+    assert_eq!(data["clientItemKept"], false);
     server.verify().await;
 }

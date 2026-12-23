@@ -149,7 +149,8 @@ impl Poller {
             if !client.enabled {
                 continue;
             }
-            let key = lookup_key(&client.kind, &row.download.client_download_id);
+            let key =
+                db::downloads::client_item_key(&client.kind, &row.download.client_download_id);
             by_client
                 .entry(client_id)
                 .or_insert_with(|| (client, Vec::new()))
@@ -551,11 +552,7 @@ async fn remove_failed_from_client(
             return;
         }
     };
-    let shared = rows.iter().any(|other| {
-        other.id != download_id
-            && (other.state == "imported" || !db::downloads::is_final_state(&other.state))
-    });
-    if shared {
+    if db::downloads::client_item_shared(&rows, download_id) {
         tracing::warn!(
             download_id,
             client_id = client.id,
@@ -633,11 +630,16 @@ async fn remove_completed(state: &AppState) {
         };
         let by_hash: HashMap<String, _> = torrents
             .into_iter()
-            .map(|torrent| (torrent.hash.to_ascii_lowercase(), torrent))
+            .map(|torrent| {
+                (
+                    db::downloads::client_item_key(&client.kind, &torrent.hash),
+                    torrent,
+                )
+            })
             .collect();
         let mut finished: Vec<String> = keys
             .iter()
-            .map(|key| key.to_ascii_lowercase())
+            .map(|key| db::downloads::client_item_key(&client.kind, key))
             .filter(|hash| {
                 by_hash
                     .get(hash)
@@ -649,10 +651,16 @@ async fn remove_completed(state: &AppState) {
         if finished.is_empty() {
             continue;
         }
-        let _guard = state
+        let Some(_guard) = state
             .grabs
-            .acquire(&crate::grab::client_lock_key(client.id))
-            .await;
+            .try_acquire(&crate::grab::client_lock_key(client.id))
+        else {
+            tracing::debug!(
+                client_id = client.id,
+                "remove completed sweep skipped while a grab holds the client lock"
+            );
+            continue;
+        };
         let active = match db::downloads::list_active_for_client(&state.db, client.id).await {
             Ok(rows) => rows,
             Err(error) => {
@@ -697,15 +705,6 @@ async fn remove_completed(state: &AppState) {
     }
 }
 
-/// The key a row is looked up with: qBittorrent hashes are lower case.
-fn lookup_key(kind: &str, client_download_id: &str) -> String {
-    if kind == "qbittorrent" {
-        client_download_id.to_ascii_lowercase()
-    } else {
-        client_download_id.to_owned()
-    }
-}
-
 /// Stores the path the client currently reports for one download row. The
 /// stored path is kept when the client has no path or cannot be reached.
 pub(crate) async fn refresh_content_path(
@@ -727,7 +726,7 @@ pub(crate) async fn refresh_content_path(
             return;
         }
     };
-    let key = lookup_key(&client.kind, &download.client_download_id);
+    let key = db::downloads::client_item_key(&client.kind, &download.client_download_id);
     let Some(observed) = observe(state, &client, &HashSet::from([key.clone()])).await else {
         return;
     };
@@ -837,7 +836,7 @@ async fn observe(
                             },
                         };
                         (
-                            torrent.hash.to_ascii_lowercase(),
+                            db::downloads::client_item_key(&client.kind, &torrent.hash),
                             Observed {
                                 observation,
                                 path: Some(torrent.content_path).filter(|path| !path.is_empty()),
@@ -1038,6 +1037,68 @@ mod tests {
             created_at: db::now(),
         };
         remove_failed_from_client(&state, &client, 1, "hash").await;
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn remove_completed_skips_a_busy_client_lock_and_runs_on_a_later_sweep() {
+        use sea_orm::ConnectionTrait as _;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let (db, _dir) = db::testing::temp_db().await;
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/auth/login"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("set-cookie", "SID=abc; path=/")
+                    .set_body_string("Ok."),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/info"))
+            .and(query_param("category", "unseenarr"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                    "hash": "aaaabbbbccccddddeeeeffff0000111122223333",
+                    "name": "The.Matrix.1999.1080p.BluRay",
+                    "category": "unseenarr",
+                    "state": "stoppedUP",
+                    "progress": 1.0,
+                    "ratio": 1.5,
+                    "ratio_limit": 1.0,
+                    "seeding_time": 3_600,
+                    "seeding_time_limit": -1,
+                }])),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/delete"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let sql = format!(
+            "INSERT INTO root_folders (id, path, created_at) VALUES (1, '/movies', '2026-01-01T00:00:00.000Z');
+             INSERT INTO movies (id, tmdb_id, title, sort_title, year, status, root_folder_id, folder_name, monitored, minimum_availability, added_at, updated_at) \
+             VALUES (1, 603, 'The Matrix', 'matrix', 1999, 'released', 1, 'The Matrix (1999)', 1, 'released', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+             INSERT INTO download_clients (id, name, kind, url, username, category, remove_completed, enabled, created_at) \
+             VALUES (1, 'qBit', 'qbittorrent', '{}', 'admin', 'unseenarr', 1, 1, '2026-01-01T00:00:00.000Z');
+             INSERT INTO downloads (id, movie_id, download_client_id, client_download_id, release_title, quality_id, size, state, grabbed_at) \
+             VALUES (1, 1, 1, 'aaaabbbbccccddddeeeeffff0000111122223333', 'The.Matrix.1999.1080p.BluRay', 7, 1000, 'imported', '2026-01-01T00:00:00.000Z');",
+            server.uri()
+        );
+        state.db.execute_unprepared(&sql).await.unwrap();
+        let held = state.grabs.acquire(&crate::grab::client_lock_key(1)).await;
+        tokio::time::timeout(Duration::from_millis(500), remove_completed(&state))
+            .await
+            .expect("the sweep skips a busy client instead of waiting");
+        drop(held);
+        remove_completed(&state).await;
         server.verify().await;
     }
 

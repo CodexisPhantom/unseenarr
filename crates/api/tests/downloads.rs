@@ -1677,6 +1677,45 @@ async fn failed_download_cleanup_leaves_a_torrent_shared_with_an_imported_downlo
     server.verify().await;
 }
 
+#[tokio::test]
+async fn failed_download_cleanup_removes_a_new_torrent_after_an_old_imported_row() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    mount_qb_torrents(&server, qb_torrent(0.2, "error")).await;
+    mount_qb_delete(&server, 1).await;
+
+    let (movie_id, _) = app.seed_movie().await;
+    let client_id = app.qb_client(&server.uri(), true).await;
+    let imported = app
+        .download(movie_id, Some(client_id), TORRENT_HASH, "imported")
+        .await;
+    let active = db::downloads::create_with_client_item_added(
+        &app.state.db,
+        NewDownload {
+            movie_id,
+            movie_profile_id: None,
+            indexer_id: None,
+            download_client_id: Some(client_id),
+            client_download_id: TORRENT_HASH.into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 10_000_000_000,
+            state: "queued".into(),
+        },
+        true,
+    )
+    .await
+    .unwrap();
+
+    let mut poller = Poller::new();
+    poller.poll(&app.state, 1000, 2).await.unwrap();
+    assert_eq!(app.state_of(active.id).await.0, "failed");
+    assert_eq!(app.state_of(imported).await.0, "imported");
+    server.verify().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remove_completed_skips_a_torrent_regrabbed_before_the_delete() {
     let app = App::new().await;
