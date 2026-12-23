@@ -123,6 +123,20 @@ the movie itself. Removing the primary profile answers 409
 cannot be removed (`last_profile`), so a movie always has exactly one
 primary profile.
 
+## Deleting movies and shows
+
+`DELETE /api/v1/movies/{id}` and `DELETE /api/v1/shows/{id}`
+(`library:delete`) refuse with 409 `active_downloads` while the title has a
+download outside the final states (`imported`, `failed`, `removed`). The
+problem detail lists each active release title and its state. The request
+changes nothing, including the folder when `deleteFiles=true` and the
+import exclusion when `addImportExclusion=true`. Remove or finish the
+downloads in the queue first. Rows in a final state do not block the delete
+and are removed with the title. A torrent that finished importing and is
+still seeding stays in the download client; deleting the title does not
+remove it. The Radarr and Sonarr compatible deletes follow the same rule
+([14-compatibility.md](14-compatibility.md)).
+
 ## History
 
 `GET /api/v1/history` (`queue:read`) returns one page of history rows,

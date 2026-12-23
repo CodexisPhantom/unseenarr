@@ -271,7 +271,7 @@ Implementation notes (`newznab.rs`):
 | | |
 |---|---|
 | Endpoints (WebUI API v2) | `POST /api/v2/auth/login`, `GET /api/v2/app/version`, `POST /api/v2/torrents/add`, `GET /api/v2/torrents/info?category=`, `GET /api/v2/torrents/properties`, `POST /api/v2/torrents/delete`, `GET /api/v2/torrents/categories`, `POST /api/v2/torrents/createCategory`, `GET /api/v2/app/preferences` |
-| Auth | API key (qBittorrent 5.2 or later): `Authorization: Bearer qbt_...` on every request, no login. Otherwise a cookie session from username and password; log in again on 403. When a client has a key, the key wins |
+| Auth | API key (qBittorrent 5.2 or later): `Authorization: Bearer qbt_...` on every request, no login. Otherwise a cookie session from username and password (`SID` before 5.2, `QBT_SID_<port>` from 5.2 on, sent back under its own name); log in again on 403. When a client has a key, the key wins |
 | Rate limits | None; poll every 5 s while downloads are active, 60 s when idle |
 | Failure | See retries in [06-state-machines.md](06-state-machines.md) |
 | Mock | JSON fixtures; one integration test may use a real qBittorrent container (not in default CI) |
@@ -300,8 +300,11 @@ Rules of the client in `core` (`qbittorrent.rs`):
   exact name. A torrent that never appears gets its entry deleted by its
   known info hash when it has one, so it does not stay in the category
   untracked. The delete keeps its files.
-- The session cookie is kept between calls. A 403 on a call logs in again once
-  and repeats the call; a second 403 is `Credentials`. An API key never logs in.
+- The session cookie is kept between calls and sent back under the name
+  qBittorrent gave it: `SID` before 5.2, `QBT_SID_<port>` from 5.2 on. A login
+  with no cookie works when qBittorrent bypasses authentication for the
+  address. A 403 on a call logs in again once and repeats the call; a second
+  403 is `Credentials`. An API key never logs in.
 - Seeding finished, for the per-client `remove_completed` option, means:
   progress is complete, the torrent state is `pausedUP` or `stoppedUP`, and
   a limit set in qBittorrent is reached. The ratio limit wins first, then the
