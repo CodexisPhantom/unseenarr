@@ -5,6 +5,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::convert::Infallible;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -547,6 +548,23 @@ pub async fn create_thread(
     Ok((StatusCode::CREATED, Json(ThreadSummary::from(created))))
 }
 
+/// Samples whether a turn is active before loading the thread's parts. A
+/// turn drops its guard only after storing its terminal part, so reading the
+/// flag first keeps `false` from pairing with a snapshot that predates that
+/// part and looks like an interrupted reply.
+async fn load_thread_parts<F, E>(
+    turns: &TurnSet,
+    thread_id: i32,
+    load_parts: F,
+) -> Result<(Vec<ai_messages::Model>, bool), E>
+where
+    F: Future<Output = Result<Vec<ai_messages::Model>, E>>,
+{
+    let in_progress = turns.is_active(thread_id);
+    let parts = load_parts.await?;
+    Ok((parts, in_progress))
+}
+
 /// One owned thread with its assembled message history.
 #[utoipa::path(
     get,
@@ -565,11 +583,14 @@ pub async fn get_thread(
     Path(id): Path<i32>,
 ) -> Result<Json<ThreadDetail>, Problem> {
     let thread = load_owned(&state, id, caller.user_id()).await?;
-    let parts = db::ai_chat::parts(&state.db, thread.id)
-        .await
-        .map_err(failed)?;
+    let (parts, in_progress) = load_thread_parts(
+        &state.ai_turns,
+        thread.id,
+        db::ai_chat::parts(&state.db, thread.id),
+    )
+    .await
+    .map_err(failed)?;
     let last_seq = parts.iter().map(|part| part.seq).max().unwrap_or(0);
-    let in_progress = state.ai_turns.is_active(thread.id);
     let messages = assemble_messages(&parts, in_progress);
     Ok(Json(ThreadDetail {
         id: thread.id,
@@ -1290,6 +1311,25 @@ mod tests {
             orphaned[1].error.as_deref(),
             Some(db::ai_chat::INTERRUPTED_REPLY)
         );
+    }
+
+    #[tokio::test]
+    async fn activity_is_sampled_before_the_parts_are_loaded() {
+        let turns = TurnSet::default();
+        let guard = turns.try_start(1).expect("turn starts");
+        let stale = vec![
+            part(1, "user", "message", "hello"),
+            part(2, "assistant", "delta", "Done."),
+        ];
+        let (parts, in_progress) = load_thread_parts(&turns, 1, async move {
+            drop(guard);
+            Ok::<_, ()>(stale)
+        })
+        .await
+        .unwrap();
+        assert!(in_progress);
+        let messages = assemble_messages(&parts, in_progress);
+        assert_eq!(messages[1].state, "streaming");
     }
 
     #[test]
