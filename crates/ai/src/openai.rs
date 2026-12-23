@@ -76,29 +76,49 @@ struct ToolCallAccumulator {
 }
 
 impl ToolCallAccumulator {
-    fn add(&mut self, index: usize, value: &Value) {
-        if !self.calls.contains_key(&index) {
-            self.order.push(index);
-            self.calls.insert(index, PartialCall::default());
+    fn add(&mut self, index: Option<usize>, value: &Value) {
+        let id = value
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty());
+        let name = value
+            .pointer("/function/name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty());
+        let slot = match index {
+            Some(index) => {
+                if self
+                    .calls
+                    .get(&index)
+                    .is_some_and(|entry| conflicts(entry, id, name))
+                {
+                    self.next_index()
+                } else {
+                    index
+                }
+            }
+            None => self.implicit_index(id, name),
+        };
+        if !self.calls.contains_key(&slot) {
+            self.order.push(slot);
+            self.calls.insert(slot, PartialCall::default());
         }
-        let Some(entry) = self.calls.get_mut(&index) else {
+        let Some(entry) = self.calls.get_mut(&slot) else {
             return;
         };
         if entry.id.is_empty()
-            && let Some(id) = value.get("id").and_then(Value::as_str)
-            && !id.is_empty()
+            && let Some(id) = id
         {
             entry.id = id.to_owned();
+        }
+        if entry.name.is_empty()
+            && let Some(name) = name
+        {
+            entry.name = name.to_owned();
         }
         let Some(function) = value.get("function") else {
             return;
         };
-        if entry.name.is_empty()
-            && let Some(name) = function.get("name").and_then(Value::as_str)
-            && !name.is_empty()
-        {
-            entry.name = name.to_owned();
-        }
         if let Some(arguments) = function.get("arguments") {
             match arguments {
                 Value::String(fragment) => entry.arguments.push_str(fragment),
@@ -106,6 +126,43 @@ impl ToolCallAccumulator {
                 other => entry.object_arguments = Some(other.clone()),
             }
         }
+    }
+
+    fn next_index(&self) -> usize {
+        self.calls.keys().next_back().map_or(0, |index| index + 1)
+    }
+
+    fn implicit_index(&self, id: Option<&str>, name: Option<&str>) -> usize {
+        if let Some(id) = id {
+            if let Some((&index, _)) = self.calls.iter().find(|(_, entry)| entry.id == id) {
+                return index;
+            }
+            if let Some(name) = name
+                && let Some((&index, _)) = self
+                    .calls
+                    .iter()
+                    .rev()
+                    .find(|(_, entry)| entry.id.is_empty() && entry.name == name)
+            {
+                return index;
+            }
+            return self.next_index();
+        }
+        if let Some(name) = name {
+            if let Some((&index, _)) = self
+                .calls
+                .iter()
+                .rev()
+                .find(|(_, entry)| entry.name == name)
+            {
+                return index;
+            }
+            return self.next_index();
+        }
+        self.order
+            .last()
+            .copied()
+            .unwrap_or_else(|| self.next_index())
     }
 
     fn finish(&self) -> Vec<ToolCall> {
@@ -137,6 +194,12 @@ impl ToolCallAccumulator {
             })
             .collect()
     }
+}
+
+fn conflicts(entry: &PartialCall, id: Option<&str>, name: Option<&str>) -> bool {
+    let id_conflict = id.is_some_and(|id| !entry.id.is_empty() && entry.id != id);
+    let name_conflict = name.is_some_and(|name| !entry.name.is_empty() && entry.name != name);
+    id_conflict || name_conflict
 }
 
 #[derive(Default)]
@@ -291,13 +354,11 @@ fn openai_value(
             }
         }
         if let Some(calls) = source.get("tool_calls").and_then(Value::as_array) {
-            for (position, call) in calls.iter().enumerate() {
+            for call in calls {
                 let index = call
                     .get("index")
                     .and_then(Value::as_u64)
-                    .map_or(position, |value| {
-                        usize::try_from(value).unwrap_or(usize::MAX)
-                    });
+                    .and_then(|value| usize::try_from(value).ok());
                 state.calls.add(index, call);
             }
         }
@@ -928,5 +989,84 @@ mod tests {
         assert_eq!(wire[2]["role"], "tool");
         assert_eq!(wire[2]["tool_call_id"], "call_1");
         assert_eq!(wire[2]["content"], "quoted result");
+    }
+
+    #[tokio::test]
+    async fn chat_stream_with_tools_keeps_calls_without_an_index_apart() {
+        let server = MockServer::start().await;
+        let chunks = [
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "id": "call_a",
+                                "type": "function",
+                                "function": { "name": "get_movie", "arguments": "{\"id\":" }
+                            }]
+                        }
+                    }]
+                })
+            ),
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "function": { "arguments": "7}" }
+                            }]
+                        }
+                    }]
+                })
+            ),
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "id": "call_b",
+                                "type": "function",
+                                "function": { "name": "list_movies", "arguments": "{}" }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                })
+            ),
+            "data: [DONE]\n\n".to_owned(),
+        ]
+        .concat();
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(chunks))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tool = tools::catalog().get("get_movie").unwrap().clone();
+        let messages = vec![Message::User("movies?".to_owned())];
+        let (sender, _deltas) = tokio::sync::mpsc::unbounded_channel();
+        let reply = client(&server, None, "gpt-test")
+            .chat_stream_with_tools(&messages, &[tool], sender)
+            .await
+            .unwrap();
+        assert_eq!(
+            reply.tool_calls,
+            vec![
+                ToolCall {
+                    id: "call_a".into(),
+                    name: "get_movie".into(),
+                    arguments: json!({ "id": 7 }),
+                },
+                ToolCall {
+                    id: "call_b".into(),
+                    name: "list_movies".into(),
+                    arguments: json!({}),
+                },
+            ]
+        );
     }
 }

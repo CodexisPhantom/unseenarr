@@ -220,6 +220,14 @@ fn ollama_line(
     Ok(false)
 }
 
+fn arguments_object(arguments: &Value) -> Value {
+    if arguments.is_object() {
+        arguments.clone()
+    } else {
+        json!({})
+    }
+}
+
 fn wire_tool_messages(messages: &[Message]) -> Vec<Value> {
     messages
         .iter()
@@ -241,7 +249,7 @@ fn wire_tool_messages(messages: &[Message]) -> Vec<Value> {
                             .map(|call| json!({
                                 "function": {
                                     "name": call.name,
-                                    "arguments": call.arguments,
+                                    "arguments": arguments_object(&call.arguments),
                                 }
                             }))
                             .collect::<Vec<_>>(),
@@ -710,5 +718,46 @@ mod tests {
         assert_eq!(wire[2]["role"], "tool");
         assert_eq!(wire[2]["tool_name"], "get_movie");
         assert_eq!(wire[2]["content"], "quoted result");
+    }
+
+    #[tokio::test]
+    async fn chat_stream_with_tools_replays_non_object_arguments_as_an_empty_object() {
+        let server = MockServer::start().await;
+        let body = format!(
+            "{}\n{}\n",
+            json!({ "message": { "content": "ok" }, "done": false }),
+            json!({ "done": true })
+        );
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tool = tools::catalog().get("list_movies").unwrap().clone();
+        let messages = vec![
+            Message::User("movies?".to_owned()),
+            Message::Assistant {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "call_1".into(),
+                    name: "list_movies".into(),
+                    arguments: json!("not an object"),
+                }],
+            },
+        ];
+        let (sender, _deltas) = tokio::sync::mpsc::unbounded_channel();
+        client(&server, None, "llama3.2")
+            .chat_stream_with_tools(&messages, &[tool], sender)
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let body = requests[0].body_json::<serde_json::Value>().unwrap();
+        assert_eq!(
+            body["messages"][1]["tool_calls"][0]["function"]["arguments"],
+            json!({})
+        );
     }
 }

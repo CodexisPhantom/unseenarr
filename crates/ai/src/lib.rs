@@ -18,8 +18,8 @@ mod tool_loop;
 pub use ollama::OllamaClient;
 pub use openai::OpenAiCompatibleClient;
 pub use tool_loop::{
-    LoopError, MAX_TOOL_ITERATIONS, MAX_TOOL_RESULT_CHARS, Message, ToolCall, ToolReply,
-    quote_result, run_tool_loop,
+    LoopError, MAX_TOOL_ITERATIONS, MAX_TOOL_RESULT_CHARS, Message, ToolCall, ToolOutcome,
+    ToolReply, TurnOptions, TurnSession, quote_result, run_tool_loop,
 };
 
 /// The OpenAI-compatible provider kind, stored in `ai_providers.kind`.
