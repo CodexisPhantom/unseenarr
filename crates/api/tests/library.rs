@@ -1336,6 +1336,9 @@ async fn a_season_folder_leading_episode_is_scanned_and_adopted() {
         .iter()
         .find(|file| file.relative_path == "Season 1/03 - Title.mkv")
         .expect("the leading episode file is adopted");
+    // The title states no quality, so the extension fallback applies as it
+    // does for any other .mkv file.
+    assert_eq!(title.quality_id, 4);
     let linked = db::shows::episodes_of_file(&lib.app.state.db, title.id)
         .await
         .unwrap();
@@ -1351,6 +1354,59 @@ async fn a_season_folder_leading_episode_is_scanned_and_adopted() {
             .iter()
             .all(|file| !file.relative_path.contains("02 - Test Show")
                 && !file.relative_path.contains("00 - Title"))
+    );
+}
+
+#[tokio::test]
+async fn a_leading_episode_adopted_file_keeps_the_quality_in_its_name() {
+    let server = MockServer::start().await;
+    tmdb_tv(&server).await;
+    let lib = library(&server).await;
+    write(
+        lib.dir.path(),
+        "Test Show/Season 1/03 - Title 1080p WEB-DL.mkv",
+        700,
+    );
+
+    let (status, adopted) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("{LIBRARY}/shows/adopt"),
+            Some(show_adopt_body(
+                &lib,
+                json!([{ "folderName": "Test Show", "tmdbId": 1001 }]),
+                "all",
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{adopted}");
+    assert_eq!(adopted["failed"], json!([]));
+    let adopted = adopted["adopted"].as_array().unwrap();
+    assert_eq!(adopted[0]["fileCount"], 1);
+    assert_eq!(adopted[0]["unmatchedFileCount"], 0);
+    let show_id = adopted[0]["showId"].as_i64().unwrap() as i32;
+    let files = db::shows::files_of(&lib.app.state.db, show_id)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        files[0].relative_path,
+        "Season 1/03 - Title 1080p WEB-DL.mkv"
+    );
+    // WEBDL-1080p is quality 3.
+    assert_eq!(files[0].quality_id, 3);
+    assert_eq!(files[0].release_group, None);
+    assert!(files[0].languages.is_none());
+    let linked = db::shows::episodes_of_file(&lib.app.state.db, files[0].id)
+        .await
+        .unwrap();
+    assert_eq!(
+        linked
+            .iter()
+            .map(|episode| (episode.season_number, episode.episode_number))
+            .collect::<Vec<_>>(),
+        [(1, 3)]
     );
 }
 

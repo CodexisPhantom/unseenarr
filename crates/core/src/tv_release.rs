@@ -563,12 +563,18 @@ pub fn leading_episode_file(
     if show_title.is_some_and(|show| title_matches_show(title, show)) {
         return None;
     }
-    // Metadata comes from the extension alone. The text after the number is
-    // the episode title, so a word such as `French`, `Proper` or `Part-Two`
-    // in it is not a release tag.
-    let clean_name = match &ext {
-        Some(ext) => format!("x.{ext}"),
-        None => "x".to_owned(),
+    // The episode title ends where a quality or source tag starts. From there
+    // on the words are release tags, so the real quality and group are kept
+    // while title words cannot become quality, group, revision or language
+    // tags. Without such a tag the quality falls back to the extension, as
+    // for any other file.
+    let title_scan = title.replace('_', " ");
+    let tags = first_media_tag(&title_scan).map(|start| &title_scan[start..]);
+    let clean_name = match (tags, &ext) {
+        (Some(tags), Some(ext)) => format!("x {tags}.{ext}"),
+        (Some(tags), None) => format!("x {tags}"),
+        (None, Some(ext)) => format!("x.{ext}"),
+        (None, None) => "x".to_owned(),
     };
     let mut clean = parse(&clean_name);
     clean.title.clear();
@@ -583,6 +589,14 @@ pub fn leading_episode_file(
     clean.is_partial_season = false;
     clean.part = None;
     Some(clean)
+}
+
+fn first_media_tag(text: &str) -> Option<usize> {
+    [&*TV_RESOLUTION, &*TV_SOURCE, &*TV_RAW_HD]
+        .iter()
+        .filter_map(|rx| rx.find(text))
+        .map(|found| found.start())
+        .min()
 }
 
 fn title_matches_show(title: &str, show_title: &str) -> bool {

@@ -562,15 +562,44 @@ fn a_leading_episode_file_uses_the_folder_season_without_title_metadata() {
         Vec::<u16>::new()
     );
 
+    assert_eq!(parsed.quality, Quality::Hdtv720p);
+
     let french = parse_episode_file("03 - French Lesson.mkv", Some(1), Some("Example Show"));
     assert_eq!(french.episodes, [3]);
+    assert_eq!(french.quality, Quality::Hdtv720p);
     assert!(french.languages.is_empty(), "{french:?}");
 
     let proper = parse_episode_file("03 - Proper Procedure.mkv", Some(1), Some("Example Show"));
     assert_eq!(proper.episodes, [3]);
+    assert_eq!(proper.quality, Quality::Hdtv720p);
     assert!(!proper.proper, "{proper:?}");
     assert!(!proper.repack, "{proper:?}");
     assert_eq!(proper.version, 1);
+
+    for name in [
+        "03 - Title 1080p WEB-DL.mkv",
+        "03 - French Lesson 1080p WEB-DL.mkv",
+        "03 - Proper Procedure 1080p WEB-DL.mkv",
+    ] {
+        let stated = parse_episode_file(name, Some(1), Some("Example Show"));
+        assert_eq!(stated.episodes, [3], "{name}");
+        assert_eq!(stated.quality, Quality::WebDl1080p, "{name}");
+        assert!(stated.languages.is_empty(), "{name}: {stated:?}");
+        assert!(!stated.proper, "{name}: {stated:?}");
+        assert_eq!(stated.version, 1, "{name}");
+        assert_eq!(stated.release_group, None, "{name}");
+    }
+    let grouped = parse_episode_file(
+        "03 - Title 1080p WEB-DL-GRP.mkv",
+        Some(1),
+        Some("Example Show"),
+    );
+    assert_eq!(grouped.quality, Quality::WebDl1080p);
+    assert_eq!(grouped.release_group.as_deref(), Some("GRP"));
+    let title_group =
+        parse_episode_file("03 - French Lesson-GRP.mkv", Some(1), Some("Example Show"));
+    assert_eq!(title_group.quality, Quality::Hdtv720p);
+    assert_eq!(title_group.release_group, None);
 
     let part = parse_episode_file("03 - Part-Two.mkv", Some(1), Some("Example Show"));
     assert_eq!(part.seasons, [1]);
