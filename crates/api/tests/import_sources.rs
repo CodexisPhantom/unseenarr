@@ -887,6 +887,145 @@ async fn the_order_of_sources_can_be_changed() {
 }
 
 #[tokio::test]
+async fn source_changes_are_audited_without_the_key() {
+    let (app, _tmdb) = app().await;
+    let radarr = MockServer::start().await;
+    let other = MockServer::start().await;
+    single(&fixture_profile(0), "/movies", "hd.mkv", 1_000)
+        .mount(&radarr, 2)
+        .await;
+    let main = add_source(&app, "Main", &radarr, None).await;
+    let second = add_source(&app, "Second", &other, None).await;
+    let fresh_key = "fresh-source-key-0123456789";
+
+    let (status, updated_reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("{SOURCES}/{main}"),
+            Some(json!({ "name": "Renamed", "apiKey": fresh_key })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated_reply}");
+    assert!(
+        !updated_reply.to_string().contains(fresh_key),
+        "{updated_reply}"
+    );
+
+    let (status, reply) = app
+        .owner(
+            Method::PATCH,
+            &format!("{SOURCES}/order"),
+            Some(json!({ "ids": [second, main] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+
+    let (_, before_preview) = app
+        .owner(
+            Method::GET,
+            "/api/v1/audit-log?action=import_source.run",
+            None,
+        )
+        .await;
+    assert_eq!(before_preview["total"], 0, "{before_preview}");
+    import(&app, main, "preview").await;
+    let (_, after_preview) = app
+        .owner(
+            Method::GET,
+            "/api/v1/audit-log?action=import_source.run",
+            None,
+        )
+        .await;
+    assert_eq!(after_preview["total"], 0, "{after_preview}");
+
+    let report = import(&app, main, "run").await;
+
+    let (status, _) = app
+        .owner(Method::DELETE, &format!("{SOURCES}/{second}"), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, audit) = app
+        .owner(
+            Method::GET,
+            "/api/v1/audit-log?targetKind=import_source&pageSize=100",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{audit}");
+    let items = audit["items"].as_array().unwrap();
+    let actions: Vec<&str> = items
+        .iter()
+        .map(|entry| entry["action"].as_str().unwrap())
+        .collect();
+    for action in [
+        "import_source.created",
+        "import_source.updated",
+        "import_source.reordered",
+        "import_source.run",
+        "import_source.deleted",
+    ] {
+        assert!(actions.contains(&action), "missing {action}: {audit}");
+    }
+
+    let created: Vec<(&str, &str)> = items
+        .iter()
+        .filter(|entry| entry["action"] == "import_source.created")
+        .map(|entry| {
+            (
+                entry["data"]["name"].as_str().unwrap(),
+                entry["data"]["kind"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert!(created.contains(&("Main", "radarr")), "{audit}");
+    assert!(created.contains(&("Second", "radarr")), "{audit}");
+
+    let updated = items
+        .iter()
+        .find(|entry| entry["action"] == "import_source.updated")
+        .unwrap();
+    assert_eq!(updated["targetId"], json!(main.to_string()), "{updated}");
+    assert_eq!(updated["data"]["name"]["old"], "Main", "{updated}");
+    assert_eq!(updated["data"]["name"]["new"], "Renamed", "{updated}");
+    assert_eq!(updated["data"]["apiKey"], "changed", "{updated}");
+
+    let reordered = items
+        .iter()
+        .find(|entry| entry["action"] == "import_source.reordered")
+        .unwrap();
+    assert_eq!(
+        reordered["data"]["sources"],
+        json!([
+            { "id": second, "name": "Second", "kind": "radarr" },
+            { "id": main, "name": "Renamed", "kind": "radarr" },
+        ]),
+        "{reordered}"
+    );
+
+    let run = items
+        .iter()
+        .find(|entry| entry["action"] == "import_source.run")
+        .unwrap();
+    assert_eq!(run["targetId"], json!(main.to_string()), "{run}");
+    assert_eq!(run["data"]["name"], "Renamed", "{run}");
+    assert_eq!(run["data"]["kind"], "radarr", "{run}");
+
+    let deleted = items
+        .iter()
+        .find(|entry| entry["action"] == "import_source.deleted")
+        .unwrap();
+    assert_eq!(deleted["targetId"], json!(second.to_string()), "{deleted}");
+    assert_eq!(deleted["data"]["name"], "Second", "{deleted}");
+    assert_eq!(deleted["data"]["kind"], "radarr", "{deleted}");
+
+    for text in [report.to_string(), audit.to_string()] {
+        assert!(!text.contains(KEY), "initial key leaked: {text}");
+        assert!(!text.contains(fresh_key), "new key leaked: {text}");
+    }
+}
+
+#[tokio::test]
 async fn a_prowlarr_source_is_ordered_with_the_radarr_ones_and_imports_indexers_only() {
     let (app, _tmdb) = app().await;
     let (radarr, prowlarr) = (MockServer::start().await, MockServer::start().await);
