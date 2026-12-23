@@ -178,9 +178,6 @@ bodies (`application/json`): `401` returns `{ "error": "Unauthorized" }`,
 `404` returns `{ "message": "NotFound" }`, `409` returns
 `{ "message": ... }`, and `400` validation errors return
 an array of `{ propertyName, errorMessage, attemptedValue, severity, errorCode }`.
-The Radarr and Sonarr deletes answer `409` while the movie or show has active
-downloads, with the release titles listed in the message
-(docs/05-api.md, "Deleting movies and shows").
 That includes request bodies that fail to parse (malformed JSON, a wrong field
 type, an unknown enum value such as a bad `minimumAvailability`): they return a
 one-element array whose `propertyName` is the failing field path where the
@@ -190,7 +187,10 @@ the body is readable JSON, and whose `errorCode` is `JsonParseValidator`. A
 native validation problem without an `errors[]` list (the Recyclarr custom
 format and quality profile writes) is mapped the same way, with the native
 problem code as `errorCode`. A path id that is not an integer returns the
-same array shape with `propertyName` `id`.
+same array shape with `propertyName` `id`. The Radarr and Sonarr deletes
+answer `409` while the movie or show has active downloads, with each release
+title and its state listed in the message (docs/05-api.md, "Deleting movies
+and shows").
 
 V1 client: Seerr. Endpoint list taken from Seerr's source,
 `seerr-team/seerr` branch `develop` at commit `fc53b3d` (2026-11-15):
