@@ -114,7 +114,9 @@ impl SubtitleDiscard {
             .map_err(|error| DiscardSubtitlesError::Lookup(error.to_string()))?;
         let mut relatives: BTreeMap<String, String> = BTreeMap::new();
         let mut add = |relative: String| {
-            relatives.entry(relative.to_lowercase()).or_insert(relative);
+            relatives
+                .entry(platform_path_key(&relative))
+                .or_insert(relative);
         };
         for row in rows {
             add(row.relative_path);
@@ -131,7 +133,7 @@ impl SubtitleDiscard {
                 db::subtitles::Target::MovieFile(id) => row.movie_file_id != Some(id),
                 db::subtitles::Target::EpisodeFile(id) => row.episode_file_id != Some(id),
             })
-            .map(|row| row.relative_path.to_lowercase())
+            .map(|row| platform_path_key(&row.relative_path))
             .collect();
 
         let entries = match history {
@@ -188,7 +190,7 @@ impl SubtitleDiscard {
             let Some(path) = movie_file_path(dir, &relative) else {
                 return Err(DiscardSubtitlesError::UnsafePath(relative));
             };
-            if other_owned.contains(&relative.to_lowercase()) {
+            if other_owned.contains(&platform_path_key(&relative)) {
                 continue;
             }
             if keep.iter().any(|kept| same_path(kept, &path)) {
@@ -259,9 +261,20 @@ fn same_name(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
+fn platform_path_key(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    #[cfg(windows)]
+    {
+        normalized.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        normalized
+    }
+}
+
 fn same_path(a: &FsPath, b: &FsPath) -> bool {
-    let normalize = |path: &FsPath| path.to_string_lossy().replace('\\', "/");
-    same_name(&normalize(a), &normalize(b))
+    platform_path_key(&a.to_string_lossy()) == platform_path_key(&b.to_string_lossy())
 }
 
 fn one_normal_component(name: &str) -> bool {
@@ -2660,5 +2673,19 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"subtitle");
         assert!(!marker_temp.exists());
         assert_eq!(fs::read(&old_temp).unwrap(), b"other");
+    }
+
+    #[test]
+    fn sidecar_paths_compare_case_by_platform() {
+        let upper = FsPath::new("Movie.EN.srt");
+        let lower = FsPath::new("Movie.en.srt");
+        #[cfg(windows)]
+        assert!(same_path(upper, lower));
+        #[cfg(not(windows))]
+        assert!(!same_path(upper, lower));
+        assert!(same_path(
+            FsPath::new("Season 1").join("Movie.en.srt").as_path(),
+            FsPath::new("Season 1").join("Movie.en.srt").as_path()
+        ));
     }
 }

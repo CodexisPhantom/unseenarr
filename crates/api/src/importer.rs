@@ -997,6 +997,7 @@ async fn repair_movie_target(
     {
         if existing.movie_profile_id == Some(repair.profile_id) {
             if repair.old_file_id == Some(existing.id) {
+                let existing_target = repair.movie_dir.join(&existing.relative_path);
                 return import_movie_upgrade(
                     context,
                     MovieUpgrade {
@@ -1005,8 +1006,8 @@ async fn repair_movie_target(
                         profile_id: repair.profile_id,
                         movie_dir: repair.movie_dir,
                         source: repair.source,
-                        target: &target,
-                        relative: repair.relative,
+                        target: &existing_target,
+                        relative: &existing.relative_path,
                         old: existing,
                         content: download.content_path.as_deref().unwrap_or_default(),
                         move_source: false,
@@ -1201,7 +1202,7 @@ async fn import_movie_upgrade(
         content,
         move_source,
     } = upgrade;
-    let mut old_subtitles = prepare_old_subtitles(
+    let old_subtitles = prepare_old_subtitles(
         context,
         movie_dir,
         target,
@@ -1221,49 +1222,40 @@ async fn import_movie_upgrade(
     })
     .await
     .map_err(join_failed)??;
-    let source_available = source.exists();
-    let size = if source_available {
-        std::fs::metadata(source).map_err(ImportError::Io)?.len()
-    } else {
-        std::fs::metadata(target).map_err(ImportError::Io)?.len()
-    };
-    let target_already = !source_available || same_placement(source, target);
+    let inspection = inspect_source_off_thread(source, target).await?;
+    let source_available = inspection.source_available;
+    let size = inspection.size;
+    let target_already = !source_available || inspection.same_entry || inspection.same_placement;
     let placement = if target_already {
-        if move_source && source_available {
-            swap_failpoint("remove_source", target)?;
-            if let Err(error) = remove_file_clearing_readonly(source) {
-                return Err(ImportError::Failed(format!(
-                    "could not remove moved source {}: {error}",
-                    source.display()
-                )));
-            }
+        if move_source && source_available && !inspection.same_entry {
+            remove_moved_source(source, target).await?;
             Placement {
                 hardlinked: false,
                 cross_device: true,
             }
         } else {
             Placement {
-                hardlinked: source_available && is_hardlink(source, target),
+                hardlinked: inspection.hardlinked,
                 cross_device: false,
             }
         }
     } else {
-        if let Some(bin) = context.recycle_bin.as_deref() {
-            swap_failpoint("backup", target)?;
-            backup_to_bin(bin, target, relative)?;
-        }
         let cleanup_dir = target.parent().unwrap_or(movie_dir).to_path_buf();
         tokio::task::spawn_blocking(move || cleanup_stale_temp_files(&cleanup_dir))
             .await
             .map_err(join_failed)?;
         let source_for_swap = source.to_path_buf();
         let target_for_swap = target.to_path_buf();
+        let relative_for_swap = relative.to_owned();
+        let bin_for_swap = context.recycle_bin.clone();
         let use_hardlinks = context.use_hardlinks;
         let skip_free_space = context.skip_free_space;
         tokio::task::spawn_blocking(move || {
             replace_video_file(
                 &source_for_swap,
                 &target_for_swap,
+                &relative_for_swap,
+                bin_for_swap.as_deref(),
                 use_hardlinks,
                 skip_free_space,
                 move_source,
@@ -1273,12 +1265,12 @@ async fn import_movie_upgrade(
         .map_err(join_failed)??
     };
 
-    let (placed_sidecars, skipped_sidecars) = place_upgrade_sidecars(
+    let (old_subtitles, placed_sidecars, skipped_sidecars) = place_upgrade_sidecars(
         context,
-        &sidecar_pairs,
-        &mut old_subtitles,
-        relative,
-        target,
+        sidecar_pairs,
+        old_subtitles,
+        relative.to_owned(),
+        target.to_path_buf(),
     )
     .await?;
     swap_failpoint("discard", target)?;
@@ -1335,7 +1327,6 @@ async fn import_movie_upgrade(
     db::history::record_imported(context.db, movie.model.id, history.to_string())
         .await
         .map_err(failed)?;
-    clear_import_plan(context.db, download.id).await?;
     Ok(Outcome {
         movie_id: movie.model.id,
         file_id: Some(file_id),
@@ -1571,7 +1562,7 @@ pub(crate) async fn import_with(
                     })
                     .and_then(|entry| entry.old_file_id);
                 let pending_upgrade = stored_old_id == Some(existing.id);
-                if same_placement(&source, &target) && !pending_upgrade {
+                if same_placement_off_thread(&source, &target).await && !pending_upgrade {
                     clear_import_plan(context.db, download.id).await?;
                     return Ok(Outcome {
                         movie_id,
@@ -1650,7 +1641,7 @@ pub(crate) async fn import_with(
         .is_some_and(|client| client.model.kind == "sabnzbd");
     if let Some(old) = upgrade_old {
         let target = movie_dir.join(&old.relative_path);
-        return import_movie_upgrade(
+        let outcome = import_movie_upgrade(
             context,
             MovieUpgrade {
                 download: &download,
@@ -1665,7 +1656,9 @@ pub(crate) async fn import_with(
                 move_source,
             },
         )
-        .await;
+        .await?;
+        clear_import_plan(context.db, download.id).await?;
+        return Ok(outcome);
     }
     let source_for_placement = source.clone();
     let movie_dir_for_placement = movie_dir.clone();
@@ -1978,7 +1971,7 @@ async fn import_tv_upgrade(
         content,
         move_source,
     } = upgrade;
-    let mut old_subtitles = prepare_old_subtitles(
+    let old_subtitles = prepare_old_subtitles(
         context,
         show_dir,
         target,
@@ -1998,49 +1991,40 @@ async fn import_tv_upgrade(
     })
     .await
     .map_err(join_failed)??;
-    let source_available = source.exists();
-    let size = if source_available {
-        std::fs::metadata(source).map_err(ImportError::Io)?.len()
-    } else {
-        std::fs::metadata(target).map_err(ImportError::Io)?.len()
-    };
-    let target_already = !source_available || same_placement(source, target);
+    let inspection = inspect_source_off_thread(source, target).await?;
+    let source_available = inspection.source_available;
+    let size = inspection.size;
+    let target_already = !source_available || inspection.same_entry || inspection.same_placement;
     let placement = if target_already {
-        if move_source && source_available {
-            swap_failpoint("remove_source", target)?;
-            if let Err(error) = remove_file_clearing_readonly(source) {
-                return Err(ImportError::Failed(format!(
-                    "could not remove moved source {}: {error}",
-                    source.display()
-                )));
-            }
+        if move_source && source_available && !inspection.same_entry {
+            remove_moved_source(source, target).await?;
             Placement {
                 hardlinked: false,
                 cross_device: true,
             }
         } else {
             Placement {
-                hardlinked: source_available && is_hardlink(source, target),
+                hardlinked: inspection.hardlinked,
                 cross_device: false,
             }
         }
     } else {
-        if let Some(bin) = context.recycle_bin.as_deref() {
-            swap_failpoint("backup", target)?;
-            backup_to_bin(bin, target, relative)?;
-        }
         let cleanup_dir = target.parent().unwrap_or(show_dir).to_path_buf();
         tokio::task::spawn_blocking(move || cleanup_stale_temp_files(&cleanup_dir))
             .await
             .map_err(join_failed)?;
         let source_for_swap = source.to_path_buf();
         let target_for_swap = target.to_path_buf();
+        let relative_for_swap = relative.to_owned();
+        let bin_for_swap = context.recycle_bin.clone();
         let use_hardlinks = context.use_hardlinks;
         let skip_free_space = context.skip_free_space;
         tokio::task::spawn_blocking(move || {
             replace_video_file(
                 &source_for_swap,
                 &target_for_swap,
+                &relative_for_swap,
+                bin_for_swap.as_deref(),
                 use_hardlinks,
                 skip_free_space,
                 move_source,
@@ -2050,12 +2034,12 @@ async fn import_tv_upgrade(
         .map_err(join_failed)??
     };
 
-    let (placed_sidecars, skipped_sidecars) = place_upgrade_sidecars(
+    let (old_subtitles, placed_sidecars, skipped_sidecars) = place_upgrade_sidecars(
         context,
-        &sidecar_pairs,
-        &mut old_subtitles,
-        relative,
-        target,
+        sidecar_pairs,
+        old_subtitles,
+        relative.to_owned(),
+        target.to_path_buf(),
     )
     .await?;
     swap_failpoint("discard", target)?;
@@ -2246,6 +2230,9 @@ pub(crate) async fn import_tv_with(
     let known_files = db::shows::files_of(context.db, show_id)
         .await
         .map_err(failed)?;
+    let known_links = db::shows::file_links_of(context.db, &[show_id])
+        .await
+        .map_err(failed)?;
 
     let mut placed: Vec<TvPlaced> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
@@ -2399,16 +2386,25 @@ pub(crate) async fn import_tv_with(
                 .to_owned();
             season_dir = target.parent().unwrap_or(&show_dir).to_path_buf();
             if existing.show_profile_id == Some(profile_id) && target.exists() {
-                let pending_old_id = stored_plan
-                    .files
+                let linked_ids: std::collections::HashSet<i32> = known_links
                     .iter()
-                    .find(|entry| {
-                        entry.source == source.to_string_lossy()
-                            || same_name(&entry.relative_path, &relative)
-                    })
-                    .and_then(|entry| entry.old_file_id);
-                if !same_placement(source, &target) || pending_old_id == Some(existing.id) {
-                    old_file_id = Some(existing.id);
+                    .filter(|link| link.episode_file_id == existing.id)
+                    .map(|link| link.episode_id)
+                    .collect();
+                if linked_ids == ids.iter().copied().collect() {
+                    let pending_old_id = stored_plan
+                        .files
+                        .iter()
+                        .find(|entry| {
+                            entry.source == source.to_string_lossy()
+                                || same_name(&entry.relative_path, &relative)
+                        })
+                        .and_then(|entry| entry.old_file_id);
+                    if !same_placement_off_thread(source, &target).await
+                        || pending_old_id == Some(existing.id)
+                    {
+                        old_file_id = Some(existing.id);
+                    }
                 }
             }
         }
@@ -2512,7 +2508,7 @@ pub(crate) async fn import_tv_with(
                 linked.iter().map(|episode| episode.id).collect();
             if linked_ids == ids.iter().copied().collect() && target.exists() {
                 if existing.show_profile_id.is_none() {
-                    if !same_placement(&source, &target) {
+                    if !same_placement_off_thread(&source, &target).await {
                         if first_error.is_none() {
                             first_error = Some(ImportError::Invalid(format!(
                                 "the target {} already exists",
@@ -2557,7 +2553,7 @@ pub(crate) async fn import_tv_with(
                                 continue;
                             }
                         };
-                    let hardlinked = is_hardlink(&source, &target);
+                    let hardlinked = is_hardlink_off_thread(&source, &target).await;
                     placed.push(TvPlaced {
                         file_id: existing.id,
                         target,
@@ -2576,7 +2572,7 @@ pub(crate) async fn import_tv_with(
                     })
                     .and_then(|entry| entry.old_file_id);
                 let pending_upgrade = stored_old_id == Some(existing.id);
-                if same_placement(&source, &target) && !pending_upgrade {
+                if same_placement_off_thread(&source, &target).await && !pending_upgrade {
                     let deleted_files =
                         match replace_covered_episodes(context, &show_dir, existing, &ids, &[])
                             .await
@@ -2589,7 +2585,7 @@ pub(crate) async fn import_tv_with(
                                 continue;
                             }
                         };
-                    let hardlinked = is_hardlink(&source, &target);
+                    let hardlinked = is_hardlink_off_thread(&source, &target).await;
                     placed.push(TvPlaced {
                         file_id: existing.id,
                         target,
@@ -2837,7 +2833,16 @@ pub(crate) async fn import_tv_with(
             continue;
         }
         let relative = entry.relative_path.clone();
-        let target = show_dir.join(&relative);
+        let planned_target = show_dir.join(&relative);
+        let known = db::shows::files_of(context.db, show_id)
+            .await
+            .map_err(failed)?;
+        let existing = known
+            .iter()
+            .find(|file| same_name(&file.relative_path, &relative));
+        let target = existing
+            .map(|file| show_dir.join(&file.relative_path))
+            .unwrap_or(planned_target);
         if !target.exists() {
             if first_error.is_none() {
                 first_error = Some(ImportError::NotFound(format!(
@@ -2847,13 +2852,7 @@ pub(crate) async fn import_tv_with(
             }
             continue;
         }
-        let known = db::shows::files_of(context.db, show_id)
-            .await
-            .map_err(failed)?;
-        if let Some(existing) = known
-            .iter()
-            .find(|file| same_name(&file.relative_path, &relative))
-        {
+        if let Some(existing) = existing {
             if existing.show_profile_id.is_some() && existing.show_profile_id != Some(profile_id) {
                 if first_error.is_none() {
                     first_error = Some(ImportError::Invalid(format!(
@@ -2935,7 +2934,7 @@ pub(crate) async fn import_tv_with(
                             show_dir: &show_dir,
                             source: &source,
                             target: &target,
-                            relative: &relative,
+                            relative: &existing.relative_path,
                             old: existing,
                             ids: &entry.episode_ids,
                             release_group: entry.release_group.as_deref(),
@@ -4278,17 +4277,172 @@ fn sibling_relative(relative: &str, name: &std::ffi::OsStr) -> String {
     }
 }
 
+fn metadata_len(path: &Path) -> Result<Option<u64>, ImportError> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(Some(meta.len())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(ImportError::Io(io::Error::new(
+            error.kind(),
+            format!("{}: {error}", path.display()),
+        ))),
+    }
+}
+
+fn canonical_or_none(path: &Path) -> Result<Option<PathBuf>, ImportError> {
+    match std::fs::canonicalize(path) {
+        Ok(path) => Ok(Some(path)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(ImportError::Io(io::Error::new(
+            error.kind(),
+            format!("{}: {error}", path.display()),
+        ))),
+    }
+}
+
+fn same_canonical_entry(source: &Path, target: &Path) -> Result<bool, ImportError> {
+    let source = canonical_or_none(source)?;
+    let target = canonical_or_none(target)?;
+    Ok(matches!(
+        (source, target),
+        (Some(source), Some(target)) if source == target
+    ))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SourceInspection {
+    source_available: bool,
+    size: u64,
+    same_entry: bool,
+    same_placement: bool,
+    hardlinked: bool,
+}
+
+fn inspect_source(source: &Path, target: &Path) -> Result<SourceInspection, ImportError> {
+    let source_size = metadata_len(source)?;
+    let same_entry = match source_size {
+        Some(_) => same_canonical_entry(source, target)?,
+        None => false,
+    };
+    let size = match source_size {
+        Some(size) => size,
+        None => metadata_len(target)?.ok_or_else(|| {
+            ImportError::NotFound(format!("the target {} does not exist", target.display()))
+        })?,
+    };
+    let source_available = source_size.is_some();
+    let same = source_available && (same_entry || same_placement(source, target));
+    let hardlinked = source_available && !same_entry && is_hardlink(source, target);
+    Ok(SourceInspection {
+        source_available,
+        size,
+        same_entry,
+        same_placement: same,
+        hardlinked,
+    })
+}
+
+async fn inspect_source_off_thread(
+    source: &Path,
+    target: &Path,
+) -> Result<SourceInspection, ImportError> {
+    let source = source.to_path_buf();
+    let target = target.to_path_buf();
+    tokio::task::spawn_blocking(move || inspect_source(&source, &target))
+        .await
+        .map_err(join_failed)?
+}
+
+async fn same_placement_off_thread(source: &Path, target: &Path) -> bool {
+    let source = source.to_path_buf();
+    let target = target.to_path_buf();
+    match tokio::task::spawn_blocking(move || same_placement(&source, &target)).await {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(%error, "could not compare the source and target files");
+            false
+        }
+    }
+}
+
+async fn is_hardlink_off_thread(source: &Path, target: &Path) -> bool {
+    let source = source.to_path_buf();
+    let target = target.to_path_buf();
+    match tokio::task::spawn_blocking(move || is_hardlink(&source, &target)).await {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(%error, "could not compare the source and target files");
+            false
+        }
+    }
+}
+
+async fn remove_moved_source(source: &Path, target: &Path) -> Result<(), ImportError> {
+    let source = source.to_path_buf();
+    let target = target.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        swap_failpoint("remove_source", &target)?;
+        if let Err(error) = remove_file_clearing_readonly(&source) {
+            return Err(ImportError::Failed(format!(
+                "could not remove moved source {}: {error}",
+                source.display()
+            )));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(join_failed)?
+}
+
 /// Backs `source` up into `bin` at `relative`, leaving `source` in place.
 /// A hardlink is used when possible, otherwise a synced copy through a
-/// temporary file.
+/// temporary file. A failed backup removes its empty timestamp folder.
 fn backup_to_bin(bin: &Path, source: &Path, relative: &str) -> Result<(), ImportError> {
-    let target =
+    let reservation =
         crate::recycle_bin::reserve_in_bin(bin, source, relative).map_err(ImportError::Io)?;
-    match std::fs::hard_link(source, &target) {
+    let target = reservation.target();
+    let result = match std::fs::hard_link(source, target) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Err(ImportError::Io(error)),
-        Err(_) => write_temp_file(&target, |temp| copy_file(source, temp)).map_err(ImportError::Io),
+        Err(_) => write_temp_file(target, |temp| copy_file(source, temp)).map_err(ImportError::Io),
+    };
+    match result {
+        Ok(()) => {
+            reservation.commit();
+            Ok(())
+        }
+        Err(error) => {
+            drop(reservation);
+            Err(error)
+        }
     }
+}
+
+fn ensure_backup(
+    backed_up: &mut bool,
+    bin: Option<&Path>,
+    target: &Path,
+    relative: &str,
+) -> Result<(), ImportError> {
+    if *backed_up {
+        return Ok(());
+    }
+    if let Some(bin) = bin {
+        swap_failpoint("backup", target)?;
+        backup_to_bin(bin, target, relative)?;
+    }
+    *backed_up = true;
+    Ok(())
+}
+
+fn devices_differ(source: &Path, target: &Path) -> bool {
+    match (device_of(source), device_of(target)) {
+        (Some(source), Some(target)) => source != target,
+        _ => false,
+    }
+}
+
+fn validate_temp_path(target: &Path) -> Result<(), ImportError> {
+    temp_path(target).map(|_| ()).map_err(ImportError::Io)
 }
 
 /// Copies `source` into `target` over several steps for a cross-device move:
@@ -4318,29 +4472,44 @@ fn move_cross_device_over(
 }
 
 /// Puts `source` over `target`, keeping the target present until the new
-/// content is renamed over it. The old target is copied into the recycle
-/// bin before this call by the upgrade path.
+/// content is renamed over it. Path, source and free-space checks run before
+/// the old target is copied into the recycle bin.
 fn replace_video_file(
     source: &Path,
     target: &Path,
+    relative: &str,
+    bin: Option<&Path>,
     use_hardlinks: bool,
     skip_free_space: bool,
     move_source: bool,
 ) -> Result<Placement, ImportError> {
+    if same_canonical_entry(source, target)? {
+        return Ok(Placement {
+            hardlinked: false,
+            cross_device: false,
+        });
+    }
     check_path(target)?;
-    let size = std::fs::metadata(source)
-        .map_err(|error| {
-            ImportError::Io(io::Error::new(
-                error.kind(),
-                format!("{}: {error}", source.display()),
-            ))
-        })?
-        .len();
+    let size = metadata_len(source)?.ok_or_else(|| {
+        ImportError::NotFound(format!("the source {} does not exist", source.display()))
+    })?;
     swap_failpoint("place", target)?;
+    let mut backed_up = false;
     if move_source {
-        if take_force_cross_device(target) {
-            return move_cross_device_over(source, target, size, skip_free_space);
+        let cross = take_force_cross_device(target) || devices_differ(source, target);
+        if cross {
+            validate_temp_path(target)?;
+            if !skip_free_space {
+                check_free_space(target.parent().unwrap_or(target), size)?;
+            }
+            ensure_backup(&mut backed_up, bin, target, relative)?;
+            move_cross_device_over(source, target, size, skip_free_space)?;
+            return Ok(Placement {
+                hardlinked: false,
+                cross_device: true,
+            });
         }
+        ensure_backup(&mut backed_up, bin, target, relative)?;
         return match std::fs::rename(source, target) {
             Ok(()) => Ok(Placement {
                 hardlinked: false,
@@ -4350,14 +4519,23 @@ fn replace_video_file(
                 tracing::warn!(
                     source = %source.display(),
                     target = %target.display(),
-                    "move crosses filesystems; copying then removing the source"
+                    "move crosses filesystems; copying instead"
                 );
-                move_cross_device_over(source, target, size, skip_free_space)
+                if !skip_free_space {
+                    check_free_space(target.parent().unwrap_or(target), size)?;
+                }
+                move_cross_device_over(source, target, size, skip_free_space)?;
+                Ok(Placement {
+                    hardlinked: false,
+                    cross_device: true,
+                })
             }
             Err(error) => Err(ImportError::Io(error)),
         };
     }
-    if use_hardlinks {
+    if use_hardlinks && !devices_differ(source, target) {
+        validate_temp_path(target)?;
+        ensure_backup(&mut backed_up, bin, target, relative)?;
         match write_temp_file(target, |temp| std::fs::hard_link(source, temp)) {
             Ok(()) => {
                 return Ok(Placement {
@@ -4374,10 +4552,20 @@ fn replace_video_file(
             }
             Err(error) => return Err(ImportError::Io(error)),
         }
+        if !skip_free_space {
+            check_free_space(target.parent().unwrap_or(target), size)?;
+        }
+        write_temp_file(target, |temp| copy_file(source, temp)).map_err(ImportError::Io)?;
+        return Ok(Placement {
+            hardlinked: false,
+            cross_device: true,
+        });
     }
+    validate_temp_path(target)?;
     if !skip_free_space {
         check_free_space(target.parent().unwrap_or(target), size)?;
     }
+    ensure_backup(&mut backed_up, bin, target, relative)?;
     write_temp_file(target, |temp| copy_file(source, temp)).map_err(ImportError::Io)?;
     Ok(Placement {
         hardlinked: false,
@@ -4473,10 +4661,42 @@ async fn prepare_old_subtitles(
 /// bin when one is set; a collision with any other file is skipped.
 async fn place_upgrade_sidecars(
     context: &Context<'_>,
+    pairs: Vec<(PathBuf, PathBuf)>,
+    mut old_subtitles: crate::subtitles::SubtitleDiscard,
+    old_relative: String,
+    target_video: PathBuf,
+) -> Result<
+    (
+        crate::subtitles::SubtitleDiscard,
+        Vec<PathBuf>,
+        Vec<PathBuf>,
+    ),
+    ImportError,
+> {
+    let bin = context.recycle_bin.clone();
+    let use_hardlinks = context.use_hardlinks;
+    tokio::task::spawn_blocking(move || {
+        let (placed, skipped) = place_upgrade_sidecars_blocking(
+            &pairs,
+            &mut old_subtitles,
+            &old_relative,
+            &target_video,
+            bin.as_deref(),
+            use_hardlinks,
+        )?;
+        Ok((old_subtitles, placed, skipped))
+    })
+    .await
+    .map_err(join_failed)?
+}
+
+fn place_upgrade_sidecars_blocking(
     pairs: &[(PathBuf, PathBuf)],
     old_subtitles: &mut crate::subtitles::SubtitleDiscard,
     old_relative: &str,
     target_video: &Path,
+    bin: Option<&Path>,
+    use_hardlinks: bool,
 ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), ImportError> {
     let mut placed = Vec::new();
     let mut skipped = Vec::new();
@@ -4488,7 +4708,7 @@ async fn place_upgrade_sidecars(
         }
         if destination.exists() {
             if old_subtitles.contains(destination) {
-                if let Some(bin) = context.recycle_bin.as_deref() {
+                if let Some(bin) = bin {
                     let name = destination.file_name().unwrap_or_default();
                     let relative = sibling_relative(old_relative, name);
                     swap_failpoint("sidecar_backup", target_video)?;
@@ -4505,7 +4725,7 @@ async fn place_upgrade_sidecars(
             }
         }
         swap_failpoint("sidecar", target_video)?;
-        place_sidecar_over(source, destination, context.use_hardlinks)?;
+        place_sidecar_over(source, destination, use_hardlinks)?;
         placed.push(destination.clone());
     }
     old_subtitles.retain_outside(&placed);
@@ -7351,5 +7571,259 @@ mod tests {
                 .join("Example Show - S01E01 - Episode 1 WEBDL-1080p Proper.mkv")
                 .exists()
         );
+    }
+
+    #[tokio::test]
+    async fn a_pending_movie_upgrade_with_the_target_as_its_source_keeps_the_only_copy() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let first = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
+        let source = downloads.path().join("The.Matrix.1999.1080p.BluRay.mkv");
+        fs::write(&source, b"movie").unwrap();
+        let title = "The.Matrix.1999.2160p.BluRay";
+        let one = add_download(&db, movie_id, profiles[0], 7, &source).await;
+        let mut context = context(&db).await;
+        context.recycle_bin = Some(bin.path().to_path_buf());
+        let old = import_with(&context, one).await.unwrap();
+        let target = old.target.clone().expect("the old movie target");
+        let old_file = db::movies::files_of(&db, movie_id).await.unwrap()[0].clone();
+
+        let client = sab_client(&db).await;
+        let two = movie_sab_download(&db, movie_id, profiles[0], client, 7, title, &target).await;
+        let plan = serde_json::json!({ "files": [{
+            "source": target.to_string_lossy(),
+            "relative_path": old_file.relative_path,
+            "old_file_id": old_file.id,
+        }] });
+        db::downloads::set_import_plan(&db, two, Some(plan))
+            .await
+            .unwrap();
+
+        import_with(&context, two).await.unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"movie");
+        assert!(
+            fs::read_dir(bin.path()).unwrap().next().is_none(),
+            "the same file must not be copied into the recycle bin"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pending_tv_upgrade_with_the_target_as_its_source_keeps_the_only_copy() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let old_downloads = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let (show_id, episode_ids, profile_id) = seed_show(&db, library.path()).await;
+        let client = sab_client(&db).await;
+        let old_title = "Example.Show.S01E01.1080p.WEBDL.x264-OLD";
+        let old_source = old_downloads.path().join(format!("{old_title}.mkv"));
+        fs::write(&old_source, b"episode").unwrap();
+        let one = show_download(
+            &db,
+            show_id,
+            profile_id,
+            vec![episode_ids[0]],
+            old_title,
+            Some(client),
+            &old_source,
+        )
+        .await;
+        let mut context = context(&db).await;
+        context.recycle_bin = Some(bin.path().to_path_buf());
+        let old = import_tv_with(&context, one).await.unwrap();
+        let target = old.targets[0].clone();
+        let old_file = db::shows::files_of(&db, show_id).await.unwrap()[0].clone();
+
+        let new_title = "Example.Show.S01E01.1080p.WEBDL.x264-NEW";
+        let two = show_download(
+            &db,
+            show_id,
+            profile_id,
+            vec![episode_ids[0]],
+            new_title,
+            Some(client),
+            &target,
+        )
+        .await;
+        let plan = serde_json::json!({ "files": [{
+            "source": target.to_string_lossy(),
+            "relative_path": old_file.relative_path,
+            "episode_ids": [episode_ids[0]],
+            "old_file_id": old_file.id,
+        }] });
+        db::downloads::set_import_plan(&db, two, Some(plan))
+            .await
+            .unwrap();
+
+        import_tv_with(&context, two).await.unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"episode");
+        assert!(
+            fs::read_dir(bin.path()).unwrap().next().is_none(),
+            "the same file must not be copied into the recycle bin"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_path_check_failure_does_not_add_a_copy_to_the_bin() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let old_downloads = tempfile::tempdir().unwrap();
+        let new_downloads = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let first = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
+        let client = sab_client(&db).await;
+        let old_source = old_downloads
+            .path()
+            .join("The.Matrix.1999.1080p.BluRay.mkv");
+        fs::write(&old_source, b"old movie").unwrap();
+        let new_source = new_downloads
+            .path()
+            .join("The.Matrix.1999.1080p.BluRay.mkv");
+        fs::write(&new_source, b"new movie").unwrap();
+        let title = "The.Matrix.1999.2160p.BluRay";
+        let one = add_download(&db, movie_id, profiles[0], 7, &old_source).await;
+        let mut context = context(&db).await;
+        context.recycle_bin = Some(bin.path().to_path_buf());
+        let old = import_with(&context, one).await.unwrap();
+        let target = old.target.clone().expect("the old movie target");
+        let two =
+            movie_sab_download(&db, movie_id, profiles[0], client, 7, title, &new_source).await;
+
+        fail_next_swap_step("place", &target);
+        import_with(&context, two).await.unwrap_err();
+
+        assert!(
+            fs::read_dir(bin.path()).unwrap().next().is_none(),
+            "a failed check before the swap must not add a bin copy"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_bin_backup_leaves_no_empty_timestamp_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let missing = dir.path().join("missing.mkv");
+        let error = backup_to_bin(&bin, &missing, "Movies/missing.mkv").unwrap_err();
+        assert!(matches!(error, ImportError::Io(_)), "{error:?}");
+        let entries: Vec<_> = fs::read_dir(&bin).unwrap().flatten().collect();
+        assert!(
+            entries.is_empty(),
+            "empty timestamp folder left: {entries:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_same_name_movie_upgrade_discards_an_old_sidecar_with_a_different_case() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let old_downloads = tempfile::tempdir().unwrap();
+        let new_downloads = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let first = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
+        let old_stem = "The.Matrix.1999.1080p.BluRay";
+        let old_source = old_downloads.path().join(format!("{old_stem}.mkv"));
+        fs::write(&old_source, b"old movie").unwrap();
+        fs::write(
+            old_downloads.path().join(format!("{old_stem}.EN.srt")),
+            b"old en",
+        )
+        .unwrap();
+        let one = add_download(&db, movie_id, profiles[0], 7, &old_source).await;
+        let mut context = context(&db).await;
+        context.recycle_bin = Some(bin.path().to_path_buf());
+        import_with(&context, one).await.unwrap();
+        let dir = library.path().join("The Matrix (1999)");
+        let old_sidecar = dir.join("The Matrix (1999) Bluray-1080p.EN.srt");
+        assert_eq!(fs::read(&old_sidecar).unwrap(), b"old en");
+
+        let new_stem = "The.Matrix.1999.1080p.BluRay.REPACK";
+        let new_source = new_downloads.path().join(format!("{new_stem}.mkv"));
+        fs::write(&new_source, b"new movie").unwrap();
+        fs::write(
+            new_downloads.path().join(format!("{new_stem}.en.srt")),
+            b"new en",
+        )
+        .unwrap();
+        let two = add_download(&db, movie_id, profiles[0], 7, &new_source).await;
+        import_with(&context, two).await.unwrap();
+
+        assert!(
+            !old_sidecar.exists(),
+            "old uppercase sidecar must be discarded"
+        );
+        assert!(bin_has_bytes(bin.path(), b"old en"));
+        assert_eq!(
+            fs::read(dir.join("The Matrix (1999) Bluray-1080p.en.srt")).unwrap(),
+            b"new en"
+        );
+    }
+
+    #[test]
+    fn a_source_metadata_error_is_not_treated_as_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.mkv");
+        fs::write(&target, b"old").unwrap();
+        #[cfg(unix)]
+        let source = {
+            use std::os::unix::ffi::OsStringExt;
+            PathBuf::from(std::ffi::OsString::from_vec(b"bad\0name.mkv".to_vec()))
+        };
+        #[cfg(windows)]
+        let source = {
+            use std::os::windows::ffi::OsStringExt;
+            let wide: Vec<u16> = "bad\0name.mkv".encode_utf16().collect();
+            PathBuf::from(std::ffi::OsString::from_wide(&wide))
+        };
+        let error = inspect_source(&source, &target).unwrap_err();
+        assert!(matches!(error, ImportError::Io(_)), "{error:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pending_movie_upgrade_with_a_symlink_to_the_target_keeps_the_only_copy() {
+        use std::os::unix::fs::symlink;
+
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let first = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
+        let source = downloads.path().join("The.Matrix.1999.1080p.BluRay.mkv");
+        fs::write(&source, b"movie").unwrap();
+        let title = "The.Matrix.1999.2160p.BluRay";
+        let one = add_download(&db, movie_id, profiles[0], 7, &source).await;
+        let mut context = context(&db).await;
+        context.recycle_bin = Some(bin.path().to_path_buf());
+        let old = import_with(&context, one).await.unwrap();
+        let target = old.target.clone().expect("the old movie target");
+        let old_file = db::movies::files_of(&db, movie_id).await.unwrap()[0].clone();
+
+        let link = downloads.path().join("linked.mkv");
+        symlink(&target, &link).unwrap();
+        let client = sab_client(&db).await;
+        let two = movie_sab_download(&db, movie_id, profiles[0], client, 7, title, &link).await;
+        let plan = serde_json::json!({ "files": [{
+            "source": link.to_string_lossy(),
+            "relative_path": old_file.relative_path,
+            "old_file_id": old_file.id,
+        }] });
+        db::downloads::set_import_plan(&db, two, Some(plan))
+            .await
+            .unwrap();
+
+        import_with(&context, two).await.unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"movie");
+        assert!(link.symlink_metadata().is_ok(), "the symlink source stays");
+        assert!(fs::read_dir(bin.path()).unwrap().next().is_none());
     }
 }
