@@ -1798,6 +1798,7 @@ pub(crate) async fn import_tv_with(
         let parsed = unseenarr_core::tv_release::parse(&source_name);
         let mut ids = unseenarr_core::scoring::matched_episode_ids(&parsed, &tv_episodes);
         if ids.is_empty()
+            && parsed.seasons.is_empty()
             && !parsed.episodes.is_empty()
             && let Some(parent) = source.parent()
             && let Some(season) = folder_season(

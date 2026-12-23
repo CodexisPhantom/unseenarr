@@ -299,6 +299,10 @@ static MINISERIES_PART_WORD: LazyLock<Regex> = LazyLock::new(|| {
 static MINISERIES_X_OF_Y: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?i)[-. \s]+(\d{1,2})of(\d{1,2})(?:\b|$)"));
 static MINISERIES_E_SINGLE: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)[-. \s]+e(\d{2})(?:\b|$)"));
+/// A file name that starts with the episode number alone, such as
+/// `03 - Title.mkv`. The season comes from the folder when there is one.
+static LEADING_EPISODE: LazyLock<Regex> = LazyLock::new(|| re(r"^(\d{1,3})[ \t]*-[ \t]+"));
+
 static SEE_SINGLE: LazyLock<Regex> = LazyLock::new(|| re(r"[-.\s]+([1-9])([0-9]{2})(?:\b|$)"));
 static SSEE_SINGLE: LazyLock<Regex> = LazyLock::new(|| re(r"[-.\s]+(\d{2})([0-9]{2})(?:\b|$)"));
 
@@ -628,6 +632,9 @@ fn match_numbering(body: &str, masked: &str, has_subgroup: bool) -> NumberingMat
         return m;
     }
     if let Some(m) = match_standard_se_glued(masked) {
+        return m;
+    }
+    if let Some(m) = match_leading_episode(masked) {
         return m;
     }
     fallback_numbering(body, masked)
@@ -1878,6 +1885,29 @@ fn word_number(word: &str) -> Option<u16> {
         "nine" => Some(9),
         _ => None,
     }
+}
+
+fn match_leading_episode(masked: &str) -> Option<NumberingMatch> {
+    let c = LEADING_EPISODE.captures(masked)?;
+    let full = c.get(0)?;
+    let ep: u16 = c[1].parse().ok()?;
+    if ep == 0 {
+        return None;
+    }
+    Some(NumberingMatch {
+        title_end: 0,
+        tags_start: full.end(),
+        quality_start: 0,
+        seasons: Vec::new(),
+        episodes: vec![ep],
+        absolute_episodes: Vec::new(),
+        air_date: None,
+        release_type: TvReleaseType::Episode,
+        is_split_episode: false,
+        is_special: false,
+        is_partial_season: false,
+        part: None,
+    })
 }
 
 fn fallback_numbering(body: &str, masked: &str) -> NumberingMatch {

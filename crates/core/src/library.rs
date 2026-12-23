@@ -231,7 +231,9 @@ pub fn match_episode_file(
             .map(|episode| (episode.season_number, episode.episode_number))
             .collect();
     }
-    let Some(season) = folder_season.filter(|_| !parsed.episodes.is_empty()) else {
+    let Some(season) =
+        folder_season.filter(|_| parsed.seasons.is_empty() && !parsed.episodes.is_empty())
+    else {
         return Vec::new();
     };
     episodes
@@ -477,6 +479,10 @@ mod tests {
             [(1, 3)]
         );
         assert!(match_episode_file(&seasonless, &episodes, None).is_empty());
+        // A season in the name wins over the season folder.
+        assert!(matched("Test Show - S02E03.mkv", Some(1)).is_empty());
+        // A bare episode number takes the season folder's.
+        assert_eq!(matched("03 - Title.mkv", Some(1)), [(1, 3)]);
         assert!(matched("random.mkv", Some(1)).is_empty());
         assert!(matched("Test Show - S09E01.mkv", None).is_empty());
     }

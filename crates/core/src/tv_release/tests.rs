@@ -526,6 +526,15 @@ fn special_edge_cases_revisions_dates_and_groups() {
 }
 
 #[test]
+fn a_leading_episode_number_has_no_season() {
+    let parsed = parse("03 - Title.mkv");
+    assert_eq!(parsed.title, "");
+    assert!(parsed.seasons.is_empty());
+    assert_eq!(parsed.episodes, [3]);
+    assert_eq!(parsed.release_type, TvReleaseType::Episode);
+}
+
+#[test]
 fn odd_and_adversarial_inputs_never_panic() {
     let long = "Show.".repeat(10_000) + "S01E01.1080p.WEB-DL.x264-GROUP";
     let odd = [

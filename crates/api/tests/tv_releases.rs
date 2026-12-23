@@ -7,7 +7,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, Set};
 use db::entities::{
-    custom_formats, downloads, episode_files, episodes, quality_profile_custom_formats,
+    custom_formats, downloads, episode_files, episodes, history, quality_profile_custom_formats,
     quality_profiles, root_folders, seasons, show_aliases, shows,
 };
 use serde_json::{Value, json};
@@ -2365,6 +2365,133 @@ async fn a_season_pack_fixture_imports_every_episode_with_the_sonarr_names() {
         .one(&state.db)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_file_naming_another_season_is_not_imported_for_the_folder() {
+    let (state, _dir) = direct_state().await;
+    enable_episode_renaming(&state).await;
+    let library = tempfile::tempdir().unwrap();
+    let downloads_dir = tempfile::tempdir().unwrap();
+    let (show_id, episode_ids) = seed_show(&state, &library.path().to_string_lossy()).await;
+    let profile_id = attach_import_show_profile(&state, show_id).await;
+    let pack = downloads_dir.path();
+    let season_dir = pack.join("Season 1");
+    std::fs::create_dir_all(&season_dir).unwrap();
+    std::fs::write(
+        season_dir.join("Example.Show.S01E01.1080p.WEBDL.x264-GRP.mkv"),
+        "episode 1",
+    )
+    .unwrap();
+    std::fs::write(
+        season_dir.join("Example.Show.S02E03.1080p.WEBDL.x264-GRP.mkv"),
+        "season 2 episode 3",
+    )
+    .unwrap();
+    std::fs::write(season_dir.join("03 - Title.mkv"), "title 3").unwrap();
+    let download = db::downloads::create_for_show(
+        &state.db,
+        db::downloads::NewShowDownload {
+            show_profile_id: Some(profile_id),
+            show_id,
+            episode_ids: episode_ids.clone(),
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "hash-season-folder".into(),
+            release_title: "Example.Show.S01.1080p.WEBDL.x264-GRP".into(),
+            quality_id: 3,
+            custom_format_score: 0,
+            size: 9_000_000_000,
+            state: "completed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::downloads::set_content_path(&state.db, download.id, &pack.to_string_lossy())
+        .await
+        .unwrap();
+
+    let summary = api::importer::run_pending(&state).await;
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 1,
+            failed: 0
+        }
+    );
+
+    let target_dir = library.path().join("Example Show").join("Season 1");
+    assert_eq!(
+        std::fs::read_to_string(
+            target_dir.join("Example Show - S01E01 - Episode 1 WEBDL-1080p.mkv")
+        )
+        .unwrap(),
+        "episode 1"
+    );
+    assert_eq!(
+        std::fs::read_to_string(
+            target_dir.join("Example Show - S01E03 - Episode 3 WEBDL-1080p.mkv")
+        )
+        .unwrap(),
+        "title 3",
+        "the file with no season in its name must take episode 3 from the folder"
+    );
+    assert!(
+        !target_dir
+            .join("Example Show - S01E02 - Episode 2 WEBDL-1080p.mkv")
+            .exists()
+    );
+    assert!(
+        !std::fs::read_dir(&target_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains("S02E03")),
+        "a file naming season 2 must not be imported under season 1"
+    );
+
+    let files = db::shows::files_of(&state.db, show_id).await.unwrap();
+    let mut relative_paths: Vec<String> = files
+        .iter()
+        .map(|file| file.relative_path.clone())
+        .collect();
+    relative_paths.sort();
+    assert_eq!(
+        relative_paths,
+        [
+            "Season 1/Example Show - S01E01 - Episode 1 WEBDL-1080p.mkv",
+            "Season 1/Example Show - S01E03 - Episode 3 WEBDL-1080p.mkv",
+        ]
+    );
+    let episode_three = files
+        .iter()
+        .find(|file| file.relative_path.contains("S01E03"))
+        .unwrap();
+    let linked = db::shows::episodes_of_file(&state.db, episode_three.id)
+        .await
+        .unwrap();
+    assert_eq!(linked.len(), 1);
+    assert_eq!(linked[0].id, episode_ids[2]);
+
+    let rows = history::Entity::find().all(&state.db).await.unwrap();
+    let skipped: Vec<String> = rows
+        .iter()
+        .filter(|row| row.event == "imported")
+        .filter_map(|row| serde_json::from_str::<Value>(&row.data).ok())
+        .filter_map(|data| data.get("skipped").and_then(Value::as_array).cloned())
+        .flatten()
+        .filter_map(|entry| entry.as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        skipped.iter().any(|entry| {
+            entry.contains("Example.Show.S02E03.1080p.WEBDL.x264-GRP.mkv")
+                && entry.contains("no episode matched")
+        }),
+        "the skipped file must be listed in the history, got {skipped:?}"
+    );
+    assert!(
+        !skipped.iter().any(|entry| entry.contains("03 - Title.mkv")),
+        "the imported title episode is not a skipped file, got {skipped:?}"
+    );
 }
 
 /// A SABnzbd season pack download over a fresh show: three episode files in
