@@ -8,7 +8,9 @@ use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ai::{ChatMessage, Message, Provider, Role, run_tool_loop};
+use ai::{
+    ChatMessage, Message, Provider, Role, ToolOutcome, TurnOptions, TurnSession, run_tool_loop,
+};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, StatusCode};
@@ -19,6 +21,7 @@ use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use unseenarr_core::permission::{EffectivePermissions, Permission};
 use utoipa::{IntoParams, ToSchema};
@@ -935,6 +938,7 @@ struct ChatToolExecutor {
     inner: crate::tools::ApiToolExecutor,
     thread_id: i32,
     ip: ClientIp,
+    actor_name: String,
 }
 
 #[async_trait::async_trait]
@@ -947,26 +951,43 @@ impl ::tools::ToolExecutor for ChatToolExecutor {
         args: serde_json::Value,
         caller: &Caller,
     ) -> Result<serde_json::Value, ::tools::ToolError> {
-        let fresh = refreshed_caller(&self.state, caller).await;
-        let result = match &fresh {
-            Some(fresh) => {
-                let agent = fresh.clone().with_agent("assistant");
-                self.inner.execute(name, args, &agent).await
-            }
-            None => Err(::tools::ToolError::Forbidden),
+        let tool = ::tools::catalog()
+            .get(name)
+            .ok_or_else(|| ::tools::ToolError::UnknownTool(name.to_owned()))?;
+        if tool.risk != ::tools::Risk::Read {
+            return Err(::tools::ToolError::Forbidden);
+        }
+        let fresh = refreshed_caller(&self.state, caller)
+            .await
+            .ok_or(::tools::ToolError::Forbidden)?;
+        let agent = fresh.with_agent("assistant");
+        self.inner.execute(name, args, &agent).await
+    }
+}
+
+#[async_trait::async_trait]
+impl TurnSession for ChatToolExecutor {
+    type Caller = Caller;
+
+    async fn refresh(&self, caller: &Caller) -> Option<(Caller, Vec<::tools::ToolDef>)> {
+        let fresh = refreshed_caller(&self.state, caller).await?;
+        let tools = read_tools_for(&fresh);
+        Some((fresh, tools))
+    }
+
+    async fn audit(&self, caller: &Caller, call: &::ai::ToolCall, outcome: ToolOutcome) {
+        let action = match outcome {
+            ToolOutcome::Ok | ToolOutcome::Failed => "ai.tool_called",
+            ToolOutcome::Denied | ToolOutcome::Unknown => "ai.tool_denied",
         };
-        let actor_caller = fresh.as_ref().unwrap_or(caller);
-        let event = AuditEvent::new("ai.tool_called")
+        let event = AuditEvent::new(action)
             .target("ai_thread", self.thread_id)
-            .data(serde_json::json!({ "tool": name }));
-        record(
-            &self.state,
-            &Actor::of(&self.state, actor_caller).await,
-            &self.ip,
-            event,
-        )
-        .await;
-        result
+            .data(serde_json::json!({
+                "tool": call.name,
+                "outcome": outcome.as_str(),
+            }));
+        let actor = Actor::named(&self.state, caller, &self.actor_name).await;
+        record(&self.state, &actor, &self.ip, event).await;
     }
 }
 
@@ -1012,15 +1033,20 @@ async fn refreshed_caller(state: &AppState, caller: &Caller) -> Option<Caller> {
         }
         None => EffectivePermissions::from_scoped(grants.is_owner, grants.scoped_permissions),
     };
-    if !permissions.has(Permission::AiChat) {
-        return None;
-    }
-    Some(Caller::new(
+    let fresh = Caller::new(
         caller.user_id(),
         permissions,
         caller.api_key(),
         caller.session_id().map(str::to_owned),
-    ))
+    );
+    if !fresh.has(Permission::AiChat) {
+        return None;
+    }
+    match crate::auth_settings::required(state, &fresh).await {
+        Ok(false) => {}
+        Ok(true) | Err(_) => return None,
+    }
+    Some(fresh)
 }
 
 async fn run_turn(
@@ -1052,39 +1078,69 @@ async fn run_turn(
     if parts.is_empty() {
         return;
     }
+    let actor_name = match db::users::find(&state.db, caller.user_id()).await {
+        Ok(Some(detail)) => detail.user.name,
+        _ => caller.user_id().to_owned(),
+    };
     let mut messages: Vec<Message> = conversation(&parts)
         .into_iter()
         .map(Message::from)
         .collect();
-    let tools = read_tools_for(&caller);
     let executor = ChatToolExecutor {
         state: state.clone(),
         inner: crate::tools::ApiToolExecutor::new(state.clone()),
         thread_id,
         ip,
+        actor_name,
     };
     let secrets: Vec<String> = provider_key.into_iter().collect();
     let (sender, mut receiver) = mpsc::unbounded_channel();
+    let mut closed = state.ai_chat.subscribe();
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
     let call = tokio::spawn(async move {
         let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
         run_tool_loop(
             &*provider,
             &executor,
+            &executor,
             &caller,
-            &tools,
             &mut messages,
             sender,
-            &secret_refs,
+            TurnOptions {
+                secrets: &secret_refs,
+                cancel: &task_cancel,
+            },
         )
         .await
     });
-    let mut interrupted = false;
+    enum Stop {
+        Shutdown,
+        Deleted,
+    }
+    let mut stop = None;
     loop {
         tokio::select! {
+            biased;
             () = state.shutdown.cancelled() => {
-                call.abort();
-                interrupted = true;
+                cancel.cancel();
+                stop = Some(Stop::Shutdown);
                 break;
+            }
+            signal = closed.recv() => {
+                match signal {
+                    Ok(signal) if signal.thread_id == thread_id && signal.closed => {
+                        cancel.cancel();
+                        stop = Some(Stop::Deleted);
+                        break;
+                    }
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => {
+                        cancel.cancel();
+                        stop = Some(Stop::Deleted);
+                        break;
+                    }
+                }
             }
             delta = receiver.recv() => {
                 let Some(delta) = delta else { break };
@@ -1100,8 +1156,9 @@ async fn run_turn(
                 ).await {
                     Ok(Some(_)) => state.ai_chat.notify(thread_id),
                     Ok(None) => {
-                        call.abort();
-                        return;
+                        cancel.cancel();
+                        stop = Some(Stop::Deleted);
+                        break;
                     }
                     Err(error) => {
                         tracing::error!(%error, thread = thread_id, "failed to store a chat delta");
@@ -1110,21 +1167,29 @@ async fn run_turn(
             }
         }
     }
-    if interrupted {
-        if let Ok(Some(_)) = db::ai_chat::append_part(
-            &state.db,
-            thread_id,
-            db::ai_chat::ROLE_ASSISTANT,
-            db::ai_chat::KIND_ERROR,
-            "The reply was interrupted by shutdown.",
-        )
-        .await
-        {
-            state.ai_chat.notify(thread_id);
-        }
-        return;
+    if stop.is_some() {
+        cancel.cancel();
     }
-    let outcome: Result<(), String> = match call.await {
+    let outcome = call.await;
+    match stop {
+        Some(Stop::Deleted) => return,
+        Some(Stop::Shutdown) => {
+            if let Ok(Some(_)) = db::ai_chat::append_part(
+                &state.db,
+                thread_id,
+                db::ai_chat::ROLE_ASSISTANT,
+                db::ai_chat::KIND_ERROR,
+                "The reply was interrupted by shutdown.",
+            )
+            .await
+            {
+                state.ai_chat.notify(thread_id);
+            }
+            return;
+        }
+        None => {}
+    }
+    let outcome: Result<(), String> = match outcome {
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => Err(error.to_string()),
         Err(error) => {
@@ -1257,5 +1322,69 @@ mod tests {
         assert_eq!(auto_title("First line\nsecond"), "First line");
         let long = "a".repeat(70);
         assert_eq!(auto_title(&long).chars().count(), 61);
+    }
+
+    #[tokio::test]
+    async fn a_two_factor_requirement_refuses_the_tool_as_forbidden() {
+        use ::tools::ToolExecutor;
+        use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
+        use db::entities::{role_permissions, roles, user_roles};
+
+        let (db, _dir) = db::testing::temp_db().await;
+        db::testing::insert_user(&db, "u1").await;
+        let role = roles::ActiveModel {
+            name: Set("Reader".into()),
+            is_owner: Set(false),
+            created_at: Set(db::now()),
+            updated_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        for permission in ["ai:chat", "library:read"] {
+            role_permissions::ActiveModel {
+                role_id: Set(role.id),
+                permission: Set(permission.into()),
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+        }
+        user_roles::ActiveModel {
+            user_id: Set("u1".into()),
+            role_id: Set(role.id),
+            all_libraries: Set(true),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+        db::settings::set_string(
+            &state.db,
+            crate::auth_settings::REQUIRE_TWO_FACTOR_KEY,
+            "all",
+        )
+        .await
+        .unwrap();
+        let executor = ChatToolExecutor {
+            state: state.clone(),
+            inner: crate::tools::ApiToolExecutor::new(state),
+            thread_id: 1,
+            ip: ClientIp::default(),
+            actor_name: "u1".into(),
+        };
+        let caller = Caller::new(
+            "u1",
+            EffectivePermissions::new(false, ["ai:chat", "library:read"]),
+            None,
+            None,
+        );
+        let error = executor
+            .execute("list_movies", serde_json::json!({}), &caller)
+            .await
+            .unwrap_err();
+        assert_eq!(error, ::tools::ToolError::Forbidden);
+        assert_eq!(error.to_string(), "permission denied");
     }
 }

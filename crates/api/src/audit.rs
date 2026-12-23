@@ -165,15 +165,36 @@ pub struct Actor {
 
 impl Actor {
     /// The user behind a request. The name is read now, so the row keeps it
-    /// after the user is renamed or deleted.
+    /// after the user is renamed or deleted. When the user row is already
+    /// gone, the row keeps the id as the name and stores no actor id, so the
+    /// foreign key does not reject it.
     pub async fn of(state: &AppState, caller: &Caller) -> Self {
-        let name = match db::users::find(&state.db, caller.user_id()).await {
-            Ok(Some(detail)) => detail.user.name,
-            _ => caller.user_id().to_owned(),
+        match db::users::find(&state.db, caller.user_id()).await {
+            Ok(Some(detail)) => Self {
+                user_id: Some(caller.user_id().to_owned()),
+                name: detail.user.name,
+                api_key: caller.api_key(),
+                agent: caller.agent().map(str::to_owned),
+            },
+            _ => Self {
+                user_id: None,
+                name: caller.user_id().to_owned(),
+                api_key: caller.api_key(),
+                agent: caller.agent().map(str::to_owned),
+            },
+        }
+    }
+
+    /// Like [`Actor::of`], with a name captured earlier. When the user row is
+    /// gone the name is kept and `user_id` is `None`.
+    pub async fn named(state: &AppState, caller: &Caller, name: &str) -> Self {
+        let user_id = match db::users::find(&state.db, caller.user_id()).await {
+            Ok(Some(_)) => Some(caller.user_id().to_owned()),
+            _ => None,
         };
         Self {
-            user_id: Some(caller.user_id().to_owned()),
-            name,
+            user_id,
+            name: name.to_owned(),
             api_key: caller.api_key(),
             agent: caller.agent().map(str::to_owned),
         }
