@@ -422,13 +422,23 @@ startup, before the next user message, or when the thread is read with no
 turn running.
 
 During a chat turn the model receives only the catalog's read tools the caller
-may use, with their input schemas. Tool calls run in process with the caller
-attached, and the caller's live permissions and library scope are checked when
-the tool executes. Results return to the model as quoted data with a source
-label, truncated to 8,000 characters, with the provider API key redacted. A
-turn runs at most 8 tool iterations, and an identical repeated call is refused
-in the turn. Each executed call writes an `ai.tool_called` audit row with the
-thread id as target and the tool name in `data`.
+may use, with their input schemas. The worker reloads the caller's permissions,
+library scope, session or API key, and two-factor requirement before each
+provider request and again when a tool executes. A turn whose access is gone
+stops with an `error` part and makes no further provider request. Tools run in
+process through the API router with the caller attached. Results return to the
+model as quoted data with a source label, truncated to 8,000 characters
+including the truncation marker, with the provider API key removed from object
+keys and string values. Text from successive tool iterations is separated by a
+blank line. A turn runs at most 8 tool iterations; the request after the eighth
+offers no tools, and an identical repeated call is refused in the turn.
+
+Every non-duplicate tool call writes an audit row with the thread id as target
+and `tool` and `outcome` in `data`. A call that executes writes
+`ai.tool_called` with outcome `ok` or `failed`. A refused call writes
+`ai.tool_denied` with outcome `denied` for a missing permission, a hidden
+non-read tool, or revoked access, or `unknown` for a name outside the catalog.
+A repeated identical call is refused without a new audit row.
 
 `GET /api/v1/ai/threads/{id}/stream?after=seq` is `text/event-stream`. It
 replays stored parts with `seq` greater than `after` (default 0), then

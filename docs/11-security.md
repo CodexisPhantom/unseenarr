@@ -290,7 +290,8 @@ Action names are `area.verb`: `auth.sign_in`, `auth.sign_in_failed`,
 `role.deleted`, `quality_profile.created`, `quality_profile.updated`,
 `quality_profile.deleted`, `root_folder.created`, `root_folder.deleted`,
 `ai.provider_created`, `ai.provider_updated`, `ai.provider_deleted`,
-`ai.tool_called`, `setting.updated`, `api_key.created`, `api_key.revoked`,
+`ai.tool_called`, `ai.tool_denied`, `setting.updated`, `api_key.created`,
+`api_key.revoked`,
 `notification.created`, `notification.updated`, `notification.deleted`,
 `request.created`, `request.approved`, `request.denied`, `request.cancelled`,
 `request.fulfilled`, `request.failed`, `request.expired` (M11, ADR 0013;
@@ -304,7 +305,9 @@ The verify request that finishes it records the sign-in, and a wrong code
 records a failed sign-in. Confirming TOTP enrolment while already signed
 in records nothing. A failed passkey or two-factor attempt names no user
 and no email. A failed password sign-in names the email that was tried
-and no user. The address is the peer of the
+and no user. AI tool audit rows carry `tool` and `outcome` (`ok`, `failed`,
+`denied` or `unknown`) in `data`; a refused call writes `ai.tool_denied` and
+a repeated identical call is not audited again. The address is the peer of the
 connection, or, when that peer is in `UNSEENARR_TRUSTED_PROXIES`, the
 rightmost untrusted entry of its `X-Forwarded-For` header (the same
 resolution the sign-in rate limiter above uses). Nothing in the app
