@@ -65,6 +65,10 @@ stateDiagram-v2
 
 A SABnzbd job in a post-processing status (`Repairing`, `Extracting`, `Verifying`, `Unpacking`, `Moving`, and the same phase under the names `QuickCheck`, `Running` and `Postprocessing`) is still `Downloading`, not a lost item and not completed. SABnzbd leaves the percentage at 100 during these phases, so the stall clock does not run while the client reports one of them. A job that reaches the SABnzbd history as `Completed` completes the download, and a job recorded as `Failed` fails it with the SABnzbd failure message.
 
+A qBittorrent torrent in `moving`, `checkingUP`, `checkingDL` or `checkingResumeData` is still `Downloading`, not completed and not a lost item. Its byte progress does not move and a move can take longer than the stall limit, so the stall clock does not run while the client reports one of these states. A torrent completes when qBittorrent reports `uploading`, `stalledUP`, `pausedUP`, `stoppedUP`, `queuedUP` or `forcedUP`.
+
+The stored `content_path` follows the path the client reports on every poll of an active download, so a move out of qBittorrent's incomplete folder updates it before the import. A `Completed` row without a path asks the client again on each poll, and a manual retry asks the client for the current path before it imports.
+
 Torrents import by hardlink, or by copy across filesystems, so they keep seeding. Usenet (SABnzbd) imports by move: the client's copy is removed once the library file is in place.
 
 A failed Usenet item is blocklisted and the movie is searched again, so the next best release is grabbed without a manual retry.
@@ -76,7 +80,7 @@ A failed Usenet item is blocklisted and the movie is searched again, so the next
 | Download client unreachable | Keep state, retry on next poll; mark the client unhealthy after 3 consecutive unreachable polls, cleared by a reachable poll | No |
 | Item missing from client (lost) | `Failed` after 2 consecutive polls (1 at startup reconcile); a `Paused` item steps through `Downloading` first | Yes |
 | Client error (torrent `error`/`missingFiles`, SABnzbd job `Failed`) | `Failed` | Yes |
-| Stalled (no progress) | `Failed` after `downloads.stalled_timeout_minutes` without progress, default 360 (6 hours); 0 turns it off. Time while paused, while the client is unreachable, or while SABnzbd reports post-processing does not count. | Yes |
+| Stalled (no progress) | `Failed` after `downloads.stalled_timeout_minutes` without progress, default 360 (6 hours); 0 turns it off. Time while paused, while the client is unreachable, while SABnzbd reports post-processing, or while qBittorrent moves or checks a torrent does not count. | Yes |
 | Import error (path missing, no match, disk full) | `ImportFailed`, no automatic retry, manual retry or manual match to another movie in the queue | No |
 | Manual remove from the queue | `Removed` from any non-final state; refused with 409 `import_in_progress` while an import runs | Only when the remove request asks for it |
 | Indexer error during search | Skip that indexer, back off, do not fail the item | No |

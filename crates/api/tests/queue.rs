@@ -997,3 +997,93 @@ async fn match_refuses_a_download_that_did_not_fail_to_import() {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["code"], "not_import_failed");
 }
+
+#[tokio::test]
+async fn retry_refreshes_the_content_path_from_the_client() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "SID=abc123; HttpOnly; path=/")
+                .set_body_string("Ok."),
+        )
+        .mount(&server)
+        .await;
+    let library = tempfile::tempdir().unwrap();
+    let downloads = tempfile::tempdir().unwrap();
+    let stale = downloads.path().join("incomplete.mkv");
+    let moved = downloads.path().join("complete.mkv");
+    std::fs::write(&moved, b"movie").unwrap();
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .and(query_param("category", "radarr"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "hash": TORRENT_HASH,
+            "name": "The.Matrix.1999.1080p.BluRay",
+            "category": "radarr",
+            "state": "uploading",
+            "progress": 1.0,
+            "size": 10_000_000_000_i64,
+            "amount_left": 0,
+            "dlspeed": 0,
+            "eta": 0,
+            "content_path": moved.to_string_lossy(),
+        }])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (movie_id, profile_id) = app.seed_movie_in(&library.path().to_string_lossy()).await;
+    let client_id = app.create_qb_client(&server.uri()).await;
+    let download = db::downloads::create(
+        &app.state.db,
+        NewDownload {
+            movie_id,
+            movie_profile_id: Some(profile_id),
+            indexer_id: None,
+            download_client_id: Some(client_id),
+            client_download_id: TORRENT_HASH.into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 5,
+            state: "importFailed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::downloads::set_content_path(&app.state.db, download.id, &stale.to_string_lossy())
+        .await
+        .unwrap();
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/queue/{}/retry", download.id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["state"], "imported", "{reply}");
+    let row = db::downloads::find(&app.state.db, download.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, "imported");
+    assert_eq!(
+        row.content_path.as_deref(),
+        Some(moved.to_string_lossy().as_ref())
+    );
+    let files = db::movies::files_of(&app.state.db, movie_id).await.unwrap();
+    assert_eq!(files.len(), 1);
+    assert!(
+        library
+            .path()
+            .join("The Matrix Reloaded (2003)")
+            .join("complete.mkv")
+            .exists()
+    );
+    server.verify().await;
+}
