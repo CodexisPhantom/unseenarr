@@ -1,12 +1,17 @@
 //! MCP over Streamable HTTP at `/mcp` with bearer API keys (issue #520).
 
+use std::collections::BTreeSet;
+
 use api::{AppState, mcp, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
-use db::entities::{movies, root_folders};
+use db::entities::{
+    movies, role_permissions, roles, root_folders, user_role_libraries, user_roles,
+};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
@@ -18,6 +23,7 @@ struct App {
     cookie: String,
     host: String,
     origin: String,
+    base_path: String,
     _dir: TempDir,
 }
 
@@ -25,18 +31,23 @@ impl App {
     async fn new(base_url: Option<&str>) -> Self {
         let (db, dir) = db::testing::temp_db().await;
         let state = AppState::new(db, "test secret", base_url).await.unwrap();
-        let (host, origin) = match base_url {
+        let (host, origin, base_path) = match base_url {
             Some(url) => {
                 let url = url::Url::parse(url).unwrap();
                 let host = match url.port() {
                     Some(port) => format!("{}:{port}", url.host_str().unwrap()),
                     None => url.host_str().unwrap().to_owned(),
                 };
-                (host, url.origin().ascii_serialization())
+                (
+                    host,
+                    url.origin().ascii_serialization(),
+                    url.path().trim_end_matches('/').to_owned(),
+                )
             }
             None => (
                 "unseenarr.test".to_owned(),
                 "http://unseenarr.test".to_owned(),
+                String::new(),
             ),
         };
         let app = Self {
@@ -45,6 +56,7 @@ impl App {
             cookie: String::new(),
             host,
             origin,
+            base_path,
             _dir: dir,
         };
         let body = json!({
@@ -54,7 +66,7 @@ impl App {
         });
         let request = Request::builder()
             .method(Method::POST)
-            .uri("/api/v1/setup")
+            .uri(app.api_path("/api/v1/setup"))
             .header(header::HOST, &app.host)
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_string()))
@@ -74,6 +86,14 @@ impl App {
         let mut app = app;
         app.cookie = cookie;
         app
+    }
+
+    fn api_path(&self, path: &str) -> String {
+        format!("{}{path}", self.base_path)
+    }
+
+    fn mcp_path(&self) -> String {
+        self.api_path("/mcp")
     }
 
     async fn send(&self, request: Request<Body>) -> (StatusCode, HeaderMap, String) {
@@ -97,7 +117,7 @@ impl App {
         let body = json!({ "name": "MCP client", "permissions": permissions });
         let request = Request::builder()
             .method(Method::POST)
-            .uri("/api/v1/me/api-keys")
+            .uri(self.api_path("/api/v1/me/api-keys"))
             .header(header::HOST, &self.host)
             .header(header::ORIGIN, &self.origin)
             .header(header::COOKIE, &self.cookie)
@@ -126,15 +146,14 @@ impl App {
             .method(Method::POST)
             .uri(path)
             .header(header::HOST, host)
+            .header("MCP-Protocol-Version", "2025-11-25")
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, "application/json, text/event-stream");
         if let Some(origin) = origin {
             builder = builder.header(header::ORIGIN, origin);
         }
         if let Some(session) = session {
-            builder = builder
-                .header("Mcp-Session-Id", session)
-                .header("MCP-Protocol-Version", "2025-11-25");
+            builder = builder.header("Mcp-Session-Id", session);
         }
         for (name, value) in headers {
             builder = builder.header(*name, *value);
@@ -143,8 +162,8 @@ impl App {
         self.send(request).await
     }
 
-    /// Opens a session and returns its id.
-    async fn session(&self, key: &str) -> String {
+    /// Completes the stateless MCP handshake. No session id is issued.
+    async fn initialize(&self, key: &str) {
         let authorization = format!("Bearer {key}");
         let body = json!({
             "jsonrpc": "2.0",
@@ -158,7 +177,7 @@ impl App {
         });
         let (status, headers, reply) = self
             .mcp_request(
-                "/mcp",
+                &self.mcp_path(),
                 &body,
                 &self.host,
                 None,
@@ -167,12 +186,10 @@ impl App {
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{reply}");
-        let session = headers
-            .get("mcp-session-id")
-            .expect("a session id")
-            .to_str()
-            .unwrap()
-            .to_owned();
+        assert!(
+            !headers.contains_key("mcp-session-id"),
+            "stateless MCP must not issue a session id"
+        );
         let init = rpc(&reply);
         assert!(
             init["result"]["capabilities"]["tools"].is_object(),
@@ -185,27 +202,26 @@ impl App {
         });
         let (status, _, reply) = self
             .mcp_request(
-                "/mcp",
+                &self.mcp_path(),
                 &initialized,
                 &self.host,
                 None,
-                Some(&session),
+                None,
                 &[("Authorization", &authorization)],
             )
             .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
-        session
     }
 
-    async fn session_call(&self, key: &str, session: &str, body: &Value) -> Value {
+    async fn call(&self, key: &str, body: &Value) -> Value {
         let authorization = format!("Bearer {key}");
         let (status, _, reply) = self
             .mcp_request(
-                "/mcp",
+                &self.mcp_path(),
                 body,
                 &self.host,
                 None,
-                Some(session),
+                None,
                 &[("Authorization", &authorization)],
             )
             .await;
@@ -232,8 +248,18 @@ async fn seed_movie(state: &AppState) -> i32 {
         .await
         .unwrap()
         .expect("default library");
+    seed_movie_in(state, library_id, 603, "The Matrix", "/movies-mcp-test").await
+}
+
+async fn seed_movie_in(
+    state: &AppState,
+    library_id: i32,
+    tmdb_id: i32,
+    title: &str,
+    root_path: &str,
+) -> i32 {
     let root = root_folders::ActiveModel {
-        path: Set("/movies-mcp-test".into()),
+        path: Set(root_path.into()),
         media_kind: Set("movie".into()),
         library_id: Set(library_id),
         created_at: Set(db::now()),
@@ -243,14 +269,14 @@ async fn seed_movie(state: &AppState) -> i32 {
     .await
     .unwrap();
     movies::ActiveModel {
-        tmdb_id: Set(603),
-        title: Set("The Matrix".into()),
-        sort_title: Set("matrix".into()),
+        tmdb_id: Set(tmdb_id),
+        title: Set(title.into()),
+        sort_title: Set(title.to_lowercase()),
         year: Set(1999),
         status: Set("released".into()),
         genres: Set(json!([])),
         root_folder_id: Set(root.id),
-        folder_name: Set("The Matrix (1999)".into()),
+        folder_name: Set(format!("{title} (1999)")),
         monitored: Set(true),
         minimum_availability: Set("released".into()),
         added_at: Set(db::now()),
@@ -258,6 +284,68 @@ async fn seed_movie(state: &AppState) -> i32 {
         ..Default::default()
     }
     .insert(&state.db)
+    .await
+    .unwrap()
+    .id
+}
+
+async fn user_with_key(
+    state: &AppState,
+    user_id: &str,
+    permission: &str,
+    library_ids: Option<&[i32]>,
+    key: &str,
+) -> i32 {
+    db::testing::insert_user(&state.db, user_id).await;
+    let role = roles::ActiveModel {
+        name: Set(format!("MCP role {user_id}")),
+        is_owner: Set(false),
+        created_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    role_permissions::ActiveModel {
+        role_id: Set(role.id),
+        permission: Set(permission.into()),
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    user_roles::ActiveModel {
+        user_id: Set(user_id.into()),
+        role_id: Set(role.id),
+        all_libraries: Set(library_ids.is_none()),
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    if let Some(ids) = library_ids {
+        for library_id in ids {
+            user_role_libraries::ActiveModel {
+                user_id: Set(user_id.into()),
+                role_id: Set(role.id),
+                library_id: Set(*library_id),
+            }
+            .insert(&state.db)
+            .await
+            .unwrap();
+        }
+    }
+    let hash: String = Sha256::digest(key.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    db::api_keys::create(
+        &state.db,
+        user_id,
+        "MCP client",
+        &hash,
+        &key[..8],
+        &BTreeSet::from([permission.to_owned()]),
+    )
     .await
     .unwrap()
     .id
@@ -353,7 +441,10 @@ async fn mcp_requires_a_bearer_api_key() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(headers.contains_key("mcp-session-id"));
+    assert!(
+        !headers.contains_key("mcp-session-id"),
+        "stateless MCP must not issue a session id"
+    );
 }
 
 #[tokio::test]
@@ -363,11 +454,10 @@ async fn tools_list_is_filtered_and_list_movies_runs_and_is_audited() {
     let (reader_key, reader_id) = app.key(&["library:read"]).await;
     let (queue_key, queue_id) = app.key(&["queue:read"]).await;
 
-    let session = app.session(&reader_key).await;
+    app.initialize(&reader_key).await;
     let listed = app
-        .session_call(
+        .call(
             &reader_key,
-            &session,
             &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
         )
         .await;
@@ -382,9 +472,8 @@ async fn tools_list_is_filtered_and_list_movies_runs_and_is_audited() {
     assert!(names.contains(&"get_health"), "{names:?}");
 
     let called = app
-        .session_call(
+        .call(
             &reader_key,
-            &session,
             &json!({
                 "jsonrpc": "2.0",
                 "id": 3,
@@ -415,11 +504,10 @@ async fn tools_list_is_filtered_and_list_movies_runs_and_is_audited() {
     assert_eq!(audit["items"][0]["targetId"], "list_movies");
 
     // A key without library:read does not see the movie tools and cannot call them.
-    let queue_session = app.session(&queue_key).await;
+    app.initialize(&queue_key).await;
     let listed = app
-        .session_call(
+        .call(
             &queue_key,
-            &queue_session,
             &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
         )
         .await;
@@ -432,9 +520,8 @@ async fn tools_list_is_filtered_and_list_movies_runs_and_is_audited() {
     assert_eq!(names, vec!["get_health"]);
 
     let denied = app
-        .session_call(
+        .call(
             &queue_key,
-            &queue_session,
             &json!({
                 "jsonrpc": "2.0",
                 "id": 3,
@@ -463,12 +550,11 @@ async fn tools_list_is_filtered_and_list_movies_runs_and_is_audited() {
 async fn tool_errors_and_unknown_tools_are_reported_and_audited() {
     let app = App::new(None).await;
     let (key, key_id) = app.key(&["library:read"]).await;
-    let session = app.session(&key).await;
+    app.initialize(&key).await;
 
     let bad_args = app
-        .session_call(
+        .call(
             &key,
-            &session,
             &json!({
                 "jsonrpc": "2.0",
                 "id": 2,
@@ -482,9 +568,8 @@ async fn tool_errors_and_unknown_tools_are_reported_and_audited() {
     assert!(text.contains("invalid arguments"), "{text}");
 
     let unknown = app
-        .session_call(
+        .call(
             &key,
-            &session,
             &json!({
                 "jsonrpc": "2.0",
                 "id": 3,
@@ -582,6 +667,28 @@ async fn mcp_validates_host_and_origin() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     let problem: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(problem["code"], "invalid_host");
+
+    // Host and Origin are checked before the API key is looked up.
+    let (status, _, body) = app
+        .mcp_request("/mcp", &initialize, "evil.example.com", None, None, &[])
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let problem: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(problem["code"], "invalid_host");
+
+    let (status, _, body) = app
+        .mcp_request(
+            "/mcp",
+            &initialize,
+            "unseenarr.example.com",
+            Some("https://evil.example.com"),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let problem: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(problem["code"], "invalid_origin");
 }
 
 #[tokio::test]
@@ -687,4 +794,425 @@ async fn mcp_can_be_disabled_with_the_setting() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn duplicate_authorization_origin_and_host_headers_are_rejected() {
+    let app = App::new(None).await;
+    let (key, _) = app.key(&["library:read"]).await;
+    let authorization = format!("Bearer {key}");
+    let initialize = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": { "name": "test", "version": "1.0" }
+        }
+    });
+
+    // Two Authorization headers are rejected even when both carry the same key.
+    let (status, _, body) = app
+        .mcp_request(
+            "/mcp",
+            &initialize,
+            &app.host,
+            None,
+            None,
+            &[
+                ("Authorization", &authorization),
+                ("Authorization", &authorization),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+    // A duplicate Host header is rejected.
+    let (status, _, body) = app
+        .mcp_request(
+            "/mcp",
+            &initialize,
+            &app.host,
+            None,
+            None,
+            &[("Host", &app.host), ("Authorization", &authorization)],
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let problem: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(problem["code"], "invalid_host");
+
+    // A duplicate Origin header is rejected.
+    let (status, _, body) = app
+        .mcp_request(
+            "/mcp",
+            &initialize,
+            &app.host,
+            Some(&app.origin),
+            None,
+            &[("Origin", &app.origin), ("Authorization", &authorization)],
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let problem: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(problem["code"], "invalid_origin");
+}
+
+#[tokio::test]
+async fn unknown_tool_names_are_truncated_in_the_audit_log() {
+    let app = App::new(None).await;
+    let (key, _) = app.key(&["library:read"]).await;
+    app.initialize(&key).await;
+    let long_name = "é".repeat(200);
+    let unknown = app
+        .call(
+            &key,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": long_name, "arguments": {} }
+            }),
+        )
+        .await;
+    assert_eq!(unknown["error"]["code"], json!(-32601), "{unknown}");
+
+    let (status, audit) = app
+        .json(
+            Request::get("/api/v1/audit-log?action=mcp.tool_denied")
+                .header(header::HOST, &app.host)
+                .header(header::COOKIE, &app.cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{audit}");
+    assert_eq!(audit["total"], 1);
+    let target = audit["items"][0]["targetId"].as_str().unwrap();
+    assert_eq!(target.chars().count(), 128);
+    assert_eq!(target, "é".repeat(128));
+}
+
+#[tokio::test]
+async fn mcp_is_stateless_and_does_not_share_sessions_across_keys() {
+    let app = App::new(None).await;
+    let movie_id = seed_movie(&app.state).await;
+    let (reader_key, _) = app.key(&["library:read"]).await;
+    let (queue_key, _) = app.key(&["queue:read"]).await;
+    app.initialize(&reader_key).await;
+
+    let authorization = format!("Bearer {queue_key}");
+
+    // GET cannot open a standalone SSE stream or replay cached events.
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/mcp")
+        .header(header::HOST, &app.host)
+        .header(header::ACCEPT, "text/event-stream")
+        .header("MCP-Protocol-Version", "2025-11-25")
+        .header("Mcp-Session-Id", "reader-session")
+        .header("Last-Event-ID", "1")
+        .header(header::AUTHORIZATION, &authorization)
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, body) = app.send(request).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{body}");
+
+    // DELETE cannot terminate another key's session.
+    let request = Request::builder()
+        .method(Method::DELETE)
+        .uri("/mcp")
+        .header(header::HOST, &app.host)
+        .header("MCP-Protocol-Version", "2025-11-25")
+        .header("Mcp-Session-Id", "reader-session")
+        .header(header::AUTHORIZATION, &authorization)
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, body) = app.send(request).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{body}");
+
+    // POST with the reader's session header still runs as the queue key.
+    let (status, _, reply) = app
+        .mcp_request(
+            "/mcp",
+            &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+            &app.host,
+            None,
+            Some("reader-session"),
+            &[("Authorization", &authorization)],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let listed = rpc(&reply);
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["get_health"]);
+
+    let (status, _, reply) = app
+        .mcp_request(
+            "/mcp",
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "list_movies", "arguments": {} }
+            }),
+            &app.host,
+            None,
+            Some("reader-session"),
+            &[("Authorization", &authorization)],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let denied = rpc(&reply);
+    assert_eq!(denied["result"]["isError"], json!(true), "{denied}");
+
+    // The reader key still works after the other key's DELETE attempt.
+    let called = app
+        .call(
+            &reader_key,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "list_movies", "arguments": {} }
+            }),
+        )
+        .await;
+    assert_eq!(called["result"]["isError"], json!(false), "{called}");
+    let movies: Value =
+        serde_json::from_str(called["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(movies.as_array().unwrap().len(), 1);
+    assert_eq!(movies[0]["id"], movie_id);
+}
+
+#[tokio::test]
+async fn a_revoked_key_cannot_continue_on_an_existing_session() {
+    let app = App::new(None).await;
+    let (key, key_id) = app.key(&["library:read"]).await;
+    app.initialize(&key).await;
+    let authorization = format!("Bearer {key}");
+    let list = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} });
+    let (status, _, reply) = app
+        .mcp_request(
+            "/mcp",
+            &list,
+            &app.host,
+            None,
+            Some("existing-session"),
+            &[("Authorization", &authorization)],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let request = Request::builder()
+        .method(Method::DELETE)
+        .uri(app.api_path(&format!("/api/v1/me/api-keys/{key_id}")))
+        .header(header::HOST, &app.host)
+        .header(header::ORIGIN, &app.origin)
+        .header(header::COOKIE, &app.cookie)
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, body) = app.send(request).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    let (status, _, _) = app
+        .mcp_request(
+            "/mcp",
+            &list,
+            &app.host,
+            None,
+            Some("existing-session"),
+            &[("Authorization", &authorization)],
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // No standalone SSE stream stays open for the revoked key.
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/mcp")
+        .header(header::HOST, &app.host)
+        .header(header::ACCEPT, "text/event-stream")
+        .header("MCP-Protocol-Version", "2025-11-25")
+        .header("Mcp-Session-Id", "existing-session")
+        .header(header::AUTHORIZATION, &authorization)
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, _) = app.send(request).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_disabled_users_key_is_refused_on_mcp() {
+    let app = App::new(None).await;
+    let key = "disabled-user-mcp-key";
+    user_with_key(&app.state, "disabled-mcp-user", "library:read", None, key).await;
+    app.initialize(key).await;
+    db::users::set_disabled(&app.state.db, "disabled-mcp-user", true)
+        .await
+        .unwrap();
+    let authorization = format!("Bearer {key}");
+    let (status, _, _) = app
+        .mcp_request(
+            "/mcp",
+            &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+            &app.host,
+            None,
+            Some("existing-session"),
+            &[("Authorization", &authorization)],
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn mcp_is_served_under_the_base_url_sub_path() {
+    let app = App::new(Some("https://unseenarr.example.com/unseenarr")).await;
+    let movie_id = seed_movie(&app.state).await;
+    let (key, _) = app.key(&["library:read"]).await;
+    app.initialize(&key).await;
+    let called = app
+        .call(
+            &key,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "list_movies", "arguments": {} }
+            }),
+        )
+        .await;
+    assert_eq!(called["result"]["isError"], json!(false), "{called}");
+    let movies: Value =
+        serde_json::from_str(called["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(movies.as_array().unwrap().len(), 1);
+    assert_eq!(movies[0]["id"], movie_id);
+
+    // `/mcp` outside the prefix and trailing paths under `/mcp/` stay 404.
+    let authorization = format!("Bearer {key}");
+    let list = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {} });
+    for path in ["/mcp", "/unseenarr/mcp/", "/unseenarr/mcp/extra"] {
+        let (status, _, body) = app
+            .mcp_request(
+                path,
+                &list,
+                &app.host,
+                None,
+                None,
+                &[("Authorization", &authorization)],
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn a_library_scoped_key_lists_and_reads_only_its_library() {
+    let app = App::new(None).await;
+    let default_library = db::libraries::default_id(&app.state.db)
+        .await
+        .unwrap()
+        .expect("default library");
+    let kids_library = db::libraries::create(&app.state.db, "Kids".into())
+        .await
+        .unwrap()
+        .library
+        .id;
+    let default_movie = seed_movie_in(
+        &app.state,
+        default_library,
+        603,
+        "The Matrix",
+        "/movies-mcp-default",
+    )
+    .await;
+    let kids_movie = seed_movie_in(
+        &app.state,
+        kids_library,
+        604,
+        "The Kids Movie",
+        "/movies-mcp-kids",
+    )
+    .await;
+    let key = "scoped-mcp-key";
+    user_with_key(
+        &app.state,
+        "scoped-mcp-user",
+        "library:read",
+        Some(&[kids_library]),
+        key,
+    )
+    .await;
+    app.initialize(key).await;
+
+    let listed = app
+        .call(
+            key,
+            &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+        )
+        .await;
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"list_movies"), "{names:?}");
+    assert!(names.contains(&"get_movie"), "{names:?}");
+
+    let movies = app
+        .call(
+            key,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "list_movies", "arguments": {} }
+            }),
+        )
+        .await;
+    assert_eq!(movies["result"]["isError"], json!(false), "{movies}");
+    let text = movies["result"]["content"][0]["text"].as_str().unwrap();
+    let items: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(items.as_array().unwrap().len(), 1);
+    assert_eq!(items[0]["id"], kids_movie);
+
+    let allowed = app
+        .call(
+            key,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "get_movie", "arguments": { "id": kids_movie } }
+            }),
+        )
+        .await;
+    assert_eq!(allowed["result"]["isError"], json!(false), "{allowed}");
+    let text = allowed["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(text).unwrap()["title"],
+        "The Kids Movie"
+    );
+
+    let denied = app
+        .call(
+            key,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": { "name": "get_movie", "arguments": { "id": default_movie } }
+            }),
+        )
+        .await;
+    assert_eq!(denied["result"]["isError"], json!(true), "{denied}");
+    let text = denied["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("not found"), "{text}");
 }

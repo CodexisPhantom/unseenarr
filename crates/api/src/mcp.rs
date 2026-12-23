@@ -21,7 +21,7 @@ use rmcp::model::{
 };
 use rmcp::service::RequestContext;
 use rmcp::transport::streamable_http_server::{
-    StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+    StreamableHttpServerConfig, StreamableHttpService, session::never::NeverSessionManager,
 };
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 use serde_json::{Value, json};
@@ -70,10 +70,14 @@ pub fn router(state: &AppState) -> Router<AppState> {
                 executor: executor.clone(),
             })
         },
-        Arc::new(LocalSessionManager::default()),
+        // Stateless: every request authenticates its own key and runs with
+        // that Caller. There is no server-side session to bind to a key, cap
+        // per key, or keep alive after the key is revoked.
+        Arc::new(NeverSessionManager::default()),
         // The guard below validates Host and Origin against UNSEENARR_BASE_URL
         // (or the request Host) before rmcp sees the request.
         StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
             .disable_allowed_hosts()
             .disable_allowed_origins()
             .with_cancellation_token(state.shutdown.clone()),
@@ -94,6 +98,9 @@ async fn guard(
         Ok(false) => return Problem::not_found().into_response(),
         Err(problem) => return problem.into_response(),
     }
+    if let Err(problem) = validate_host_and_origin(&state, request.uri(), request.headers()) {
+        return problem.into_response();
+    }
     let Some(key) = bearer_key(request.headers()) else {
         return Problem::unauthorized().into_response();
     };
@@ -102,16 +109,17 @@ async fn guard(
         Err(ApiKeyRejection::Unauthorized) => return Problem::unauthorized().into_response(),
         Err(ApiKeyRejection::Internal) => return Problem::internal().into_response(),
     };
-    if let Err(problem) = validate_host_and_origin(&state, request.uri(), request.headers()) {
-        return problem.into_response();
-    }
     request.extensions_mut().insert(caller);
     request.extensions_mut().insert(ip);
     next.run(request).await
 }
 
 fn bearer_key(headers: &HeaderMap) -> Option<&str> {
-    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let value = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
     let mut parts = value.split_whitespace();
     let scheme = parts.next()?;
     let token = parts.next()?;
@@ -142,6 +150,9 @@ struct ParsedHost {
 }
 
 fn parse_request_host(uri: &Uri, headers: &HeaderMap) -> Result<ParsedHost, Problem> {
+    if headers.get_all(header::HOST).iter().nth(1).is_some() {
+        return Err(malformed_host());
+    }
     let host = headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
@@ -198,6 +209,9 @@ fn parse_origin(value: &str) -> Option<url::Url> {
 }
 
 fn validate_origin_header(headers: &HeaderMap) -> Result<Option<url::Url>, Problem> {
+    if headers.get_all(header::ORIGIN).iter().nth(1).is_some() {
+        return Err(invalid_origin());
+    }
     let Some(value) = headers.get(header::ORIGIN) else {
         return Ok(None);
     };
@@ -347,7 +361,17 @@ fn tool_error(message: String) -> CallToolResponse {
     CallToolResult::error(vec![ContentBlock::text(message)]).into()
 }
 
+const MAX_AUDIT_TOOL_NAME_CHARS: usize = 128;
+
+fn audit_tool_name(name: &str) -> &str {
+    match name.char_indices().nth(MAX_AUDIT_TOOL_NAME_CHARS) {
+        Some((end, _)) => &name[..end],
+        None => name,
+    }
+}
+
 async fn audit(state: &AppState, caller: &Caller, ip: &ClientIp, action: &'static str, tool: &str) {
+    let tool = audit_tool_name(tool);
     let actor = Actor::of(state, caller).await;
     let event = Event::new(action)
         .target("tool", tool)
@@ -384,6 +408,19 @@ mod tests {
         assert_eq!(bearer_key(&headers), None);
         headers.remove(header::AUTHORIZATION);
         assert_eq!(bearer_key(&headers), None);
+
+        headers.append(header::AUTHORIZATION, "Bearer first".parse().unwrap());
+        headers.append(header::AUTHORIZATION, "Bearer second".parse().unwrap());
+        assert_eq!(bearer_key(&headers), None);
+    }
+
+    #[test]
+    fn audit_tool_names_are_truncated_on_a_char_boundary() {
+        assert_eq!(audit_tool_name("list_movies"), "list_movies");
+        let ascii = "a".repeat(200);
+        assert_eq!(audit_tool_name(&ascii), "a".repeat(128));
+        let multibyte = "é".repeat(129);
+        assert_eq!(audit_tool_name(&multibyte), "é".repeat(128));
     }
 
     #[tokio::test]
