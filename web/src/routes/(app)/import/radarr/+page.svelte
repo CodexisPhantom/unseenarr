@@ -2,9 +2,11 @@
 	import { resolve } from '$app/paths';
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
+	import ImportSourceEditDialog from '#lib/components/import-source-edit-dialog.svelte';
 	import FieldError from '#lib/components/field-error.svelte';
 	import NoAccess from '#lib/components/no-access.svelte';
 	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
+	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
@@ -23,6 +25,7 @@
 		type ResourceGroup
 	} from '#lib/radarr-import.js';
 	import { applyError, problemError } from '#lib/problem-errors.js';
+	import type { ImportSource } from '#lib/import-sources.js';
 	import { session } from '#lib/session.svelte.js';
 
 	const allowed = $derived(session.can('import:run'));
@@ -66,6 +69,8 @@
 	let previewed = $state<number | null>(null);
 	let importMode = $state<'preview' | 'run' | null>(null);
 	let removing = $state<{ id: number; name: string } | null>(null);
+	let editing = $state<ImportSource | null>(null);
+	let editOpen = $state(false);
 
 	// The first profile is the target once the switch turns on.
 	$effect(() => {
@@ -293,6 +298,9 @@
 							{#if source.importQualityDefinitions}
 								<span class="ms-2 text-xs text-muted-foreground">quality sizes</span>
 							{/if}
+							{#if source.apiKeyMustBeReentered}
+								<Badge variant="destructive" class="ms-2">API key must be re-entered</Badge>
+							{/if}
 						</Table.Cell>
 						<Table.Cell class="font-mono text-xs break-all">{source.url}</Table.Cell>
 						<Table.Cell class="text-sm">{describeResources(source.resources)}</Table.Cell>
@@ -342,6 +350,16 @@
 									onclick={() => requestImport(source.id, true)}
 								>
 									Import
+								</Button>
+								<Button
+									variant="outline"
+									size="sm"
+									onclick={() => {
+										editing = source;
+										editOpen = true;
+									}}
+								>
+									Edit
 								</Button>
 								<Button
 									variant="ghost"
@@ -570,4 +588,6 @@
 			</AlertDialog.Footer>
 		</AlertDialog.Content>
 	</AlertDialog.Root>
+
+	<ImportSourceEditDialog bind:open={editOpen} source={editing} />
 {/if}
