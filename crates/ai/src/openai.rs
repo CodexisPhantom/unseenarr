@@ -77,6 +77,14 @@ struct ToolCallAccumulator {
 
 impl ToolCallAccumulator {
     fn add(&mut self, index: Option<usize>, value: &Value) {
+        self.add_at(index, value, false);
+    }
+
+    fn add_complete(&mut self, value: &Value) {
+        self.add_at(None, value, true);
+    }
+
+    fn add_at(&mut self, index: Option<usize>, value: &Value, standalone: bool) {
         let id = value
             .get("id")
             .and_then(Value::as_str)
@@ -86,6 +94,7 @@ impl ToolCallAccumulator {
             .and_then(Value::as_str)
             .filter(|name| !name.is_empty());
         let slot = match index {
+            _ if standalone => self.next_index(),
             Some(index) => {
                 if self
                     .calls
@@ -138,22 +147,24 @@ impl ToolCallAccumulator {
                 return index;
             }
             if let Some(name) = name
-                && let Some((&index, _)) = self
+                && let Some((&index, entry)) = self
                     .calls
                     .iter()
                     .rev()
                     .find(|(_, entry)| entry.id.is_empty() && entry.name == name)
+                && !entry.arguments_complete()
             {
                 return index;
             }
             return self.next_index();
         }
         if let Some(name) = name {
-            if let Some((&index, _)) = self
+            if let Some((&index, entry)) = self
                 .calls
                 .iter()
                 .rev()
                 .find(|(_, entry)| entry.name == name)
+                && !entry.arguments_complete()
             {
                 return index;
             }
@@ -200,6 +211,16 @@ fn conflicts(entry: &PartialCall, id: Option<&str>, name: Option<&str>) -> bool 
     let id_conflict = id.is_some_and(|id| !entry.id.is_empty() && entry.id != id);
     let name_conflict = name.is_some_and(|name| !entry.name.is_empty() && entry.name != name);
     id_conflict || name_conflict
+}
+
+impl PartialCall {
+    fn arguments_complete(&self) -> bool {
+        if self.object_arguments.is_some() {
+            return true;
+        }
+        let trimmed = self.arguments.trim();
+        !trimmed.is_empty() && serde_json::from_str::<Value>(trimmed).is_ok()
+    }
 }
 
 #[derive(Default)]
@@ -342,8 +363,11 @@ fn openai_value(
         {
             state.saw_finish = true;
         }
-        let source = choice.get("delta").or_else(|| choice.get("message"));
-        let Some(source) = source else {
+        let (source, complete) = if let Some(delta) = choice.get("delta") {
+            (delta, false)
+        } else if let Some(message) = choice.get("message") {
+            (message, true)
+        } else {
             continue;
         };
         if let Some(content) = source.get("content").and_then(Value::as_str) {
@@ -355,11 +379,15 @@ fn openai_value(
         }
         if let Some(calls) = source.get("tool_calls").and_then(Value::as_array) {
             for call in calls {
-                let index = call
-                    .get("index")
-                    .and_then(Value::as_u64)
-                    .and_then(|value| usize::try_from(value).ok());
-                state.calls.add(index, call);
+                if complete {
+                    state.calls.add_complete(call);
+                } else {
+                    let index = call
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .and_then(|value| usize::try_from(value).ok());
+                    state.calls.add(index, call);
+                }
             }
         }
     }
@@ -1067,6 +1095,180 @@ mod tests {
                     arguments: json!({}),
                 },
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_with_tools_keeps_complete_message_calls_without_an_index_apart() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [
+                            {
+                                "type": "function",
+                                "function": { "name": "get_movie", "arguments": "{\"id\":7}" }
+                            },
+                            {
+                                "type": "function",
+                                "function": { "name": "get_movie", "arguments": "{\"id\":7}" }
+                            }
+                        ]
+                    }
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tool = tools::catalog().get("get_movie").unwrap().clone();
+        let messages = vec![Message::User("movies?".to_owned())];
+        let (sender, _deltas) = tokio::sync::mpsc::unbounded_channel();
+        let reply = client(&server, None, "gpt-test")
+            .chat_stream_with_tools(&messages, &[tool], sender)
+            .await
+            .unwrap();
+        assert_eq!(
+            reply.tool_calls,
+            vec![
+                ToolCall {
+                    id: "call_0".into(),
+                    name: "get_movie".into(),
+                    arguments: json!({ "id": 7 }),
+                },
+                ToolCall {
+                    id: "call_1".into(),
+                    name: "get_movie".into(),
+                    arguments: json!({ "id": 7 }),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_with_tools_keeps_complete_unindexed_sse_calls_apart() {
+        let server = MockServer::start().await;
+        let chunks = [
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "type": "function",
+                                "function": { "name": "get_movie", "arguments": "{\"id\":7}" }
+                            }]
+                        }
+                    }]
+                })
+            ),
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "type": "function",
+                                "function": { "name": "get_movie", "arguments": "{\"id\":7}" }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                })
+            ),
+            "data: [DONE]\n\n".to_owned(),
+        ]
+        .concat();
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(chunks))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tool = tools::catalog().get("get_movie").unwrap().clone();
+        let messages = vec![Message::User("movies?".to_owned())];
+        let (sender, _deltas) = tokio::sync::mpsc::unbounded_channel();
+        let reply = client(&server, None, "gpt-test")
+            .chat_stream_with_tools(&messages, &[tool], sender)
+            .await
+            .unwrap();
+        assert_eq!(
+            reply.tool_calls,
+            vec![
+                ToolCall {
+                    id: "call_0".into(),
+                    name: "get_movie".into(),
+                    arguments: json!({ "id": 7 }),
+                },
+                ToolCall {
+                    id: "call_1".into(),
+                    name: "get_movie".into(),
+                    arguments: json!({ "id": 7 }),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_with_tools_joins_unindexed_argument_fragments() {
+        let server = MockServer::start().await;
+        let chunks = [
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "type": "function",
+                                "function": { "name": "get_movie", "arguments": "{\"id\":" }
+                            }]
+                        }
+                    }]
+                })
+            ),
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "type": "function",
+                                "function": { "name": "get_movie", "arguments": "7}" }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                })
+            ),
+            "data: [DONE]\n\n".to_owned(),
+        ]
+        .concat();
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(chunks))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tool = tools::catalog().get("get_movie").unwrap().clone();
+        let messages = vec![Message::User("movies?".to_owned())];
+        let (sender, _deltas) = tokio::sync::mpsc::unbounded_channel();
+        let reply = client(&server, None, "gpt-test")
+            .chat_stream_with_tools(&messages, &[tool], sender)
+            .await
+            .unwrap();
+        assert_eq!(
+            reply.tool_calls,
+            vec![ToolCall {
+                id: "call_0".into(),
+                name: "get_movie".into(),
+                arguments: json!({ "id": 7 }),
+            }]
         );
     }
 }
