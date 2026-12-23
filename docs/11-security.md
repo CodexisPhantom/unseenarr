@@ -193,7 +193,7 @@ In order:
   `UNSEENARR_BASE_URL`, or the request `Host` when no base URL is set. A
   missing `Origin` is accepted for non-browser clients.
 - `mcp.enabled` (default `true`) turns the endpoint off; a disabled `/mcp`
-  answers 404. Every request still needs a key.
+  answers 404. When enabled, every request still needs a key.
 
 ## Secrets at rest
 
