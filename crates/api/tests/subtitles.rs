@@ -891,6 +891,159 @@ async fn an_invalid_subtitle_change_writes_nothing() {
 }
 
 #[tokio::test]
+async fn changed_subtitle_secrets_are_audited_without_their_values() {
+    let server = MockServer::start().await;
+    let app = App::new(&server).await;
+    let old_key = "old-subtitle-key-0123456789";
+    let new_key = "new-subtitle-key-0123456789";
+    let old_user = "old-subtitle-user";
+    let new_user = "new-subtitle-user";
+    let old_pass = "old-subtitle-pass-0123456789";
+    let new_pass = "new-subtitle-pass-0123456789";
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/subtitles",
+            Some(json!({
+                "apiKey": old_key,
+                "username": old_user,
+                "password": old_pass,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/subtitles",
+            Some(json!({
+                "apiKey": new_key,
+                "username": new_user,
+                "password": new_pass,
+                "minimumScore": 75,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    for secret in [old_key, new_key, old_user, new_user, old_pass, new_pass] {
+        assert!(
+            !reply.to_string().contains(secret),
+            "the reply holds a secret"
+        );
+    }
+
+    let (status, audit) = app
+        .owner(
+            Method::GET,
+            "/api/v1/audit-log?action=setting.updated&targetKind=setting",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{audit}");
+    let latest = audit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["targetId"] == "subtitles")
+        .unwrap();
+    assert_eq!(latest["data"]["apiKey"], "changed", "{latest}");
+    assert_eq!(latest["data"]["username"], "changed", "{latest}");
+    assert_eq!(latest["data"]["password"], "changed", "{latest}");
+    assert_eq!(latest["data"]["minimumScore"]["old"], 60, "{latest}");
+    assert_eq!(latest["data"]["minimumScore"]["new"], 75, "{latest}");
+    let text = audit.to_string();
+    for secret in [old_key, new_key, old_user, new_user, old_pass, new_pass] {
+        assert!(!text.contains(secret), "the audit log holds a secret");
+    }
+}
+
+#[tokio::test]
+async fn subtitle_secrets_are_marked_changed_only_when_the_stored_value_changes() {
+    let server = MockServer::start().await;
+    let app = App::new(&server).await;
+    let key = "subtitle-key-0123456789";
+    let user = "subtitle-user";
+    let pass = "subtitle-pass-0123456789";
+
+    let (status, _) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/subtitles",
+            Some(json!({ "apiKey": "", "username": "", "password": "" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "clearing unset secrets failed");
+
+    let (status, _) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/subtitles",
+            Some(json!({ "apiKey": key, "username": user, "password": pass })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "setting secrets failed");
+
+    let (status, _) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/subtitles",
+            Some(json!({ "apiKey": key, "username": user, "password": pass })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "re-sending the secrets failed");
+
+    let (status, cleared) = app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/subtitles",
+            Some(json!({ "apiKey": "", "username": "", "password": "" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "clearing set secrets failed");
+    assert_eq!(cleared["hasApiKey"], false, "the API key was not cleared");
+    assert_eq!(
+        cleared["hasCredentials"], false,
+        "the credentials were not cleared"
+    );
+
+    let (status, audit) = app
+        .owner(
+            Method::GET,
+            "/api/v1/audit-log?action=setting.updated&targetKind=setting",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "the audit log was not readable");
+    let items = audit["items"].as_array().unwrap();
+    assert_eq!(
+        items.len(),
+        4,
+        "every subtitle setting change must be audited"
+    );
+    // Newest first: clearing set secrets, re-sending the same values, setting
+    // fresh values, clearing unset secrets.
+    for index in [0, 2] {
+        for field in ["apiKey", "username", "password"] {
+            assert_eq!(
+                items[index]["data"][field], "changed",
+                "a real secret change was not marked changed"
+            );
+        }
+    }
+    for index in [1, 3] {
+        assert_eq!(
+            items[index]["data"],
+            json!({}),
+            "a no-op secret change was marked changed"
+        );
+    }
+    let text = audit.to_string();
+    for secret in [key, user, pass] {
+        assert!(!text.contains(secret), "the audit log holds a secret");
+    }
+}
+
+#[tokio::test]
 async fn reading_needs_library_read_and_writing_needs_subtitles_manage() {
     let server = MockServer::start().await;
     let lib = library(&server, &[VIDEO]).await;
@@ -1560,6 +1713,364 @@ async fn a_subtitle_is_deleted_from_disk_and_forgotten() {
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+fn contains_file(dir: &std::path::Path, name: &str) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                contains_file(&path, name)
+            } else {
+                path.file_name().and_then(|entry| entry.to_str()) == Some(name)
+            }
+        })
+    })
+}
+
+#[tokio::test]
+async fn deleting_a_movie_file_discards_its_subtitles_and_leaves_other_files() {
+    let server = MockServer::start().await;
+    let lib = library(
+        &server,
+        &[
+            VIDEO,
+            "The Matrix (1999) Bluray-1080p.en.srt",
+            "The Matrix (1999) Bluray-1080p.pt-BR.srt",
+            "Other.mkv",
+            "Other.en.srt",
+        ],
+    )
+    .await;
+    let id = adopt(&lib).await;
+    let bin = tempfile::tempdir().unwrap();
+    db::settings::set_string(
+        &lib.app.state.db,
+        "recycle_bin.path",
+        &bin.path().to_string_lossy(),
+    )
+    .await
+    .unwrap();
+    let (_, files) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/movies/{id}/files"), None)
+        .await;
+    let fid = files
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["relativePath"] == VIDEO)
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("/api/v1/movies/{id}/files/{fid}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+
+    for name in [
+        VIDEO,
+        "The Matrix (1999) Bluray-1080p.en.srt",
+        "The Matrix (1999) Bluray-1080p.pt-BR.srt",
+    ] {
+        assert!(
+            !lib.movie_dir.join(name).exists(),
+            "{name} should leave the movie folder"
+        );
+        assert!(
+            contains_file(bin.path(), name),
+            "{name} should be in the recycle bin"
+        );
+    }
+    assert!(lib.movie_dir.join("Other.mkv").exists());
+    assert!(lib.movie_dir.join("Other.en.srt").exists());
+    let (status, reply) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/movies/{id}/subtitles"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(listed(&reply), ["en/normal/Other.en.srt"]);
+}
+
+#[tokio::test]
+async fn deleting_a_movie_file_discards_two_history_sidecars_of_the_same_language() {
+    let server = MockServer::start().await;
+    let lib = library(
+        &server,
+        &[
+            VIDEO,
+            "The Matrix (1999) Bluray-1080p.en.srt",
+            "The Matrix (1999) Bluray-1080p.en.ass",
+        ],
+    )
+    .await;
+    let id = adopt(&lib).await;
+    let bin = tempfile::tempdir().unwrap();
+    db::settings::set_string(
+        &lib.app.state.db,
+        "recycle_bin.path",
+        &bin.path().to_string_lossy(),
+    )
+    .await
+    .unwrap();
+    db::history::record_imported(
+        &lib.app.state.db,
+        id as i32,
+        json!({
+            "relativePath": VIDEO,
+            "sidecars": [
+                "The Matrix (1999) Bluray-1080p.en.srt",
+                "The Matrix (1999) Bluray-1080p.en.ass"
+            ]
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    let (_, files) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/movies/{id}/files"), None)
+        .await;
+    let fid = files
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["relativePath"] == VIDEO)
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("/api/v1/movies/{id}/files/{fid}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+
+    for name in [
+        "The Matrix (1999) Bluray-1080p.en.srt",
+        "The Matrix (1999) Bluray-1080p.en.ass",
+    ] {
+        assert!(
+            !lib.movie_dir.join(name).exists(),
+            "{name} should leave the movie folder"
+        );
+        assert!(
+            contains_file(bin.path(), name),
+            "{name} should be in the recycle bin"
+        );
+    }
+}
+
+#[tokio::test]
+async fn deleting_a_movie_file_keeps_a_subtitle_owned_by_another_file() {
+    let server = MockServer::start().await;
+    let lib = library(&server, &["Movie.avi", "Movie.mkv", "Movie.en.srt"]).await;
+    let id = adopt(&lib).await;
+    let (_, files) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/movies/{id}/files"), None)
+        .await;
+    let avi = files
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["relativePath"] == "Movie.avi")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("/api/v1/movies/{id}/files/{avi}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+
+    assert!(!lib.movie_dir.join("Movie.avi").exists());
+    assert!(lib.movie_dir.join("Movie.mkv").exists());
+    assert!(lib.movie_dir.join("Movie.en.srt").exists());
+    let (_, reply) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/movies/{id}/subtitles"), None)
+        .await;
+    assert_eq!(listed(&reply), ["en/normal/Movie.en.srt"]);
+}
+
+#[tokio::test]
+async fn deleting_a_movie_file_ignores_older_history_for_a_reused_path() {
+    let server = MockServer::start().await;
+    let lib = library(&server, &[VIDEO]).await;
+    let id = adopt(&lib).await;
+    let old_fid = movie_file_id(&lib, id).await;
+    let sidecar = "The Matrix (1999) Bluray-1080p.en.ass";
+    db::history::record_imported(
+        &lib.app.state.db,
+        id as i32,
+        json!({
+            "relativePath": VIDEO,
+            "sidecars": [sidecar]
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    db::movies::delete_file(&lib.app.state.db, old_fid as i32)
+        .await
+        .unwrap();
+    let new_fid = db::movies::adopt_files(
+        &lib.app.state.db,
+        id as i32,
+        &[db::movies::NewFile {
+            relative_path: VIDEO.into(),
+            size: 1,
+            quality_id: 4,
+            languages: Vec::new(),
+        }],
+    )
+    .await
+    .unwrap()[0];
+    fs::write(lib.movie_dir.join(sidecar), "hand placed").unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("/api/v1/movies/{id}/files/{new_fid}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(!lib.movie_dir.join(VIDEO).exists());
+    assert_eq!(
+        fs::read_to_string(lib.movie_dir.join(sidecar)).unwrap(),
+        "hand placed"
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_movie_file_skips_bad_history_sidecar_names() {
+    let server = MockServer::start().await;
+    let lib = library(&server, &[VIDEO]).await;
+    let id = adopt(&lib).await;
+    let fid = movie_file_id(&lib, id).await;
+    let valid = "The Matrix (1999) Bluray-1080p.en.ass";
+    fs::write(lib.movie_dir.join(valid), "valid").unwrap();
+    let escape = lib._dir.path().join("escape.srt");
+    fs::write(&escape, "outside").unwrap();
+    db::history::record_imported(
+        &lib.app.state.db,
+        id as i32,
+        json!({
+            "relativePath": VIDEO.to_uppercase(),
+            "sidecars": ["../escape.srt", "sub/escape.srt", valid]
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("/api/v1/movies/{id}/files/{fid}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(!lib.movie_dir.join(VIDEO).exists());
+    assert!(!lib.movie_dir.join(valid).exists());
+    assert!(escape.exists());
+}
+
+#[tokio::test]
+async fn an_unsafe_subtitle_path_keeps_the_video_file() {
+    let server = MockServer::start().await;
+    let lib = library(&server, &[VIDEO]).await;
+    let id = adopt(&lib).await;
+    let fid = movie_file_id(&lib, id).await;
+    db::subtitles::record_external(
+        &lib.app.state.db,
+        db::subtitles::Target::MovieFile(fid as i32),
+        &[db::subtitles::Found {
+            language: "en".into(),
+            kind: unseenarr_core::subtitle::Kind::Normal,
+            relative_path: "../outside.srt".into(),
+        }],
+    )
+    .await
+    .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("/api/v1/movies/{id}/files/{fid}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+    assert!(
+        lib.movie_dir.join(VIDEO).exists(),
+        "the video stays when its subtitles cannot be checked"
+    );
+    let (_, files) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/movies/{id}/files"), None)
+        .await;
+    assert_eq!(files.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn deleting_a_movie_file_without_a_recycle_bin_removes_its_subtitles() {
+    let server = MockServer::start().await;
+    let lib = library(
+        &server,
+        &[
+            VIDEO,
+            "The Matrix (1999) Bluray-1080p.en.srt",
+            "The Matrix (1999) Bluray-1080p.fr.srt",
+        ],
+    )
+    .await;
+    let id = adopt(&lib).await;
+    let fid = movie_file_id(&lib, id).await;
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("/api/v1/movies/{id}/files/{fid}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    for name in [
+        VIDEO,
+        "The Matrix (1999) Bluray-1080p.en.srt",
+        "The Matrix (1999) Bluray-1080p.fr.srt",
+    ] {
+        assert!(!lib.movie_dir.join(name).exists(), "{name} should be gone");
+    }
+    let (_, reply) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/movies/{id}/subtitles"), None)
+        .await;
+    assert!(listed(&reply).is_empty(), "{reply}");
 }
 
 const EPISODE_VIDEO: &str = "Example Show - S01E01 - Episode 1.mkv";

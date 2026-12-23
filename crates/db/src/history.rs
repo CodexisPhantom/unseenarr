@@ -104,6 +104,21 @@ pub async fn imported(
         .await
 }
 
+/// The imported entries of a show, oldest first. Rows written before the
+/// show columns existed resolve their show through the payload, episode or
+/// download like the history listing.
+pub async fn imported_show(
+    db: &DatabaseConnection,
+    show_id: i32,
+) -> Result<Vec<history::Model>, DbErr> {
+    history::Entity::find()
+        .filter(Expr::cust(resolved_series_sql()).eq(show_id))
+        .filter(history::Column::Event.eq("imported"))
+        .order_by_asc(history::Column::Id)
+        .all(db)
+        .await
+}
+
 /// Deletes rows created before `cutoff`, in the stored timestamp format
 /// (`crate::now`). Returns the number of rows deleted. The daily retention
 /// task calls it, and only when `history.retention_days` is above zero.
@@ -1055,6 +1070,47 @@ mod tests {
         assert_eq!(rows[0].entry.show_id, None);
         assert_eq!(rows[0].entry.episode_id, None);
         assert_eq!(rows[0].show_id, None);
+    }
+
+    #[tokio::test]
+    async fn imported_show_finds_rows_without_a_show_id() {
+        use crate::entities::seasons;
+
+        let (db, _dir) = temp_db().await;
+        let (show_id, _) = seed_show(&db, "/shows", 78804, "Example Show").await;
+        let (other_id, _) = seed_show(&db, "/shows-other", 78805, "Other Show").await;
+        seasons::ActiveModel {
+            show_id: Set(show_id),
+            season_number: Set(1),
+            monitored: Set(true),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let episode_id = seed_episode(&db, show_id, 1, 1).await;
+        let by_payload = record_imported_show(&db, None, None, format!("{{\"showId\":{show_id}}}"))
+            .await
+            .unwrap();
+        let by_episode = record_imported_show(
+            &db,
+            None,
+            None,
+            format!("{{\"episodeIds\":[{episode_id}]}}"),
+        )
+        .await
+        .unwrap();
+        let direct = record_imported_show(&db, Some(show_id), None, "{}".into())
+            .await
+            .unwrap();
+        record_imported_show(&db, None, None, format!("{{\"showId\":{other_id}}}"))
+            .await
+            .unwrap();
+
+        let rows = imported_show(&db, show_id).await.unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![by_payload.id, by_episode.id, direct.id]
+        );
     }
 
     #[tokio::test]
