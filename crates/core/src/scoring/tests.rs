@@ -246,6 +246,7 @@ fn tv_title_matching_folds_diacritics_too() {
         aliases: &[],
         year: Some(2026),
         runtime_minutes: None,
+        tags: &[],
     };
     let parsed = crate::tv_release::parse("Amelie.Show.S01E01.1080p.WEBDL.x264-GRP");
     assert!(super::same_show(&show, &parsed));
@@ -259,6 +260,7 @@ fn tv_title_matching_accepts_a_show_alias() {
         aliases: &["Example Show Alias"],
         year: Some(2026),
         runtime_minutes: None,
+        tags: &[],
     };
     let parsed = crate::tv_release::parse("Example.Show.Alias.S01E01.1080p.WEBDL.x264-GRP");
     assert!(super::same_show(&show, &parsed));
@@ -272,6 +274,7 @@ fn tv_title_matching_rejects_an_alias_release_with_the_wrong_year() {
         aliases: &["Example Show Alias"],
         year: Some(2026),
         runtime_minutes: None,
+        tags: &[],
     };
     let parsed = crate::tv_release::parse("Example.Show.Alias.2025.S01E01.1080p.WEBDL.x264-GRP");
     assert!(!super::same_show(&show, &parsed));
@@ -1833,6 +1836,8 @@ struct TvFixture {
     min_upgrade_format_score: i32,
     limits: HashMap<Quality, SizeLimits>,
     show_runtime_minutes: Option<u32>,
+    show_tags: Vec<i32>,
+    indexer_tags: Vec<i32>,
 }
 
 impl TvFixture {
@@ -1854,6 +1859,8 @@ impl TvFixture {
             min_upgrade_format_score: 1,
             limits: limits(),
             show_runtime_minutes: Some(60),
+            show_tags: vec![1],
+            indexer_tags: Vec::new(),
         }
     }
 
@@ -1895,6 +1902,8 @@ impl TvFixture {
             Box::leak(Box::new(self.existing.clone()));
         let active: &'static [i32] = Box::leak(Box::new(self.active.clone()));
         let blocklisted: &'static [String] = Box::leak(Box::new(self.blocklisted.clone()));
+        let show_tags: &'static [i32] = Box::leak(Box::new(self.show_tags.clone()));
+        let indexer_tags: &'static [i32] = Box::leak(Box::new(self.indexer_tags.clone()));
         let ctx = TvContext {
             show: TvShow {
                 title: "Example Show",
@@ -1902,6 +1911,7 @@ impl TvFixture {
                 aliases: &[],
                 year: Some(2026),
                 runtime_minutes: self.show_runtime_minutes,
+                tags: show_tags,
             },
             episodes,
             target,
@@ -1924,7 +1934,7 @@ impl TvFixture {
             Candidate {
                 release,
                 indexer_priority: 1,
-                indexer_tags: &[],
+                indexer_tags,
                 indexer_retention_days: None,
             },
         )
@@ -1937,6 +1947,26 @@ fn a_matching_episode_release_is_accepted() {
     assert_eq!(d.covered_episode_ids, [2]);
     assert_eq!(d.quality, Quality::WebDl1080p);
     assert!(d.accepted(), "{:?}", d.rejections);
+}
+
+#[test]
+fn tv_indexer_tags_must_share_a_show_tag() {
+    let title = "Example.Show.S01E02.1080p.WEBDL.x264-GRP";
+    let mut fixture = TvFixture::new();
+    fixture.show_tags = vec![1];
+    fixture.indexer_tags = vec![2];
+    assert_eq!(fixture.decide(title, 3000).rejections, vec![R::IndexerTags]);
+
+    fixture.show_tags = vec![];
+    fixture.indexer_tags = vec![1];
+    assert_eq!(fixture.decide(title, 3000).rejections, vec![R::IndexerTags]);
+
+    fixture.show_tags = vec![1];
+    fixture.indexer_tags = vec![2, 1];
+    assert!(fixture.decide(title, 3000).accepted());
+
+    fixture.indexer_tags = vec![];
+    assert!(fixture.decide(title, 3000).accepted());
 }
 
 #[test]
@@ -2178,6 +2208,7 @@ fn tv_protocol_preference_and_retention_reject_and_order() {
                 aliases: &[],
                 year: Some(2026),
                 runtime_minutes: Some(60),
+                tags: &[],
             },
             episodes,
             target: TvTarget::Episode(2),
@@ -2302,6 +2333,7 @@ fn tv_protocol_preference_orders_before_indexer_priority() {
                 aliases: &[],
                 year: Some(2026),
                 runtime_minutes: Some(60),
+                tags: &[],
             },
             episodes: &episodes,
             target: TvTarget::Episode(2),
@@ -2351,6 +2383,7 @@ fn a_season_search_prefers_the_pack_and_an_episode_search_the_single() {
             aliases: &[],
             year: Some(2026),
             runtime_minutes: Some(60),
+            tags: &[],
         },
         episodes: &fixture.episodes,
         target: TvTarget::Season(1),
@@ -2573,6 +2606,7 @@ fn a_higher_format_score_wins_a_tv_comparison_at_equal_quality() {
             aliases: &[],
             year: Some(2026),
             runtime_minutes: Some(60),
+            tags: &[],
         },
         episodes: &fixture.episodes,
         target: TvTarget::Episode(2),

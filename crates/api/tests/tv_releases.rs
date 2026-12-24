@@ -8,7 +8,7 @@ use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, Set};
 use db::entities::{
     custom_formats, downloads, episode_files, episodes, history, quality_profile_custom_formats,
-    quality_profiles, root_folders, seasons, show_aliases, shows,
+    quality_profiles, root_folders, seasons, show_aliases, show_tags, shows,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -244,6 +244,27 @@ async fn seed_show_titled(
 
 async fn add_indexer(state: &AppState, server: &MockServer) {
     add_indexer_kind(state, server, "torznab", json!([]), json!([])).await;
+}
+
+async fn add_tagged_indexer(state: &AppState, server: &MockServer, tags: Vec<i32>) {
+    db::indexers::create(
+        &state.db,
+        db::indexers::Values {
+            name: "Tagged Torznab".into(),
+            kind: "torznab".into(),
+            url: format!("{}/api", server.uri()),
+            api_key: db::secret::encrypt(&state.secrets, &db::secret::Secret::new("key")),
+            categories: json!([]),
+            tv_categories: json!([]),
+            priority: 25,
+            use_proxy: false,
+            minimum_delay_seconds: 0,
+            enabled: true,
+            tags,
+        },
+    )
+    .await
+    .unwrap();
 }
 
 async fn add_indexer_kind(
@@ -639,6 +660,79 @@ async fn an_episode_search_scores_the_release_and_the_grab_links_the_episode() {
     assert_eq!(items[0]["showTitle"], "Example Show");
     assert_eq!(items[0]["episodeIds"], json!([episode_id]));
     assert!(items[0]["movieId"].is_null(), "{queue}");
+}
+
+#[tokio::test]
+async fn manual_tv_search_rejects_a_tagged_indexer_without_a_shared_show_tag() {
+    let tagged = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &tagged,
+        feed(
+            "Example.Show.S01E02.1080p.BluRay.x264-TAG",
+            "guid-tagged",
+            5_000_000_000,
+        ),
+        2,
+    )
+    .await;
+    let open = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &open,
+        feed(
+            "Example.Show.S01E02.1080p.WEBDL.x264-OPEN",
+            "guid-open",
+            5_000_000_000,
+        ),
+        2,
+    )
+    .await;
+
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_show(&app.state, "/shows").await;
+    let tag = db::tags::create(&app.state.db, "anime".into())
+        .await
+        .unwrap();
+    add_tagged_indexer(&app.state, &tagged, vec![tag.id]).await;
+    add_indexer(&app.state, &open).await;
+
+    let path = format!("/api/v1/episodes/{}/releases", episode_ids[1]);
+    let (status, reply) = app.owner(Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let releases = reply["releases"].as_array().expect("releases");
+    assert_eq!(releases.len(), 2, "{reply}");
+    let tagged_release = releases
+        .iter()
+        .find(|release| release["guid"] == "guid-tagged")
+        .expect("tagged release");
+    assert_eq!(tagged_release["accepted"], false, "{tagged_release}");
+    let codes: Vec<_> = tagged_release["rejections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|rejection| rejection["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(codes, ["indexer_tags_mismatch"], "{tagged_release}");
+    let open_release = releases
+        .iter()
+        .find(|release| release["guid"] == "guid-open")
+        .expect("open release");
+    assert_eq!(open_release["accepted"], true, "{open_release}");
+
+    show_tags::ActiveModel {
+        show_id: Set(show_id),
+        tag_id: Set(tag.id),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    let (status, reply) = app.owner(Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let releases = reply["releases"].as_array().expect("releases");
+    let tagged_release = releases
+        .iter()
+        .find(|release| release["guid"] == "guid-tagged")
+        .expect("tagged release");
+    assert_eq!(tagged_release["accepted"], true, "{tagged_release}");
 }
 
 #[tokio::test]
@@ -1854,6 +1948,51 @@ async fn a_missing_aired_episode_is_searched_automatically() {
 }
 
 #[tokio::test]
+async fn missing_tv_search_rejects_a_tagged_indexer_without_a_shared_show_tag() {
+    let tagged = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &tagged,
+        feed(
+            "Example.Show.S01E02.1080p.BluRay.x264-TAG",
+            "guid-missing-tagged",
+            5_000_000_000,
+        ),
+        1,
+    )
+    .await;
+    let open = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &open,
+        feed(
+            "Example.Show.S01E02.1080p.WEBDL.x264-OPEN",
+            "guid-missing-open",
+            5_000_000_000,
+        ),
+        1,
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+
+    let (state, _dir) = direct_state().await;
+    let (show_id, _episode_ids) = seed_show(&state, "/shows").await;
+    let tag = db::tags::create(&state.db, "anime".into()).await.unwrap();
+    add_tagged_indexer(&state, &tagged, vec![tag.id]).await;
+    add_indexer(&state, &open).await;
+    add_client(&state, &qbittorrent).await;
+
+    let summary = api::missing_search::run(&state).await.unwrap();
+    assert_eq!(summary.grabbed, 1, "{summary:?}");
+    let rows = downloads::Entity::find().all(&state.db).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].show_id, Some(show_id));
+    assert_eq!(
+        rows[0].release_title,
+        "Example.Show.S01E02.1080p.WEBDL.x264-OPEN"
+    );
+}
+
+#[tokio::test]
 async fn rss_sync_grabs_an_episode_from_the_feed() {
     let torznab = MockServer::start().await;
     Mock::given(method("GET"))
@@ -1890,6 +2029,52 @@ async fn rss_sync_grabs_an_episode_from_the_feed() {
     assert_eq!(
         linked.iter().map(|e| e.id).collect::<Vec<_>>(),
         [episode_ids[0]]
+    );
+}
+
+#[tokio::test]
+async fn rss_sync_rejects_a_tagged_indexer_without_a_shared_show_tag() {
+    let tagged = MockServer::start().await;
+    mount_rss_torznab(
+        &tagged,
+        feed(
+            "Example.Show.S01E02.1080p.BluRay.x264-TAG",
+            "guid-rss-tagged",
+            5_000_000_000,
+        ),
+    )
+    .await;
+    let open = MockServer::start().await;
+    mount_rss_torznab(
+        &open,
+        feed(
+            "Example.Show.S01E02.1080p.WEBDL.x264-OPEN",
+            "guid-rss-open",
+            5_000_000_000,
+        ),
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+
+    let (state, _dir) = direct_state().await;
+    let (show_id, _episode_ids) = seed_show(&state, "/shows").await;
+    let tag = db::tags::create(&state.db, "anime".into()).await.unwrap();
+    add_tagged_indexer(&state, &tagged, vec![tag.id]).await;
+    add_indexer(&state, &open).await;
+    add_client(&state, &qbittorrent).await;
+
+    api::rss::run(&state).await.unwrap();
+    let rows = downloads::Entity::find().all(&state.db).await.unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "RSS sync grabbed only the open indexer release"
+    );
+    assert_eq!(rows[0].show_id, Some(show_id));
+    assert_eq!(
+        rows[0].release_title,
+        "Example.Show.S01E02.1080p.WEBDL.x264-OPEN"
     );
 }
 

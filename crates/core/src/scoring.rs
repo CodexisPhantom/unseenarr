@@ -306,7 +306,7 @@ pub enum Rejection {
     CutoffMet,
     /// The release is not better than the existing file.
     NotAnUpgrade,
-    /// The indexer has tags and shares none with the movie.
+    /// The indexer has tags and shares none with the movie or show.
     IndexerTags,
     /// The release's protocol is disallowed by the protocol preference.
     ProtocolNotAllowed,
@@ -376,7 +376,7 @@ impl Rejection {
             Self::UpgradesDisabled => "Movie already has a file and upgrades are disabled",
             Self::CutoffMet => "Existing file already meets the quality profile cutoff",
             Self::NotAnUpgrade => "Release is not an upgrade over the existing file",
-            Self::IndexerTags => "Indexer tags do not match any tag on the movie",
+            Self::IndexerTags => "Indexer tags do not match any tag on the movie or show",
             Self::ProtocolNotAllowed => "Protocol is not allowed by the protocol preference",
             Self::RetentionExceeded => "Release age exceeds the configured Usenet retention limit",
             Self::TooFewSeeders => "Torrent has fewer seeders than the configured minimum",
@@ -968,6 +968,8 @@ pub struct TvShow<'a> {
     pub year: Option<u16>,
     /// Fallback runtime (minutes) for episodes without one.
     pub runtime_minutes: Option<u32>,
+    /// Ids of the tags of the show.
+    pub tags: &'a [i32],
 }
 
 /// One episode of a show, as scoring and import need it.
@@ -1443,7 +1445,15 @@ pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecis
             });
         }
     }
-    // 13. Indexer tags: shows carry no tags yet, so the check does not apply.
+    // 13. Indexer tags: a tagged indexer must share a tag with the show.
+    if !candidate.indexer_tags.is_empty()
+        && !candidate
+            .indexer_tags
+            .iter()
+            .any(|tag| ctx.show.tags.contains(tag))
+    {
+        rejections.push(Rejection::IndexerTags);
+    }
     // 14. Protocol preference.
     if !ctx.protocol_preference.allows(protocol) {
         rejections.push(Rejection::ProtocolNotAllowed);
