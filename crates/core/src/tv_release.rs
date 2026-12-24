@@ -7,6 +7,7 @@
 //! result with `TvReleaseType::Unknown` and whatever quality or metadata tags
 //! were found.
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use chrono::NaiveDate;
@@ -114,21 +115,34 @@ static MEDIA_EXT: LazyLock<Regex> = LazyLock::new(|| {
     ))
 });
 static WEBSITE_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
-    re(concat!(
-        r"(?i)^(?:",
-        r"(?:\[\s*|\(\s*)?www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+",
-        r"(?:\s*[\])][-. \s]*|[- ]{2,}|[-.\s]+)",
-        r"|(?:\[\s*|\(\s*)[a-z0-9-]+\.(?:com|org|net|pl|info|me|tv|to|cc|io|xyz)",
-        r"\s*[\])][-. \s]*",
-        // A bare domain needs a separator that release names do not use between words.
-        r"|[a-z0-9-]+\.(?:com|org|net|pl|info|me|tv|to|cc|io|xyz)[- ]{2,}",
-        r")",
+    let domain = release::website_domain(&release::website_tlds());
+    let unambiguous = release::website_domain(release::WEBSITE_TLDS_UNAMBIGUOUS);
+    let word = release::website_domain(release::WEBSITE_TLDS_WORDS);
+    re(&format!(
+        concat!(
+            r"(?i)^(?:",
+            r"(?:\[\s*{domain}\s*\]|\(\s*{domain}\s*\))[-._\s]*",
+            r"|(?:\[\s*{domain}|\(\s*{domain})[-._\s]+",
+            r"|{domain}\s*[\])][-._\s]*",
+            r"|www\.{word}[-._\s]+",
+            r"|{unambiguous}[-._\s]+",
+            // A bare domain that ends in a title word needs spaced hyphens.
+            r"|{word}\s+-+\s+",
+            r")",
+        ),
+        domain = domain,
+        unambiguous = unambiguous,
+        word = word,
     ))
 });
 static WEBSITE_POSTFIX: LazyLock<Regex> = LazyLock::new(|| {
-    re(
-        r"(?i)(?:[-. \s]*[\[(]\s*(?:www\.)?[a-z0-9-]+\.(?:com|org|net|pl|info|me|tv|to|cc|io|xyz)\s*[\])])+$",
-    )
+    let marked = release::website_subdomain_domain(&release::website_tlds());
+    let single_unambiguous =
+        release::website_single_label_domain(release::WEBSITE_TLDS_UNAMBIGUOUS);
+    let postfix_domain = format!(r"(?:{marked}|{single_unambiguous})");
+    re(&format!(
+        r"(?i)(?:[-._\s]*(?:\[\s*{postfix_domain}\s*\]|\(\s*{postfix_domain}\s*\)))+$"
+    ))
 });
 static TORRENT_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?i)(?:[-. \s]*\[(?:ettv|rartv|rarbg|cttv|publichd|eztv)\]|-\[rarbg\.com\])+$")
@@ -437,6 +451,30 @@ struct NumberingMatch {
     part: Option<u16>,
 }
 
+fn strip_website_prefix(work: &str) -> Cow<'_, str> {
+    let Some(found) = WEBSITE_PREFIX.find(work) else {
+        return Cow::Borrowed(work);
+    };
+    let after = &work[found.end()..];
+    let without_postfix = WEBSITE_POSTFIX.replace(after, "");
+    let without_suffix = TORRENT_SUFFIX.replace(&without_postfix, "");
+    let candidate = without_suffix.trim();
+    let (leading_subgroup, body, _) = extract_leading_subgroup(candidate);
+    let masked = mask_noise(body);
+    let numbering = match_numbering(body, &masked, leading_subgroup.is_some());
+    if clean_title_simple(&body[..numbering.title_end]).is_empty() {
+        return Cow::Borrowed(work);
+    }
+    Cow::Borrowed(after)
+}
+
+fn strip_website_postfix(work: &str) -> Cow<'_, str> {
+    match WEBSITE_POSTFIX.find(work) {
+        Some(found) if found.start() > 0 => Cow::Borrowed(&work[..found.start()]),
+        _ => Cow::Borrowed(work),
+    }
+}
+
 /// Parses a TV release name (standard episode, multi-episode, special, split
 /// episode, season pack, multi-season pack, daily show, or anime).
 ///
@@ -446,8 +484,8 @@ pub fn parse(name: &str) -> ParsedTvRelease {
     let ext = MEDIA_EXT.captures(raw).map(|c| c[1].to_ascii_lowercase());
     let no_ext = MEDIA_EXT.replace(raw, "");
     let work = no_ext.replace('【', "[").replace('】', "]");
-    let work = WEBSITE_PREFIX.replace(&work, "");
-    let work = WEBSITE_POSTFIX.replace(&work, "");
+    let work = strip_website_prefix(&work);
+    let work = strip_website_postfix(&work);
     let work = TORRENT_SUFFIX.replace(&work, "");
     let work = work.trim();
 
@@ -552,8 +590,8 @@ pub fn leading_episode_file(
     let ext = MEDIA_EXT.captures(raw).map(|c| c[1].to_ascii_lowercase());
     let no_ext = MEDIA_EXT.replace(raw, "");
     let work = no_ext.replace('【', "[").replace('】', "]");
-    let work = WEBSITE_PREFIX.replace(&work, "");
-    let work = WEBSITE_POSTFIX.replace(&work, "");
+    let work = strip_website_prefix(&work);
+    let work = strip_website_postfix(&work);
     let work = TORRENT_SUFFIX.replace(&work, "");
     let work = work.trim();
     let (_leading_subgroup, body, _stripped_prefix) = extract_leading_subgroup(work);
