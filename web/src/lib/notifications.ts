@@ -2,7 +2,7 @@ import type { components } from './api/schema.js';
 
 export type NotificationTarget = components['schemas']['NotificationTarget'];
 export type NotificationKind = 'webhook' | 'discord' | 'radarr_webhook' | 'sonarr_webhook';
-export type NotificationEvent = 'grabbed' | 'imported' | 'failed';
+export type NotificationEvent = components['schemas']['NotificationEvent'];
 
 export const NOTIFICATION_KINDS: readonly { value: NotificationKind; label: string }[] = [
   { value: 'webhook', label: 'Webhook' },
@@ -11,15 +11,24 @@ export const NOTIFICATION_KINDS: readonly { value: NotificationKind; label: stri
   { value: 'sonarr_webhook', label: 'Webhook (Sonarr format)' }
 ];
 
+const NOTIFICATION_EVENT_DETAILS: Record<NotificationEvent, { label: string; hint: string }> = {
+  grabbed: { label: 'Grabbed', hint: 'A release was sent to a download client.' },
+  imported: { label: 'Imported', hint: 'A completed download was added to the library.' },
+  failed: { label: 'Failed', hint: 'A download or an import failed.' },
+  request_created: { label: 'Request created', hint: 'A media request was submitted.' },
+  request_approved: { label: 'Request approved', hint: 'A request was approved.' },
+  request_denied: { label: 'Request denied', hint: 'A request was denied.' },
+  request_fulfilled: { label: 'Request fulfilled', hint: 'A request was fulfilled.' }
+};
+
 export const NOTIFICATION_EVENTS: readonly {
   value: NotificationEvent;
   label: string;
   hint: string;
-}[] = [
-  { value: 'grabbed', label: 'Grabbed', hint: 'A release was sent to a download client.' },
-  { value: 'imported', label: 'Imported', hint: 'A completed download was added to the library.' },
-  { value: 'failed', label: 'Failed', hint: 'A download or an import failed.' }
-];
+}[] = (Object.keys(NOTIFICATION_EVENT_DETAILS) as NotificationEvent[]).map((value) => ({
+  value,
+  ...NOTIFICATION_EVENT_DETAILS[value]
+}));
 
 export function isNotificationKind(value: string): value is NotificationKind {
   return (
@@ -31,7 +40,7 @@ export function isNotificationKind(value: string): value is NotificationKind {
 }
 
 export function isNotificationEvent(value: string): value is NotificationEvent {
-  return value === 'grabbed' || value === 'imported' || value === 'failed';
+  return NOTIFICATION_EVENTS.some((event) => event.value === value);
 }
 
 /** Whether the kind uses the Radarr/Sonarr webhook payload shapes. */
@@ -39,12 +48,21 @@ export function isArrKind(kind: NotificationKind): boolean {
   return kind === 'radarr_webhook' || kind === 'sonarr_webhook';
 }
 
-/** Arr-format kinds cannot carry the Failed event. */
+const ARR_EVENTS: readonly NotificationEvent[] = ['grabbed', 'imported'];
+
+/** The events the form offers for a kind, in event order. */
+export function eventOptionsForKind(kind: NotificationKind) {
+  return isArrKind(kind)
+    ? NOTIFICATION_EVENTS.filter((option) => ARR_EVENTS.includes(option.value))
+    : NOTIFICATION_EVENTS;
+}
+
+/** Limits selected events to those the kind can receive. */
 export function eventsForKind(
   kind: NotificationKind,
-  events: NotificationEvent[]
+  events: readonly NotificationEvent[]
 ): NotificationEvent[] {
-  return isArrKind(kind) ? events.filter((event) => event !== 'failed') : events;
+  return isArrKind(kind) ? events.filter((event) => ARR_EVENTS.includes(event)) : [...events];
 }
 
 export function kindLabel(kind: string): string {
@@ -96,12 +114,13 @@ export interface Draft {
 
 /** The form values for a new target, or for the target being edited. */
 export function draftOf(target: NotificationTarget | null): Draft {
+  const kind = target && isNotificationKind(target.kind) ? target.kind : 'webhook';
   return {
     name: target?.name ?? '',
-    kind: target && isNotificationKind(target.kind) ? target.kind : 'webhook',
+    kind,
     url: '',
     events: target
-      ? target.events.filter(isNotificationEvent)
+      ? eventsForKind(kind, target.events.filter(isNotificationEvent))
       : NOTIFICATION_EVENTS.map((event) => event.value),
     enabled: target?.enabled ?? true
   };
@@ -114,8 +133,13 @@ export function draftProblem(draft: Draft, editing: boolean): string {
   if (!editing && url === '') return 'Enter the URL.';
   if (url !== '' && !/^https?:\/\//.test(url)) return 'The URL must start with http:// or https://.';
   if (draft.events.length === 0) return 'Select at least one event.';
-  if (isArrKind(draft.kind) && draft.events.includes('failed'))
-    return `${kindLabel(draft.kind)} targets cannot receive Failed events. Uncheck Failed.`;
+  const unsupported = isArrKind(draft.kind)
+    ? draft.events.filter((event) => !ARR_EVENTS.includes(event))
+    : [];
+  if (unsupported.length > 0) {
+    const labels = unsupported.map(eventLabel).join(', ');
+    return `${kindLabel(draft.kind)} targets cannot receive ${labels} events. Uncheck ${labels}.`;
+  }
   return '';
 }
 

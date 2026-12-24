@@ -13,10 +13,10 @@
 		createRequestBody,
 		draftOf,
 		draftProblem,
+		eventOptionsForKind,
 		eventsForKind,
 		isNotificationKind,
 		kindLabel,
-		NOTIFICATION_EVENTS,
 		NOTIFICATION_KINDS,
 		requestBody,
 		urlPlaceholder,
@@ -154,7 +154,7 @@
 			{/if}
 			<div class="grid gap-2">
 				<span class="text-sm font-medium">Events</span>
-				{#each NOTIFICATION_EVENTS as option (option.value)}
+				{#each eventOptionsForKind(draft.kind) as option (option.value)}
 					<Label class="items-start gap-2 font-normal">
 						<Checkbox
 							checked={draft.events.includes(option.value)}
