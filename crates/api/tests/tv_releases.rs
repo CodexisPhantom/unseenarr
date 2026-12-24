@@ -5179,7 +5179,7 @@ async fn a_failed_episode_discard_keeps_the_old_file_and_reports_it_without_fail
             .as_array()
             .is_some_and(Vec::is_empty)
     );
-    assert_eq!(completed.payload["isUpgrade"], false);
+    assert_eq!(completed.payload["isUpgrade"], true);
     let skipped = completed.payload["skipped"]
         .as_array()
         .expect("the warning list");

@@ -252,6 +252,8 @@ pub struct TvFileOutcome {
     pub file_id: i32,
     /// Episode files removed because this file took over their episodes.
     pub deleted_files: Vec<DeletedFile>,
+    /// The file replaced another one, whether or not that one left the disk.
+    pub is_upgrade: bool,
 }
 
 /// What one successful show import placed.
@@ -692,7 +694,8 @@ pub(crate) async fn attempt(
                         "releaseTitle": download.release_title,
                         "hardlinked": outcome.hardlinked,
                         "fileId": outcome.file_id,
-                        "isUpgrade": !outcome.deleted_files.is_empty(),
+                        // Every movie skip is a replaced file that stayed on disk.
+                        "isUpgrade": !outcome.deleted_files.is_empty() || !outcome.skipped.is_empty(),
                         "deletedFiles": outcome.deleted_files.iter().map(|file| serde_json::json!({
                             "id": file.id,
                             "relativePath": file.relative_path,
@@ -807,7 +810,7 @@ async fn attempt_tv(
                             "hardlinked": outcome.hardlinked,
                             "fileId": file.file_id,
                             "episodeFileIds": [file.file_id],
-                            "isUpgrade": !file.deleted_files.is_empty(),
+                            "isUpgrade": file.is_upgrade,
                             "deletedFiles": file.deleted_files.iter().map(|deleted| serde_json::json!({
                                 "id": deleted.id,
                                 "relativePath": deleted.relative_path,
@@ -1966,6 +1969,8 @@ struct TvPlaced {
     hardlinked: bool,
     already: bool,
     deleted_files: Vec<DeletedFile>,
+    /// A replaced file stayed on disk, so it is not in `deleted_files`.
+    kept_old: bool,
 }
 
 struct TvPrepared {
@@ -2613,6 +2618,7 @@ pub(crate) async fn import_tv_with(
                                 continue;
                             }
                         };
+                    let kept_old = !warnings.is_empty();
                     skipped.extend(warnings);
                     let hardlinked = is_hardlink_off_thread(&source, &target).await;
                     placed.push(TvPlaced {
@@ -2621,6 +2627,7 @@ pub(crate) async fn import_tv_with(
                         hardlinked,
                         already: true,
                         deleted_files,
+                        kept_old,
                     });
                     continue;
                 }
@@ -2646,6 +2653,7 @@ pub(crate) async fn import_tv_with(
                                 continue;
                             }
                         };
+                    let kept_old = !warnings.is_empty();
                     skipped.extend(warnings);
                     let hardlinked = is_hardlink_off_thread(&source, &target).await;
                     placed.push(TvPlaced {
@@ -2654,6 +2662,7 @@ pub(crate) async fn import_tv_with(
                         hardlinked,
                         already: true,
                         deleted_files,
+                        kept_old,
                     });
                     continue;
                 }
@@ -2678,6 +2687,7 @@ pub(crate) async fn import_tv_with(
                 {
                     Ok((file, placement, deleted_files, file_skipped_sidecars, warnings)) => {
                         skipped_sidecars.extend(file_skipped_sidecars);
+                        let kept_old = !warnings.is_empty();
                         skipped.extend(warnings);
                         placed.push(TvPlaced {
                             file_id: file.id,
@@ -2685,6 +2695,7 @@ pub(crate) async fn import_tv_with(
                             hardlinked: placement.hardlinked,
                             already: false,
                             deleted_files,
+                            kept_old,
                         });
                     }
                     Err(error) => {
@@ -2846,6 +2857,7 @@ pub(crate) async fn import_tv_with(
 
         let (deleted_files, warnings) =
             replace_covered_episodes(context, &show_dir, &file, &ids, &placed_sidecars).await?;
+        let kept_old = !warnings.is_empty();
         skipped.extend(warnings.iter().cloned());
 
         let mut history = serde_json::json!({
@@ -2884,6 +2896,7 @@ pub(crate) async fn import_tv_with(
             hardlinked: placement.hardlinked,
             already: false,
             deleted_files,
+            kept_old,
         });
     }
 
@@ -2982,6 +2995,7 @@ pub(crate) async fn import_tv_with(
                             continue;
                         }
                     };
+                    let kept_old = !warnings.is_empty();
                     skipped.extend(warnings);
                     placed.push(TvPlaced {
                         file_id: existing.id,
@@ -2989,6 +3003,7 @@ pub(crate) async fn import_tv_with(
                         hardlinked: false,
                         already: true,
                         deleted_files,
+                        kept_old,
                     });
                     continue;
                 }
@@ -3015,6 +3030,7 @@ pub(crate) async fn import_tv_with(
                     {
                         Ok((file, placement, deleted_files, file_skipped_sidecars, warnings)) => {
                             skipped_sidecars.extend(file_skipped_sidecars);
+                            let kept_old = !warnings.is_empty();
                             skipped.extend(warnings);
                             placed.push(TvPlaced {
                                 file_id: file.id,
@@ -3022,6 +3038,7 @@ pub(crate) async fn import_tv_with(
                                 hardlinked: placement.hardlinked,
                                 already: false,
                                 deleted_files,
+                                kept_old,
                             });
                         }
                         Err(error) => {
@@ -3049,6 +3066,7 @@ pub(crate) async fn import_tv_with(
                         continue;
                     }
                 };
+                let kept_old = !warnings.is_empty();
                 skipped.extend(warnings);
                 placed.push(TvPlaced {
                     file_id: existing.id,
@@ -3056,6 +3074,7 @@ pub(crate) async fn import_tv_with(
                     hardlinked: false,
                     already: true,
                     deleted_files,
+                    kept_old,
                 });
                 continue;
             }
@@ -3155,6 +3174,7 @@ pub(crate) async fn import_tv_with(
                 continue;
             }
         };
+        let kept_old = !warnings.is_empty();
         skipped.extend(warnings.iter().cloned());
         let mut history = serde_json::json!({
             "downloadId": download.id,
@@ -3192,6 +3212,7 @@ pub(crate) async fn import_tv_with(
             hardlinked: false,
             already: false,
             deleted_files,
+            kept_old,
         });
     }
 
@@ -3250,6 +3271,7 @@ pub(crate) async fn import_tv_with(
             .map(|placed| TvFileOutcome {
                 file_id: placed.file_id,
                 deleted_files: placed.deleted_files.clone(),
+                is_upgrade: placed.kept_old || !placed.deleted_files.is_empty(),
             })
             .collect(),
         targets: placed.iter().map(|placed| placed.target.clone()).collect(),
@@ -3457,6 +3479,7 @@ async fn already_imported_tv(
             files.push(TvFileOutcome {
                 file_id: file.id,
                 deleted_files: Vec::new(),
+                is_upgrade: false,
             });
             targets.push(show_dir.join(&file.relative_path));
         }
@@ -8462,7 +8485,7 @@ mod tests {
                 .as_array()
                 .is_some_and(Vec::is_empty)
         );
-        assert_eq!(failed_discard.payload["isUpgrade"], false);
+        assert_eq!(failed_discard.payload["isUpgrade"], true);
         assert!(
             failed_discard.payload["skipped"]
                 .as_array()
@@ -8524,6 +8547,7 @@ mod tests {
         let outcome = import_tv_with(&context, download).await.unwrap();
 
         assert!(outcome.files[0].deleted_files.is_empty());
+        assert!(outcome.files[0].is_upgrade);
         assert_eq!(outcome.skipped.len(), 1, "{:?}", outcome.skipped);
         assert!(
             outcome.skipped[0].contains("WEBDL-720p.mkv"),
