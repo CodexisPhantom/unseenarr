@@ -1154,6 +1154,157 @@ async fn a_movie_from_a_slash_folder_template_imports_and_deletes() {
 }
 
 #[tokio::test]
+async fn a_movie_from_a_slash_file_template_imports_scans_renames_and_deletes() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/naming",
+            Some(json!({
+                "renameMovies": true,
+                "movieFile": "{Quality Full}/{Movie Title} ({Release Year})",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let movie = add(&lib).await;
+    let movie_id = movie["id"].as_i64().unwrap() as i32;
+    let folder = lib.dir.path().join("The Matrix (1999)");
+    let source = lib.dir.path().join("The.Matrix.1999.1080p.BluRay.mkv");
+    std::fs::write(&source, b"movie").unwrap();
+    std::fs::write(
+        lib.dir.path().join("The.Matrix.1999.1080p.BluRay.en.srt"),
+        b"english",
+    )
+    .unwrap();
+    let download = db::downloads::create(
+        &lib.app.state.db,
+        db::downloads::NewDownload {
+            movie_id,
+            movie_profile_id: Some(movie["profiles"][0]["id"].as_i64().unwrap() as i32),
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "slash-file-template".into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 5,
+            state: "completed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::downloads::set_content_path(&lib.app.state.db, download.id, &source.to_string_lossy())
+        .await
+        .unwrap();
+    let summary = api::importer::run_pending(&lib.app.state).await;
+    assert_eq!((summary.imported, summary.failed), (1, 0));
+
+    let sub_folder = folder.join("Bluray-1080p");
+    let imported = sub_folder.join("The Matrix (1999).mkv");
+    assert!(imported.exists(), "imported file at {}", imported.display());
+    assert_eq!(std::fs::read(&imported).unwrap(), b"movie");
+    assert_eq!(
+        std::fs::read(sub_folder.join("The Matrix (1999).en.srt")).unwrap(),
+        b"english"
+    );
+    let (status, files) = lib
+        .app
+        .owner(Method::GET, &format!("{MOVIES}/{movie_id}/files"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{files}");
+    assert_eq!(files.as_array().unwrap().len(), 1);
+    assert_eq!(
+        files[0]["relativePath"],
+        "Bluray-1080p/The Matrix (1999).mkv"
+    );
+    let (status, subtitles) = lib
+        .app
+        .owner(Method::GET, &format!("{MOVIES}/{movie_id}/subtitles"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{subtitles}");
+    assert_eq!(
+        subtitles["subtitles"][0]["relativePath"],
+        "Bluray-1080p/The Matrix (1999).en.srt"
+    );
+
+    // A disk scan leaves the stored sub-folder path and sidecar alone.
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/library/rescan",
+            Some(json!({ "rootFolderId": lib.root })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["filesRemoved"], 0);
+    assert_eq!(reply["filesAdded"], 0);
+    assert_eq!(reply["filesUpdated"], 0);
+
+    // Renaming the file inside the sub-folder is picked up by the scan.
+    let renamed = sub_folder.join("The Matrix (1999) REPLACED.mkv");
+    std::fs::rename(&imported, &renamed).unwrap();
+    let old_sidecar = sub_folder.join("The Matrix (1999).en.srt");
+    let new_sidecar = sub_folder.join("The Matrix (1999) REPLACED.en.srt");
+    std::fs::rename(&old_sidecar, &new_sidecar).unwrap();
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/library/rescan",
+            Some(json!({ "rootFolderId": lib.root })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["filesRemoved"], 1);
+    assert_eq!(reply["filesAdded"], 1);
+    assert_eq!(reply["filesMatched"], 1);
+    let (status, files) = lib
+        .app
+        .owner(Method::GET, &format!("{MOVIES}/{movie_id}/files"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{files}");
+    assert_eq!(files.as_array().unwrap().len(), 1);
+    assert_eq!(
+        files[0]["relativePath"],
+        "Bluray-1080p/The Matrix (1999) REPLACED.mkv"
+    );
+    let file_id = files[0]["id"].as_i64().unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{MOVIES}/{movie_id}/files/{file_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(!renamed.exists());
+    assert!(!new_sidecar.exists());
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{MOVIES}/{movie_id}?deleteFiles=true"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(
+        !folder.exists(),
+        "the movie folder including the sub-folder goes"
+    );
+}
+
+#[tokio::test]
 async fn deleting_with_files_works_when_the_folder_is_already_gone() {
     let server = MockServer::start().await;
     tmdb_movie(&server).await;
