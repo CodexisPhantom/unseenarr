@@ -6,7 +6,9 @@ use api::access::{Access, Caller};
 use api::tools::{ApiToolExecutor, backing_route, catalog_for};
 use api::{AppState, routes};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
-use db::entities::{movies, role_permissions, roles, root_folders, user_roles};
+use db::entities::{
+    media_requests, movies, role_permissions, roles, root_folders, shows, user_roles,
+};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -363,4 +365,232 @@ async fn get_health_returns_the_degraded_report() {
     assert_eq!(health["status"], "error");
     assert_eq!(health["database"], "error");
     assert!(health["databaseLatencyMs"].is_null());
+}
+
+#[tokio::test]
+async fn remaining_read_tools_return_data_and_respect_permissions() {
+    let (state, _dir) = state().await;
+    let movie_id = seed_movie(&state).await;
+    let library_id = db::libraries::default_id(&state.db)
+        .await
+        .unwrap()
+        .expect("default library");
+    let show_root = root_folders::ActiveModel {
+        path: Set("/shows-tools-test".into()),
+        media_kind: Set("show".into()),
+        library_id: Set(library_id),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    let show = shows::ActiveModel {
+        tvdb_id: Set(Some(8001)),
+        tmdb_id: Set(Some(1001)),
+        metadata_provider: Set("tmdb".into()),
+        title: Set("Test Show".into()),
+        sort_title: Set("test show".into()),
+        year: Set(2024),
+        status: Set("continuing".into()),
+        series_type: Set("standard".into()),
+        root_folder_id: Set(show_root.id),
+        folder_name: Set("Test Show".into()),
+        monitored: Set(true),
+        monitor_new_items: Set("all".into()),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    let indexer = db::indexers::create(
+        &state.db,
+        db::indexers::Values {
+            name: "Test Indexer".into(),
+            kind: "torznab".into(),
+            url: "http://indexer.test/api".into(),
+            api_key: String::new(),
+            categories: json!([]),
+            tv_categories: json!([]),
+            priority: 25,
+            use_proxy: false,
+            enabled: true,
+            minimum_delay_seconds: 0,
+            tags: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let format = db::custom_formats::create(
+        &state.db,
+        db::custom_formats::Values {
+            name: "HDR".into(),
+            media_kind: "movie".into(),
+            include_when_renaming: false,
+            specifications: json!([]),
+            trash_id: None,
+            trash_synced: false,
+        },
+    )
+    .await
+    .unwrap();
+    let profile = db::profiles::list_for_kind(&state.db, "movie")
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("default profile");
+    db::history::record_grabbed(
+        &state.db,
+        movie_id,
+        "{\"releaseTitle\":\"Test Release\"}".into(),
+    )
+    .await
+    .unwrap();
+    db::testing::insert_user(&state.db, "user-1").await;
+    let request = media_requests::ActiveModel {
+        target_kind: Set("movie".into()),
+        tmdb_id: Set(Some(999)),
+        title: Set("Requested Movie".into()),
+        library_id: Set(library_id),
+        requester_id: Set(Some("user-1".into())),
+        requester_name: Set("user-1".into()),
+        state: Set("pending".into()),
+        created_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+
+    let executor = ApiToolExecutor::new(state);
+    let reader = caller(&[
+        "library:read",
+        "queue:read",
+        "indexers:read",
+        "profiles:read",
+        "requests:approve",
+        "requests:create",
+    ]);
+
+    let shows = executor
+        .execute("list_shows", json!({}), &reader)
+        .await
+        .unwrap();
+    assert_eq!(shows[0]["id"], show.id);
+    assert_eq!(shows[0]["title"], "Test Show");
+    let one_show = executor
+        .execute("get_show", json!({ "id": show.id }), &reader)
+        .await
+        .unwrap();
+    assert_eq!(one_show["title"], "Test Show");
+
+    assert_eq!(
+        executor
+            .execute("list_queue", json!({}), &reader)
+            .await
+            .unwrap(),
+        json!([])
+    );
+    let history = executor
+        .execute(
+            "list_history",
+            json!({ "movieId": movie_id, "event": "grabbed" }),
+            &reader,
+        )
+        .await
+        .unwrap();
+    assert_eq!(history["total"], 1);
+    assert_eq!(history["items"][0]["movieId"], movie_id);
+    assert_eq!(history["items"][0]["event"], "grabbed");
+
+    let indexers = executor
+        .execute("list_indexers", json!({}), &reader)
+        .await
+        .unwrap();
+    assert_eq!(indexers[0]["id"], indexer.model.id);
+    let one_indexer = executor
+        .execute("get_indexer", json!({ "id": indexer.model.id }), &reader)
+        .await
+        .unwrap();
+    assert_eq!(one_indexer["name"], "Test Indexer");
+
+    let requests = executor
+        .execute("list_requests", json!({}), &reader)
+        .await
+        .unwrap();
+    assert_eq!(requests[0]["id"], request.id);
+    let mine = executor
+        .execute("list_my_requests", json!({}), &reader)
+        .await
+        .unwrap();
+    assert_eq!(mine[0]["id"], request.id);
+
+    let language_profiles = executor
+        .execute("list_language_profiles", json!({}), &reader)
+        .await
+        .unwrap();
+    assert!(language_profiles.is_array());
+    let movie_subtitles = executor
+        .execute("list_movie_subtitles", json!({ "id": movie_id }), &reader)
+        .await
+        .unwrap();
+    assert!(movie_subtitles["subtitles"].is_array());
+    let show_subtitles = executor
+        .execute("list_show_subtitles", json!({ "id": show.id }), &reader)
+        .await
+        .unwrap();
+    assert!(show_subtitles["subtitles"].is_array());
+
+    let profiles = executor
+        .execute("list_quality_profiles", json!({}), &reader)
+        .await
+        .unwrap();
+    assert!(profiles.as_array().is_some_and(|items| !items.is_empty()));
+    let one_profile = executor
+        .execute("get_quality_profile", json!({ "id": profile.id }), &reader)
+        .await
+        .unwrap();
+    assert_eq!(one_profile["id"], profile.id);
+    let formats = executor
+        .execute("list_custom_formats", json!({}), &reader)
+        .await
+        .unwrap();
+    assert_eq!(formats[0]["id"], format.id);
+    let one_format = executor
+        .execute("get_custom_format", json!({ "id": format.id }), &reader)
+        .await
+        .unwrap();
+    assert_eq!(one_format["name"], "HDR");
+    let definitions = executor
+        .execute(
+            "list_quality_definitions",
+            json!({ "mediaKind": "movie" }),
+            &reader,
+        )
+        .await
+        .unwrap();
+    assert!(
+        definitions
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+    );
+
+    let library_only = caller(&["library:read"]);
+    for (name, args) in [
+        ("list_queue", json!({})),
+        ("list_history", json!({})),
+        ("list_indexers", json!({})),
+        ("list_requests", json!({})),
+        ("list_quality_profiles", json!({})),
+    ] {
+        assert_eq!(
+            executor.execute(name, args, &library_only).await,
+            Err(ToolError::Forbidden),
+            "{name}"
+        );
+    }
 }
