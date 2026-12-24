@@ -1439,20 +1439,32 @@ pub fn remove_diacritics(text: &str) -> String {
 
 /// The key used to match a movie or show title against a release name:
 /// lower case, diacritics folded, punctuation dropped and a leading whole
-/// word `the` removed. A title that is only `The` keeps it.
+/// word `the` removed. A title made only of `the` words keeps them, so
+/// `The The` does not collide with `The`. Diacritics fold before the leading
+/// word is checked, so `Thé Example` loses `Thé` like `The Example`; that
+/// trade-off is what lets an accented title match its unaccented scene name.
 #[must_use]
 pub fn normalize_title(title: &str) -> String {
-    let lower = remove_diacritics(title).to_lowercase();
-    let parts: Vec<&str> = lower
-        .split(|character: char| !character.is_alphanumeric())
-        .filter(|part| !part.is_empty())
-        .collect();
-    let start = if parts.len() > 1 && parts[0] == "the" {
-        1
-    } else {
-        0
+    fn is_the(part: &str) -> bool {
+        part.chars().flat_map(char::to_lowercase).eq("the".chars())
+    }
+
+    let folded = remove_diacritics(title);
+    let parts = || {
+        folded
+            .split(|character: char| !character.is_alphanumeric())
+            .filter(|part| !part.is_empty())
     };
-    parts[start..].concat()
+    let only_the = parts().all(is_the);
+    let mut normalized = String::with_capacity(folded.len());
+    let mut first = true;
+    for part in parts() {
+        if !(first && !only_the && is_the(part)) {
+            normalized.extend(part.chars().flat_map(char::to_lowercase));
+        }
+        first = false;
+    }
+    normalized
 }
 
 /// `{Edition Tags}`: title case, with `1st`, `35mm` in lower case and `IMAX`,

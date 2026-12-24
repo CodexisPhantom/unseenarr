@@ -551,7 +551,9 @@ pub fn normalize_release_title(title: &str) -> String {
 }
 
 fn same_movie(movie: &Movie, parsed: &ParsedRelease) -> bool {
-    normalize_title(&parsed.title) == normalize_title(movie.title)
+    let parsed_title = normalize_title(&parsed.title);
+    !parsed_title.is_empty()
+        && parsed_title == normalize_title(movie.title)
         && match (movie.year, parsed.year) {
             (Some(expected), Some(found)) => expected == found,
             _ => true,
@@ -1192,14 +1194,16 @@ pub fn matched_episode_ids(parsed: &ParsedTvRelease, episodes: &[TvEpisode<'_>])
 }
 
 fn same_show(show: &TvShow<'_>, parsed: &ParsedTvRelease) -> bool {
-    let title_matches = normalize_title(&parsed.title) == normalize_title(show.title)
-        || show
-            .original_title
-            .is_some_and(|title| normalize_title(&parsed.title) == normalize_title(title))
-        || show
-            .aliases
-            .iter()
-            .any(|title| normalize_title(&parsed.title) == normalize_title(title));
+    let parsed_title = normalize_title(&parsed.title);
+    let title_matches = !parsed_title.is_empty()
+        && (parsed_title == normalize_title(show.title)
+            || show
+                .original_title
+                .is_some_and(|title| parsed_title == normalize_title(title))
+            || show
+                .aliases
+                .iter()
+                .any(|title| parsed_title == normalize_title(title)));
     let year_matches = match (show.year, parsed.year) {
         (Some(expected), Some(found)) => expected == found,
         _ => true,

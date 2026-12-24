@@ -228,9 +228,10 @@ same quality and score. Choices the doc left open:
   is at or above the cutoff, only a higher revision of the same quality
   replaces it; every other release is rejected with "cutoff met".
 - Title match ignores case and punctuation, folds diacritics and drops a
-  leading whole word "The", so a TMDB title with an accent (`Amélie Poulain`,
+  leading whole word "the", so a TMDB title with an accent (`Amélie Poulain`,
   `Beyoncé Movie`) matches the unaccented scene name (`Amelie Poulain`,
-  `Beyonce Movie`). The same folding applies to TV title matching and to
+  `Beyonce Movie`). The same rule applies to TV title matching,
+  leading-episode file matching (`tv_release::title_matches_show`) and
   confident library adoption matches (`library::same_title`). A release
   without a year matches; a release with another year does not.
 - Release-group extraction mirrors the TV parser: repost suffixes after the

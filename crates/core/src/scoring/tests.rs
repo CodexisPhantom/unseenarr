@@ -306,6 +306,38 @@ fn tv_title_matching_ignores_a_leading_the_in_both_directions() {
 }
 
 #[test]
+fn tv_title_matching_does_not_drop_the_inside_theodosia() {
+    let show = TvShow {
+        title: "Theodosia",
+        original_title: None,
+        aliases: &[],
+        year: Some(2020),
+        runtime_minutes: None,
+    };
+    let parsed = crate::tv_release::parse("Odosia.S01E01.1080p.WEBDL.x264-GRP");
+    assert!(!super::same_show(&show, &parsed));
+}
+
+#[test]
+fn punctuation_only_titles_do_not_match() {
+    let fixture = Fixture::new();
+    let mut ctx = fixture.ctx();
+    ctx.movie.title = "...";
+    assert!(!super::same_movie(
+        &ctx.movie,
+        &crate::release::parse("...")
+    ));
+    let show = TvShow {
+        title: "...",
+        original_title: None,
+        aliases: &[],
+        year: None,
+        runtime_minutes: None,
+    };
+    assert!(!super::same_show(&show, &crate::tv_release::parse("...")));
+}
+
+#[test]
 fn tv_title_matching_accepts_a_show_alias() {
     let show = TvShow {
         title: "Example Show",

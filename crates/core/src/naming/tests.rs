@@ -759,7 +759,15 @@ fn normalize_title_drops_a_leading_whole_word_the() {
     assert_eq!(normalize_title("Theodosia"), "theodosia");
     assert_eq!(normalize_title("The"), "the");
     assert_eq!(normalize_title("The."), "the");
+    assert_eq!(normalize_title("The The"), "thethe");
+    assert_ne!(normalize_title("The The"), normalize_title("The"));
     assert_eq!(normalize_title("..."), "");
+}
+
+#[test]
+fn normalize_title_folds_diacritics_before_dropping_the() {
+    assert_eq!(normalize_title("Thé Example"), "example");
+    assert_eq!(normalize_title("Thé"), "the");
 }
 
 #[test]
