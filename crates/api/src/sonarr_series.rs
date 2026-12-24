@@ -1337,7 +1337,7 @@ pub async fn delete_series(
     let add_import_exclusion = params.add_import_exclusion.unwrap_or(false);
     let delete_files = params.delete_files.unwrap_or(false);
     // Resolve the folder before any change, so a bad path changes nothing.
-    let dir = if delete_files {
+    let target = if delete_files {
         let root = db::root_folders::find(&state.db, show.root_folder_id)
             .await
             .map_err(db_failed)?
@@ -1346,12 +1346,21 @@ pub async fn delete_series(
                 CompatError::internal()
             })?
             .path;
-        Some(
-            crate::movies::movie_dir(&root, &show.folder_name).ok_or_else(|| {
-                tracing::error!("sonarr compat series delete: unsafe folder name");
-                CompatError::internal()
-            })?,
-        )
+        let dir = crate::movies::movie_dir(&root, &show.folder_name).ok_or_else(|| {
+            tracing::error!("sonarr compat series delete: unsafe folder name");
+            CompatError::internal()
+        })?;
+        crate::recycle_bin::check_root_for_source(&root, &dir)
+            .await
+            .map_err(|error| {
+                tracing::error!(
+                    root = %root,
+                    %error,
+                    "sonarr compat series delete: root folder is not available"
+                );
+                CompatError::internal_message(crate::recycle_bin::root_unavailable_detail(error))
+            })?;
+        Some((root, dir))
     } else {
         None
     };
@@ -1397,13 +1406,16 @@ pub async fn delete_series(
             .await
             .map_err(db_failed)?;
     }
-    if let Some(dir) = dir {
+    if let Some((root, dir)) = target {
         let path = dir.display().to_string();
-        if let Err(error) = crate::recycle_bin::discard(&state, dir, &show.folder_name).await {
+        if let Err(problem) =
+            crate::recycle_bin::discard_in_root(&state, &root, dir, &show.folder_name).await
+        {
             tracing::error!(
                 series_id = id,
                 path,
-                %error,
+                code = %problem.code,
+                detail = ?problem.detail,
                 "sonarr compat series delete: series deleted, folder left behind"
             );
         }

@@ -1576,10 +1576,9 @@ pub async fn delete_movie_subtitle(
         .ok_or_else(|| failed(format!("unsafe folder name {:?}", movie.folder_name)))?;
     let path = movie_file_path(&dir, &row.relative_path)
         .ok_or_else(|| failed(format!("unsafe subtitle path {:?}", row.relative_path)))?;
+    crate::recycle_bin::ensure_root_for_source(&root, &path).await?;
     if tokio::fs::try_exists(&path).await.map_err(failed)? {
-        crate::recycle_bin::discard(&state, path, &row.relative_path)
-            .await
-            .map_err(crate::recycle_bin::discard_failed)?;
+        crate::recycle_bin::discard_in_root(&state, &root, path, &row.relative_path).await?;
     }
     let data = json!({
         "movieId": id,
@@ -1965,15 +1964,18 @@ pub async fn delete_episode_subtitle(
     };
     load_episode_file(&state, id, episode_file_id).await?;
 
-    let Some(dir) = show_dir_for(&state, &show).await? else {
+    let root = db::root_folders::find(&state.db, show.root_folder_id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(|| failed("the show's root folder does not exist"))?;
+    let Some(dir) = movie_dir(&root.path, &show.folder_name) else {
         return Err(failed("the show folder is not a valid path"));
     };
     let path = movie_file_path(&dir, &row.relative_path)
         .ok_or_else(|| failed(format!("unsafe subtitle path {:?}", row.relative_path)))?;
+    crate::recycle_bin::ensure_root_for_source(&root.path, &path).await?;
     if tokio::fs::try_exists(&path).await.map_err(failed)? {
-        crate::recycle_bin::discard(&state, path, &row.relative_path)
-            .await
-            .map_err(crate::recycle_bin::discard_failed)?;
+        crate::recycle_bin::discard_in_root(&state, &root.path, path, &row.relative_path).await?;
     }
     let data = json!({
         "showId": id,
