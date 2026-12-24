@@ -235,6 +235,7 @@ async fn list_root_folders(
             .map_err(failed)?;
     let resources = folders
         .into_iter()
+        .filter(|folder| folder.media_kind == db::profiles::MOVIE)
         .map(|folder| {
             map::root_folder(&RootFolderView {
                 id: folder.id,

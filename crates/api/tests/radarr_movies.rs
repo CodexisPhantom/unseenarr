@@ -1424,6 +1424,41 @@ async fn post_movie_rejects_bad_input_and_wrong_keys() {
     assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{bad:?}");
     assert_eq!(bad.body[0]["propertyName"], "rootFolderPath");
 
+    // A show root folder is refused on the Radarr add route.
+    let show_dir = tempfile::tempdir().unwrap();
+    let show_path = show_dir.path().to_string_lossy().into_owned();
+    let reply = lib
+        .app
+        .send(owner_post(
+            "/api/v1/root-folders",
+            &lib.app.owner,
+            json!({ "path": show_path, "mediaKind": "show" }),
+        ))
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.body);
+    let mut wrong_kind = seerr_add_body(&lib, true, false);
+    wrong_kind["rootFolderPath"] = json!(show_path);
+    let wrong = lib
+        .app
+        .send(post_json("/radarr/api/v3/movie", &lib.key, wrong_kind))
+        .await;
+    assert_eq!(wrong.status, StatusCode::BAD_REQUEST, "{wrong:?}");
+    assert_eq!(wrong.body[0]["propertyName"], "rootFolderPath");
+    assert_eq!(wrong.body[0]["errorCode"], "RootFolderValidator");
+    assert!(
+        wrong.body[0]["errorMessage"]
+            .as_str()
+            .unwrap()
+            .contains("movie root folder"),
+        "{wrong:?}"
+    );
+    assert!(
+        db::movies::list(&lib.app.state.db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
     // Malformed JSON is a 400 Radarr validation array, not a `{message}`.
     let malformed = lib
         .app

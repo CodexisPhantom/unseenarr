@@ -381,6 +381,7 @@ struct Lib {
     app: App,
     root: i64,
     root_path: String,
+    show_root: i64,
     kids_root: i64,
     default_lib: i64,
     kids_lib: i64,
@@ -414,10 +415,10 @@ async fn library(server: &MockServer) -> Lib {
     assert_eq!(status, StatusCode::CREATED, "{kids}");
     let kids_lib = kids["id"].as_i64().unwrap();
     let mut dirs = Vec::new();
-    let mut root_in = |library_id: Option<i64>| {
+    let mut root_in = |library_id: Option<i64>, media_kind: &str| {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_str().unwrap().to_owned();
-        let mut body = json!({ "path": path });
+        let mut body = json!({ "path": path, "mediaKind": media_kind });
         if let Some(library_id) = library_id {
             body["libraryId"] = library_id.into();
         }
@@ -425,14 +426,26 @@ async fn library(server: &MockServer) -> Lib {
         body
     };
     let (status, root) = app
-        .owner(Method::POST, "/api/v1/root-folders", Some(root_in(None)))
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(root_in(None, "movie")),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{root}");
+    let (status, show_root) = app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(root_in(None, "show")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{show_root}");
     let (status, kids_root) = app
         .owner(
             Method::POST,
             "/api/v1/root-folders",
-            Some(root_in(Some(kids_lib))),
+            Some(root_in(Some(kids_lib), "movie")),
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{kids_root}");
@@ -452,6 +465,7 @@ async fn library(server: &MockServer) -> Lib {
     Lib {
         root: root["id"].as_i64().unwrap(),
         root_path: root["path"].as_str().unwrap().to_owned(),
+        show_root: show_root["id"].as_i64().unwrap(),
         kids_root: kids_root["id"].as_i64().unwrap(),
         default_lib: i64::from(default_lib),
         kids_lib,
@@ -653,7 +667,7 @@ async fn a_show_request_notifies_without_a_movie_requested_event() {
             Some(json!({
                 "targetKind": "show",
                 "tmdbId": 1001,
-                "rootFolderId": lib.root,
+                "rootFolderId": lib.show_root,
                 "qualityProfileId": lib.show_any,
             })),
         )
@@ -986,7 +1000,7 @@ async fn creation_conflicts_cover_the_open_duplicate_the_library_and_the_limit()
             &requester,
             Method::POST,
             REQUESTS,
-            Some(json!({ "targetKind": "show", "tmdbId": 1001, "rootFolderId": lib.root })),
+            Some(json!({ "targetKind": "show", "tmdbId": 1001, "rootFolderId": lib.show_root })),
         )
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
@@ -1078,6 +1092,48 @@ async fn creation_validates_the_target_the_root_folder_and_the_profile() {
         .as_user(&requester, Method::GET, "/api/v1/me/requests", None)
         .await;
     assert_eq!(mine.as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn creation_refuses_a_root_folder_of_the_other_kind() {
+    let server = MockServer::start().await;
+    let lib = library(&server).await;
+    let (_, requester) = lib
+        .app
+        .member("fan@example.com", &["requests:create"])
+        .await;
+    for (field, body) in [
+        (
+            "rootFolderId",
+            json!({
+                "targetKind": "movie",
+                "tmdbId": 603,
+                "rootFolderId": lib.show_root,
+                "qualityProfileId": lib.hd,
+            }),
+        ),
+        (
+            "rootFolderId",
+            json!({
+                "targetKind": "show",
+                "tmdbId": 1001,
+                "rootFolderId": lib.root,
+                "qualityProfileId": lib.show_any,
+            }),
+        ),
+    ] {
+        let (status, reply) = lib
+            .app
+            .as_user(&requester, Method::POST, REQUESTS, Some(body))
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+        assert_eq!(reply["errors"][0]["field"], field);
+    }
+    let (_, mine) = lib
+        .app
+        .as_user(&requester, Method::GET, "/api/v1/me/requests", None)
+        .await;
+    assert!(mine.as_array().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1242,12 +1298,20 @@ async fn request_options_need_only_requests_create_and_stay_in_the_callers_libra
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     let folders = reply["rootFolders"].as_array().unwrap();
-    assert_eq!(folders.len(), 1, "{reply}");
-    assert_eq!(folders[0]["id"].as_i64(), Some(lib.root));
-    assert_eq!(folders[0]["libraryId"].as_i64(), Some(lib.default_lib));
-    assert_eq!(folders[0]["mediaKind"], "movie");
-    assert_eq!(folders[0]["accessible"], true);
-    assert_eq!(folders[0]["path"], lib.root_path.as_str());
+    assert_eq!(folders.len(), 2, "{reply}");
+    let movie = folders
+        .iter()
+        .find(|folder| folder["id"].as_i64() == Some(lib.root))
+        .unwrap();
+    assert_eq!(movie["libraryId"].as_i64(), Some(lib.default_lib));
+    assert_eq!(movie["mediaKind"], "movie");
+    assert_eq!(movie["accessible"], true);
+    assert_eq!(movie["path"], lib.root_path.as_str());
+    let show = folders
+        .iter()
+        .find(|folder| folder["id"].as_i64() == Some(lib.show_root))
+        .unwrap();
+    assert_eq!(show["mediaKind"], "show");
     assert!(!folders.iter().any(|folder| folder["id"] == lib.kids_root));
 
     let profiles = reply["qualityProfiles"].as_array().unwrap();
@@ -1338,7 +1402,7 @@ async fn approval_fulfils_a_show_request_with_both_provider_ids() {
             Some(json!({
                 "targetKind": "show",
                 "tmdbId": 1001,
-                "rootFolderId": lib.root,
+                "rootFolderId": lib.show_root,
                 "qualityProfileId": lib.show_any,
             })),
         )
@@ -1401,7 +1465,7 @@ async fn a_show_request_by_tvdb_id_snapshots_both_ids_and_a_mismatched_pair_is_r
                 "targetKind": "show",
                 "tmdbId": 1001,
                 "tvdbId": 9999,
-                "rootFolderId": lib.root,
+                "rootFolderId": lib.show_root,
             })),
         )
         .await;
@@ -1418,7 +1482,7 @@ async fn a_show_request_by_tvdb_id_snapshots_both_ids_and_a_mismatched_pair_is_r
             Some(json!({
                 "targetKind": "show",
                 "tvdbId": 2001,
-                "rootFolderId": lib.root,
+                "rootFolderId": lib.show_root,
             })),
         )
         .await;
@@ -1578,7 +1642,7 @@ async fn each_request_transition_notifies_subscribed_targets_but_never_arr_kinds
             &requester,
             Method::POST,
             REQUESTS,
-            Some(json!({ "targetKind": "show", "tmdbId": 1001, "rootFolderId": lib.root })),
+            Some(json!({ "targetKind": "show", "tmdbId": 1001, "rootFolderId": lib.show_root })),
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{show_request}");

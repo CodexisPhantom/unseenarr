@@ -11,6 +11,7 @@
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
 	import { posterUrl, type Movie } from '#lib/library.js';
+	import { qualityProfilesForKind, rootFoldersForKind } from '#lib/root-folders.js';
 	import { session } from '#lib/session.svelte.js';
 	import { existingShow, showLookupYear, type Show, type ShowLookup } from '#lib/shows.js';
 
@@ -118,6 +119,11 @@
 		}
 	}));
 
+	const movieRootFolders = $derived(rootFoldersForKind(rootFolders.data ?? [], 'movie'));
+	const showRootFolders = $derived(rootFoldersForKind(rootFolders.data ?? [], 'show'));
+	const movieProfiles = $derived(qualityProfilesForKind(profiles.data ?? [], 'movie'));
+	const showProfiles = $derived(qualityProfilesForKind(profiles.data ?? [], 'show'));
+
 	/** The library movie for each TMDB id already added. */
 	const inLibrary = $derived(new Map((movies.data ?? []).map((movie) => [movie.tmdbId, movie])));
 
@@ -133,8 +139,8 @@
 	);
 	const ready = $derived(
 		kind === 'show'
-			? (rootFolders.data?.length ?? 0) > 0
-			: (rootFolders.data?.length ?? 0) > 0 && (profiles.data?.length ?? 0) > 0
+			? showRootFolders.length > 0
+			: movieRootFolders.length > 0 && movieProfiles.length > 0
 	);
 	const checkedReady = $derived(
 		(kind === 'show' ? rootFolders.isSuccess : rootFolders.isSuccess && profiles.isSuccess) && !ready
@@ -394,8 +400,8 @@
 		<MovieAddDialog
 			bind:open={dialogOpen}
 			result={picked}
-			rootFolders={rootFolders.data}
-			profiles={profiles.data.filter((profile) => profile.mediaKind === 'movie')}
+			rootFolders={movieRootFolders}
+			profiles={movieProfiles}
 			tags={tags.data ?? []}
 			onadded={(movie) => (added = movie)}
 		/>
@@ -404,8 +410,8 @@
 		<ShowAddDialog
 			bind:open={showDialogOpen}
 			result={pickedShow}
-			rootFolders={rootFolders.data}
-			profiles={(profiles.data ?? []).filter((profile) => profile.mediaKind === 'show')}
+			rootFolders={showRootFolders}
+			profiles={showProfiles}
 			tags={tags.data ?? []}
 			onadded={(show) => (addedShow = show)}
 		/>

@@ -731,6 +731,59 @@ async fn refresh_uses_the_movie_folder_template_for_new_movies() {
 }
 
 #[tokio::test]
+async fn collection_defaults_refuse_a_show_root_folder_and_profile() {
+    let server = MockServer::start().await;
+    tmdb_collection(&server).await;
+    let lib = library(&server).await;
+    let movie = add_movie(&lib, 603).await;
+    let url = format!("{COLLECTIONS}/{}", movie["collectionId"]);
+
+    let show_dir = tempfile::tempdir().unwrap();
+    let (status, show_root) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({
+                "path": show_dir.path().to_str().unwrap(),
+                "mediaKind": "show",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{show_root}");
+    let (_, profiles) = lib
+        .app
+        .owner(Method::GET, "/api/v1/quality-profiles", None)
+        .await;
+    let show_profile = profiles
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|profile| profile["mediaKind"] == "show")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    for (field, body) in [
+        (
+            "rootFolderId",
+            json!({ "rootFolderId": show_root["id"], "qualityProfileId": lib.hd }),
+        ),
+        (
+            "qualityProfileId",
+            json!({ "rootFolderId": lib.root, "qualityProfileId": show_profile }),
+        ),
+    ] {
+        let (status, reply) = lib.app.owner(Method::PATCH, &url, Some(body)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+        assert_eq!(reply["errors"][0]["field"], field);
+    }
+    let (_, detail) = lib.app.owner(Method::GET, &url, None).await;
+    assert_eq!(detail["rootFolderId"], Value::Null);
+    assert_eq!(detail["qualityProfileId"], Value::Null);
+}
+
+#[tokio::test]
 async fn monitoring_needs_a_root_folder_and_a_profile_and_valid_values() {
     let server = MockServer::start().await;
     tmdb_collection(&server).await;

@@ -89,6 +89,22 @@ fn failed(error: impl std::fmt::Display) -> Problem {
     Problem::internal()
 }
 
+/// Refuses a root folder whose kind differs from `media_kind`, as a 422 on
+/// `field`.
+pub(crate) fn check_kind(
+    root: &root_folders::Model,
+    media_kind: &str,
+    field: &str,
+) -> Result<(), Problem> {
+    if root.media_kind == media_kind {
+        return Ok(());
+    }
+    Err(Problem::validation(
+        field,
+        &format!("must be the id of a {media_kind} root folder"),
+    ))
+}
+
 fn root_folder_error(error: RootFolderError) -> Problem {
     match error {
         RootFolderError::NotFound => Problem::not_found(),

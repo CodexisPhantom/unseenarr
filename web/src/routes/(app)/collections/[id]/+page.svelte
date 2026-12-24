@@ -33,6 +33,7 @@
 	import * as Select from '#lib/components/ui/select/index.js';
 	import { Switch } from '#lib/components/ui/switch/index.js';
 	import { availabilityNames, formatDate, posterUrl, profileState } from '#lib/library.js';
+	import { qualityProfilesForKind, rootFoldersForKind } from '#lib/root-folders.js';
 	import { session } from '#lib/session.svelte.js';
 
 	const id = $derived(Number(page.params.id));
@@ -117,6 +118,9 @@
 		}
 	}));
 
+	const movieRootFolders = $derived(rootFoldersForKind(rootFolders.data ?? [], 'movie'));
+	const movieProfiles = $derived(qualityProfilesForKind(profiles.data ?? [], 'movie'));
+
 	const fallbackCollection = $derived(
 		fallbackCollections.data?.find((candidate) => candidate.id === id) ?? null
 	);
@@ -154,11 +158,11 @@
 		return {
 			rootFolderId: pickId(
 				remembered.rootFolderId,
-				(rootFolders.data ?? []).map((folder) => folder.id)
+				movieRootFolders.map((folder) => folder.id)
 			),
 			qualityProfileId: pickId(
 				remembered.qualityProfileId,
-				(profiles.data ?? []).map((profile) => profile.id)
+				movieProfiles.map((profile) => profile.id)
 			)
 		};
 	}
@@ -181,10 +185,10 @@
 	// Fill unset defaults once root folders or profiles finish loading.
 	$effect(() => {
 		if (!current) return;
-		if (current.rootFolderId == null && draft.rootFolderId === null && rootFolders.data?.length) {
+		if (current.rootFolderId == null && draft.rootFolderId === null && movieRootFolders.length) {
 			draft.rootFolderId = pickId(
 				loadChoices().rootFolderId,
-				rootFolders.data.map((folder) => folder.id)
+				movieRootFolders.map((folder) => folder.id)
 			);
 		}
 	});
@@ -193,11 +197,11 @@
 		if (
 			current.qualityProfileId == null &&
 			draft.qualityProfileId === null &&
-			profiles.data?.length
+			movieProfiles.length
 		) {
 			draft.qualityProfileId = pickId(
 				loadChoices().qualityProfileId,
-				profiles.data.map((profile) => profile.id)
+				movieProfiles.map((profile) => profile.id)
 			);
 		}
 	});
@@ -208,9 +212,7 @@
 			canReadProfiles ? null : 'profiles:read'
 		].filter((permission) => permission !== null)
 	);
-	const setupReady = $derived(
-		(rootFolders.data?.length ?? 0) > 0 && (profiles.data?.length ?? 0) > 0
-	);
+	const setupReady = $derived(movieRootFolders.length > 0 && movieProfiles.length > 0);
 	const dirty = $derived(current ? draftChanged(current, draft) : false);
 
 	const updateCollection = createMutation(() => ({
@@ -416,7 +418,7 @@
 									<Select.Root
 										type="single"
 										value={draft.rootFolderId === null ? '' : String(draft.rootFolderId)}
-										disabled={updateCollection.isPending || (rootFolders.data?.length ?? 0) === 0}
+										disabled={updateCollection.isPending || movieRootFolders.length === 0}
 										onValueChange={(value) => {
 											draft.rootFolderId = value === '' ? null : Number(value);
 											failure = '';
@@ -430,7 +432,7 @@
 													: 'Choose a folder'}
 										</Select.Trigger>
 										<Select.Content>
-											{#each rootFolders.data ?? [] as folder (folder.id)}
+											{#each movieRootFolders as folder (folder.id)}
 												<Select.Item
 													value={String(folder.id)}
 													label={folder.accessible
@@ -451,7 +453,7 @@
 									<Select.Root
 										type="single"
 										value={draft.qualityProfileId === null ? '' : String(draft.qualityProfileId)}
-										disabled={updateCollection.isPending || (profiles.data?.length ?? 0) === 0}
+										disabled={updateCollection.isPending || movieProfiles.length === 0}
 										onValueChange={(value) => {
 											draft.qualityProfileId = value === '' ? null : Number(value);
 											failure = '';
@@ -465,7 +467,7 @@
 													: 'Choose a profile'}
 										</Select.Trigger>
 										<Select.Content>
-											{#each profiles.data ?? [] as profile (profile.id)}
+											{#each movieProfiles as profile (profile.id)}
 												<Select.Item value={String(profile.id)} label={profile.name} />
 											{/each}
 										</Select.Content>

@@ -287,12 +287,21 @@ fn stays_inside(relative: &str) -> bool {
     crate::movies::relative_path_is_safe(relative)
 }
 
+/// A root folder known to an import run: its local id, path without trailing
+/// separators and media kind.
+#[derive(Clone)]
+struct RootEntry {
+    id: i32,
+    path: String,
+    media_kind: String,
+}
+
 /// Why `path` cannot become a new root folder, or `None` when it can. An
 /// import may run before the disk is mounted here, so a folder that does not
 /// exist yet is accepted, unlike on the root folder page.
 async fn root_refusal(
     path: &str,
-    roots: &[(i32, String)],
+    roots: &[RootEntry],
     may_add_roots: bool,
 ) -> Result<Option<&'static str>, Problem> {
     if !may_add_roots {
@@ -308,7 +317,7 @@ async fn root_refusal(
     if new.parent().is_none() {
         return Ok(Some("it is the top of a filesystem"));
     }
-    let roots: Vec<PathBuf> = roots.iter().map(|(_, root)| PathBuf::from(root)).collect();
+    let roots: Vec<PathBuf> = roots.iter().map(|root| PathBuf::from(&root.path)).collect();
     // Links are resolved, as on the root folder page. A folder that is not
     // there is compared as written.
     let overlaps = tokio::task::spawn_blocking(move || {
@@ -532,8 +541,8 @@ struct Run<'a> {
     report: Report,
     synthetic: i32,
     groups: Option<HashSet<String>>,
-    /// Local root folders: id and path without trailing separator.
-    roots: Vec<(i32, String)>,
+    /// Local root folders, with their kind.
+    roots: Vec<RootEntry>,
     tag_ids: HashMap<i32, i32>,
     format_ids: HashMap<i32, i32>,
     profile_ids: HashMap<i32, i32>,
@@ -587,28 +596,45 @@ impl Run<'_> {
         remote: &[arr_compat::radarr::dto::RootFolderResource],
     ) -> Result<(), Problem> {
         let db = &self.state.db;
+        let media_kind = profiles::MOVIE;
         self.roots = root_folders::list(db)
             .await
             .map_err(failed)?
             .into_iter()
-            .map(|row| (row.id, trim_separators(&row.path).to_owned()))
+            .map(|row| RootEntry {
+                id: row.id,
+                path: trim_separators(&row.path).to_owned(),
+                media_kind: row.media_kind,
+            })
             .collect();
         for folder in remote {
             let path = self.path(&folder.path);
             let key = trim_separators(&path).to_owned();
             let mapped = self.mapped(store::ROOT_FOLDER, folder.id).await?;
-            if mapped.is_some_and(|id| self.roots.iter().any(|(known, _)| *known == id)) {
-                self.report.root_folders.matched += 1;
+            if let Some(root) = mapped.and_then(|id| self.roots.iter().find(|root| root.id == id)) {
+                if root.media_kind == media_kind {
+                    self.report.root_folders.matched += 1;
+                } else {
+                    self.report.root_folders.skipped += 1;
+                    self.report.notes.push(format!(
+                        "Root folder {path} skipped: it is a {} root folder.",
+                        root.media_kind
+                    ));
+                }
                 continue;
             }
-            if let Some(id) = self
-                .roots
-                .iter()
-                .find(|(_, p)| *p == key)
-                .map(|(id, _)| *id)
-            {
-                self.report.root_folders.matched += 1;
-                self.remember(store::ROOT_FOLDER, folder.id, id).await?;
+            if let Some(root) = self.roots.iter().find(|root| root.path == key) {
+                let id = root.id;
+                if root.media_kind == media_kind {
+                    self.report.root_folders.matched += 1;
+                    self.remember(store::ROOT_FOLDER, folder.id, id).await?;
+                } else {
+                    self.report.root_folders.skipped += 1;
+                    self.report.notes.push(format!(
+                        "Root folder {path} skipped: it is a {} root folder.",
+                        root.media_kind
+                    ));
+                }
                 continue;
             }
             if let Some(why) = root_refusal(&path, &self.roots, self.may_add_roots).await? {
@@ -619,14 +645,18 @@ impl Run<'_> {
                 continue;
             }
             let id = if self.apply {
-                root_folders::create(&self.state.db, path)
+                root_folders::create_for_kind(&self.state.db, path, media_kind)
                     .await
                     .map_err(failed)?
                     .id
             } else {
                 self.placeholder()
             };
-            self.roots.push((id, key));
+            self.roots.push(RootEntry {
+                id,
+                path: key,
+                media_kind: media_kind.to_owned(),
+            });
             self.report.root_folders.created += 1;
             self.remember(store::ROOT_FOLDER, folder.id, id).await?;
         }
@@ -1071,8 +1101,10 @@ impl Run<'_> {
         let Some(root_id) = self
             .roots
             .iter()
-            .find(|(_, path)| *path == trim_separators(&root))
-            .map(|(id, _)| *id)
+            .find(|entry| {
+                entry.path == trim_separators(&root) && entry.media_kind == profiles::MOVIE
+            })
+            .map(|entry| entry.id)
         else {
             self.skip_movie(movie, "its root folder was not imported");
             return Ok(());
@@ -1204,8 +1236,8 @@ impl Run<'_> {
             let root = self
                 .roots
                 .iter()
-                .find(|(id, _)| *id == existing.model.root_folder_id)
-                .map(|(_, path)| path.clone())
+                .find(|entry| entry.id == existing.model.root_folder_id)
+                .map(|entry| entry.path.clone())
                 .unwrap_or_default();
             let folder = format!("{root}/{}", existing.model.folder_name);
             if let Some(relative) = relative_to(&folder, &mapped) {
@@ -1606,7 +1638,7 @@ struct SonarrRun<'a> {
     report: Report,
     synthetic: i32,
     groups: Option<HashSet<String>>,
-    roots: Vec<(i32, String)>,
+    roots: Vec<RootEntry>,
     tag_ids: HashMap<i32, i32>,
     profile_ids: HashMap<i32, i32>,
 }
@@ -1664,28 +1696,39 @@ impl SonarrRun<'_> {
         remote: &[arr_compat::sonarr::dto::RootFolderResource],
     ) -> Result<(), Problem> {
         let db = &self.state.db;
+        let media_kind = profiles::SHOW;
         self.roots = root_folders::list(db)
             .await
             .map_err(failed)?
             .into_iter()
-            .map(|row| (row.id, trim_separators(&row.path).to_owned()))
+            .map(|row| RootEntry {
+                id: row.id,
+                path: trim_separators(&row.path).to_owned(),
+                media_kind: row.media_kind,
+            })
             .collect();
         for folder in remote {
             let path = self.path(&folder.path);
             let key = trim_separators(&path).to_owned();
             let mapped = self.mapped(store::ROOT_FOLDER, folder.id).await?;
-            if mapped.is_some_and(|id| self.roots.iter().any(|(known, _)| *known == id)) {
-                self.report.root_folders.matched += 1;
+            if let Some(index) =
+                mapped.and_then(|id| self.roots.iter().position(|root| root.id == id))
+            {
+                if self.root_usable(index, &path).await? {
+                    self.report.root_folders.matched += 1;
+                } else {
+                    self.report.root_folders.skipped += 1;
+                }
                 continue;
             }
-            if let Some(id) = self
-                .roots
-                .iter()
-                .find(|(_, p)| *p == key)
-                .map(|(id, _)| *id)
-            {
-                self.report.root_folders.matched += 1;
-                self.remember(store::ROOT_FOLDER, folder.id, id).await?;
+            if let Some(index) = self.roots.iter().position(|root| root.path == key) {
+                if self.root_usable(index, &path).await? {
+                    let id = self.roots[index].id;
+                    self.report.root_folders.matched += 1;
+                    self.remember(store::ROOT_FOLDER, folder.id, id).await?;
+                } else {
+                    self.report.root_folders.skipped += 1;
+                }
                 continue;
             }
             if let Some(why) = root_refusal(&path, &self.roots, self.may_add_roots).await? {
@@ -1696,18 +1739,54 @@ impl SonarrRun<'_> {
                 continue;
             }
             let id = if self.apply {
-                root_folders::create(&self.state.db, path)
+                root_folders::create_for_kind(&self.state.db, path, media_kind)
                     .await
                     .map_err(failed)?
                     .id
             } else {
                 self.placeholder()
             };
-            self.roots.push((id, key));
+            self.roots.push(RootEntry {
+                id,
+                path: key,
+                media_kind: media_kind.to_owned(),
+            });
             self.report.root_folders.created += 1;
             self.remember(store::ROOT_FOLDER, folder.id, id).await?;
         }
         Ok(())
+    }
+
+    /// Whether the root folder at `index` can hold imported shows. A folder
+    /// stored as a movie root folder is repaired to `show` when no movie uses
+    /// it, so a library imported before the kind was enforced recovers on a
+    /// run; a folder holding movies is refused and reported.
+    async fn root_usable(&mut self, index: usize, path: &str) -> Result<bool, Problem> {
+        let kind = self.roots[index].media_kind.clone();
+        if kind == profiles::SHOW {
+            return Ok(true);
+        }
+        let id = self.roots[index].id;
+        if kind != profiles::MOVIE
+            || root_folders::has_movies(&self.state.db, id)
+                .await
+                .map_err(failed)?
+        {
+            self.report.notes.push(format!(
+                "Root folder {path} skipped: it is a {kind} root folder."
+            ));
+            return Ok(false);
+        }
+        if self.apply {
+            root_folders::set_kind(&self.state.db, id, profiles::SHOW)
+                .await
+                .map_err(failed)?;
+            self.roots[index].media_kind = profiles::SHOW.to_owned();
+        }
+        self.report.notes.push(format!(
+            "Root folder {path} was a movie root folder and now holds shows."
+        ));
+        Ok(true)
     }
 
     async fn tags(
@@ -2202,8 +2281,10 @@ impl SonarrRun<'_> {
         let Some(root_id) = self
             .roots
             .iter()
-            .find(|(_, path)| *path == trim_separators(&root))
-            .map(|(id, _)| *id)
+            .find(|entry| {
+                entry.path == trim_separators(&root) && entry.media_kind == profiles::SHOW
+            })
+            .map(|entry| entry.id)
         else {
             self.skip_series(series, "its root folder was not imported");
             return Ok(());
@@ -2227,8 +2308,8 @@ impl SonarrRun<'_> {
         let root_stored = self
             .roots
             .iter()
-            .find(|(id, _)| *id == root_id)
-            .map(|(_, path)| path.clone())
+            .find(|entry| entry.id == root_id)
+            .map(|entry| entry.path.clone())
             .unwrap_or_default();
         let folder = format!("{root_stored}/{folder_name}");
         let files = self.episode_files(series, episodes, &folder);
@@ -2333,8 +2414,8 @@ impl SonarrRun<'_> {
         let root = self
             .roots
             .iter()
-            .find(|(root_id, _)| *root_id == model.root_folder_id)
-            .map(|(_, path)| path.clone())
+            .find(|entry| entry.id == model.root_folder_id)
+            .map(|entry| entry.path.clone())
             .unwrap_or_default();
         let folder = format!("{root}/{}", model.folder_name);
         let files = self.episode_files(series, episodes, &folder);

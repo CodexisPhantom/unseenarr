@@ -193,7 +193,7 @@ async fn finish_library(app: App, with_tvdb: bool) -> Library {
         .owner(
             Method::POST,
             "/api/v1/root-folders",
-            Some(json!({ "path": dir.path().to_str().unwrap() })),
+            Some(json!({ "path": dir.path().to_str().unwrap(), "mediaKind": "show" })),
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{root}");
@@ -1000,7 +1000,11 @@ async fn scoped_member_sees_only_own_library_shows() {
         .owner(
             Method::POST,
             "/api/v1/root-folders",
-            Some(json!({ "path": kids_dir.path().to_str().unwrap(), "libraryId": kids_lib_id })),
+            Some(json!({
+                "path": kids_dir.path().to_str().unwrap(),
+                "libraryId": kids_lib_id,
+                "mediaKind": "show"
+            })),
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{kids_rf}");
@@ -1229,6 +1233,37 @@ async fn adding_by_tvdb_id_only_stores_both_ids() {
         .await
         .unwrap();
     assert_eq!(episodes[0].tvdb_id, Some(9101));
+}
+
+#[tokio::test]
+async fn adding_a_show_refuses_a_movie_root_folder() {
+    let server = MockServer::start().await;
+    let lib = library(&server).await;
+    let movie_dir = tempfile::tempdir().unwrap();
+    let (status, movie_root) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({
+                "path": movie_dir.path().to_str().unwrap(),
+                "mediaKind": "movie",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{movie_root}");
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            SHOWS,
+            Some(json!({ "tmdbId": 1001, "rootFolderId": movie_root["id"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["errors"][0]["field"], "rootFolderId");
+    assert!(db::shows::list(&lib.app.state.db).await.unwrap().is_empty());
 }
 
 #[tokio::test]

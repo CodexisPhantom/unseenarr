@@ -294,7 +294,9 @@ struct Library {
     root: i64,
     hd: i64,
     show_profile: i64,
+    show_root: i64,
     dir: TempDir,
+    show_dir: TempDir,
 }
 
 async fn library(server: &MockServer) -> Library {
@@ -316,6 +318,18 @@ async fn library(server: &MockServer) -> Library {
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{root}");
+    let show_dir = tempfile::tempdir().unwrap();
+    let (status, show_root) = app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({
+                "path": show_dir.path().to_str().unwrap(),
+                "mediaKind": "show",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{show_root}");
     let (_, profiles) = app
         .owner(Method::GET, "/api/v1/quality-profiles", None)
         .await;
@@ -339,8 +353,10 @@ async fn library(server: &MockServer) -> Library {
         root: root["id"].as_i64().unwrap(),
         hd,
         show_profile,
+        show_root: show_root["id"].as_i64().unwrap(),
         app,
         dir,
+        show_dir,
     }
 }
 
@@ -968,6 +984,40 @@ async fn bad_requests_are_rejected() {
 }
 
 #[tokio::test]
+async fn scan_and_adopt_refuse_a_root_folder_of_the_other_kind() {
+    let server = MockServer::start().await;
+    let lib = library(&server).await;
+    for (path, body) in [
+        ("scan", json!({ "rootFolderId": lib.show_root })),
+        (
+            "adopt",
+            json!({
+                "rootFolderId": lib.show_root,
+                "qualityProfileIds": [lib.hd],
+                "movies": []
+            }),
+        ),
+        ("rescan", json!({ "rootFolderId": lib.show_root })),
+        ("shows/scan", json!({ "rootFolderId": lib.root })),
+        (
+            "shows/adopt",
+            json!({
+                "rootFolderId": lib.root,
+                "qualityProfileIds": [lib.show_profile],
+                "shows": []
+            }),
+        ),
+    ] {
+        let (status, reply) = lib
+            .app
+            .owner(Method::POST, &format!("{LIBRARY}/{path}"), Some(body))
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}: {reply}");
+        assert_eq!(reply["errors"][0]["field"], "rootFolderId", "{path}");
+    }
+}
+
+#[tokio::test]
 async fn scan_without_a_tmdb_key_is_a_409() {
     let server = MockServer::start().await;
     let app = App::new(&server).await;
@@ -1184,7 +1234,7 @@ async fn scan_shows(lib: &Library) -> Value {
         .owner(
             Method::POST,
             &format!("{LIBRARY}/shows/scan"),
-            Some(json!({ "rootFolderId": lib.root })),
+            Some(json!({ "rootFolderId": lib.show_root })),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
@@ -1225,7 +1275,7 @@ fn scanned_file<'a>(folder: &'a Value, relative: &str) -> &'a Value {
 
 fn show_adopt_body(lib: &Library, shows: Value, monitor_option: &str) -> Value {
     json!({
-        "rootFolderId": lib.root,
+        "rootFolderId": lib.show_root,
         "qualityProfileIds": [lib.show_profile],
         "monitorOption": monitor_option,
         "shows": shows,
@@ -1274,7 +1324,7 @@ async fn a_sonarr_tree_scan_matches_shows_and_maps_files_to_episodes() {
     let server = MockServer::start().await;
     tmdb_tv(&server).await;
     let lib = library(&server).await;
-    show_tree(lib.dir.path());
+    show_tree(lib.show_dir.path());
 
     let reply = scan_shows(&lib).await;
     assert_eq!(reply["folders"].as_array().unwrap().len(), 3);
@@ -1324,9 +1374,9 @@ async fn a_show_scan_removes_a_stale_temporary_file() {
     let server = MockServer::start().await;
     tmdb_tv(&server).await;
     let lib = library(&server).await;
-    show_tree(lib.dir.path());
+    show_tree(lib.show_dir.path());
     let stale = "Test Show/Season 1/.Test Show - S01E04 - Stale WEBDL-1080p.mkv.unseenarr.tmp";
-    write(lib.dir.path(), stale, 100);
+    write(lib.show_dir.path(), stale, 100);
 
     let reply = scan_shows(&lib).await;
 
@@ -1338,7 +1388,7 @@ async fn a_show_scan_removes_a_stale_temporary_file() {
             .iter()
             .all(|file| !file["relativePath"].as_str().unwrap().ends_with(".tmp"))
     );
-    assert!(!lib.dir.path().join(stale).exists());
+    assert!(!lib.show_dir.path().join(stale).exists());
 }
 
 #[tokio::test]
@@ -1346,8 +1396,8 @@ async fn adopting_a_sonarr_tree_stays_byte_identical_and_stores_the_episodes() {
     let server = MockServer::start().await;
     tmdb_tv(&server).await;
     let lib = library(&server).await;
-    show_tree(lib.dir.path());
-    let before = snapshot(lib.dir.path());
+    show_tree(lib.show_dir.path());
+    let before = snapshot(lib.show_dir.path());
     let (status, profile) = lib
         .app
         .owner(
@@ -1385,7 +1435,7 @@ async fn adopting_a_sonarr_tree_stays_byte_identical_and_stores_the_episodes() {
     assert_eq!(adopted[0]["unmatchedFileCount"], 2);
     assert_eq!(adopted[1]["fileCount"], 1);
 
-    assert_eq!(snapshot(lib.dir.path()), before);
+    assert_eq!(snapshot(lib.show_dir.path()), before);
 
     let show_id = adopted[0]["showId"].as_i64().unwrap() as i32;
     let stored = db::shows::find(&lib.app.state.db, show_id)
@@ -1452,7 +1502,7 @@ async fn adopting_shows_without_quality_profiles_uses_the_default_show_profile()
     let server = MockServer::start().await;
     tmdb_tv(&server).await;
     let lib = library(&server).await;
-    show_tree(lib.dir.path());
+    show_tree(lib.show_dir.path());
 
     let (status, adopted) = lib
         .app
@@ -1460,7 +1510,7 @@ async fn adopting_shows_without_quality_profiles_uses_the_default_show_profile()
             Method::POST,
             &format!("{LIBRARY}/shows/adopt"),
             Some(json!({
-                "rootFolderId": lib.root,
+                "rootFolderId": lib.show_root,
                 "shows": [{ "folderName": "Test Show", "tmdbId": 1001 }],
             })),
         )
@@ -1479,7 +1529,7 @@ async fn adopting_shows_attaches_several_show_profiles_with_the_first_primary() 
     let server = MockServer::start().await;
     tmdb_tv(&server).await;
     let lib = library(&server).await;
-    show_tree(lib.dir.path());
+    show_tree(lib.show_dir.path());
     let chosen = create_show_profile(&lib, "Chosen Show Profile").await;
 
     let mut body = show_adopt_body(
@@ -1505,7 +1555,7 @@ async fn adopting_shows_deduplicates_quality_profile_ids() {
     let server = MockServer::start().await;
     tmdb_tv(&server).await;
     let lib = library(&server).await;
-    show_tree(lib.dir.path());
+    show_tree(lib.show_dir.path());
     let chosen = create_show_profile(&lib, "Duplicate Show Profile").await;
 
     let mut body = show_adopt_body(
@@ -1530,20 +1580,20 @@ async fn adopting_shows_rejects_bad_quality_profiles() {
     for (field, body) in [
         (
             "qualityProfileIds",
-            json!({ "rootFolderId": lib.root, "qualityProfileIds": [], "shows": [] }),
+            json!({ "rootFolderId": lib.show_root, "qualityProfileIds": [], "shows": [] }),
         ),
         (
             "qualityProfileIds",
-            json!({ "rootFolderId": lib.root, "qualityProfileIds": [lib.hd], "shows": [] }),
+            json!({ "rootFolderId": lib.show_root, "qualityProfileIds": [lib.hd], "shows": [] }),
         ),
         (
             "qualityProfileIds",
-            json!({ "rootFolderId": lib.root,
+            json!({ "rootFolderId": lib.show_root,
                     "qualityProfileIds": [lib.show_profile, lib.hd], "shows": [] }),
         ),
         (
             "qualityProfileIds",
-            json!({ "rootFolderId": lib.root, "qualityProfileIds": [9999], "shows": [] }),
+            json!({ "rootFolderId": lib.show_root, "qualityProfileIds": [9999], "shows": [] }),
         ),
     ] {
         let (status, reply) = lib
@@ -1564,7 +1614,7 @@ async fn adopting_shows_rejects_bad_monitor_option_and_root_folder() {
     for (field, body) in [
         (
             "monitorOption",
-            json!({ "rootFolderId": lib.root, "qualityProfileIds": [lib.show_profile],
+            json!({ "rootFolderId": lib.show_root, "qualityProfileIds": [lib.show_profile],
                     "monitorOption": "never", "shows": [] }),
         ),
         (
@@ -1588,14 +1638,22 @@ async fn a_season_folder_leading_episode_is_scanned_and_adopted() {
     let server = MockServer::start().await;
     tmdb_tv(&server).await;
     let lib = library(&server).await;
-    show_tree(lib.dir.path());
-    write(lib.dir.path(), "Test Show/Season 1/03 - Title.mkv", 700);
+    show_tree(lib.show_dir.path());
     write(
-        lib.dir.path(),
+        lib.show_dir.path(),
+        "Test Show/Season 1/03 - Title.mkv",
+        700,
+    );
+    write(
+        lib.show_dir.path(),
         "Test Show/Season 1/02 - Test Show 1080p.mkv",
         600,
     );
-    write(lib.dir.path(), "Test Show/Season 1/00 - Title.mkv", 500);
+    write(
+        lib.show_dir.path(),
+        "Test Show/Season 1/00 - Title.mkv",
+        500,
+    );
 
     let reply = scan_shows(&lib).await;
     let test = show_folder(&reply, "Test Show");
@@ -1658,7 +1716,7 @@ async fn a_leading_episode_adopted_file_keeps_the_quality_in_its_name() {
     tmdb_tv(&server).await;
     let lib = library(&server).await;
     write(
-        lib.dir.path(),
+        lib.show_dir.path(),
         "Test Show/Season 1/03 - Title 1080p WEB-DL.mkv",
         700,
     );
@@ -1710,7 +1768,7 @@ async fn adopting_with_missing_skips_the_episodes_that_have_a_file() {
     let server = MockServer::start().await;
     tmdb_tv(&server).await;
     let lib = library(&server).await;
-    show_tree(lib.dir.path());
+    show_tree(lib.show_dir.path());
 
     let (status, adopted) = lib
         .app
@@ -1756,7 +1814,7 @@ async fn adopt_shows_reports_each_folder_it_cannot_adopt_and_adopts_the_rest() {
         .mount(&server)
         .await;
     let lib = library(&server).await;
-    show_tree(lib.dir.path());
+    show_tree(lib.show_dir.path());
 
     let (status, reply) = lib
         .app
@@ -1809,7 +1867,10 @@ async fn show_scan_without_a_provider_key_is_a_409() {
         .owner(
             Method::POST,
             "/api/v1/root-folders",
-            Some(json!({ "path": dir.path().to_str().unwrap() })),
+            Some(json!({
+                "path": dir.path().to_str().unwrap(),
+                "mediaKind": "show"
+            })),
         )
         .await;
     let (status, reply) = app
@@ -1831,7 +1892,7 @@ async fn a_symlinked_show_folder_is_neither_scanned_nor_adopted() {
     let server = MockServer::start().await;
     tmdb_tv(&server).await;
     let lib = library(&server).await;
-    let root = lib.dir.path();
+    let root = lib.show_dir.path();
 
     // Outside the root: a real show folder a symlink in the root points
     // at. It must not enter the scan, however good its files look.

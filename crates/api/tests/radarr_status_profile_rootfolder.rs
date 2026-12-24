@@ -611,6 +611,11 @@ async fn rootfolder_reports_free_space_unmapped_folders_and_inaccessible_state()
     );
     let vanished_id = vanished_reply.body["id"].as_i64().unwrap() as i32;
 
+    // A show root folder is not offered by the Radarr mount.
+    db::root_folders::create_for_kind(&app.state.db, "/tv".into(), "show")
+        .await
+        .unwrap();
+
     // Record one movie so only `Unmatched Movie (2020)` is unmapped.
     movies::ActiveModel {
         tmdb_id: Set(603),

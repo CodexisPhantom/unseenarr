@@ -255,6 +255,13 @@ async fn seed_folder(app: &App, path: &str) -> i32 {
         .id
 }
 
+async fn seed_show_folder(app: &App, path: &str) -> i32 {
+    db::root_folders::create_for_kind(&app.state.db, path.to_owned(), db::profiles::SHOW)
+        .await
+        .unwrap()
+        .id
+}
+
 struct MovieSeed {
     title: &'static str,
     tmdb_id: i32,
@@ -911,7 +918,7 @@ async fn homepage_radarr_widget_numbers_come_from_unseenarr() {
     assert!(detail_records[0].get("timeleft").is_some(), "{details}");
 
     // A show download reads as an unknown-movie queue record upstream.
-    let tv_folder = seed_folder(&app, "/tv").await;
+    let tv_folder = seed_show_folder(&app, "/tv").await;
     let show = add_show(&app, tv_folder, 901, "Queue Show", true).await;
     seasons::ActiveModel {
         show_id: Set(show),
@@ -1055,7 +1062,7 @@ async fn radarr_ics_feed_serves_release_events() {
 async fn sonarr_dashboard_health_diskspace_calendar_and_wanted() {
     let app = App::new().await;
     let media = TempDir::new().unwrap();
-    let folder = seed_folder(&app, &media.path().to_string_lossy()).await;
+    let folder = seed_show_folder(&app, &media.path().to_string_lossy()).await;
     let show = add_show(&app, folder, 9501, "Dashboard Show", true).await;
     seasons::ActiveModel {
         show_id: Set(show),
@@ -1104,7 +1111,7 @@ async fn sonarr_dashboard_health_diskspace_calendar_and_wanted() {
     assert!(disk["freeSpace"].as_i64().unwrap() > 0, "{disk}");
     assert!(disk["totalSpace"].as_i64().unwrap() > 0, "{disk}");
 
-    seed_folder(&app, "/definitely/not/a/tv/folder").await;
+    seed_show_folder(&app, "/definitely/not/a/tv/folder").await;
     let (status, body) = app
         .with_key(Method::GET, "/sonarr/api/v3/health", &key)
         .await;
@@ -1182,7 +1189,7 @@ async fn sonarr_dashboard_health_diskspace_calendar_and_wanted() {
 #[tokio::test]
 async fn sonarr_queue_and_history_read_downloads() {
     let app = App::new().await;
-    let folder = seed_folder(&app, "/tv").await;
+    let folder = seed_show_folder(&app, "/tv").await;
     let show = add_show(&app, folder, 9601, "Queue Show", true).await;
     seasons::ActiveModel {
         show_id: Set(show),
@@ -1342,7 +1349,7 @@ async fn sonarr_history_excludes_deleted_movies_and_keeps_deleted_shows() {
     )
     .await
     .unwrap();
-    let show_folder = seed_folder(&app, "/tv").await;
+    let show_folder = seed_show_folder(&app, "/tv").await;
     let show = add_show(&app, show_folder, 9582, "Deleted Show", true).await;
     let show_row = db::history::record_grabbed_show(
         &app.state.db,
@@ -1396,7 +1403,7 @@ async fn sonarr_history_excludes_deleted_movies_and_keeps_deleted_shows() {
 #[tokio::test]
 async fn sonarr_ics_feed_serves_episode_events() {
     let app = App::new().await;
-    let folder = seed_folder(&app, "/tv").await;
+    let folder = seed_show_folder(&app, "/tv").await;
     let show = add_show(&app, folder, 9701, "Feed Show", true).await;
     seasons::ActiveModel {
         show_id: Set(show),
@@ -1651,11 +1658,16 @@ async fn scoped_history_paging_totals_and_filters_do_not_leak_other_libraries() 
 
     // Sonarr, scoped the same way. Rows resolve their series and
     // episode through the payload and through their downloads.
-    let kids_tv = db::root_folders::create_in_library(&app.state.db, "/kids-tv".into(), kids.id)
-        .await
-        .unwrap()
-        .id;
-    let adult_tv = seed_folder(&app, "/tv").await;
+    let kids_tv = db::root_folders::create_with_kind(
+        &app.state.db,
+        "/kids-tv".into(),
+        kids.id,
+        db::profiles::SHOW,
+    )
+    .await
+    .unwrap()
+    .id;
+    let adult_tv = seed_show_folder(&app, "/tv").await;
     let kids_show = add_show(&app, kids_tv, 9601, "Kids Show", true).await;
     let adult_show = add_show(&app, adult_tv, 9602, "Adult Show", true).await;
     for show_id in [kids_show, adult_show] {

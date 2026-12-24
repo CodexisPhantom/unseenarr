@@ -571,11 +571,26 @@ async fn add_rejects_bad_input_without_calling_tmdb() {
         .mount(&server)
         .await;
     let lib = library(&server).await;
+    let show_dir = tempfile::tempdir().unwrap();
+    let (status, show_root) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({
+                "path": show_dir.path().to_str().unwrap(),
+                "mediaKind": "show",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{show_root}");
+    let show_root_id = show_root["id"].as_i64().unwrap();
 
     for (field, change) in [
         ("qualityProfileIds", json!({ "qualityProfileIds": [] })),
         ("qualityProfileIds", json!({ "qualityProfileIds": [9999] })),
         ("rootFolderId", json!({ "rootFolderId": 9999 })),
+        ("rootFolderId", json!({ "rootFolderId": show_root_id })),
         (
             "minimumAvailability",
             json!({ "minimumAvailability": "soon" }),

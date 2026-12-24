@@ -1551,6 +1551,12 @@ async fn a_sonarr_run_imports_an_instance_and_a_second_run_creates_nothing() {
     let first = import(&app, id, "run").await;
     assert_eq!(created(&first, "series"), 1, "{first}");
     assert!(created(&first, "rootFolders") > 0, "{first}");
+    let roots = db::root_folders::list(&app.state.db).await.unwrap();
+    assert!(!roots.is_empty(), "{first}");
+    assert!(
+        roots.iter().all(|root| root.media_kind == "show"),
+        "a Sonarr import creates show root folders: {roots:?}"
+    );
     assert!(created(&first, "qualityProfiles") > 0, "{first}");
     assert_eq!(created(&first, "indexers"), 1, "{first}");
     assert_eq!(first["indexers"]["skipped"], 1, "{first}");
@@ -1608,6 +1614,34 @@ async fn a_sonarr_run_imports_an_instance_and_a_second_run_creates_nothing() {
             .unwrap()
             .len(),
         1
+    );
+}
+
+#[tokio::test]
+async fn a_sonarr_run_repairs_a_movie_kind_root_folder_with_no_movies() {
+    let (app, _tmdb) = app().await;
+    let existing = db::root_folders::create(&app.state.db, "/tv".into())
+        .await
+        .unwrap();
+    assert_eq!(existing.media_kind, "movie");
+    let sonarr = MockServer::start().await;
+    FakeSonarr::new().mount(&sonarr, 1).await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+
+    let report = import(&app, id, "run").await;
+    assert_eq!(created(&report, "series"), 1, "{report}");
+    assert_eq!(created(&report, "rootFolders"), 0, "{report}");
+    assert_eq!(report["rootFolders"]["matched"], 1, "{report}");
+    let repaired = db::root_folders::find(&app.state.db, existing.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(repaired.media_kind, "show");
+    assert!(
+        report["notes"]
+            .to_string()
+            .contains("was a movie root folder"),
+        "{report}"
     );
 }
 

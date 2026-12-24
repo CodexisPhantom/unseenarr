@@ -1448,7 +1448,13 @@ mod tests {
                 .unwrap();
         }
 
-        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        let before_m0048 = migration::Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == "m0048_missing_search_order")
+            .expect("the missing search order migration") as u32;
+        migration::Migrator::down(&db, Some(current_schema_version() - before_m0048))
+            .await
+            .unwrap();
         assert!(
             !table_columns(&db, "movie_profiles")
                 .await
@@ -2217,5 +2223,69 @@ mod tests {
         let columns = table_columns(&db, "indexers").await;
         assert!(columns.contains(&"rss_last_seen_guid".to_owned()));
         assert!(columns.contains(&"rss_last_seen_at".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn m0052_repairs_the_kind_of_root_folders_holding_one_media_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        let before = migration::Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == "m0052_root_folder_kind")
+            .expect("the root folder kind migration") as u32;
+        migration::Migrator::up(&db, Some(before)).await.unwrap();
+        let backend = db.get_database_backend();
+        for sql in [
+            "INSERT INTO root_folders (id, path, media_kind, library_id, created_at) VALUES
+             (1, '/movies', 'movie', 1, '2026-01-01T00:00:00.000Z'),
+             (2, '/tv', 'movie', 1, '2026-01-01T00:00:00.000Z'),
+             (3, '/empty-movie', 'movie', 1, '2026-01-01T00:00:00.000Z'),
+             (4, '/empty-show', 'show', 1, '2026-01-01T00:00:00.000Z'),
+             (5, '/mixed', 'movie', 1, '2026-01-01T00:00:00.000Z'),
+             (6, '/reverse', 'show', 1, '2026-01-01T00:00:00.000Z'),
+             (7, '/shows', 'show', 1, '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO movies (id, tmdb_id, title, sort_title, year, status, root_folder_id, folder_name, monitored, minimum_availability, added_at, updated_at) VALUES
+             (1, 603, 'The Matrix', 'matrix', 1999, 'released', 1, 'The Matrix (1999)', 1, 'released', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'),
+             (2, 604, 'Reloaded', 'reloaded', 2003, 'released', 5, 'Reloaded (2003)', 1, 'released', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'),
+             (3, 605, 'Revolutions', 'revolutions', 2003, 'released', 6, 'Revolutions (2003)', 1, 'released', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO shows (id, tvdb_id, metadata_provider, title, sort_title, year, status, series_type, root_folder_id, folder_name, monitored, monitor_new_items, added_at, updated_at) VALUES
+             (1, 78804, 'tvdb', 'Imported Show', 'imported show', 2026, 'continuing', 'standard', 2, 'Imported Show', 1, 'all', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'),
+             (2, 78805, 'tvdb', 'Mixed Show', 'mixed show', 2026, 'continuing', 'standard', 5, 'Mixed Show', 1, 'all', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'),
+             (3, 78806, 'tvdb', 'Show Root Show', 'show root show', 2026, 'continuing', 'standard', 7, 'Show Root Show', 1, 'all', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+        ] {
+            db.execute_raw(Statement::from_string(backend, sql.to_owned()))
+                .await
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+
+        migration::Migrator::up(&db, None).await.unwrap();
+        let rows = db
+            .query_all_raw(Statement::from_string(
+                backend,
+                "SELECT id, media_kind FROM root_folders ORDER BY id".to_owned(),
+            ))
+            .await
+            .unwrap();
+        let kinds: Vec<(i32, String)> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.try_get::<i32>("", "id").unwrap(),
+                    row.try_get::<String>("", "media_kind").unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (1, "movie".to_owned()),
+                (2, "show".to_owned()),
+                (3, "movie".to_owned()),
+                (4, "show".to_owned()),
+                (5, "movie".to_owned()),
+                (6, "movie".to_owned()),
+                (7, "show".to_owned()),
+            ]
+        );
     }
 }

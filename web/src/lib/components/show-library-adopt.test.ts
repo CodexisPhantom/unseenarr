@@ -15,7 +15,8 @@ const post = vi.mocked(api.POST);
 
 type Profile = { id: number; name: string; mediaKind: string };
 
-const rootFolder = { id: 1, path: '/tv' };
+const rootFolder = { id: 1, path: '/tv', mediaKind: 'show' };
+const movieFolder = { id: 2, path: '/movies', mediaKind: 'movie' };
 const anyProfile: Profile = { id: 10, name: 'Any', mediaKind: 'show' };
 const kidsProfile: Profile = { id: 11, name: 'Kids', mediaKind: 'show' };
 const movieProfile: Profile = { id: 5, name: 'HD-1080p', mediaKind: 'movie' };
@@ -57,7 +58,8 @@ function signIn(permissions: Permission[]) {
 
 function mockGet(profiles: () => unknown) {
 	get.mockImplementation((async (path: string) => {
-		if (path === '/api/v1/root-folders') return { data: [rootFolder], error: undefined };
+		if (path === '/api/v1/root-folders')
+			return { data: [movieFolder, rootFolder], error: undefined };
 		if (path === '/api/v1/quality-profiles') return await profiles();
 		throw new Error(`Unexpected GET ${path}`);
 	}) as never);
@@ -198,7 +200,8 @@ describe('ShowLibraryAdopt', () => {
 		signIn(['import:run']);
 		let profileRequests = 0;
 		get.mockImplementation((async (path: string) => {
-			if (path === '/api/v1/root-folders') return { data: [rootFolder], error: undefined };
+			if (path === '/api/v1/root-folders')
+				return { data: [movieFolder, rootFolder], error: undefined };
 			if (path === '/api/v1/quality-profiles') {
 				profileRequests += 1;
 				return { data: [anyProfile], error: undefined };

@@ -599,6 +599,7 @@ pub async fn create_request(
     if !caller.allows_in_library(Permission::RequestsCreate, root.library_id) {
         return Err(Problem::not_found());
     }
+    crate::root_folders::check_kind(&root, kind.as_str(), "rootFolderId")?;
     let profile_name = match body.quality_profile_id {
         Some(profile_id) => {
             let profile = db::profiles::find(&state.db, profile_id)
@@ -1314,6 +1315,9 @@ async fn fulfil(
         return Fulfilment::failed(
             "the requested root folder is no longer in the request's library".to_owned(),
         );
+    }
+    if let Err(problem) = crate::root_folders::check_kind(&root, kind.as_str(), "rootFolderId") {
+        return Fulfilment::failed(problem_reason(&problem));
     }
     let (profile_id, fallback) = match resolve_profile(state, row, kind).await {
         Ok(resolved) => resolved,

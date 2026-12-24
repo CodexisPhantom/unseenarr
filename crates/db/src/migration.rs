@@ -58,6 +58,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0046DownloadActiveHashUnique),
             Box::new(M0047DownloadClientItemAdded),
             Box::new(M0048MissingSearchOrder),
+            Box::new(M0052RootFolderKind),
         ]
     }
 }
@@ -3399,5 +3400,46 @@ impl MigrationTrait for M0048MissingSearchOrder {
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         drop_column_if_exists(manager, "episodes", "last_search_at").await?;
         drop_column_if_exists(manager, "movie_profiles", "last_search_at").await
+    }
+}
+
+struct M0052RootFolderKind;
+
+impl MigrationName for M0052RootFolderKind {
+    fn name(&self) -> &str {
+        "m0052_root_folder_kind"
+    }
+}
+
+/// Repairs root folders whose stored kind disagrees with the only kind of
+/// item they hold (issue #565). The Sonarr import created its root folders
+/// with the default kind `movie`; a movie added to a show root folder left
+/// the reverse. A folder holding both kinds is left as stored.
+const M0052_UP: &str = r#"
+UPDATE root_folders
+SET media_kind = 'show'
+WHERE media_kind = 'movie'
+  AND EXISTS (SELECT 1 FROM shows WHERE shows.root_folder_id = root_folders.id)
+  AND NOT EXISTS (SELECT 1 FROM movies WHERE movies.root_folder_id = root_folders.id);
+
+UPDATE root_folders
+SET media_kind = 'movie'
+WHERE media_kind = 'show'
+  AND EXISTS (SELECT 1 FROM movies WHERE movies.root_folder_id = root_folders.id)
+  AND NOT EXISTS (SELECT 1 FROM shows WHERE shows.root_folder_id = root_folders.id);
+"#;
+
+#[async_trait::async_trait]
+impl MigrationTrait for M0052RootFolderKind {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(manager, M0052_UP).await
+    }
+
+    async fn down(&self, _manager: &SchemaManager) -> Result<(), DbErr> {
+        Ok(())
     }
 }

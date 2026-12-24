@@ -42,13 +42,23 @@ pub async fn create(
     db: &DatabaseConnection,
     path: String,
 ) -> Result<root_folders::Model, RootFolderError> {
+    create_for_kind(db, path, "movie").await
+}
+
+/// Creates a root folder for `media_kind` (`movie` or `show`) in the default
+/// library.
+pub async fn create_for_kind(
+    db: &DatabaseConnection,
+    path: String,
+    media_kind: &str,
+) -> Result<root_folders::Model, RootFolderError> {
     let txn = crate::begin_immediate(db).await?;
     let library_id = crate::libraries::default_id(&txn)
         .await?
         .ok_or_else(|| RootFolderError::Db(DbErr::Custom("no library exists".into())))?;
     let folder = root_folders::ActiveModel {
         path: Set(path),
-        media_kind: Set("movie".to_owned()),
+        media_kind: Set(media_kind.to_owned()),
         library_id: Set(library_id),
         created_at: Set(crate::now()),
         ..Default::default()
@@ -95,6 +105,43 @@ pub async fn list_for_kind(
         .order_by_asc(root_folders::Column::Path)
         .all(db)
         .await
+}
+
+/// Changes the media kind of a root folder. Used to repair folders imported
+/// before the kind was enforced.
+pub async fn set_kind(
+    db: &DatabaseConnection,
+    id: i32,
+    media_kind: &str,
+) -> Result<root_folders::Model, RootFolderError> {
+    let txn = crate::begin_immediate(db).await?;
+    let current = root_folders::Entity::find_by_id(id)
+        .one(&txn)
+        .await?
+        .ok_or(RootFolderError::NotFound)?;
+    let mut active: root_folders::ActiveModel = current.into();
+    active.media_kind = Set(media_kind.to_owned());
+    let folder = active.update(&txn).await?;
+    txn.commit().await?;
+    Ok(folder)
+}
+
+/// Whether a movie uses the root folder.
+pub async fn has_movies(db: &DatabaseConnection, id: i32) -> Result<bool, DbErr> {
+    Ok(movies::Entity::find()
+        .filter(movies::Column::RootFolderId.eq(id))
+        .count(db)
+        .await?
+        > 0)
+}
+
+/// Whether a show uses the root folder.
+pub async fn has_shows(db: &DatabaseConnection, id: i32) -> Result<bool, DbErr> {
+    Ok(shows::Entity::find()
+        .filter(shows::Column::RootFolderId.eq(id))
+        .count(db)
+        .await?
+        > 0)
 }
 
 /// Moves a root folder to another library.
