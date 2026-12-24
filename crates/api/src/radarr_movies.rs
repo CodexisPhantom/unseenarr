@@ -718,14 +718,11 @@ async fn check_tags_compat(state: &AppState, ids: &[i32]) -> Result<(), CompatEr
 }
 
 async fn check_profile_compat(state: &AppState, id: i32) -> Result<(), CompatError> {
-    if db::profiles::find(&state.db, id)
-        .await
-        .map_err(db_failed)?
-        .is_none()
-    {
+    let found = db::profiles::find(&state.db, id).await.map_err(db_failed)?;
+    if !found.is_some_and(|profile| profile.media_kind == db::profiles::MOVIE) {
         return Err(CompatError::validation(
             "qualityProfileId",
-            "must be the id of an existing quality profile",
+            "must be the id of an existing movie quality profile",
         ));
     }
     Ok(())
