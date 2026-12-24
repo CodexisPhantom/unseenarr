@@ -1421,7 +1421,12 @@ mod tests {
             Some(plan.clone())
         );
 
-        migration::Migrator::down(&db, Some(2)).await.unwrap();
+        migration::Migrator::down(
+            &db,
+            Some(migration::Migrator::migrations().len() as u32 - 45),
+        )
+        .await
+        .unwrap();
         let row = db
             .query_one_raw(Statement::from_string(
                 backend,
@@ -1460,7 +1465,12 @@ mod tests {
                 .await
                 .unwrap_or_else(|error| panic!("{sql}: {error}"));
         }
-        migration::Migrator::down(&db, Some(2)).await.unwrap();
+        migration::Migrator::down(
+            &db,
+            Some(migration::Migrator::migrations().len() as u32 - 45),
+        )
+        .await
+        .unwrap();
         let rows = db
             .query_all_raw(Statement::from_string(
                 backend,
