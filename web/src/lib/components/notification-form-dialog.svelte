@@ -152,7 +152,7 @@
 			{/if}
 			<div class="grid gap-2">
 				<span class="text-sm font-medium">Events</span>
-				{#each eventOptionsForDraft(draft.kind, draft.events) as option (option.value)}
+				{#each eventOptionsForDraft(draft.kind, draft.events, draft.storedEvents) as option (option.value)}
 					<Label class="items-start gap-2 font-normal">
 						<Checkbox
 							checked={draft.events.includes(option.value)}

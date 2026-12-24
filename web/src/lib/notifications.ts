@@ -82,16 +82,19 @@ export function eventOptionsForKind(kind: NotificationKind): readonly Notificati
 
 /**
  * The checkboxes for a draft: the kind's events plus any stored event the
- * kind does not offer, so an existing row can be seen and unchecked.
+ * kind does not offer, so an existing row can be seen and unchecked. Session
+ * selections the kind cannot receive stay hidden until the kind can use them.
  */
 export function eventOptionsForDraft(
   kind: NotificationKind,
-  events: readonly NotificationEvent[]
+  events: readonly NotificationEvent[],
+  storedEvents: readonly NotificationEvent[] = []
 ): readonly NotificationEventOption[] {
   const offered = eventOptionsForKind(kind);
   const extras: NotificationEventOption[] = [];
   for (const event of events) {
     if (offered.some((option) => option.value === event)) continue;
+    if (!storedEvents.includes(event)) continue;
     if (extras.some((option) => option.value === event)) continue;
     const known = NOTIFICATION_EVENTS.find((option) => option.value === event);
     extras.push(
@@ -103,6 +106,18 @@ export function eventOptionsForDraft(
     );
   }
   return [...offered, ...extras];
+}
+
+function kindAcceptsEvent(kind: NotificationKind, event: NotificationEvent): boolean {
+  return !isArrKind(kind) || isArrEvent(event);
+}
+
+/** The selected events that would be sent for the draft's current kind. */
+export function effectiveEvents(draft: Draft): NotificationEvent[] {
+  const stored = draft.storedEvents ?? [];
+  return draft.events.filter(
+    (event) => kindAcceptsEvent(draft.kind, event) || stored.includes(event)
+  );
 }
 
 export function kindLabel(kind: string): string {
@@ -150,6 +165,8 @@ export interface Draft {
   url: string;
   events: NotificationEvent[];
   enabled: boolean;
+  /** Events stored on the target when editing; empty for a new target. */
+  storedEvents?: NotificationEvent[];
 }
 
 const DEFAULT_EVENTS: readonly NotificationEvent[] = ['grabbed', 'imported', 'failed'];
@@ -167,7 +184,8 @@ export function draftOf(target: NotificationTarget | null): Draft {
     kind,
     url: '',
     events: target ? [...target.events] : defaultEventsForKind(kind),
-    enabled: target?.enabled ?? true
+    enabled: target?.enabled ?? true,
+    storedEvents: target ? [...target.events] : []
   };
 }
 
@@ -182,9 +200,10 @@ export function draftProblem(draft: Draft, editing: boolean): string {
   if (draft.name.trim() === '') return 'Enter a name.';
   if (!editing && url === '') return 'Enter the URL.';
   if (url !== '' && !/^https?:\/\//.test(url)) return 'The URL must start with http:// or https://.';
-  if (draft.events.length === 0) return 'Select at least one event.';
+  const events = effectiveEvents(draft);
+  if (events.length === 0) return 'Select at least one event.';
   const unsupported = isArrKind(draft.kind)
-    ? draft.events.filter((event) => !isArrEvent(event))
+    ? events.filter((event) => !isArrEvent(event))
     : [];
   if (unsupported.length > 0) {
     const labels = joinLabels(unsupported.map(eventLabel));
@@ -202,7 +221,7 @@ export function requestBody(draft: Draft) {
   return {
     name: draft.name.trim(),
     url: url ? url : undefined,
-    events: draft.events,
+    events: effectiveEvents(draft),
     enabled: draft.enabled
   };
 }

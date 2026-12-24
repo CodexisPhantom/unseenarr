@@ -5,6 +5,7 @@ import {
   defaultEventsForKind,
   draftOf,
   draftProblem,
+  effectiveEvents,
   eventLabel,
   eventOptionsForDraft,
   eventOptionsForKind,
@@ -123,7 +124,8 @@ describe('notifications', () => {
       kind: 'webhook',
       url: '',
       events: ['grabbed', 'imported', 'failed'],
-      enabled: true
+      enabled: true,
+      storedEvents: []
     });
   });
 
@@ -140,13 +142,16 @@ describe('notifications', () => {
       kind: 'discord',
       url: '',
       events: ['failed', 'bogus'],
-      enabled: false
+      enabled: false,
+      storedEvents: ['failed', 'bogus']
     });
   });
 
   it('keeps every event a target has when nothing changes', () => {
     const draft = draftOf({ ...target, kind: 'discord', events: allEvents });
     expect(draft.events).toEqual(allEvents);
+    expect(draft.storedEvents).toEqual(allEvents);
+    expect(effectiveEvents(draft)).toEqual(allEvents);
     expect(requestBody(draft).events).toEqual(allEvents);
   });
 
@@ -157,6 +162,8 @@ describe('notifications', () => {
       events: ['grabbed', 'failed', 'request_created']
     });
     expect(draft.events).toEqual(['grabbed', 'failed', 'request_created']);
+    expect(draft.storedEvents).toEqual(['grabbed', 'failed', 'request_created']);
+    expect(effectiveEvents(draft)).toEqual(['grabbed', 'failed', 'request_created']);
     expect(requestBody(draft).events).toEqual(['grabbed', 'failed', 'request_created']);
     expect(draftProblem(draft, true)).toBe(
       'Webhook (Radarr format) targets cannot receive Failed and Request created events. Uncheck Failed and Request created.'
@@ -177,23 +184,49 @@ describe('notifications', () => {
     expect(draftProblem(valid(), false)).toBe('');
   });
 
-  it('refuses unsupported events for arr-format kinds and allows them elsewhere', () => {
+  it('refuses unsupported stored events for arr-format kinds and allows them elsewhere', () => {
     for (const kind of ['radarr_webhook', 'sonarr_webhook'] as const) {
       expect(isArrKind(kind)).toBe(true);
-      expect(draftProblem({ ...valid(), kind, events: ['grabbed', 'failed'] }, false)).toBe(
-        `${kindLabel(kind)} targets cannot receive Failed events. Uncheck Failed.`
-      );
-      expect(draftProblem({ ...valid(), kind, events: ['grabbed', 'request_created'] }, false)).toBe(
+      expect(
+        draftProblem(
+          { ...valid(), kind, events: ['grabbed', 'failed'], storedEvents: ['failed'] },
+          false
+        )
+      ).toBe(`${kindLabel(kind)} targets cannot receive Failed events. Uncheck Failed.`);
+      expect(
+        draftProblem(
+          {
+            ...valid(),
+            kind,
+            events: ['grabbed', 'request_created'],
+            storedEvents: ['request_created']
+          },
+          false
+        )
+      ).toBe(
         `${kindLabel(kind)} targets cannot receive Request created events. Uncheck Request created.`
       );
       expect(
-        draftProblem({ ...valid(), kind, events: ['failed', 'request_created'] }, false)
+        draftProblem(
+          {
+            ...valid(),
+            kind,
+            events: ['failed', 'request_created'],
+            storedEvents: ['failed', 'request_created']
+          },
+          false
+        )
       ).toBe(
         `${kindLabel(kind)} targets cannot receive Failed and Request created events. Uncheck Failed and Request created.`
       );
       expect(
         draftProblem(
-          { ...valid(), kind, events: ['failed', 'request_created', 'request_fulfilled'] },
+          {
+            ...valid(),
+            kind,
+            events: ['failed', 'request_created', 'request_fulfilled'],
+            storedEvents: ['failed', 'request_created', 'request_fulfilled']
+          },
           false
         )
       ).toBe(
@@ -210,6 +243,89 @@ describe('notifications', () => {
     }
   });
 
+  it('omits session-only unsupported events without blocking the form', () => {
+    const draft = {
+      ...draftOf(null),
+      name: ' Alerts ',
+      kind: 'radarr_webhook' as const,
+      url: ' https://hooks.test/x '
+    };
+    expect(effectiveEvents(draft)).toEqual(['grabbed', 'imported']);
+    expect(draftProblem(draft, false)).toBe('');
+    expect(requestBody(draft).events).toEqual(['grabbed', 'imported']);
+    expect(createRequestBody(draft).events).toEqual(['grabbed', 'imported']);
+    expect(
+      eventOptionsForDraft(draft.kind, draft.events, draft.storedEvents).map(
+        (option) => option.value
+      )
+    ).toEqual(['grabbed', 'imported']);
+  });
+
+  it('keeps session selections when switching to an arr kind and back', () => {
+    const draft = draftOf(null);
+    draft.events = [...draft.events, 'request_created'];
+    draft.kind = 'sonarr_webhook';
+    expect(effectiveEvents(draft)).toEqual(['grabbed', 'imported']);
+    expect(
+      eventOptionsForDraft(draft.kind, draft.events, draft.storedEvents).map(
+        (option) => option.value
+      )
+    ).toEqual(['grabbed', 'imported']);
+    draft.kind = 'webhook';
+    expect(draft.events).toEqual(['grabbed', 'imported', 'failed', 'request_created']);
+    expect(effectiveEvents(draft)).toEqual(['grabbed', 'imported', 'failed', 'request_created']);
+    expect(
+      eventOptionsForDraft(draft.kind, draft.events, draft.storedEvents).map(
+        (option) => option.value
+      )
+    ).toEqual(allEvents);
+  });
+
+  it('keeps a stored request_created visible and blocking when switched to an arr kind', () => {
+    const draft = draftOf({
+      ...target,
+      kind: 'webhook',
+      events: ['grabbed', 'request_created']
+    });
+    draft.kind = 'radarr_webhook';
+    expect(draft.storedEvents).toEqual(['grabbed', 'request_created']);
+    expect(
+      eventOptionsForDraft(draft.kind, draft.events, draft.storedEvents).map(
+        (option) => option.value
+      )
+    ).toEqual(['grabbed', 'imported', 'request_created']);
+    expect(effectiveEvents(draft)).toEqual(['grabbed', 'request_created']);
+    expect(draftProblem(draft, true)).toBe(
+      'Webhook (Radarr format) targets cannot receive Request created events. Uncheck Request created.'
+    );
+    expect(requestBody(draft).events).toEqual(['grabbed', 'request_created']);
+  });
+
+  it('requires at least one event that would be sent', () => {
+    expect(
+      draftProblem(
+        {
+          ...valid(),
+          kind: 'radarr_webhook',
+          events: ['failed'],
+          storedEvents: []
+        },
+        true
+      )
+    ).toBe('Select at least one event.');
+    expect(
+      draftProblem(
+        {
+          ...valid(),
+          kind: 'radarr_webhook',
+          events: [],
+          storedEvents: ['failed']
+        },
+        true
+      )
+    ).toBe('Select at least one event.');
+  });
+
   it('offers only the events a kind can receive', () => {
     for (const kind of ['webhook', 'discord'] as const) {
       expect(eventOptionsForKind(kind).map((option) => option.value)).toEqual(allEvents);
@@ -222,15 +338,14 @@ describe('notifications', () => {
     }
   });
 
-  it('adds stored events a kind does not offer to the draft options', () => {
+  it('adds only stored events a kind does not offer to the draft options', () => {
     const future = 'future_event' as unknown as NotificationEvent;
-    const arrOptions = eventOptionsForDraft('radarr_webhook', [
-      'grabbed',
-      'failed',
-      'request_created',
-      future,
-      'failed'
-    ]);
+    const stored: NotificationEvent[] = ['grabbed', 'failed', 'request_created', future];
+    const arrOptions = eventOptionsForDraft(
+      'radarr_webhook',
+      ['grabbed', 'failed', 'request_created', future, 'failed'],
+      stored
+    );
     expect(arrOptions.map((option) => option.value)).toEqual([
       'grabbed',
       'imported',
@@ -244,8 +359,13 @@ describe('notifications', () => {
       label: future,
       hint: 'Stored event this version does not recognize. Uncheck it to remove it.'
     });
+    expect(
+      eventOptionsForDraft('radarr_webhook', ['grabbed', 'failed'], []).map(
+        (option) => option.value
+      )
+    ).toEqual(['grabbed', 'imported']);
 
-    const webhookOptions = eventOptionsForDraft('webhook', ['grabbed', future]);
+    const webhookOptions = eventOptionsForDraft('webhook', ['grabbed', future], [future]);
     expect(webhookOptions.map((option) => option.value)).toEqual([...allEvents, 'future_event']);
   });
 

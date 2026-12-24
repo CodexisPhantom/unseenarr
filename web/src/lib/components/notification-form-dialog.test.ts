@@ -221,6 +221,41 @@ describe('notification-form-dialog', () => {
 		);
 	});
 
+	for (const [kind, label] of [
+		['radarr_webhook', 'Webhook (Radarr format)'],
+		['sonarr_webhook', 'Webhook (Sonarr format)']
+	] as const) {
+		it(`saves a new target switched to ${label} with only supported events`, async () => {
+			post.mockResolvedValue({ data: { ...target, id: 4 } } as never);
+			const form = await renderDialog(null);
+			await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Alerts' } });
+			await fireEvent.input(screen.getByLabelText('URL'), {
+				target: { value: 'https://hooks.test/x' }
+			});
+			await chooseKind(label);
+
+			expect(screen.getByRole('combobox').textContent).toContain(label);
+			expect(screen.getAllByRole('checkbox')).toHaveLength(2);
+			expect(checkbox(/Grabbed/).getAttribute('aria-checked')).toBe('true');
+			expect(checkbox(/Imported/).getAttribute('aria-checked')).toBe('true');
+			expect(screen.queryByRole('checkbox', { name: /Failed/ })).toBeNull();
+			expect(screen.queryByRole('alert')).toBeNull();
+			await fireEvent.submit(form);
+
+			await vi.waitFor(() =>
+				expect(post).toHaveBeenCalledWith('/api/v1/settings/notifications', {
+					body: {
+						name: 'Alerts',
+						url: 'https://hooks.test/x',
+						events: ['grabbed', 'imported'],
+						enabled: true,
+						kind
+					}
+				})
+			);
+		});
+	}
+
 	it('keeps selected events when switching to an arr kind and back', async () => {
 		await renderDialog(null);
 		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Alerts' } });
@@ -232,16 +267,35 @@ describe('notification-form-dialog', () => {
 
 		await chooseKind('Webhook (Radarr format)');
 		expect(screen.getByRole('combobox').textContent).toContain('Webhook (Radarr format)');
-		expect(checkbox(/Failed/).getAttribute('aria-checked')).toBe('true');
-		expect(checkbox(/Request created/).getAttribute('aria-checked')).toBe('true');
-		expect(screen.getByRole('alert').textContent).toBe(
-			'Webhook (Radarr format) targets cannot receive Failed and Request created events. Uncheck Failed and Request created.'
-		);
+		expect(screen.getAllByRole('checkbox')).toHaveLength(2);
+		expect(checkbox(/Grabbed/).getAttribute('aria-checked')).toBe('true');
+		expect(checkbox(/Imported/).getAttribute('aria-checked')).toBe('true');
+		expect(screen.queryByRole('checkbox', { name: /Failed/ })).toBeNull();
+		expect(screen.queryByRole('checkbox', { name: /Request created/ })).toBeNull();
+		expect(screen.queryByRole('alert')).toBeNull();
 
 		await chooseKind('Webhook');
 		expect(screen.getByRole('combobox').textContent).toContain('Webhook');
+		expect(screen.getAllByRole('checkbox')).toHaveLength(allEvents.length);
 		expect(checkbox(/Failed/).getAttribute('aria-checked')).toBe('true');
 		expect(checkbox(/Request created/).getAttribute('aria-checked')).toBe('true');
 		expect(screen.queryByRole('alert')).toBeNull();
+	});
+
+	it('requires an event that would be sent when only hidden selections remain', async () => {
+		await renderDialog(null);
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Alerts' } });
+		await fireEvent.input(screen.getByLabelText('URL'), {
+			target: { value: 'https://hooks.test/x' }
+		});
+		await fireEvent.click(checkbox(/Grabbed/));
+		await fireEvent.click(checkbox(/Imported/));
+
+		await chooseKind('Webhook (Radarr format)');
+		expect(screen.getAllByRole('checkbox')).toHaveLength(2);
+		expect(checkbox(/Grabbed/).getAttribute('aria-checked')).toBe('false');
+		expect(checkbox(/Imported/).getAttribute('aria-checked')).toBe('false');
+		expect(screen.getByRole('alert').textContent).toBe('Select at least one event.');
+		expect(screen.getByRole('button', { name: 'Save' }).hasAttribute('disabled')).toBe(true);
 	});
 });
