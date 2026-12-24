@@ -752,6 +752,25 @@ fn colon_replacement_names_round_trip() {
 }
 
 #[test]
+fn normalize_title_drops_a_leading_whole_word_the() {
+    assert_eq!(normalize_title("The Example"), "example");
+    assert_eq!(normalize_title("Example"), "example");
+    assert_eq!(normalize_title("THE_EXAMPLE"), "example");
+    assert_eq!(normalize_title("Theodosia"), "theodosia");
+    assert_eq!(normalize_title("The"), "the");
+    assert_eq!(normalize_title("The."), "the");
+    assert_eq!(normalize_title("The The"), "thethe");
+    assert_ne!(normalize_title("The The"), normalize_title("The"));
+    assert_eq!(normalize_title("..."), "");
+}
+
+#[test]
+fn normalize_title_folds_diacritics_before_dropping_the() {
+    assert_eq!(normalize_title("Thé Example"), "example");
+    assert_eq!(normalize_title("Thé"), "the");
+}
+
+#[test]
 fn sort_titles_drop_leading_articles() {
     assert_eq!(sort_title("The Matrix"), "matrix");
     assert_eq!(sort_title("A Quiet Place"), "quiet place");
