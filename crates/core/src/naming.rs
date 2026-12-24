@@ -1437,6 +1437,24 @@ pub fn remove_diacritics(text: &str) -> String {
     out
 }
 
+/// The key used to match a movie or show title against a release name:
+/// lower case, diacritics folded, punctuation dropped and a leading whole
+/// word `the` removed. A title that is only `The` keeps it.
+#[must_use]
+pub fn normalize_title(title: &str) -> String {
+    let lower = remove_diacritics(title).to_lowercase();
+    let parts: Vec<&str> = lower
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect();
+    let start = if parts.len() > 1 && parts[0] == "the" {
+        1
+    } else {
+        0
+    };
+    parts[start..].concat()
+}
+
 /// `{Edition Tags}`: title case, with `1st`, `35mm` in lower case and `IMAX`,
 /// `3D`, `SDR`, `HDR`, `DV` in upper case.
 fn edition_tags(edition: &str) -> String {

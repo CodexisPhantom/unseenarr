@@ -227,12 +227,12 @@ same quality and score. Choices the doc left open:
   and its revision are the same. It is not an upgrade. When the existing file
   is at or above the cutoff, only a higher revision of the same quality
   replaces it; every other release is rejected with "cutoff met".
-- Title match ignores case and punctuation and folds diacritics, so a TMDB
-  title with an accent (`Amélie Poulain`, `Beyoncé Movie`) matches the
-  unaccented scene name (`Amelie Poulain`, `Beyonce Movie`). The same folding
-  applies to TV title matching and to confident library adoption matches
-  (`library::same_title`). A release without a year matches; a release with
-  another year does not.
+- Title match ignores case and punctuation, folds diacritics and drops a
+  leading whole word "The", so a TMDB title with an accent (`Amélie Poulain`,
+  `Beyoncé Movie`) matches the unaccented scene name (`Amelie Poulain`,
+  `Beyonce Movie`). The same folding applies to TV title matching and to
+  confident library adoption matches (`library::same_title`). A release
+  without a year matches; a release with another year does not.
 - Release-group extraction mirrors the TV parser: repost suffixes after the
   group (`-NTb-Obfuscated`, `-NTb-rp`) are stripped, a two-part hyphen ending
   (`-YTS-MX`) is one group, a trailing language word after the group
