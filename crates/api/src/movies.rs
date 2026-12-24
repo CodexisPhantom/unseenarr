@@ -307,10 +307,12 @@ pub(crate) fn movie_dir(root: &str, folder_name: &str) -> Option<PathBuf> {
 }
 
 /// A file below the movie's folder, or `None` for a path that is absolute,
-/// climbs out, or has a symlink component below `dir`.
+/// climbs out, or passes through a symlinked folder below `dir`. A symlink
+/// as the final file is allowed, because writes and deletes replace or
+/// remove the link itself.
 pub(crate) fn movie_file_path(dir: &FsPath, relative: &str) -> Option<PathBuf> {
     let path = path_inside(dir, relative)?;
-    (!has_symlink_below(dir, relative)).then_some(path)
+    (!has_symlink_dir_below(dir, relative)).then_some(path)
 }
 
 /// Whether `relative` is a path of normal components only, without
@@ -319,12 +321,16 @@ pub(crate) fn relative_path_is_safe(relative: &str) -> bool {
     path_inside(FsPath::new(""), relative).is_some()
 }
 
-/// True when any existing component of `relative` below `dir` is a symlink.
-/// `dir` itself and its parents may be symlinks; only components below it
-/// are checked.
-fn has_symlink_below(dir: &FsPath, relative: &str) -> bool {
+/// True when an existing folder component of `relative` below `dir` is a
+/// symlink, or when the final symlink points at a folder. `dir` itself and
+/// its parents may be symlinks; only components below it are checked.
+fn has_symlink_dir_below(dir: &FsPath, relative: &str) -> bool {
+    let mut components = FsPath::new(relative).components();
+    let Some(Component::Normal(last)) = components.next_back() else {
+        return true;
+    };
     let mut current = dir.to_path_buf();
-    for component in FsPath::new(relative).components() {
+    for component in components {
         let Component::Normal(part) = component else {
             return true;
         };
@@ -336,7 +342,9 @@ fn has_symlink_below(dir: &FsPath, relative: &str) -> bool {
             Err(_) => return true,
         }
     }
-    false
+    current.push(last);
+    std::fs::symlink_metadata(&current).is_ok_and(|metadata| metadata.file_type().is_symlink())
+        && std::fs::metadata(&current).is_ok_and(|metadata| metadata.is_dir())
 }
 
 /// `base` joined with `relative` when `relative` is a non-empty path of
@@ -1162,9 +1170,10 @@ mod tests {
         assert!(movie_file_path(&movie, "sub/video.mkv").is_some());
         assert!(movie_file_path(&movie, "escape/video.mkv").is_none());
         assert!(movie_file_path(&movie, "escape").is_none());
-        assert!(movie_file_path(&movie, "linked.mkv").is_none());
+        assert!(movie_file_path(&movie, "linked.mkv").is_some());
         let linked_movie = base.path().join("movie-link");
         assert!(movie_file_path(&linked_movie, "sub/video.mkv").is_some());
         assert!(movie_file_path(&linked_movie, "escape/video.mkv").is_none());
+        assert!(movie_file_path(&linked_movie, "linked.mkv").is_some());
     }
 }

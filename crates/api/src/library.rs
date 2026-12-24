@@ -1408,10 +1408,11 @@ impl RescanSummary {
 }
 
 /// The size of a stored file that still exists below the movie folder, even
-/// when the scan rules skip its folder.
+/// when the scan rules skip its folder. A symlink at the file itself counts
+/// when its target is a file.
 fn recorded_file_size(dir: &FsPath, relative: &str) -> Option<i64> {
     let path = crate::movies::movie_file_path(dir, relative)?;
-    let metadata = std::fs::symlink_metadata(path).ok()?;
+    let metadata = std::fs::metadata(path).ok()?;
     metadata
         .is_file()
         .then(|| i64::try_from(metadata.len()).unwrap_or(i64::MAX))

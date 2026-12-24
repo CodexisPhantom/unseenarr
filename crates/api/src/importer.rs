@@ -4317,10 +4317,15 @@ fn clear_read_only(_path: &Path) -> io::Result<()> {
 }
 
 /// Removes `path`, clearing a read-only attribute first when the platform
-/// refuses to delete such a file.
+/// refuses to delete such a file. A symlink is never followed to clear its
+/// target's attributes.
 fn remove_file_clearing_readonly(path: &Path) -> io::Result<()> {
     match std::fs::remove_file(path) {
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+        Err(error)
+            if error.kind() == io::ErrorKind::PermissionDenied
+                && !std::fs::symlink_metadata(path)
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink()) =>
+        {
             clear_read_only(path)?;
             std::fs::remove_file(path)
         }

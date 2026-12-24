@@ -838,6 +838,37 @@ async fn with_file(lib: &Library, movie: &Value, name: &str, managed: bool) -> (
     (i64::from(file.id), folder)
 }
 
+/// The movie folder with one symlinked file, linked to `target` and recorded.
+#[cfg(unix)]
+async fn with_symlinked_file(
+    lib: &Library,
+    movie: &Value,
+    name: &str,
+    target: &std::path::Path,
+) -> (i64, PathBuf) {
+    use std::os::unix::fs::symlink;
+
+    let folder = lib.dir.path().join(movie["folderName"].as_str().unwrap());
+    let link = folder.join(name);
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    symlink(target, &link).unwrap();
+    let size = i64::try_from(std::fs::metadata(target).unwrap().len()).unwrap();
+    let profile = movie["profiles"][0]["id"].as_i64().unwrap() as i32;
+    let file = movie_files::ActiveModel {
+        movie_id: Set(movie["id"].as_i64().unwrap() as i32),
+        relative_path: Set(name.into()),
+        size: Set(size),
+        quality_id: Set(7),
+        movie_profile_id: Set(Some(profile)),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&lib.app.state.db)
+    .await
+    .unwrap();
+    (i64::from(file.id), folder)
+}
+
 #[tokio::test]
 async fn files_are_listed_and_deleted_from_disk_and_library() {
     let server = MockServer::start().await;
@@ -1233,6 +1264,200 @@ async fn a_rescan_keeps_a_recorded_file_in_a_deep_or_extras_sub_folder() {
         assert_eq!(files[0]["relativePath"], relative, "{template}");
         assert!(imported.exists(), "{template}");
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlinked_movie_file_is_deleted_without_touching_its_target() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("target.mkv");
+    std::fs::write(&target, b"original movie").unwrap();
+    let (file_id, folder) = with_symlinked_file(&lib, &movie, "Matrix.mkv", &target).await;
+    let link = folder.join("Matrix.mkv");
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{MOVIES}/{}/files/{file_id}", movie["id"]),
+            None,
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(
+        std::fs::symlink_metadata(&link).is_err(),
+        "the link is gone"
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"original movie");
+    let files = db::movies::files_of(&lib.app.state.db, movie["id"].as_i64().unwrap() as i32)
+        .await
+        .unwrap();
+    assert!(files.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlinked_movie_file_is_upgraded_without_touching_its_target() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::PUT,
+            "/api/v1/settings/naming",
+            Some(json!({ "renameMovies": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let movie = add(&lib).await;
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("target.mkv");
+    std::fs::write(&target, b"old movie").unwrap();
+    let relative = "The.Matrix.1999.1080p.BluRay.mkv";
+    let (_, folder) = with_symlinked_file(&lib, &movie, relative, &target).await;
+    let link = folder.join(relative);
+    let downloads = tempfile::tempdir().unwrap();
+    let source = downloads.path().join(relative);
+    std::fs::write(&source, b"new movie").unwrap();
+    let download = db::downloads::create(
+        &lib.app.state.db,
+        db::downloads::NewDownload {
+            movie_id: movie["id"].as_i64().unwrap() as i32,
+            movie_profile_id: Some(movie["profiles"][0]["id"].as_i64().unwrap() as i32),
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "symlinked-movie-upgrade".into(),
+            release_title: "The.Matrix.1999.1080p.BluRay".into(),
+            quality_id: 7,
+            custom_format_score: 0,
+            size: 9,
+            state: "completed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db::downloads::set_content_path(&lib.app.state.db, download.id, &source.to_string_lossy())
+        .await
+        .unwrap();
+
+    let summary = api::importer::run_pending(&lib.app.state).await;
+
+    assert_eq!((summary.imported, summary.failed), (1, 0));
+    let metadata = std::fs::symlink_metadata(&link).unwrap();
+    assert!(
+        !metadata.file_type().is_symlink(),
+        "the link is replaced by the new file"
+    );
+    assert_eq!(std::fs::read(&link).unwrap(), b"new movie");
+    assert_eq!(std::fs::read(&target).unwrap(), b"old movie");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlinked_movie_file_survives_a_rescan() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("target.mkv");
+    std::fs::write(&target, b"movie").unwrap();
+    let (_, folder) = with_symlinked_file(&lib, &movie, "Matrix.mkv", &target).await;
+    with_symlinked_file(&lib, &movie, "Extras/Extra.mkv", &target).await;
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/library/rescan",
+            Some(json!({ "rootFolderId": lib.root })),
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["filesRemoved"], 0, "{reply}");
+    assert_eq!(reply["filesUpdated"], 0, "{reply}");
+    assert_eq!(reply["filesAdded"], 0, "{reply}");
+    let (status, files) = lib
+        .app
+        .owner(
+            Method::GET,
+            &format!("{MOVIES}/{}/files", movie["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{files}");
+    assert_eq!(files.as_array().unwrap().len(), 2, "{files}");
+    assert!(
+        std::fs::symlink_metadata(folder.join("Matrix.mkv"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(
+        std::fs::symlink_metadata(folder.join("Extras/Extra.mkv"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"movie");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_through_a_symlinked_sub_folder_is_refused() {
+    use std::os::unix::fs::symlink;
+
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let outside = tempfile::tempdir().unwrap();
+    let escaped = outside.path().join("Matrix.mkv");
+    std::fs::write(&escaped, b"outside").unwrap();
+    let folder = lib.dir.path().join(movie["folderName"].as_str().unwrap());
+    std::fs::create_dir_all(&folder).unwrap();
+    symlink(outside.path(), folder.join("Extras")).unwrap();
+    let file = movie_files::ActiveModel {
+        movie_id: Set(movie["id"].as_i64().unwrap() as i32),
+        relative_path: Set("Extras/Matrix.mkv".into()),
+        size: Set(7),
+        quality_id: Set(7),
+        movie_profile_id: Set(Some(movie["profiles"][0]["id"].as_i64().unwrap() as i32)),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&lib.app.state.db)
+    .await
+    .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{MOVIES}/{}/files/{}", movie["id"], file.id),
+            None,
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+    assert_eq!(std::fs::read(&escaped).unwrap(), b"outside");
+    let files = db::movies::files_of(&lib.app.state.db, movie["id"].as_i64().unwrap() as i32)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1);
 }
 
 #[tokio::test]
