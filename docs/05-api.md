@@ -139,7 +139,10 @@ remove it. The Radarr and Sonarr compatible deletes follow the same rule
 
 When the title folder or a file is already gone from disk, `deleteFiles=true`
 still succeeds and removes the record, without creating a timestamp folder in
-the recycle bin. A missing root folder stops the delete and changes nothing.
+the recycle bin. Before the delete changes the library it checks the root
+folder. The delete returns 500 `library_root_unavailable` and changes nothing
+when the root folder is missing, is not a directory, cannot be read, or is
+empty while the item to delete is missing.
 
 ## History
 

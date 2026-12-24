@@ -301,9 +301,10 @@ Subtitle names are `<video base name>.<language>[.<kind>].<extension>`:
   episode file `DELETE /shows/{id}/subtitles/{sid}`) takes the file
   off disk and removes its row. The file is discarded like a deleted movie
   file: moved into the recycle bin when one is configured, erased when the
-  bin is off. A subtitle whose file is already gone loses only its row. The
-  row goes only after the file is discarded, so a failed discard (for example
-  a recycle bin that overlaps a root folder) changes nothing.
+  bin is off. A subtitle whose file is already gone loses only its row once
+  the root folder check passes. The row goes only after the file is
+  discarded, so a failed discard (for example a recycle bin that overlaps a
+  root folder) changes nothing.
 
 Other extra files (`.nfo`, images, samples) are not imported: Unseenarr does
 not manage them and they would be left behind on upgrades.
@@ -544,11 +545,17 @@ library files stay byte-identical, which is the test of #92.
   `recycle_bin_discard_failed` with a detail saying so, so the surviving
   record is not a silently lost delete. Retrying after fixing the bin path
   or permissions completes it. A title folder, movie file or episode file
-  that is already gone from disk counts as discarded: the discard succeeds
-  and creates no timestamp folder in the bin. A missing root folder is not
-  treated as a missing file: the delete fails without changing the library,
-  so an unmounted root never removes rows. There is no restore from the UI
-  (#136 put it out of scope); a discarded entry is moved back by hand from
-  `<bin>/<UTC timestamp>/<relative path>` while it is still retained.
+  that is already gone from disk counts as discarded. The discard succeeds
+  and creates no timestamp folder in the bin. Before a delete with files
+  changes the library it checks the root folder. The delete fails with 500
+  `library_root_unavailable` and changes nothing when the root folder is
+  missing, is not a directory, cannot be read, or is empty while the item
+  to delete is missing. An unmounted network or bind mount can leave an
+  empty folder in place of the root, so the empty check refuses that case
+  instead of treating the missing files as discarded. The check cannot
+  detect an unmounted mount that still shows other entries. There is no
+  restore from the UI (#136 put it out of scope); a discarded entry is moved
+  back by hand from `<bin>/<UTC timestamp>/<relative path>` while it is still
+  retained.
 - Extra files: sidecar subtitles only, in V1.
 - Case-insensitive and Windows filesystems: supported.
