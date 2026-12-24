@@ -712,6 +712,11 @@ async fn manual_tv_search_rejects_a_tagged_indexer_without_a_shared_show_tag() {
         .map(|rejection| rejection["code"].as_str().unwrap())
         .collect();
     assert_eq!(codes, ["indexer_tags_mismatch"], "{tagged_release}");
+    assert_eq!(
+        tagged_release["rejections"][0]["reason"],
+        "Indexer tags do not match any tag on the movie or show",
+        "{tagged_release}"
+    );
     let open_release = releases
         .iter()
         .find(|release| release["guid"] == "guid-open")
@@ -2069,7 +2074,7 @@ async fn rss_sync_rejects_a_tagged_indexer_without_a_shared_show_tag() {
     assert_eq!(
         rows.len(),
         1,
-        "RSS sync grabbed only the open indexer release"
+        "RSS sync expected only the open indexer release: {rows:?}"
     );
     assert_eq!(rows[0].show_id, Some(show_id));
     assert_eq!(
