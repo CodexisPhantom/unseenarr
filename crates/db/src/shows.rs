@@ -225,6 +225,36 @@ pub async fn set_episodes_monitored(
     set_episodes_monitored_in(db, ids, monitored).await
 }
 
+/// Records when the missing search tried one episode (docs/07,
+/// "Missing search order"). An episode id that no longer exists is ignored.
+pub async fn mark_episode_searched(
+    db: &DatabaseConnection,
+    id: i32,
+    searched_at: &str,
+) -> Result<(), DbErr> {
+    mark_episodes_searched(db, &[id], searched_at).await
+}
+
+/// Records the same missing-search time on every episode in `ids`.
+pub async fn mark_episodes_searched(
+    db: &DatabaseConnection,
+    ids: &[i32],
+    searched_at: &str,
+) -> Result<(), DbErr> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    episodes::Entity::update_many()
+        .col_expr(
+            episodes::Column::LastSearchAt,
+            Some(searched_at.to_owned()).into(),
+        )
+        .filter(episodes::Column::Id.is_in(ids.iter().copied()))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
 /// `set_episodes_monitored` on an existing connection, so callers can run
 /// it inside a larger transaction. The caller commits or rolls back.
 async fn set_episodes_monitored_in<C: ConnectionTrait>(

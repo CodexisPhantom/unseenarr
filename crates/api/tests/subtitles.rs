@@ -2089,6 +2089,10 @@ struct ShowSeed {
 /// A show with one monitored episode and one episode file on disk, seeded
 /// straight into the database (no adoption flow needed for subtitle rows).
 async fn seed_show(app: &App) -> ShowSeed {
+    seed_show_with_ids(app, 78804, 1399).await
+}
+
+async fn seed_show_with_ids(app: &App, tvdb_id: i32, tmdb_id: i32) -> ShowSeed {
     let dir = tempfile::tempdir().unwrap();
     let show_dir = dir.path().join("Example Show");
     let season_dir = show_dir.join("Season 1");
@@ -2104,8 +2108,8 @@ async fn seed_show(app: &App) -> ShowSeed {
     .await
     .unwrap();
     let show = shows::ActiveModel {
-        tvdb_id: Set(Some(78804)),
-        tmdb_id: Set(Some(1399)),
+        tvdb_id: Set(Some(tvdb_id)),
+        tmdb_id: Set(Some(tmdb_id)),
         imdb_id: Set(Some("tt0944947".into())),
         metadata_provider: Set("tvdb".into()),
         title: Set("Example Show".into()),
@@ -2403,6 +2407,150 @@ async fn a_chosen_episode_candidate_is_downloaded_once_and_deleted() {
 }
 
 #[tokio::test]
+async fn deleting_a_movie_subtitle_fails_when_the_root_folder_is_missing_or_empty() {
+    let server = MockServer::start().await;
+    let lib = library(&server, &[VIDEO, "The Matrix (1999) Bluray-1080p.en.srt"]).await;
+    let id = adopt(&lib).await;
+    let (_, reply) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/movies/{id}/subtitles"), None)
+        .await;
+    let sid = reply["subtitles"][0]["id"].as_i64().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+
+    for with_bin in [false, true] {
+        if with_bin {
+            db::settings::set_string(
+                &lib.app.state.db,
+                "recycle_bin.path",
+                &bin.path().to_string_lossy(),
+            )
+            .await
+            .unwrap();
+        }
+        let _ = fs::remove_dir_all(lib._dir.path());
+        let (status, reply) = lib
+            .app
+            .owner(
+                Method::DELETE,
+                &format!("/api/v1/movies/{id}/subtitles/{sid}"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+        assert_eq!(reply["code"], "library_root_unavailable", "{reply}");
+        assert_eq!(reply["title"], "Library root folder is not available");
+        let detail = reply["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("root folder"), "{detail}");
+
+        fs::create_dir_all(lib._dir.path()).unwrap();
+        let (status, reply) = lib
+            .app
+            .owner(
+                Method::DELETE,
+                &format!("/api/v1/movies/{id}/subtitles/{sid}"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+        assert_eq!(reply["code"], "library_root_unavailable", "{reply}");
+        let detail = reply["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("is empty"), "{detail}");
+
+        let (_, reply) = lib
+            .app
+            .owner(Method::GET, &format!("/api/v1/movies/{id}/subtitles"), None)
+            .await;
+        assert_eq!(listed(&reply).len(), 1, "{reply}");
+        if with_bin {
+            assert!(std::fs::read_dir(bin.path()).unwrap().next().is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn deleting_an_episode_subtitle_fails_when_the_root_folder_is_missing_or_empty() {
+    let server = MockServer::start().await;
+    let app = App::new(&server).await;
+    let seed = seed_show(&app).await;
+    db::subtitles::insert_provider(
+        &app.state.db,
+        db::subtitles::Downloaded {
+            target: db::subtitles::Target::EpisodeFile(seed.file_id as i32),
+            language: "en".into(),
+            kind: unseenarr_core::subtitle::Kind::Normal,
+            relative_path: format!("Season 1/{EPISODE_BASE}.en.srt"),
+            provider: "opensubtitles".into(),
+            provider_id: "1".into(),
+            score: 95,
+        },
+    )
+    .await
+    .unwrap();
+    let sid = db::subtitles::find_for_episode_file(
+        &app.state.db,
+        seed.file_id as i32,
+        "en",
+        unseenarr_core::subtitle::Kind::Normal,
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .id;
+    let bin = tempfile::tempdir().unwrap();
+
+    for with_bin in [false, true] {
+        if with_bin {
+            db::settings::set_string(
+                &app.state.db,
+                "recycle_bin.path",
+                &bin.path().to_string_lossy(),
+            )
+            .await
+            .unwrap();
+        }
+        let _ = fs::remove_dir_all(seed._dir.path());
+        let (status, reply) = app
+            .owner(
+                Method::DELETE,
+                &format!("/api/v1/shows/{}/subtitles/{sid}", seed.show_id),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+        assert_eq!(reply["code"], "library_root_unavailable", "{reply}");
+        assert_eq!(reply["title"], "Library root folder is not available");
+        let detail = reply["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("root folder"), "{detail}");
+
+        fs::create_dir_all(seed._dir.path()).unwrap();
+        let (status, reply) = app
+            .owner(
+                Method::DELETE,
+                &format!("/api/v1/shows/{}/subtitles/{sid}", seed.show_id),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+        assert_eq!(reply["code"], "library_root_unavailable", "{reply}");
+        let detail = reply["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("is empty"), "{detail}");
+
+        let (_, reply) = app
+            .owner(
+                Method::GET,
+                &format!("/api/v1/shows/{}/subtitles", seed.show_id),
+                None,
+            )
+            .await;
+        assert_eq!(listed(&reply).len(), 1, "{reply}");
+        if with_bin {
+            assert!(std::fs::read_dir(bin.path()).unwrap().next().is_none());
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_episode_file_gets_its_wanted_subtitles_from_the_automatic_fetch() {
     let server = MockServer::start().await;
     let app = App::new(&server).await;
@@ -2485,4 +2633,53 @@ async fn an_episode_file_gets_its_wanted_subtitles_from_the_automatic_fetch() {
         .await
         .unwrap();
     assert_eq!(fetch.downloaded, 0);
+}
+
+#[tokio::test]
+async fn the_episode_subtitle_fetch_skips_a_show_on_an_unavailable_root() {
+    let server = MockServer::start().await;
+    let app = App::new(&server).await;
+    let good = seed_show_with_ids(&app, 78804, 1399).await;
+    let bad = seed_show_with_ids(&app, 78805, 1400).await;
+
+    let (status, created) = app
+        .owner(
+            Method::POST,
+            "/api/v1/language-profiles",
+            Some(json!({
+                "name": "English and Portuguese",
+                "items": [
+                    { "language": "en", "kind": "normal" },
+                    { "language": "pt-BR", "kind": "normal" },
+                ],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let pid = created["id"].as_i64().unwrap();
+    for show_id in [good.show_id, bad.show_id] {
+        let (status, reply) = app
+            .owner(
+                Method::PUT,
+                &format!("/api/v1/shows/{show_id}/language-profile"),
+                Some(json!({ "languageProfileId": pid })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+    }
+    provider_settings(&app).await;
+    mount_opensubtitles(&server, DOWNLOAD, &[90001, 90004]).await;
+    fs::remove_dir_all(bad._dir.path()).unwrap();
+
+    let fetch = api::subtitles::fetch_wanted(&app.state).await.unwrap();
+
+    assert_eq!((fetch.downloaded, fetch.failed), (2, 0));
+    let good_rows = db::subtitles::of_show(&app.state.db, good.show_id as i32)
+        .await
+        .unwrap();
+    assert_eq!(good_rows.len(), 2);
+    let bad_rows = db::subtitles::of_show(&app.state.db, bad.show_id as i32)
+        .await
+        .unwrap();
+    assert!(bad_rows.is_empty());
 }

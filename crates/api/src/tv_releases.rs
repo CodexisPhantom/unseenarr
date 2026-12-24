@@ -151,29 +151,164 @@ pub(crate) struct TvScoringInput {
     pub retention_days: Option<u32>,
 }
 
-/// Resolves the profile for a TV search of one show: the given quality
-/// profile (which must be a show profile of this show when the show has
-/// profiles), else the show's primary profile, else the stored `Any` show
-/// profile, else the first stored show profile, else Sonarr's default TV
-/// profile.
-pub(crate) async fn tv_scoring_input(
-    state: &AppState,
-    show_id: i32,
+/// The scoring inputs shared by every TV show of one run: the stored show
+/// quality profiles, scoring settings, size limits and minimum seeders.
+/// Loading them once per run avoids repeating the same global queries for
+/// each show, while scored custom formats are cached per quality profile as
+/// they are first needed.
+pub(crate) struct TvScoringGlobals {
+    models: Vec<db::entities::quality_profiles::Model>,
+    global_protocol: ProtocolPreference,
+    retention_days: Option<u32>,
+    size_limits: HashMap<Quality, SizeLimits>,
+    minimum_seeders: u32,
+}
+
+impl TvScoringGlobals {
+    pub(crate) async fn load(state: &AppState) -> Result<Self, Problem> {
+        let models = db::profiles::list_for_kind(&state.db, db::profiles::SHOW)
+            .await
+            .map_err(failed)?;
+        let global_protocol = crate::scoring_settings::protocol_preference(state).await;
+        let retention_days = crate::scoring_settings::retention_days(state).await;
+        let size_limits: HashMap<Quality, SizeLimits> =
+            db::quality_definitions::list_for_kind(&state.db, db::quality_definitions::SHOW)
+                .await
+                .map_err(failed)?
+                .into_iter()
+                .filter_map(|row| {
+                    Quality::from_id(row.quality_id).map(|quality| {
+                        (
+                            quality,
+                            SizeLimits {
+                                min: row.min_size,
+                                preferred: row.preferred_size,
+                                max: row.max_size,
+                            },
+                        )
+                    })
+                })
+                .collect();
+        let minimum_seeders = crate::releases::minimum_seeders(state).await;
+        Ok(Self {
+            models,
+            global_protocol,
+            retention_days,
+            size_limits,
+            minimum_seeders,
+        })
+    }
+
+    /// The scoring input for one show profile selection, reusing the global
+    /// inputs and the scored formats cached for its quality profile.
+    pub(crate) async fn input(
+        &self,
+        state: &AppState,
+        links: &[db::entities::show_profiles::Model],
+        profile_id: Option<i32>,
+        format_cache: &mut HashMap<i32, Vec<ScoredFormat>>,
+    ) -> Result<TvScoringInput, Problem> {
+        let link_for = |quality_profile_id: i32| {
+            links
+                .iter()
+                .find(|link| link.quality_profile_id == quality_profile_id)
+                .map(|link| link.id)
+        };
+        let chosen = chosen_tv_profile(&self.models, links, profile_id, &link_for)?;
+        let (quality_profile_id, profile, upgrade_allowed, stored_preference) = match chosen {
+            Some(model) => {
+                let items: Vec<Item> =
+                    serde_json::from_value(model.items.clone()).map_err(failed)?;
+                (
+                    model.id,
+                    Profile {
+                        name: model.name.clone(),
+                        items,
+                        cutoff_quality_id: model.cutoff_quality_id,
+                        language: model.language.clone(),
+                        min_format_score: model.min_format_score,
+                        cutoff_format_score: model.cutoff_format_score,
+                        min_upgrade_format_score: model.min_upgrade_format_score,
+                    },
+                    model.upgrade_allowed,
+                    model.protocol_preference.clone(),
+                )
+            }
+            None => (0, default_tv_profile(), true, None),
+        };
+        let show_profile_id = (quality_profile_id != 0)
+            .then(|| link_for(quality_profile_id))
+            .flatten();
+        let scored_formats = if quality_profile_id != 0 {
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                format_cache.entry(quality_profile_id)
+            {
+                let formats = scored_formats_for_profile(state, quality_profile_id).await?;
+                entry.insert(formats);
+            }
+            format_cache
+                .get(&quality_profile_id)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        Ok(self.build_input(
+            quality_profile_id,
+            show_profile_id,
+            profile,
+            upgrade_allowed,
+            stored_preference,
+            scored_formats,
+        ))
+    }
+
+    fn build_input(
+        &self,
+        quality_profile_id: i32,
+        show_profile_id: Option<i32>,
+        profile: Profile,
+        upgrade_allowed: bool,
+        stored_preference: Option<String>,
+        scored_formats: Vec<ScoredFormat>,
+    ) -> TvScoringInput {
+        let profile_preference = match stored_preference.as_deref() {
+            Some(raw) => match ProtocolPreference::parse(raw) {
+                Some(preference) => Some(preference),
+                None => {
+                    tracing::warn!(
+                        quality_profile_id,
+                        value = %raw,
+                        "stored protocol_preference is unreadable; inheriting the global setting"
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+        let protocol_preference =
+            ProtocolPreference::resolve(profile_preference, self.global_protocol);
+        TvScoringInput {
+            quality_profile_id,
+            show_profile_id,
+            profile,
+            upgrade_allowed,
+            scored_formats,
+            size_limits: self.size_limits.clone(),
+            minimum_seeders: self.minimum_seeders,
+            protocol_preference,
+            retention_days: self.retention_days,
+        }
+    }
+}
+
+fn chosen_tv_profile<'a>(
+    models: &'a [db::entities::quality_profiles::Model],
+    links: &[db::entities::show_profiles::Model],
     profile_id: Option<i32>,
-) -> Result<TvScoringInput, Problem> {
-    let models = db::profiles::list_for_kind(&state.db, db::profiles::SHOW)
-        .await
-        .map_err(failed)?;
-    let links = db::shows::profiles_of(&state.db, show_id)
-        .await
-        .map_err(failed)?;
-    let link_for = |quality_profile_id: i32| {
-        links
-            .iter()
-            .find(|link| link.quality_profile_id == quality_profile_id)
-            .map(|link| link.id)
-    };
-    let chosen = match profile_id {
+    link_for: &impl Fn(i32) -> Option<i32>,
+) -> Result<Option<&'a db::entities::quality_profiles::Model>, Problem> {
+    match profile_id {
         Some(id) => {
             let model = models
                 .iter()
@@ -185,122 +320,47 @@ pub(crate) async fn tv_scoring_input(
                     "must be a quality profile of this show",
                 ));
             }
-            Some(model)
+            Ok(Some(model))
         }
-        None => {
-            let primary = links.iter().find(|link| link.is_primary).and_then(|link| {
+        None => Ok(links
+            .iter()
+            .find(|link| link.is_primary)
+            .and_then(|link| {
                 models
                     .iter()
                     .find(|model| model.id == link.quality_profile_id)
-            });
-            primary
-                .or_else(|| models.iter().find(|model| model.name == "Any"))
-                .or_else(|| models.first())
-        }
-    };
-    let (quality_profile_id, profile, upgrade_allowed, stored_preference) = match chosen {
-        Some(model) => {
-            let items: Vec<Item> = serde_json::from_value(model.items.clone()).map_err(failed)?;
-            (
-                model.id,
-                Profile {
-                    name: model.name.clone(),
-                    items,
-                    cutoff_quality_id: model.cutoff_quality_id,
-                    language: model.language.clone(),
-                    min_format_score: model.min_format_score,
-                    cutoff_format_score: model.cutoff_format_score,
-                    min_upgrade_format_score: model.min_upgrade_format_score,
-                },
-                model.upgrade_allowed,
-                model.protocol_preference.clone(),
-            )
-        }
-        None => (0, default_tv_profile(), true, None),
-    };
-    let show_profile_id = (quality_profile_id != 0)
-        .then(|| link_for(quality_profile_id))
-        .flatten();
-    build_tv_scoring_input(
-        state,
-        quality_profile_id,
-        show_profile_id,
-        profile,
-        upgrade_allowed,
-        stored_preference,
-    )
-    .await
+            })
+            .or_else(|| models.iter().find(|model| model.name == "Any"))
+            .or_else(|| models.first())),
+    }
+}
+
+/// Resolves the profile for a TV search of one show: the given quality
+/// profile (which must be a show profile of this show when the show has
+/// profiles), else the show's primary profile, else the stored `Any` show
+/// profile, else the first stored show profile, else Sonarr's default TV
+/// profile.
+pub(crate) async fn tv_scoring_input(
+    state: &AppState,
+    show_id: i32,
+    profile_id: Option<i32>,
+) -> Result<TvScoringInput, Problem> {
+    let globals = TvScoringGlobals::load(state).await?;
+    let links = db::shows::profiles_of(&state.db, show_id)
+        .await
+        .map_err(failed)?;
+    let mut format_cache = HashMap::new();
+    globals
+        .input(state, &links, profile_id, &mut format_cache)
+        .await
 }
 
 /// Scoring input for the built-in default TV profile (`quality_profile_id`
 /// 0), so a grab of a release searched against it keeps using the same
 /// profile even when stored show profiles were added since.
 pub(crate) async fn default_tv_scoring_input(state: &AppState) -> Result<TvScoringInput, Problem> {
-    build_tv_scoring_input(state, 0, None, default_tv_profile(), true, None).await
-}
-
-async fn build_tv_scoring_input(
-    state: &AppState,
-    quality_profile_id: i32,
-    show_profile_id: Option<i32>,
-    profile: Profile,
-    upgrade_allowed: bool,
-    stored_preference: Option<String>,
-) -> Result<TvScoringInput, Problem> {
-    let profile_preference = match stored_preference.as_deref() {
-        Some(raw) => match ProtocolPreference::parse(raw) {
-            Some(preference) => Some(preference),
-            None => {
-                tracing::warn!(
-                    quality_profile_id,
-                    value = %raw,
-                    "stored protocol_preference is unreadable; inheriting the global setting"
-                );
-                None
-            }
-        },
-        None => None,
-    };
-    let protocol_preference = ProtocolPreference::resolve(
-        profile_preference,
-        crate::scoring_settings::protocol_preference(state).await,
-    );
-    let retention_days = crate::scoring_settings::retention_days(state).await;
-    let size_limits: HashMap<Quality, SizeLimits> =
-        db::quality_definitions::list_for_kind(&state.db, db::quality_definitions::SHOW)
-            .await
-            .map_err(failed)?
-            .into_iter()
-            .filter_map(|row| {
-                Quality::from_id(row.quality_id).map(|quality| {
-                    (
-                        quality,
-                        SizeLimits {
-                            min: row.min_size,
-                            preferred: row.preferred_size,
-                            max: row.max_size,
-                        },
-                    )
-                })
-            })
-            .collect();
-    let scored_formats = if quality_profile_id != 0 {
-        scored_formats_for_profile(state, quality_profile_id).await?
-    } else {
-        Vec::new()
-    };
-    let minimum_seeders = crate::releases::minimum_seeders(state).await;
-    Ok(TvScoringInput {
-        quality_profile_id,
-        show_profile_id,
-        profile,
-        upgrade_allowed,
-        scored_formats,
-        size_limits,
-        minimum_seeders,
-        protocol_preference,
-        retention_days,
-    })
+    let globals = TvScoringGlobals::load(state).await?;
+    Ok(globals.build_input(0, None, default_tv_profile(), true, None, Vec::new()))
 }
 
 /// The scoring view of episode rows.
@@ -322,27 +382,39 @@ pub(crate) fn tv_episode_refs(episodes: &[db::entities::episodes::Model]) -> Vec
         .collect()
 }
 
+/// Groups episode-file links by file id.
+pub(crate) fn links_by_file(
+    links: &[db::entities::episode_file_episodes::Model],
+) -> HashMap<i32, Vec<i32>> {
+    let mut by_file: HashMap<i32, Vec<i32>> = HashMap::new();
+    for link in links {
+        by_file
+            .entry(link.episode_file_id)
+            .or_default()
+            .push(link.episode_id);
+    }
+    by_file
+}
+
 /// The managed file of each episode that has one for `show_profile_id`:
 /// the highest-quality file of that profile covering it, with how many
 /// episodes that file covers. With no profile named, every file counts, as
 /// before show profiles existed.
-pub(crate) async fn existing_episode_files(
-    state: &AppState,
-    show_id: i32,
+pub(crate) fn existing_episode_files_from(
+    files: &[db::entities::episode_files::Model],
+    links_by_file: &HashMap<i32, Vec<i32>>,
     show_profile_id: Option<i32>,
     scored_formats: &[ScoredFormat],
-) -> Result<HashMap<i32, TvExisting>, Problem> {
-    let files = db::shows::files_of(&state.db, show_id)
-        .await
-        .map_err(failed)?;
+) -> HashMap<i32, TvExisting> {
     let mut by_episode: HashMap<i32, TvExisting> = HashMap::new();
-    for file in &files {
+    for file in files {
         if show_profile_id.is_some_and(|link| file.show_profile_id != Some(link)) {
             continue;
         }
-        let linked = db::shows::episodes_of_file(&state.db, file.id)
-            .await
-            .map_err(failed)?;
+        let linked = links_by_file
+            .get(&file.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let name = file.scene_name.clone().unwrap_or_else(|| {
             file.relative_path
                 .rsplit('/')
@@ -373,16 +445,36 @@ pub(crate) async fn existing_episode_files(
             },
             covers: linked.len(),
         };
-        for link in &linked {
+        for episode_id in linked {
             let replace = by_episode
-                .get(&link.id)
+                .get(episode_id)
                 .is_none_or(|current| candidate.existing.quality > current.existing.quality);
             if replace {
-                by_episode.insert(link.id, candidate);
+                by_episode.insert(*episode_id, candidate);
             }
         }
     }
-    Ok(by_episode)
+    by_episode
+}
+
+pub(crate) async fn existing_episode_files(
+    state: &AppState,
+    show_id: i32,
+    show_profile_id: Option<i32>,
+    scored_formats: &[ScoredFormat],
+) -> Result<HashMap<i32, TvExisting>, Problem> {
+    let files = db::shows::files_of(&state.db, show_id)
+        .await
+        .map_err(failed)?;
+    let links = db::shows::file_links_of(&state.db, &[show_id])
+        .await
+        .map_err(failed)?;
+    Ok(existing_episode_files_from(
+        &files,
+        &links_by_file(&links),
+        show_profile_id,
+        scored_formats,
+    ))
 }
 
 enum FetchedPayload {

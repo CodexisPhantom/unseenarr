@@ -458,7 +458,10 @@ Notes:
   library record is removed first and the show folder discarded after it
   (compat handler only; the native shows delete discards first and is
   unchanged), so a failed discard leaves an orphan folder on disk, logged as
-  an `error` with its path, and the removal still succeeds.
+  an `error` with its path, and the removal still succeeds. Both compat
+  deletes check the root folder before changing the library. When the root
+  folder is unavailable they return 500 with a `message` naming the root
+  folder and change nothing.
 - The pinned Sonarr OpenAPI document is `v5.0.0.3041` (commit `03f822c`,
   `src/Sonarr.Api.V3/openapi.json`), stored as
   `fixtures/sonarr/openapi-5.0.0.3041.json`. `SONARR_VERSION` in
