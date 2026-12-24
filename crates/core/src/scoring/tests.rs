@@ -294,6 +294,7 @@ fn tv_title_matching_ignores_a_leading_the_in_both_directions() {
         aliases: &[],
         year: Some(2020),
         runtime_minutes: None,
+        tags: &[],
     };
     let parsed = crate::tv_release::parse("Example.S01E01.1080p.WEBDL.x264-GRP");
     assert!(super::same_show(&show, &parsed));
@@ -314,6 +315,7 @@ fn tv_title_matching_does_not_drop_the_inside_theodosia() {
         aliases: &[],
         year: Some(2020),
         runtime_minutes: None,
+        tags: &[],
     };
     let parsed = crate::tv_release::parse("Odosia.S01E01.1080p.WEBDL.x264-GRP");
     assert!(!super::same_show(&show, &parsed));
@@ -334,6 +336,7 @@ fn punctuation_only_titles_do_not_match() {
         aliases: &[],
         year: None,
         runtime_minutes: None,
+        tags: &[],
     };
     assert!(!super::same_show(&show, &crate::tv_release::parse("...")));
 }
