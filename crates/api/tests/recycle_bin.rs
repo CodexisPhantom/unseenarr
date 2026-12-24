@@ -189,6 +189,55 @@ async fn a_change_is_stored_and_a_partial_change_keeps_the_rest() {
 }
 
 #[tokio::test]
+async fn an_overridden_field_is_refused_naming_the_environment_variable() {
+    let mut app = App::new().await;
+    app.state.settings_overrides = db::settings::Overrides::from_vars([(
+        "UNSEENARR_SETTING_RECYCLE_BIN_RETENTION_DAYS".to_owned(),
+        "14".to_owned(),
+    )]);
+    app.router = router(app.state.clone());
+
+    let (status, reply) = app.owner(Method::GET, PATH, None).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["retentionDays"], 14);
+    assert_eq!(reply["overridden"], json!(["retentionDays"]));
+
+    let (status, reply) = app
+        .owner(Method::PUT, PATH, Some(json!({ "retentionDays": 30 })))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "setting_overridden");
+    assert!(
+        reply["detail"]
+            .as_str()
+            .unwrap()
+            .contains("UNSEENARR_SETTING_RECYCLE_BIN_RETENTION_DAYS"),
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn another_field_saves_while_retention_days_is_overridden() {
+    let mut app = App::new().await;
+    app.state.settings_overrides = db::settings::Overrides::from_vars([(
+        "UNSEENARR_SETTING_RECYCLE_BIN_RETENTION_DAYS".to_owned(),
+        "14".to_owned(),
+    )]);
+    app.router = router(app.state.clone());
+
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            PATH,
+            Some(json!({ "cleanupIntervalHours": 6 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["retentionDays"], 14);
+    assert_eq!(reply["cleanupIntervalHours"], 6);
+}
+
+#[tokio::test]
 async fn invalid_values_are_a_422_and_store_nothing() {
     let app = App::new().await;
     for body in [
