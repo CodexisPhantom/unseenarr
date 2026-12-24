@@ -2,11 +2,12 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vite-plus/test';
 import {
   createRequestBody,
+  defaultEventsForKind,
   draftOf,
   draftProblem,
   eventLabel,
+  eventOptionsForDraft,
   eventOptionsForKind,
-  eventsForKind,
   isArrKind,
   isNotificationEvent,
   isNotificationKind,
@@ -68,8 +69,9 @@ describe('notifications', () => {
     const openapi = JSON.parse(
       readFileSync(new URL('../../../openapi.json', import.meta.url), 'utf8')
     ) as { components: { schemas: { NotificationEvent: { enum: string[] } } } };
-    expect(NOTIFICATION_EVENTS.map((event) => event.value)).toEqual(
-      openapi.components.schemas.NotificationEvent.enum
+    const schemaEvents = openapi.components.schemas.NotificationEvent.enum;
+    expect([...NOTIFICATION_EVENTS.map((event) => event.value)].sort()).toEqual(
+      [...schemaEvents].sort()
     );
   });
 
@@ -99,27 +101,45 @@ describe('notifications', () => {
     expect(eventLabel('other')).toBe('other');
   });
 
+  it('gives request event hints that add context beyond the label', () => {
+    const requestEvents = NOTIFICATION_EVENTS.filter((option) =>
+      option.value.startsWith('request_')
+    );
+    expect(requestEvents).toHaveLength(4);
+    for (const option of requestEvents) {
+      expect(option.hint).not.toBe('');
+      expect(option.hint.toLowerCase()).not.toContain(option.label.toLowerCase());
+    }
+  });
+
   it('gives a placeholder per kind', () => {
     expect(urlPlaceholder('discord')).toBe('https://discord.com/api/webhooks/…');
     expect(urlPlaceholder('webhook')).toBe('https://example.com/hooks/unseenarr');
   });
 
-  it('starts a new draft with defaults', () => {
+  it('starts a new draft with the default events', () => {
     expect(draftOf(null)).toEqual({
       name: '',
       kind: 'webhook',
       url: '',
-      events: allEvents,
+      events: ['grabbed', 'imported', 'failed'],
       enabled: true
     });
   });
 
-  it('fills a draft from an existing target without the URL', () => {
+  it('limits the default events to what a kind can receive', () => {
+    expect(defaultEventsForKind('webhook')).toEqual(['grabbed', 'imported', 'failed']);
+    expect(defaultEventsForKind('discord')).toEqual(['grabbed', 'imported', 'failed']);
+    expect(defaultEventsForKind('radarr_webhook')).toEqual(['grabbed', 'imported']);
+    expect(defaultEventsForKind('sonarr_webhook')).toEqual(['grabbed', 'imported']);
+  });
+
+  it('fills a draft from an existing target without the URL and keeps unknown events', () => {
     expect(draftOf(target)).toEqual({
       name: 'Ops',
       kind: 'discord',
       url: '',
-      events: ['failed'],
+      events: ['failed', 'bogus'],
       enabled: false
     });
   });
@@ -130,11 +150,17 @@ describe('notifications', () => {
     expect(requestBody(draft).events).toEqual(allEvents);
   });
 
-  it('drops events the target kind cannot receive', () => {
-    expect(draftOf({ ...target, kind: 'radarr_webhook', events: allEvents }).events).toEqual([
-      'grabbed',
-      'imported'
-    ]);
+  it('keeps stored events a kind cannot receive so they can be unchecked', () => {
+    const draft = draftOf({
+      ...target,
+      kind: 'radarr_webhook',
+      events: ['grabbed', 'failed', 'request_created']
+    });
+    expect(draft.events).toEqual(['grabbed', 'failed', 'request_created']);
+    expect(requestBody(draft).events).toEqual(['grabbed', 'failed', 'request_created']);
+    expect(draftProblem(draft, true)).toBe(
+      'Webhook (Radarr format) targets cannot receive Failed and Request created events. Uncheck Failed and Request created.'
+    );
   });
 
   it('falls back to webhook for an unknown kind', () => {
@@ -151,14 +177,27 @@ describe('notifications', () => {
     expect(draftProblem(valid(), false)).toBe('');
   });
 
-  it('refuses Failed for arr-format kinds but allows it elsewhere', () => {
+  it('refuses unsupported events for arr-format kinds and allows them elsewhere', () => {
     for (const kind of ['radarr_webhook', 'sonarr_webhook'] as const) {
       expect(isArrKind(kind)).toBe(true);
       expect(draftProblem({ ...valid(), kind, events: ['grabbed', 'failed'] }, false)).toBe(
         `${kindLabel(kind)} targets cannot receive Failed events. Uncheck Failed.`
       );
-      expect(draftProblem({ ...valid(), kind, events: ['request_created'] }, false)).toBe(
+      expect(draftProblem({ ...valid(), kind, events: ['grabbed', 'request_created'] }, false)).toBe(
         `${kindLabel(kind)} targets cannot receive Request created events. Uncheck Request created.`
+      );
+      expect(
+        draftProblem({ ...valid(), kind, events: ['failed', 'request_created'] }, false)
+      ).toBe(
+        `${kindLabel(kind)} targets cannot receive Failed and Request created events. Uncheck Failed and Request created.`
+      );
+      expect(
+        draftProblem(
+          { ...valid(), kind, events: ['failed', 'request_created', 'request_fulfilled'] },
+          false
+        )
+      ).toBe(
+        `${kindLabel(kind)} targets cannot receive Failed, Request created and Request fulfilled events. Uncheck Failed, Request created and Request fulfilled.`
       );
       expect(draftProblem({ ...valid(), kind, events: ['grabbed'] }, false)).toBe('');
     }
@@ -183,14 +222,31 @@ describe('notifications', () => {
     }
   });
 
-  it('drops events a kind cannot receive when switching kind', () => {
-    expect(eventsForKind('radarr_webhook', allEvents)).toEqual(['grabbed', 'imported']);
-    expect(eventsForKind('sonarr_webhook', ['failed'])).toEqual([]);
-    expect(eventsForKind('webhook', allEvents)).toEqual(allEvents);
-    expect(eventsForKind('discord', ['failed', 'request_created'])).toEqual([
+  it('adds stored events a kind does not offer to the draft options', () => {
+    const future = 'future_event' as unknown as NotificationEvent;
+    const arrOptions = eventOptionsForDraft('radarr_webhook', [
+      'grabbed',
       'failed',
-      'request_created'
+      'request_created',
+      future,
+      'failed'
     ]);
+    expect(arrOptions.map((option) => option.value)).toEqual([
+      'grabbed',
+      'imported',
+      'failed',
+      'request_created',
+      'future_event'
+    ]);
+    expect(arrOptions.find((option) => option.value === 'failed')?.label).toBe('Failed');
+    expect(arrOptions.find((option) => option.value === future)).toEqual({
+      value: future,
+      label: future,
+      hint: 'Stored event this version does not recognize. Uncheck it to remove it.'
+    });
+
+    const webhookOptions = eventOptionsForDraft('webhook', ['grabbed', future]);
+    expect(webhookOptions.map((option) => option.value)).toEqual([...allEvents, 'future_event']);
   });
 
   it('allows an empty URL when editing', () => {

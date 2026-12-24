@@ -13,8 +13,7 @@
 		createRequestBody,
 		draftOf,
 		draftProblem,
-		eventOptionsForKind,
-		eventsForKind,
+		eventOptionsForDraft,
 		isNotificationKind,
 		kindLabel,
 		NOTIFICATION_KINDS,
@@ -110,7 +109,6 @@
 							onValueChange={(value) => {
 								if (!isNotificationKind(value)) return;
 								draft.kind = value;
-								draft.events = eventsForKind(value, draft.events);
 							}}
 						>
 							<Select.Trigger id="notification-kind" class="w-full">
@@ -154,7 +152,7 @@
 			{/if}
 			<div class="grid gap-2">
 				<span class="text-sm font-medium">Events</span>
-				{#each eventOptionsForKind(draft.kind) as option (option.value)}
+				{#each eventOptionsForDraft(draft.kind, draft.events) as option (option.value)}
 					<Label class="items-start gap-2 font-normal">
 						<Checkbox
 							checked={draft.events.includes(option.value)}

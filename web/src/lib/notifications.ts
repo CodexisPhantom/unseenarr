@@ -11,24 +11,49 @@ export const NOTIFICATION_KINDS: readonly { value: NotificationKind; label: stri
   { value: 'sonarr_webhook', label: 'Webhook (Sonarr format)' }
 ];
 
+export interface NotificationEventOption {
+  value: NotificationEvent;
+  label: string;
+  hint: string;
+}
+
 const NOTIFICATION_EVENT_DETAILS: Record<NotificationEvent, { label: string; hint: string }> = {
   grabbed: { label: 'Grabbed', hint: 'A release was sent to a download client.' },
   imported: { label: 'Imported', hint: 'A completed download was added to the library.' },
   failed: { label: 'Failed', hint: 'A download or an import failed.' },
-  request_created: { label: 'Request created', hint: 'A media request was submitted.' },
-  request_approved: { label: 'Request approved', hint: 'A request was approved.' },
-  request_denied: { label: 'Request denied', hint: 'A request was denied.' },
-  request_fulfilled: { label: 'Request fulfilled', hint: 'A request was fulfilled.' }
+  request_created: { label: 'Request created', hint: 'A user asked for a movie or show.' },
+  request_approved: {
+    label: 'Request approved',
+    hint: 'An approver accepted the request for fulfilment.'
+  },
+  request_denied: { label: 'Request denied', hint: 'An approver rejected the request.' },
+  request_fulfilled: {
+    label: 'Request fulfilled',
+    hint: 'The requested movie or show is now in the library.'
+  }
 };
 
-export const NOTIFICATION_EVENTS: readonly {
-  value: NotificationEvent;
-  label: string;
-  hint: string;
-}[] = (Object.keys(NOTIFICATION_EVENT_DETAILS) as NotificationEvent[]).map((value) => ({
+export const NOTIFICATION_EVENTS: readonly NotificationEventOption[] = (
+  Object.keys(NOTIFICATION_EVENT_DETAILS) as NotificationEvent[]
+).map((value) => ({
   value,
   ...NOTIFICATION_EVENT_DETAILS[value]
 }));
+
+/** Whether an arr-format payload has a shape for the event. */
+const ARR_EVENTS: Record<NotificationEvent, boolean> = {
+  grabbed: true,
+  imported: true,
+  failed: false,
+  request_created: false,
+  request_approved: false,
+  request_denied: false,
+  request_fulfilled: false
+};
+
+function isArrEvent(event: NotificationEvent): boolean {
+  return ARR_EVENTS[event] === true;
+}
 
 export function isNotificationKind(value: string): value is NotificationKind {
   return (
@@ -48,21 +73,36 @@ export function isArrKind(kind: NotificationKind): boolean {
   return kind === 'radarr_webhook' || kind === 'sonarr_webhook';
 }
 
-const ARR_EVENTS: readonly NotificationEvent[] = ['grabbed', 'imported'];
-
 /** The events the form offers for a kind, in event order. */
-export function eventOptionsForKind(kind: NotificationKind) {
+export function eventOptionsForKind(kind: NotificationKind): readonly NotificationEventOption[] {
   return isArrKind(kind)
-    ? NOTIFICATION_EVENTS.filter((option) => ARR_EVENTS.includes(option.value))
+    ? NOTIFICATION_EVENTS.filter((option) => isArrEvent(option.value))
     : NOTIFICATION_EVENTS;
 }
 
-/** Limits selected events to those the kind can receive. */
-export function eventsForKind(
+/**
+ * The checkboxes for a draft: the kind's events plus any stored event the
+ * kind does not offer, so an existing row can be seen and unchecked.
+ */
+export function eventOptionsForDraft(
   kind: NotificationKind,
   events: readonly NotificationEvent[]
-): NotificationEvent[] {
-  return isArrKind(kind) ? events.filter((event) => ARR_EVENTS.includes(event)) : [...events];
+): readonly NotificationEventOption[] {
+  const offered = eventOptionsForKind(kind);
+  const extras: NotificationEventOption[] = [];
+  for (const event of events) {
+    if (offered.some((option) => option.value === event)) continue;
+    if (extras.some((option) => option.value === event)) continue;
+    const known = NOTIFICATION_EVENTS.find((option) => option.value === event);
+    extras.push(
+      known ?? {
+        value: event,
+        label: event,
+        hint: 'Stored event this version does not recognize. Uncheck it to remove it.'
+      }
+    );
+  }
+  return [...offered, ...extras];
 }
 
 export function kindLabel(kind: string): string {
@@ -112,6 +152,13 @@ export interface Draft {
   enabled: boolean;
 }
 
+const DEFAULT_EVENTS: readonly NotificationEvent[] = ['grabbed', 'imported', 'failed'];
+
+/** The events selected for a new target of a kind. */
+export function defaultEventsForKind(kind: NotificationKind): NotificationEvent[] {
+  return DEFAULT_EVENTS.filter((event) => !isArrKind(kind) || isArrEvent(event));
+}
+
 /** The form values for a new target, or for the target being edited. */
 export function draftOf(target: NotificationTarget | null): Draft {
   const kind = target && isNotificationKind(target.kind) ? target.kind : 'webhook';
@@ -119,11 +166,14 @@ export function draftOf(target: NotificationTarget | null): Draft {
     name: target?.name ?? '',
     kind,
     url: '',
-    events: target
-      ? eventsForKind(kind, target.events.filter(isNotificationEvent))
-      : NOTIFICATION_EVENTS.map((event) => event.value),
+    events: target ? [...target.events] : defaultEventsForKind(kind),
     enabled: target?.enabled ?? true
   };
+}
+
+function joinLabels(labels: readonly string[]): string {
+  if (labels.length <= 2) return labels.join(' and ');
+  return `${labels.slice(0, -1).join(', ')} and ${labels[labels.length - 1]}`;
 }
 
 /** Why the form cannot be saved, or an empty string. */
@@ -134,10 +184,10 @@ export function draftProblem(draft: Draft, editing: boolean): string {
   if (url !== '' && !/^https?:\/\//.test(url)) return 'The URL must start with http:// or https://.';
   if (draft.events.length === 0) return 'Select at least one event.';
   const unsupported = isArrKind(draft.kind)
-    ? draft.events.filter((event) => !ARR_EVENTS.includes(event))
+    ? draft.events.filter((event) => !isArrEvent(event))
     : [];
   if (unsupported.length > 0) {
-    const labels = unsupported.map(eventLabel).join(', ');
+    const labels = joinLabels(unsupported.map(eventLabel));
     return `${kindLabel(draft.kind)} targets cannot receive ${labels} events. Uncheck ${labels}.`;
   }
   return '';
