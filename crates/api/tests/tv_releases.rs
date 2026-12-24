@@ -1926,7 +1926,7 @@ async fn a_missing_aired_episode_is_searched_automatically() {
             "guid-missing",
             5_000_000_000,
         ),
-        1,
+        3,
     )
     .await;
     let qbittorrent = MockServer::start().await;
@@ -1962,7 +1962,7 @@ async fn missing_tv_search_rejects_a_tagged_indexer_without_a_shared_show_tag() 
             "guid-missing-tagged",
             5_000_000_000,
         ),
-        1,
+        3,
     )
     .await;
     let open = MockServer::start().await;
@@ -1973,7 +1973,7 @@ async fn missing_tv_search_rejects_a_tagged_indexer_without_a_shared_show_tag() 
             "guid-missing-open",
             5_000_000_000,
         ),
-        1,
+        3,
     )
     .await;
     let qbittorrent = MockServer::start().await;

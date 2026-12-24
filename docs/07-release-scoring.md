@@ -206,6 +206,44 @@ and one of these is true:
   `minUpgradeFormatScore` more;
 - the quality and score are the same and the release is a higher revision.
 
+## Missing search order
+
+The scheduler records `last_search_at` on each wanted item, a
+`movie_profiles` row or an `episodes` row (migration
+`m0048_missing_search_order`). The column is null until the first search.
+Each run orders every wanted item of a monitored movie or show by:
+
+1. Never-searched items first (`last_search_at` null).
+2. Oldest `last_search_at` first.
+3. Episode items before movie profiles. Within episodes the tie breaks by
+   show sort title, season number, episode number and episode id. Within
+   movie profiles it breaks by movie sort title, primary profile first,
+   profile id and movie id.
+
+The order is one list across movie profiles and episodes. A run takes up to
+`search.missing_run_limit` items from the front. It writes the item's search
+time when its search is attempted, whether or not an indexer returns an
+acceptable release, so an item that finds nothing moves to the back for the
+next cycle instead of holding the front. An item skipped before any search
+(before minimum availability, no longer wanted, already downloading or in
+flight) keeps its previous time. Because the times are stored in the
+database, the order survives a restart.
+
+When every episode of a season is wanted, the season pack is searched only
+on the turn of the season's first wanted episode, and only when no wanted
+episode of that season has an active download. The first wanted episode's
+search time is written before the season search call. A grabbed pack marks
+only the wanted episodes its release covers with the new search time and
+skips them for the rest of the run. The other wanted episodes keep their own
+turns. If no pack is grabbed, or the grabbed release does not cover the
+current episode, that episode is searched on its own in the same item turn.
+
+One item turn can make up to two indexer searches, the season search and the
+episode search. Both count in `summary.searched`. When the season search
+reaches the run limit, the current episode's own search still runs, so the
+run can exceed the limit by at most one search. An episode is never stamped
+and then left unsearched because of the limit.
+
 ## Implementation notes
 
 The rules live in `crates/core/src/scoring.rs`, including the blocklist

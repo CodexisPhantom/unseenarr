@@ -2,9 +2,12 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   duplicateShowTargets,
   episodeLabels,
+  pickQualityProfile,
   remainingShowRows,
+  selectId,
   selectedShowItems,
   showAdoptable,
+  showQualityProfiles,
   showReviewRows,
   summarizeShows,
   unmatchedFileCount,
@@ -61,6 +64,34 @@ const noVideo = folder({
   files: [],
 });
 const tvdbOnly = folder({ folderName: "Flat Show", tmdbId: null, tvdbId: 2002 });
+
+describe("showQualityProfiles", () => {
+  it("keeps only show profiles for the adoption picker", () => {
+    const profiles = [
+      { id: 1, name: "HD-1080p", mediaKind: "movie" },
+      { id: 2, name: "Any", mediaKind: "show" },
+      { id: 3, name: "Kids", mediaKind: "show" },
+    ];
+    expect(showQualityProfiles(profiles).map((profile) => profile.id)).toEqual([2, 3]);
+  });
+});
+
+describe("selectId and pickQualityProfile", () => {
+  it("maps the empty select value to null", () => {
+    expect(selectId("")).toBeNull();
+    expect(selectId("12")).toBe(12);
+  });
+
+  it("keeps a chosen profile when offered and falls back to the first", () => {
+    const profiles = [
+      { id: 2, name: "Any" },
+      { id: 3, name: "Kids" },
+    ];
+    expect(pickQualityProfile(3, profiles)?.id).toBe(3);
+    expect(pickQualityProfile(9, profiles)?.id).toBe(2);
+    expect(pickQualityProfile(3, [])).toBeNull();
+  });
+});
 
 describe("showReviewRows", () => {
   it("selects only confident matches", () => {

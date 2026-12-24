@@ -9,6 +9,28 @@ export type ShowScanFile = components["schemas"]["ShowScanFile"];
 export type ShowAdoptItem = components["schemas"]["ShowAdoptItem"];
 export type ShowAdoptResult = components["schemas"]["ShowAdoptResult"];
 
+/** The show-kind quality profiles the adoption picker can choose from. */
+export function showQualityProfiles<T extends { mediaKind: string }>(
+  profiles: readonly T[],
+): T[] {
+  return profiles.filter((profile) => profile.mediaKind === "show");
+}
+
+/** A select value as an id, or null for the empty value. */
+export function selectId(value: string): number | null {
+  if (value === "") return null;
+  const id = Number(value);
+  return Number.isInteger(id) ? id : null;
+}
+
+/** The chosen profile when it is still offered, else the first offered, else null. */
+export function pickQualityProfile<T extends { id: number }>(
+  choice: number | null,
+  profiles: readonly T[],
+): T | null {
+  return profiles.find((profile) => profile.id === choice) ?? profiles[0] ?? null;
+}
+
 /** A scanned show folder as the user reviews it: the proposed match, which can change. */
 export interface ShowReviewRow {
   folder: ShowScanFolder;

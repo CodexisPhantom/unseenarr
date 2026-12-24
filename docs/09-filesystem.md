@@ -301,9 +301,10 @@ Subtitle names are `<video base name>.<language>[.<kind>].<extension>`:
   episode file `DELETE /shows/{id}/subtitles/{sid}`) takes the file
   off disk and removes its row. The file is discarded like a deleted movie
   file: moved into the recycle bin when one is configured, erased when the
-  bin is off. A subtitle whose file is already gone loses only its row. The
-  row goes only after the file is discarded, so a failed discard (for example
-  a recycle bin that overlaps a root folder) changes nothing.
+  bin is off. A subtitle whose file is already gone loses only its row once
+  the root folder check passes. The row goes only after the file is
+  discarded, so a failed discard (for example a recycle bin that overlaps a
+  root folder) changes nothing.
 
 Other extra files (`.nfo`, images, samples) are not imported: Unseenarr does
 not manage them and they would be left behind on upgrades.
@@ -507,13 +508,17 @@ renames or deletes library files; it removes stale temporary files.
    when the name has no season, and link it to the episodes of the show. A
    file that matches no episode is listed as unmatched in the review and is
    not stored.
-4. For an episode with several files, the largest becomes the file of the
+4. The request may name several show quality profiles; the first is the
+   primary profile. The picker lists show profiles only and sends the
+   chosen profile. When the request omits `qualityProfileIds`, the default
+   show profile (`Any`) is attached.
+5. For an episode with several files, the largest becomes the file of the
    primary show profile and the others are unmanaged. A multi-episode file
    counts for every episode it covers.
-5. Store the show with its folder name and `season_folder` (on when any file
+6. Store the show with its folder name and `season_folder` (on when any file
    sits in a `Season N` or `Specials` folder), and each file with its path
    relative to the show folder.
-6. The monitoring option of the add form applies as for a new show; `missing`
+7. The monitoring option of the add form applies as for a new show; `missing`
    skips the episodes that have a file.
 
 A library that follows Sonarr's default naming is matched completely and its
@@ -543,8 +548,18 @@ library files stay byte-identical, which is the test of #92.
   no library row is removed, and the response is 500
   `recycle_bin_discard_failed` with a detail saying so, so the surviving
   record is not a silently lost delete. Retrying after fixing the bin path
-  or permissions completes it. There is no restore from the UI (#136 put
-  it out of scope); a discarded entry is moved back by hand from
-  `<bin>/<UTC timestamp>/<relative path>` while it is still retained.
+  or permissions completes it. A title folder, movie file or episode file
+  that is already gone from disk counts as discarded. The discard succeeds
+  and creates no timestamp folder in the bin. Before a delete with files
+  changes the library it checks the root folder. The delete fails with 500
+  `library_root_unavailable` and changes nothing when the root folder is
+  missing, is not a directory, cannot be read, or is empty while the item
+  to delete is missing. An unmounted network or bind mount can leave an
+  empty folder in place of the root, so the empty check refuses that case
+  instead of treating the missing files as discarded. The check cannot
+  detect an unmounted mount that still shows other entries. There is no
+  restore from the UI (#136 put it out of scope); a discarded entry is moved
+  back by hand from `<bin>/<UTC timestamp>/<relative path>` while it is still
+  retained.
 - Extra files: sidecar subtitles only, in V1.
 - Case-insensitive and Windows filesystems: supported.

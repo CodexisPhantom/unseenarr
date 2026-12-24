@@ -95,6 +95,7 @@ pub enum CompatError {
     Validation(Vec<ValidationFailure>),
     NotImplemented { method: Method, path: String },
     Internal,
+    InternalMessage(String),
 }
 
 impl CompatError {
@@ -167,6 +168,12 @@ impl CompatError {
     pub const fn internal() -> Self {
         Self::Internal
     }
+
+    /// HTTP 500 with `{ "message": ... }` naming a server-side cause.
+    #[must_use]
+    pub fn internal_message(message: impl Into<String>) -> Self {
+        Self::InternalMessage(message.into())
+    }
 }
 
 impl IntoResponse for CompatError {
@@ -208,6 +215,11 @@ impl IntoResponse for CompatError {
             Self::Internal => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "message": "Internal server error" })),
+            )
+                .into_response(),
+            Self::InternalMessage(message) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "message": message })),
             )
                 .into_response(),
         }

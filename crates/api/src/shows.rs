@@ -998,9 +998,7 @@ pub async fn delete_show(
         let root = root_path(&state, &show).await?;
         let dir = crate::movies::movie_dir(&root, &show.folder_name)
             .ok_or_else(|| failed(format!("unsafe folder name {:?}", show.folder_name)))?;
-        crate::recycle_bin::discard(&state, dir, &show.folder_name)
-            .await
-            .map_err(crate::recycle_bin::discard_failed)?;
+        crate::recycle_bin::discard_in_root(&state, &root, dir, &show.folder_name).await?;
     }
     let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
     let deleted: Result<(), Problem> = async {

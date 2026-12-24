@@ -178,22 +178,56 @@ pub(crate) fn reserve_in_bin(
     reserve_with(bin, source, relative, Utc::now())
 }
 
+/// True when `source` is gone from disk. Other metadata failures still fail
+/// the discard.
+fn source_is_gone(source: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(source) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether a missing move source counts as discarded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MoveVerdict {
+    Gone,
+    SourceStillThere,
+}
+
 /// Moves `source` into `bin` under a timestamp directory. When the rename
 /// is refused — the usual case when the bin is on another filesystem than
 /// the library, a common Docker split — the entry is copied recursively
 /// and the source removed after the copy, for folders as well as files.
+/// A source that is already gone counts as discarded, checked before any
+/// timestamp directory is created. Returns true when `source` was already
+/// gone.
+fn move_into_outcome(
+    bin: &Path,
+    source: &Path,
+    relative: &str,
+    now: DateTime<Utc>,
+) -> io::Result<bool> {
+    if source_is_gone(source)? {
+        return Ok(true);
+    }
+    let reservation = reserve_with(bin, source, relative, now)?;
+    rename_or_copy(source, reservation.target(), |from, to| {
+        std::fs::rename(from, to)
+    })?;
+    reservation.commit();
+    Ok(false)
+}
+
+/// Moves `source` into the bin, or removes it when the bin is off.
+#[cfg(test)]
 pub(crate) fn move_into(
     bin: &Path,
     source: &Path,
     relative: &str,
     now: DateTime<Utc>,
 ) -> io::Result<()> {
-    let reservation = reserve_with(bin, source, relative, now)?;
-    rename_or_copy(source, reservation.target(), |from, to| {
-        std::fs::rename(from, to)
-    })?;
-    reservation.commit();
-    Ok(())
+    move_into_outcome(bin, source, relative, now).map(|_| ())
 }
 
 /// Removes a partial target after a failed recycle bin move and logs when
@@ -306,12 +340,136 @@ fn copy_tree(source: &Path, target: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Reads a library root folder. Returns true when it has at least one entry.
+/// A missing, unreadable or non-directory root is an error naming the root.
+fn read_root_on_disk(root: &Path) -> io::Result<bool> {
+    let meta = match std::fs::metadata(root) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("root folder {} does not exist", root.display()),
+            ));
+        }
+        Err(error) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("root folder {} cannot be read, {error}", root.display()),
+            ));
+        }
+    };
+    if !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            format!("root folder {} is not a directory", root.display()),
+        ));
+    }
+    let mut entries = std::fs::read_dir(root).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("root folder {} cannot be read, {error}", root.display()),
+        )
+    })?;
+    match entries.next() {
+        None => Ok(false),
+        Some(Ok(_)) => Ok(true),
+        Some(Err(error)) => Err(io::Error::new(
+            error.kind(),
+            format!("root folder {} cannot be read, {error}", root.display()),
+        )),
+    }
+}
+
+/// Checks that a library root folder is a readable directory on disk.
+#[cfg(test)]
+pub(crate) fn check_root_on_disk(root: &Path) -> io::Result<()> {
+    read_root_on_disk(root).map(|_| ())
+}
+
+/// Checks the root folder before a delete that discards `source`. A missing
+/// source with an empty root folder is refused because the root may be an
+/// unmounted mount point.
+fn check_root_for_source_on_disk(root: &Path, source: &Path) -> io::Result<()> {
+    let has_entries = read_root_on_disk(root)?;
+    let source_missing = matches!(
+        std::fs::symlink_metadata(source),
+        Err(error) if error.kind() == io::ErrorKind::NotFound
+    );
+    if !has_entries && source_missing {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "root folder {} is empty and {} is missing",
+                root.display(),
+                source.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Classifies a source that vanished during a delete. The missing source
+/// counts as gone unless the root folder is gone or empty with it.
+fn classify_missing_move(root: &Path, source: &Path) -> io::Result<MoveVerdict> {
+    check_root_for_source_on_disk(root, source)?;
+    if source_is_gone(source)? {
+        Ok(MoveVerdict::Gone)
+    } else {
+        Ok(MoveVerdict::SourceStillThere)
+    }
+}
+
+/// Checks `root` and `source` off the async runtime.
+pub(crate) async fn check_root_for_source(root: &str, source: &Path) -> io::Result<()> {
+    let root = PathBuf::from(root);
+    let source = source.to_path_buf();
+    tokio::task::spawn_blocking(move || check_root_for_source_on_disk(&root, &source))
+        .await
+        .map_err(|error| io::Error::other(error.to_string()))?
+}
+
+/// Checks the root folder and source and maps a failure to the delete problem.
+pub(crate) async fn ensure_root_for_source(root: &str, source: &Path) -> Result<(), Problem> {
+    check_root_for_source(root, source)
+        .await
+        .map_err(|error| root_unavailable(Path::new(root), error))
+}
+
+/// The detail for a delete that cannot use its library root folder.
+pub(crate) fn root_unavailable_detail(error: impl std::fmt::Display) -> String {
+    format!("Nothing was deleted because {error}. Check the mount and permissions, then try again.")
+}
+
+/// The problem for a delete that cannot see its library root folder.
+pub(crate) fn root_unavailable(root: &Path, error: impl std::fmt::Display) -> Problem {
+    tracing::error!(root = %root.display(), %error, "library root folder is not available");
+    let mut problem = Problem::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "library_root_unavailable",
+        "Library root folder is not available",
+    );
+    problem.detail = Some(root_unavailable_detail(error));
+    problem
+}
+
+/// Moves a file or folder into the bin, or deletes it when the bin is off.
+/// Returns true when the source was already gone.
+fn discard_with_outcome(bin: Option<&Path>, source: &Path, relative: &str) -> io::Result<bool> {
+    match bin {
+        Some(bin) => move_into_outcome(bin, source, relative, Utc::now()),
+        None => {
+            if source_is_gone(source)? {
+                return Ok(true);
+            }
+            remove(source)?;
+            Ok(false)
+        }
+    }
+}
+
 /// Moves a file or folder into the bin, or deletes it when the bin is off.
 pub(crate) fn discard_with(bin: Option<&Path>, source: &Path, relative: &str) -> io::Result<()> {
-    match bin {
-        Some(bin) => move_into(bin, source, relative, Utc::now()),
-        None => remove(source),
-    }
+    discard_with_outcome(bin, source, relative).map(|_| ())
 }
 
 /// Checks that `bin` does not overlap a library root folder.
@@ -339,13 +497,54 @@ pub(crate) async fn resolve(state: &AppState) -> io::Result<Option<PathBuf>> {
     Ok(bin)
 }
 
-/// Discards a file or folder according to the current settings.
-pub async fn discard(state: &AppState, source: PathBuf, relative: &str) -> io::Result<()> {
-    let bin = resolve(state).await?;
-    let relative = relative.to_owned();
-    tokio::task::spawn_blocking(move || discard_with(bin.as_deref(), &source, &relative))
+async fn classify_in_blocking(root: &Path, source: PathBuf) -> Result<MoveVerdict, Problem> {
+    let check_root = root.to_path_buf();
+    tokio::task::spawn_blocking(move || classify_missing_move(&check_root, &source))
         .await
-        .map_err(|error| io::Error::other(error.to_string()))?
+        .map_err(|error| root_unavailable(root, error.to_string()))?
+        .map_err(|error| root_unavailable(root, error))
+}
+
+/// Discards `source` on a delete path inside `root`. Refuses a missing,
+/// unreadable or non-directory root, and an empty root when `source` is
+/// missing, because the root may be an unmounted mount point. A source that
+/// disappears after the check counts as discarded unless the root vanished.
+pub(crate) async fn discard_in_root(
+    state: &AppState,
+    root: &str,
+    source: PathBuf,
+    relative: &str,
+) -> Result<(), Problem> {
+    ensure_root_for_source(root, &source).await?;
+    let root_path = PathBuf::from(root);
+    let source_for_check = source.clone();
+    let bin = resolve(state).await.map_err(discard_failed)?;
+    let relative = relative.to_owned();
+    let result = tokio::task::spawn_blocking(move || {
+        discard_with_outcome(bin.as_deref(), &source, &relative)
+    })
+    .await
+    .map_err(|error| discard_failed(error.to_string()))?;
+    match result {
+        Ok(false) => Ok(()),
+        Ok(true) => {
+            if classify_in_blocking(&root_path, source_for_check).await? == MoveVerdict::Gone {
+                Ok(())
+            } else {
+                Err(discard_failed(io::Error::other(
+                    "the source appeared after the discard",
+                )))
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if classify_in_blocking(&root_path, source_for_check).await? == MoveVerdict::Gone {
+                Ok(())
+            } else {
+                Err(discard_failed(error))
+            }
+        }
+        Err(error) => Err(discard_failed(error)),
+    }
 }
 
 /// The problem for a failed discard. Discarding runs before the library
@@ -647,6 +846,140 @@ mod tests {
         assert!(!source.exists());
         let before = dir.path().join("gone.mkv");
         discard_with(None, &before, "Movie/gone.mkv").unwrap();
+    }
+
+    #[test]
+    fn a_missing_source_is_discarded_without_a_timestamp_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let source = dir.path().join("gone.mkv");
+        discard_with(Some(&bin), &source, "The Movie (2020)/gone.mkv").unwrap();
+        assert!(
+            !bin.exists(),
+            "the bin must not be created for a missing source"
+        );
+        std::fs::create_dir(&bin).unwrap();
+        discard_with(Some(&bin), &source, "The Movie (2020)/gone.mkv").unwrap();
+        assert!(
+            std::fs::read_dir(&bin).unwrap().next().is_none(),
+            "no empty timestamp folder may be left in the bin"
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_source_metadata_error_stops_the_discard() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        #[cfg(unix)]
+        let source = {
+            use std::os::unix::ffi::OsStringExt;
+            PathBuf::from(std::ffi::OsString::from_vec(b"bad\0name.mkv".to_vec()))
+        };
+        #[cfg(windows)]
+        let source = {
+            use std::os::windows::ffi::OsStringExt;
+            let wide: Vec<u16> = "bad\0name.mkv".encode_utf16().collect();
+            PathBuf::from(std::ffi::OsString::from_wide(&wide))
+        };
+        let error = discard_with(Some(&bin), &source, "The Movie (2020)/bad.mkv").unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::NotFound);
+        assert!(!bin.exists());
+    }
+
+    #[test]
+    fn the_root_folder_must_be_an_existing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        let missing = check_root_on_disk(&root).unwrap_err();
+        assert!(missing.to_string().contains("root folder"), "{missing}");
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        let not_dir = check_root_on_disk(&file).unwrap_err();
+        assert!(not_dir.to_string().contains("not a directory"), "{not_dir}");
+        std::fs::create_dir(&root).unwrap();
+        check_root_on_disk(&root).unwrap();
+        std::fs::write(root.join("entry.mkv"), b"x").unwrap();
+        check_root_on_disk(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_root_folder_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&root).is_ok() {
+            // Running as root bypasses the permission bits.
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let error = check_root_on_disk(&root).unwrap_err();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(error.to_string().contains("root folder"), "{error}");
+        assert!(error.to_string().contains("cannot be read"), "{error}");
+    }
+
+    #[test]
+    fn a_missing_source_with_an_empty_root_folder_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        std::fs::create_dir(&root).unwrap();
+        let source = root.join("gone.mkv");
+        let error = check_root_for_source_on_disk(&root, &source).unwrap_err();
+        assert!(error.to_string().contains("is empty"), "{error}");
+        std::fs::write(root.join("other.mkv"), b"x").unwrap();
+        check_root_for_source_on_disk(&root, &source).unwrap();
+    }
+
+    #[test]
+    fn a_missing_source_after_the_move_check_counts_as_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("other.mkv"), b"x").unwrap();
+        let source = root.join("gone.mkv");
+        assert_eq!(
+            classify_missing_move(&root, &source).unwrap(),
+            MoveVerdict::Gone
+        );
+    }
+
+    #[test]
+    fn a_missing_or_empty_root_after_the_move_check_stays_a_root_problem() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        let source = root.join("gone.mkv");
+        let missing = classify_missing_move(&root, &source).unwrap_err();
+        assert!(missing.to_string().contains("root folder"), "{missing}");
+        std::fs::create_dir(&root).unwrap();
+        let empty = classify_missing_move(&root, &source).unwrap_err();
+        assert!(empty.to_string().contains("is empty"), "{empty}");
+        std::fs::write(&source, b"x").unwrap();
+        assert_eq!(
+            classify_missing_move(&root, &source).unwrap(),
+            MoveVerdict::SourceStillThere
+        );
+    }
+
+    #[test]
+    fn an_unavailable_root_problem_has_its_own_code_and_title() {
+        let problem = root_unavailable(
+            Path::new("/library"),
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "root folder /library does not exist",
+            ),
+        );
+        assert_eq!(problem.status, 500);
+        assert_eq!(problem.code, "library_root_unavailable");
+        assert_eq!(problem.title, "Library root folder is not available");
+        let detail = problem.detail.as_deref().unwrap_or_default();
+        assert!(detail.starts_with("Nothing was deleted"), "{detail}");
+        assert!(detail.contains("root folder /library"), "{detail}");
     }
 
     #[test]

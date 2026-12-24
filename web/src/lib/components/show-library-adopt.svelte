@@ -4,9 +4,12 @@
 	import {
 		duplicateShowTargets,
 		episodeLabels,
+		pickQualityProfile,
 		remainingShowRows,
+		selectId,
 		selectedShowItems,
 		showAdoptable,
+		showQualityProfiles,
 		showReviewRows,
 		showStatusNames,
 		summarizeShows,
@@ -28,6 +31,8 @@
 	import { formatBytes } from '#lib/root-folders.js';
 	import { session } from '#lib/session.svelte.js';
 
+	const canReadProfiles = $derived(session.can('profiles:read'));
+
 	const rootFolders = createQuery(() => ({
 		queryKey: ['root-folders'],
 		queryFn: async () => {
@@ -36,8 +41,21 @@
 			return data;
 		}
 	}));
+	const profiles = createQuery(() => ({
+		queryKey: ['quality-profiles'],
+		enabled: canReadProfiles,
+		retry: false,
+		queryFn: async () => {
+			const { data, error } = await api.GET('/api/v1/quality-profiles');
+			if (!data) {
+				throw new Error(error?.detail ?? error?.title ?? 'The profiles could not be loaded.');
+			}
+			return data;
+		}
+	}));
 
 	let rootFolderId = $state<number | null>(null);
+	let profileChoice = $state<number | null>(null);
 	let monitored = $state(true);
 	let monitorOption = $state('all');
 	let monitorNewItems = $state('all');
@@ -53,6 +71,23 @@
 	$effect(() => {
 		if (rootFolderId === null && rootFolders.data?.length) rootFolderId = rootFolders.data[0].id;
 	});
+
+	const showProfiles = $derived(showQualityProfiles(profiles.data ?? []));
+	const selectedProfile = $derived(pickQualityProfile(profileChoice, showProfiles));
+	const profileId = $derived(selectedProfile?.id ?? null);
+	const profileLocked = $derived(
+		profiles.isPending || profiles.isError || showProfiles.length === 0
+	);
+	const profileLabel = $derived(
+		selectedProfile?.name ??
+			(profiles.isPending
+				? 'Loading…'
+				: profiles.isError
+					? 'Profiles unavailable'
+					: showProfiles.length === 0
+						? 'No show profile'
+						: 'Choose a profile')
+	);
 
 	const selected = $derived(selectedShowItems(rows));
 	const repeated = $derived(duplicateShowTargets(rows));
@@ -82,9 +117,13 @@
 	const adopt = createMutation(() => ({
 		mutationFn: async () => {
 			if (scannedRoot === null) throw new Error('Choose a root folder.');
+			if (canReadProfiles && profileId === null) throw new Error('Choose a quality profile.');
 			const { data, error } = await api.POST('/api/v1/library/shows/adopt', {
 				body: {
 					rootFolderId: scannedRoot,
+					...(canReadProfiles && profileId !== null
+						? { qualityProfileIds: [profileId] }
+						: {}),
 					monitored,
 					monitorOption,
 					monitorNewItems,
@@ -132,7 +171,7 @@
 		<Select.Root
 			type="single"
 			value={rootFolderId === null ? '' : String(rootFolderId)}
-			onValueChange={(value) => (rootFolderId = Number(value))}
+			onValueChange={(value) => (rootFolderId = selectId(value))}
 		>
 			<Select.Trigger id="adopt-show-root" class="w-72 max-w-full font-mono text-xs">
 				{rootPath ?? (rootFolders.isPending ? 'Loading…' : 'Choose a root folder')}
@@ -193,6 +232,56 @@
 		</p>
 	{:else}
 		<div class="mt-6 flex flex-wrap items-end gap-4">
+			{#if canReadProfiles}
+				<div class="grid gap-2">
+					<Label for="adopt-show-profile">Quality profile</Label>
+					<Select.Root
+						type="single"
+						value={profileId === null ? '' : String(profileId)}
+						disabled={profileLocked}
+						onValueChange={(value) => (profileChoice = selectId(value))}
+					>
+						<Select.Trigger id="adopt-show-profile" class="w-56" disabled={profileLocked}>
+							{profileLabel}
+						</Select.Trigger>
+						<Select.Content>
+							<Select.Group>
+								{#each showProfiles as profile (profile.id)}
+									<Select.Item value={String(profile.id)} label={profile.name} />
+								{/each}
+							</Select.Group>
+						</Select.Content>
+					</Select.Root>
+					{#if profiles.isPending}
+						<p class="max-w-56 text-xs text-muted-foreground">Loading show quality profiles…</p>
+					{:else if profiles.isError}
+						<div class="grid max-w-56 gap-2">
+							<p role="alert" class="text-xs text-destructive">{profiles.error.message}</p>
+							<Button
+								variant="outline"
+								size="sm"
+								disabled={profiles.isFetching}
+								onclick={() => void profiles.refetch()}
+							>
+								Retry
+							</Button>
+						</div>
+					{:else if showProfiles.length === 0}
+						<p class="max-w-56 text-xs text-muted-foreground">
+							No show quality profile exists. Add one under Settings, Profiles before adopting
+							shows.
+						</p>
+					{/if}
+				</div>
+			{:else}
+				<div class="grid gap-2">
+					<Label>Quality profile</Label>
+					<p class="max-w-56 text-xs text-muted-foreground">
+						Choosing a profile needs <code>profiles:read</code>. The default show profile will be
+						used.
+					</p>
+				</div>
+			{/if}
 			<Label class="gap-2 pb-2 font-normal">
 				<Switch bind:checked={monitored} />
 				Monitored
@@ -228,7 +317,9 @@
 					{selected.length} of {rows.length} selected
 				</span>
 				<Button
-					disabled={selected.length === 0 || adopt.isPending}
+					disabled={selected.length === 0 ||
+						(canReadProfiles && profileId === null) ||
+						adopt.isPending}
 					onclick={() => adopt.mutate()}
 				>
 					{adopt.isPending ? 'Adopting…' : `Adopt ${selected.length}`}
