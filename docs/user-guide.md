@@ -333,10 +333,13 @@ tags, series with episodes and episode files, indexers, and download clients.
    the proposed match and the episodes each file covers. Only confident
    matches start selected. Fix a match with Find match or Change match.
    Clear a checkbox to skip a folder.
-4. Choose one show quality profile and a monitored state for all adopted
-   shows, then confirm. The chosen profile becomes the primary profile of each
-   adopted show. Adoption never moves, renames, or deletes a file. Files
-   that match no episode are listed and are not stored.
+4. Choose a show Quality profile, set Monitored, Episodes and New items for
+   all adopted shows, then press Adopt (the button shows how many shows are
+   selected). Choosing a profile needs `profiles:read`; without it the page
+   hides the picker and the adopted shows get the default show profile. The
+   chosen profile becomes the primary profile of each adopted show. Adoption
+   never moves, renames, or deletes a file. Files that match no episode are
+   listed and are not stored.
 
 ### Import from a running Sonarr
 
