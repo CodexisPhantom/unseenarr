@@ -354,13 +354,28 @@ instead of reusing cached packages.
 The workflow scans each platform image by its own digest with Trivy
 (scanning the index alone would cover only the scanner's platform) and
 fails the release on a fixable HIGH or CRITICAL advisory. Only after both
-scans pass does it add the release tags to GHCR and Docker Hub with
-`docker buildx imagetools create`, copying the same index, attestations and
-digest to both registries. It checks that both registries hold that digest
-and that the index lists both platforms, then signs the index digest and
-both platform digests with cosign in both registries. Signing is keyless,
-so no signing key sits in repository secrets. A failed scan leaves no new
-tag in either registry.
+scans pass does it add the release tags to GHCR and Docker Hub with one
+`docker buildx imagetools create` call per registry, copying the same
+index, attestations and digest to both registries. Each call is retried up
+to three times. It checks that both registries hold that digest and that
+the index lists both platforms, then signs the index digest and both
+platform digests with cosign in both registries. Signing is keyless, so no
+signing key sits in repository secrets.
+
+A failed scan adds no tag in either registry. The untagged image index and
+its platform images stay in GHCR and can be pulled by digest
+(`ghcr.io/codexisphantom/unseenarr@sha256:...`). To remove them, delete the
+untagged package versions for that digest in the package settings on
+GitHub or through the package versions API.
+
+If the tag step fails, tags already created stay live. The step prints the
+tags created in earlier calls and the tags requested in the failed
+registry; some of the requested tags may also be present. Delete those
+tags by hand before rerunning the release: remove the package version that
+carries them in the GitHub package settings for GHCR, and delete each tag
+from the Tags tab of the Docker Hub repository or with
+`DELETE /v2/repositories/<namespace>/<repository>/tags/<tag>/` in the
+Docker Hub API. The workflow never deletes published tags.
 
 The `Dockerfile` has three stages: frontend build (Bun), binary build and
 runtime (both Ubuntu 26.04, which ships these libraries). The image is about
@@ -597,7 +612,7 @@ groups:
 - Release signing: cosign keyless signatures on the image index digest
   and both platform image digests in both registries, with SBOM and
   provenance attestations from the build. The scan of both platform
-  images runs before signing and can stop a release.
+  images runs before tagging and signing and can stop a release.
 - Registries: Docker Hub and GitHub Container Registry.
 - Non-Docker installs: not for now.
 - Log access through `system:logs`: yes, in V1.

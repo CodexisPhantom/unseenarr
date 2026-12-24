@@ -84,13 +84,22 @@ provenance attestations, pushes it by digest with no tags, scans each
 platform image with Trivy, and fails the release on a fixable HIGH or
 CRITICAL advisory. Only after both scans pass does it add `x.y.z`, `x.y`
 and `latest` to `ghcr.io/codexisphantom/unseenarr` and
-`codexisphantom/unseenarr` with `docker buildx imagetools create`. A
-pre-release tag (`v0.2.0-rc.1`) gets only its own version tag. The workflow
-checks that both registries hold the same index digest and that it lists
-both platforms, then signs the index digest and both platform digests with
+`codexisphantom/unseenarr` with one `docker buildx imagetools create` call
+per registry, retrying each call up to three times. A pre-release tag
+(`v0.2.0-rc.1`) gets only its own version tag. The workflow checks that
+both registries hold the same index digest and that it lists both
+platforms, then signs the index digest and both platform digests with
 cosign in both registries. Signing needs no repository secret, since cosign
-uses the workflow OIDC token. A failed scan leaves no new tag in either
-registry. See [docs/13-deployment.md](docs/13-deployment.md).
+uses the workflow OIDC token.
+
+A failed scan adds no tag in either registry, but the untagged image index
+and platform images stay in GHCR and can be pulled by digest. Delete the
+untagged package versions for that digest in the GitHub package settings if
+they should not stay. If the tag step still fails after its retries, it
+prints the tags created in earlier calls and the tags requested in the
+failed registry. Delete any tag that run created in GHCR or Docker Hub by
+hand before retrying, because the workflow never deletes published tags.
+See [docs/13-deployment.md](docs/13-deployment.md).
 
 Repository secrets (Settings > Secrets and variables > Actions):
 
