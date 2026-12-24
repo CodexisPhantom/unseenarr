@@ -270,6 +270,103 @@ fn movie_prefix_stripping_never_leaves_an_empty_title() {
 }
 
 #[test]
+fn movie_prefix_stripping_keeps_a_title_when_only_a_year_or_tags_remain() {
+    for (name, title, year, group) in [
+        (
+            "My.TV - 2019.1080p.BluRay.x264-GRP",
+            "My TV",
+            Some(2019),
+            Some("GRP"),
+        ),
+        (
+            "Startup.com - 2001.1080p.BluRay.x264-GRP",
+            "Startup com",
+            Some(2001),
+            Some("GRP"),
+        ),
+        (
+            "Startup.com - 1080p.BluRay.x264-GRP",
+            "Startup com",
+            None,
+            Some("GRP"),
+        ),
+        (
+            "[example.com].1080p.BluRay.x264-GRP",
+            "[example com]",
+            None,
+            Some("GRP"),
+        ),
+    ] {
+        let parsed = parse(name);
+        assert_eq!(parsed.title, title, "{name}");
+        assert_eq!(parsed.year, year, "{name}");
+        assert_eq!(quality(&parsed), "Bluray-1080p", "{name}");
+        assert_eq!(parsed.release_group.as_deref(), group, "{name}");
+    }
+    let numeric = parse("www.example.com - 1917.2019.1080p.BluRay.x264-GRP");
+    assert_eq!(numeric.title, "1917");
+    assert_eq!(numeric.year, Some(2019));
+    assert_eq!(quality(&numeric), "Bluray-1080p");
+    assert_eq!(numeric.release_group.as_deref(), Some("GRP"));
+}
+
+#[test]
+fn www_website_prefixes_accept_any_short_tld_without_eating_title_words() {
+    for (name, title) in [
+        (
+            "www.yts.mx.Some.Movie.2019.1080p.BluRay.x264-GRP",
+            "Some Movie",
+        ),
+        (
+            "www.yts.lt.Some.Movie.2019.1080p.BluRay.x264-GRP",
+            "Some Movie",
+        ),
+        (
+            "www.yts.am - Some.Movie.2019.1080p.BluRay.x264-GRP",
+            "Some Movie",
+        ),
+        (
+            "[www.yts.ru] Some.Movie.2019.1080p.BluRay.x264-GRP",
+            "Some Movie",
+        ),
+        (
+            "(www.yts.mx) Some.Movie.2019.1080p.BluRay.x264-GRP",
+            "Some Movie",
+        ),
+    ] {
+        let parsed = parse(name);
+        assert_eq!(parsed.title, title, "{name}");
+        assert_eq!(parsed.year, Some(2019), "{name}");
+        assert_eq!(quality(&parsed), "Bluray-1080p", "{name}");
+        assert_eq!(parsed.release_group.as_deref(), Some("GRP"), "{name}");
+    }
+}
+
+#[test]
+fn bracketed_domains_without_www_are_not_website_prefixes() {
+    for (name, title) in [
+        (
+            "[How.To].Get.Away.2019.1080p.BluRay.x264-GRP",
+            "[How To] Get Away",
+        ),
+        (
+            "[My.Awesome.TV].Show.2019.1080p.BluRay.x264-GRP",
+            "[My Awesome TV] Show",
+        ),
+        (
+            "(Movie.Name.PL).Director.2019.1080p.BluRay.x264-GRP",
+            "(Movie Name PL) Director",
+        ),
+    ] {
+        let parsed = parse(name);
+        assert_eq!(parsed.title, title, "{name}");
+        assert_eq!(parsed.year, Some(2019), "{name}");
+        assert_eq!(quality(&parsed), "Bluray-1080p", "{name}");
+        assert_eq!(parsed.release_group.as_deref(), Some("GRP"), "{name}");
+    }
+}
+
+#[test]
 fn movie_parser_rejects_an_unmatched_website_bracket() {
     let parsed = parse("[www.example.com Some.Movie.2019.1080p.BluRay.x264-GROUP");
     assert!(parsed.title.starts_with("[www"), "{parsed:?}");

@@ -320,27 +320,34 @@ pub(crate) fn website_tlds() -> String {
     format!("{WEBSITE_TLDS_UNAMBIGUOUS}|{WEBSITE_TLDS_STRICT}")
 }
 
-pub(crate) fn website_domain(tlds: &str) -> String {
-    format!(r"(?:{WEBSITE_LABEL}\.)+(?:{tlds})")
-}
-
 pub(crate) fn website_single_label_domain(tlds: &str) -> String {
     format!(r"{WEBSITE_LABEL}\.(?:{tlds})")
 }
 
+/// `www.` host with at least one label and a 2-6 letter TLD. The lazy label
+/// stops at the first short TLD, so `www.yts.mx.Some.Movie` keeps the title.
+pub(crate) fn website_www_domain() -> String {
+    format!(r"www\.(?:{WEBSITE_LABEL}\.)+?[a-z]{{2,6}}")
+}
+
 static WEBSITE: LazyLock<Regex> = LazyLock::new(|| {
-    let domain = website_domain(&website_tlds());
+    let www = website_www_domain();
+    let bracketed = format!(
+        r"(?:{www}|{})",
+        website_single_label_domain(WEBSITE_TLDS_UNAMBIGUOUS)
+    );
     let bare = website_single_label_domain(&website_tlds());
     re(&format!(
         concat!(
             r"(?i)^(?:",
-            r"(?:\[\s*{domain}\s*\]|\(\s*{domain}\s*\))[-._\s]*",
-            r"|www\.{domain}[-._\s]+",
+            r"(?:\[\s*{bracketed}\s*\]|\(\s*{bracketed}\s*\))[-._\s]*",
+            r"|{www}[-._\s]+",
             // A bare domain needs a spaced hyphen so `.PL.` or title words are kept.
             r"|{bare}\s+-+\s+",
             r")",
         ),
-        domain = domain,
+        bracketed = bracketed,
+        www = www,
         bare = bare,
     ))
 });
@@ -531,14 +538,74 @@ static LANGUAGE: LazyLock<Regex> = LazyLock::new(|| {
 pub fn parse(name: &str) -> ParsedRelease {
     // `_` is a word character for `\b`; `.` has the same length, so offsets hold.
     let normalized = name.trim().replace('_', ".");
-    let stripped = WEBSITE.replace(&normalized, "");
-    if stripped.as_ref() != normalized {
-        let candidate = parse_normalized(&stripped);
-        if !candidate.title.is_empty() {
+    if let Some(found) = WEBSITE.find(&normalized) {
+        let candidate = parse_normalized(&normalized[found.end()..]);
+        if candidate_has_title(&candidate) {
             return candidate;
         }
     }
     parse_normalized(&normalized)
+}
+
+fn candidate_has_title(parsed: &ParsedRelease) -> bool {
+    !parsed.title.is_empty()
+        && !(parsed.year.is_none() && is_year_token(&parsed.title))
+        && !title_is_release_metadata(&parsed.title)
+}
+
+pub(crate) fn is_year_token(text: &str) -> bool {
+    let text = text.trim();
+    YEAR.find(text)
+        .is_some_and(|m| m.start() == 0 && m.end() == text.len())
+}
+
+pub(crate) fn title_is_release_metadata(title: &str) -> bool {
+    let title = title.trim();
+    if title.is_empty() {
+        return true;
+    }
+    title.split_whitespace().all(word_is_release_metadata)
+}
+
+fn word_is_release_metadata(word: &str) -> bool {
+    let cleaned = word.trim_matches(['(', ')', '[', ']']);
+    if cleaned.is_empty() {
+        return false;
+    }
+    let tags = [
+        &*RESOLUTION,
+        &*SOURCE,
+        &*CODEC,
+        &*EDITION,
+        &*REVISION,
+        &*REMUX,
+        &*BR_DISK,
+        &*HDR10_PLUS,
+        &*HDR10,
+        &*DOLBY_VISION,
+        &*ATMOS,
+        &*DTS_HD_MA,
+        &*DTS,
+        &*TRUE_HD,
+        &*EAC3,
+        &*AC3,
+        &*AAC,
+        &*HARDCODED_SUBS,
+        &*THREE_D,
+    ];
+    if tags.iter().any(|regex| full_match(regex, cleaned)) {
+        return true;
+    }
+    let Some((tag, rest)) = cleaned.split_once('-') else {
+        return false;
+    };
+    !tag.is_empty() && !rest.is_empty() && tags.iter().any(|regex| full_match(regex, tag))
+}
+
+fn full_match(regex: &Regex, text: &str) -> bool {
+    regex
+        .find(text)
+        .is_some_and(|m| m.start() == 0 && m.end() == text.len())
 }
 
 fn parse_normalized(name: &str) -> ParsedRelease {

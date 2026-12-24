@@ -115,28 +115,31 @@ static MEDIA_EXT: LazyLock<Regex> = LazyLock::new(|| {
     ))
 });
 static WEBSITE_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
-    let domain = release::website_domain(&release::website_tlds());
-    let bare_unambiguous = release::website_single_label_domain(release::WEBSITE_TLDS_UNAMBIGUOUS);
-    let bare_strict = release::website_single_label_domain(release::WEBSITE_TLDS_STRICT);
+    let www = release::website_www_domain();
+    let bracketed = format!(
+        r"(?:{www}|{})",
+        release::website_single_label_domain(release::WEBSITE_TLDS_UNAMBIGUOUS)
+    );
+    let bare = release::website_single_label_domain(&release::website_tlds());
     re(&format!(
         concat!(
             r"(?i)^(?:",
-            r"(?:\[\s*{domain}\s*\]|\(\s*{domain}\s*\))[-._\s]*",
-            r"|(?:\[\s*{domain}|\(\s*{domain})[-._\s]+",
-            r"|{domain}\s*[\])][-._\s]*",
-            r"|www\.{domain}[-._\s]+",
-            r"|{bare_unambiguous}[-._\s]+",
-            // `pl` and word-like TLDs need spaced hyphens after a bare domain.
-            r"|{bare_strict}\s+-+\s+",
+            r"(?:\[\s*{bracketed}\s*\]|\(\s*{bracketed}\s*\))[-._\s]*",
+            r"|(?:\[\s*{bracketed}|\(\s*{bracketed})[-._\s]+",
+            r"|{bracketed}\s*[\])][-._\s]*",
+            r"|{www}[-._\s]+",
+            r"|{bare}\s+-+\s+",
             r")",
         ),
-        domain = domain,
-        bare_unambiguous = bare_unambiguous,
-        bare_strict = bare_strict,
+        bracketed = bracketed,
+        www = www,
+        bare = bare,
     ))
 });
 static WEBSITE_POSTFIX: LazyLock<Regex> = LazyLock::new(|| {
-    let domain = release::website_domain(&release::website_tlds());
+    let www = release::website_www_domain();
+    let single = release::website_single_label_domain(&release::website_tlds());
+    let domain = format!(r"(?:{www}|{single})");
     re(&format!(
         r"(?i)(?:[-._\s]*(?:\[\s*{domain}\s*\]|\(\s*{domain}\s*\)))+$"
     ))
@@ -459,7 +462,11 @@ fn strip_website_prefix(work: &str) -> Cow<'_, str> {
     let (leading_subgroup, body, _) = extract_leading_subgroup(candidate);
     let masked = mask_noise(body);
     let numbering = match_numbering(body, &masked, leading_subgroup.is_some());
-    if clean_title_simple(&body[..numbering.title_end]).is_empty() {
+    let title = clean_title_simple(&body[..numbering.title_end]);
+    if title.is_empty()
+        || release::is_year_token(&title)
+        || release::title_is_release_metadata(&title)
+    {
         return Cow::Borrowed(work);
     }
     Cow::Borrowed(after)
@@ -473,9 +480,10 @@ fn strip_website_postfix(work: &str) -> Cow<'_, str> {
         return Cow::Borrowed(work);
     }
     let before = &work[..found.start()];
+    let has_www = found.as_str().to_ascii_lowercase().contains("www.");
     // A trailing bracket in a title without episode or media tags is part of
-    // the title, as in `Show.Title.[How.To]`.
-    if !has_release_marker(before) {
+    // the title, as in `Show.Title.[How.To]`. A `www.` site is always stripped.
+    if !has_www && !has_release_marker(before) {
         return Cow::Borrowed(work);
     }
     Cow::Borrowed(before)
@@ -2021,6 +2029,7 @@ fn match_miniseries_and_see(body: &str, masked: &str) -> Option<NumberingMatch> 
 
 fn has_media_tag(s: &str) -> bool {
     TV_RESOLUTION.is_match(s)
+        || TV_ALT_RESOLUTION.is_match(s)
         || TV_SOURCE.is_match(s)
         || TV_RAW_HD.is_match(s)
         || release::codec(s).is_some()
