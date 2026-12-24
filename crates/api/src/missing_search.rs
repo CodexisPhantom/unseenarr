@@ -379,10 +379,6 @@ pub async fn run(state: &AppState) -> Result<SearchSummary, String> {
                         crate::events::SYSTEM_ACTOR,
                     )
                     .await;
-                    let searched_at = db::now();
-                    db::shows::mark_episodes_searched(&state.db, &season_ids, &searched_at)
-                        .await
-                        .map_err(|error| error.to_string())?;
                     let mut season_grabbed = false;
                     match result {
                         Ok(found) => {
@@ -402,6 +398,10 @@ pub async fn run(state: &AppState) -> Result<SearchSummary, String> {
                         }
                     }
                     if season_grabbed {
+                        let searched_at = db::now();
+                        db::shows::mark_episodes_searched(&state.db, &season_ids, &searched_at)
+                            .await
+                            .map_err(|error| error.to_string())?;
                         handled_episodes.extend(season_ids);
                         continue;
                     }

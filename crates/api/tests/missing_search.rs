@@ -676,6 +676,11 @@ async fn mount_empty_indexer(server: &MockServer) {
 }
 
 async fn seed_wanted_show(app: &App) -> (i32, i32) {
+    let (show_id, episode_ids) = seed_wanted_show_episodes(app, &[1]).await;
+    (show_id, episode_ids[0])
+}
+
+async fn seed_wanted_show_episodes(app: &App, numbers: &[i32]) -> (i32, Vec<i32>) {
     let folder = root_folders::ActiveModel {
         path: Set("/tv".into()),
         media_kind: Set("show".into()),
@@ -685,6 +690,20 @@ async fn seed_wanted_show(app: &App) -> (i32, i32) {
     .insert(&app.state.db)
     .await
     .unwrap();
+    let episodes = numbers
+        .iter()
+        .map(|&number| db::shows::EpisodeMetadata {
+            tmdb_id: 0,
+            tvdb_id: Some(7880400 + number),
+            episode_number: number,
+            absolute_number: Some(number),
+            title: format!("Episode {number}"),
+            overview: None,
+            air_date: Some(format!("2020-01-{number:02}")),
+            air_date_utc: Some(format!("2020-01-{number:02}T00:00:00Z")),
+            runtime: Some(60),
+        })
+        .collect();
     let show = db::shows::create(
         &app.state.db,
         db::shows::NewShow {
@@ -703,17 +722,7 @@ async fn seed_wanted_show(app: &App) -> (i32, i32) {
                 poster_path: None,
                 seasons: vec![db::shows::SeasonMetadata {
                     season_number: 1,
-                    episodes: vec![db::shows::EpisodeMetadata {
-                        tmdb_id: 0,
-                        tvdb_id: Some(7880401),
-                        episode_number: 1,
-                        absolute_number: Some(1),
-                        title: "Episode 1".into(),
-                        overview: None,
-                        air_date: Some("2020-01-01".into()),
-                        air_date_utc: Some("2020-01-01T00:00:00Z".into()),
-                        runtime: Some(60),
-                    }],
+                    episodes,
                 }],
             },
             metadata_provider: "tvdb".into(),
@@ -730,12 +739,13 @@ async fn seed_wanted_show(app: &App) -> (i32, i32) {
     )
     .await
     .unwrap();
-    let episode = db::shows::episodes_of(&app.state.db, show.id)
+    let episode_ids = db::shows::episodes_of(&app.state.db, show.id)
         .await
         .unwrap()
-        .pop()
-        .unwrap();
-    (show.id, episode.id)
+        .into_iter()
+        .map(|episode| episode.id)
+        .collect();
+    (show.id, episode_ids)
 }
 
 async fn search_times(state: &AppState) -> BTreeMap<String, String> {
@@ -835,5 +845,57 @@ async fn wanted_items_share_the_oldest_search_order_across_runs_and_a_restart() 
     assert_eq!(
         changed, first_keys,
         "the oldest items stay first after a restart"
+    );
+}
+
+#[tokio::test]
+async fn every_wanted_episode_gets_its_own_turn_when_a_season_search_finds_nothing() {
+    let _serial = SERIAL.lock().await;
+    let indexer = MockServer::start().await;
+    mount_empty_indexer(&indexer).await;
+    let app = App::new().await;
+    let (_, episode_ids) = seed_wanted_show_episodes(&app, &[1, 2, 3]).await;
+    assert_eq!(episode_ids.len(), 3);
+    app.add_indexer(&indexer).await;
+    db::settings::set_i64(&app.state.db, api::missing_search::INDEXER_DELAY_KEY, 0)
+        .await
+        .unwrap();
+    db::settings::set_i64(
+        &app.state.db,
+        api::missing_search::MISSING_SEARCH_LIMIT_KEY,
+        1,
+    )
+    .await
+    .unwrap();
+
+    let mut after_first = 0;
+    for run in 0..3 {
+        let summary = api::missing_search::run(&app.state).await.unwrap();
+        assert_eq!(summary.searched, 1, "run {run}");
+        if run == 0 {
+            after_first = search_times(&app.state).await.len();
+        }
+    }
+
+    let individual: Vec<u32> = indexer
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|request| {
+            request
+                .url
+                .query_pairs()
+                .find_map(|(key, value)| (key == "ep").then(|| value.parse().ok()).flatten())
+        })
+        .collect();
+    assert_eq!(
+        individual,
+        [1, 2, 3],
+        "each wanted episode of the season must get its own turn"
+    );
+    assert_eq!(
+        after_first, 1,
+        "a failed season search stamps only the episode whose turn it is"
     );
 }

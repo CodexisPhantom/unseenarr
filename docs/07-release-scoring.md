@@ -230,10 +230,13 @@ flight) keeps its previous time. Because the times are stored in the
 database, the order survives a restart.
 
 When every episode of a season is wanted, the first wanted episode of that
-season in a run searches the season pack first and records the time on every
-wanted episode of the season. If no pack is grabbed, that episode is then
-searched on its own in the same item turn, and the other wanted episodes of
-the season keep their own turns.
+season in a run searches the season pack first. If a pack is grabbed, that
+search records the time on every wanted episode of the season, because the
+grab covers all of them. If no pack is grabbed, the season search records no
+episode time. The episode whose turn it is is then searched on its own in the
+same item turn and records its own time, and the other wanted episodes of
+the season keep their own turns. One item turn can make up to two indexer
+searches: the season search and the episode search.
 
 ## Implementation notes
 
