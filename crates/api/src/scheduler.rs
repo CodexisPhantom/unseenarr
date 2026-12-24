@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use better_auth::seaorm::sea_orm::DbErr;
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::{Mutex, OwnedMutexGuard, watch};
 use tokio::task::JoinSet;
 
 use crate::AppState;
@@ -126,6 +126,8 @@ pub struct Task {
     handler: TaskHandler,
     lock: Arc<Mutex<()>>,
     next_interval: Arc<AtomicU64>,
+    /// A run is skipped while `automation.paused` is on.
+    pausable: bool,
 }
 
 impl Task {
@@ -137,7 +139,15 @@ impl Task {
             handler,
             lock: Arc::new(Mutex::new(())),
             next_interval: Arc::new(AtomicU64::new(0)),
+            pausable: false,
         }
+    }
+
+    /// Skips this task's runs while `automation.paused` is on.
+    #[must_use]
+    pub fn pausable(mut self) -> Self {
+        self.pausable = true;
+        self
     }
 }
 
@@ -163,6 +173,10 @@ pub struct Scheduler {
     /// the first caller's drain instead of finding an empty set (the
     /// first caller took it) and returning while work is still running.
     drain_lock: Mutex<()>,
+    /// Bumped when a setting that controls a task interval changes, so a
+    /// sleeping loop resolves its interval again instead of waiting out the
+    /// old one.
+    reschedule: watch::Sender<u64>,
 }
 
 impl Scheduler {
@@ -435,7 +449,8 @@ impl Scheduler {
                         max_seconds: None,
                     },
                     rss,
-                ),
+                )
+                .pausable(),
                 Task::new(
                     "subtitles.search",
                     Interval::Setting {
@@ -500,7 +515,8 @@ impl Scheduler {
                         max_seconds: None,
                     },
                     missing,
-                ),
+                )
+                .pausable(),
                 Task::new(
                     crate::library::DISK_SCAN_TASK,
                     Interval::Setting {
@@ -564,6 +580,7 @@ impl Scheduler {
             shutdown,
             handles: std::sync::Mutex::new(JoinSet::new()),
             drain_lock: Mutex::new(()),
+            reschedule: watch::channel(0).0,
         }))
     }
 
@@ -586,6 +603,12 @@ impl Scheduler {
     #[must_use]
     pub fn shutdown_token(&self) -> ShutdownToken {
         self.shutdown.clone()
+    }
+
+    /// Wakes setting-driven task loops so a changed interval applies now.
+    pub fn reschedule(&self) {
+        self.reschedule
+            .send_modify(|version| *version = version.wrapping_add(1));
     }
 
     /// Begins shutdown and waits for the loops and any run-now execution to
@@ -754,6 +777,9 @@ impl Scheduler {
 }
 
 async fn task_loop(scheduler: Arc<Scheduler>, task: Task) {
+    let mut reschedule = scheduler.reschedule.subscribe();
+    reschedule.mark_unchanged();
+    let setting_driven = matches!(task.interval, Interval::Setting { .. });
     loop {
         if scheduler.shutdown.is_cancelled() {
             break;
@@ -771,9 +797,12 @@ async fn task_loop(scheduler: Arc<Scheduler>, task: Task) {
             break;
         }
         let adaptive = task.next_interval.swap(0, Ordering::SeqCst);
-        let interval = if adaptive > 0 {
+        let mut interval = if adaptive > 0 {
             adaptive
         } else {
+            // A change that woke this loop was already applied by resolving
+            // here, so mark the watch seen before the read.
+            reschedule.mark_unchanged();
             // Resolving a setting reads the database; race it against
             // shutdown so a slow read delays the wake by one query at
             // most, not by the loop noticing afterwards.
@@ -790,11 +819,32 @@ async fn task_loop(scheduler: Arc<Scheduler>, task: Task) {
         {
             tracing::warn!(%error, task = %task.name, "store task interval failed");
         }
-        // Shutdown wakes the sleep instead of waiting out the interval.
-        tokio::select! {
-            biased;
-            _ = scheduler.shutdown.cancelled() => break,
-            _ = tokio::time::sleep(Duration::from_secs(interval.max(1))) => {}
+        // Shutdown wakes the sleep instead of waiting out the interval. A
+        // changed setting also wakes it to resolve the interval again. The
+        // wait still counts from here, so saving one setting does not
+        // postpone the other tasks.
+        let waiting_since = tokio::time::Instant::now();
+        loop {
+            let remaining =
+                Duration::from_secs(interval.max(1)).saturating_sub(waiting_since.elapsed());
+            tokio::select! {
+                biased;
+                _ = scheduler.shutdown.cancelled() => return,
+                _ = tokio::time::sleep(remaining) => break,
+                _ = reschedule.changed(), if setting_driven => {
+                    reschedule.mark_unchanged();
+                    interval = tokio::select! {
+                        biased;
+                        _ = scheduler.shutdown.cancelled() => return,
+                        resolved = task.interval.resolve(&scheduler.state) => resolved,
+                    };
+                    if let Err(error) =
+                        db::tasks::set_interval(&scheduler.state.db, &task.name, interval).await
+                    {
+                        tracing::warn!(%error, task = %task.name, "store task interval failed");
+                    }
+                }
+            }
         }
     }
 }
@@ -826,6 +876,20 @@ async fn run_task(
     state.publish_task_status(&task.name, "running");
 
     let started = std::time::Instant::now();
+    if task.pausable && crate::automation::paused(&state).await {
+        const PAUSED_DETAIL: &str = "Skipped because automation is paused.";
+        tracing::info!(task = %task.name, "scheduled task skipped because automation is paused");
+        state
+            .metrics
+            .record_task(&task.name, "ok", started.elapsed());
+        if let Err(write_error) =
+            db::tasks::mark_finished(&state.db, &task.name, "skipped", Some(PAUSED_DETAIL)).await
+        {
+            tracing::warn!(%write_error, task = %task.name, "store task result failed");
+        }
+        state.publish_task_status(&task.name, "skipped");
+        return;
+    }
     // Build the handler's future inside the spawned task, so a panic in
     // constructing it is caught as a `JoinError` like a panic in the run
     // itself, instead of ending the calling loop.

@@ -1192,15 +1192,6 @@ async fn current(state: &AppState) -> BackupSettings {
     }
 }
 
-fn overridden(key: &str) -> Problem {
-    let mut problem = Problem::conflict("setting_overridden", "The environment sets this setting");
-    problem.detail = Some(format!(
-        "Change {} in the environment instead.",
-        db::settings::Overrides::var_name(key)
-    ));
-    problem
-}
-
 /// The backup settings.
 #[utoipa::path(
     get,
@@ -1244,7 +1235,7 @@ pub async fn update_settings(
     for (((field, key), value), (low, high)) in FIELDS.iter().zip(sent).zip(ranges) {
         let Some(value) = value else { continue };
         if state.settings_overrides.contains(key) {
-            return Err(overridden(key));
+            return Err(Problem::setting_overridden(key));
         }
         if !(low..=high).contains(&value) {
             return Err(Problem::validation(
@@ -1259,6 +1250,7 @@ pub async fn update_settings(
         db::settings::set_i64(&state.db, INTERVAL_KEY, value)
             .await
             .map_err(failed)?;
+        state.reschedule_tasks();
     }
     if let Some(value) = body.retention {
         db::settings::set_i64(&state.db, RETENTION_KEY, value)

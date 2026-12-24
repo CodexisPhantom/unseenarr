@@ -56,6 +56,7 @@ mod retention;
 mod roles;
 mod root_folders;
 mod rss;
+mod settings_automation;
 mod setup;
 mod shows;
 mod sonarr;

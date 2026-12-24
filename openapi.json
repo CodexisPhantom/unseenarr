@@ -6269,8 +6269,8 @@
             }
           }
         },
-        "x-owner-only": true,
-        "x-permission": "authenticated"
+        "x-permission": "authenticated",
+        "x-owner-only": true
       }
     },
     "/api/v1/permissions": {
@@ -8360,6 +8360,98 @@
         "x-permission": "settings:manage"
       }
     },
+    "/api/v1/settings/downloads": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "The download settings.",
+        "operationId": "get_download_settings",
+        "responses": {
+          "200": {
+            "description": "The settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DownloadSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:read"
+      },
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Changes the download settings.",
+        "operationId": "update_download_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DownloadSettingsPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The settings after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DownloadSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The environment sets this setting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A value is out of range",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      }
+    },
     "/api/v1/settings/import": {
       "get": {
         "tags": [
@@ -8430,6 +8522,16 @@
           },
           "409": {
             "description": "The environment sets this setting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
             "content": {
               "application/json": {
                 "schema": {
@@ -9297,6 +9399,98 @@
         "x-permission": "settings:manage"
       }
     },
+    "/api/v1/settings/requests": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "The global request settings.",
+        "operationId": "get_request_settings",
+        "responses": {
+          "200": {
+            "description": "The settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:read"
+      },
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Changes the global request settings.",
+        "operationId": "update_request_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RequestSettingsPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The settings after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The environment sets this setting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A value is out of range",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      }
+    },
     "/api/v1/settings/retention": {
       "get": {
         "tags": [
@@ -9481,6 +9675,98 @@
         "x-permission": "settings:manage"
       }
     },
+    "/api/v1/settings/search": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "The search settings.",
+        "operationId": "get_search_settings",
+        "responses": {
+          "200": {
+            "description": "The settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SearchSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:read"
+      },
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Changes the search settings.",
+        "operationId": "update_search_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SearchSettingsPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The settings after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SearchSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The environment sets this setting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A value is out of range",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
+      }
+    },
     "/api/v1/settings/subtitles": {
       "get": {
         "tags": [
@@ -9571,6 +9857,98 @@
           }
         },
         "x-permission": "subtitles:manage"
+      }
+    },
+    "/api/v1/settings/tasks": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "The automation and task settings.",
+        "operationId": "get_task_settings",
+        "responses": {
+          "200": {
+            "description": "The settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:read"
+      },
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Changes the automation and task settings. A changed interval wakes the\nrunning scheduler, so it applies from the next wait.",
+        "operationId": "update_task_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TaskSettingsPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The settings after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The environment sets this setting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A value is out of range",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "settings:manage"
       }
     },
     "/api/v1/settings/tmdb": {
@@ -13343,6 +13721,54 @@
           }
         }
       },
+      "DownloadSettings": {
+        "type": "object",
+        "description": "The download settings.",
+        "required": [
+          "stalledTimeoutMinutes",
+          "compatRefreshIntervalSeconds",
+          "overridden"
+        ],
+        "properties": {
+          "compatRefreshIntervalSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Minimum seconds between compat-triggered download client polls and how\nlong compat queue reads reuse live status. Zero turns both bounds off."
+          },
+          "overridden": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Fields set by an environment variable (`UNSEENARR_SETTING_...`). They\nare read-only: a change is refused with 409 `setting_overridden`."
+          },
+          "stalledTimeoutMinutes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Minutes without progress before a download fails. Zero turns the check off."
+          }
+        }
+      },
+      "DownloadSettingsPatch": {
+        "type": "object",
+        "description": "A field that is absent keeps the stored value.",
+        "properties": {
+          "compatRefreshIntervalSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "stalledTimeoutMinutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          }
+        }
+      },
       "DownloadSubtitle": {
         "type": "object",
         "description": "What a manual download asks for: one candidate of a search, named by the\nlanguage and kind the search showed for it.",
@@ -13856,6 +14282,7 @@
           "useHardlinks",
           "skipFreeSpaceCheck",
           "extraFileExtensions",
+          "requestTimeoutSeconds",
           "overridden"
         ],
         "properties": {
@@ -13877,6 +14304,11 @@
             },
             "description": "Fields set by an environment variable (`UNSEENARR_SETTING_...`). They are\nread-only: a change is refused with 409 `setting_overridden`."
           },
+          "requestTimeoutSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Total timeout for each request to an import source, in seconds (1 to\n86400)."
+          },
           "skipFreeSpaceCheck": {
             "type": "boolean",
             "description": "On: an import no longer refuses when the disk looks full."
@@ -13897,6 +14329,14 @@
               "null"
             ],
             "description": "Comma separated extensions of the files imported next to a video\n(`srt,ass`). Empty: no sidecar file is imported."
+          },
+          "requestTimeoutSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Total timeout for each request to an import source, in seconds (1 to\n86400). Absent keeps the stored value."
           },
           "skipFreeSpaceCheck": {
             "type": [
@@ -17740,6 +18180,54 @@
           }
         }
       },
+      "RequestSettings": {
+        "type": "object",
+        "description": "The global request settings.",
+        "required": [
+          "maxOpenPerUser",
+          "expiryDays",
+          "overridden"
+        ],
+        "properties": {
+          "expiryDays": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Days a pending request stays open. Zero means it never expires."
+          },
+          "maxOpenPerUser": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Open requests one user may hold in one library. Zero is unlimited."
+          },
+          "overridden": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Fields set by an environment variable (`UNSEENARR_SETTING_...`). They\nare read-only: a change is refused with 409 `setting_overridden`."
+          }
+        }
+      },
+      "RequestSettingsPatch": {
+        "type": "object",
+        "description": "A field that is absent keeps the stored value.",
+        "properties": {
+          "expiryDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "maxOpenPerUser": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          }
+        }
+      },
       "RescanSummary": {
         "type": "object",
         "description": "What one disk rescan did.",
@@ -18256,6 +18744,67 @@
             "type": "integer",
             "format": "int64",
             "description": "Configured Usenet retention limit in days. Zero sets no limit."
+          }
+        }
+      },
+      "SearchSettings": {
+        "type": "object",
+        "description": "The search settings.",
+        "required": [
+          "minimumSeeders",
+          "missingRunLimit",
+          "missingSearchDelayMs",
+          "overridden"
+        ],
+        "properties": {
+          "minimumSeeders": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Minimum reported seeders of a torrent. Zero turns the check off."
+          },
+          "missingRunLimit": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Wanted items searched in one missing-search run."
+          },
+          "missingSearchDelayMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Pause between two searches of a missing-search run, in milliseconds."
+          },
+          "overridden": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Fields set by an environment variable (`UNSEENARR_SETTING_...`). They\nare read-only: a change is refused with 409 `setting_overridden`."
+          }
+        }
+      },
+      "SearchSettingsPatch": {
+        "type": "object",
+        "description": "A field that is absent keeps the stored value.",
+        "properties": {
+          "minimumSeeders": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "missingRunLimit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "missingSearchDelayMs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
           }
         }
       },
@@ -19451,6 +20000,130 @@
             "format": "int64",
             "description": "Tasks whose last run is still going.",
             "minimum": 0
+          }
+        }
+      },
+      "TaskSettings": {
+        "type": "object",
+        "description": "The automation and task settings.",
+        "required": [
+          "paused",
+          "rssSyncIntervalMinutes",
+          "missingSearchIntervalHours",
+          "metadataRefreshIntervalHours",
+          "subtitleSearchIntervalHours",
+          "diskScanIntervalHours",
+          "requestsExpireIntervalHours",
+          "trashSyncIntervalHours",
+          "overridden"
+        ],
+        "properties": {
+          "diskScanIntervalHours": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Hours between disk scan runs."
+          },
+          "metadataRefreshIntervalHours": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Hours between metadata refresh runs."
+          },
+          "missingSearchIntervalHours": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Hours between missing-search runs."
+          },
+          "overridden": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Fields set by an environment variable (`UNSEENARR_SETTING_...`). They\nare read-only: a change is refused with 409 `setting_overridden`."
+          },
+          "paused": {
+            "type": "boolean",
+            "description": "When true, automatic searches and RSS are skipped. Manual search still runs."
+          },
+          "requestsExpireIntervalHours": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Hours between request expiry runs."
+          },
+          "rssSyncIntervalMinutes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Minutes between RSS sync runs."
+          },
+          "subtitleSearchIntervalHours": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Hours between subtitle search runs."
+          },
+          "trashSyncIntervalHours": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Hours between TRaSH guide sync runs."
+          }
+        }
+      },
+      "TaskSettingsPatch": {
+        "type": "object",
+        "description": "A field that is absent keeps the stored value.",
+        "properties": {
+          "diskScanIntervalHours": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "metadataRefreshIntervalHours": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "missingSearchIntervalHours": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "paused": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "requestsExpireIntervalHours": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "rssSyncIntervalMinutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "subtitleSearchIntervalHours": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "trashSyncIntervalHours": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
           }
         }
       },

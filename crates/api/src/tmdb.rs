@@ -223,16 +223,6 @@ async fn current(state: &AppState) -> Result<TmdbSettings, Problem> {
     })
 }
 
-/// 409 for a change to a setting that the environment sets.
-fn overridden(key: &str) -> Problem {
-    let mut problem = Problem::conflict("setting_overridden", "The environment sets this setting");
-    problem.detail = Some(format!(
-        "{key} is set by {} and cannot be changed here. Remove the variable to edit it.",
-        db::settings::Overrides::var_name(key)
-    ));
-    problem
-}
-
 /// The TMDB settings, without the key.
 #[utoipa::path(
     get,
@@ -282,10 +272,10 @@ pub async fn update_settings(
     }
 
     if api_key.is_some() && state.settings_overrides.contains(KEY) {
-        return Err(overridden(KEY));
+        return Err(Problem::setting_overridden(KEY));
     }
     if body.language.is_some() && state.settings_overrides.contains(LANGUAGE) {
-        return Err(overridden(LANGUAGE));
+        return Err(Problem::setting_overridden(LANGUAGE));
     }
 
     let before = current(&state).await?;

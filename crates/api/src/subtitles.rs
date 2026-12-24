@@ -618,16 +618,6 @@ const FIELDS: [(&str, &str); 6] = [
     ("password", PASSWORD_KEY),
 ];
 
-/// 409 for a change to a setting that the environment sets.
-fn overridden(key: &str) -> Problem {
-    let mut problem = Problem::conflict("setting_overridden", "The environment sets this setting");
-    problem.detail = Some(format!(
-        "{key} is set by {} and cannot be changed here. Remove the variable to edit it.",
-        db::settings::Overrides::var_name(key)
-    ));
-    problem
-}
-
 /// Tells an absent field from a `null` one.
 fn nullable_profile_id<'de, D: Deserializer<'de>>(
     deserializer: D,
@@ -711,7 +701,7 @@ pub async fn update_settings(
     ];
     for ((_, key), sent) in FIELDS.iter().zip(sent) {
         if sent && state.settings_overrides.contains(key) {
-            return Err(overridden(key));
+            return Err(Problem::setting_overridden(key));
         }
     }
     // Validate before writing, so a refused change writes nothing at all.

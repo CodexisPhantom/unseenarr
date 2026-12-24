@@ -724,6 +724,10 @@ async fn grab_show_season(
 /// One RSS sync run: every enabled indexer against every wanted movie and
 /// monitored show.
 pub async fn run(state: &AppState) -> Result<(), String> {
+    if crate::automation::paused(state).await {
+        tracing::info!("RSS sync skipped because automation is paused");
+        return Ok(());
+    }
     let movies = db::movies::list(&state.db)
         .await
         .map_err(|error| error.to_string())?;

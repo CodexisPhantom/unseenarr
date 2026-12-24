@@ -576,12 +576,12 @@ groups:
 1. Start Unseenarr with the same `/data` mount as Radarr.
 2. Run "Import from Radarr". Unseenarr reads Radarr's API and adopts the files
    in place. Radarr is not modified.
-3. Keep automation off in Unseenarr (tasks disabled) while both run, so that
-   only one app grabs releases.
+3. Turn on Pause automatic searches and RSS under Settings, Automation in
+   Unseenarr while both run, so that only one app grabs releases.
 4. Give Unseenarr its own qBittorrent category, or reuse Radarr's when Radarr is
    stopped.
-5. Compare libraries. Then stop Radarr, enable tasks in Unseenarr, and point
-   Seerr to Unseenarr with URL base `/radarr` (see "Seerr (Radarr server)"
+5. Compare libraries. Then stop Radarr, turn the pause off in Unseenarr, and
+   point Seerr to Unseenarr with URL base `/radarr` (see "Seerr (Radarr server)"
    above).
 6. Roll back: stop Unseenarr, start Radarr. Files were never moved.
 

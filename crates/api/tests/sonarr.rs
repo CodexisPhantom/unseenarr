@@ -1716,6 +1716,20 @@ async fn mount_tv_indexer_and_client(
         .await;
 }
 
+async fn tvsearch_reached(server: &MockServer) -> bool {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|request| {
+            request
+                .url
+                .query()
+                .is_some_and(|query| query.contains("t=tvsearch"))
+        })
+}
+
 async fn wait_for_download(app: &App) -> downloads::Model {
     for _ in 0..200 {
         let rows = downloads::Entity::find().all(&app.state.db).await.unwrap();
@@ -1860,6 +1874,154 @@ async fn missing_episode_search_command_searches_the_series() {
     assert!(
         !linked.is_empty(),
         "MissingEpisodeSearch did not link an episode"
+    );
+}
+
+#[tokio::test]
+async fn compat_search_on_add_is_skipped_while_automation_is_paused() {
+    let server = MockServer::start().await;
+    mount_tmdb_show(&server).await;
+    let app = App::with_tmdb_url(server.uri()).await;
+    app.configure_tmdb_key().await;
+    let tv_dir = tempfile::tempdir().unwrap();
+    let root_path = tv_dir.path().to_string_lossy().into_owned();
+    db::root_folders::create(&app.state.db, root_path.clone())
+        .await
+        .unwrap();
+    let profile = db::profiles::list_for_kind(&app.state.db, "show")
+        .await
+        .unwrap()
+        .first()
+        .expect("seeded profile")
+        .id;
+    let torznab = MockServer::start().await;
+    let qbittorrent = MockServer::start().await;
+    mount_tv_indexer_and_client(
+        &app,
+        &torznab,
+        &qbittorrent,
+        "Test.Show.S01.1080p.WEBDL.x264-GRP",
+        0,
+    )
+    .await;
+    db::settings::set_bool(&app.state.db, "automation.paused", true)
+        .await
+        .unwrap();
+    let key = app
+        .create_key(&app.owner, &["library:read", "library:add", "search:run"])
+        .await;
+
+    let created = app
+        .send(json_req(
+            Method::POST,
+            "/sonarr/api/v3/series",
+            &key,
+            json!({
+                "tvdbId": 2001,
+                "title": "Test Show",
+                "qualityProfileId": profile,
+                "seasons": [{ "seasonNumber": 1, "monitored": true }],
+                "monitored": true,
+                "monitorNewItems": "all",
+                "rootFolderPath": root_path,
+                "seriesType": "standard",
+                "addOptions": { "searchForMissingEpisodes": true },
+            }),
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        !tvsearch_reached(&torznab).await,
+        "sonarr compat search on add ran while automation is paused"
+    );
+    let rows = downloads::Entity::find().all(&app.state.db).await.unwrap();
+    assert!(rows.is_empty());
+    assert_eq!(
+        db::settings::get_bool(&app.state.db, "automation.paused")
+            .await
+            .unwrap(),
+        Some(true)
+    );
+}
+
+#[tokio::test]
+async fn compat_missing_episode_search_is_skipped_while_automation_is_paused() {
+    let server = MockServer::start().await;
+    mount_tmdb_show(&server).await;
+    let app = App::with_tmdb_url(server.uri()).await;
+    app.configure_tmdb_key().await;
+    let tv_dir = tempfile::tempdir().unwrap();
+    let root_path = tv_dir.path().to_string_lossy().into_owned();
+    db::root_folders::create(&app.state.db, root_path.clone())
+        .await
+        .unwrap();
+    let profile = db::profiles::list_for_kind(&app.state.db, "show")
+        .await
+        .unwrap()
+        .first()
+        .expect("seeded profile")
+        .id;
+    let torznab = MockServer::start().await;
+    let qbittorrent = MockServer::start().await;
+    mount_tv_indexer_and_client(
+        &app,
+        &torznab,
+        &qbittorrent,
+        "Test.Show.S01.1080p.WEBDL.x264-GRP",
+        0,
+    )
+    .await;
+    let key = app
+        .create_key(&app.owner, &["library:read", "library:add", "search:run"])
+        .await;
+
+    let created = app
+        .send(json_req(
+            Method::POST,
+            "/sonarr/api/v3/series",
+            &key,
+            json!({
+                "tvdbId": 2001,
+                "title": "Test Show",
+                "qualityProfileId": profile,
+                "seasons": [{ "seasonNumber": 1, "monitored": true }],
+                "monitored": true,
+                "monitorNewItems": "all",
+                "rootFolderPath": root_path,
+                "seriesType": "standard",
+                "addOptions": { "searchForMissingEpisodes": false },
+            }),
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let show_id = created.body["id"].as_i64().unwrap();
+    db::settings::set_bool(&app.state.db, "automation.paused", true)
+        .await
+        .unwrap();
+
+    let command = app
+        .send(json_req(
+            Method::POST,
+            "/sonarr/api/v3/command",
+            &key,
+            json!({ "name": "MissingEpisodeSearch", "seriesId": show_id }),
+        ))
+        .await;
+    assert_eq!(command.status, StatusCode::CREATED, "{}", command.body);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        !tvsearch_reached(&torznab).await,
+        "sonarr compat MissingEpisodeSearch ran while automation is paused"
+    );
+    let rows = downloads::Entity::find().all(&app.state.db).await.unwrap();
+    assert!(rows.is_empty());
+    assert_eq!(
+        db::settings::get_bool(&app.state.db, "automation.paused")
+            .await
+            .unwrap(),
+        Some(true)
     );
 }
 

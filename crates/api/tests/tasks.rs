@@ -10,6 +10,7 @@ use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
+use better_auth::seaorm::sea_orm::{ConnectionTrait, Statement};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -406,6 +407,65 @@ async fn the_built_in_tasks_are_registered() {
     assert!(interval_of("trash.sync") >= 3600);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_settings_change_wakes_the_running_scheduler() {
+    let (state, _dir) = temp_state().await;
+    let task = Task::new(
+        "test.rss_interval",
+        Interval::Setting {
+            key: api::rss::RSS_SYNC_KEY,
+            unit_seconds: 60,
+            default_seconds: 30,
+            max_seconds: None,
+        },
+        handler(|| async { Ok(None) }),
+    );
+    let scheduler = Scheduler::with_tasks(state.clone(), vec![task])
+        .await
+        .unwrap();
+    let state = state.with_scheduler(scheduler.clone());
+    let router = router(state.clone());
+    let cookie = owner_cookie(&router).await;
+    scheduler.spawn();
+
+    wait_for_status(&state, "test.rss_interval", "ok").await;
+    let row = db::tasks::find(&state.db, "test.rss_interval")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.interval_seconds, 1800);
+
+    let body = json!({ "rssSyncIntervalMinutes": 5 });
+    let (status, reply) = send(
+        &router,
+        Method::PUT,
+        "/api/v1/settings/tasks",
+        Some(&cookie),
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let row = db::tasks::find(&state.db, "test.rss_interval")
+            .await
+            .unwrap()
+            .unwrap();
+        if row.interval_seconds == 300 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the running scheduler did not apply the new interval: {row:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::timeout(Duration::from_secs(5), scheduler.shutdown())
+        .await
+        .expect("shutdown wakes the sleeping loop promptly");
+}
+
 #[tokio::test]
 async fn the_notification_delivery_interval_setting_applies() {
     let (state, _dir) = temp_state().await;
@@ -737,5 +797,174 @@ async fn repeated_run_now_triggers_keep_working() {
         wait_for_status(&state, "test.repeat_trigger", "ok").await;
         assert_eq!(runs.load(Ordering::SeqCst), expected);
     }
+    scheduler.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reschedule_does_not_postpone_an_unchanged_interval() {
+    let (state, _dir) = temp_state().await;
+    let runs = Arc::new(AtomicUsize::new(0));
+    let task = Task::new(
+        "test.unchanged_interval",
+        Interval::Setting {
+            key: "tasks.test_unchanged_interval",
+            unit_seconds: 1,
+            default_seconds: 2,
+            max_seconds: None,
+        },
+        handler({
+            let runs = runs.clone();
+            move || {
+                let runs = runs.clone();
+                async move {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    Ok(None)
+                }
+            }
+        }),
+    );
+    let scheduler = Scheduler::with_tasks(state.clone(), vec![task])
+        .await
+        .unwrap();
+    scheduler.spawn();
+
+    // Saves arrive more often than the interval, as they do when a person
+    // edits several settings in a row.
+    wait_until("a second run", || {
+        scheduler.reschedule();
+        runs.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    scheduler.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn running_a_paused_task_reports_skipped_and_keeps_the_pause() {
+    let (state, _dir) = temp_state().await;
+    let scheduler = Scheduler::new(state.clone()).await.unwrap();
+    let state = state.with_scheduler(scheduler);
+    let router = router(state.clone());
+    let cookie = owner_cookie(&router).await;
+    db::settings::set_bool(&state.db, "automation.paused", true)
+        .await
+        .unwrap();
+
+    for name in ["movies.missing_search", "rss.sync"] {
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            &format!("/api/v1/tasks/{name}/run"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{name}: {body}");
+        let row = wait_for_status(&state, name, "skipped").await;
+        assert!(
+            row.last_error
+                .as_deref()
+                .is_some_and(|message| message.contains("paused")),
+            "{name}: {:?}",
+            row.last_error
+        );
+    }
+
+    let (status, body) = send(&router, Method::GET, "/api/v1/tasks", Some(&cookie), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for name in ["movies.missing_search", "rss.sync"] {
+        let task = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|task| task["name"] == name)
+            .unwrap();
+        assert_eq!(task["lastStatus"], "skipped", "{task}");
+        assert!(
+            task["lastError"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("paused"),
+            "{task}"
+        );
+    }
+    assert_eq!(
+        db::settings::get_bool(&state.db, "automation.paused")
+            .await
+            .unwrap(),
+        Some(true)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reschedule_during_a_run_resolves_the_interval_once() {
+    let (state, _dir) = temp_state().await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let task = Task::new(
+        "test.reschedule_once",
+        Interval::Setting {
+            key: "tasks.test_reschedule_once",
+            unit_seconds: 1,
+            default_seconds: 3600,
+            max_seconds: None,
+        },
+        handler({
+            let started = started.clone();
+            let release = release.clone();
+            move || {
+                let started = started.clone();
+                let release = release.clone();
+                async move {
+                    started.notify_one();
+                    release.notified().await;
+                    Ok(None)
+                }
+            }
+        }),
+    );
+    let scheduler = Scheduler::with_tasks(state.clone(), vec![task])
+        .await
+        .unwrap();
+    state
+        .db
+        .execute_unprepared(
+            "CREATE TABLE interval_writes (task text); \
+             CREATE TRIGGER count_interval_writes AFTER UPDATE OF interval_seconds \
+             ON scheduled_tasks BEGIN INSERT INTO interval_writes (task) VALUES (NEW.name); END;",
+        )
+        .await
+        .unwrap();
+    let state = state.with_scheduler(scheduler.clone());
+    scheduler.spawn();
+
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("the task started");
+    db::settings::set_i64(&state.db, "tasks.test_reschedule_once", 2)
+        .await
+        .unwrap();
+    scheduler.reschedule();
+    release.notify_one();
+
+    let writes = || async {
+        let row = state
+            .db
+            .query_one_raw(Statement::from_string(
+                state.db.get_database_backend(),
+                "SELECT COUNT(*) AS count FROM interval_writes".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        let count: i64 = row.try_get("", "count").unwrap();
+        count
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while writes().await == 0 {
+        assert!(Instant::now() < deadline, "the interval was not resolved");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(writes().await, 1, "a pending reschedule resolved twice");
     scheduler.shutdown().await;
 }

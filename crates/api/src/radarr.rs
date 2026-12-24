@@ -365,6 +365,12 @@ async fn run_command(
             let state = state.clone();
             let caller = caller.clone();
             tokio::spawn(async move {
+                if crate::automation::paused(&state).await {
+                    tracing::warn!(
+                        "radarr compat MoviesSearch: search skipped because automation is paused"
+                    );
+                    return;
+                }
                 let delay = missing_search::indexer_delay_ms(&state).await;
                 let actor = crate::events::actor_of(&caller);
                 let mut searched = 0usize;

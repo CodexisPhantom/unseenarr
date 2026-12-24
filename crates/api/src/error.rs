@@ -96,6 +96,16 @@ impl Problem {
             "Internal server error",
         )
     }
+
+    /// A change refused because the environment overrides the setting.
+    pub fn setting_overridden(key: &str) -> Self {
+        let mut problem = Self::conflict("setting_overridden", "The environment sets this setting");
+        problem.detail = Some(format!(
+            "Change {} in the environment instead.",
+            db::settings::Overrides::var_name(key)
+        ));
+        problem
+    }
 }
 
 impl IntoResponse for Problem {

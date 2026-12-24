@@ -7,6 +7,7 @@
 	import { Input } from '#lib/components/ui/input/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
 	import { applyError, problemError } from '#lib/problem-errors.js';
+	import { changedNumber } from '#lib/settings-forms.js';
 	import { session } from '#lib/session.svelte.js';
 
 	const manage = $derived(session.can('settings:manage'));
@@ -40,11 +41,6 @@
 		cleanupIntervalHours?: number;
 	};
 
-	/** An emptied number input binds as `null`: it is not a change. */
-	function changed(value: unknown, saved: number): value is number {
-		return typeof value === 'number' && Number.isFinite(value) && value !== saved;
-	}
-
 	/** Only changed fields, never one an environment variable sets. */
 	function changes(
 		draft: { path: string; retentionDays: number; cleanupIntervalHours: number },
@@ -61,14 +57,14 @@
 		}
 		const retentionDays = draft.retentionDays;
 		if (
-			changed(retentionDays, current.retentionDays) &&
+			changedNumber(retentionDays, current.retentionDays) &&
 			!current.overridden.includes('retentionDays')
 		) {
 			body.retentionDays = retentionDays;
 		}
 		const cleanupIntervalHours = draft.cleanupIntervalHours;
 		if (
-			changed(cleanupIntervalHours, current.cleanupIntervalHours) &&
+			changedNumber(cleanupIntervalHours, current.cleanupIntervalHours) &&
 			!current.overridden.includes('cleanupIntervalHours')
 		) {
 			body.cleanupIntervalHours = cleanupIntervalHours;

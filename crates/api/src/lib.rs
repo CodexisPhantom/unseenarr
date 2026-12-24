@@ -7,6 +7,7 @@ mod api_keys;
 pub mod audit;
 pub mod auth;
 mod auth_settings;
+mod automation;
 pub mod backups;
 pub mod base_path;
 mod blocklist;
@@ -16,6 +17,7 @@ mod custom_formats;
 mod dashboard;
 mod download_clients;
 pub mod downloads;
+mod downloads_settings;
 pub mod error;
 pub mod events;
 mod grab;
@@ -50,12 +52,14 @@ mod radarr_recyclarr;
 mod recycle_bin;
 mod releases;
 mod requests;
+mod requests_settings;
 pub mod retention;
 mod roles;
 mod root_folders;
 pub mod rss;
 pub mod scheduler;
 mod scoring_settings;
+mod search_settings;
 pub mod setup;
 mod shows;
 pub mod shutdown;
@@ -67,6 +71,7 @@ pub(crate) mod stream_access;
 pub mod subtitles;
 mod tags;
 mod tasks;
+mod tasks_settings;
 mod tmdb;
 pub mod tools;
 mod trash_guides;
@@ -457,6 +462,14 @@ impl AppState {
         self
     }
 
+    /// Wakes the running scheduler loops so a changed task interval applies
+    /// without waiting out the old sleep.
+    pub(crate) fn reschedule_tasks(&self) {
+        if let Some(scheduler) = &self.scheduler {
+            scheduler.reschedule();
+        }
+    }
+
     /// Shares `token` as the shutdown signal for this state, its scheduler
     /// and its SSE streams. `main` creates one token and gives the same
     /// clone to the signal handler, so one cancellation reaches all three.
@@ -521,6 +534,33 @@ pub(crate) async fn bounded_i64_setting(
     } else {
         default
     }
+}
+
+/// Like [`bounded_i64_setting`], but a database read error is returned
+/// instead of falling back to `default`.
+pub(crate) async fn bounded_i64_setting_checked(
+    state: &AppState,
+    key: &str,
+    min: i64,
+    max: i64,
+    default: i64,
+) -> Result<i64, Problem> {
+    let value = if let Some(raw) = state.settings_overrides.get(key) {
+        raw.expose().trim().parse::<i64>().unwrap_or(default)
+    } else {
+        db::settings::get_i64(&state.db, key)
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, key, "read setting");
+                Problem::internal()
+            })?
+            .unwrap_or(default)
+    };
+    Ok(if (min..=max).contains(&value) {
+        value
+    } else {
+        default
+    })
 }
 
 /// The library's extractors and router find the auth instance through this.
@@ -830,6 +870,38 @@ pub fn routes() -> ApiRouter {
         .require(
             Permission::SettingsManage,
             routes!(import_settings::update_import),
+        )
+        .require(
+            Permission::SettingsRead,
+            routes!(search_settings::get_settings),
+        )
+        .require(
+            Permission::SettingsManage,
+            routes!(search_settings::update_settings),
+        )
+        .require(
+            Permission::SettingsRead,
+            routes!(downloads_settings::get_settings),
+        )
+        .require(
+            Permission::SettingsManage,
+            routes!(downloads_settings::update_settings),
+        )
+        .require(
+            Permission::SettingsRead,
+            routes!(tasks_settings::get_settings),
+        )
+        .require(
+            Permission::SettingsManage,
+            routes!(tasks_settings::update_settings),
+        )
+        .require(
+            Permission::SettingsRead,
+            routes!(requests_settings::get_settings),
+        )
+        .require(
+            Permission::SettingsManage,
+            routes!(requests_settings::update_settings),
         )
         .require(
             Permission::SettingsRead,

@@ -55,15 +55,6 @@ fn failed(error: impl std::fmt::Display) -> Problem {
     Problem::internal()
 }
 
-fn overridden(key: &str) -> Problem {
-    let mut problem = Problem::conflict("setting_overridden", "The environment sets this setting");
-    problem.detail = Some(format!(
-        "Change {} in the environment instead.",
-        db::settings::Overrides::var_name(key)
-    ));
-    problem
-}
-
 async fn preference(state: &AppState) -> ProtocolPreference {
     let stored = if let Some(raw) = state.settings_overrides.get(PROTOCOL_PREFERENCE_KEY) {
         Some(raw.expose().trim().to_owned())
@@ -161,7 +152,7 @@ pub async fn update_settings(
 ) -> Result<Json<ScoringSettings>, Problem> {
     let refused = |key: &str, present: bool| -> Result<(), Problem> {
         if present && state.settings_overrides.contains(key) {
-            Err(overridden(key))
+            Err(Problem::setting_overridden(key))
         } else {
             Ok(())
         }

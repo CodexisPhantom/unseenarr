@@ -462,15 +462,6 @@ fn failed(error: impl std::fmt::Display) -> Problem {
     Problem::internal()
 }
 
-fn overridden(key: &str) -> Problem {
-    let mut problem = Problem::conflict("setting_overridden", "The environment sets this setting");
-    problem.detail = Some(format!(
-        "Change {} in the environment instead.",
-        db::settings::Overrides::var_name(key)
-    ));
-    problem
-}
-
 async fn current(state: &AppState) -> Result<RecycleBinSettings, Problem> {
     Ok(RecycleBinSettings {
         path: text(state, PATH_KEY).await.unwrap_or_default(),
@@ -596,7 +587,7 @@ pub async fn update_recycle_bin(
     ];
     for ((_, key), sent) in FIELDS.iter().zip(sent) {
         if sent && state.settings_overrides.contains(key) {
-            return Err(overridden(key));
+            return Err(Problem::setting_overridden(key));
         }
     }
 
@@ -624,6 +615,7 @@ pub async fn update_recycle_bin(
         set_i64(db, CLEANUP_INTERVAL_KEY, value)
             .await
             .map_err(failed)?;
+        state.reschedule_tasks();
     }
     let after = current(&state).await?;
 

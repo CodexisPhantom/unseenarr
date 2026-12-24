@@ -59,15 +59,6 @@ fn failed(error: impl std::fmt::Display) -> Problem {
     Problem::internal()
 }
 
-fn overridden(key: &str) -> Problem {
-    let mut problem = Problem::conflict("setting_overridden", "The environment sets this setting");
-    problem.detail = Some(format!(
-        "Change {} in the environment instead.",
-        db::settings::Overrides::var_name(key)
-    ));
-    problem
-}
-
 async fn days(state: &AppState, key: &str) -> i64 {
     let value = if let Some(raw) = state.settings_overrides.get(key) {
         raw.expose().trim().parse::<i64>().ok()
@@ -191,7 +182,7 @@ pub async fn update_settings(
     {
         let Some(value) = value else { continue };
         if state.settings_overrides.contains(key) {
-            return Err(overridden(key));
+            return Err(Problem::setting_overridden(key));
         }
         if !(0..=3650).contains(&value) {
             return Err(Problem::validation(field, "must be between 0 and 3650"));

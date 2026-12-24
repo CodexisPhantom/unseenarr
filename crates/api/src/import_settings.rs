@@ -2,7 +2,7 @@
 
 use axum::Json;
 use axum::extract::State;
-use db::settings::{set_bool, set_string};
+use db::settings::{set_bool, set_i64, set_string};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -10,6 +10,10 @@ use crate::AppState;
 use crate::access::{Require, SettingsManage, SettingsRead};
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
 use crate::error::Problem;
+use crate::import_sources::{
+    DEFAULT_IMPORT_TIMEOUT_SECONDS, IMPORT_TIMEOUT_KEY, MAX_IMPORT_TIMEOUT_SECONDS,
+    MIN_IMPORT_TIMEOUT_SECONDS,
+};
 use crate::importer::{
     EXTRA_FILE_EXTENSIONS, SKIP_FREE_SPACE_CHECK, USE_HARDLINKS, extra_file_extensions,
     filesystem_warning, parse_extensions, setting,
@@ -26,6 +30,9 @@ pub struct ImportSettingsPatch {
     /// Comma separated extensions of the files imported next to a video
     /// (`srt,ass`). Empty: no sidecar file is imported.
     extra_file_extensions: Option<String>,
+    /// Total timeout for each request to an import source, in seconds (1 to
+    /// 86400). Absent keeps the stored value.
+    request_timeout_seconds: Option<i64>,
 }
 
 /// The import settings.
@@ -40,6 +47,9 @@ pub struct ImportSettings {
     /// Comma separated extensions of the files imported next to a video
     /// (`srt,ass`). Empty: no sidecar file is imported.
     extra_file_extensions: String,
+    /// Total timeout for each request to an import source, in seconds (1 to
+    /// 86400).
+    request_timeout_seconds: i64,
     /// A download client and a root folder on different filesystems, where
     /// hardlinks are impossible. None when every pair is compatible.
     filesystem_warning: Option<String>,
@@ -48,10 +58,11 @@ pub struct ImportSettings {
     overridden: Vec<&'static str>,
 }
 
-const FIELDS: [(&str, &str); 3] = [
+const FIELDS: [(&str, &str); 4] = [
     ("useHardlinks", USE_HARDLINKS),
     ("skipFreeSpaceCheck", SKIP_FREE_SPACE_CHECK),
     ("extraFileExtensions", EXTRA_FILE_EXTENSIONS),
+    ("requestTimeoutSeconds", IMPORT_TIMEOUT_KEY),
 ];
 
 fn failed(error: impl std::fmt::Display) -> Problem {
@@ -59,20 +70,19 @@ fn failed(error: impl std::fmt::Display) -> Problem {
     Problem::internal()
 }
 
-fn overridden(key: &str) -> Problem {
-    let mut problem = Problem::conflict("setting_overridden", "The environment sets this setting");
-    problem.detail = Some(format!(
-        "Change {} in the environment instead.",
-        db::settings::Overrides::var_name(key)
-    ));
-    problem
-}
-
 async fn current(state: &AppState) -> Result<ImportSettings, Problem> {
     Ok(ImportSettings {
         use_hardlinks: setting(state, USE_HARDLINKS, true).await,
         skip_free_space_check: setting(state, SKIP_FREE_SPACE_CHECK, false).await,
         extra_file_extensions: extra_file_extensions(state).await.join(","),
+        request_timeout_seconds: crate::bounded_i64_setting_checked(
+            state,
+            IMPORT_TIMEOUT_KEY,
+            MIN_IMPORT_TIMEOUT_SECONDS,
+            MAX_IMPORT_TIMEOUT_SECONDS,
+            DEFAULT_IMPORT_TIMEOUT_SECONDS,
+        )
+        .await?,
         filesystem_warning: filesystem_warning(state).await,
         overridden: FIELDS
             .iter()
@@ -109,6 +119,7 @@ pub async fn get_import(
         (status = 200, description = "The settings after the change", body = ImportSettings),
         (status = 403, description = "Permission denied", body = Problem),
         (status = 409, description = "The environment sets this setting", body = Problem),
+        (status = 422, description = "Validation failed", body = Problem),
     )
 )]
 pub async fn update_import(
@@ -121,11 +132,22 @@ pub async fn update_import(
         body.use_hardlinks.is_some(),
         body.skip_free_space_check.is_some(),
         body.extra_file_extensions.is_some(),
+        body.request_timeout_seconds.is_some(),
     ];
     for ((_, key), sent) in FIELDS.iter().zip(sent) {
         if sent && state.settings_overrides.contains(key) {
-            return Err(overridden(key));
+            return Err(Problem::setting_overridden(key));
         }
+    }
+    if let Some(value) = body.request_timeout_seconds
+        && !(MIN_IMPORT_TIMEOUT_SECONDS..=MAX_IMPORT_TIMEOUT_SECONDS).contains(&value)
+    {
+        return Err(Problem::validation(
+            "requestTimeoutSeconds",
+            &format!(
+                "must be between {MIN_IMPORT_TIMEOUT_SECONDS} and {MAX_IMPORT_TIMEOUT_SECONDS}"
+            ),
+        ));
     }
 
     let before = current(&state).await?;
@@ -147,6 +169,11 @@ pub async fn update_import(
         .await
         .map_err(failed)?;
     }
+    if let Some(value) = body.request_timeout_seconds {
+        set_i64(db, IMPORT_TIMEOUT_KEY, value)
+            .await
+            .map_err(failed)?;
+    }
     let after = current(&state).await?;
 
     let changes = Changes::new()
@@ -160,6 +187,11 @@ pub async fn update_import(
             "extraFileExtensions",
             &before.extra_file_extensions,
             &after.extra_file_extensions,
+        )
+        .field(
+            "requestTimeoutSeconds",
+            before.request_timeout_seconds,
+            after.request_timeout_seconds,
         );
     let event = Event::new("setting.updated")
         .target("setting", "import")

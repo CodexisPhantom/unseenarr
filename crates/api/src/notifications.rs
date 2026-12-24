@@ -334,15 +334,6 @@ async fn current_delivery_settings(state: &AppState) -> NotificationDeliverySett
     }
 }
 
-fn overridden_setting(key: &str) -> Problem {
-    let mut problem = Problem::conflict("setting_overridden", "The environment sets this setting");
-    problem.detail = Some(format!(
-        "Change {} in the environment instead.",
-        db::settings::Overrides::var_name(key)
-    ));
-    problem
-}
-
 /// Reads the notification delivery schedule and retry limits.
 #[utoipa::path(
     get,
@@ -392,7 +383,7 @@ pub async fn update_delivery_settings(
     ]) {
         let Some(value) = value else { continue };
         if state.settings_overrides.contains(key) {
-            return Err(overridden_setting(key));
+            return Err(Problem::setting_overridden(key));
         }
         if !(minimum..=maximum).contains(&value) {
             return Err(Problem::validation(
@@ -407,6 +398,7 @@ pub async fn update_delivery_settings(
         db::settings::set_i64(&state.db, DELIVERY_INTERVAL_KEY, value)
             .await
             .map_err(failed)?;
+        state.reschedule_tasks();
     }
     if let Some(value) = body.max_attempts {
         db::settings::set_i64(&state.db, MAX_ATTEMPTS_KEY, value)

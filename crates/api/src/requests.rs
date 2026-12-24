@@ -670,8 +670,8 @@ pub async fn create_request(
         db::requests::effective_expiry_days(&state.db, &state.settings_overrides, root.library_id)
             .await
             .map_err(failed)?;
-    let expires_at =
-        (expiry_days > 0).then(|| db::notifications::later((expiry_days as u64) * 86_400));
+    let expires_at = (expiry_days > 0)
+        .then(|| db::notifications::later((expiry_days as u64).saturating_mul(86_400)));
     let created = db::requests::create(
         &state.db,
         db::requests::NewRequest {
