@@ -57,6 +57,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0045DownloadImportPlan),
             Box::new(M0046DownloadActiveHashUnique),
             Box::new(M0047DownloadClientItemAdded),
+            Box::new(M0048MissingSearchOrder),
         ]
     }
 }
@@ -3357,5 +3358,46 @@ impl MigrationTrait for M0047DownloadClientItemAdded {
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         drop_column_if_exists(manager, "downloads", "client_item_added").await
+    }
+}
+
+struct M0048MissingSearchOrder;
+
+impl MigrationName for M0048MissingSearchOrder {
+    fn name(&self) -> &str {
+        "m0048_missing_search_order"
+    }
+}
+
+/// Records when the missing search last tried each wanted item (issue #544,
+/// docs/07-release-scoring.md, "Missing search order"). A null timestamp is
+/// an item that has never been searched, so it comes first. Existing items
+/// stay null and are searched before any item is repeated.
+#[async_trait::async_trait]
+impl MigrationTrait for M0048MissingSearchOrder {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        add_column_if_missing(
+            manager,
+            "movie_profiles",
+            "last_search_at",
+            "ALTER TABLE movie_profiles ADD COLUMN last_search_at text",
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "episodes",
+            "last_search_at",
+            "ALTER TABLE episodes ADD COLUMN last_search_at text",
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "episodes", "last_search_at").await?;
+        drop_column_if_exists(manager, "movie_profiles", "last_search_at").await
     }
 }
