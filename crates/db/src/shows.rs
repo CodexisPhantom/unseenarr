@@ -667,6 +667,36 @@ pub async fn unmanage_episode_file(db: &DatabaseConnection, file_id: i32) -> Res
     Ok(())
 }
 
+/// Adds missing episode links to an existing file. Existing links stay.
+pub async fn link_episodes(
+    db: &DatabaseConnection,
+    file_id: i32,
+    episode_ids: &[i32],
+) -> Result<(), DbErr> {
+    if episode_ids.is_empty() {
+        return Ok(());
+    }
+    let existing: std::collections::HashSet<i32> = episode_file_episodes::Entity::find()
+        .filter(episode_file_episodes::Column::EpisodeFileId.eq(file_id))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|link| link.episode_id)
+        .collect();
+    for episode_id in episode_ids {
+        if existing.contains(episode_id) {
+            continue;
+        }
+        episode_file_episodes::ActiveModel {
+            episode_file_id: Set(file_id),
+            episode_id: Set(*episode_id),
+        }
+        .insert(db)
+        .await?;
+    }
+    Ok(())
+}
+
 /// Replaces the episode file row `old_id` with a new row and its episode
 /// links in one transaction. A failed insert keeps the old row.
 pub async fn replace_episode_file(

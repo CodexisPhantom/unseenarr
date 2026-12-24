@@ -5151,23 +5151,16 @@ async fn a_failed_episode_discard_keeps_the_old_file_and_reports_it_without_fail
     assert_eq!(stored.state, "imported");
 
     let rows = history::Entity::find().all(&state.db).await.unwrap();
-    let warnings: Vec<String> = rows
+    let carrying: Vec<Value> = rows
         .iter()
         .filter(|row| row.event == "imported")
-        .filter_map(|row| serde_json::from_str::<Value>(&row.data).ok())
-        .flat_map(|data| {
-            data.get("skipped")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default()
-        })
-        .filter_map(|entry| entry.as_str().map(str::to_owned))
+        .filter(|row| row.data.contains("WEBDL-720p.mkv"))
+        .filter_map(|row| serde_json::from_str(&row.data).ok())
         .collect();
-    assert!(
-        warnings
-            .iter()
-            .any(|entry| entry.contains("WEBDL-720p.mkv")),
-        "the kept file must be reported in history, got {warnings:?}"
+    assert_eq!(
+        carrying.len(),
+        1,
+        "the kept file warning must appear in one history row, got {carrying:?}"
     );
     let events = db::events::list(&state.db).await.unwrap();
     let completed = events
@@ -5191,6 +5184,7 @@ async fn a_failed_episode_discard_keeps_the_old_file_and_reports_it_without_fail
         "{skipped:?}"
     );
 }
+
 #[tokio::test]
 async fn an_episode_upgrade_with_the_same_stem_keeps_the_placed_sidecars() {
     let (state, _dir) = direct_state().await;

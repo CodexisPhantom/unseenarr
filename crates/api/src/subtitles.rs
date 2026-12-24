@@ -83,6 +83,15 @@ impl fmt::Display for DiscardSubtitlesError {
 
 impl std::error::Error for DiscardSubtitlesError {}
 
+#[cfg(test)]
+static FAIL_NEXT_SUBTITLE_DISCARD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) fn fail_next_subtitle_discard() {
+    FAIL_NEXT_SUBTITLE_DISCARD.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Subtitle files of a video file, checked before the video file is
 /// discarded and moved afterwards. The subtitle rows are removed by the
 /// foreign key cascade when the video row is deleted. This operation deletes
@@ -238,6 +247,12 @@ impl SubtitleDiscard {
     pub(crate) async fn execute(self) -> Result<(), DiscardSubtitlesError> {
         if self.entries.is_empty() {
             return Ok(());
+        }
+        #[cfg(test)]
+        if FAIL_NEXT_SUBTITLE_DISCARD.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(DiscardSubtitlesError::Discard(io::Error::other(
+                "injected subtitle discard failure",
+            )));
         }
         let bin = self.bin;
         tokio::task::spawn_blocking(move || -> io::Result<()> {
