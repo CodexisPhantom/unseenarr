@@ -58,6 +58,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0046DownloadActiveHashUnique),
             Box::new(M0047DownloadClientItemAdded),
             Box::new(M0048MissingSearchOrder),
+            Box::new(M0051IndexerFlags),
         ]
     }
 }
@@ -3399,5 +3400,53 @@ impl MigrationTrait for M0048MissingSearchOrder {
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         drop_column_if_exists(manager, "episodes", "last_search_at").await?;
         drop_column_if_exists(manager, "movie_profiles", "last_search_at").await
+    }
+}
+
+struct M0051IndexerFlags;
+
+impl MigrationName for M0051IndexerFlags {
+    fn name(&self) -> &str {
+        "m0051_indexer_flags"
+    }
+}
+
+/// Stores the indexer flags of a release with its download and with each
+/// imported file (issue #553, docs/07-release-scoring.md, "Indexer flags").
+/// Existing rows stay null, which means their flags are unknown.
+#[async_trait::async_trait]
+impl MigrationTrait for M0051IndexerFlags {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        add_column_if_missing(
+            manager,
+            "downloads",
+            "indexer_flags",
+            "ALTER TABLE downloads ADD COLUMN indexer_flags json",
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "movie_files",
+            "indexer_flags",
+            "ALTER TABLE movie_files ADD COLUMN indexer_flags json",
+        )
+        .await?;
+        add_column_if_missing(
+            manager,
+            "episode_files",
+            "indexer_flags",
+            "ALTER TABLE episode_files ADD COLUMN indexer_flags json",
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        drop_column_if_exists(manager, "episode_files", "indexer_flags").await?;
+        drop_column_if_exists(manager, "movie_files", "indexer_flags").await?;
+        drop_column_if_exists(manager, "downloads", "indexer_flags").await
     }
 }

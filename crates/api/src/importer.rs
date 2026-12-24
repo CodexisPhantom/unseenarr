@@ -2199,6 +2199,7 @@ async fn import_tv_upgrade(
             quality_id: download.quality_id,
             release_group: release_group.map(str::to_owned),
             scene_name: Some(download.release_title.clone()),
+            indexer_flags: download_indexer_flags(download),
             episode_ids: ids.to_vec(),
         },
     )
@@ -2690,14 +2691,18 @@ pub(crate) async fn import_tv_with(
                     let size = std::fs::metadata(&target)
                         .map(|meta| meta.len())
                         .unwrap_or(existing.size.max(0) as u64);
-                    let claimed = match db::shows::claim_episode_file(
+                    let indexer_flags = download_indexer_flags(&download);
+                    let claimed = match db::shows::claim_episode_file_with_flags(
                         context.db,
-                        existing.id,
-                        profile_id,
-                        i64::try_from(size).unwrap_or(i64::MAX),
-                        download.quality_id,
-                        item.release_group.as_deref(),
-                        Some(download.release_title.as_str()),
+                        db::shows::ClaimEpisodeFile {
+                            file_id: existing.id,
+                            show_profile_id: profile_id,
+                            size: i64::try_from(size).unwrap_or(i64::MAX),
+                            quality_id: download.quality_id,
+                            release_group: item.release_group.as_deref(),
+                            scene_name: Some(download.release_title.as_str()),
+                            indexer_flags: indexer_flags.as_deref(),
+                        },
                     )
                     .await
                     {
@@ -2965,6 +2970,7 @@ pub(crate) async fn import_tv_with(
                 quality_id: download.quality_id,
                 release_group: item.release_group.clone(),
                 scene_name: Some(download.release_title.clone()),
+                indexer_flags: download_indexer_flags(&download),
                 episode_ids: ids.clone(),
             },
         )
@@ -3104,14 +3110,18 @@ pub(crate) async fn import_tv_with(
                         .scene_name
                         .clone()
                         .or_else(|| Some(download.release_title.clone()));
-                    let claimed = match db::shows::claim_episode_file(
+                    let indexer_flags = download_indexer_flags(&download);
+                    let claimed = match db::shows::claim_episode_file_with_flags(
                         context.db,
-                        existing.id,
-                        profile_id,
-                        i64::try_from(size).unwrap_or(i64::MAX),
-                        download.quality_id,
-                        entry.release_group.as_deref(),
-                        scene_name.as_deref(),
+                        db::shows::ClaimEpisodeFile {
+                            file_id: existing.id,
+                            show_profile_id: profile_id,
+                            size: i64::try_from(size).unwrap_or(i64::MAX),
+                            quality_id: download.quality_id,
+                            release_group: entry.release_group.as_deref(),
+                            scene_name: scene_name.as_deref(),
+                            indexer_flags: indexer_flags.as_deref(),
+                        },
                     )
                     .await
                     {
@@ -3292,6 +3302,7 @@ pub(crate) async fn import_tv_with(
                     .scene_name
                     .clone()
                     .or_else(|| Some(download.release_title.clone())),
+                indexer_flags: download_indexer_flags(&download),
                 episode_ids: entry.episode_ids.clone(),
             },
         )
@@ -4185,7 +4196,8 @@ async fn target_facts(
     let parsed = release::parse(&download.release_title);
     let language_ids =
         release_language_ids(&parsed.languages, movie.model.original_language.as_deref());
-    let info = release_info_from_parsed(
+    let stored_flags = download_indexer_flags(download);
+    let mut info = release_info_from_parsed(
         &download.release_title,
         &parsed,
         &language_ids,
@@ -4193,6 +4205,7 @@ async fn target_facts(
         &[],
         Some(movie.model.year),
     );
+    info.indexer_flags = stored_flags.as_deref();
     let mut custom_formats = Vec::new();
     for row in formats {
         let specifications: Vec<Specification> = match serde_json::from_value(row.specifications) {
@@ -4360,6 +4373,11 @@ fn target_name_with(
     }
 }
 
+/// The stored indexer flags of a download, or `None` when they are unknown.
+fn download_indexer_flags(download: &downloads::Model) -> Option<Vec<i32>> {
+    crate::releases::stored_indexer_flags(download.indexer_flags.as_ref())
+}
+
 /// The file row of a movie import, with the scene name, release group and
 /// edition from the download's release title or the source file stem.
 fn movie_new_file(
@@ -4388,6 +4406,7 @@ fn movie_new_file(
         scene_name,
         release_group: parsed.release_group,
         edition: parsed.edition,
+        indexer_flags: download_indexer_flags(download),
     }
 }
 
@@ -6278,6 +6297,7 @@ mod tests {
                 scene_name: None,
                 release_group: None,
                 edition: None,
+                indexer_flags: None,
             }],
         )
         .await
@@ -6297,6 +6317,7 @@ mod tests {
                 scene_name: None,
                 release_group: None,
                 edition: None,
+                indexer_flags: None,
             }],
         )
         .await
@@ -6406,6 +6427,7 @@ mod tests {
                 scene_name: None,
                 release_group: None,
                 edition: None,
+                indexer_flags: None,
             }],
         )
         .await
@@ -6424,6 +6446,7 @@ mod tests {
                 scene_name: None,
                 release_group: None,
                 edition: None,
+                indexer_flags: None,
             }],
         )
         .await
@@ -6530,6 +6553,7 @@ mod tests {
                 scene_name: None,
                 release_group: None,
                 edition: None,
+                indexer_flags: None,
             }],
         )
         .await
@@ -6548,6 +6572,7 @@ mod tests {
                 scene_name: None,
                 release_group: None,
                 edition: None,
+                indexer_flags: None,
             }],
         )
         .await
@@ -7222,6 +7247,7 @@ mod tests {
                 scene_name: None,
                 release_group: None,
                 edition: None,
+                indexer_flags: None,
             }],
         )
         .await
@@ -8158,6 +8184,7 @@ mod tests {
                 release_group: None,
                 edition: None,
                 languages: Vec::new(),
+                indexer_flags: None,
             }],
         )
         .await
@@ -8240,6 +8267,7 @@ mod tests {
                 scene_name: None,
                 release_group: None,
                 edition: None,
+                indexer_flags: None,
             }],
         )
         .await
@@ -9536,6 +9564,7 @@ mod tests {
                 release_group: None,
                 scene_name: None,
                 episode_ids: vec![episode_ids[0]],
+                indexer_flags: None,
             },
         )
         .await
@@ -9870,6 +9899,7 @@ mod tests {
                 release_group: None,
                 scene_name: None,
                 episode_ids: vec![episode_ids[0]],
+                indexer_flags: None,
             },
         )
         .await
@@ -9958,6 +9988,7 @@ mod tests {
                 release_group: None,
                 scene_name: None,
                 episode_ids: vec![episode_ids[0]],
+                indexer_flags: None,
             },
         )
         .await
@@ -10089,6 +10120,7 @@ mod tests {
                 release_group: None,
                 scene_name: None,
                 episode_ids: vec![episode_ids[0], episode_ids[1]],
+                indexer_flags: None,
             },
         )
         .await
@@ -10148,6 +10180,7 @@ mod tests {
                 release_group: None,
                 scene_name: None,
                 episode_ids: vec![episode_ids[0]],
+                indexer_flags: None,
             },
         )
         .await
@@ -10220,6 +10253,7 @@ mod tests {
                 release_group: None,
                 scene_name: None,
                 episode_ids: vec![episode_ids[0]],
+                indexer_flags: None,
             },
         )
         .await
@@ -10237,6 +10271,7 @@ mod tests {
                 release_group: None,
                 scene_name: None,
                 episode_ids: vec![episode_ids[0]],
+                indexer_flags: None,
             },
         )
         .await

@@ -634,6 +634,7 @@ fn upgrade_decisions_against_an_existing_file() {
             quality,
             version,
             custom_format_score: 0,
+            indexer_flags_known: true,
         })
     };
     let hdtv = Quality::Hdtv720p;
@@ -1668,6 +1669,58 @@ fn an_indexer_flag_format_scores_only_flagged_releases() {
 }
 
 #[test]
+fn unknown_file_flags_ignore_indexer_flag_conditions_on_both_sides() {
+    let mut fixture = Fixture::new();
+    fixture.profile.cutoff_format_score = 200;
+    fixture.profile.min_upgrade_format_score = 1;
+    fixture.custom_formats = vec![flag_format("FreeLeech", MediaKind::Movie, 1, 100)];
+    fixture.existing = Some(Existing {
+        quality: Quality::Bluray1080p,
+        version: 1,
+        custom_format_score: 0,
+        indexer_flags_known: false,
+    });
+    let mut flagged = release(GOOD, 5000, Some(10));
+    flagged.indexer_flags = vec![1];
+    let decision = evaluate(
+        &fixture.ctx(),
+        Candidate {
+            release: (&flagged).into(),
+            indexer_priority: 25,
+            indexer_tags: &[],
+            indexer_retention_days: None,
+        },
+    );
+    assert_eq!(
+        decision.custom_format_score(),
+        0,
+        "flag conditions are ignored on the release side"
+    );
+    assert!(decision.matched_formats().is_empty());
+    assert_eq!(decision.rejections, vec![R::NotAnUpgrade]);
+
+    // With known flags on the file the release scores its flag; it is
+    // still not an upgrade because the file already has the same score.
+    fixture.existing = Some(Existing {
+        quality: Quality::Bluray1080p,
+        version: 1,
+        custom_format_score: 100,
+        indexer_flags_known: true,
+    });
+    let decision = evaluate(
+        &fixture.ctx(),
+        Candidate {
+            release: (&flagged).into(),
+            indexer_priority: 25,
+            indexer_tags: &[],
+            indexer_retention_days: None,
+        },
+    );
+    assert_eq!(decision.custom_format_score(), 100);
+    assert_eq!(decision.rejections, vec![R::NotAnUpgrade]);
+}
+
+#[test]
 fn higher_custom_format_score_wins_for_same_quality_but_not_over_higher_quality() {
     let mut fixture = Fixture::new();
     fixture.custom_formats = vec![
@@ -1731,6 +1784,7 @@ fn release_below_min_format_score_is_rejected_with_that_reason() {
         quality: Quality::Bluray1080p,
         version: 1,
         custom_format_score: 0,
+        indexer_flags_known: true,
     });
     assert_eq!(
         fixture.rejections(&below, &[]),
@@ -1757,6 +1811,7 @@ fn custom_format_score_upgrade_and_cutoff_rules() {
         quality: bluray,
         version: 1,
         custom_format_score: 200,
+        indexer_flags_known: true,
     });
     assert_eq!(
         fixture.rejections(
@@ -1771,6 +1826,7 @@ fn custom_format_score_upgrade_and_cutoff_rules() {
         quality: bluray,
         version: 1,
         custom_format_score: 0,
+        indexer_flags_known: true,
     });
     assert_eq!(
         fixture.rejections(
@@ -1785,6 +1841,7 @@ fn custom_format_score_upgrade_and_cutoff_rules() {
         quality: bluray,
         version: 1,
         custom_format_score: 500,
+        indexer_flags_known: true,
     });
     assert_eq!(
         fixture.rejections(
@@ -1800,6 +1857,7 @@ fn custom_format_score_upgrade_and_cutoff_rules() {
         quality: web,
         version: 1,
         custom_format_score: 500,
+        indexer_flags_known: true,
     });
     assert_eq!(
         fixture.rejections(
@@ -1821,6 +1879,7 @@ fn custom_format_score_upgrade_and_cutoff_rules() {
         quality: bluray,
         version: 1,
         custom_format_score: 100,
+        indexer_flags_known: true,
     });
     assert_eq!(
         fixture.rejections(
@@ -1855,6 +1914,7 @@ fn a_file_below_the_cutoff_keeps_the_search_wanted() {
         quality: Quality::WebDl1080p,
         version: 1,
         custom_format_score: 0,
+        indexer_flags_known: true,
     };
     assert!(below_cutoff(&profile("en"), existing));
     assert!(wants_file(&profile("en"), true, Some(existing)));
@@ -1866,6 +1926,7 @@ fn a_file_at_the_cutoff_is_never_wanted() {
         quality: Quality::Bluray1080p,
         version: 1,
         custom_format_score: 0,
+        indexer_flags_known: true,
     };
     assert!(!below_cutoff(&profile("en"), existing));
     assert!(!wants_file(&profile("en"), true, Some(existing)));
@@ -1877,6 +1938,7 @@ fn upgrades_disabled_wants_no_file() {
         quality: Quality::WebDl1080p,
         version: 1,
         custom_format_score: 0,
+        indexer_flags_known: true,
     };
     assert!(!wants_file(&profile("en"), false, Some(existing)));
 }
@@ -2102,6 +2164,7 @@ fn every_broken_tv_rule_is_listed_in_the_order_of_the_doc() {
                 quality: Quality::WebDl1080p,
                 version: 1,
                 custom_format_score: 0,
+                indexer_flags_known: true,
             },
             covers: 1,
         },
@@ -2299,6 +2362,7 @@ fn a_better_quality_upgrades_an_existing_episode_file() {
                 quality: Quality::Hdtv720p,
                 version: 1,
                 custom_format_score: 0,
+                indexer_flags_known: true,
             },
             covers: 1,
         },
@@ -2575,6 +2639,7 @@ fn a_file_below_the_cutoff_format_score_keeps_the_search_wanted() {
         quality: Quality::Bluray1080p,
         version: 1,
         custom_format_score: 4,
+        indexer_flags_known: true,
     };
     assert!(below_cutoff(&profile, existing));
     assert!(wants_file(&profile, true, Some(existing)));
@@ -2641,6 +2706,40 @@ fn a_tv_release_scores_a_flagged_show_format() {
     let d = fixture.decide(title, 3000);
     assert_eq!(d.custom_format_score(), 0);
     assert!(d.matched_formats().is_empty());
+}
+
+#[test]
+fn unknown_episode_file_flags_ignore_indexer_flag_conditions_on_both_sides() {
+    let mut fixture = TvFixture::new();
+    fixture.manual_override = true;
+    fixture.custom_formats = vec![flag_format("Internal", MediaKind::Show, 32, 25)];
+    fixture.existing.insert(
+        2,
+        TvExisting {
+            existing: Existing {
+                quality: Quality::WebDl1080p,
+                version: 1,
+                custom_format_score: 0,
+                indexer_flags_known: false,
+            },
+            covers: 1,
+        },
+    );
+    let title = "Example.Show.S01E02.1080p.WEBDL.x264-GRP";
+    let mut flagged = release(title, 3000, Some(10));
+    flagged.indexer_flags = vec![32];
+    let d = fixture.decide_release(
+        ReleaseRef::Torrent(Box::leak(Box::new(flagged))),
+        TvTarget::Episode(2),
+    );
+    assert_eq!(
+        d.custom_format_score(),
+        0,
+        "flag conditions are ignored on the release side"
+    );
+    assert!(d.matched_formats().is_empty());
+    assert!(!d.accepted());
+    assert_eq!(d.rejections, vec![R::NotAnUpgrade]);
 }
 
 #[test]
@@ -2716,6 +2815,7 @@ fn a_format_score_gain_upgrades_the_episode_file() {
                 quality: Quality::WebDl1080p,
                 version: 1,
                 custom_format_score: 0,
+                indexer_flags_known: true,
             },
             covers: 1,
         },

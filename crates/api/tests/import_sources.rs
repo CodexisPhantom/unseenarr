@@ -641,6 +641,7 @@ async fn a_radarr_import_keeps_the_movie_file_scene_name_release_group_and_editi
         json!("The.Matrix.1999.Directors.Cut.1080p.BluRay.x264-SPARKS");
     movie["movieFile"]["releaseGroup"] = json!("SPARKS");
     movie["movieFile"]["edition"] = json!("Directors Cut");
+    movie["movieFile"]["indexerFlags"] = json!(33);
     single(&profile, "/movies", "first.mkv", 1_000)
         .with("movie", json!([movie]))
         .mount(&first, 1)
@@ -649,6 +650,7 @@ async fn a_radarr_import_keeps_the_movie_file_scene_name_release_group_and_editi
     merged["movieFile"]["sceneName"] = json!("The.Matrix.1999.IMAX.1080p.BluRay.x264-SECOND");
     merged["movieFile"]["releaseGroup"] = json!("SECOND");
     merged["movieFile"]["edition"] = json!("IMAX");
+    merged["movieFile"]["indexerFlags"] = json!(4);
     single(&profile, "/movies", "second.mkv", 2_000)
         .with("movie", json!([merged]))
         .mount(&second, 1)
@@ -676,6 +678,7 @@ async fn a_radarr_import_keeps_the_movie_file_scene_name_release_group_and_editi
     );
     assert_eq!(first_file.release_group.as_deref(), Some("SPARKS"));
     assert_eq!(first_file.edition.as_deref(), Some("Directors Cut"));
+    assert_eq!(first_file.indexer_flags, Some(json!([1, 32])));
     let second_file = files
         .iter()
         .find(|f| f.relative_path == "second.mkv")
@@ -686,6 +689,7 @@ async fn a_radarr_import_keeps_the_movie_file_scene_name_release_group_and_editi
     );
     assert_eq!(second_file.release_group.as_deref(), Some("SECOND"));
     assert_eq!(second_file.edition.as_deref(), Some("IMAX"));
+    assert_eq!(second_file.indexer_flags, Some(json!([4])));
 }
 
 #[tokio::test]
@@ -1542,8 +1546,11 @@ async fn a_sonarr_run_imports_an_instance_and_a_second_run_creates_nothing() {
     // series type proves the source value is carried over.
     let mut series_body: Value = serde_json::from_str(SONARR_SERIES).unwrap();
     series_body[0]["seriesType"] = json!("anime");
+    let mut episodes: Vec<Value> = serde_json::from_str(SONARR_EPISODES).unwrap();
+    episodes[0]["episodeFile"]["indexerFlags"] = json!(33);
     FakeSonarr::new()
         .with("series", series_body)
+        .with_episodes(json!(episodes))
         .mount(&sonarr, 2)
         .await;
     let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
@@ -1591,6 +1598,7 @@ async fn a_sonarr_run_imports_an_instance_and_a_second_run_creates_nothing() {
     // Sonarr quality 20 (Bluray-1080p Remux) is Unseenarr quality 30.
     assert_eq!(files[0].quality_id, 30);
     assert_eq!(files[0].languages, Some(json!(["en"])));
+    assert_eq!(files[0].indexer_flags, Some(json!([1, 32])));
     let links = db::shows::episodes_of_file(&app.state.db, files[0].id)
         .await
         .unwrap();

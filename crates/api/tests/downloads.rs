@@ -216,6 +216,7 @@ impl App {
                 release_group: None,
                 edition: None,
                 languages: Vec::new(),
+                indexer_flags: None,
             }],
         )
         .await

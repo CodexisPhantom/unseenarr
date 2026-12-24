@@ -129,7 +129,7 @@ fn info<'a>(
         resolution: parsed.resolution.map(resolution_id),
         quality_modifier: Some(modifier_id(parsed.modifier)),
         size_bytes,
-        indexer_flags,
+        indexer_flags: Some(indexer_flags),
         year: parsed.year.map(i32::from),
         movie_year,
         release_type: None,
@@ -393,6 +393,72 @@ fn required_and_negate_cover_every_type() {
         fields(&[("value", number(1)), ("exceptLanguage", Value::Bool(true))]),
     )]);
     assert!(except_english.matches(&german_release));
+}
+
+#[test]
+fn unknown_indexer_flags_ignore_flag_conditions() {
+    let name = "Movie.2019.1080p.BluRay.x264-GROUP";
+    let parsed = release::parse(name);
+    let flags = [1];
+    let known = info(name, &parsed, &[], 0, &flags, None);
+    let mut unknown = info(name, &parsed, &[], 0, &flags, None);
+    unknown.indexer_flags = None;
+
+    let flagged = test_format(vec![test_specification(
+        "IndexerFlagSpecification",
+        true,
+        false,
+        fields(&[("value", number(1))]),
+    )]);
+    assert!(flagged.matches(&known));
+    assert!(!flagged.matches(&unknown));
+
+    let not_flagged = test_format(vec![test_specification(
+        "IndexerFlagSpecification",
+        true,
+        true,
+        fields(&[("value", number(1))]),
+    )]);
+    assert!(!not_flagged.matches(&known));
+    assert!(
+        !not_flagged.matches(&unknown),
+        "an ignored condition does not match through negation"
+    );
+
+    let title_and_flag = test_format(vec![
+        test_specification(
+            "ReleaseTitleSpecification",
+            true,
+            false,
+            fields(&[("value", string(r"\bMovie\b"))]),
+        ),
+        test_specification(
+            "IndexerFlagSpecification",
+            true,
+            false,
+            fields(&[("value", number(1))]),
+        ),
+    ]);
+    assert!(title_and_flag.matches(&known));
+    assert!(
+        title_and_flag.matches(&unknown),
+        "the title condition still decides when the flag condition is ignored"
+    );
+    let wrong_title = test_format(vec![
+        test_specification(
+            "ReleaseTitleSpecification",
+            true,
+            false,
+            fields(&[("value", string(r"\bDune\b"))]),
+        ),
+        test_specification(
+            "IndexerFlagSpecification",
+            true,
+            false,
+            fields(&[("value", number(1))]),
+        ),
+    ]);
+    assert!(!wrong_title.matches(&unknown));
 }
 
 #[test]

@@ -1412,7 +1412,8 @@ mod tests {
                 .contains(&"last_search_at".to_owned())
         );
 
-        migration::Migrator::up(&db, None).await.unwrap();
+        // Apply m0048 only, so later migrations do not change the down step.
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
         assert!(
             table_columns(&db, "movie_profiles")
                 .await

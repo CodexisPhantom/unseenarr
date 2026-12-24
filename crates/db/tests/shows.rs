@@ -451,6 +451,7 @@ async fn create_with_episode_files_stores_the_show_and_its_files_together() {
         scene_name: None,
         languages: Vec::new(),
         episodes,
+        indexer_flags: None,
     };
     let show = db::shows::create_with_episode_files(
         &db,
@@ -516,6 +517,7 @@ async fn create_with_episode_files_rolls_back_for_an_unknown_episode() {
             scene_name: None,
             languages: Vec::new(),
             episodes: vec![(9, 9)],
+            indexer_flags: None,
         }],
     )
     .await;
@@ -562,6 +564,7 @@ async fn create_with_episode_files_rolls_back_when_unmonitoring_covered_episodes
             scene_name: None,
             languages: Vec::new(),
             episodes: vec![(1, 1)],
+            indexer_flags: None,
         }],
     )
     .await;
@@ -929,6 +932,7 @@ async fn claiming_an_episode_file_that_already_has_a_profile_is_refused() {
             release_group: None,
             scene_name: None,
             episode_ids: vec![episodes[0].id],
+            indexer_flags: None,
         },
     )
     .await

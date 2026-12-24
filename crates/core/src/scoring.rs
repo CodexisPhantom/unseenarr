@@ -237,6 +237,10 @@ pub struct Existing {
     pub version: u8,
     /// Custom format score of the existing file under this profile.
     pub custom_format_score: i32,
+    /// Whether the indexer flags of the file are known. When they are
+    /// unknown, indexer flag conditions are ignored on both sides of the
+    /// comparison.
+    pub indexer_flags_known: bool,
 }
 
 /// Everything a decision depends on besides the release itself.
@@ -694,7 +698,7 @@ pub fn evaluate<'a>(ctx: &Context<'a>, candidate: Candidate<'a>) -> Decision<'a>
         .size()
         .and_then(|size| i64::try_from(size).ok())
         .unwrap_or(0);
-    let release_info = release_info_from_parsed(
+    let mut release_info = release_info_from_parsed(
         release.title(),
         &parsed,
         &language_ids,
@@ -702,6 +706,12 @@ pub fn evaluate<'a>(ctx: &Context<'a>, candidate: Candidate<'a>) -> Decision<'a>
         release.indexer_flags(),
         ctx.movie.year.map(i32::from),
     );
+    if ctx
+        .existing
+        .is_some_and(|existing| !existing.indexer_flags_known)
+    {
+        release_info.indexer_flags = None;
+    }
     let matched_formats: Vec<(String, i32)> =
         custom_format::matching_formats(ctx.custom_formats, &release_info)
             .map(|entry| (entry.format.name.clone(), entry.score))
@@ -1275,13 +1285,25 @@ pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecis
         .size()
         .and_then(|size| i64::try_from(size).ok())
         .unwrap_or(0);
-    let release_info = release_info_from_parsed_tv(
+    let covered = matched_episode_ids(&parsed, ctx.episodes);
+    let mut release_info = release_info_from_parsed_tv(
         release.title(),
         &parsed,
         &language_ids,
         size_bytes,
         release.indexer_flags(),
     );
+    // A file without stored flags ignores indexer flag conditions on both
+    // sides of its comparison. A release covering such a file is scored
+    // with flag conditions ignored for the whole comparison.
+    let ignore_flags = covered.iter().any(|id| {
+        ctx.existing
+            .get(id)
+            .is_some_and(|file| !file.existing.indexer_flags_known)
+    });
+    if ignore_flags {
+        release_info.indexer_flags = None;
+    }
     let matched_formats: Vec<(String, i32)> =
         custom_format::matching_formats(ctx.custom_formats, &release_info)
             .map(|entry| (entry.format.name.clone(), entry.score))
@@ -1289,7 +1311,6 @@ pub fn evaluate_tv<'a>(ctx: &TvContext<'a>, candidate: Candidate<'a>) -> TvDecis
     let custom_format_score = matched_formats
         .iter()
         .fold(0i32, |total, (_, score)| total.saturating_add(*score));
-    let covered = matched_episode_ids(&parsed, ctx.episodes);
     let by_id: HashMap<i32, TvEpisode<'a>> = ctx
         .episodes
         .iter()

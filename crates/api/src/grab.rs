@@ -490,7 +490,7 @@ pub(crate) async fn send_to_client(
             movie_id,
             movie_profile_id,
         } => {
-            db::downloads::create_with_client_item_added(
+            db::downloads::create_with_client_item_added_and_flags(
                 &state.db,
                 db::downloads::NewDownload {
                     movie_id: *movie_id,
@@ -505,6 +505,7 @@ pub(crate) async fn send_to_client(
                     state: "queued".into(),
                 },
                 client_item_added,
+                &release.indexer_flags,
             )
             .await
         }
@@ -514,7 +515,7 @@ pub(crate) async fn send_to_client(
             episode_ids,
             ..
         } => {
-            db::downloads::create_for_show_with_client_item_added(
+            db::downloads::create_for_show_with_client_item_added_and_flags(
                 &state.db,
                 db::downloads::NewShowDownload {
                     show_id: *show_id,
@@ -530,6 +531,7 @@ pub(crate) async fn send_to_client(
                     state: "queued".into(),
                 },
                 client_item_added,
+                &release.indexer_flags,
             )
             .await
         }
@@ -692,8 +694,35 @@ async fn ensure_tv_release_is_wanted(
         &input.scored_formats,
     )
     .await?;
+    let parsed = unseenarr_core::tv_release::parse(&release.title);
     let quality = Quality::from_id(release.quality_id).unwrap_or(Quality::Unknown);
-    let version = unseenarr_core::tv_release::parse(&release.title).version;
+    let version = parsed.version;
+    // A file with unknown flags compares with indexer flag conditions
+    // ignored on both sides, so its release score is computed the same way.
+    let language_ids = unseenarr_core::custom_format::release_language_ids(&parsed.languages, None);
+    let size_bytes = release
+        .size
+        .and_then(|size| i64::try_from(size).ok())
+        .unwrap_or(0);
+    let release_info = unseenarr_core::custom_format::release_info_from_parsed_tv(
+        &release.title,
+        &parsed,
+        &language_ids,
+        size_bytes,
+        &release.indexer_flags,
+    );
+    let ignore_flags = episode_ids.iter().any(|id| {
+        existing
+            .get(id)
+            .is_some_and(|file| !file.existing.indexer_flags_known)
+    });
+    let release_score = if ignore_flags {
+        let mut ignored_info = release_info;
+        ignored_info.indexer_flags = None;
+        unseenarr_core::custom_format::score_release(&input.scored_formats, &ignored_info)
+    } else {
+        release.custom_format_score
+    };
     let covered = episode_ids.len();
     let mut wanted = false;
     let mut all_cutoff_met = true;
@@ -712,7 +741,7 @@ async fn ensure_tv_release_is_wanted(
                         input.upgrade_allowed,
                         file.existing,
                         quality,
-                        release.custom_format_score,
+                        release_score,
                         version,
                     )
                 {

@@ -69,6 +69,7 @@ fn file_custom_formats(
     } else {
         code_language_ids(&stored_languages, original_language)
     };
+    let stored_flags = crate::releases::stored_indexer_flags(file.indexer_flags.as_ref());
     let mut info = release_info_from_parsed(
         name,
         &parsed,
@@ -77,6 +78,7 @@ fn file_custom_formats(
         &[],
         Some(movie_year),
     );
+    info.indexer_flags = stored_flags.as_deref();
     if let Some(group) = file.release_group.as_deref() {
         info.release_group = Some(group);
     }
@@ -1382,6 +1384,7 @@ mod tests {
             media_info: None,
             languages: None,
             movie_profile_id: None,
+            indexer_flags: None,
             added_at: String::new(),
         }
     }

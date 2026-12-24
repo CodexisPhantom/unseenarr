@@ -1986,6 +1986,7 @@ impl SonarrRun<'_> {
             quality_id: sonarr_map::episode_quality_id(file),
             release_group: non_empty(&file.release_group),
             scene_name: non_empty(&file.scene_name),
+            indexer_flags: indexer_flags(file.indexer_flags),
             languages: file
                 .languages
                 .iter()
@@ -2558,7 +2559,21 @@ fn new_file(file: &MovieFileResource) -> NewFile {
         scene_name: non_empty(&file.scene_name),
         release_group: non_empty(&file.release_group),
         edition: non_empty(&file.edition),
+        indexer_flags: indexer_flags(file.indexer_flags),
     }
+}
+
+/// Decodes Radarr and Sonarr's `indexerFlags` bit mask into the individual
+/// flag values custom format conditions use. `Some(0)` is known empty;
+/// `None` or an unreadable mask is unknown.
+fn indexer_flags(mask: Option<i32>) -> Option<Vec<i32>> {
+    let bits = u32::try_from(mask?).ok()?;
+    Some(
+        (0..31)
+            .filter(|bit| bits & (1u32 << bit) != 0)
+            .map(|bit| 1i32 << bit)
+            .collect(),
+    )
 }
 
 fn metadata(movie: &MovieResource) -> Metadata {

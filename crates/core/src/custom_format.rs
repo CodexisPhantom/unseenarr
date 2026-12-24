@@ -234,7 +234,7 @@ pub fn release_info<'a>(
         resolution: parsed.resolution.map(resolution_id),
         quality_modifier: Some(modifier_id(parsed.modifier)),
         size_bytes,
-        indexer_flags,
+        indexer_flags: Some(indexer_flags),
         year: parsed.year.map(i32::from),
         movie_year,
         release_type: None,
@@ -261,7 +261,7 @@ pub fn release_info_from_parsed_tv<'a>(
         resolution: parsed.resolution.map(resolution_id),
         quality_modifier: Some(modifier_id(parsed.modifier)),
         size_bytes,
-        indexer_flags,
+        indexer_flags: Some(indexer_flags),
         year: parsed.year.map(i32::from),
         movie_year: parsed.year.map(i32::from),
         release_type: Some(parsed.release_type),
@@ -369,7 +369,9 @@ pub struct ReleaseInfo<'a> {
     pub resolution: Option<i32>,
     pub quality_modifier: Option<i32>,
     pub size_bytes: i64,
-    pub indexer_flags: &'a [i32],
+    /// Radarr indexer flags of the release. `None` means the flags are
+    /// unknown, so `IndexerFlagSpecification` conditions are ignored.
+    pub indexer_flags: Option<&'a [i32]>,
     pub year: Option<i32>,
     pub movie_year: Option<i32>,
     /// The kind of TV release, for the release-type condition. `None` for
@@ -386,6 +388,14 @@ impl CustomFormat {
         }
         let mut groups: Vec<(&str, bool)> = Vec::new();
         for specification in &self.specifications {
+            // Unknown flags cannot confirm or deny a flag condition, so the
+            // condition is ignored. A format made only of ignored conditions
+            // matches nothing instead of matching every release.
+            if release.indexer_flags.is_none()
+                && specification.implementation == "IndexerFlagSpecification"
+            {
+                continue;
+            }
             let result = specification.matches(release);
             if specification.required && !result {
                 return false;
@@ -396,6 +406,9 @@ impl CustomFormat {
                 Some((_, matched)) => *matched |= result,
                 None => groups.push((&specification.implementation, result)),
             }
+        }
+        if groups.is_empty() {
+            return self.specifications.is_empty();
         }
         groups.iter().all(|(_, matched)| *matched)
     }
@@ -564,7 +577,9 @@ impl Specification {
             }
             "IndexerFlagSpecification" => {
                 let value = integer_field(self, "value").unwrap_or(0) as i32;
-                release.indexer_flags.contains(&value)
+                release
+                    .indexer_flags
+                    .is_some_and(|flags| flags.contains(&value))
             }
             "ReleaseTypeSpecification" => release_type_field(self)
                 .is_some_and(|requested| release.release_type == Some(requested)),
@@ -770,7 +785,7 @@ pub fn release_info_from_parsed<'a>(
         resolution: parsed.resolution.map(resolution_id),
         quality_modifier: Some(modifier_id(parsed.modifier)),
         size_bytes,
-        indexer_flags,
+        indexer_flags: Some(indexer_flags),
         year: parsed.year.map(i32::from),
         movie_year,
         release_type: None,

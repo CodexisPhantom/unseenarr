@@ -118,7 +118,7 @@ permission shape (ADR 0006, check 5).
 | `movies` | `id` int PK, `tmdb_id` int, `imdb_id` text null, `title`, `original_title` null, `original_language` text null (ISO 639-1 code, migration m0037), `sort_title`, `year` int, `overview` null, `runtime` int null, `status` text, `in_cinemas` null, `digital_release` null, `physical_release` null, `poster_path` null, `genres` json default `[]`, `collection_id` int null FK set null, `root_folder_id` int FK, `folder_name` text, `monitored` bool, `minimum_availability` text, `added_at`, `updated_at` | unique(`tmdb_id`); index(`root_folder_id`); index(`collection_id`) |
 | `movie_profiles` | `id` int PK, `movie_id` int FK cascade, `quality_profile_id` int FK restrict, `is_primary` bool, `created_at`, `last_search_at` text null | unique(`movie_id`, `quality_profile_id`); partial unique(`movie_id`) where `is_primary` = 1; index(`quality_profile_id`) |
 | `movie_tags` | `movie_id` FK cascade, `tag_id` FK cascade | PK(`movie_id`, `tag_id`); index(`tag_id`) |
-| `movie_files` | `id` int PK, `movie_id` int FK cascade, `relative_path` text, `size` int, `quality_id` int, `release_group` null, `edition` null, `scene_name` null, `media_info` json null, `languages` json null, `movie_profile_id` int null FK set null, `added_at` | unique(`movie_profile_id`); unique(`movie_id`, `relative_path`) |
+| `movie_files` | `id` int PK, `movie_id` int FK cascade, `relative_path` text, `size` int, `quality_id` int, `release_group` null, `edition` null, `scene_name` null, `media_info` json null, `languages` json null, `indexer_flags` json null, `movie_profile_id` int null FK set null, `added_at` | unique(`movie_profile_id`); unique(`movie_id`, `relative_path`) |
 
 Qualities are a Rust enum in `core` with fixed ids, not a table. Their size
 limits are rows in `quality_definitions`.
@@ -147,7 +147,7 @@ missing movie.
 | `indexer_tags` | `indexer_id` FK cascade, `tag_id` FK cascade | PK(`indexer_id`, `tag_id`); index(`tag_id`) |
 | `download_clients` | `id` int PK, `name`, `kind` text (`qbittorrent`, `sabnzbd`), `url`, `username` null, `password` null (secret), `api_key` null (secret; required for sabnzbd), `category` text, `remote_path` text null, `local_path` text null, `remove_completed` bool default false, `priority` int default 25, `enabled` bool, `unreachable_polls` int default 0, `created_at` | unique(`name`) |
 | `download_client_tags` | `download_client_id` FK cascade, `tag_id` FK cascade | PK(`download_client_id`, `tag_id`); index(`tag_id`) |
-| `downloads` | `id` int PK, `movie_id` int FK cascade, `show_id` int null FK cascade, `movie_profile_id` int null FK set null, `show_profile_id` int null FK set null, `indexer_id` int null FK set null, `download_client_id` int null FK set null, `client_download_id` text (qBittorrent hash lower case, SABnzbd id exact), `release_title`, `quality_id` int, `custom_format_score` int default 0, `size` int, `state` text, `error` null, `attempts` int default 0, `grabbed_at`, `completed_at` null, `imported_at` null, `client_item_added` bool default false, `content_path` text null, `tracked_progress` real default 0, `last_progress_at` int null, `missing_polls` int default 0, `import_plan` json null | partial unique(`download_client_id`, `client_download_id`) where `state` not in (`imported`, `failed`, `removed`); index(`state`); index(`movie_id`); index(`show_id`) |
+| `downloads` | `id` int PK, `movie_id` int FK cascade, `show_id` int null FK cascade, `movie_profile_id` int null FK set null, `show_profile_id` int null FK set null, `indexer_id` int null FK set null, `download_client_id` int null FK set null, `client_download_id` text (qBittorrent hash lower case, SABnzbd id exact), `release_title`, `indexer_flags` json null, `quality_id` int, `custom_format_score` int default 0, `size` int, `state` text, `error` null, `attempts` int default 0, `grabbed_at`, `completed_at` null, `imported_at` null, `client_item_added` bool default false, `content_path` text null, `tracked_progress` real default 0, `last_progress_at` int null, `missing_polls` int default 0, `import_plan` json null | partial unique(`download_client_id`, `client_download_id`) where `state` not in (`imported`, `failed`, `removed`); index(`state`); index(`movie_id`); index(`show_id`) |
 | `blocklist` | `id` int PK, `movie_id` int null FK cascade, `show_id` int null FK cascade, `release_title`, `release_title_normalized`, `indexer_id` int null FK set null, `reason`, `created_at` | check: exactly one of `movie_id` and `show_id` is set; partial unique(`movie_id`, `release_title_normalized`) where `movie_id` is not null; partial unique(`show_id`, `release_title_normalized`) where `show_id` is not null; index(`movie_id`); index(`show_id`) |
 
 `release_title_normalized` is the blocklist key: the title lower-cased with
@@ -183,6 +183,16 @@ counts consecutive polls missing from the client.
 `downloads.import_plan` from migration `m0045_download_import_plan` (issue
 #556) holds the planned target paths of an import that is in progress. It is
 written before any file moves and cleared when the import is recorded.
+
+`downloads.indexer_flags`, `movie_files.indexer_flags` and
+`episode_files.indexer_flags` from migration `m0051_indexer_flags` (issue
+#553) store the Radarr indexer flags of the release as a JSON array of flag
+values. A grab stores the flags the indexer reported on its download row and
+the import copies them to the file row. Null means the flags are unknown:
+rows written before the migration, files adopted from disk, and files from a
+source that reported no usable flags. An empty array is known to have no
+flags.
+
 `download_clients.unreachable_polls` counts consecutive polls that could not
 reach the client; at three or more the client is unhealthy, and a reachable
 poll resets it to zero.
@@ -400,7 +410,7 @@ in [03-domain-model.md](03-domain-model.md#tv-m7).
 | `show_tags` | `show_id` FK cascade, `tag_id` FK cascade | PK(`show_id`, `tag_id`); index(`tag_id`) |
 | `seasons` | `show_id` int FK cascade, `season_number` int (0 is the specials), `monitored` bool | PK(`show_id`, `season_number`) |
 | `episodes` | `id` int PK, `show_id` int, `season_number` int, `episode_number` int, `absolute_number` int null, `title`, `overview` null, `air_date` text null (date), `air_date_utc` null, `runtime` int null, `tvdb_id` int null, `tmdb_id` int null, `monitored` bool, `added_at`, `updated_at`, `last_search_at` text null | unique(`show_id`, `season_number`, `episode_number`); FK(`show_id`, `season_number`) to `seasons` cascade; unique(`tvdb_id`); unique(`tmdb_id`); index(`air_date`); index(`show_id`, `absolute_number`) |
-| `episode_files` | `id` int PK, `show_id` int FK cascade, `relative_path` text (from the show folder, for example `Season 1/Show - S01E01 - Title WEBDL-1080p.mkv`), `size` int, `quality_id` int, `release_group` null, `scene_name` null, `media_info` json null, `languages` json null, `show_profile_id` int null FK set null, `added_at` | unique(`show_id`, `relative_path`); index(`show_profile_id`) |
+| `episode_files` | `id` int PK, `show_id` int FK cascade, `relative_path` text (from the show folder, for example `Season 1/Show - S01E01 - Title WEBDL-1080p.mkv`), `size` int, `quality_id` int, `release_group` null, `scene_name` null, `media_info` json null, `languages` json null, `indexer_flags` json null, `show_profile_id` int null FK set null, `added_at` | unique(`show_id`, `relative_path`); index(`show_profile_id`) |
 | `episode_file_episodes` | `episode_file_id` int FK cascade, `episode_id` int FK cascade | PK(`episode_file_id`, `episode_id`); index(`episode_id`) |
 | `download_episodes` | `download_id` int FK cascade, `episode_id` int FK cascade | PK(`download_id`, `episode_id`); index(`episode_id`) |
 

@@ -442,6 +442,9 @@ pub struct NewFile {
     pub release_group: Option<String>,
     /// The edition parsed from the release name or reported by the source.
     pub edition: Option<String>,
+    /// Radarr indexer flags of the release the file came from. `None` when
+    /// unknown.
+    pub indexer_flags: Option<Vec<i32>>,
 }
 
 /// Adds a movie with its profiles (the first is primary) and tags in one
@@ -534,6 +537,10 @@ pub async fn create_with_files(
     }
     for (index, file) in files.iter().enumerate() {
         let languages = (!file.languages.is_empty()).then(|| serde_json::json!(file.languages));
+        let indexer_flags = file
+            .indexer_flags
+            .as_ref()
+            .map(|flags| serde_json::json!(flags));
         movie_files::ActiveModel {
             movie_id: Set(movie.id),
             relative_path: Set(file.relative_path.clone()),
@@ -543,6 +550,7 @@ pub async fn create_with_files(
             edition: Set(file.edition.clone()),
             scene_name: Set(file.scene_name.clone()),
             languages: Set(languages),
+            indexer_flags: Set(indexer_flags),
             movie_profile_id: Set(primary_profile.filter(|_| index == 0)),
             added_at: Set(crate::now()),
             ..Default::default()
@@ -597,12 +605,23 @@ pub async fn adopt_files(
                 update.edition = Set(file.edition.clone());
                 changed = true;
             }
+            if existing.indexer_flags.is_none() && file.indexer_flags.is_some() {
+                update.indexer_flags = Set(file
+                    .indexer_flags
+                    .as_ref()
+                    .map(|flags| serde_json::json!(flags)));
+                changed = true;
+            }
             if changed {
                 known[index] = update.update(&txn).await?;
             }
             continue;
         }
         let languages = (!file.languages.is_empty()).then(|| serde_json::json!(file.languages));
+        let indexer_flags = file
+            .indexer_flags
+            .as_ref()
+            .map(|flags| serde_json::json!(flags));
         let row = movie_files::ActiveModel {
             movie_id: Set(movie_id),
             relative_path: Set(file.relative_path.clone()),
@@ -612,6 +631,7 @@ pub async fn adopt_files(
             edition: Set(file.edition.clone()),
             scene_name: Set(file.scene_name.clone()),
             languages: Set(languages),
+            indexer_flags: Set(indexer_flags),
             movie_profile_id: Set(None),
             added_at: Set(crate::now()),
             ..Default::default()
@@ -661,6 +681,10 @@ pub async fn replace_file(
     }
     movie_files::Entity::delete_by_id(old.id).exec(&txn).await?;
     let languages = (!file.languages.is_empty()).then(|| serde_json::json!(file.languages));
+    let indexer_flags = file
+        .indexer_flags
+        .as_ref()
+        .map(|flags| serde_json::json!(flags));
     let row = movie_files::ActiveModel {
         movie_id: Set(old.movie_id),
         relative_path: Set(file.relative_path.clone()),
@@ -670,6 +694,7 @@ pub async fn replace_file(
         edition: Set(file.edition.clone()),
         scene_name: Set(file.scene_name.clone()),
         languages: Set(languages),
+        indexer_flags: Set(indexer_flags),
         movie_profile_id: Set(Some(profile_id)),
         added_at: Set(crate::now()),
         ..Default::default()
@@ -1270,6 +1295,7 @@ mod tests {
             scene_name: None,
             release_group: None,
             edition: None,
+            indexer_flags: None,
         }
     }
 
@@ -1308,6 +1334,7 @@ mod tests {
             scene_name: Some("The.Matrix.1999.Directors.Cut.1080p.BluRay.x264-SPARKS".into()),
             release_group: Some("SPARKS".into()),
             edition: Some("Directors Cut".into()),
+            indexer_flags: None,
         };
         adopt_files(&db, id, &[file]).await.unwrap();
         let stored = files_of(&db, id).await.unwrap();
@@ -1334,6 +1361,7 @@ mod tests {
                 scene_name: scene.map(str::to_owned),
                 release_group: group.map(str::to_owned),
                 edition: edition.map(str::to_owned),
+                indexer_flags: None,
             };
         adopt_files(
             &db,

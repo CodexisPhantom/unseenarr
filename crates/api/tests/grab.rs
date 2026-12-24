@@ -247,6 +247,7 @@ fn cached_release(movie_id: i32, movie_profile_id: i32, accepted: bool) -> Cache
         indexer_name: "Alpha".to_owned(),
         guid: "guid:matrix".to_owned(),
         title: "The.Matrix.1999.1080p.BluRay".to_owned(),
+        indexer_flags: Vec::new(),
         download_url: None,
         magnet_url: Some(format!(
             "magnet:?xt=urn:btih:{HASH}&dn=The.Matrix.1999.1080p.BluRay"
@@ -267,10 +268,9 @@ async fn grab_sends_the_release_with_the_client_category_and_records_it() {
     let app = App::new(SearchCache::new()).await;
     let (movie_id, movie_profile_id) = app.seed_movie().await;
     let client_id = app.add_client(&server).await;
-    app.state.search_cache.insert(
-        "rel1".into(),
-        cached_release(movie_id, movie_profile_id, true),
-    );
+    let mut release = cached_release(movie_id, movie_profile_id, true);
+    release.indexer_flags = vec![1, 32];
+    app.state.search_cache.insert("rel1".into(), release);
     let (status, reply) = app
         .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
         .await;
@@ -285,6 +285,7 @@ async fn grab_sends_the_release_with_the_client_category_and_records_it() {
     assert_eq!(download.client_download_id, HASH);
     assert_eq!(download.movie_profile_id, Some(movie_profile_id));
     assert_eq!(download.release_title, "The.Matrix.1999.1080p.BluRay");
+    assert_eq!(download.indexer_flags, Some(json!([1, 32])));
     let entries = history::Entity::find().all(&app.state.db).await.unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].event, "grabbed");
@@ -560,6 +561,7 @@ async fn a_grab_once_the_cutoff_is_met_is_refused() {
             release_group: None,
             edition: None,
             languages: Vec::new(),
+            indexer_flags: None,
         }],
     )
     .await
@@ -635,6 +637,7 @@ async fn a_refused_recheck_leaves_a_shared_client_item_and_sends_nothing() {
             release_group: None,
             edition: None,
             languages: Vec::new(),
+            indexer_flags: None,
         }],
     )
     .await
@@ -703,6 +706,7 @@ async fn a_proper_grab_upgrades_a_movie_file_at_cutoff() {
             release_group: None,
             edition: None,
             languages: Vec::new(),
+            indexer_flags: None,
         }],
     )
     .await

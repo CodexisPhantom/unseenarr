@@ -125,6 +125,27 @@ guide map form (`{"value": 1080}`), and serialize in the list form.
 - A test endpoint takes a release name and returns the matching formats and
   the score per profile.
 
+### Indexer flags on existing files
+
+The indexer flags of a grabbed release are stored on the `downloads` row and
+copied to the `movie_files` or `episode_files` row the import records
+(migration `m0051_indexer_flags`, [04-database.md](04-database.md)). Scoring
+an existing file uses those stored flags, so an imported file scores the same
+as the release it came from. An empty stored list means the release had no
+flags.
+
+A file with a null `indexer_flags` column has unknown flags: rows created
+before the migration, files adopted from disk, and files from a Radarr or
+Sonarr import whose `indexerFlags` was absent or unreadable. When the
+comparison reaches a file with unknown flags, `IndexerFlagSpecification`
+conditions are ignored on both sides of that comparison: the condition
+neither matches nor blocks, a format made only of flag conditions does not
+match, and a format with other conditions is judged on those conditions
+alone. A TV release covering several episodes ignores flag conditions for the
+whole comparison when any covered existing file has unknown flags. The same
+unknown rule applies when the release is scored for the compat API and when
+a grab rechecks a cached release.
+
 ## TRaSH guides
 
 Unseenarr reads the JSON that the TRaSH guides publish in their repository

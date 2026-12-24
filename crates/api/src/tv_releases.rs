@@ -42,6 +42,7 @@ use crate::indexer_backoff::{
 use crate::proxy::indexer_client;
 use crate::releases::{
     IndexerSearchError, ReleaseRejection, ReleaseScore, scored_formats_for_profile,
+    stored_indexer_flags,
 };
 
 /// Query of the TV release searches.
@@ -433,7 +434,9 @@ pub(crate) fn existing_episode_files_from(
         } else {
             code_language_ids(&stored_languages, None)
         };
+        let stored_flags = stored_indexer_flags(file.indexer_flags.as_ref());
         let mut info = release_info_from_parsed_tv(&name, &parsed, &language_ids, file.size, &[]);
+        info.indexer_flags = stored_flags.as_deref();
         if let Some(group) = file.release_group.as_deref() {
             info.release_group = Some(group);
         }
@@ -442,6 +445,7 @@ pub(crate) fn existing_episode_files_from(
                 quality: Quality::from_id(file.quality_id).unwrap_or(Quality::Unknown),
                 version: parsed.version,
                 custom_format_score: score_release(scored_formats, &info),
+                indexer_flags_known: stored_flags.is_some(),
             },
             covers: linked.len(),
         };
@@ -913,6 +917,7 @@ pub(crate) async fn search_tv(
                 indexer_name: fetched_item.indexer_name.clone(),
                 guid: raw.guid().to_owned(),
                 title: raw.title().to_owned(),
+                indexer_flags: raw.indexer_flags().to_vec(),
                 download_url,
                 magnet_url,
                 info_hash,

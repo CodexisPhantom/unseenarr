@@ -2652,3 +2652,199 @@ async fn an_imported_file_scores_the_same_as_the_release_it_came_from() {
     assert_eq!(release["accepted"], false, "{reply}");
     assert_eq!(release["rejections"][0]["code"], "not_an_upgrade");
 }
+
+async fn add_freeleech_format_and_profile(fx: &Fixture, name: &str) -> i64 {
+    let now = db::now();
+    let format = custom_formats::ActiveModel {
+        name: Set("FreeLeech".into()),
+        include_when_renaming: Set(false),
+        specifications: Set(json!([{
+            "name": "FreeLeech",
+            "implementation": "IndexerFlagSpecification",
+            "negate": false,
+            "required": true,
+            "fields": [{ "name": "value", "value": 1 }]
+        }])),
+        trash_id: Set(None),
+        trash_synced: Set(false),
+        created_at: Set(now.clone()),
+        updated_at: Set(now.clone()),
+        ..Default::default()
+    }
+    .insert(&fx.app.state.db)
+    .await
+    .unwrap();
+    let (status, profile) = fx
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/quality-profiles",
+            Some(json!({
+                "name": name,
+                "upgradeAllowed": true,
+                "cutoff": 7,
+                "minFormatScore": 0,
+                "cutoffFormatScore": 200,
+                "minUpgradeFormatScore": 100,
+                "formatScores": [
+                    { "customFormatId": format.id, "score": 100 }
+                ],
+                "items": [
+                    { "type": "quality", "qualityId": 3, "allowed": true },
+                    { "type": "quality", "qualityId": 7, "allowed": true }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{profile}");
+    profile["id"].as_i64().unwrap()
+}
+
+fn flagged_movie_feed(title: &str, guid: &str) -> String {
+    let size = 8000 * MIB;
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>{title}</title>
+      <guid>{guid}</guid>
+      <size>{size}</size>
+      <enclosure url="http://idx.test/{guid}" length="{size}" type="application/x-bittorrent" />
+      <torznab:attr name="seeders" value="100" />
+      <torznab:attr name="downloadvolumefactor" value="0" />
+      <torznab:attr name="uploadvolumefactor" value="1" />
+    </item>
+  </channel>
+</rss>
+"#
+    )
+}
+
+#[tokio::test]
+async fn an_imported_movie_file_keeps_its_flags_and_the_same_flagged_release_is_not_an_upgrade() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let profile_id = add_freeleech_format_and_profile(&fx, "Flagged Movie").await;
+    let movie = fx.add_matrix(&[profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap() as i32;
+    let movie_profile_id = movie["profiles"][0]["id"].as_i64().unwrap() as i32;
+    let release_title = "The.Matrix.1999.1080p.BluRay.x264-FREE";
+
+    let source_dir = tempfile::tempdir().unwrap();
+    let source = source_dir.path().join(format!("{release_title}.mkv"));
+    std::fs::write(&source, b"movie").unwrap();
+    let download = db::downloads::create_with_indexer_flags(
+        &fx.app.state.db,
+        db::downloads::NewDownload {
+            movie_id,
+            movie_profile_id: Some(movie_profile_id),
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "flagged-movie-file".into(),
+            release_title: release_title.into(),
+            quality_id: 7,
+            custom_format_score: 100,
+            size: 8000 * MIB as i64,
+            state: "completed".into(),
+        },
+        &[1],
+    )
+    .await
+    .unwrap();
+    assert_eq!(download.indexer_flags, Some(json!([1])));
+    db::downloads::set_content_path(&fx.app.state.db, download.id, &source.to_string_lossy())
+        .await
+        .unwrap();
+    api::importer::import_one(&fx.app.state, download.id)
+        .await
+        .unwrap();
+
+    let files = db::movies::files_of(&fx.app.state.db, movie_id)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].indexer_flags, Some(json!([1])));
+
+    let server = MockServer::start().await;
+    mount_torznab(
+        &server,
+        "flag-key",
+        flagged_movie_feed(release_title, "same-flagged-release"),
+    )
+    .await;
+    fx.add_indexer(json!({
+        "name": "FlagIdx",
+        "url": server.uri(),
+        "apiKey": "flag-key",
+    }))
+    .await;
+
+    let (status, reply) = fx
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{movie_id}/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let release = &reply["releases"][0];
+    assert_eq!(release["score"]["customFormatScore"], 100, "{reply}");
+    assert_eq!(release["accepted"], false, "{reply}");
+    assert_eq!(release["rejections"][0]["code"], "not_an_upgrade");
+}
+
+#[tokio::test]
+async fn a_movie_file_without_stored_flags_ignores_indexer_flag_conditions() {
+    let tmdb = MockServer::start().await;
+    let fx = Fixture::new(&tmdb).await;
+    let profile_id = add_freeleech_format_and_profile(&fx, "Unknown Flags Movie").await;
+    let movie = fx.add_matrix(&[profile_id]).await;
+    let movie_id = movie["id"].as_i64().unwrap() as i32;
+    let movie_profile_id = movie["profiles"][0]["id"].as_i64().unwrap() as i32;
+    let release_title = "The.Matrix.1999.1080p.BluRay.x264-FREE";
+    movie_files::ActiveModel {
+        movie_id: Set(movie_id),
+        relative_path: Set(format!("{release_title}.mkv")),
+        size: Set(8000 * MIB as i64),
+        quality_id: Set(7),
+        release_group: Set(Some("FREE".into())),
+        scene_name: Set(Some(release_title.into())),
+        movie_profile_id: Set(Some(movie_profile_id)),
+        added_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&fx.app.state.db)
+    .await
+    .unwrap();
+
+    let server = MockServer::start().await;
+    mount_torznab(
+        &server,
+        "flag-key",
+        flagged_movie_feed(release_title, "unknown-file-flag-release"),
+    )
+    .await;
+    fx.add_indexer(json!({
+        "name": "FlagIdx",
+        "url": server.uri(),
+        "apiKey": "flag-key",
+    }))
+    .await;
+
+    let (status, reply) = fx
+        .app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/movies/{movie_id}/releases"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let release = &reply["releases"][0];
+    assert_eq!(release["score"]["customFormatScore"], 0, "{reply}");
+    assert_eq!(release["customFormats"], json!([]), "{reply}");
+    assert_eq!(release["accepted"], false, "{reply}");
+    assert_eq!(release["rejections"][0]["code"], "not_an_upgrade");
+}
