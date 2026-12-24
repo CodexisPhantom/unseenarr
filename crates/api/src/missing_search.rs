@@ -73,6 +73,91 @@ fn episode_search_key(show_profile_id: Option<i32>, episode_id: i32) -> String {
     }
 }
 
+struct WantedShow {
+    show: db::entities::shows::Model,
+    show_profile_id: Option<i32>,
+    episodes: Vec<db::entities::episodes::Model>,
+    wanted_ids: HashSet<i32>,
+}
+
+async fn wanted_show(
+    state: &AppState,
+    show: &db::entities::shows::Model,
+    today: &str,
+) -> Result<WantedShow, Problem> {
+    let input = tv_scoring_input(state, show.id, None).await?;
+    let episodes = db::shows::episodes_of(&state.db, show.id)
+        .await
+        .map_err(internal)?;
+    let existing =
+        existing_episode_files(state, show.id, input.show_profile_id, &input.scored_formats)
+            .await?;
+    let refs = tv_episode_refs(&episodes);
+    let wanted_ids: HashSet<i32> = refs
+        .iter()
+        .zip(episodes.iter())
+        .filter(|(episode, _)| {
+            episode_is_wanted(
+                episode,
+                existing.get(&episode.id).map(|file| file.existing),
+                &input.profile,
+                input.upgrade_allowed,
+                today,
+            )
+        })
+        .map(|(episode, _)| episode.id)
+        .collect();
+    Ok(WantedShow {
+        show: show.clone(),
+        show_profile_id: input.show_profile_id,
+        episodes,
+        wanted_ids,
+    })
+}
+
+fn season_wanted_ids(show: &WantedShow, season: i32) -> Vec<i32> {
+    show.episodes
+        .iter()
+        .filter(|episode| episode.season_number == season && show.wanted_ids.contains(&episode.id))
+        .map(|episode| episode.id)
+        .collect()
+}
+
+fn season_whole_wanted(show: &WantedShow, season: i32) -> bool {
+    let mut any = false;
+    for episode in show
+        .episodes
+        .iter()
+        .filter(|episode| episode.season_number == season)
+    {
+        any = true;
+        if !show.wanted_ids.contains(&episode.id) {
+            return false;
+        }
+    }
+    any
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct RunOrder {
+    kind: u8,
+    title: String,
+    number: i32,
+    sub_number: i32,
+    id: i32,
+}
+
+enum RunKind {
+    Movie(db::movies::Wanted),
+    Episode { show_index: usize, episode_id: i32 },
+}
+
+struct RunItem {
+    last_search_at: Option<String>,
+    order: RunOrder,
+    kind: RunKind,
+}
+
 /// What one search did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -83,8 +168,13 @@ pub struct SearchSummary {
     pub grabbed: u32,
 }
 
-/// The scheduler run: searches the wanted items, newest first, up to the run
-/// limit. A failing indexer or grab is logged and does not end the run.
+/// The scheduler run: searches the wanted items, never-searched first and
+/// then by the oldest stored search time, up to the run limit
+/// (docs/07-release-scoring.md, "Missing search order"). Movie profiles and
+/// episodes share the order, which lives in the database so it survives a
+/// restart. Each attempted item records its search time whatever the result,
+/// so an item that finds no release does not stay at the front. A failing
+/// indexer or grab is logged and does not end the run.
 pub async fn run(state: &AppState) -> Result<SearchSummary, String> {
     if crate::automation::paused(state).await {
         tracing::info!("missing search skipped because automation is paused");
@@ -99,92 +189,286 @@ pub async fn run(state: &AppState) -> Result<SearchSummary, String> {
     let wanted = db::movies::wanted(&state.db, usize::MAX)
         .await
         .map_err(|error| error.to_string())?;
-    let mut summary = SearchSummary::default();
+    let mut queue = Vec::new();
     for item in wanted {
-        if summary.searched as usize >= limit {
-            break;
-        }
-        let movie = &item.movie;
-        if !is_available(
-            &movie.model.minimum_availability,
-            movie.model.in_cinemas.as_deref(),
-            movie.model.digital_release.as_deref(),
-            movie.model.physical_release.as_deref(),
-            &today,
-        ) {
-            continue;
-        }
-        match profile_wanted(state, movie, &item.profile).await {
-            Ok(true) => {}
-            Ok(false) => continue,
+        queue.push(RunItem {
+            last_search_at: item.profile.last_search_at.clone(),
+            order: RunOrder {
+                kind: 1,
+                title: item.movie.model.sort_title.clone(),
+                number: i32::from(!item.profile.is_primary),
+                sub_number: item.profile.id,
+                id: item.movie.model.id,
+            },
+            kind: RunKind::Movie(item),
+        });
+    }
+    let mut shows: Vec<WantedShow> = Vec::new();
+    let show_models = db::shows::list(&state.db)
+        .await
+        .map_err(|error| error.to_string())?;
+    for show in show_models.into_iter().filter(|show| show.monitored) {
+        let context = match wanted_show(state, &show, &today).await {
+            Ok(context) => context,
             Err(problem) => {
                 tracing::warn!(
-                    movie_id = movie.model.id,
-                    movie_profile_id = item.profile.id,
+                    show_id = show.id,
                     detail = %problem.title,
-                    "missing search could not score the existing file"
+                    "missing search could not read the show's wanted episodes"
                 );
                 continue;
             }
-        }
-        let Some(_guard) = InFlightGuard::claim(format!("movie-profile:{}", item.profile.id))
-        else {
-            continue;
         };
-        if db::downloads::has_active_for_profile(&state.db, item.profile.id)
-            .await
-            .map_err(|error| error.to_string())?
-        {
-            continue;
-        }
-        if summary.searched > 0 && delay > 0 {
-            tokio::time::sleep(Duration::from_millis(delay)).await;
-        }
-        summary.searched += 1;
-        match search_movie_profile(
-            state.clone(),
-            movie.clone(),
-            Some(item.profile.id),
-            crate::events::SYSTEM_ACTOR,
-        )
-        .await
-        {
-            Ok(found) => {
-                summary.grabbed +=
-                    grab_best(state, &found.releases, crate::events::SYSTEM_ACTOR).await;
-            }
-            Err(problem) => {
-                tracing::warn!(
-                    movie_id = movie.model.id,
-                    movie_profile_id = item.profile.id,
-                    detail = %problem.title,
-                    "missing search failed for a movie profile"
-                );
-            }
+        let show_index = shows.len();
+        let title = context.show.sort_title.clone();
+        let episodes: Vec<_> = context
+            .episodes
+            .iter()
+            .filter(|episode| context.wanted_ids.contains(&episode.id))
+            .map(|episode| {
+                (
+                    episode.id,
+                    episode.season_number,
+                    episode.episode_number,
+                    episode.last_search_at.clone(),
+                )
+            })
+            .collect();
+        shows.push(context);
+        for (episode_id, season_number, episode_number, last_search_at) in episodes {
+            queue.push(RunItem {
+                last_search_at,
+                order: RunOrder {
+                    kind: 0,
+                    title: title.clone(),
+                    number: season_number,
+                    sub_number: episode_number,
+                    id: episode_id,
+                },
+                kind: RunKind::Episode {
+                    show_index,
+                    episode_id,
+                },
+            });
         }
     }
+    queue.sort_by(|a, b| {
+        a.last_search_at
+            .cmp(&b.last_search_at)
+            .then_with(|| a.order.cmp(&b.order))
+    });
 
-    // Wanted episodes of monitored shows share the run limit.
-    if (summary.searched as usize) < limit {
-        let shows = db::shows::list(&state.db)
-            .await
-            .map_err(|error| error.to_string())?;
-        for show in shows.iter().filter(|show| show.monitored) {
-            let remaining = limit - summary.searched as usize;
-            if remaining == 0 {
-                break;
+    let mut summary = SearchSummary::default();
+    let mut requests = 0usize;
+    let mut handled_episodes: HashSet<i32> = HashSet::new();
+    let mut searched_seasons: HashSet<(usize, i32)> = HashSet::new();
+    for item in queue {
+        if summary.searched as usize >= limit {
+            break;
+        }
+        match item.kind {
+            RunKind::Movie(item) => {
+                let movie = &item.movie;
+                if !is_available(
+                    &movie.model.minimum_availability,
+                    movie.model.in_cinemas.as_deref(),
+                    movie.model.digital_release.as_deref(),
+                    movie.model.physical_release.as_deref(),
+                    &today,
+                ) {
+                    continue;
+                }
+                match profile_wanted(state, movie, &item.profile).await {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(problem) => {
+                        tracing::warn!(
+                            movie_id = movie.model.id,
+                            movie_profile_id = item.profile.id,
+                            detail = %problem.title,
+                            "missing search could not score the existing file"
+                        );
+                        continue;
+                    }
+                }
+                let Some(_guard) =
+                    InFlightGuard::claim(format!("movie-profile:{}", item.profile.id))
+                else {
+                    continue;
+                };
+                if db::downloads::has_active_for_profile(&state.db, item.profile.id)
+                    .await
+                    .map_err(|error| error.to_string())?
+                {
+                    continue;
+                }
+                if requests > 0 {
+                    sleep_delay(delay).await;
+                }
+                requests += 1;
+                summary.searched += 1;
+                let searched_at = db::now();
+                db::movies::mark_profile_searched(&state.db, item.profile.id, &searched_at)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                match search_movie_profile(
+                    state.clone(),
+                    movie.clone(),
+                    Some(item.profile.id),
+                    crate::events::SYSTEM_ACTOR,
+                )
+                .await
+                {
+                    Ok(found) => {
+                        summary.grabbed +=
+                            grab_best(state, &found.releases, crate::events::SYSTEM_ACTOR).await;
+                    }
+                    Err(problem) => {
+                        tracing::warn!(
+                            movie_id = movie.model.id,
+                            movie_profile_id = item.profile.id,
+                            detail = %problem.title,
+                            "missing search failed for a movie profile"
+                        );
+                    }
+                }
             }
-            let extra = search_show_missing(
-                state,
-                show,
-                remaining,
-                delay,
-                summary.searched > 0,
-                crate::events::SYSTEM_ACTOR,
-            )
-            .await;
-            summary.searched += extra.searched;
-            summary.grabbed += extra.grabbed;
+            RunKind::Episode {
+                show_index,
+                episode_id,
+            } => {
+                if handled_episodes.contains(&episode_id) {
+                    continue;
+                }
+                let show_context = &shows[show_index];
+                let Some(episode) = show_context
+                    .episodes
+                    .iter()
+                    .find(|episode| episode.id == episode_id)
+                    .cloned()
+                else {
+                    continue;
+                };
+                let season = episode.season_number;
+                let mut counted = false;
+                if season_whole_wanted(show_context, season)
+                    && !searched_seasons.contains(&(show_index, season))
+                    && let Some(_season_guard) = InFlightGuard::claim(format!(
+                        "show-season:{}:{season}",
+                        show_context.show.id
+                    ))
+                {
+                    let show_id = show_context.show.id;
+                    let show = show_context.show.clone();
+                    let episodes = show_context.episodes.clone();
+                    let season_ids = season_wanted_ids(show_context, season);
+                    if requests > 0 {
+                        sleep_delay(delay).await;
+                    }
+                    requests += 1;
+                    summary.searched += 1;
+                    counted = true;
+                    searched_seasons.insert((show_index, season));
+                    let result = search_tv(
+                        state.clone(),
+                        show,
+                        episodes,
+                        TvTarget::Season(season),
+                        None,
+                        false,
+                        crate::events::SYSTEM_ACTOR,
+                    )
+                    .await;
+                    let searched_at = db::now();
+                    db::shows::mark_episodes_searched(&state.db, &season_ids, &searched_at)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    let mut season_grabbed = false;
+                    match result {
+                        Ok(found) => {
+                            let grabbed =
+                                grab_best_tv(state, &found.releases, crate::events::SYSTEM_ACTOR)
+                                    .await;
+                            summary.grabbed += grabbed;
+                            season_grabbed = grabbed > 0;
+                        }
+                        Err(problem) => {
+                            tracing::warn!(
+                                show_id,
+                                season,
+                                detail = %problem.title,
+                                "season search failed"
+                            );
+                        }
+                    }
+                    if season_grabbed {
+                        handled_episodes.extend(season_ids);
+                        continue;
+                    }
+                }
+                let show_context = &shows[show_index];
+                let Some(_guard) = InFlightGuard::claim(episode_search_key(
+                    show_context.show_profile_id,
+                    episode_id,
+                )) else {
+                    continue;
+                };
+                let active = match show_context.show_profile_id {
+                    Some(link) => {
+                        db::downloads::has_active_for_show_profile(&state.db, link, &[episode_id])
+                            .await
+                    }
+                    None => db::downloads::has_active_for_episodes(&state.db, &[episode_id]).await,
+                };
+                match active {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            episode_id,
+                            %error,
+                            "missing episode search failed"
+                        );
+                        continue;
+                    }
+                }
+                if requests > 0 {
+                    sleep_delay(delay).await;
+                }
+                requests += 1;
+                if !counted {
+                    summary.searched += 1;
+                }
+                let searched_at = db::now();
+                db::shows::mark_episode_searched(&state.db, episode_id, &searched_at)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let show = show_context.show.clone();
+                let episodes = show_context.episodes.clone();
+                match search_tv(
+                    state.clone(),
+                    show,
+                    episodes,
+                    TvTarget::Episode(episode_id),
+                    None,
+                    false,
+                    crate::events::SYSTEM_ACTOR,
+                )
+                .await
+                {
+                    Ok(found) => {
+                        summary.grabbed +=
+                            grab_best_tv(state, &found.releases, crate::events::SYSTEM_ACTOR).await;
+                    }
+                    Err(problem) => {
+                        tracing::warn!(
+                            episode_id,
+                            detail = %problem.title,
+                            "episode search failed"
+                        );
+                    }
+                }
+            }
         }
     }
     Ok(summary)

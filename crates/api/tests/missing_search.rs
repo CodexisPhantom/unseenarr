@@ -1,11 +1,14 @@
 //! Automatic search for missing monitored movies (issue #69,
 //! docs/06-state-machines.md).
+use std::collections::BTreeMap;
+use std::time::Duration;
+
 use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
-use db::entities::{history, quality_profiles, root_folders};
+use db::entities::{episodes, history, movie_profiles, quality_profiles, root_folders};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -650,4 +653,187 @@ async fn a_setting_read_error_fails_closed_as_paused() {
         api::missing_search::SearchSummary::default()
     );
     api::rss::run(&state).await.unwrap();
+}
+
+async fn mount_empty_indexer(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .respond_with(xml(JACKETT_CAPS))
+        .mount(server)
+        .await;
+    let empty = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel></channel>
+</rss>
+"#;
+    for endpoint in ["movie", "tvsearch"] {
+        Mock::given(method("GET"))
+            .and(query_param("t", endpoint))
+            .respond_with(xml(empty))
+            .mount(server)
+            .await;
+    }
+}
+
+async fn seed_wanted_show(app: &App) -> (i32, i32) {
+    let folder = root_folders::ActiveModel {
+        path: Set("/tv".into()),
+        media_kind: Set("show".into()),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    let show = db::shows::create(
+        &app.state.db,
+        db::shows::NewShow {
+            metadata: db::shows::Metadata {
+                tmdb_id: 1399,
+                tvdb_id: Some(78804),
+                imdb_id: Some("tt0944947".into()),
+                title: "Example Show".into(),
+                original_title: None,
+                sort_title: "example show".into(),
+                year: 2026,
+                overview: None,
+                runtime: Some(60),
+                status: "continuing".into(),
+                network: None,
+                poster_path: None,
+                seasons: vec![db::shows::SeasonMetadata {
+                    season_number: 1,
+                    episodes: vec![db::shows::EpisodeMetadata {
+                        tmdb_id: 0,
+                        tvdb_id: Some(7880401),
+                        episode_number: 1,
+                        absolute_number: Some(1),
+                        title: "Episode 1".into(),
+                        overview: None,
+                        air_date: Some("2020-01-01".into()),
+                        air_date_utc: Some("2020-01-01T00:00:00Z".into()),
+                        runtime: Some(60),
+                    }],
+                }],
+            },
+            metadata_provider: "tvdb".into(),
+            root_folder_id: folder.id,
+            folder_name: "Example Show".into(),
+            season_folder: true,
+            series_type: "standard".into(),
+            monitored: true,
+            monitor_new_items: "all".into(),
+            monitor_option: "all".into(),
+            quality_profile_ids: Vec::new(),
+            tag_ids: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let episode = db::shows::episodes_of(&app.state.db, show.id)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    (show.id, episode.id)
+}
+
+async fn search_times(state: &AppState) -> BTreeMap<String, String> {
+    let mut times = BTreeMap::new();
+    for profile in movie_profiles::Entity::find().all(&state.db).await.unwrap() {
+        if let Some(at) = profile.last_search_at {
+            times.insert(format!("movie-profile:{}", profile.id), at);
+        }
+    }
+    for episode in episodes::Entity::find().all(&state.db).await.unwrap() {
+        if let Some(at) = episode.last_search_at {
+            times.insert(format!("episode:{}", episode.id), at);
+        }
+    }
+    times
+}
+
+#[tokio::test]
+async fn wanted_items_share_the_oldest_search_order_across_runs_and_a_restart() {
+    let _serial = SERIAL.lock().await;
+    let indexer = MockServer::start().await;
+    mount_empty_indexer(&indexer).await;
+    let app = App::new().await;
+    for (offset, sort) in ["alpha", "beta", "gamma", "delta", "epsilon"]
+        .into_iter()
+        .enumerate()
+    {
+        app.seed_movie(
+            700 + offset as i32,
+            &format!("tt000070{offset}"),
+            &format!("Wanted {sort}"),
+            sort,
+            Dates::released(),
+        )
+        .await;
+    }
+    let (_, episode_id) = seed_wanted_show(&app).await;
+    app.add_indexer(&indexer).await;
+    db::settings::set_i64(&app.state.db, api::missing_search::INDEXER_DELAY_KEY, 0)
+        .await
+        .unwrap();
+    db::settings::set_i64(
+        &app.state.db,
+        api::missing_search::MISSING_SEARCH_LIMIT_KEY,
+        2,
+    )
+    .await
+    .unwrap();
+
+    let first = api::missing_search::run(&app.state).await.unwrap();
+    assert_eq!(first.searched, 2);
+    assert_eq!(first.grabbed, 0);
+    let after_first = search_times(&app.state).await;
+    assert_eq!(after_first.len(), 2, "one run searches only the limit");
+    let first_keys: Vec<String> = after_first.keys().cloned().collect();
+    assert!(
+        first_keys
+            .iter()
+            .any(|key| key == &format!("episode:{episode_id}")),
+        "the wanted episode shares the run limit with movies: {first_keys:?}"
+    );
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let second = api::missing_search::run(&app.state).await.unwrap();
+    assert_eq!(second.searched, 2);
+    let after_second = search_times(&app.state).await;
+    assert_eq!(
+        after_second.len(),
+        4,
+        "unsearched items come before repeats"
+    );
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let third = api::missing_search::run(&app.state).await.unwrap();
+    assert_eq!(third.searched, 2);
+    let before_restart = search_times(&app.state).await;
+    assert_eq!(
+        before_restart.len(),
+        6,
+        "every wanted item was searched once"
+    );
+    assert!(before_restart.contains_key(&format!("episode:{episode_id}")));
+
+    let dir = app._dir.path().to_path_buf();
+    app.state.db.clone().close().await.unwrap();
+    let db = db::connect(&dir).await.unwrap();
+    let restarted = AppState::new(db, "test secret", None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let fourth = api::missing_search::run(&restarted).await.unwrap();
+    assert_eq!(fourth.searched, 2);
+    let after_restart = search_times(&restarted).await;
+    let changed: Vec<String> = after_restart
+        .iter()
+        .filter(|(key, at)| before_restart.get(*key) != Some(*at))
+        .map(|(key, _)| key.clone())
+        .collect();
+    assert_eq!(
+        changed, first_keys,
+        "the oldest items stay first after a restart"
+    );
 }

@@ -206,6 +206,35 @@ and one of these is true:
   `minUpgradeFormatScore` more;
 - the quality and score are the same and the release is a higher revision.
 
+## Missing search order
+
+The scheduler records `last_search_at` on each wanted item: a
+`movie_profiles` row or an `episodes` row (migration
+`m0048_missing_search_order`). The column is null until the first search.
+Each run orders every wanted item of a monitored movie or show by:
+
+1. Never-searched items first (`last_search_at` null).
+2. Oldest `last_search_at` first.
+3. Episode items before movie profiles. Within episodes the tie breaks by
+   show sort title, season number, episode number and episode id. Within
+   movie profiles it breaks by movie sort title, primary profile first,
+   profile id and movie id.
+
+The order is one list across movie profiles and episodes. A run takes up to
+`search.missing_run_limit` items from the front. It writes the item's search
+time when its search is attempted, whether or not an indexer returns an
+acceptable release, so an item that finds nothing moves to the back for the
+next cycle instead of holding the front. An item skipped before a search
+(before minimum availability, no longer wanted, already downloading or in
+flight) keeps its previous time. Because the times are stored in the
+database, the order survives a restart.
+
+When every episode of a season is wanted, the first wanted episode of that
+season in a run searches the season pack first and records the time on every
+wanted episode of the season. If no pack is grabbed, that episode is then
+searched on its own in the same item turn, and the other wanted episodes of
+the season keep their own turns.
+
 ## Implementation notes
 
 The rules live in `crates/core/src/scoring.rs`, including the blocklist
