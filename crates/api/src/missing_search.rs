@@ -148,7 +148,7 @@ struct RunOrder {
 }
 
 enum RunKind {
-    Movie(db::movies::Wanted),
+    Movie(Box<db::movies::Wanted>),
     Episode { show_index: usize, episode_id: i32 },
 }
 
@@ -200,7 +200,7 @@ pub async fn run(state: &AppState) -> Result<SearchSummary, String> {
                 sub_number: item.profile.id,
                 id: item.movie.model.id,
             },
-            kind: RunKind::Movie(item),
+            kind: RunKind::Movie(Box::new(item)),
         });
     }
     let mut shows: Vec<WantedShow> = Vec::new();
