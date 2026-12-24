@@ -137,6 +137,10 @@ still seeding stays in the download client; deleting the title does not
 remove it. The Radarr and Sonarr compatible deletes follow the same rule
 ([14-compatibility.md](14-compatibility.md)).
 
+When the title folder or a file is already gone from disk, `deleteFiles=true`
+still succeeds and removes the record, without creating a timestamp folder in
+the recycle bin. A missing root folder stops the delete and changes nothing.
+
 ## History
 
 `GET /api/v1/history` (`queue:read`) returns one page of history rows,

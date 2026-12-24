@@ -2043,6 +2043,11 @@ async fn show_dir_for(state: &AppState, show: &shows::Model) -> Result<Option<Pa
         .await
         .map_err(failed)?
         .ok_or_else(|| failed("the show's root folder does not exist"))?;
+    crate::recycle_bin::check_root(&root.path)
+        .await
+        .map_err(|error| {
+            crate::recycle_bin::root_unavailable(std::path::Path::new(&root.path), error)
+        })?;
     Ok(movie_dir(&root.path, &show.folder_name))
 }
 

@@ -1250,6 +1250,16 @@ pub async fn delete_movie(
                 CompatError::internal()
             })?
             .path;
+        crate::recycle_bin::check_root(&root)
+            .await
+            .map_err(|error| {
+                tracing::error!(
+                    root = %root,
+                    %error,
+                    "radarr compat movie delete: root folder is not available"
+                );
+                CompatError::internal()
+            })?;
         Some(
             crate::movies::movie_dir(&root, &movie.folder_name).ok_or_else(|| {
                 tracing::error!("radarr compat movie delete: unsafe folder name");

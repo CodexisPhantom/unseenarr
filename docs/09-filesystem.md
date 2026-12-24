@@ -543,8 +543,12 @@ library files stay byte-identical, which is the test of #92.
   no library row is removed, and the response is 500
   `recycle_bin_discard_failed` with a detail saying so, so the surviving
   record is not a silently lost delete. Retrying after fixing the bin path
-  or permissions completes it. There is no restore from the UI (#136 put
-  it out of scope); a discarded entry is moved back by hand from
+  or permissions completes it. A title folder, movie file or episode file
+  that is already gone from disk counts as discarded: the discard succeeds
+  and creates no timestamp folder in the bin. A missing root folder is not
+  treated as a missing file: the delete fails without changing the library,
+  so an unmounted root never removes rows. There is no restore from the UI
+  (#136 put it out of scope); a discarded entry is moved back by hand from
   `<bin>/<UTC timestamp>/<relative path>` while it is still retained.
 - Extra files: sidecar subtitles only, in V1.
 - Case-insensitive and Windows filesystems: supported.

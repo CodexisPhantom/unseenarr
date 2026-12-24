@@ -801,11 +801,17 @@ pub async fn bulk_update_movies(
 }
 
 pub(crate) async fn root_path(state: &AppState, movie: &movies::Model) -> Result<String, Problem> {
-    Ok(db::root_folders::find(&state.db, movie.root_folder_id)
+    let root = db::root_folders::find(&state.db, movie.root_folder_id)
         .await
         .map_err(failed)?
         .ok_or_else(|| failed("movie without root folder"))?
-        .path)
+        .path;
+    crate::recycle_bin::check_root(&root)
+        .await
+        .map_err(|error| {
+            crate::recycle_bin::root_unavailable(std::path::Path::new(&root), error)
+        })?;
+    Ok(root)
 }
 
 /// Removes a movie from the library. With `deleteFiles=true` the movie's

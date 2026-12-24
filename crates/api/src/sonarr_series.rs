@@ -1346,6 +1346,16 @@ pub async fn delete_series(
                 CompatError::internal()
             })?
             .path;
+        crate::recycle_bin::check_root(&root)
+            .await
+            .map_err(|error| {
+                tracing::error!(
+                    root = %root,
+                    %error,
+                    "sonarr compat series delete: root folder is not available"
+                );
+                CompatError::internal()
+            })?;
         Some(
             crate::movies::movie_dir(&root, &show.folder_name).ok_or_else(|| {
                 tracing::error!("sonarr compat series delete: unsafe folder name");

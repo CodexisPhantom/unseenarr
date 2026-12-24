@@ -945,11 +945,17 @@ pub async fn bulk_update_shows(
 }
 
 async fn root_path(state: &AppState, show: &shows::Model) -> Result<String, Problem> {
-    Ok(db::root_folders::find(&state.db, show.root_folder_id)
+    let root = db::root_folders::find(&state.db, show.root_folder_id)
         .await
         .map_err(failed)?
         .ok_or_else(|| failed("show without root folder"))?
-        .path)
+        .path;
+    crate::recycle_bin::check_root(&root)
+        .await
+        .map_err(|error| {
+            crate::recycle_bin::root_unavailable(std::path::Path::new(&root), error)
+        })?;
+    Ok(root)
 }
 
 /// Removes a show from the library. With `deleteFiles=true` the show's

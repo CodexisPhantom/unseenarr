@@ -801,6 +801,77 @@ async fn imported_and_failed_download_rows_do_not_block_a_show_delete() {
 }
 
 #[tokio::test]
+async fn deleting_a_show_with_files_with_a_bin_works_when_the_folder_is_already_gone() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let show = add(&lib, "all").await;
+    let bin = tempfile::tempdir().unwrap();
+    db::settings::set_string(
+        &lib.app.state.db,
+        "recycle_bin.path",
+        &bin.path().to_string_lossy(),
+    )
+    .await
+    .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{SHOWS}/{}?deleteFiles=true", show["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(
+        std::fs::read_dir(bin.path()).unwrap().next().is_none(),
+        "no empty timestamp folder may be left in the bin"
+    );
+    let (status, _) = lib
+        .app
+        .owner(Method::GET, &format!("{SHOWS}/{}", show["id"]), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn deleting_a_show_with_files_fails_when_the_root_folder_is_missing() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let show = add(&lib, "all").await;
+    let bin = tempfile::tempdir().unwrap();
+    db::settings::set_string(
+        &lib.app.state.db,
+        "recycle_bin.path",
+        &bin.path().to_string_lossy(),
+    )
+    .await
+    .unwrap();
+    std::fs::remove_dir_all(lib.dir.path()).unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{SHOWS}/{}?deleteFiles=true", show["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+    assert_eq!(reply["code"], "recycle_bin_discard_failed", "{reply}");
+    let detail = reply["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("root folder"), "{detail}");
+    let (status, _) = lib
+        .app
+        .owner(Method::GET, &format!("{SHOWS}/{}", show["id"]), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "the show must survive");
+    assert!(std::fs::read_dir(bin.path()).unwrap().next().is_none());
+}
+
+#[tokio::test]
 async fn a_failed_show_folder_discard_deletes_nothing_and_says_so() {
     let server = MockServer::start().await;
     tmdb_show(&server).await;
