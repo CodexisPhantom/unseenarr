@@ -306,12 +306,13 @@ profile. See [14-compatibility.md](14-compatibility.md), section C.
 
 1. Start Unseenarr with the same `/data` mount as Radarr.
 2. Import from Radarr, or adopt the folders from disk.
-3. Keep automation off in Unseenarr while both apps run, so only one app
-   grabs releases.
+3. Under Settings, Automation, turn on Pause automatic searches and RSS while
+   both apps run. Unseenarr then skips its missing searches and RSS sync, so
+   only Radarr grabs releases. Manual searches in Unseenarr still work.
 4. Give Unseenarr its own qBittorrent category, or reuse Radarr's category
    only after you stop Radarr.
-5. Compare the libraries. Then stop Radarr, turn automation on in
-   Unseenarr, and point Seerr at Unseenarr. See
+5. Compare the libraries. Then stop Radarr, turn the pause off under
+   Settings, Automation, and point Seerr at Unseenarr. See
    [Seerr setup](#seerr-setup).
 6. Roll back any time before the switch by stopping Unseenarr and
    starting Radarr. Adoption never moved a file.
@@ -361,8 +362,10 @@ password entered again. A show in two Sonarr instances merges into one show
 with one profile per instance; the first source in the page order provides
 the primary profile. See [14-compatibility.md](14-compatibility.md), section C.
 
-Keep Sonarr running until the imported or adopted library checks out. Stop
-Sonarr before you let Unseenarr automation grab episodes into the same folders.
+Keep Sonarr running until the imported or adopted library checks out. While
+both apps run, turn on Pause automatic searches and RSS under Settings,
+Automation. Stop Sonarr, then turn the pause off before you let Unseenarr
+automation grab episodes into the same folders.
 
 ## Import indexers from Prowlarr
 

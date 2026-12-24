@@ -85,18 +85,19 @@ Settings. A missing row means the default below.
 | `scoring.retention_days` | `0`; `0` sets no limit. Above zero, Usenet releases older than this many days are rejected in scoring. The smaller positive limit of this setting and the retention an indexer advertises in its Newznab caps applies | `settings:manage` |
 | `downloads.stalled_timeout_minutes` | `360`; `0` is off | `settings:manage` |
 | `compat.refresh_interval_seconds` | `5`; minimum seconds between compat-triggered download client polls (`RefreshMonitoredDownloads`) and how long compat `/queue`, `/queue/status` and `/queue/details` reads reuse live client status, from 0 to 86400. `0` turns both bounds off. A value outside that range uses the default | `settings:manage` |
+| `automation.paused` | `false`; while `true`, automatic searches (the missing-search task, RSS sync, search on add, failed-download retry and compat search commands) are skipped. Manual search still runs. Stored in the database, so the pause survives a restart | `settings:manage` |
 | `tasks.rss_sync_interval_minutes` | `30` | `settings:manage` |
 | `tasks.missing_search_interval_hours` | `24` | `settings:manage` |
 | `tasks.metadata_refresh_interval_hours` | `24` | `settings:manage` |
 | `tasks.backup_interval_hours` | `24` | `settings:manage` |
 | `auth.session_days` | `30`; sliding session lifetime in days (1 to 3650). Read at startup, so a change applies after a restart | `settings:manage` |
 | `auth.require_two_factor` | `off` (`off`, `owners`, `all`) | `settings:manage` |
-| `mcp.enabled` | `true`; when `false`, `/mcp` answers 404. Read from `UNSEENARR_SETTING_MCP_ENABLED` or the `settings` table only; there is no settings API route yet | not editable through the API |
+| `mcp.enabled` | `true`; when `false`, `/mcp` answers 404. Environment-only: set `UNSEENARR_SETTING_MCP_ENABLED`. There is no settings route or form | not editable in the UI or API |
 | `subtitles.default_profile_id` | none | `subtitles:manage` |
 | `subtitles.minimum_score` | `60` | `subtitles:manage` |
 | `subtitles.exclude_machine_translated` | `true` | `subtitles:manage` |
 | `subtitles.opensubtitles.api_key`, `.username`, `.password` | none (secrets) | `subtitles:manage` |
-| `subtitles.opensubtitles.quota` | none; written by Unseenarr from the provider's last answer | not editable |
+| `subtitles.opensubtitles.quota` | none; written by Unseenarr from the provider's last answer. Internal state, not an operator setting | not editable |
 | `tasks.subtitle_search_interval_hours` | `24` | `settings:manage` |
 | `tasks.disk_scan_interval_hours` | `24` | `settings:manage` |
 | `requests.max_open_per_user` | `20`; `0` is unlimited; counted per library (M11, ADR 0013) | `settings:manage` |
@@ -108,6 +109,11 @@ Settings. A missing row means the default below.
 
 ADR 0014 plans `trakt.client_id` and `tasks.lists_sync_interval_hours`; neither
 setting exists yet.
+
+A change to a task interval applies to the running scheduler from the next
+wait, without a restart. `automation.paused` is stored in the table, so the
+pause survives a restart. `UNSEENARR_SETTING_AUTOMATION_PAUSED` overrides it
+like every other setting.
 
 `{MediaInfo ...}` naming tokens read the release name. Files are not probed,
 and there is no setting for media probing.
