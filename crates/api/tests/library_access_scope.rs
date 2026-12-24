@@ -623,6 +623,15 @@ async fn scoped_user_cannot_see_or_mutate_items_of_another_library() {
             })),
         ),
         (
+            Method::POST,
+            "/api/v1/library/shows/adopt".to_owned(),
+            Some(json!({
+                "rootFolderId": adult_rf_id,
+                "qualityProfileIds": [],
+                "shows": [],
+            })),
+        ),
+        (
             Method::GET,
             format!("/api/v1/collections/{}", col_adult.id),
             None,
