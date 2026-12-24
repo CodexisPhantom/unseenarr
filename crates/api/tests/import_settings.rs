@@ -90,19 +90,29 @@ impl App {
     }
 }
 
-#[tokio::test]
-async fn an_overridden_field_is_refused_naming_the_environment_variable() {
+async fn app_with_hardlinks_overridden() -> App {
     let mut app = App::new().await;
     app.state.settings_overrides = Overrides::from_vars([(
         "UNSEENARR_SETTING_IMPORT_USE_HARDLINKS".to_owned(),
         "false".to_owned(),
     )]);
     app.router = router(app.state.clone());
+    app
+}
+
+#[tokio::test]
+async fn an_overridden_field_is_reported_on_read() {
+    let app = app_with_hardlinks_overridden().await;
 
     let (status, reply) = app.owner(Method::GET, PATH, None).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["useHardlinks"], false);
     assert_eq!(reply["overridden"], json!(["useHardlinks"]));
+}
+
+#[tokio::test]
+async fn an_overridden_field_is_refused_naming_the_environment_variable() {
+    let app = app_with_hardlinks_overridden().await;
 
     let (status, reply) = app
         .owner(Method::PUT, PATH, Some(json!({ "useHardlinks": true })))
@@ -116,6 +126,11 @@ async fn an_overridden_field_is_refused_naming_the_environment_variable() {
             .contains("UNSEENARR_SETTING_IMPORT_USE_HARDLINKS"),
         "{reply}"
     );
+}
+
+#[tokio::test]
+async fn another_field_saves_while_use_hardlinks_is_overridden() {
+    let app = app_with_hardlinks_overridden().await;
 
     let (status, reply) = app
         .owner(

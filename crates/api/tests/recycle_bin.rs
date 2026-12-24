@@ -217,6 +217,27 @@ async fn an_overridden_field_is_refused_naming_the_environment_variable() {
 }
 
 #[tokio::test]
+async fn another_field_saves_while_retention_days_is_overridden() {
+    let mut app = App::new().await;
+    app.state.settings_overrides = db::settings::Overrides::from_vars([(
+        "UNSEENARR_SETTING_RECYCLE_BIN_RETENTION_DAYS".to_owned(),
+        "14".to_owned(),
+    )]);
+    app.router = router(app.state.clone());
+
+    let (status, reply) = app
+        .owner(
+            Method::PUT,
+            PATH,
+            Some(json!({ "cleanupIntervalHours": 6 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["retentionDays"], 14);
+    assert_eq!(reply["cleanupIntervalHours"], 6);
+}
+
+#[tokio::test]
 async fn invalid_values_are_a_422_and_store_nothing() {
     let app = App::new().await;
     for body in [
