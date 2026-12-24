@@ -508,13 +508,17 @@ renames or deletes library files; it removes stale temporary files.
    when the name has no season, and link it to the episodes of the show. A
    file that matches no episode is listed as unmatched in the review and is
    not stored.
-4. For an episode with several files, the largest becomes the file of the
+4. The request may name several show quality profiles; the first is the
+   primary profile. The picker lists show profiles only and sends the
+   chosen profile. When the request omits `qualityProfileIds`, the default
+   show profile (`Any`) is attached.
+5. For an episode with several files, the largest becomes the file of the
    primary show profile and the others are unmanaged. A multi-episode file
    counts for every episode it covers.
-5. Store the show with its folder name and `season_folder` (on when any file
+6. Store the show with its folder name and `season_folder` (on when any file
    sits in a `Season N` or `Specials` folder), and each file with its path
    relative to the show folder.
-6. The monitoring option of the add form applies as for a new show; `missing`
+7. The monitoring option of the add form applies as for a new show; `missing`
    skips the episodes that have a file.
 
 A library that follows Sonarr's default naming is matched completely and its
