@@ -1154,6 +1154,88 @@ async fn a_movie_from_a_slash_folder_template_imports_and_deletes() {
 }
 
 #[tokio::test]
+async fn a_rescan_keeps_a_recorded_file_in_a_deep_or_extras_sub_folder() {
+    for (template, relative) in [
+        (
+            "{Quality Full}/{Movie Title}/{Release Year}/{Movie Title} ({Release Year})",
+            "Bluray-1080p/The Matrix/1999/The Matrix (1999).mkv",
+        ),
+        (
+            "Extras/{Movie Title} ({Release Year})",
+            "Extras/The Matrix (1999).mkv",
+        ),
+        (
+            "Other/{Movie Title} ({Release Year})",
+            "Other/The Matrix (1999).mkv",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        tmdb_movie(&server).await;
+        let lib = library(&server).await;
+        let (status, reply) = lib
+            .app
+            .owner(
+                Method::PUT,
+                "/api/v1/settings/naming",
+                Some(json!({
+                    "renameMovies": true,
+                    "movieFile": template,
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{template}: {reply}");
+        let movie = add(&lib).await;
+        let movie_id = movie["id"].as_i64().unwrap() as i32;
+        let source = lib.dir.path().join("The.Matrix.1999.1080p.BluRay.mkv");
+        std::fs::write(&source, b"movie").unwrap();
+        let download = db::downloads::create(
+            &lib.app.state.db,
+            db::downloads::NewDownload {
+                movie_id,
+                movie_profile_id: Some(movie["profiles"][0]["id"].as_i64().unwrap() as i32),
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "deep-or-extras-folder".into(),
+                release_title: "The.Matrix.1999.1080p.BluRay".into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 5,
+                state: "completed".into(),
+            },
+        )
+        .await
+        .unwrap();
+        db::downloads::set_content_path(&lib.app.state.db, download.id, &source.to_string_lossy())
+            .await
+            .unwrap();
+        let summary = api::importer::run_pending(&lib.app.state).await;
+        assert_eq!((summary.imported, summary.failed), (1, 0), "{template}");
+        let imported = lib.dir.path().join("The Matrix (1999)").join(relative);
+        assert!(imported.exists(), "{template}: {}", imported.display());
+
+        let (status, reply) = lib
+            .app
+            .owner(
+                Method::POST,
+                "/api/v1/library/rescan",
+                Some(json!({ "rootFolderId": lib.root })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["filesRemoved"], 0, "{template}: {reply}");
+        let (status, files) = lib
+            .app
+            .owner(Method::GET, &format!("{MOVIES}/{movie_id}/files"), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{files}");
+        let files = files.as_array().unwrap();
+        assert_eq!(files.len(), 1, "{template}: {files:?}");
+        assert_eq!(files[0]["relativePath"], relative, "{template}");
+        assert!(imported.exists(), "{template}");
+    }
+}
+
+#[tokio::test]
 async fn a_movie_from_a_slash_file_template_imports_scans_renames_and_deletes() {
     let server = MockServer::start().await;
     tmdb_movie(&server).await;
@@ -1288,6 +1370,8 @@ async fn a_movie_from_a_slash_file_template_imports_scans_renames_and_deletes() 
     assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
     assert!(!renamed.exists());
     assert!(!new_sidecar.exists());
+    assert!(!sub_folder.exists(), "the empty sub-folder is pruned");
+    assert!(folder.exists(), "the movie folder stays");
 
     let (status, reply) = lib
         .app
