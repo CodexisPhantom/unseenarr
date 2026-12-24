@@ -1384,6 +1384,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn m0048_preserves_existing_rows_through_up_and_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        migration::Migrator::up(&db, Some(47)).await.unwrap();
+        let backend = db.get_database_backend();
+        for sql in [
+            "INSERT INTO root_folders (id, path, created_at) VALUES (1, '/media', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO movies (id, tmdb_id, title, sort_title, year, status, root_folder_id, folder_name, monitored, minimum_availability, added_at, updated_at)              VALUES (1, 603, 'The Matrix', 'matrix', 1999, 'released', 1, 'The Matrix (1999)', 1, 'released', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO movie_profiles (id, movie_id, quality_profile_id, is_primary, created_at)              VALUES (1, 1, 1, 1, '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO shows (id, tvdb_id, metadata_provider, title, sort_title, year, status, series_type, root_folder_id, folder_name, monitored, monitor_new_items, added_at, updated_at)              VALUES (1, 78804, 'tvdb', 'Example Show', 'example show', 2026, 'continuing', 'standard', 1, 'Example Show', 1, 'all', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO seasons (show_id, season_number, monitored) VALUES (1, 1, 1)",
+            "INSERT INTO episodes (id, show_id, season_number, episode_number, title, monitored, added_at, updated_at)              VALUES (1, 1, 1, 1, 'Episode 1', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+        ] {
+            db.execute_raw(Statement::from_string(backend, sql.to_owned()))
+                .await
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        assert!(
+            !table_columns(&db, "movie_profiles")
+                .await
+                .contains(&"last_search_at".to_owned())
+        );
+        assert!(
+            !table_columns(&db, "episodes")
+                .await
+                .contains(&"last_search_at".to_owned())
+        );
+
+        migration::Migrator::up(&db, None).await.unwrap();
+        assert!(
+            table_columns(&db, "movie_profiles")
+                .await
+                .contains(&"last_search_at".to_owned())
+        );
+        assert!(
+            table_columns(&db, "episodes")
+                .await
+                .contains(&"last_search_at".to_owned())
+        );
+        for table in ["movie_profiles", "episodes"] {
+            let row = db
+                .query_one_raw(Statement::from_string(
+                    backend,
+                    format!("SELECT last_search_at FROM {table} WHERE id = 1"),
+                ))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                row.try_get::<Option<String>>("", "last_search_at")
+                    .unwrap()
+                    .is_none(),
+                "{table} keeps its existing row with no search time"
+            );
+        }
+        for sql in [
+            "UPDATE movie_profiles SET last_search_at = '2026-01-02T00:00:00.000Z' WHERE id = 1",
+            "UPDATE episodes SET last_search_at = '2026-01-02T00:00:00.000Z' WHERE id = 1",
+        ] {
+            db.execute_raw(Statement::from_string(backend, sql.to_owned()))
+                .await
+                .unwrap();
+        }
+
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        assert!(
+            !table_columns(&db, "movie_profiles")
+                .await
+                .contains(&"last_search_at".to_owned())
+        );
+        assert!(
+            !table_columns(&db, "episodes")
+                .await
+                .contains(&"last_search_at".to_owned())
+        );
+        for (table, sql) in [
+            (
+                "movie_profiles",
+                "SELECT COUNT(*) AS count FROM movie_profiles WHERE id = 1",
+            ),
+            (
+                "episodes",
+                "SELECT COUNT(*) AS count FROM episodes WHERE id = 1",
+            ),
+        ] {
+            let row = db
+                .query_one_raw(Statement::from_string(backend, sql.to_owned()))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                row.try_get::<i64>("", "count").unwrap(),
+                1,
+                "{table} keeps its existing row through down"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn m0046_preserves_import_plan_through_up_and_down() {
         let dir = tempfile::tempdir().unwrap();
         let db = open(dir.path()).await.unwrap();
