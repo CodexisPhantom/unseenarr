@@ -75,19 +75,22 @@ Auth tables change only through our own migrations. See
 
 ## Release
 
-Push a version tag such as `v0.1.0`. `.github/workflows/release.yml` builds
-the multi-arch image (`linux/amd64` and `linux/arm64`) in one build with
-SBOM and provenance attestations, and pushes `x.y.z`, `x.y`
+Set `version` in `[workspace.package]` of `Cargo.toml` and push a version
+tag such as `v0.1.0`. The tag must equal the Cargo version with a `v`
+prefix. `.github/workflows/release.yml` compares the tag with `Cargo.toml`
+before the build and stops on a mismatch. It then builds the multi-arch
+image (`linux/amd64` and `linux/arm64`) in one build with SBOM and
+provenance attestations, pushes it by digest with no tags, scans each
+platform image with Trivy, and fails the release on a fixable HIGH or
+CRITICAL advisory. Only after both scans pass does it add `x.y.z`, `x.y`
 and `latest` to `ghcr.io/codexisphantom/unseenarr` and
-`codexisphantom/unseenarr`. A pre-release tag (`v0.2.0-rc.1`) gets only its own
-version tag. The workflow checks that both registries hold the same index
-digest and that it lists both platforms, scans each platform image with
-Trivy, and fails the release on a fixable HIGH or
-CRITICAL advisory. It then signs the index digest and both platform digests
-with cosign in both registries.
-Signing needs no repository secret, since cosign uses the workflow OIDC
-token. A scan failure happens after the push, so delete the pushed tags by
-hand before tagging again. See [docs/13-deployment.md](docs/13-deployment.md).
+`codexisphantom/unseenarr` with `docker buildx imagetools create`. A
+pre-release tag (`v0.2.0-rc.1`) gets only its own version tag. The workflow
+checks that both registries hold the same index digest and that it lists
+both platforms, then signs the index digest and both platform digests with
+cosign in both registries. Signing needs no repository secret, since cosign
+uses the workflow OIDC token. A failed scan leaves no new tag in either
+registry. See [docs/13-deployment.md](docs/13-deployment.md).
 
 Repository secrets (Settings > Secrets and variables > Actions):
 

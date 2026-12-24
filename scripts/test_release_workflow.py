@@ -1,25 +1,28 @@
 #!/usr/bin/env python3
-"""Pin the multi-arch behaviour of ``.github/workflows/release.yml``.
+"""Pin the release workflow in ``.github/workflows/release.yml``.
 
 The release workflow only runs on a version tag, so without this test
 nothing exercises it on a pull request: a typo in the platform list, or
-a regression in the digest checks, would surface on release day. The
-CI ``Workflows`` job runs this script (plus actionlint) on every pull
-request.
+a regression in the checks before publishing, would surface on release
+day. The CI ``Workflows`` job runs this script (plus actionlint) on every
+pull request.
 
 Two kinds of check:
 
-- Structural: the build requests ``linux/amd64,linux/arm64``, QEMU is
-  set up for arm64 before buildx, the Dockerfile pins the frontend
-  stage to ``$BUILDPLATFORM``, and the Trivy scans and cosign signing
-  address each platform image by its own digest (scanning or signing
-  the index digest alone covers only part of the published image).
-- Behavioural: the digest-check and platform-digest ``run:`` blocks
+- Structural: the version check runs before the build, the build pushes
+  by digest with no tags and passes ``APT_REFRESH``, the build requests
+  ``linux/amd64,linux/arm64``, QEMU is set up for arm64 before buildx, the
+  Dockerfile pins the frontend stage to ``$BUILDPLATFORM``, the Trivy
+  scans run before the tags are added, and the scans and cosign signing
+  address each platform image by its own digest (scanning or signing the
+  index digest alone covers only part of the published image).
+- Behavioural: the version-check, tag and digest-check ``run:`` blocks
   are extracted from the workflow and run under ``bash -e`` (the
   workflow's default shell) against a stub ``docker`` executable that
-  answers ``imagetools inspect`` template calls from environment
-  variables. That pins the pass cases and the fail-closed cases
-  (wrong digest, a missing platform, a duplicated platform).
+  answers ``imagetools inspect`` template calls and records
+  ``imagetools create`` arguments. That pins the pass cases and the
+  fail-closed cases (wrong tag, missing tags, wrong digest, a missing
+  platform, a duplicated platform).
 
 Needs ``bash`` on PATH (the CI runner and Git Bash both provide it).
 No network, Docker daemon, or registry access is used.
@@ -32,6 +35,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -39,22 +43,39 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 RELEASE_YML = REPO_ROOT / ".github" / "workflows" / "release.yml"
 DOCKERFILE = REPO_ROOT / "Dockerfile"
 
-DIGEST_STEP = "Check that both registries hold the same multi-arch digest"
+VERSION_STEP = "Check the tag matches the Cargo version"
+DATE_STEP = "Set the package refresh date"
+BUILD_STEP = "Build and push by digest"
 RESOLVE_STEP = "Resolve the platform digests"
+SCAN_AMD64_STEP = "Scan amd64 image"
+SCAN_ARM64_STEP = "Scan arm64 image"
+TAG_STEP = "Tag the scanned image"
+DIGEST_STEP = "Check that both registries hold the same multi-arch digest"
 SIGN_STEP = "Sign image"
 
 INDEX_DIGEST = "sha256:" + "a" * 64
 AMD64_DIGEST = "sha256:" + "b" * 64
 ARM64_DIGEST = "sha256:" + "c" * 64
 
+
+def cargo_version() -> str:
+    with (REPO_ROOT / "Cargo.toml").open("rb") as handle:
+        return tomllib.load(handle)["workspace"]["package"]["version"]
+
+
 # Answers every `docker buildx imagetools inspect ... --format <template>`
-# call the workflow makes. The template is always the last argument, and
-# each value it returns is controlled by a STUB_* environment variable:
-# STUB_DIGEST for `{{.Manifest.Digest}}`, STUB_PLATFORMS for the platform
-# list template, and STUB_AMD64 / STUB_ARM64 for the per-platform digest
-# template (which carries the architecture it was built for).
+# call the workflow makes and records every `imagetools create` call. The
+# template is always the last argument, and each value it returns is
+# controlled by a STUB_* environment variable: STUB_DIGEST for
+# `{{.Manifest.Digest}}`, STUB_PLATFORMS for the platform list template,
+# and STUB_AMD64 / STUB_ARM64 for the per-platform digest template (which
+# carries the architecture it was built for).
 STUB_DOCKER = """\
 #!/bin/sh
+if [ "$1" = "buildx" ] && [ "$2" = "imagetools" ] && [ "$3" = "create" ]; then
+  printf '%s\\n' "$@" >> "$STUB_LOG"
+  exit 0
+fi
 for last; do :; done
 case "$last" in
   *".Manifest.Digest"*)
@@ -82,17 +103,18 @@ def _indent(line: str) -> int:
     return len(line) - len(line.lstrip(" "))
 
 
-def step_section(lines: list[str], step_name: str) -> list[str]:
-    """Lines of the workflow step named ``step_name``, header included."""
-    start = None
-    step_indent = None
+def step_start(lines: list[str], step_name: str) -> int:
+    """Index of the workflow step named ``step_name``."""
     for index, line in enumerate(lines):
         if line.strip() == f"- name: {step_name}":
-            start = index
-            step_indent = _indent(line)
-            break
-    if start is None:
-        raise AssertionError(f"release.yml has no step named {step_name!r}")
+            return index
+    raise AssertionError(f"release.yml has no step named {step_name!r}")
+
+
+def step_section(lines: list[str], step_name: str) -> list[str]:
+    """Lines of the workflow step named ``step_name``, header included."""
+    start = step_start(lines, step_name)
+    step_indent = _indent(lines[start])
     section = [lines[start]]
     for line in lines[start + 1 :]:
         # The next step at the same indent ends this section.
@@ -125,6 +147,58 @@ class StructuralTests(unittest.TestCase):
         cls.release_lines = RELEASE_YML.read_text(encoding="utf-8").splitlines()
         cls.release = "\n".join(cls.release_lines)
         cls.dockerfile = DOCKERFILE.read_text(encoding="utf-8")
+
+    def test_version_check_runs_before_the_build(self) -> None:
+        section = "\n".join(step_section(self.release_lines, VERSION_STEP))
+        self.assertIn("TAG: ${{ github.ref_name }}", section)
+        script = step_run_block(self.release_lines, VERSION_STEP)
+        self.assertIn("Cargo.toml", script)
+        self.assertLess(
+            step_start(self.release_lines, VERSION_STEP),
+            step_start(self.release_lines, BUILD_STEP),
+        )
+
+    def test_build_pushes_by_digest_without_tags(self) -> None:
+        section = "\n".join(step_section(self.release_lines, BUILD_STEP))
+        self.assertIn(
+            "outputs: type=image,name=${{ env.GHCR_IMAGE }},push-by-digest=true,name-canonical=true,push=true",
+            section,
+        )
+        self.assertNotRegex(section, r"(?m)^\s*tags:")
+        self.assertNotIn("steps.meta.outputs.tags", section)
+
+    def test_build_passes_the_package_refresh_date(self) -> None:
+        date_section = "\n".join(step_section(self.release_lines, DATE_STEP))
+        self.assertIn("id: today", date_section)
+        self.assertIn("date -u +%F", date_section)
+        build_section = "\n".join(step_section(self.release_lines, BUILD_STEP))
+        self.assertIn(
+            "build-args: APT_REFRESH=${{ steps.today.outputs.date }}",
+            build_section,
+        )
+        self.assertLess(
+            step_start(self.release_lines, DATE_STEP),
+            step_start(self.release_lines, BUILD_STEP),
+        )
+
+    def test_scans_run_before_tags_are_added(self) -> None:
+        resolve = step_start(self.release_lines, RESOLVE_STEP)
+        amd64 = step_start(self.release_lines, SCAN_AMD64_STEP)
+        arm64 = step_start(self.release_lines, SCAN_ARM64_STEP)
+        tag = step_start(self.release_lines, TAG_STEP)
+        self.assertLess(resolve, amd64)
+        self.assertLess(amd64, arm64)
+        self.assertLess(arm64, tag)
+        self.assertLess(tag, step_start(self.release_lines, DIGEST_STEP))
+        self.assertLess(tag, step_start(self.release_lines, SIGN_STEP))
+
+    def test_tag_step_creates_registry_tags_from_the_digest(self) -> None:
+        section = "\n".join(step_section(self.release_lines, TAG_STEP))
+        self.assertIn("DIGEST: ${{ steps.build.outputs.digest }}", section)
+        self.assertIn("TAGS: ${{ steps.meta.outputs.tags }}", section)
+        script = step_run_block(self.release_lines, TAG_STEP)
+        self.assertIn("docker buildx imagetools create", script)
+        self.assertIn('"$GHCR_IMAGE@$DIGEST"', script)
 
     def test_build_requests_both_platforms(self) -> None:
         self.assertRegex(
@@ -205,6 +279,11 @@ class BehaviouralTests(unittest.TestCase):
         stub.chmod(0o755)
         self.output_file = Path(self.tmp_name) / "github_output.txt"
         self.output_file.write_text("", encoding="utf-8")
+        self.log_file = Path(self.tmp_name) / "docker.log"
+        self.log_file.write_text("", encoding="utf-8")
+        shutil.copyfile(
+            REPO_ROOT / "Cargo.toml", Path(self.tmp_name) / "Cargo.toml"
+        )
         # POSIX-style paths and a relative script path keep the harness
         # working under Git Bash on Windows as well as on Linux runners:
         # bash there mangles backslash paths passed as arguments. The
@@ -217,7 +296,10 @@ class BehaviouralTests(unittest.TestCase):
             "DOCKERHUB_IMAGE",
             "VERSION",
             "DIGEST",
+            "TAGS",
+            "TAG",
             "GITHUB_OUTPUT",
+            "STUB_LOG",
             "STUB_DIGEST",
             "STUB_PLATFORMS",
             "STUB_AMD64",
@@ -233,6 +315,7 @@ class BehaviouralTests(unittest.TestCase):
             "VERSION": "1.2.3",
             "DIGEST": INDEX_DIGEST,
             "GITHUB_OUTPUT": self.output_file.name,
+            "STUB_LOG": self.log_file.name,
             "STUB_DIGEST": INDEX_DIGEST,
             "STUB_PLATFORMS": "linux/amd64 linux/arm64 unknown/unknown ",
             "STUB_AMD64": AMD64_DIGEST,
@@ -259,6 +342,26 @@ class BehaviouralTests(unittest.TestCase):
 
     def output(self) -> str:
         return self.output_file.read_text(encoding="utf-8")
+
+    # Version check step
+
+    def test_version_check_passes_for_the_cargo_version(self) -> None:
+        tag = f"v{cargo_version()}"
+        result = self.run_step(VERSION_STEP, TAG=tag)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(tag, result.stdout)
+
+    def test_version_check_fails_for_a_tag_that_differs_from_cargo(self) -> None:
+        result = self.run_step(VERSION_STEP, TAG="v0.0.1-test")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not match", result.stdout)
+
+    def test_version_check_fails_for_a_prerelease_suffix_missing_from_cargo(
+        self,
+    ) -> None:
+        result = self.run_step(VERSION_STEP, TAG=f"v{cargo_version()}-rc.1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not match", result.stdout)
 
     # Digest check step
 
@@ -313,6 +416,32 @@ class BehaviouralTests(unittest.TestCase):
         self.assertIn(
             "Expected exactly one linux/amd64 digest", result.stdout
         )
+
+    # Tag step
+
+    def test_tag_step_adds_every_tag_in_both_registries(self) -> None:
+        tags = [
+            "ghcr.example/unseenarr:1.2.3",
+            "ghcr.example/unseenarr:1.2",
+            "ghcr.example/unseenarr:latest",
+            "dockerhub.example/unseenarr:1.2.3",
+            "dockerhub.example/unseenarr:1.2",
+            "dockerhub.example/unseenarr:latest",
+        ]
+        result = self.run_step(TAG_STEP, TAGS="\n".join(tags))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        args = self.log_file.read_text(encoding="utf-8").splitlines()
+        expected = ["buildx", "imagetools", "create"]
+        for tag in tags:
+            expected.extend(["-t", tag])
+        expected.append(f"ghcr.example/unseenarr@{INDEX_DIGEST}")
+        self.assertEqual(args, expected)
+
+    def test_tag_step_fails_without_tags(self) -> None:
+        result = self.run_step(TAG_STEP, TAGS="")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("No tags were generated", result.stdout)
+        self.assertEqual(self.log_file.read_text(encoding="utf-8"), "")
 
 
 if __name__ == "__main__":

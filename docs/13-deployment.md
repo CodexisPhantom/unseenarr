@@ -343,18 +343,24 @@ first release succeeds.
 The image must contain the OpenSSL 3 and ICU 78 shared libraries: the
 binary links both (ADR 0006).
 
-A release tag builds both platforms in one multi-platform build. The build
-attaches an SBOM and a provenance attestation to the image index, and both
-registries receive the same index digest; the workflow checks that both
-registries hold that digest and that the index lists both platforms. The
-release workflow then scans each platform image by its own digest with
-Trivy (scanning the index alone would cover only the scanner's platform)
-and fails the release on a fixable HIGH or CRITICAL advisory, before
-signing the index digest and both platform digests with cosign in both
-registries. Signing is keyless, so no
-signing key sits in repository secrets. A release that fails the scan has
-already pushed the bad tags, so delete those tags by hand after a failed
-scan before tagging again.
+A version tag must match the `version` in `[workspace.package]` of
+`Cargo.toml`. The workflow compares them before the build and stops on a
+mismatch. It then builds both platforms in one multi-platform build and
+pushes the image index by digest to GHCR with no tags. The build attaches
+an SBOM and a provenance attestation to the image index and passes the
+current date as `APT_REFRESH`, so the runtime package layer rebuilds
+instead of reusing cached packages.
+
+The workflow scans each platform image by its own digest with Trivy
+(scanning the index alone would cover only the scanner's platform) and
+fails the release on a fixable HIGH or CRITICAL advisory. Only after both
+scans pass does it add the release tags to GHCR and Docker Hub with
+`docker buildx imagetools create`, copying the same index, attestations and
+digest to both registries. It checks that both registries hold that digest
+and that the index lists both platforms, then signs the index digest and
+both platform digests with cosign in both registries. Signing is keyless,
+so no signing key sits in repository secrets. A failed scan leaves no new
+tag in either registry.
 
 The `Dockerfile` has three stages: frontend build (Bun), binary build and
 runtime (both Ubuntu 26.04, which ships these libraries). The image is about

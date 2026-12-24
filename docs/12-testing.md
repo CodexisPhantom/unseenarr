@@ -107,7 +107,7 @@ push to `main`:
 | OpenAPI drift | `bun install --frozen-lockfile` in `web`, then `just gen` and `git diff --exit-code` on `web/src/lib/api/schema.d.ts`. A content change in the TypeScript client fails the PR |
 | Web | `bun run check` (static-SPA check and `svelte-check`), `bun run lint` (Oxlint through `vp lint`), `bun run test` (Vitest with coverage), `bunx playwright install --with-deps chromium` then `bun run test:e2e` (Playwright, API stubbed), `bun run build` |
 | Core tests on Windows | `cargo nextest run -p core --locked` |
-| Workflows | `actionlint` over both workflow files, then `python3 scripts/test_release_workflow.py`: structural checks on `release.yml` (both platforms requested, QEMU set up before buildx, the `$BUILDPLATFORM` frontend pin, scans and signing addressed by platform digest) and its digest-check shell blocks run against a stubbed `docker`. The release workflow itself only runs on a version tag, so this job is what exercises it on a pull request |
+| Workflows | `actionlint` over both workflow files, then `python3 scripts/test_release_workflow.py`: structural checks on `release.yml` (version check before the build, both platforms requested, QEMU set up before buildx, the `$BUILDPLATFORM` frontend pin, build pushed by digest with `APT_REFRESH`, scans before tags, scans and signing addressed by platform digest) and its version-check, tag and digest-check shell blocks run against a stubbed `docker`. The release workflow itself only runs on a version tag, so this job is what exercises it on a pull request |
 | Docker image | Builds the image with no push on every PR and push to `main`, then scans it with Trivy. A fixable HIGH or CRITICAL advisory fails the job. No path filter: the `Dockerfile` reads `crates/`, `Cargo.lock` and `web/`, so most changes can break the build. |
 
 Cache. The three Rust jobs and the Windows job use `Swatinem/rust-cache`, and the Docker job
@@ -138,10 +138,11 @@ Not in the workflow yet:
 
 - The importer tests on Windows ([09-filesystem.md](09-filesystem.md)).
 
-The release workflow in `.github/workflows/release.yml` builds the
-multi-arch image and pushes it to two registries, scans both platform
-images with Trivy, and signs the digests with cosign when a version tag is
-pushed. No image is published yet (see [13-deployment.md](13-deployment.md)).
+The release workflow in `.github/workflows/release.yml` checks that the
+version tag matches the workspace version in `Cargo.toml`, builds the
+multi-arch image and pushes it by digest, scans both platform images with
+Trivy, then adds the tags in two registries and signs the digests with
+cosign. No image is published yet (see [13-deployment.md](13-deployment.md)).
 
 The compat contract tests (#80 for Radarr, #96 for Sonarr) run in the Rust
 coverage job: they need no Radarr or Sonarr instance, only the pinned documents and
