@@ -4450,7 +4450,7 @@ export interface components {
              *     `sonarr_webhook` kinds only send `grabbed` and `imported`, so the
              *     other events are rejected for them.
              */
-            events: string[];
+            events: components["schemas"]["NotificationEvent"][];
             /**
              * @description `webhook`, `discord`, `radarr_webhook` or `sonarr_webhook`.
              *     Defaults to `webhook`.
@@ -4606,6 +4606,11 @@ export interface components {
             /** Format: int64 */
             retrySeconds?: number | null;
         };
+        /**
+         * @description One event a notification target can select.
+         * @enum {string}
+         */
+        NotificationEvent: "grabbed" | "imported" | "failed" | "request_created" | "request_approved" | "request_denied" | "request_fulfilled";
         NotificationTarget: {
             createdAt: string;
             enabled: boolean;
@@ -4615,7 +4620,7 @@ export interface components {
              *     `request_fulfilled`. The `radarr_webhook` and `sonarr_webhook`
              *     kinds only send `grabbed` and `imported`.
              */
-            events: string[];
+            events: components["schemas"]["NotificationEvent"][];
             /** @description The URL itself is never returned. */
             hasUrl: boolean;
             /** Format: int32 */
@@ -4628,7 +4633,7 @@ export interface components {
         };
         NotificationTargetPatch: {
             enabled?: boolean | null;
-            events?: string[] | null;
+            events?: components["schemas"]["NotificationEvent"][] | null;
             name?: string | null;
             /** @description Absent keeps the stored URL. */
             url?: string | null;
