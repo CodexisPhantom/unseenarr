@@ -280,6 +280,7 @@ fn tv_title_matching_folds_diacritics_too() {
         aliases: &[],
         year: Some(2026),
         runtime_minutes: None,
+        tags: &[],
     };
     let parsed = crate::tv_release::parse("Amelie.Show.S01E01.1080p.WEBDL.x264-GRP");
     assert!(super::same_show(&show, &parsed));
@@ -293,6 +294,7 @@ fn tv_title_matching_ignores_a_leading_the_in_both_directions() {
         aliases: &[],
         year: Some(2020),
         runtime_minutes: None,
+        tags: &[],
     };
     let parsed = crate::tv_release::parse("Example.S01E01.1080p.WEBDL.x264-GRP");
     assert!(super::same_show(&show, &parsed));
@@ -313,6 +315,7 @@ fn tv_title_matching_does_not_drop_the_inside_theodosia() {
         aliases: &[],
         year: Some(2020),
         runtime_minutes: None,
+        tags: &[],
     };
     let parsed = crate::tv_release::parse("Odosia.S01E01.1080p.WEBDL.x264-GRP");
     assert!(!super::same_show(&show, &parsed));
@@ -333,6 +336,7 @@ fn punctuation_only_titles_do_not_match() {
         aliases: &[],
         year: None,
         runtime_minutes: None,
+        tags: &[],
     };
     assert!(!super::same_show(&show, &crate::tv_release::parse("...")));
 }
@@ -345,6 +349,7 @@ fn tv_title_matching_accepts_a_show_alias() {
         aliases: &["Example Show Alias"],
         year: Some(2026),
         runtime_minutes: None,
+        tags: &[],
     };
     let parsed = crate::tv_release::parse("Example.Show.Alias.S01E01.1080p.WEBDL.x264-GRP");
     assert!(super::same_show(&show, &parsed));
@@ -358,6 +363,7 @@ fn tv_title_matching_rejects_an_alias_release_with_the_wrong_year() {
         aliases: &["Example Show Alias"],
         year: Some(2026),
         runtime_minutes: None,
+        tags: &[],
     };
     let parsed = crate::tv_release::parse("Example.Show.Alias.2025.S01E01.1080p.WEBDL.x264-GRP");
     assert!(!super::same_show(&show, &parsed));
@@ -878,6 +884,10 @@ fn rejection_codes_and_reasons_are_stable_and_distinct() {
         assert_eq!(rejection.to_string(), rejection.reason());
     }
     assert_eq!(codes.len(), all.len());
+    assert_eq!(
+        R::IndexerTags.reason(),
+        "Indexer tags do not match any tag on the movie or show"
+    );
 }
 
 #[test]
@@ -1919,6 +1929,8 @@ struct TvFixture {
     min_upgrade_format_score: i32,
     limits: HashMap<Quality, SizeLimits>,
     show_runtime_minutes: Option<u32>,
+    show_tags: Vec<i32>,
+    indexer_tags: Vec<i32>,
 }
 
 impl TvFixture {
@@ -1940,6 +1952,8 @@ impl TvFixture {
             min_upgrade_format_score: 1,
             limits: limits(),
             show_runtime_minutes: Some(60),
+            show_tags: vec![1],
+            indexer_tags: Vec::new(),
         }
     }
 
@@ -1981,6 +1995,8 @@ impl TvFixture {
             Box::leak(Box::new(self.existing.clone()));
         let active: &'static [i32] = Box::leak(Box::new(self.active.clone()));
         let blocklisted: &'static [String] = Box::leak(Box::new(self.blocklisted.clone()));
+        let show_tags: &'static [i32] = Box::leak(Box::new(self.show_tags.clone()));
+        let indexer_tags: &'static [i32] = Box::leak(Box::new(self.indexer_tags.clone()));
         let ctx = TvContext {
             show: TvShow {
                 title: "Example Show",
@@ -1988,6 +2004,7 @@ impl TvFixture {
                 aliases: &[],
                 year: Some(2026),
                 runtime_minutes: self.show_runtime_minutes,
+                tags: show_tags,
             },
             episodes,
             target,
@@ -2010,7 +2027,7 @@ impl TvFixture {
             Candidate {
                 release,
                 indexer_priority: 1,
-                indexer_tags: &[],
+                indexer_tags,
                 indexer_retention_days: None,
             },
         )
@@ -2023,6 +2040,80 @@ fn a_matching_episode_release_is_accepted() {
     assert_eq!(d.covered_episode_ids, [2]);
     assert_eq!(d.quality, Quality::WebDl1080p);
     assert!(d.accepted(), "{:?}", d.rejections);
+}
+
+#[test]
+fn a_tagged_indexer_without_a_shared_show_tag_is_rejected() {
+    let title = "Example.Show.S01E02.1080p.WEBDL.x264-GRP";
+    let mut fixture = TvFixture::new();
+    fixture.show_tags = vec![1];
+    fixture.indexer_tags = vec![2];
+    assert_eq!(fixture.decide(title, 3000).rejections, vec![R::IndexerTags]);
+}
+
+#[test]
+fn a_tagged_indexer_is_rejected_when_the_show_has_no_tags() {
+    let title = "Example.Show.S01E02.1080p.WEBDL.x264-GRP";
+    let mut fixture = TvFixture::new();
+    fixture.show_tags = vec![];
+    fixture.indexer_tags = vec![1];
+    assert_eq!(fixture.decide(title, 3000).rejections, vec![R::IndexerTags]);
+}
+
+#[test]
+fn an_indexer_sharing_a_show_tag_is_accepted() {
+    let title = "Example.Show.S01E02.1080p.WEBDL.x264-GRP";
+    let mut fixture = TvFixture::new();
+    fixture.show_tags = vec![1];
+    fixture.indexer_tags = vec![2, 1];
+    assert!(fixture.decide(title, 3000).accepted());
+}
+
+#[test]
+fn an_untagged_indexer_is_accepted() {
+    let title = "Example.Show.S01E02.1080p.WEBDL.x264-GRP";
+    let mut fixture = TvFixture::new();
+    fixture.show_tags = vec![1];
+    fixture.indexer_tags = vec![];
+    assert!(fixture.decide(title, 3000).accepted());
+}
+
+#[test]
+fn a_season_search_rejects_a_tagged_indexer_without_a_shared_show_tag() {
+    let mut fixture = TvFixture::new();
+    fixture.show_tags = vec![1];
+    fixture.indexer_tags = vec![2];
+    let decision = fixture.decide_target(
+        "Example.Show.S01.1080p.WEBDL.x264-GRP",
+        9000,
+        TvTarget::Season(1),
+    );
+    assert_eq!(decision.rejections, vec![R::IndexerTags]);
+}
+
+#[test]
+fn every_broken_tv_rule_is_listed_in_the_order_of_the_doc() {
+    let mut fixture = TvFixture::new();
+    fixture.manual_override = true;
+    fixture.existing.insert(
+        2,
+        TvExisting {
+            existing: Existing {
+                quality: Quality::WebDl1080p,
+                version: 1,
+                custom_format_score: 0,
+            },
+            covers: 1,
+        },
+    );
+    fixture.show_tags = vec![1];
+    fixture.indexer_tags = vec![2];
+    fixture.protocol_preference = ProtocolPreference::OnlyUsenet;
+    let decision = fixture.decide("Example.Show.S01E02.1080p.WEBDL.x264-GRP", 3000);
+    assert_eq!(
+        decision.rejections,
+        vec![R::NotAnUpgrade, R::IndexerTags, R::ProtocolNotAllowed]
+    );
 }
 
 #[test]
@@ -2264,6 +2355,7 @@ fn tv_protocol_preference_and_retention_reject_and_order() {
                 aliases: &[],
                 year: Some(2026),
                 runtime_minutes: Some(60),
+                tags: &[],
             },
             episodes,
             target: TvTarget::Episode(2),
@@ -2388,6 +2480,7 @@ fn tv_protocol_preference_orders_before_indexer_priority() {
                 aliases: &[],
                 year: Some(2026),
                 runtime_minutes: Some(60),
+                tags: &[],
             },
             episodes: &episodes,
             target: TvTarget::Episode(2),
@@ -2437,6 +2530,7 @@ fn a_season_search_prefers_the_pack_and_an_episode_search_the_single() {
             aliases: &[],
             year: Some(2026),
             runtime_minutes: Some(60),
+            tags: &[],
         },
         episodes: &fixture.episodes,
         target: TvTarget::Season(1),
@@ -2659,6 +2753,7 @@ fn a_higher_format_score_wins_a_tv_comparison_at_equal_quality() {
             aliases: &[],
             year: Some(2026),
             runtime_minutes: Some(60),
+            tags: &[],
         },
         episodes: &fixture.episodes,
         target: TvTarget::Episode(2),

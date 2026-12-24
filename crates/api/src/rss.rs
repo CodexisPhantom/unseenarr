@@ -606,6 +606,9 @@ async fn grab_show_season(
         .await
         .map_err(|error| error.to_string())?;
     let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
+    let show_tags = db::shows::tag_ids_of(&state.db, show.id)
+        .await
+        .map_err(|error| error.to_string())?;
     let refs = tv_episode_refs(episodes);
     let today = now.format("%Y-%m-%d").to_string();
     let blocklisted = db::downloads::blocklisted_titles_for_show(&state.db, show.id)
@@ -618,6 +621,7 @@ async fn grab_show_season(
             aliases: &alias_refs,
             year: u16::try_from(show.year).ok(),
             runtime_minutes: show.runtime.and_then(|minutes| u32::try_from(minutes).ok()),
+            tags: &show_tags,
         },
         episodes: &refs,
         target: TvTarget::Season(season),
@@ -683,10 +687,7 @@ async fn grab_show_season(
         );
         return Ok((false, None));
     }
-    let tag_ids = db::shows::tag_ids_of(&state.db, show.id)
-        .await
-        .map_err(|error| error.to_string())?;
-    let Some(client_id) = clients.chosen(cached.protocol == "usenet", &tag_ids) else {
+    let Some(client_id) = clients.chosen(cached.protocol == "usenet", &show_tags) else {
         tracing::warn!(
             show_id = show.id,
             season,
