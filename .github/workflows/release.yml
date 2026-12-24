@@ -1,7 +1,8 @@
 name: Release
 
-# A version tag builds the multi-arch image once and pushes the same image
-# index to GHCR and Docker Hub (docs/13-deployment.md).
+# A version tag that matches Cargo.toml builds the multi-arch image once,
+# scans it by digest, then adds the same image index to both registries
+# (docs/13-deployment.md).
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
@@ -42,6 +43,38 @@ jobs:
           done
           exit $missing
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The image label and the version the binary reports both come from
+      # this commit, so the tag has to match the workspace version before
+      # any build starts.
+      - name: Check the tag matches the Cargo version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          try:
+              with Path("Cargo.toml").open("rb") as handle:
+                  manifest = tomllib.load(handle)
+          except (OSError, tomllib.TOMLDecodeError) as error:
+              print(f"::error::Could not read Cargo.toml: {error}")
+              sys.exit(1)
+
+          workspace = manifest.get("workspace")
+          package = workspace.get("package") if isinstance(workspace, dict) else None
+          version = package.get("version") if isinstance(package, dict) else None
+          if not isinstance(version, str) or not version:
+              print("::error::Could not read the [workspace.package] version from Cargo.toml.")
+              sys.exit(1)
+          if tag != f"v{version}":
+              print(f"::error::Tag {tag} does not match the Cargo.toml version {version} (expected v{version}).")
+              sys.exit(1)
+          print(f"Tag {tag} matches Cargo.toml version {version}.")
+          PY
       # QEMU registers the arm64 emulator buildx needs to build the arm64
       # variant on this amd64 runner. It must come before buildx setup.
       # Only arm64 is missing natively; amd64 runs on the host.
@@ -70,24 +103,129 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
-      # One build, one push with every tag: both registries get the same
-      # multi-arch index digest. Hosts pull the variant matching their
-      # platform (linux/amd64 or linux/arm64) from the same tag.
-      - name: Build and push
+      # The release build renews the runtime packages. Without a new value
+      # here the layer cache keeps old packages and Trivy fails on a fixed
+      # advisory, the same as the image build in CI.
+      - name: Set the package refresh date
+        id: today
+        run: |
+          echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+      # Push by digest with no tags. The scans below run before any tag is
+      # added to either registry, so a failed scan publishes no release tag.
+      - name: Build and push by digest
         id: build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          outputs: type=image,name=${{ env.GHCR_IMAGE }},push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: APT_REFRESH=${{ steps.today.outputs.date }}
           # SBOM and provenance attestations ride along with the image
-          # index. Both registries get the same digest and attestations.
+          # index. The tag step copies the same index, attestations and
+          # digest to both registries.
           sbom: true
           provenance: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      # Resolve the per-platform manifest digests inside the index. The
+      # scan and the signatures below address each platform image by its
+      # own digest.
+      - name: Resolve the platform digests
+        id: platform-digests
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          for arch in amd64 arm64; do
+            child=$(docker buildx imagetools inspect "$GHCR_IMAGE@$DIGEST" --format "{{range .Manifest.Manifests}}{{if and (eq .Platform.OS \"linux\") (eq .Platform.Architecture \"$arch\")}}{{.Digest}}{{end}}{{end}}")
+            if ! [[ $child =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::Expected exactly one linux/$arch digest in $GHCR_IMAGE@$DIGEST, found '$child'."
+              exit 1
+            fi
+            echo "linux/$arch: $child"
+            echo "${arch}_digest=$child" >> "$GITHUB_OUTPUT"
+          done
+      # Scan each platform image by its own digest. Scanning the index
+      # digest alone would cover only the scanner's default platform
+      # (linux/amd64), so a fixable HIGH or CRITICAL that only the arm64
+      # variant carries would pass. The build pushed no tags, so a failed
+      # scan stops the release before either registry has one.
+      - name: Scan amd64 image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.GHCR_IMAGE }}@${{ steps.platform-digests.outputs.amd64_digest }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: "true"
+          exit-code: "1"
+      - name: Scan arm64 image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.GHCR_IMAGE }}@${{ steps.platform-digests.outputs.arm64_digest }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: "true"
+          exit-code: "1"
+      # Only after both scans pass, add every tag to both registries from
+      # the scanned index digest. One imagetools create call per registry:
+      # buildx up to v0.39.1 races when one call pushes to two repositories
+      # (upstream commit 35d95bd4). imagetools copies the index, platform
+      # manifests and attestations into each registry.
+      - name: Tag the scanned image
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          ghcr_args=()
+          hub_args=()
+          while IFS= read -r tag || [ -n "$tag" ]; do
+            tag=${tag#"${tag%%[![:space:]]*}"}
+            tag=${tag%"${tag##*[![:space:]]}"}
+            if [ -z "$tag" ]; then
+              continue
+            fi
+            case "$tag" in
+              "$GHCR_IMAGE":*)
+                ghcr_args+=(-t "$tag")
+                ;;
+              "$DOCKERHUB_IMAGE":*)
+                hub_args+=(-t "$tag")
+                ;;
+              *)
+                echo "::error::Unexpected tag $tag: expected $GHCR_IMAGE or $DOCKERHUB_IMAGE prefix."
+                exit 1
+                ;;
+            esac
+          done <<< "$TAGS"
+          if [ "${#ghcr_args[@]}" -eq 0 ] || [ "${#hub_args[@]}" -eq 0 ]; then
+            echo "::error::No tags were generated for both $GHCR_IMAGE and $DOCKERHUB_IMAGE."
+            exit 1
+          fi
+          published=()
+          tag_registry() {
+            local image="$1"
+            shift
+            local args=("$@")
+            local tags=()
+            local index
+            for ((index = 1; index < ${#args[@]}; index += 2)); do
+              tags+=("${args[index]}")
+            done
+            echo "Adding tags to $image: ${tags[*]}"
+            local attempt
+            for attempt in 1 2 3; do
+              if docker buildx imagetools create "${args[@]}" "$GHCR_IMAGE@$DIGEST"; then
+                published+=("${tags[@]}")
+                return 0
+              fi
+              if [ "$attempt" -lt 3 ]; then
+                echo "Attempt $attempt to tag $image failed. Retrying in ${TAG_RETRY_DELAY:-5}s."
+                sleep "${TAG_RETRY_DELAY:-5}"
+              fi
+            done
+            echo "::error::Could not create the tags in $image. Tags created in earlier calls: ${published[*]:-none}. Tags requested in $image, some possibly present: ${tags[*]}. Delete any tag this run created by hand before retrying (CONTRIBUTING.md, docs/13-deployment.md)."
+            exit 1
+          }
+          tag_registry "$GHCR_IMAGE" "${ghcr_args[@]}"
+          tag_registry "$DOCKERHUB_IMAGE" "${hub_args[@]}"
       - name: Check that both registries hold the same multi-arch digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
@@ -118,44 +256,6 @@ jobs:
               esac
             done
           done
-      # Resolve the per-platform manifest digests inside the index. The
-      # scan and the signatures below address each platform image by its
-      # own digest. The digest equality check above has already shown
-      # that both registries hold this index.
-      - name: Resolve the platform digests
-        id: platform-digests
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          for arch in amd64 arm64; do
-            child=$(docker buildx imagetools inspect "$GHCR_IMAGE@$DIGEST" --format "{{range .Manifest.Manifests}}{{if and (eq .Platform.OS \"linux\") (eq .Platform.Architecture \"$arch\")}}{{.Digest}}{{end}}{{end}}")
-            if ! [[ $child =~ ^sha256:[0-9a-f]{64}$ ]]; then
-              echo "::error::Expected exactly one linux/$arch digest in $GHCR_IMAGE@$DIGEST, found '$child'."
-              exit 1
-            fi
-            echo "linux/$arch: $child"
-            echo "${arch}_digest=$child" >> "$GITHUB_OUTPUT"
-          done
-      # Scan each platform image by its own digest. Scanning the index
-      # digest alone would cover only the scanner's default platform
-      # (linux/amd64), so a fixable HIGH or CRITICAL that only the arm64
-      # variant carries would pass. A failed scan stops the release
-      # before signing. The images are already pushed at this point, so
-      # a failed scan still needs a manual cleanup of the bad tags.
-      - name: Scan amd64 image
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          image-ref: ${{ env.GHCR_IMAGE }}@${{ steps.platform-digests.outputs.amd64_digest }}
-          severity: HIGH,CRITICAL
-          ignore-unfixed: "true"
-          exit-code: "1"
-      - name: Scan arm64 image
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          image-ref: ${{ env.GHCR_IMAGE }}@${{ steps.platform-digests.outputs.arm64_digest }}
-          severity: HIGH,CRITICAL
-          ignore-unfixed: "true"
-          exit-code: "1"
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       # Keyless signing. The signature for a digest lives in the registry
       # repository it was signed against, so sign both registries. Sign
