@@ -198,8 +198,10 @@ yet.
 5. For an upgrade: remove the old file of the same movie profile after the
    new one is in place. Files of other profiles and unmanaged files are not
    touched. A file that cannot be discarded stays on disk as an unmanaged
-   file and its row stays, while the import records a warning in the history
-   and notification and does not list the file as deleted.
+   file and its row stays. The import records a warning in the history and
+   the `import.completed` event, and does not list the file as deleted.
+   Generic webhook and Discord notifications include the warning. Radarr and
+   Sonarr webhook payloads have no warning field, so they cannot carry it.
 6. Record the file with the languages parsed from the target file name,
    the movie folder name or the release title, and write a history event.
 
@@ -233,10 +235,14 @@ temporary file and renamed over the target, so the source stays seeding.
 The new sidecars replace sidecars of the old file after a copy of the old
 ones goes into the recycle bin when one is set. Other old sidecars are
 discarded after the new file and its sidecars are in place, and the new
-sidecars are kept. The database row of the old file changes only after the
-new file and sidecars are in place. The import stores its planned target
-paths and the old file row on the download row before the swap. A retry
-with a missing source finishes the record from that plan, including a swap
+sidecars are kept. A failed discard of old sidecars or subtitles after the
+new video is in place is recorded as a warning. A failed backup of the old
+file into the recycle bin before the swap still fails the import, because
+without the backup the old file would be destroyed. The database row of the
+old file changes only after the new file and sidecars are in place. The
+import stores its planned target paths and the old file row on the download
+row before the swap. A retry with a missing source finishes the record from
+that plan, including a swap
 interrupted after the new file reached the target. After a completed Usenet
 import the source file is gone, so the recorded file of this profile at the
 target path is what counts on a rerun after a crash. A target recorded for
@@ -444,22 +450,29 @@ Extends the steps of "Import" above.
    upgrade case of step 7. When its content differs from the source, the old
    target is copied into the recycle bin first when one is set, then the new
    file replaces it with the same swap as a movie upgrade, without leaving
-   the target path absent. Any other existing target fails that file with a
-   clear error.
+   the target path absent. A failed backup of the old file into the recycle
+   bin before the swap still fails that file, because without the backup the
+   old file would be destroyed. Any other existing target fails that file
+   with a clear error.
 6. Import the sidecar subtitles of each file (rules above; names use the
    episode file's base name, one set per file). On a same-name upgrade the
    new sidecars are placed after the new file is in place. A new sidecar with
    the same name as an old sidecar replaces it, after a copy of the old one
    goes into the recycle bin when one is set. Other old sidecars of the
    replaced file are discarded after the new file and sidecars are in place,
-   and the new sidecars are recorded for the new file row.
+   and the new sidecars are recorded for the new file row. A failed discard
+   of old sidecars or subtitles after the new video is in place is recorded
+   as a warning.
 7. Upgrade: after the new file is in place, remove its episodes from the old
    managed file of the same show profile. An old file that covers no episode
    any more is deleted; a multi-episode file that still covers another
    episode stays. Files of other profiles and unmanaged files are not touched.
-   A failed discard keeps the old file on disk as an unmanaged file and
-   records a warning in the history and notification; the import still
-   succeeds and the old file is not listed as deleted.
+   A failed discard keeps the old file on disk as an unmanaged file and keeps
+   its original episode links. The import records a warning in the history
+   and the file's `import.completed` event, and does not list the old file as
+   deleted. Generic webhook and Discord notifications include the warning.
+   Radarr and Sonarr webhook payloads have no warning field, so they cannot
+   carry it. The import still succeeds.
 8. Record the `episode_files` row and its links, and write a history event for
    each file. On a same-name upgrade the old row is replaced only after the
    new file and sidecars are in place.
