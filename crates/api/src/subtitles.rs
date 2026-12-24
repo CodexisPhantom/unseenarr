@@ -1572,6 +1572,7 @@ pub async fn delete_movie_subtitle(
     load_movie_file(&state, id, movie_file_id).await?;
 
     let root = root_path(&state, &movie).await?;
+    crate::recycle_bin::ensure_root(&root).await?;
     let dir = movie_dir(&root, &movie.folder_name)
         .ok_or_else(|| failed(format!("unsafe folder name {:?}", movie.folder_name)))?;
     let path = movie_file_path(&dir, &row.relative_path)
@@ -1965,7 +1966,12 @@ pub async fn delete_episode_subtitle(
     };
     load_episode_file(&state, id, episode_file_id).await?;
 
-    let Some(dir) = show_dir_for(&state, &show).await? else {
+    let root = db::root_folders::find(&state.db, show.root_folder_id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(|| failed("the show's root folder does not exist"))?;
+    crate::recycle_bin::ensure_root(&root.path).await?;
+    let Some(dir) = movie_dir(&root.path, &show.folder_name) else {
         return Err(failed("the show folder is not a valid path"));
     };
     let path = movie_file_path(&dir, &row.relative_path)
@@ -2043,11 +2049,6 @@ async fn show_dir_for(state: &AppState, show: &shows::Model) -> Result<Option<Pa
         .await
         .map_err(failed)?
         .ok_or_else(|| failed("the show's root folder does not exist"))?;
-    crate::recycle_bin::check_root(&root.path)
-        .await
-        .map_err(|error| {
-            crate::recycle_bin::root_unavailable(std::path::Path::new(&root.path), error)
-        })?;
     Ok(movie_dir(&root.path, &show.folder_name))
 }
 

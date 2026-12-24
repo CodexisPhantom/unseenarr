@@ -2089,6 +2089,10 @@ struct ShowSeed {
 /// A show with one monitored episode and one episode file on disk, seeded
 /// straight into the database (no adoption flow needed for subtitle rows).
 async fn seed_show(app: &App) -> ShowSeed {
+    seed_show_with_ids(app, 78804, 1399).await
+}
+
+async fn seed_show_with_ids(app: &App, tvdb_id: i32, tmdb_id: i32) -> ShowSeed {
     let dir = tempfile::tempdir().unwrap();
     let show_dir = dir.path().join("Example Show");
     let season_dir = show_dir.join("Season 1");
@@ -2104,8 +2108,8 @@ async fn seed_show(app: &App) -> ShowSeed {
     .await
     .unwrap();
     let show = shows::ActiveModel {
-        tvdb_id: Set(Some(78804)),
-        tmdb_id: Set(Some(1399)),
+        tvdb_id: Set(Some(tvdb_id)),
+        tmdb_id: Set(Some(tmdb_id)),
         imdb_id: Set(Some("tt0944947".into())),
         metadata_provider: Set("tvdb".into()),
         title: Set("Example Show".into()),
@@ -2485,4 +2489,53 @@ async fn an_episode_file_gets_its_wanted_subtitles_from_the_automatic_fetch() {
         .await
         .unwrap();
     assert_eq!(fetch.downloaded, 0);
+}
+
+#[tokio::test]
+async fn the_episode_subtitle_fetch_skips_a_show_on_an_unavailable_root() {
+    let server = MockServer::start().await;
+    let app = App::new(&server).await;
+    let good = seed_show_with_ids(&app, 78804, 1399).await;
+    let bad = seed_show_with_ids(&app, 78805, 1400).await;
+
+    let (status, created) = app
+        .owner(
+            Method::POST,
+            "/api/v1/language-profiles",
+            Some(json!({
+                "name": "English and Portuguese",
+                "items": [
+                    { "language": "en", "kind": "normal" },
+                    { "language": "pt-BR", "kind": "normal" },
+                ],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let pid = created["id"].as_i64().unwrap();
+    for show_id in [good.show_id, bad.show_id] {
+        let (status, reply) = app
+            .owner(
+                Method::PUT,
+                &format!("/api/v1/shows/{show_id}/language-profile"),
+                Some(json!({ "languageProfileId": pid })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+    }
+    provider_settings(&app).await;
+    mount_opensubtitles(&server, DOWNLOAD, &[90001, 90004]).await;
+    fs::remove_dir_all(bad._dir.path()).unwrap();
+
+    let fetch = api::subtitles::fetch_wanted(&app.state).await.unwrap();
+
+    assert_eq!((fetch.downloaded, fetch.failed), (2, 0));
+    let good_rows = db::subtitles::of_show(&app.state.db, good.show_id as i32)
+        .await
+        .unwrap();
+    assert_eq!(good_rows.len(), 2);
+    let bad_rows = db::subtitles::of_show(&app.state.db, bad.show_id as i32)
+        .await
+        .unwrap();
+    assert!(bad_rows.is_empty());
 }

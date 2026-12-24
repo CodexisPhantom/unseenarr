@@ -801,17 +801,11 @@ pub async fn bulk_update_movies(
 }
 
 pub(crate) async fn root_path(state: &AppState, movie: &movies::Model) -> Result<String, Problem> {
-    let root = db::root_folders::find(&state.db, movie.root_folder_id)
+    Ok(db::root_folders::find(&state.db, movie.root_folder_id)
         .await
         .map_err(failed)?
         .ok_or_else(|| failed("movie without root folder"))?
-        .path;
-    crate::recycle_bin::check_root(&root)
-        .await
-        .map_err(|error| {
-            crate::recycle_bin::root_unavailable(std::path::Path::new(&root), error)
-        })?;
-    Ok(root)
+        .path)
 }
 
 /// Removes a movie from the library. With `deleteFiles=true` the movie's
@@ -858,6 +852,7 @@ pub async fn delete_movie(
     let delete_files = params.delete_files.unwrap_or(false);
     if delete_files {
         let root = root_path(&state, &movie).await?;
+        crate::recycle_bin::ensure_root(&root).await?;
         let dir = movie_dir(&root, &movie.folder_name)
             .ok_or_else(|| failed(format!("unsafe folder name {:?}", movie.folder_name)))?;
         crate::recycle_bin::discard(&state, dir, &movie.folder_name)
@@ -1092,6 +1087,7 @@ pub async fn delete_file(
         .map_err(failed)?
         .ok_or_else(Problem::not_found)?;
     let root = root_path(&state, &movie).await?;
+    crate::recycle_bin::ensure_root(&root).await?;
     let dir = movie_dir(&root, &movie.folder_name)
         .ok_or_else(|| failed(format!("unsafe folder name {:?}", movie.folder_name)))?;
     let path = movie_file_path(&dir, &file.relative_path)

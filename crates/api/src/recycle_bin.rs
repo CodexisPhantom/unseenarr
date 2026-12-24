@@ -345,6 +345,13 @@ pub(crate) async fn check_root(root: &str) -> io::Result<()> {
         .map_err(|error| io::Error::other(error.to_string()))?
 }
 
+/// Checks `root` and maps a failure to the delete problem.
+pub(crate) async fn ensure_root(root: &str) -> Result<(), Problem> {
+    check_root(root)
+        .await
+        .map_err(|error| root_unavailable(Path::new(root), error))
+}
+
 /// The problem for a delete that cannot see its library root folder.
 pub(crate) fn root_unavailable(root: &Path, error: impl std::fmt::Display) -> Problem {
     tracing::error!(root = %root.display(), %error, "library root folder is not available");
