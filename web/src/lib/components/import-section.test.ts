@@ -74,6 +74,16 @@ describe('import-section', () => {
 		);
 	});
 
+	it('leaves Save disabled and sends no PUT when nothing changed', async () => {
+		const form = await renderSection();
+
+		expect(
+			(screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled
+		).toBe(true);
+		await fireEvent.submit(form);
+		expect(put).not.toHaveBeenCalled();
+	});
+
 	it('shows the environment variable named by a refused save', async () => {
 		put.mockResolvedValue({
 			data: undefined,

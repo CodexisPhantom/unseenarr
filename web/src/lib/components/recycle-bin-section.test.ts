@@ -73,6 +73,48 @@ describe('recycle-bin-section', () => {
 		);
 	});
 
+	it('keeps Save disabled and sends no PUT when a number field is cleared', async () => {
+		const form = await renderSection();
+
+		await fireEvent.input(screen.getByLabelText('Keep for, in days'), {
+			target: { value: '' }
+		});
+		expect(
+			(screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled
+		).toBe(true);
+		await fireEvent.submit(form);
+		expect(put).not.toHaveBeenCalled();
+	});
+
+	it('omits a cleared number field when another field is saved', async () => {
+		put.mockResolvedValue({ data: settings, error: undefined } as never);
+		const form = await renderSection();
+
+		await fireEvent.input(screen.getByLabelText('Keep for, in days'), {
+			target: { value: '' }
+		});
+		await fireEvent.input(screen.getByLabelText('Cleanup interval, in hours'), {
+			target: { value: '12' }
+		});
+		await fireEvent.submit(form);
+
+		await vi.waitFor(() =>
+			expect(put).toHaveBeenCalledWith('/api/v1/settings/recycle-bin', {
+				body: { cleanupIntervalHours: 12 }
+			})
+		);
+	});
+
+	it('leaves Save disabled and sends no PUT when nothing changed', async () => {
+		const form = await renderSection();
+
+		expect(
+			(screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled
+		).toBe(true);
+		await fireEvent.submit(form);
+		expect(put).not.toHaveBeenCalled();
+	});
+
 	it('shows the environment variable named by a refused save', async () => {
 		put.mockResolvedValue({
 			data: undefined,
