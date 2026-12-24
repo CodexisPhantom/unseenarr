@@ -1594,7 +1594,7 @@ pub(crate) async fn import_with(
                     context,
                     movie_id,
                     &download,
-                    &candidate,
+                    candidate,
                     Some(&content),
                     &skipped,
                 )
@@ -7573,6 +7573,79 @@ mod tests {
         let rows = db::subtitles::of_movie(&db, movie_id).await.unwrap();
         let paths: Vec<&str> = rows.iter().map(|row| row.relative_path.as_str()).collect();
         assert_eq!(paths, ["Bluray-2160p/The Matrix (1999).en.srt"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_movie_discard_in_a_sub_folder_keeps_the_replaced_file_and_folder() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let bin_parent = tempfile::tempdir().unwrap();
+        let bin_file = bin_parent.path().join("bin");
+        fs::write(&bin_file, b"not a folder").unwrap();
+        let first = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
+        let old_stem = "The.Matrix.1999.1080p.BluRay";
+        let old_source = downloads.path().join(format!("{old_stem}.mkv"));
+        fs::write(&old_source, b"old movie").unwrap();
+        let one = add_download(&db, movie_id, profiles[0], 7, &old_source).await;
+        let mut context = context(&db).await;
+        context.naming.movie_file = "{Quality Full}/{Movie Title} ({Release Year})".into();
+        import_with(&context, one).await.unwrap();
+        let dir = library.path().join("The Matrix (1999)");
+        let old_relative = "Bluray-1080p/The Matrix (1999).mkv";
+        assert_eq!(fs::read(dir.join(old_relative)).unwrap(), b"old movie");
+        let old_id = db::movies::files_of(&db, movie_id).await.unwrap()[0].id;
+
+        let new_stem = "The.Matrix.1999.2160p.BluRay";
+        let new_source = downloads.path().join(format!("{new_stem}.mkv"));
+        fs::write(&new_source, b"new movie").unwrap();
+        let two = add_download(&db, movie_id, profiles[0], 19, &new_source).await;
+        context.recycle_bin = Some(bin_file);
+        let outcome = import_with(&context, two).await.unwrap();
+
+        assert!(outcome.is_upgrade);
+        assert!(outcome.file_id.is_some());
+        assert!(outcome.deleted_files.is_empty());
+        assert_eq!(outcome.skipped.len(), 1, "{:?}", outcome.skipped);
+        assert!(
+            outcome.skipped[0].contains(old_relative)
+                && outcome.skipped[0].contains("could not remove the replaced file"),
+            "{:?}",
+            outcome.skipped
+        );
+        assert_eq!(fs::read(dir.join(old_relative)).unwrap(), b"old movie");
+        assert!(
+            dir.join("Bluray-1080p").exists(),
+            "the kept file's sub-folder is not pruned"
+        );
+        assert_eq!(
+            fs::read(dir.join("Bluray-2160p/The Matrix (1999).mkv")).unwrap(),
+            b"new movie"
+        );
+        let files = db::movies::files_of(&db, movie_id).await.unwrap();
+        assert_eq!(files.len(), 2);
+        let old = files.iter().find(|file| file.id == old_id).unwrap();
+        assert_eq!(old.movie_profile_id, None);
+        assert_eq!(old.relative_path, old_relative);
+        let new = files
+            .iter()
+            .find(|file| file.id == outcome.file_id.unwrap())
+            .unwrap();
+        assert_eq!(new.movie_profile_id, Some(profiles[0]));
+        let rows = db::entities::history::Entity::find()
+            .all(&db)
+            .await
+            .unwrap();
+        let carrying = rows
+            .iter()
+            .filter(|row| {
+                row.event == "imported"
+                    && row.data.contains("could not remove the replaced file")
+                    && row.data.contains(old_relative)
+            })
+            .count();
+        assert_eq!(carrying, 1, "the warning appears in one history row");
     }
 
     #[tokio::test]
