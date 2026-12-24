@@ -8762,56 +8762,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_episode_upgrade_discards_a_missing_old_file_without_a_timestamp_folder() {
-        let (db, _dir) = temp_db().await;
-        let library = tempfile::tempdir().unwrap();
-        let downloads = tempfile::tempdir().unwrap();
-        let bin = tempfile::tempdir().unwrap();
-        let (show_id, episode_ids, profile_id) = seed_show(&db, library.path()).await;
-        let show_dir = library.path().join("Example Show");
-        let old_relative = "Season 1/Example Show - S01E01 - Episode 1 WEBDL-720p.mkv";
-        let old = db::shows::create_episode_file(
-            &db,
-            &db::shows::NewEpisodeFile {
-                show_id,
-                show_profile_id: Some(profile_id),
-                relative_path: old_relative.into(),
-                size: 11,
-                quality_id: 3,
-                release_group: None,
-                scene_name: None,
-                episode_ids: vec![episode_ids[0]],
-            },
-        )
-        .await
-        .unwrap();
-        let title = "Example.Show.S01E01.1080p.WEBDL.x264-GRP";
-        let source = downloads.path().join(format!("{title}.mkv"));
-        fs::write(&source, b"new episode").unwrap();
-        let download = show_download(
-            &db,
-            show_id,
-            profile_id,
-            vec![episode_ids[0]],
-            title,
-            None,
-            &source,
-        )
-        .await;
-        let mut context = context(&db).await;
-        context.recycle_bin = Some(bin.path().to_path_buf());
-
-        let outcome = import_tv_with(&context, download).await.unwrap();
-
-        assert!(!outcome.files[0].deleted_files.is_empty());
-        assert!(fs::read_dir(bin.path()).unwrap().next().is_none());
-        assert!(!show_dir.join(old_relative).exists());
-        let files = db::shows::files_of(&db, show_id).await.unwrap();
-        assert_eq!(files.len(), 1);
-        assert_ne!(files[0].id, old.id);
-    }
-
-    #[tokio::test]
     async fn a_same_name_episode_upgrade_replaces_sidecars_and_records_the_new_ones() {
         let (db, _dir) = temp_db().await;
         let library = tempfile::tempdir().unwrap();

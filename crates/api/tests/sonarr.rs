@@ -4010,6 +4010,159 @@ async fn delete_series_with_active_download_is_a_409_and_lists_it() {
 }
 
 #[tokio::test]
+async fn delete_series_refuses_an_empty_root_and_accepts_a_missing_title_folder_with_files() {
+    let app = App::new().await;
+    let key = app
+        .create_key(&app.owner, &["library:delete", "library:read"])
+        .await;
+    let tv_dir = tempfile::tempdir().unwrap();
+    let root_path = tv_dir.path().to_string_lossy().into_owned();
+    let root = db::root_folders::create(&app.state.db, root_path.clone())
+        .await
+        .unwrap();
+    let show_id = add_show(&app, root.id, 81189, "Breaking Bad").await;
+    let show_dir = tv_dir.path().join("Breaking Bad");
+    let bin = tempfile::tempdir().unwrap();
+
+    for with_bin in [false, true] {
+        if with_bin {
+            db::settings::set_string(
+                &app.state.db,
+                "recycle_bin.path",
+                &bin.path().to_string_lossy(),
+            )
+            .await
+            .unwrap();
+        }
+        let refused = app
+            .send(
+                req(
+                    Method::DELETE,
+                    &format!("/sonarr/api/v3/series/{show_id}?deleteFiles=true"),
+                )
+                .header("X-Api-Key", &key)
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{}",
+            refused.body
+        );
+        let message = refused.body["message"].as_str().unwrap_or_default();
+        assert!(message.contains("is empty"), "{message}");
+        assert!(message.contains(&root_path), "{message}");
+        assert_eq!(
+            refused.body.as_object().unwrap().len(),
+            1,
+            "{}",
+            refused.body
+        );
+        let still = app
+            .send(
+                req(Method::GET, &format!("/sonarr/api/v3/series/{show_id}"))
+                    .header("X-Api-Key", &key)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(still.status, StatusCode::OK, "{}", still.body);
+        if with_bin {
+            assert!(std::fs::read_dir(bin.path()).unwrap().next().is_none());
+        }
+    }
+
+    // A mounted root with other content counts the missing title folder as gone.
+    std::fs::write(tv_dir.path().join("neighbour.mkv"), b"keep").unwrap();
+    let deleted = app
+        .send(
+            req(
+                Method::DELETE,
+                &format!("/sonarr/api/v3/series/{show_id}?deleteFiles=true"),
+            )
+            .header("X-Api-Key", &key)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    assert!(!show_dir.exists());
+    assert!(std::fs::read_dir(bin.path()).unwrap().next().is_none());
+    let gone = app
+        .send(
+            req(Method::GET, &format!("/sonarr/api/v3/series/{show_id}"))
+                .header("X-Api-Key", &key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND, "{}", gone.body);
+}
+
+#[tokio::test]
+async fn delete_series_names_the_root_folder_when_it_is_unavailable() {
+    let app = App::new().await;
+    let key = app
+        .create_key(&app.owner, &["library:delete", "library:read"])
+        .await;
+    let tv_dir = tempfile::tempdir().unwrap();
+    let root_path = tv_dir.path().to_string_lossy().into_owned();
+    let root = db::root_folders::create(&app.state.db, root_path.clone())
+        .await
+        .unwrap();
+    let show_id = add_show(&app, root.id, 81189, "Breaking Bad").await;
+    let bin = tempfile::tempdir().unwrap();
+    std::fs::remove_dir_all(&root_path).unwrap();
+
+    for with_bin in [false, true] {
+        if with_bin {
+            db::settings::set_string(
+                &app.state.db,
+                "recycle_bin.path",
+                &bin.path().to_string_lossy(),
+            )
+            .await
+            .unwrap();
+        }
+        let failed = app
+            .send(
+                req(
+                    Method::DELETE,
+                    &format!("/sonarr/api/v3/series/{show_id}?deleteFiles=true"),
+                )
+                .header("X-Api-Key", &key)
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await;
+        assert_eq!(
+            failed.status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{}",
+            failed.body
+        );
+        let message = failed.body["message"].as_str().unwrap_or_default();
+        assert!(message.contains("root folder"), "{message}");
+        assert!(message.contains(&root_path), "{message}");
+        assert_eq!(failed.body.as_object().unwrap().len(), 1, "{}", failed.body);
+        let still = app
+            .send(
+                req(Method::GET, &format!("/sonarr/api/v3/series/{show_id}"))
+                    .header("X-Api-Key", &key)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(still.status, StatusCode::OK, "{}", still.body);
+        if with_bin {
+            assert!(std::fs::read_dir(bin.path()).unwrap().next().is_none());
+        }
+    }
+}
+
+#[tokio::test]
 async fn delete_series_removes_record_and_folder_only_when_asked() {
     let app = App::new().await;
     let key = app

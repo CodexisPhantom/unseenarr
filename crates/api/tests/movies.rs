@@ -1661,6 +1661,10 @@ async fn deleting_with_files_works_when_the_folder_is_already_gone() {
     tmdb_movie(&server).await;
     let lib = library(&server).await;
     let movie = add(&lib).await;
+    // The root survives with other content, so a missing title folder counts
+    // as discarded.
+    let neighbour = lib.dir.path().join("neighbour.mkv");
+    std::fs::write(&neighbour, b"keep").unwrap();
     let (status, _) = lib
         .app
         .owner(
@@ -1670,6 +1674,7 @@ async fn deleting_with_files_works_when_the_folder_is_already_gone() {
         )
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(neighbour.exists());
 }
 
 #[tokio::test]
@@ -1678,6 +1683,8 @@ async fn deleting_with_files_with_a_bin_works_when_the_folder_is_already_gone() 
     tmdb_movie(&server).await;
     let lib = library(&server).await;
     let movie = add(&lib).await;
+    let neighbour = lib.dir.path().join("neighbour.mkv");
+    std::fs::write(&neighbour, b"keep").unwrap();
     let bin = tempfile::tempdir().unwrap();
     db::settings::set_string(
         &lib.app.state.db,
@@ -1696,6 +1703,7 @@ async fn deleting_with_files_with_a_bin_works_when_the_folder_is_already_gone() 
         )
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(neighbour.exists());
     assert!(
         std::fs::read_dir(bin.path()).unwrap().next().is_none(),
         "no empty timestamp folder may be left in the bin"
@@ -1774,7 +1782,8 @@ async fn deleting_with_files_fails_when_the_root_folder_is_missing() {
         )
         .await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
-    assert_eq!(reply["code"], "recycle_bin_discard_failed", "{reply}");
+    assert_eq!(reply["code"], "library_root_unavailable", "{reply}");
+    assert_eq!(reply["title"], "Library root folder is not available");
     let detail = reply["detail"].as_str().unwrap_or_default();
     assert!(detail.contains("root folder"), "{detail}");
     let (status, _) = lib
@@ -1793,7 +1802,8 @@ async fn deleting_with_files_fails_when_the_root_folder_is_missing() {
         )
         .await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
-    assert_eq!(reply["code"], "recycle_bin_discard_failed", "{reply}");
+    assert_eq!(reply["code"], "library_root_unavailable", "{reply}");
+    assert_eq!(reply["title"], "Library root folder is not available");
     let (_, files) = lib
         .app
         .owner(
@@ -1803,6 +1813,143 @@ async fn deleting_with_files_fails_when_the_root_folder_is_missing() {
         )
         .await;
     assert_eq!(files.as_array().unwrap().len(), 1, "{files}");
+}
+
+#[tokio::test]
+async fn deleting_with_files_without_a_bin_fails_when_the_root_folder_is_missing() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let (fid, _) = with_file(&lib, &movie, "Matrix.mkv", true).await;
+    std::fs::remove_dir_all(lib.dir.path()).unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{MOVIES}/{}?deleteFiles=true", movie["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+    assert_eq!(reply["code"], "library_root_unavailable", "{reply}");
+    assert_eq!(reply["title"], "Library root folder is not available");
+    let detail = reply["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("root folder"), "{detail}");
+    let (status, _) = lib
+        .app
+        .owner(Method::GET, &format!("{MOVIES}/{}", movie["id"]), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "the movie must survive");
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{MOVIES}/{}/files/{fid}", movie["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+    assert_eq!(reply["code"], "library_root_unavailable", "{reply}");
+    let (_, files) = lib
+        .app
+        .owner(
+            Method::GET,
+            &format!("{MOVIES}/{}/files", movie["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(files.as_array().unwrap().len(), 1, "{files}");
+}
+
+#[tokio::test]
+async fn deleting_with_files_refuses_an_empty_root_when_the_folder_is_gone() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let bin = tempfile::tempdir().unwrap();
+
+    for with_bin in [false, true] {
+        if with_bin {
+            db::settings::set_string(
+                &lib.app.state.db,
+                "recycle_bin.path",
+                &bin.path().to_string_lossy(),
+            )
+            .await
+            .unwrap();
+        }
+        let (status, reply) = lib
+            .app
+            .owner(
+                Method::DELETE,
+                &format!("{MOVIES}/{}?deleteFiles=true", movie["id"]),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+        assert_eq!(reply["code"], "library_root_unavailable", "{reply}");
+        let detail = reply["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("is empty"), "{detail}");
+        let (status, _) = lib
+            .app
+            .owner(Method::GET, &format!("{MOVIES}/{}", movie["id"]), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "the movie must survive");
+        if with_bin {
+            assert!(std::fs::read_dir(bin.path()).unwrap().next().is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn deleting_a_missing_movie_file_refuses_an_empty_root() {
+    let server = MockServer::start().await;
+    tmdb_movie(&server).await;
+    let lib = library(&server).await;
+    let movie = add(&lib).await;
+    let (fid, folder) = with_file(&lib, &movie, "Matrix.mkv", true).await;
+    std::fs::remove_dir_all(folder).unwrap();
+    let bin = tempfile::tempdir().unwrap();
+
+    for with_bin in [false, true] {
+        if with_bin {
+            db::settings::set_string(
+                &lib.app.state.db,
+                "recycle_bin.path",
+                &bin.path().to_string_lossy(),
+            )
+            .await
+            .unwrap();
+        }
+        let (status, reply) = lib
+            .app
+            .owner(
+                Method::DELETE,
+                &format!("{MOVIES}/{}/files/{fid}", movie["id"]),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+        assert_eq!(reply["code"], "library_root_unavailable", "{reply}");
+        let detail = reply["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("is empty"), "{detail}");
+        let (_, files) = lib
+            .app
+            .owner(
+                Method::GET,
+                &format!("{MOVIES}/{}/files", movie["id"]),
+                None,
+            )
+            .await;
+        assert_eq!(files.as_array().unwrap().len(), 1, "{files}");
+        if with_bin {
+            assert!(std::fs::read_dir(bin.path()).unwrap().next().is_none());
+        }
+    }
 }
 
 #[tokio::test]

@@ -2407,6 +2407,150 @@ async fn a_chosen_episode_candidate_is_downloaded_once_and_deleted() {
 }
 
 #[tokio::test]
+async fn deleting_a_movie_subtitle_fails_when_the_root_folder_is_missing_or_empty() {
+    let server = MockServer::start().await;
+    let lib = library(&server, &[VIDEO, "The Matrix (1999) Bluray-1080p.en.srt"]).await;
+    let id = adopt(&lib).await;
+    let (_, reply) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/movies/{id}/subtitles"), None)
+        .await;
+    let sid = reply["subtitles"][0]["id"].as_i64().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+
+    for with_bin in [false, true] {
+        if with_bin {
+            db::settings::set_string(
+                &lib.app.state.db,
+                "recycle_bin.path",
+                &bin.path().to_string_lossy(),
+            )
+            .await
+            .unwrap();
+        }
+        let _ = fs::remove_dir_all(lib._dir.path());
+        let (status, reply) = lib
+            .app
+            .owner(
+                Method::DELETE,
+                &format!("/api/v1/movies/{id}/subtitles/{sid}"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+        assert_eq!(reply["code"], "library_root_unavailable", "{reply}");
+        assert_eq!(reply["title"], "Library root folder is not available");
+        let detail = reply["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("root folder"), "{detail}");
+
+        fs::create_dir_all(lib._dir.path()).unwrap();
+        let (status, reply) = lib
+            .app
+            .owner(
+                Method::DELETE,
+                &format!("/api/v1/movies/{id}/subtitles/{sid}"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+        assert_eq!(reply["code"], "library_root_unavailable", "{reply}");
+        let detail = reply["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("is empty"), "{detail}");
+
+        let (_, reply) = lib
+            .app
+            .owner(Method::GET, &format!("/api/v1/movies/{id}/subtitles"), None)
+            .await;
+        assert_eq!(listed(&reply).len(), 1, "{reply}");
+        if with_bin {
+            assert!(std::fs::read_dir(bin.path()).unwrap().next().is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn deleting_an_episode_subtitle_fails_when_the_root_folder_is_missing_or_empty() {
+    let server = MockServer::start().await;
+    let app = App::new(&server).await;
+    let seed = seed_show(&app).await;
+    db::subtitles::insert_provider(
+        &app.state.db,
+        db::subtitles::Downloaded {
+            target: db::subtitles::Target::EpisodeFile(seed.file_id as i32),
+            language: "en".into(),
+            kind: unseenarr_core::subtitle::Kind::Normal,
+            relative_path: format!("Season 1/{EPISODE_BASE}.en.srt"),
+            provider: "opensubtitles".into(),
+            provider_id: "1".into(),
+            score: 95,
+        },
+    )
+    .await
+    .unwrap();
+    let sid = db::subtitles::find_for_episode_file(
+        &app.state.db,
+        seed.file_id as i32,
+        "en",
+        unseenarr_core::subtitle::Kind::Normal,
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .id;
+    let bin = tempfile::tempdir().unwrap();
+
+    for with_bin in [false, true] {
+        if with_bin {
+            db::settings::set_string(
+                &app.state.db,
+                "recycle_bin.path",
+                &bin.path().to_string_lossy(),
+            )
+            .await
+            .unwrap();
+        }
+        let _ = fs::remove_dir_all(seed._dir.path());
+        let (status, reply) = app
+            .owner(
+                Method::DELETE,
+                &format!("/api/v1/shows/{}/subtitles/{sid}", seed.show_id),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+        assert_eq!(reply["code"], "library_root_unavailable", "{reply}");
+        assert_eq!(reply["title"], "Library root folder is not available");
+        let detail = reply["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("root folder"), "{detail}");
+
+        fs::create_dir_all(seed._dir.path()).unwrap();
+        let (status, reply) = app
+            .owner(
+                Method::DELETE,
+                &format!("/api/v1/shows/{}/subtitles/{sid}", seed.show_id),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+        assert_eq!(reply["code"], "library_root_unavailable", "{reply}");
+        let detail = reply["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("is empty"), "{detail}");
+
+        let (_, reply) = app
+            .owner(
+                Method::GET,
+                &format!("/api/v1/shows/{}/subtitles", seed.show_id),
+                None,
+            )
+            .await;
+        assert_eq!(listed(&reply).len(), 1, "{reply}");
+        if with_bin {
+            assert!(std::fs::read_dir(bin.path()).unwrap().next().is_none());
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_episode_file_gets_its_wanted_subtitles_from_the_automatic_fetch() {
     let server = MockServer::start().await;
     let app = App::new(&server).await;
