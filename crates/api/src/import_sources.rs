@@ -1609,6 +1609,7 @@ struct SonarrRun<'a> {
     roots: Vec<(i32, String)>,
     tag_ids: HashMap<i32, i32>,
     profile_ids: HashMap<i32, i32>,
+    taken_show_folders: HashSet<(i32, String)>,
 }
 
 impl SonarrRun<'_> {
@@ -2220,7 +2221,17 @@ impl SonarrRun<'_> {
             self.skip_series(series, "it has no year");
             return Ok(());
         };
+        let folder_key = (root_id, folder_name.to_lowercase());
+        let folder_clash = shows::folder_taken(&self.state.db, root_id, &folder_name, None)
+            .await
+            .map_err(failed)?
+            || self.taken_show_folders.contains(&folder_key);
+        if folder_clash {
+            self.skip_series(series, "its folder name is already used in the root folder");
+            return Ok(());
+        }
         if !self.apply {
+            self.taken_show_folders.insert(folder_key);
             self.report.series.created += 1;
             return Ok(());
         }
@@ -2293,6 +2304,7 @@ impl SonarrRun<'_> {
         .await
         {
             Ok(show) => {
+                self.taken_show_folders.insert(folder_key);
                 self.report.series.created += 1;
                 self.remember(store::SHOW, series.id, show.id).await?;
                 self.remember_episode_files(show.id, &files).await?;
@@ -2303,6 +2315,9 @@ impl SonarrRun<'_> {
             }
             Err(shows::ShowError::TmdbTaken | shows::ShowError::TvdbTaken) => {
                 self.skip_series(series, "it is already in the library");
+            }
+            Err(shows::ShowError::FolderTaken) => {
+                self.skip_series(series, "its folder name is already used in the root folder");
             }
             Err(error) => return Err(failed(error)),
         }
@@ -2674,6 +2689,7 @@ async fn import_sonarr(
         roots: Vec::new(),
         tag_ids: HashMap::new(),
         profile_ids: HashMap::new(),
+        taken_show_folders: HashSet::new(),
     };
     if run.wants("rootFolders") {
         let remote = client.root_folders().await.map_err(sonarr_failed)?;

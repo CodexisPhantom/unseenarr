@@ -14328,7 +14328,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The show is already added (`show_exists`), on the import exclusion list (`show_excluded`) or no metadata provider key is set (`provider_not_configured`) */
+            /** @description The show is already added (`show_exists`), on the import exclusion list (`show_excluded`), its folder name is taken (`folder_taken`) or no metadata provider key is set (`provider_not_configured`) */
             409: {
                 headers: {
                     [name: string]: unknown;

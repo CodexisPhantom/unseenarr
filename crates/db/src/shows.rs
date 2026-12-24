@@ -999,6 +999,8 @@ pub enum ShowError {
     TvdbTaken,
     /// The show is on the import exclusion list, by TMDB or TVDB id.
     Excluded,
+    /// Another show of the root folder has this folder name, ignoring case.
+    FolderTaken,
     /// A root folder, quality profile or tag id does not exist.
     UnknownReference,
     /// The quality profile is attached to the show already.
@@ -1299,7 +1301,7 @@ pub async fn create_with_season_flags(
     season_flags: &[(i32, bool)],
 ) -> Result<shows::Model, ShowError> {
     let txn = crate::begin_immediate(db).await?;
-    check_can_create(&txn, &new.metadata).await?;
+    check_can_create(&txn, &new).await?;
     let (show, _) = insert_show(&txn, new, season_flags).await?;
     txn.commit().await?;
     Ok(show)
@@ -1333,7 +1335,7 @@ pub async fn create_with_episode_files_and_flags(
 ) -> Result<shows::Model, ShowError> {
     let unmonitor_covered = new.monitor_option == "missing";
     let txn = crate::begin_immediate(db).await?;
-    check_can_create(&txn, &new.metadata).await?;
+    check_can_create(&txn, &new).await?;
     let (show, episode_ids) = insert_show(&txn, new, season_flags).await?;
     for file in files {
         let languages = (!file.languages.is_empty()).then(|| serde_json::json!(file.languages));
@@ -1385,9 +1387,28 @@ pub async fn create_with_episode_files_and_flags(
     Ok(show)
 }
 
-/// The taken and excluded checks every add path goes through (see
+/// Whether a show other than `except_show_id` uses `folder_name` in
+/// `root_folder_id`, ignoring case.
+pub async fn folder_taken(
+    db: &impl ConnectionTrait,
+    root_folder_id: i32,
+    folder_name: &str,
+    except_show_id: Option<i32>,
+) -> Result<bool, DbErr> {
+    let wanted = folder_name.to_lowercase();
+    let rows = shows::Entity::find()
+        .filter(shows::Column::RootFolderId.eq(root_folder_id))
+        .all(db)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .any(|show| Some(show.id) != except_show_id && show.folder_name.to_lowercase() == wanted))
+}
+
+/// The taken, excluded and folder checks every add path goes through (see
 /// `movies::create_with_files`). A metadata TMDB id of 0 means absent.
-async fn check_can_create(db: &impl ConnectionTrait, metadata: &Metadata) -> Result<(), ShowError> {
+async fn check_can_create(db: &impl ConnectionTrait, new: &NewShow) -> Result<(), ShowError> {
+    let metadata = &new.metadata;
     if metadata.tmdb_id != 0 && find_by_tmdb_id(db, metadata.tmdb_id).await?.is_some() {
         return Err(ShowError::TmdbTaken);
     }
@@ -1404,6 +1425,9 @@ async fn check_can_create(db: &impl ConnectionTrait, metadata: &Metadata) -> Res
     .await?
     {
         return Err(ShowError::Excluded);
+    }
+    if folder_taken(db, new.root_folder_id, &new.folder_name, None).await? {
+        return Err(ShowError::FolderTaken);
     }
     Ok(())
 }

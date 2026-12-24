@@ -308,6 +308,10 @@ fn show_error(error: ShowError) -> Problem {
         ShowError::Excluded => {
             Problem::conflict("show_excluded", "The show is on the import exclusion list")
         }
+        ShowError::FolderTaken => Problem::conflict(
+            "folder_taken",
+            "Another show in this root folder has the same folder name",
+        ),
         ShowError::UnknownReference => Problem::validation(
             "primaryProfileId",
             "must be a profile of this show, and profile and tag ids must exist",
@@ -483,7 +487,7 @@ pub async fn get_show(
     responses(
         (status = 201, description = "The new show", body = Show),
         (status = 403, description = "Permission denied", body = Problem),
-        (status = 409, description = "The show is already added (`show_exists`), on the import exclusion list (`show_excluded`) or no metadata provider key is set (`provider_not_configured`)", body = Problem),
+        (status = 409, description = "The show is already added (`show_exists`), on the import exclusion list (`show_excluded`), its folder name is taken (`folder_taken`) or no metadata provider key is set (`provider_not_configured`)", body = Problem),
         (status = 422, description = "Validation failed", body = Problem),
         (status = 502, description = "Every configured metadata provider failed (`provider_unavailable`, `provider_rate_limited` or `provider_key_rejected`)", body = Problem),
     )
@@ -995,10 +999,22 @@ pub async fn delete_show(
     }
     let delete_files = params.delete_files.unwrap_or(false);
     if delete_files {
-        let root = root_path(&state, &show).await?;
-        let dir = crate::movies::movie_dir(&root, &show.folder_name)
-            .ok_or_else(|| failed(format!("unsafe folder name {:?}", show.folder_name)))?;
-        crate::recycle_bin::discard_in_root(&state, &root, dir, &show.folder_name).await?;
+        let shared =
+            db::shows::folder_taken(&state.db, show.root_folder_id, &show.folder_name, Some(id))
+                .await
+                .map_err(failed)?;
+        if shared {
+            tracing::info!(
+                show_id = id,
+                folder = %show.folder_name,
+                "show folder is shared with another show; keeping it on disk"
+            );
+        } else {
+            let root = root_path(&state, &show).await?;
+            let dir = crate::movies::movie_dir(&root, &show.folder_name)
+                .ok_or_else(|| failed(format!("unsafe folder name {:?}", show.folder_name)))?;
+            crate::recycle_bin::discard_in_root(&state, &root, dir, &show.folder_name).await?;
+        }
     }
     let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
     let deleted: Result<(), Problem> = async {

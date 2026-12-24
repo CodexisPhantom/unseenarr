@@ -1253,6 +1253,9 @@ async fn add_show(
         Err(db::shows::ShowError::Excluded) => {
             AddResult::Failed("the show is on the import exclusion list".to_owned())
         }
+        Err(db::shows::ShowError::FolderTaken) => AddResult::Failed(
+            "another show in this root folder has the same folder name".to_owned(),
+        ),
         Err(error) => {
             tracing::error!(error = ?error, "requests fulfilment: add show");
             AddResult::Failed("could not add the show".to_owned())

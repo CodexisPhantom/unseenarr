@@ -1109,6 +1109,10 @@ fn show_failure(folder_name: &str, error: &db::shows::ShowError) -> AdoptFailure
             ("show_exists", "The show is already in the library")
         }
         ShowError::Excluded => ("show_excluded", "The show is on the import exclusion list"),
+        ShowError::FolderTaken => (
+            "folder_taken",
+            "Another show in this root folder has the same folder name",
+        ),
         ShowError::NoYear => ("no_year", "The show has no first air date yet, so no year"),
         ShowError::Provider(MetadataError::NotFound) => {
             ("provider_not_found", "The show is not on TMDB or TVDB")
@@ -1185,6 +1189,7 @@ pub async fn adopt_shows(
             .await
             .map_err(failed)?
             .into_iter()
+            .map(|name| name.to_lowercase())
             .collect();
 
     // Read the disk again: the client's view may be old, and its folder
@@ -1240,11 +1245,11 @@ pub async fn adopt_shows(
                 "no_video_file",
                 "The folder holds no show video file",
             )),
-            Some(_) if taken_folders.contains(&item.folder_name) => {
+            Some(_) if taken_folders.contains(&item.folder_name.to_lowercase()) => {
                 failed_items.push(failure(
                     &item.folder_name,
                     "folder_taken",
-                    "Another show in this root folder has this folder name",
+                    "Another show in this root folder has the same folder name",
                 ));
             }
             Some(files) => ready.push((item, files)),
@@ -1391,7 +1396,7 @@ pub async fn adopt_shows(
         // for an adopted movie.
         let _ = crate::subtitles::scan_show(&state, &show).await;
         state.publish_show_changed_in_library(show.id, library_id);
-        taken_folders.insert(item.folder_name.clone());
+        taken_folders.insert(item.folder_name.to_lowercase());
         adopted.push(AdoptedShow {
             folder_name: item.folder_name,
             show_id: show.id,

@@ -824,6 +824,10 @@ pub async fn create_series(
         db::shows::ShowError::TvdbTaken => duplicate_tvdb(fetched_tvdb_id),
         db::shows::ShowError::TmdbTaken => duplicate_tmdb(fetched_tmdb_id),
         db::shows::ShowError::Excluded => excluded_tvdb(fetched_tvdb_id),
+        db::shows::ShowError::FolderTaken => CompatError::validation(
+            "folderName",
+            "Another show in this root folder has the same folder name",
+        ),
         db::shows::ShowError::UnknownReference => {
             CompatError::validation("tags", "must be ids of existing tags")
         }
@@ -1336,8 +1340,15 @@ pub async fn delete_series(
     }
     let add_import_exclusion = params.add_import_exclusion.unwrap_or(false);
     let delete_files = params.delete_files.unwrap_or(false);
+    let shared = if delete_files {
+        db::shows::folder_taken(&state.db, show.root_folder_id, &show.folder_name, Some(id))
+            .await
+            .map_err(db_failed)?
+    } else {
+        false
+    };
     // Resolve the folder before any change, so a bad path changes nothing.
-    let target = if delete_files {
+    let target = if delete_files && !shared {
         let root = db::root_folders::find(&state.db, show.root_folder_id)
             .await
             .map_err(db_failed)?
@@ -1408,7 +1419,27 @@ pub async fn delete_series(
     }
     if let Some((root, dir)) = target {
         let path = dir.display().to_string();
-        if let Err(problem) =
+        let still_shared =
+            match db::shows::folder_taken(&state.db, show.root_folder_id, &show.folder_name, None)
+                .await
+            {
+                Ok(shared) => shared,
+                Err(error) => {
+                    tracing::error!(
+                        series_id = id,
+                        %error,
+                        "sonarr compat series delete: folder shared check failed; keeping folder"
+                    );
+                    true
+                }
+            };
+        if still_shared {
+            tracing::info!(
+                series_id = id,
+                folder = %show.folder_name,
+                "sonarr compat series delete: folder is shared with another show; keeping it"
+            );
+        } else if let Err(problem) =
             crate::recycle_bin::discard_in_root(&state, &root, dir, &show.folder_name).await
         {
             tracing::error!(

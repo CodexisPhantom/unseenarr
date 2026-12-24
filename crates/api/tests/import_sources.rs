@@ -1788,6 +1788,57 @@ async fn an_excluded_show_is_skipped_by_sonarr_import_and_preview() {
     assert!(db::shows::list(&app.state.db).await.unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn a_sonarr_import_skips_a_series_whose_folder_is_taken() {
+    let (app, _tmdb) = app().await;
+    let library_id = db::libraries::default_id(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let root = db::root_folders::create_with_kind(&app.state.db, "/tv".into(), library_id, "show")
+        .await
+        .unwrap();
+    db::entities::shows::ActiveModel {
+        tvdb_id: Set(Some(999999)),
+        tmdb_id: Set(Some(999999)),
+        metadata_provider: Set("tmdb".into()),
+        title: Set("Legacy Expanse".into()),
+        sort_title: Set("legacy expanse".into()),
+        year: Set(2020),
+        status: Set("continuing".into()),
+        series_type: Set("standard".into()),
+        folder_name: Set("the expanse".into()),
+        root_folder_id: Set(root.id),
+        monitored: Set(true),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    let sonarr = MockServer::start().await;
+    FakeSonarr::new().mount(&sonarr, 2).await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+
+    let preview = import(&app, id, "preview").await;
+    assert_eq!(created(&preview, "series"), 0, "{preview}");
+    assert_eq!(preview["series"]["skipped"], 1, "{preview}");
+    assert!(
+        preview["notes"].as_array().unwrap().iter().any(|note| note
+            .as_str()
+            .unwrap()
+            .contains("folder name is already used")),
+        "{preview}"
+    );
+    let run = import(&app, id, "run").await;
+    assert_eq!(created(&run, "series"), 0, "{run}");
+    assert_eq!(run["series"]["skipped"], 1, "{run}");
+    let stored = db::shows::list(&app.state.db).await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].folder_name, "the expanse");
+}
+
 /// An exclusion stops a show from being added. One already in the library
 /// still merges, as with movies (docs/14-compatibility.md, section C).
 #[tokio::test]
