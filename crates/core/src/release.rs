@@ -313,11 +313,11 @@ fn re(pattern: &str) -> Regex {
 }
 
 pub(crate) const WEBSITE_LABEL: &str = r"[a-z0-9-]+";
-pub(crate) const WEBSITE_TLDS_UNAMBIGUOUS: &str = "com|org|pl|xyz";
-pub(crate) const WEBSITE_TLDS_WORDS: &str = "to|me|tv|io|info|net|cc";
+pub(crate) const WEBSITE_TLDS_UNAMBIGUOUS: &str = "com|org|xyz";
+pub(crate) const WEBSITE_TLDS_STRICT: &str = "pl|to|me|tv|io|info|net|cc";
 
 pub(crate) fn website_tlds() -> String {
-    format!("{WEBSITE_TLDS_UNAMBIGUOUS}|{WEBSITE_TLDS_WORDS}")
+    format!("{WEBSITE_TLDS_UNAMBIGUOUS}|{WEBSITE_TLDS_STRICT}")
 }
 
 pub(crate) fn website_domain(tlds: &str) -> String {
@@ -328,27 +328,20 @@ pub(crate) fn website_single_label_domain(tlds: &str) -> String {
     format!(r"{WEBSITE_LABEL}\.(?:{tlds})")
 }
 
-pub(crate) fn website_subdomain_domain(tlds: &str) -> String {
-    let domain = website_domain(tlds);
-    format!(r"{WEBSITE_LABEL}\.{domain}")
-}
-
 static WEBSITE: LazyLock<Regex> = LazyLock::new(|| {
     let domain = website_domain(&website_tlds());
-    let unambiguous = website_domain(WEBSITE_TLDS_UNAMBIGUOUS);
-    let word = website_domain(WEBSITE_TLDS_WORDS);
+    let bare = website_single_label_domain(&website_tlds());
     re(&format!(
         concat!(
             r"(?i)^(?:",
             r"(?:\[\s*{domain}\s*\]|\(\s*{domain}\s*\))[-._\s]*",
-            r"|www\.{word}[-._\s]+",
-            r"|{unambiguous}[-._\s]+",
-            r"|{word}\s+-+\s+",
+            r"|www\.{domain}[-._\s]+",
+            // A bare domain needs a spaced hyphen so `.PL.` or title words are kept.
+            r"|{bare}\s+-+\s+",
             r")",
         ),
         domain = domain,
-        unambiguous = unambiguous,
-        word = word,
+        bare = bare,
     ))
 });
 static EXTENSION: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\.(?:mkv|mp4|avi|m4v|wmv|mov)$"));
@@ -537,9 +530,19 @@ static LANGUAGE: LazyLock<Regex> = LazyLock::new(|| {
 /// Parses a movie release name. Never fails and never panics.
 pub fn parse(name: &str) -> ParsedRelease {
     // `_` is a word character for `\b`; `.` has the same length, so offsets hold.
-    let name = name.trim().replace('_', ".");
-    let name = WEBSITE.replace(&name, "");
-    let name = EXTENSION.replace(&name, "");
+    let normalized = name.trim().replace('_', ".");
+    let stripped = WEBSITE.replace(&normalized, "");
+    if stripped.as_ref() != normalized {
+        let candidate = parse_normalized(&stripped);
+        if !candidate.title.is_empty() {
+            return candidate;
+        }
+    }
+    parse_normalized(&normalized)
+}
+
+fn parse_normalized(name: &str) -> ParsedRelease {
+    let name = EXTENSION.replace(name, "");
     let name: &str = &name;
 
     // The year is the last year-like token that leaves a title before it,

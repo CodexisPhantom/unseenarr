@@ -116,32 +116,29 @@ static MEDIA_EXT: LazyLock<Regex> = LazyLock::new(|| {
 });
 static WEBSITE_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     let domain = release::website_domain(&release::website_tlds());
-    let unambiguous = release::website_domain(release::WEBSITE_TLDS_UNAMBIGUOUS);
-    let word = release::website_domain(release::WEBSITE_TLDS_WORDS);
+    let bare_unambiguous = release::website_single_label_domain(release::WEBSITE_TLDS_UNAMBIGUOUS);
+    let bare_strict = release::website_single_label_domain(release::WEBSITE_TLDS_STRICT);
     re(&format!(
         concat!(
             r"(?i)^(?:",
             r"(?:\[\s*{domain}\s*\]|\(\s*{domain}\s*\))[-._\s]*",
             r"|(?:\[\s*{domain}|\(\s*{domain})[-._\s]+",
             r"|{domain}\s*[\])][-._\s]*",
-            r"|www\.{word}[-._\s]+",
-            r"|{unambiguous}[-._\s]+",
-            // A bare domain that ends in a title word needs spaced hyphens.
-            r"|{word}\s+-+\s+",
+            r"|www\.{domain}[-._\s]+",
+            r"|{bare_unambiguous}[-._\s]+",
+            // `pl` and word-like TLDs need spaced hyphens after a bare domain.
+            r"|{bare_strict}\s+-+\s+",
             r")",
         ),
         domain = domain,
-        unambiguous = unambiguous,
-        word = word,
+        bare_unambiguous = bare_unambiguous,
+        bare_strict = bare_strict,
     ))
 });
 static WEBSITE_POSTFIX: LazyLock<Regex> = LazyLock::new(|| {
-    let marked = release::website_subdomain_domain(&release::website_tlds());
-    let single_unambiguous =
-        release::website_single_label_domain(release::WEBSITE_TLDS_UNAMBIGUOUS);
-    let postfix_domain = format!(r"(?:{marked}|{single_unambiguous})");
+    let domain = release::website_domain(&release::website_tlds());
     re(&format!(
-        r"(?i)(?:[-._\s]*(?:\[\s*{postfix_domain}\s*\]|\(\s*{postfix_domain}\s*\)))+$"
+        r"(?i)(?:[-._\s]*(?:\[\s*{domain}\s*\]|\(\s*{domain}\s*\)))+$"
     ))
 });
 static TORRENT_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
@@ -456,7 +453,7 @@ fn strip_website_prefix(work: &str) -> Cow<'_, str> {
         return Cow::Borrowed(work);
     };
     let after = &work[found.end()..];
-    let without_postfix = WEBSITE_POSTFIX.replace(after, "");
+    let without_postfix = strip_website_postfix(after);
     let without_suffix = TORRENT_SUFFIX.replace(&without_postfix, "");
     let candidate = without_suffix.trim();
     let (leading_subgroup, body, _) = extract_leading_subgroup(candidate);
@@ -469,10 +466,30 @@ fn strip_website_prefix(work: &str) -> Cow<'_, str> {
 }
 
 fn strip_website_postfix(work: &str) -> Cow<'_, str> {
-    match WEBSITE_POSTFIX.find(work) {
-        Some(found) if found.start() > 0 => Cow::Borrowed(&work[..found.start()]),
-        _ => Cow::Borrowed(work),
+    let Some(found) = WEBSITE_POSTFIX.find(work) else {
+        return Cow::Borrowed(work);
+    };
+    if found.start() == 0 {
+        return Cow::Borrowed(work);
     }
+    let before = &work[..found.start()];
+    // A trailing bracket in a title without episode or media tags is part of
+    // the title, as in `Show.Title.[How.To]`.
+    if !has_release_marker(before) {
+        return Cow::Borrowed(work);
+    }
+    Cow::Borrowed(before)
+}
+
+fn has_release_marker(work: &str) -> bool {
+    let (leading_subgroup, body, _) = extract_leading_subgroup(work);
+    let masked = mask_noise(body);
+    let numbering = match_numbering(body, &masked, leading_subgroup.is_some());
+    !numbering.seasons.is_empty()
+        || !numbering.episodes.is_empty()
+        || !numbering.absolute_episodes.is_empty()
+        || numbering.air_date.is_some()
+        || has_media_tag(work)
 }
 
 /// Parses a TV release name (standard episode, multi-episode, special, split

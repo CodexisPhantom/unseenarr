@@ -558,6 +558,10 @@ fn word_like_tlds_need_spaced_hyphens_after_a_bare_domain() {
         ("example.tv -Show S01E01.mkv", "example tv -Show"),
         ("example.tv  Show S01E01.mkv", "example tv Show"),
         ("example.me Show S01E01.mkv", "example me Show"),
+        (
+            "example.pl Show S01E01.1080p.WEB-DL.x264-GRP",
+            "example pl Show",
+        ),
     ] {
         assert_eq!(parse(name).title, title, "{name}");
     }
@@ -569,6 +573,7 @@ fn word_like_tlds_are_stripped_with_spaced_hyphens() {
         "example.tv - Show S01E01.1080p.WEB-DL.x264-GRP",
         "example.tv\t-\tShow S01E01.1080p.WEB-DL.x264-GRP",
         "example.tv -- Show S01E01.1080p.WEB-DL.x264-GRP",
+        "example.pl - Show S01E01.1080p.WEB-DL.x264-GRP",
     ] {
         let parsed = parse(name);
         assert_eq!(parsed.title, "Show", "{name}");
@@ -630,7 +635,6 @@ fn bare_unambiguous_website_prefixes_are_stripped() {
             1,
             1,
         ),
-        ("example.pl Show S01E01.1080p.WEB-DL.x264-GRP", "Show", 1, 1),
         (
             "example.xyz Show S01E01.1080p.WEB-DL.x264-GRP",
             "Show",
@@ -734,6 +738,41 @@ fn leading_episode_file_strips_a_bare_website_prefix() {
 fn trailing_bracketed_title_words_are_kept() {
     let parsed = parse("Show.Title.[How.To]");
     assert_eq!(parsed.title, "Show Title [How To]");
+}
+
+#[test]
+fn language_and_site_tokens_in_the_middle_are_not_prefixes() {
+    for (name, title) in [
+        ("Show.Name.S01E01.PL.1080p.WEB-DL.x264-GRP", "Show Name"),
+        ("Show.Name.S01.PL.1080p.WEB-DL.x264-GRP", "Show Name"),
+        ("Show.Name.S01E01.com.1080p.WEB-DL.x264-GRP", "Show Name"),
+        ("Show.Name.S01.com.1080p.WEB-DL.x264-GRP", "Show Name"),
+        ("Show.pl.Name.S01E01.1080p.WEB-DL.x264-GRP", "Show pl Name"),
+    ] {
+        let parsed = parse(name);
+        assert_eq!(parsed.title, title, "{name}");
+        assert_eq!(parsed.seasons, [1], "{name}");
+    }
+    let episode = parse("Show.Name.S01E01.PL.1080p.WEB-DL.x264-GRP");
+    assert_eq!(episode.episodes, [1]);
+    assert_eq!(episode.release_group.as_deref(), Some("GRP"));
+    let pack = parse("Show.Name.S01.PL.1080p.WEB-DL.x264-GRP");
+    assert_eq!(pack.release_type, TvReleaseType::SeasonPack);
+    assert_eq!(pack.release_group.as_deref(), Some("GRP"));
+}
+
+#[test]
+fn trailing_bracketed_site_postfixes_after_a_group_are_stripped() {
+    for name in [
+        "Show.S01E01.1080p.WEB.H264-GRP[eztv.io]",
+        "Show.S01E01.1080p.WEB.H264-GRP[rarbg.to]",
+    ] {
+        let parsed = parse(name);
+        assert_eq!(parsed.title, "Show", "{name}");
+        assert_eq!(parsed.seasons, [1], "{name}");
+        assert_eq!(parsed.episodes, [1], "{name}");
+        assert_eq!(parsed.release_group.as_deref(), Some("GRP"), "{name}");
+    }
 }
 
 #[test]

@@ -214,11 +214,58 @@ fn movie_website_prefixes_are_stripped() {
         "www.sub.example.com.Some.Movie.2019.1080p.BluRay.x264-GROUP",
         "www.sub.example.com - Some.Movie.2019.1080p.BluRay.x264-GROUP",
         "example.com - Some.Movie.2019.1080p.BluRay.x264-GROUP",
-        "example.com.Some.Movie.2019.1080p.BluRay.x264-GROUP",
     ] {
         let parsed = parse(name);
         assert_eq!(parsed.title, "Some Movie", "{name}");
         assert_eq!(parsed.year, Some(2019), "{name}");
+    }
+}
+
+#[test]
+fn bare_movie_domains_need_a_spaced_hyphen() {
+    for (name, title) in [
+        (
+            "example.com.Some.Movie.2019.1080p.BluRay.x264-GROUP",
+            "example com Some Movie",
+        ),
+        (
+            "example.com Some.Movie.2019.1080p.BluRay.x264-GROUP",
+            "example com Some Movie",
+        ),
+    ] {
+        let parsed = parse(name);
+        assert_eq!(parsed.title, title, "{name}");
+        assert_eq!(parsed.year, Some(2019), "{name}");
+    }
+}
+
+#[test]
+fn movie_language_and_site_words_are_kept_in_the_title() {
+    for (name, title, year, group) in [
+        (
+            "Movie.Title.2019.PL.1080p.BluRay.x264-GRP",
+            "Movie Title",
+            2019,
+            "GRP",
+        ),
+        (
+            "Startup.com.2001.1080p.BluRay.x264-GRP",
+            "Startup com",
+            2001,
+            "GRP",
+        ),
+    ] {
+        let parsed = parse(name);
+        assert_eq!(parsed.title, title, "{name}");
+        assert_eq!(parsed.year, Some(year), "{name}");
+        assert_eq!(parsed.release_group.as_deref(), Some(group), "{name}");
+    }
+}
+
+#[test]
+fn movie_prefix_stripping_never_leaves_an_empty_title() {
+    for name in ["[www.example.com]", "www.example.com - "] {
+        assert!(!parse(name).title.is_empty(), "{name}");
     }
 }
 
