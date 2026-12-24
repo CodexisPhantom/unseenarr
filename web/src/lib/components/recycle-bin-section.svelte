@@ -65,6 +65,26 @@
 		},
 		onSettled: () => queryClient.invalidateQueries({ queryKey: ['recycle-bin-settings'] })
 	}));
+
+	function submit() {
+		const current = settings.data;
+		if (!current) return;
+		const patch: {
+			path?: string;
+			retentionDays?: number;
+			cleanupIntervalHours?: number;
+		} = {};
+		if (draft.path !== current.path) {
+			patch.path = draft.path;
+		}
+		if (draft.retentionDays !== current.retentionDays) {
+			patch.retentionDays = draft.retentionDays;
+		}
+		if (draft.cleanupIntervalHours !== current.cleanupIntervalHours) {
+			patch.cleanupIntervalHours = draft.cleanupIntervalHours;
+		}
+		if (Object.keys(patch).length > 0) save.mutate(patch);
+	}
 </script>
 
 <section aria-labelledby="recycle-bin-title">
@@ -84,7 +104,7 @@
 			class="mt-4 grid max-w-xl gap-4"
 			onsubmit={(event) => {
 				event.preventDefault();
-				save.mutate(draft);
+				submit();
 			}}
 		>
 			<div class="grid gap-2">

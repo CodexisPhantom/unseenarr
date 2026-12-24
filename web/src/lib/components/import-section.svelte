@@ -64,6 +64,26 @@
 		},
 		onSettled: () => queryClient.invalidateQueries({ queryKey: ['import-settings'] })
 	}));
+
+	function submit() {
+		const current = settings.data;
+		if (!current) return;
+		const patch: {
+			useHardlinks?: boolean;
+			skipFreeSpaceCheck?: boolean;
+			extraFileExtensions?: string;
+		} = {};
+		if (draft.useHardlinks !== current.useHardlinks) {
+			patch.useHardlinks = draft.useHardlinks;
+		}
+		if (draft.skipFreeSpaceCheck !== current.skipFreeSpaceCheck) {
+			patch.skipFreeSpaceCheck = draft.skipFreeSpaceCheck;
+		}
+		if (draft.extraFileExtensions !== current.extraFileExtensions) {
+			patch.extraFileExtensions = draft.extraFileExtensions;
+		}
+		if (Object.keys(patch).length > 0) save.mutate(patch);
+	}
 </script>
 
 <section aria-labelledby="import-title">
@@ -86,7 +106,7 @@
 			class="mt-4 grid max-w-xl gap-4"
 			onsubmit={(event) => {
 				event.preventDefault();
-				save.mutate(draft);
+				submit();
 			}}
 		>
 			<div class="flex items-center gap-2">

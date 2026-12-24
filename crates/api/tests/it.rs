@@ -24,6 +24,7 @@ mod events;
 mod grab;
 mod health;
 mod history;
+mod import_settings;
 mod import_sources;
 mod indexers;
 mod library;
