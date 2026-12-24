@@ -115,9 +115,14 @@ static MEDIA_EXT: LazyLock<Regex> = LazyLock::new(|| {
 });
 static WEBSITE_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     re(concat!(
-        r"(?i)^(?:\[\s*|\(\s*)?(?:www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+",
-        r"|[a-z0-9-]+\.(?:com|org|net|pl|info|me|tv|to|cc|io|xyz))",
+        r"(?i)^(?:",
+        r"(?:\[\s*|\(\s*)?www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+",
         r"(?:\s*[\])][-. \s]*|[- ]{2,}|[-.\s]+)",
+        r"|(?:\[\s*|\(\s*)[a-z0-9-]+\.(?:com|org|net|pl|info|me|tv|to|cc|io|xyz)",
+        r"\s*[\])][-. \s]*",
+        // A bare domain needs a separator that release names do not use between words.
+        r"|[a-z0-9-]+\.(?:com|org|net|pl|info|me|tv|to|cc|io|xyz)[- ]{2,}",
+        r")",
     ))
 });
 static WEBSITE_POSTFIX: LazyLock<Regex> = LazyLock::new(|| {

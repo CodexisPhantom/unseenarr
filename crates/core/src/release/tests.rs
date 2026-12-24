@@ -198,6 +198,13 @@ fn title_year_quality_and_group() {
 }
 
 #[test]
+fn title_words_that_look_like_a_website_are_kept() {
+    let parsed = parse("How.to.Get.Away.with.Murder.2014.1080p.BluRay.x264-GRP");
+    assert_eq!(parsed.title, "How to Get Away with Murder");
+    assert_eq!(parsed.year, Some(2014));
+}
+
+#[test]
 fn quality_of_each_source_tag() {
     let cases = [
         ("WORKPRINT", "WORKPRINT"),

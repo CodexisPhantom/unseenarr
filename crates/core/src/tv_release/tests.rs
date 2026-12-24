@@ -526,6 +526,30 @@ fn special_edge_cases_revisions_dates_and_groups() {
 }
 
 #[test]
+fn title_words_that_look_like_a_website_are_kept() {
+    let parsed = parse("How.to.Get.Away.with.Murder.S01E01.1080p.WEB-DL.x264-GRP");
+    assert_eq!(parsed.title, "How to Get Away with Murder");
+    assert_eq!(parsed.seasons, [1]);
+    assert_eq!(parsed.episodes, [1]);
+    assert_eq!(parsed.quality, Quality::WebDl1080p);
+    assert_eq!(parsed.release_group.as_deref(), Some("GRP"));
+}
+
+#[test]
+fn website_prefixes_are_stripped() {
+    for name in [
+        "www.example.com - Show.S01E01.1080p.WEB-DL.x264-GRP",
+        "[example.com] Show.S01E01.1080p.WEB-DL.x264-GRP",
+        "example.com - Show.S01E01.1080p.WEB-DL.x264-GRP",
+    ] {
+        let parsed = parse(name);
+        assert_eq!(parsed.title, "Show", "{name}");
+        assert_eq!(parsed.seasons, [1], "{name}");
+        assert_eq!(parsed.episodes, [1], "{name}");
+    }
+}
+
+#[test]
 fn the_general_parser_leaves_leading_episode_numbers_to_the_file_helper() {
     for name in [
         "03 - Title.mkv",
