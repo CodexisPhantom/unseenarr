@@ -312,8 +312,45 @@ fn re(pattern: &str) -> Regex {
     Regex::new(pattern).expect("static regex is valid")
 }
 
-static WEBSITE: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?i)^\[?\s*www\.[\w-]+\.[a-z]{2,6}\s*\]?[-. ]+"));
+pub(crate) const WEBSITE_LABEL: &str = r"[a-z0-9-]+";
+pub(crate) const WEBSITE_TLDS_UNAMBIGUOUS: &str = "com|org|pl|xyz";
+pub(crate) const WEBSITE_TLDS_WORDS: &str = "to|me|tv|io|info|net|cc";
+
+pub(crate) fn website_tlds() -> String {
+    format!("{WEBSITE_TLDS_UNAMBIGUOUS}|{WEBSITE_TLDS_WORDS}")
+}
+
+pub(crate) fn website_domain(tlds: &str) -> String {
+    format!(r"(?:{WEBSITE_LABEL}\.)+(?:{tlds})")
+}
+
+pub(crate) fn website_single_label_domain(tlds: &str) -> String {
+    format!(r"{WEBSITE_LABEL}\.(?:{tlds})")
+}
+
+pub(crate) fn website_subdomain_domain(tlds: &str) -> String {
+    let domain = website_domain(tlds);
+    format!(r"{WEBSITE_LABEL}\.{domain}")
+}
+
+static WEBSITE: LazyLock<Regex> = LazyLock::new(|| {
+    let domain = website_domain(&website_tlds());
+    let unambiguous = website_domain(WEBSITE_TLDS_UNAMBIGUOUS);
+    let word = website_domain(WEBSITE_TLDS_WORDS);
+    re(&format!(
+        concat!(
+            r"(?i)^(?:",
+            r"(?:\[\s*{domain}\s*\]|\(\s*{domain}\s*\))[-._\s]*",
+            r"|www\.{word}[-._\s]+",
+            r"|{unambiguous}[-._\s]+",
+            r"|{word}\s+-+\s+",
+            r")",
+        ),
+        domain = domain,
+        unambiguous = unambiguous,
+        word = word,
+    ))
+});
 static EXTENSION: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\.(?:mkv|mp4|avi|m4v|wmv|mov)$"));
 static YEAR: LazyLock<Regex> = LazyLock::new(|| re(r"\b(?:1[89]|20)\d{2}\b"));
 static RESOLUTION: LazyLock<Regex> = LazyLock::new(|| {
