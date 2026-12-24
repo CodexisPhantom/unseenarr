@@ -675,6 +675,40 @@ async fn mount_empty_indexer(server: &MockServer) {
     }
 }
 
+fn tv_feed(title: &str, guid: &str, size: u64) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>{title}</title>
+      <guid>{guid}</guid>
+      <description>test release</description>
+      <size>{size}</size>
+      <torznab:attr name="seeders" value="10" />
+      <torznab:attr name="peers" value="12" />
+      <torznab:attr name="infohash" value="{HASH}" />
+      <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:{HASH}&amp;dn=x" />
+    </item>
+  </channel>
+</rss>
+"#
+    )
+}
+
+async fn mount_tv_feed_indexer(server: &MockServer, title: &str, guid: &str, size: u64) {
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .respond_with(xml(JACKETT_CAPS))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "tvsearch"))
+        .respond_with(xml(&tv_feed(title, guid, size)))
+        .mount(server)
+        .await;
+}
+
 async fn seed_wanted_show(app: &App) -> (i32, i32) {
     let (show_id, episode_ids) = seed_wanted_show_episodes(app, &[1]).await;
     (show_id, episode_ids[0])
@@ -796,10 +830,17 @@ async fn wanted_items_share_the_oldest_search_order_across_runs_and_a_restart() 
     .unwrap();
 
     let first = api::missing_search::run(&app.state).await.unwrap();
-    assert_eq!(first.searched, 2);
+    assert_eq!(
+        first.searched, 2,
+        "the episode turn's season and episode searches both count"
+    );
     assert_eq!(first.grabbed, 0);
     let after_first = search_times(&app.state).await;
-    assert_eq!(after_first.len(), 2, "one run searches only the limit");
+    assert_eq!(
+        after_first.len(),
+        1,
+        "the episode turn used both search slots"
+    );
     let first_keys: Vec<String> = after_first.keys().cloned().collect();
     assert!(
         first_keys
@@ -814,13 +855,22 @@ async fn wanted_items_share_the_oldest_search_order_across_runs_and_a_restart() 
     let after_second = search_times(&app.state).await;
     assert_eq!(
         after_second.len(),
-        4,
+        3,
         "unsearched items come before repeats"
     );
 
     tokio::time::sleep(Duration::from_millis(5)).await;
     let third = api::missing_search::run(&app.state).await.unwrap();
     assert_eq!(third.searched, 2);
+    assert_eq!(
+        search_times(&app.state).await.len(),
+        5,
+        "unsearched items come before repeats"
+    );
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let fourth = api::missing_search::run(&app.state).await.unwrap();
+    assert_eq!(fourth.searched, 3, "the episode fallback overshoots by one");
     let before_restart = search_times(&app.state).await;
     assert_eq!(
         before_restart.len(),
@@ -829,21 +879,30 @@ async fn wanted_items_share_the_oldest_search_order_across_runs_and_a_restart() 
     );
     assert!(before_restart.contains_key(&format!("episode:{episode_id}")));
 
+    let mut oldest: Vec<(String, String)> = before_restart
+        .iter()
+        .map(|(key, at)| (at.clone(), key.clone()))
+        .collect();
+    oldest.sort();
+    let mut expected: Vec<String> = oldest.into_iter().take(2).map(|(_, key)| key).collect();
+    expected.sort();
+
     let dir = app._dir.path().to_path_buf();
     app.state.db.clone().close().await.unwrap();
     let db = db::connect(&dir).await.unwrap();
     let restarted = AppState::new(db, "test secret", None).await.unwrap();
     tokio::time::sleep(Duration::from_millis(5)).await;
-    let fourth = api::missing_search::run(&restarted).await.unwrap();
-    assert_eq!(fourth.searched, 2);
+    let fifth = api::missing_search::run(&restarted).await.unwrap();
+    assert_eq!(fifth.searched, 2);
     let after_restart = search_times(&restarted).await;
-    let changed: Vec<String> = after_restart
+    let mut changed: Vec<String> = after_restart
         .iter()
         .filter(|(key, at)| before_restart.get(*key) != Some(*at))
         .map(|(key, _)| key.clone())
         .collect();
+    changed.sort();
     assert_eq!(
-        changed, first_keys,
+        changed, expected,
         "the oldest items stay first after a restart"
     );
 }
@@ -869,19 +928,17 @@ async fn every_wanted_episode_gets_its_own_turn_when_a_season_search_finds_nothi
     .unwrap();
 
     let mut after_first = 0;
-    for run in 0..3 {
+    for (run, expected) in [2, 1, 1].into_iter().enumerate() {
         let summary = api::missing_search::run(&app.state).await.unwrap();
-        assert_eq!(summary.searched, 1, "run {run}");
+        assert_eq!(summary.searched, expected, "run {run}");
         if run == 0 {
             after_first = search_times(&app.state).await.len();
         }
     }
 
-    let individual: Vec<u32> = indexer
-        .received_requests()
-        .await
-        .unwrap()
-        .into_iter()
+    let requests = indexer.received_requests().await.unwrap();
+    let individual: Vec<u32> = requests
+        .iter()
         .filter_map(|request| {
             request
                 .url
@@ -894,12 +951,25 @@ async fn every_wanted_episode_gets_its_own_turn_when_a_season_search_finds_nothi
         [1, 2, 3],
         "each wanted episode of the season must get its own turn"
     );
+    let season_searches = requests
+        .iter()
+        .filter(|request| {
+            request
+                .url
+                .query()
+                .is_some_and(|query| query.contains("t=tvsearch"))
+                && !request.url.query_pairs().any(|(key, _)| key == "ep")
+        })
+        .count();
+    assert_eq!(
+        season_searches, 1,
+        "the pack is searched once per cycle, on the first wanted episode's turn"
+    );
     assert_eq!(
         after_first, 1,
         "a failed season search stamps only the episode whose turn it is"
     );
 }
-
 #[tokio::test]
 async fn an_active_episode_does_not_hold_the_front_of_a_fully_wanted_season() {
     let _serial = SERIAL.lock().await;
@@ -967,5 +1037,205 @@ async fn an_active_episode_does_not_hold_the_front_of_a_fully_wanted_season() {
     assert!(
         times.contains_key(&format!("movie-profile:{}", movie_profile.id)),
         "the wanted movie must get its turn: {times:?}"
+    );
+    let season_searches = indexer
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| {
+            request
+                .url
+                .query()
+                .is_some_and(|query| query.contains("t=tvsearch"))
+                && !request.url.query_pairs().any(|(key, _)| key == "ep")
+        })
+        .count();
+    assert_eq!(
+        season_searches, 0,
+        "the pack must not be searched while a wanted episode downloads"
+    );
+}
+
+#[tokio::test]
+async fn a_partial_season_grab_stamps_only_the_covered_episode() {
+    let _serial = SERIAL.lock().await;
+    let indexer = MockServer::start().await;
+    mount_tv_feed_indexer(
+        &indexer,
+        "Example.Show.S01E01.1080p.WEB-DL.x264-GRP",
+        "guid-single-episode",
+        5_000_000_000,
+    )
+    .await;
+    let client = MockServer::start().await;
+    mount_qbittorrent(&client, 1).await;
+    let app = App::new().await;
+    let (_, episode_ids) = seed_wanted_show_episodes(&app, &[1, 2, 3]).await;
+    app.add_indexer(&indexer).await;
+    app.add_client(&client).await;
+    db::settings::set_i64(&app.state.db, api::missing_search::INDEXER_DELAY_KEY, 0)
+        .await
+        .unwrap();
+    db::settings::set_i64(
+        &app.state.db,
+        api::missing_search::MISSING_SEARCH_LIMIT_KEY,
+        1,
+    )
+    .await
+    .unwrap();
+
+    let first = api::missing_search::run(&app.state).await.unwrap();
+    assert_eq!(first.searched, 1);
+    assert_eq!(first.grabbed, 1);
+    assert_eq!(downloads(&app).await.len(), 1);
+    let after_first = search_times(&app.state).await;
+    assert_eq!(
+        after_first.keys().collect::<Vec<_>>(),
+        [&format!("episode:{}", episode_ids[0])],
+        "a grabbed single episode must not stamp the rest of the season"
+    );
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let second = api::missing_search::run(&app.state).await.unwrap();
+    assert_eq!(second.searched, 1);
+    let after_second = search_times(&app.state).await;
+    assert!(
+        after_second.contains_key(&format!("episode:{}", episode_ids[1])),
+        "episode 2 keeps its own turn: {after_second:?}"
+    );
+    assert!(
+        !after_second.contains_key(&format!("episode:{}", episode_ids[2])),
+        "episode 3 still keeps its own turn: {after_second:?}"
+    );
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let third = api::missing_search::run(&app.state).await.unwrap();
+    assert_eq!(third.searched, 1);
+    let after_third = search_times(&app.state).await;
+    assert!(
+        after_third.contains_key(&format!("episode:{}", episode_ids[2])),
+        "episode 3 gets its own turn: {after_third:?}"
+    );
+    assert_eq!(downloads(&app).await.len(), 1);
+}
+
+#[tokio::test]
+async fn an_unlinked_active_episode_blocks_the_season_pack() {
+    let _serial = SERIAL.lock().await;
+    let indexer = MockServer::start().await;
+    mount_empty_indexer(&indexer).await;
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_wanted_show_episodes(&app, &[1]).await;
+    db::downloads::create_for_show(
+        &app.state.db,
+        db::downloads::NewShowDownload {
+            show_id,
+            show_profile_id: None,
+            episode_ids: episode_ids.clone(),
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "active-unlinked".into(),
+            release_title: "Example.Show.S01E01.1080p.WEB-DL.x264-GRP".into(),
+            quality_id: 3,
+            custom_format_score: 0,
+            size: 5_000_000_000,
+            state: "downloading".into(),
+        },
+    )
+    .await
+    .unwrap();
+    app.add_indexer(&indexer).await;
+    db::settings::set_i64(&app.state.db, api::missing_search::INDEXER_DELAY_KEY, 0)
+        .await
+        .unwrap();
+    db::settings::set_i64(
+        &app.state.db,
+        api::missing_search::MISSING_SEARCH_LIMIT_KEY,
+        1,
+    )
+    .await
+    .unwrap();
+
+    let summary = api::missing_search::run(&app.state).await.unwrap();
+    assert_eq!(summary, api::missing_search::SearchSummary::default());
+    assert_eq!(downloads(&app).await.len(), 1);
+    let tv_requests = indexer
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| {
+            request
+                .url
+                .query()
+                .is_some_and(|query| query.contains("t=tvsearch"))
+        })
+        .count();
+    assert_eq!(
+        tv_requests, 0,
+        "the unlinked download overlaps the show profile search"
+    );
+}
+
+#[tokio::test]
+async fn a_season_pack_search_runs_once_per_cycle_through_the_season() {
+    let _serial = SERIAL.lock().await;
+    let indexer = MockServer::start().await;
+    mount_empty_indexer(&indexer).await;
+    let app = App::new().await;
+    let (_, episode_ids) = seed_wanted_show_episodes(&app, &[1, 2, 3]).await;
+    app.add_indexer(&indexer).await;
+    db::settings::set_i64(&app.state.db, api::missing_search::INDEXER_DELAY_KEY, 0)
+        .await
+        .unwrap();
+    db::settings::set_i64(
+        &app.state.db,
+        api::missing_search::MISSING_SEARCH_LIMIT_KEY,
+        1,
+    )
+    .await
+    .unwrap();
+
+    let season_count = |requests: Vec<wiremock::Request>| {
+        requests
+            .into_iter()
+            .filter(|request| {
+                request
+                    .url
+                    .query()
+                    .is_some_and(|query| query.contains("t=tvsearch"))
+                    && !request.url.query_pairs().any(|(key, _)| key == "ep")
+            })
+            .count()
+    };
+    for run in 0..3 {
+        let summary = api::missing_search::run(&app.state).await.unwrap();
+        assert_eq!(summary.searched, if run == 0 { 2 } else { 1 }, "run {run}");
+    }
+    assert_eq!(
+        season_count(indexer.received_requests().await.unwrap()),
+        1,
+        "one pack search covers the first cycle"
+    );
+    let first_episode_time = search_times(&app.state)
+        .await
+        .get(&format!("episode:{}", episode_ids[0]))
+        .cloned();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let fourth = api::missing_search::run(&app.state).await.unwrap();
+    assert_eq!(fourth.searched, 2, "the next cycle searches the pack again");
+    assert_eq!(
+        season_count(indexer.received_requests().await.unwrap()),
+        2,
+        "the second cycle searches the pack once"
+    );
+    assert_ne!(
+        search_times(&app.state)
+            .await
+            .get(&format!("episode:{}", episode_ids[0]))
+            .cloned(),
+        first_episode_time,
+        "the first wanted episode starts the next cycle"
     );
 }
