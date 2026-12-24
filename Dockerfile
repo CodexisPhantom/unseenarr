@@ -50,7 +50,8 @@ FROM ubuntu:26.04
 # the Trivy gate in CI sees the patched packages.
 # Pebble is unused and its bundled Go standard library fails the Trivy gate.
 # The layer cache would keep this layer, and its packages, for as long as the
-# lines are unchanged. CI passes the date, so the layer rebuilds once a day.
+# lines are unchanged. CI and the release workflow pass the date, so the layer
+# rebuilds once a day.
 ARG APT_REFRESH=unset
 RUN echo "package refresh: $APT_REFRESH" && apt-get update && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends \
