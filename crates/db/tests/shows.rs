@@ -966,3 +966,44 @@ async fn claiming_an_episode_file_that_already_has_a_profile_is_refused() {
     assert_eq!(stored[0].quality_id, 3);
     assert_eq!(stored[0].scene_name.as_deref(), Some("Test.Show.S01E01"));
 }
+
+#[tokio::test]
+async fn claiming_an_episode_file_replaces_the_flags_of_the_earlier_release() {
+    let server = MockServer::start().await;
+    mount_show(&server).await;
+    let (db, _dir) = temp_db().await;
+    let show = create_show(&db, &tmdb(&server)).await;
+    let episodes = db::shows::episodes_of(&db, show.id).await.unwrap();
+    let file = db::shows::create_episode_file(
+        &db,
+        &db::shows::NewEpisodeFile {
+            show_id: show.id,
+            show_profile_id: None,
+            relative_path: "Season 1/Test Show - S01E01.mkv".into(),
+            size: 10,
+            quality_id: 3,
+            release_group: None,
+            scene_name: None,
+            episode_ids: vec![episodes[0].id],
+            indexer_flags: Some(vec![1]),
+        },
+    )
+    .await
+    .unwrap();
+    let profile_id = db::shows::profiles_of(&db, show.id).await.unwrap()[0].id;
+    let claimed = db::shows::claim_episode_file_with_flags(
+        &db,
+        db::shows::ClaimEpisodeFile {
+            file_id: file.id,
+            show_profile_id: profile_id,
+            size: 10,
+            quality_id: 3,
+            release_group: None,
+            scene_name: Some("Test.Show.S01E01"),
+            indexer_flags: Some(&[32]),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(claimed.indexer_flags, Some(serde_json::json!([32])));
+}

@@ -1986,7 +1986,7 @@ impl SonarrRun<'_> {
             quality_id: sonarr_map::episode_quality_id(file),
             release_group: non_empty(&file.release_group),
             scene_name: non_empty(&file.scene_name),
-            indexer_flags: indexer_flags(file.indexer_flags),
+            indexer_flags: sonarr_indexer_flags(file.indexer_flags),
             languages: file
                 .languages
                 .iter()
@@ -2563,8 +2563,8 @@ fn new_file(file: &MovieFileResource) -> NewFile {
     }
 }
 
-/// Decodes Radarr and Sonarr's `indexerFlags` bit mask into the individual
-/// flag values custom format conditions use. `Some(0)` is known empty;
+/// Decodes Radarr's `indexerFlags` bit mask into the individual flag values
+/// custom format conditions use. `Some(0)` is known empty;
 /// `None` or an unreadable mask is unknown.
 fn indexer_flags(mask: Option<i32>) -> Option<Vec<i32>> {
     let bits = u32::try_from(mask?).ok()?;
@@ -2572,6 +2572,27 @@ fn indexer_flags(mask: Option<i32>) -> Option<Vec<i32>> {
         (0..31)
             .filter(|bit| bits & (1u32 << bit) != 0)
             .map(|bit| 1i32 << bit)
+            .collect(),
+    )
+}
+
+/// [`indexer_flags`] for Sonarr, whose `IndexerFlags` enum numbers the same
+/// flags differently. Sonarr's `Subtitles` flag has no Radarr value and is
+/// dropped.
+fn sonarr_indexer_flags(mask: Option<i32>) -> Option<Vec<i32>> {
+    let flags = indexer_flags(mask)?;
+    Some(
+        flags
+            .into_iter()
+            .filter_map(|flag| match flag {
+                1 | 2 | 4 => Some(flag),
+                8 => Some(32),     // Internal
+                16 => Some(128),   // Scene
+                32 => Some(256),   // Freeleech75
+                64 => Some(512),   // Freeleech25
+                128 => Some(2048), // Nuked
+                _ => None,
+            })
             .collect(),
     )
 }

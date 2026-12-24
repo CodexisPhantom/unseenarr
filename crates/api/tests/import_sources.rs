@@ -1547,7 +1547,7 @@ async fn a_sonarr_run_imports_an_instance_and_a_second_run_creates_nothing() {
     let mut series_body: Value = serde_json::from_str(SONARR_SERIES).unwrap();
     series_body[0]["seriesType"] = json!("anime");
     let mut episodes: Vec<Value> = serde_json::from_str(SONARR_EPISODES).unwrap();
-    episodes[0]["episodeFile"]["indexerFlags"] = json!(33);
+    episodes[0]["episodeFile"]["indexerFlags"] = json!(1 | 8 | 16 | 32 | 64 | 128 | 256);
     FakeSonarr::new()
         .with("series", series_body)
         .with_episodes(json!(episodes))
@@ -1598,7 +1598,10 @@ async fn a_sonarr_run_imports_an_instance_and_a_second_run_creates_nothing() {
     // Sonarr quality 20 (Bluray-1080p Remux) is Unseenarr quality 30.
     assert_eq!(files[0].quality_id, 30);
     assert_eq!(files[0].languages, Some(json!(["en"])));
-    assert_eq!(files[0].indexer_flags, Some(json!([1, 32])));
+    assert_eq!(
+        files[0].indexer_flags,
+        Some(json!([1, 32, 128, 256, 512, 2048]))
+    );
     let links = db::shows::episodes_of_file(&app.state.db, files[0].id)
         .await
         .unwrap();

@@ -812,8 +812,8 @@ pub struct ClaimEpisodeFile<'a> {
     pub quality_id: i32,
     pub release_group: Option<&'a str>,
     pub scene_name: Option<&'a str>,
-    /// Radarr indexer flags of the release the file came from, stored when
-    /// the file has no known flags yet.
+    /// Radarr indexer flags of the claiming release. They replace the stored
+    /// flags, as the other release fields do. `None` when unknown.
     pub indexer_flags: Option<&'a [i32]>,
 }
 
@@ -864,10 +864,7 @@ pub async fn claim_episode_file_with_flags(
     if file.show_profile_id.is_some() {
         return Err(ShowError::ProfileTaken);
     }
-    let indexer_flags = file
-        .indexer_flags
-        .clone()
-        .or_else(|| claim.indexer_flags.map(|flags| serde_json::json!(flags)));
+    let indexer_flags = claim.indexer_flags.map(|flags| serde_json::json!(flags));
     let mut target: episode_files::ActiveModel = file.into();
     target.show_profile_id = Set(Some(claim.show_profile_id));
     target.size = Set(claim.size);
