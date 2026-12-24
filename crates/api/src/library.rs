@@ -1057,6 +1057,9 @@ fn default_all() -> String {
 #[serde(rename_all = "camelCase")]
 pub struct ShowAdoptRequest {
     root_folder_id: i32,
+    /// One or more show quality profiles. The first is the primary
+    /// profile. At least one is required.
+    quality_profile_ids: Vec<i32>,
     #[serde(default = "default_true")]
     monitored: bool,
     /// `all` or `none`: how episodes that air later are monitored.
@@ -1114,12 +1117,13 @@ fn show_failure(folder_name: &str, error: &db::shows::ShowError) -> AdoptFailure
 }
 
 /// Adopts the confirmed show folders: each becomes a show that keeps its
-/// folder name, its `Season N` layout and its file names. Every video
-/// file matched to episodes is stored with its links; a file that
-/// matches none is counted as unmatched and not stored. Nothing in the
-/// library is moved, renamed or deleted, so library files stay
-/// byte-identical; stale temporary files are removed. A folder that cannot
-/// be adopted is reported and the others still are.
+/// folder name, its `Season N` layout and its file names, with the chosen
+/// show profiles attached (the first is primary). Every video file matched
+/// to episodes is stored with its links; a file that matches none is
+/// counted as unmatched and not stored. Nothing in the library is moved,
+/// renamed or deleted, so library files stay byte-identical; stale
+/// temporary files are removed. A folder that cannot be adopted is
+/// reported and the others still are.
 #[utoipa::path(
     post,
     path = "/api/v1/library/shows/adopt",
@@ -1140,12 +1144,22 @@ pub async fn adopt_shows(
 ) -> Result<Json<ShowAdoptResult>, Problem> {
     crate::shows::check_monitor_option(&body.monitor_option)?;
     crate::shows::check_monitor_new_items(&body.monitor_new_items)?;
+    if body.quality_profile_ids.is_empty() {
+        return Err(Problem::validation(
+            "qualityProfileIds",
+            "must hold at least one quality profile",
+        ));
+    }
     let root = root_path(&state, &caller, body.root_folder_id).await?;
     let library_id = db::root_folders::find(&state.db, body.root_folder_id)
         .await
         .map_err(failed)?
         .ok_or_else(|| Problem::validation("rootFolderId", "must be the id of a root folder"))?
         .library_id;
+    for id in &body.quality_profile_ids {
+        crate::movies::check_profile_for_kind(&state, *id, "qualityProfileIds", db::profiles::SHOW)
+            .await?;
+    }
     let provider: Arc<dyn TvMetadataProvider> = Arc::from(tv_client(&state).await?);
     let mut taken_folders: HashSet<String> =
         db::root_folders::show_folder_names(&state.db, body.root_folder_id)
@@ -1319,7 +1333,7 @@ pub async fn adopt_shows(
                 monitored: body.monitored,
                 monitor_new_items: body.monitor_new_items.clone(),
                 monitor_option: body.monitor_option.clone(),
-                quality_profile_ids: Vec::new(),
+                quality_profile_ids: body.quality_profile_ids.clone(),
                 tag_ids: Vec::new(),
             },
             &stored,

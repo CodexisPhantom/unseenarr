@@ -359,6 +359,10 @@ async fn scoped_user_cannot_see_or_mutate_items_of_another_library() {
     .unwrap();
 
     let profile_id = app.seed_profile().await;
+    let show_profile_id = db::profiles::list_for_kind(&app.state.db, db::profiles::SHOW)
+        .await
+        .unwrap()[0]
+        .id;
     let (adult_movie_id, adult_mp_id, adult_file_id) = app
         .seed_movie(
             101,
@@ -614,6 +618,7 @@ async fn scoped_user_cannot_see_or_mutate_items_of_another_library() {
             "/api/v1/library/shows/adopt".to_owned(),
             Some(json!({
                 "rootFolderId": adult_rf_id,
+                "qualityProfileIds": [show_profile_id],
                 "shows": [],
             })),
         ),

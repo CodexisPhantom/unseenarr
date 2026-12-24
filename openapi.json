@@ -4229,7 +4229,7 @@
         "tags": [
           "library"
         ],
-        "summary": "Adopts the confirmed show folders: each becomes a show that keeps its\nfolder name, its `Season N` layout and its file names. Every video\nfile matched to episodes is stored with its links; a file that\nmatches none is counted as unmatched and not stored. Nothing in the\nlibrary is moved, renamed or deleted, so library files stay\nbyte-identical; stale temporary files are removed. A folder that cannot\nbe adopted is reported and the others still are.",
+        "summary": "Adopts the confirmed show folders: each becomes a show that keeps its\nfolder name, its `Season N` layout and its file names, with the chosen\nshow profiles attached (the first is primary). Every video file matched\nto episodes is stored with its links; a file that matches none is\ncounted as unmatched and not stored. Nothing in the library is moved,\nrenamed or deleted, so library files stay byte-identical; stale\ntemporary files are removed. A folder that cannot be adopted is\nreported and the others still are.",
         "operationId": "adopt_shows",
         "requestBody": {
           "content": {
@@ -19091,6 +19091,7 @@
         "type": "object",
         "required": [
           "rootFolderId",
+          "qualityProfileIds",
           "shows"
         ],
         "properties": {
@@ -19104,6 +19105,14 @@
           },
           "monitored": {
             "type": "boolean"
+          },
+          "qualityProfileIds": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "One or more show quality profiles. The first is the primary\nprofile. At least one is required."
           },
           "rootFolderId": {
             "type": "integer",

@@ -981,12 +981,13 @@ export interface paths {
         put?: never;
         /**
          * Adopts the confirmed show folders: each becomes a show that keeps its
-         *     folder name, its `Season N` layout and its file names. Every video
-         *     file matched to episodes is stored with its links; a file that
-         *     matches none is counted as unmatched and not stored. Nothing in the
-         *     library is moved, renamed or deleted, so library files stay
-         *     byte-identical; stale temporary files are removed. A folder that cannot
-         *     be adopted is reported and the others still are.
+         *     folder name, its `Season N` layout and its file names, with the chosen
+         *     show profiles attached (the first is primary). Every video file matched
+         *     to episodes is stored with its links; a file that matches none is
+         *     counted as unmatched and not stored. Nothing in the library is moved,
+         *     renamed or deleted, so library files stay byte-identical; stale
+         *     temporary files are removed. A folder that cannot be adopted is
+         *     reported and the others still are.
          */
         post: operations["adopt_shows"];
         delete?: never;
@@ -5480,6 +5481,11 @@ export interface components {
              */
             monitorOption?: string;
             monitored?: boolean;
+            /**
+             * @description One or more show quality profiles. The first is the primary
+             *     profile. At least one is required.
+             */
+            qualityProfileIds: number[];
             /** Format: int32 */
             rootFolderId: number;
             shows: components["schemas"]["ShowAdoptItem"][];
