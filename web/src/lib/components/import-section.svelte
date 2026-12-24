@@ -9,6 +9,12 @@
 	import { Switch } from '#lib/components/ui/switch/index.js';
 	import { applyError, problemError } from '#lib/problem-errors.js';
 	import { session } from '#lib/session.svelte.js';
+	import {
+		importChanges,
+		importDraftOf,
+		type ImportDraft,
+		type ImportSettings
+	} from '#lib/settings-forms.js';
 
 	const manage = $derived(session.can('settings:manage'));
 
@@ -17,31 +23,25 @@
 		queryFn: async () => {
 			const { data, error } = await api.GET('/api/v1/settings/import');
 			if (!data) throw new Error(error?.detail ?? 'The import settings could not be loaded.');
-			return data;
+			return data as ImportSettings;
 		}
 	}));
 
-	let draft = $state({ useHardlinks: true, skipFreeSpaceCheck: false, extraFileExtensions: '' });
+	let draft = $state<ImportDraft>({
+		useHardlinks: true,
+		skipFreeSpaceCheck: false,
+		extraFileExtensions: '',
+		requestTimeoutSeconds: 300
+	});
 	let failure = $state('');
 	let fieldErrors = $state<Record<string, string>>({});
 
 	$effect(() => {
-		if (settings.data) {
-			draft = {
-				useHardlinks: settings.data.useHardlinks,
-				skipFreeSpaceCheck: settings.data.skipFreeSpaceCheck,
-				extraFileExtensions: settings.data.extraFileExtensions
-			};
-		}
+		if (settings.data) draft = importDraftOf(settings.data);
 	});
 
-	const dirty = $derived(
-		settings.data
-			? draft.useHardlinks !== settings.data.useHardlinks ||
-					draft.skipFreeSpaceCheck !== settings.data.skipFreeSpaceCheck ||
-					draft.extraFileExtensions !== settings.data.extraFileExtensions
-			: false
-	);
+	const body = $derived(settings.data ? importChanges(draft, settings.data) : {});
+	const dirty = $derived(Object.keys(body).length > 0);
 
 	const queryClient = useQueryClient();
 	const save = createMutation(() => ({
@@ -49,6 +49,7 @@
 			useHardlinks?: boolean;
 			skipFreeSpaceCheck?: boolean;
 			extraFileExtensions?: string;
+			requestTimeoutSeconds?: number;
 		}) => {
 			const { error } = await api.PUT('/api/v1/settings/import', { body: patch });
 			if (error) throw problemError(error);
@@ -58,7 +59,9 @@
 			fieldErrors = {};
 		},
 		onError: (error) => {
-			const applied = applyError(error, { fields: ['extraFileExtensions'] });
+			const applied = applyError(error, {
+				fields: ['extraFileExtensions', 'requestTimeoutSeconds']
+			});
 			fieldErrors = applied.fields;
 			failure = applied.formError;
 		},
@@ -86,7 +89,7 @@
 			class="mt-4 grid max-w-xl gap-4"
 			onsubmit={(event) => {
 				event.preventDefault();
-				save.mutate(draft);
+				save.mutate(body);
 			}}
 		>
 			<div class="flex items-center gap-2">
@@ -126,6 +129,29 @@
 				<FieldError message={fieldErrors.extraFileExtensions} />
 				<p class="text-sm text-muted-foreground">
 					Comma separated. Empty imports no subtitle files.
+				</p>
+			</div>
+			<div class="grid gap-1.5">
+				<div class="flex items-center gap-2">
+					<Label for="import-request-timeout">Import source timeout, in seconds</Label>
+					{#if current.overridden.includes('requestTimeoutSeconds')}
+						<Badge variant="secondary">Set by an environment variable</Badge>
+					{/if}
+				</div>
+				<Input
+					id="import-request-timeout"
+					type="number"
+					step="1"
+					min="1"
+					max="86400"
+					class="w-32 tabular-nums"
+					disabled={!manage || current.overridden.includes('requestTimeoutSeconds')}
+					bind:value={draft.requestTimeoutSeconds}
+				/>
+				<FieldError message={fieldErrors.requestTimeoutSeconds} />
+				<p class="text-sm text-muted-foreground">
+					Total timeout for each request to an import source, from 1 to 86400 seconds. The 10
+					second connect timeout is unchanged.
 				</p>
 			</div>
 			{#if failure}
