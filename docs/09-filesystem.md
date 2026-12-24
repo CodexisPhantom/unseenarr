@@ -197,7 +197,9 @@ yet.
 4. Import sidecar subtitle files (see below).
 5. For an upgrade: remove the old file of the same movie profile after the
    new one is in place. Files of other profiles and unmanaged files are not
-   touched.
+   touched. A file that cannot be discarded stays on disk as an unmanaged
+   file and its row stays, while the import records a warning in the history
+   and notification and does not list the file as deleted.
 6. Record the file with the languages parsed from the target file name,
    the movie folder name or the release title, and write a history event.
 
@@ -455,6 +457,9 @@ Extends the steps of "Import" above.
    managed file of the same show profile. An old file that covers no episode
    any more is deleted; a multi-episode file that still covers another
    episode stays. Files of other profiles and unmanaged files are not touched.
+   A failed discard keeps the old file on disk as an unmanaged file and
+   records a warning in the history and notification; the import still
+   succeeds and the old file is not listed as deleted.
 8. Record the `episode_files` row and its links, and write a history event for
    each file. On a same-name upgrade the old row is replaced only after the
    new file and sidecars are in place.

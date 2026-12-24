@@ -654,6 +654,19 @@ pub async fn set_managed_file(
     Ok(())
 }
 
+/// Makes one episode file unmanaged, keeping its episode links.
+pub async fn unmanage_episode_file(db: &DatabaseConnection, file_id: i32) -> Result<(), DbErr> {
+    episode_files::Entity::update_many()
+        .col_expr(
+            episode_files::Column::ShowProfileId,
+            Expr::value(Option::<i32>::None),
+        )
+        .filter(episode_files::Column::Id.eq(file_id))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
 /// Replaces the episode file row `old_id` with a new row and its episode
 /// links in one transaction. A failed insert keeps the old row.
 pub async fn replace_episode_file(
