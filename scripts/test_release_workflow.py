@@ -9,20 +9,24 @@ pull request.
 
 Two kinds of check:
 
-- Structural: the version check runs before the build, the build pushes
-  by digest with no tags and passes ``APT_REFRESH``, the build requests
-  ``linux/amd64,linux/arm64``, QEMU is set up for arm64 before buildx, the
-  Dockerfile pins the frontend stage to ``$BUILDPLATFORM``, the Trivy
-  scans run before the tags are added, and the scans and cosign signing
-  address each platform image by its own digest (scanning or signing the
-  index digest alone covers only part of the published image).
-- Behavioural: the version-check, tag and digest-check ``run:`` blocks
-  are extracted from the workflow and run under ``bash -e`` (the
+- Structural: checkout runs before the version check, the version check
+  runs before the build, the build pushes by digest with no tags and
+  passes ``APT_REFRESH``, the build requests ``linux/amd64,linux/arm64``
+  and runs before the resolve step, QEMU is set up for arm64 before
+  buildx, the Dockerfile pins the frontend stage to ``$BUILDPLATFORM``,
+  no step before the scans tags or pushes an image, the Trivy scans run
+  before the tags are added, the Tags step lists both registries, and the
+  scans and cosign signing address each platform image by its own digest
+  (scanning or signing the index digest alone covers only part of the
+  published image).
+- Behavioural: the version-check, resolve, tag and digest-check ``run:``
+  blocks are extracted from the workflow and run under ``bash -e`` (the
   workflow's default shell) against a stub ``docker`` executable that
   answers ``imagetools inspect`` template calls and records
   ``imagetools create`` arguments. That pins the pass cases and the
-  fail-closed cases (wrong tag, missing tags, wrong digest, a missing
-  platform, a duplicated platform).
+  fail-closed cases (wrong tag, missing workspace section or version,
+  blank tags, a failed registry call, wrong digest, a missing platform,
+  a duplicated platform).
 
 Needs ``bash`` on PATH (the CI runner and Git Bash both provide it).
 No network, Docker daemon, or registry access is used.
@@ -44,6 +48,7 @@ RELEASE_YML = REPO_ROOT / ".github" / "workflows" / "release.yml"
 DOCKERFILE = REPO_ROOT / "Dockerfile"
 
 VERSION_STEP = "Check the tag matches the Cargo version"
+META_STEP = "Tags"
 DATE_STEP = "Set the package refresh date"
 BUILD_STEP = "Build and push by digest"
 RESOLVE_STEP = "Resolve the platform digests"
@@ -74,6 +79,13 @@ STUB_DOCKER = """\
 #!/bin/sh
 if [ "$1" = "buildx" ] && [ "$2" = "imagetools" ] && [ "$3" = "create" ]; then
   printf '%s\\n' "$@" >> "$STUB_LOG"
+  if [ -n "$STUB_FAIL_TAG_PREFIX" ]; then
+    for arg; do
+      case "$arg" in
+        "$STUB_FAIL_TAG_PREFIX"*) exit 1 ;;
+      esac
+    done
+  fi
   exit 0
 fi
 for last; do :; done
@@ -124,6 +136,18 @@ def step_section(lines: list[str], step_name: str) -> list[str]:
     return section
 
 
+def step_ranges(lines: list[str]) -> list[tuple[int, int]]:
+    """Start and end line indices of every step in the workflow."""
+    first = next(line for line in lines if line.lstrip().startswith("- name:"))
+    step_indent = _indent(first)
+    starts = [
+        index
+        for index, line in enumerate(lines)
+        if _indent(line) == step_indent and line.lstrip().startswith("- ")
+    ]
+    return list(zip(starts, starts[1:] + [len(lines)]))
+
+
 def step_run_block(lines: list[str], step_name: str) -> str:
     """The dedented ``run: |`` script of the named step."""
     section = step_section(lines, step_name)
@@ -153,10 +177,52 @@ class StructuralTests(unittest.TestCase):
         self.assertIn("TAG: ${{ github.ref_name }}", section)
         script = step_run_block(self.release_lines, VERSION_STEP)
         self.assertIn("Cargo.toml", script)
+        self.assertIn("python3", script)
+        self.assertIn("tomllib", script)
         self.assertLess(
             step_start(self.release_lines, VERSION_STEP),
             step_start(self.release_lines, BUILD_STEP),
         )
+
+    def test_checkout_runs_before_the_version_check(self) -> None:
+        checkout = next(
+            index
+            for index, line in enumerate(self.release_lines)
+            if "actions/checkout@" in line
+        )
+        self.assertLess(
+            checkout,
+            step_start(self.release_lines, VERSION_STEP),
+        )
+
+    def test_build_runs_before_resolve(self) -> None:
+        self.assertLess(
+            step_start(self.release_lines, BUILD_STEP),
+            step_start(self.release_lines, RESOLVE_STEP),
+        )
+
+    def test_no_other_step_tags_or_pushes_before_the_scans(self) -> None:
+        scan = step_start(self.release_lines, SCAN_AMD64_STEP)
+        build = step_start(self.release_lines, BUILD_STEP)
+        for start, end in step_ranges(self.release_lines):
+            if start >= scan:
+                break
+            if start == build:
+                continue
+            section = "\n".join(self.release_lines[start:end])
+            self.assertNotIn("imagetools create", section)
+            self.assertNotRegex(section, r"docker\s+push")
+            self.assertNotIn("steps.meta.outputs.tags", section)
+            self.assertNotIn("--push", section)
+            self.assertNotRegex(section, r"(?m)^\s*push:\s*true\s*$")
+            self.assertNotRegex(section, r"push\s*=\s*true")
+            self.assertNotRegex(section, r"(?m)^\s*tags:\s*\$\{\{")
+
+    def test_tags_step_lists_both_registries(self) -> None:
+        section = "\n".join(step_section(self.release_lines, META_STEP))
+        self.assertIn("images: |", section)
+        self.assertIn("${{ env.GHCR_IMAGE }}", section)
+        self.assertIn("${{ env.DOCKERHUB_IMAGE }}", section)
 
     def test_build_pushes_by_digest_without_tags(self) -> None:
         section = "\n".join(step_section(self.release_lines, BUILD_STEP))
@@ -199,6 +265,8 @@ class StructuralTests(unittest.TestCase):
         script = step_run_block(self.release_lines, TAG_STEP)
         self.assertIn("docker buildx imagetools create", script)
         self.assertIn('"$GHCR_IMAGE@$DIGEST"', script)
+        self.assertIn("$GHCR_IMAGE", script)
+        self.assertIn("$DOCKERHUB_IMAGE", script)
 
     def test_build_requests_both_platforms(self) -> None:
         self.assertRegex(
@@ -290,7 +358,9 @@ class BehaviouralTests(unittest.TestCase):
         # WSLENV entry forwards the variables below when `bash` on
         # Windows is the WSL launcher, which otherwise passes only
         # WSLENV-listed variables into the Linux environment; Linux
-        # runners ignore it.
+        # runners ignore it. PATH is not listed there: WSL translates a
+        # Windows PATH and keeps its own entries such as /usr/bin, while
+        # the /p flag replaces them and hides python3 and sleep.
         forwarded = [
             "GHCR_IMAGE",
             "DOCKERHUB_IMAGE",
@@ -304,6 +374,8 @@ class BehaviouralTests(unittest.TestCase):
             "STUB_PLATFORMS",
             "STUB_AMD64",
             "STUB_ARM64",
+            "STUB_FAIL_TAG_PREFIX",
+            "TAG_RETRY_DELAY",
         ]
         self.base_env = {
             **os.environ,
@@ -320,8 +392,10 @@ class BehaviouralTests(unittest.TestCase):
             "STUB_PLATFORMS": "linux/amd64 linux/arm64 unknown/unknown ",
             "STUB_AMD64": AMD64_DIGEST,
             "STUB_ARM64": ARM64_DIGEST,
+            "STUB_FAIL_TAG_PREFIX": "",
+            "TAG_RETRY_DELAY": "0",
             "WSLENV": (
-                os.environ.get("WSLENV", "").strip(":") + ":" + ":".join(forwarded) + ":PATH/p"
+                os.environ.get("WSLENV", "").strip(":") + ":" + ":".join(forwarded)
             ).strip(":"),
         }
 
@@ -343,6 +417,18 @@ class BehaviouralTests(unittest.TestCase):
     def output(self) -> str:
         return self.output_file.read_text(encoding="utf-8")
 
+    def write_cargo_toml(self, text: str) -> None:
+        (Path(self.tmp_name) / "Cargo.toml").write_bytes(text.encode("utf-8"))
+
+    def create_calls(self) -> list[list[str]]:
+        calls: list[list[str]] = []
+        for line in self.log_file.read_text(encoding="utf-8").splitlines():
+            if line == "buildx":
+                calls.append([line])
+            else:
+                calls[-1].append(line)
+        return calls
+
     # Version check step
 
     def test_version_check_passes_for_the_cargo_version(self) -> None:
@@ -362,6 +448,52 @@ class BehaviouralTests(unittest.TestCase):
         result = self.run_step(VERSION_STEP, TAG=f"v{cargo_version()}-rc.1")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("does not match", result.stdout)
+
+    def test_version_check_accepts_valid_toml_syntax(self) -> None:
+        version = cargo_version()
+        self.write_cargo_toml(
+            "[workspace]\n"
+            'members = ["crates/*"]\n'
+            "\n"
+            "[workspace.package]\n"
+            f"  version = '{version}'  # single quotes, indent and a comment\n"
+            'edition = "2024"\n'
+        )
+        tag = f"v{version}"
+        result = self.run_step(VERSION_STEP, TAG=tag)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(tag, result.stdout)
+
+    def test_version_check_fails_without_workspace_package(self) -> None:
+        self.write_cargo_toml(
+            "[workspace]\n"
+            'members = ["crates/*"]\n'
+        )
+        result = self.run_step(VERSION_STEP, TAG=f"v{cargo_version()}")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "Could not read the [workspace.package] version", result.stdout
+        )
+
+    def test_version_check_fails_without_a_version(self) -> None:
+        self.write_cargo_toml(
+            "[workspace]\n"
+            'members = ["crates/*"]\n'
+            "\n"
+            "[workspace.package]\n"
+            'edition = "2024"\n'
+        )
+        result = self.run_step(VERSION_STEP, TAG=f"v{cargo_version()}")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "Could not read the [workspace.package] version", result.stdout
+        )
+
+    def test_version_check_fails_on_invalid_toml(self) -> None:
+        self.write_cargo_toml('[workspace.package\nversion = "0.1.0"\n')
+        result = self.run_step(VERSION_STEP, TAG=f"v{cargo_version()}")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Could not read Cargo.toml", result.stdout)
 
     # Digest check step
 
@@ -420,28 +552,81 @@ class BehaviouralTests(unittest.TestCase):
     # Tag step
 
     def test_tag_step_adds_every_tag_in_both_registries(self) -> None:
-        tags = [
+        ghcr_tags = [
             "ghcr.example/unseenarr:1.2.3",
             "ghcr.example/unseenarr:1.2",
             "ghcr.example/unseenarr:latest",
+        ]
+        hub_tags = [
             "dockerhub.example/unseenarr:1.2.3",
             "dockerhub.example/unseenarr:1.2",
             "dockerhub.example/unseenarr:latest",
         ]
-        result = self.run_step(TAG_STEP, TAGS="\n".join(tags))
+        mixed = [
+            ghcr_tags[0],
+            hub_tags[0],
+            ghcr_tags[1],
+            hub_tags[1],
+            ghcr_tags[2],
+            hub_tags[2],
+        ]
+        result = self.run_step(TAG_STEP, TAGS="\n".join(mixed))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        args = self.log_file.read_text(encoding="utf-8").splitlines()
-        expected = ["buildx", "imagetools", "create"]
-        for tag in tags:
-            expected.extend(["-t", tag])
-        expected.append(f"ghcr.example/unseenarr@{INDEX_DIGEST}")
-        self.assertEqual(args, expected)
+        source = f"ghcr.example/unseenarr@{INDEX_DIGEST}"
+        expected = []
+        for tags in (ghcr_tags, hub_tags):
+            call = ["buildx", "imagetools", "create"]
+            for tag in tags:
+                call.extend(["-t", tag])
+            call.append(source)
+            expected.append(call)
+        self.assertEqual(self.create_calls(), expected)
 
     def test_tag_step_fails_without_tags(self) -> None:
         result = self.run_step(TAG_STEP, TAGS="")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("No tags were generated", result.stdout)
         self.assertEqual(self.log_file.read_text(encoding="utf-8"), "")
+
+    def test_tag_step_fails_for_blank_only_tags(self) -> None:
+        for tags in ("\n\n", " \n\t\n"):
+            with self.subTest(tags=repr(tags)):
+                self.log_file.write_text("", encoding="utf-8")
+                result = self.run_step(TAG_STEP, TAGS=tags)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("No tags were generated", result.stdout)
+                self.assertEqual(
+                    self.log_file.read_text(encoding="utf-8"), ""
+                )
+
+    def test_tag_step_reports_published_tags_when_a_registry_fails(self) -> None:
+        tags = [
+            "ghcr.example/unseenarr:1.2.3",
+            "ghcr.example/unseenarr:latest",
+            "dockerhub.example/unseenarr:1.2.3",
+            "dockerhub.example/unseenarr:latest",
+        ]
+        result = self.run_step(
+            TAG_STEP,
+            TAGS="\n".join(tags),
+            STUB_FAIL_TAG_PREFIX="dockerhub.example/unseenarr",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "Tags created in earlier calls: ghcr.example/unseenarr:1.2.3 ghcr.example/unseenarr:latest",
+            result.stdout,
+        )
+        self.assertIn(
+            "Tags requested in dockerhub.example/unseenarr, some possibly present: dockerhub.example/unseenarr:1.2.3 dockerhub.example/unseenarr:latest",
+            result.stdout,
+        )
+        self.assertIn("docs/13-deployment.md", result.stdout)
+        calls = self.create_calls()
+        self.assertEqual(len(calls), 4)
+        for call in calls:
+            self.assertEqual(
+                call[-1], f"ghcr.example/unseenarr@{INDEX_DIGEST}"
+            )
 
 
 if __name__ == "__main__":
