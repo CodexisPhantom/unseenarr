@@ -114,20 +114,13 @@ pub fn is_movie_video(file_name: &str) -> bool {
         && !SAMPLE_NAME.is_match(stem)
 }
 
-fn alphanumeric(text: &str) -> String {
-    crate::naming::remove_diacritics(text)
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
-/// Titles compare by their letters and digits with accents folded, so
-/// `Mission: Impossible` and the folder `Mission Impossible` are the same,
-/// and `Amélie Poulain` matches the folder `Amelie Poulain`.
+/// Titles compare by their letters and digits with accents folded and a
+/// leading whole word "the" dropped, so `Mission: Impossible` and the folder
+/// `Mission Impossible` are the same, and `Amélie Poulain` matches the folder
+/// `Amelie Poulain`.
 pub fn same_title(a: &str, b: &str) -> bool {
-    let a = alphanumeric(a);
-    !a.is_empty() && a == alphanumeric(b)
+    let a = crate::naming::normalize_title(a);
+    !a.is_empty() && a == crate::naming::normalize_title(b)
 }
 
 /// The one result with the folder's year and title, or `None`. A folder
@@ -378,6 +371,11 @@ mod tests {
         assert!(same_title("Amélie Poulain", "Amelie Poulain"));
         assert!(same_title("Beyoncé Movie", "Beyonce Movie"));
         assert!(!same_title("Amélie", "Amelia"));
+        assert!(same_title("The Example", "Example"));
+        assert!(same_title("Example", "The Example"));
+        assert!(same_title("Theodosia", "Theodosia"));
+        assert!(!same_title("Theodosia", "Odosia"));
+        assert!(same_title("The", "The"));
 
         let results = [summary(4, "Amélie Poulain", "2001-04-25")];
         let found = confident_match(&guess_folder("Amelie Poulain (2001)"), &results);

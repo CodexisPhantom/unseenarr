@@ -4,7 +4,7 @@
 //! counts match a run.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -284,7 +284,7 @@ fn relative_to(folder: &str, path: &str) -> Option<String> {
 /// Whether a path the source names stays below the folder it is joined to.
 /// The source is another server, so its paths are not trusted.
 fn stays_inside(relative: &str) -> bool {
-    crate::movies::movie_file_path(Path::new(""), relative).is_some()
+    crate::movies::relative_path_is_safe(relative)
 }
 
 /// Why `path` cannot become a new root folder, or `None` when it can. An

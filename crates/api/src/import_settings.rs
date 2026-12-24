@@ -61,7 +61,10 @@ fn failed(error: impl std::fmt::Display) -> Problem {
 
 fn overridden(key: &str) -> Problem {
     let mut problem = Problem::conflict("setting_overridden", "The environment sets this setting");
-    problem.detail = Some(format!("Change {} in the environment instead.", key));
+    problem.detail = Some(format!(
+        "Change {} in the environment instead.",
+        db::settings::Overrides::var_name(key)
+    ));
     problem
 }
 

@@ -718,6 +718,9 @@ pub(crate) async fn search_tv(
         .await
         .map_err(failed)?;
     let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
+    let show_tags = db::shows::tag_ids_of(&state.db, show.id)
+        .await
+        .map_err(failed)?;
     let now = Utc::now();
     let today = now.format("%Y-%m-%d").to_string();
     let blocklisted = db::downloads::blocklisted_titles_for_show(&state.db, show.id)
@@ -730,6 +733,7 @@ pub(crate) async fn search_tv(
             aliases: &alias_refs,
             year: u16::try_from(show.year).ok(),
             runtime_minutes: show.runtime.and_then(|minutes| u32::try_from(minutes).ok()),
+            tags: &show_tags,
         },
         episodes: &tv_episodes,
         target,

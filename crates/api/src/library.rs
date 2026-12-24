@@ -1407,6 +1407,17 @@ impl RescanSummary {
     }
 }
 
+/// The size of a stored file that still exists below the movie folder, even
+/// when the scan rules skip its folder. A symlink at the file itself counts
+/// when its target is a file.
+fn recorded_file_size(dir: &FsPath, relative: &str) -> Option<i64> {
+    let path = crate::movies::movie_file_path(dir, relative)?;
+    let metadata = std::fs::metadata(path).ok()?;
+    metadata
+        .is_file()
+        .then(|| i64::try_from(metadata.len()).unwrap_or(i64::MAX))
+}
+
 /// Reconciles one movie folder with the stored files: a stored file that is
 /// gone from disk is removed (so its profile is wanted again), a file at a
 /// stored path gets its new size saved, and a new video file is stored. The
@@ -1439,7 +1450,8 @@ async fn reconcile_movie(
         summary.movies_skipped = 1;
         return Ok((summary, Some(root.library_id)));
     };
-    let disk = tokio::task::spawn_blocking(move || video_files(&dir))
+    let scan_dir = dir.clone();
+    let disk = tokio::task::spawn_blocking(move || video_files(&scan_dir))
         .await
         .map_err(|error| error.to_string())?;
     let disk = match disk {
@@ -1465,15 +1477,21 @@ async fn reconcile_movie(
         })
         .collect();
     for file in &stored {
-        match on_disk.get(file.relative_path.as_str()) {
+        // The scan skips extras folders and stops below a fixed depth, so a
+        // stored row is also checked at its own path before it is removed.
+        let size = on_disk
+            .get(file.relative_path.as_str())
+            .copied()
+            .or_else(|| recorded_file_size(&dir, &file.relative_path));
+        match size {
             None => {
                 db::movies::delete_file(&state.db, file.id)
                     .await
                     .map_err(|error| error.to_string())?;
                 summary.files_removed += 1;
             }
-            Some(size) if *size != file.size => {
-                db::movies::set_file_size(&state.db, file.id, *size)
+            Some(size) if size != file.size => {
+                db::movies::set_file_size(&state.db, file.id, size)
                     .await
                     .map_err(|error| error.to_string())?;
                 summary.files_updated += 1;

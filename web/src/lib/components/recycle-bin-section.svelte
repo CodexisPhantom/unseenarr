@@ -34,13 +34,50 @@
 		}
 	});
 
-	const dirty = $derived(
-		settings.data
-			? draft.path !== settings.data.path ||
-					draft.retentionDays !== settings.data.retentionDays ||
-					draft.cleanupIntervalHours !== settings.data.cleanupIntervalHours
-			: false
-	);
+	type RecycleBinPatch = {
+		path?: string;
+		retentionDays?: number;
+		cleanupIntervalHours?: number;
+	};
+
+	/** An emptied number input binds as `null`: it is not a change. */
+	function changed(value: unknown, saved: number): value is number {
+		return typeof value === 'number' && Number.isFinite(value) && value !== saved;
+	}
+
+	/** Only changed fields, never one an environment variable sets. */
+	function changes(
+		draft: { path: string; retentionDays: number; cleanupIntervalHours: number },
+		current: {
+			path: string;
+			retentionDays: number;
+			cleanupIntervalHours: number;
+			overridden: string[];
+		}
+	): RecycleBinPatch {
+		const body: RecycleBinPatch = {};
+		if (draft.path !== current.path && !current.overridden.includes('path')) {
+			body.path = draft.path;
+		}
+		const retentionDays = draft.retentionDays;
+		if (
+			changed(retentionDays, current.retentionDays) &&
+			!current.overridden.includes('retentionDays')
+		) {
+			body.retentionDays = retentionDays;
+		}
+		const cleanupIntervalHours = draft.cleanupIntervalHours;
+		if (
+			changed(cleanupIntervalHours, current.cleanupIntervalHours) &&
+			!current.overridden.includes('cleanupIntervalHours')
+		) {
+			body.cleanupIntervalHours = cleanupIntervalHours;
+		}
+		return body;
+	}
+
+	const body = $derived(settings.data ? changes(draft, settings.data) : {});
+	const dirty = $derived(Object.keys(body).length > 0);
 
 	const queryClient = useQueryClient();
 	const save = createMutation(() => ({
@@ -84,7 +121,7 @@
 			class="mt-4 grid max-w-xl gap-4"
 			onsubmit={(event) => {
 				event.preventDefault();
-				save.mutate(draft);
+				if (dirty) save.mutate(body);
 			}}
 		>
 			<div class="grid gap-2">
