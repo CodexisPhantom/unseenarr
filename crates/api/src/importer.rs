@@ -987,7 +987,8 @@ async fn repair_movie_target(
     repair: MovieRepair<'_>,
 ) -> Result<Outcome, ImportError> {
     let movie_id = repair.movie.model.id;
-    let target = repair.movie_dir.join(repair.relative);
+    let target = crate::movies::movie_file_path(repair.movie_dir, repair.relative)
+        .ok_or_else(|| ImportError::Invalid(format!("unsafe file path {:?}", repair.relative)))?;
     let files = db::movies::files_of(context.db, movie_id)
         .await
         .map_err(failed)?;
@@ -997,7 +998,14 @@ async fn repair_movie_target(
     {
         if existing.movie_profile_id == Some(repair.profile_id) {
             if repair.old_file_id == Some(existing.id) {
-                let existing_target = repair.movie_dir.join(&existing.relative_path);
+                let existing_target =
+                    crate::movies::movie_file_path(repair.movie_dir, &existing.relative_path)
+                        .ok_or_else(|| {
+                            ImportError::Invalid(format!(
+                                "unsafe file path {:?}",
+                                existing.relative_path
+                            ))
+                        })?;
                 return import_movie_upgrade(
                     context,
                     MovieUpgrade {
@@ -1120,12 +1128,13 @@ async fn repair_movie_target(
     db::movies::set_managed_file(context.db, repair.profile_id, Some(file_id))
         .await
         .map_err(movie_failed)?;
+    let (video_name, folder) = relative_parts(repair.relative);
     record_placed_sidecars(
         context.db,
         db::subtitles::Target::MovieFile(file_id),
-        repair.relative,
+        video_name,
         &placed_sidecars,
-        "",
+        folder,
     )
     .await;
     let old = files
@@ -1246,10 +1255,13 @@ async fn import_movie_upgrade(
             }
         }
     } else {
-        let cleanup_dir = target.parent().unwrap_or(movie_dir).to_path_buf();
-        tokio::task::spawn_blocking(move || cleanup_stale_temp_files(&cleanup_dir))
-            .await
-            .map_err(join_failed)?;
+        let cleanup_movie_dir = movie_dir.to_path_buf();
+        let cleanup_target_dir = target.parent().unwrap_or(movie_dir).to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            cleanup_import_temp_files(&cleanup_movie_dir, &cleanup_target_dir);
+        })
+        .await
+        .map_err(join_failed)?;
         let source_for_swap = source.to_path_buf();
         let target_for_swap = target.to_path_buf();
         let relative_for_swap = relative.to_owned();
@@ -1304,12 +1316,13 @@ async fn import_movie_upgrade(
     let file_id = db::movies::replace_file(context.db, old.id, profile_id, &file)
         .await
         .map_err(movie_failed)?;
+    let (video_name, folder) = relative_parts(relative);
     record_placed_sidecars(
         context.db,
         db::subtitles::Target::MovieFile(file_id),
-        relative,
+        video_name,
         &placed_sidecars,
-        "",
+        folder,
     )
     .await;
     let history = serde_json::json!({
@@ -1429,7 +1442,10 @@ pub(crate) async fn import_with(
             // the move names the exact target, so a retry finishes the row
             // that a stop or failed database write left out (issue #556).
             if let Some(entry) = stored_plan.files.first() {
-                let target = movie_dir.join(&entry.relative_path);
+                let target = crate::movies::movie_file_path(&movie_dir, &entry.relative_path)
+                    .ok_or_else(|| {
+                        ImportError::Invalid(format!("unsafe file path {:?}", entry.relative_path))
+                    })?;
                 if !target.exists() {
                     return Err(ImportError::NotFound(format!(
                         "the planned file {} is missing",
@@ -1485,20 +1501,30 @@ pub(crate) async fn import_with(
                     &target_facts,
                 )
             });
-            let candidate = known.iter().find(|file| {
-                file.quality_id == download.quality_id
-                    && file.added_at.as_str() >= download.grabbed_at.as_str()
-                    && (file.movie_profile_id == Some(profile_id)
-                        || (file.movie_profile_id.is_none()
+            let mut candidate = None;
+            for file in &known {
+                if file.quality_id != download.quality_id
+                    || file.added_at.as_str() < download.grabbed_at.as_str()
+                    || (file.movie_profile_id != Some(profile_id)
+                        && !(file.movie_profile_id.is_none()
                             && expected
                                 .as_deref()
                                 .is_some_and(|name| same_name(&file.relative_path, name))))
-                    && movie_dir.join(&file.relative_path).exists()
-            });
-            let Some(candidate) = candidate.cloned() else {
+                {
+                    continue;
+                }
+                let target = crate::movies::movie_file_path(&movie_dir, &file.relative_path)
+                    .ok_or_else(|| {
+                        ImportError::Invalid(format!("unsafe file path {:?}", file.relative_path))
+                    })?;
+                if target.exists() {
+                    candidate = Some((file, target));
+                    break;
+                }
+            }
+            let Some((candidate, target)) = candidate else {
                 return Err(error);
             };
-            let target = movie_dir.join(&candidate.relative_path);
             let mut deleted_files = Vec::new();
             if candidate.movie_profile_id.is_none() {
                 promote_movie_file(
@@ -1506,7 +1532,7 @@ pub(crate) async fn import_with(
                     profile_id,
                     &download,
                     Path::new(&content),
-                    &candidate,
+                    candidate,
                 )
                 .await?;
                 let old = known
@@ -1547,6 +1573,11 @@ pub(crate) async fn import_with(
         &source,
         &target_facts,
     );
+    if crate::movies::movie_file_path(&movie_dir, &name).is_none() {
+        return Err(ImportError::Invalid(format!(
+            "the target path {name:?} is outside the movie folder"
+        )));
+    }
     let files = db::movies::files_of(context.db, movie_id)
         .await
         .map_err(failed)?;
@@ -1557,7 +1588,10 @@ pub(crate) async fn import_with(
     let mut upgrade_old: Option<db::entities::movie_files::Model> = None;
 
     if let Some(existing) = existing {
-        let target = movie_dir.join(&existing.relative_path);
+        let target = crate::movies::movie_file_path(&movie_dir, &existing.relative_path)
+            .ok_or_else(|| {
+                ImportError::Invalid(format!("unsafe file path {:?}", existing.relative_path))
+            })?;
         if target.exists() {
             if existing.movie_profile_id == Some(profile_id) {
                 relative = existing.relative_path.clone();
@@ -1629,6 +1663,20 @@ pub(crate) async fn import_with(
         }
     }
 
+    if upgrade_old.is_none() {
+        let movie_dir_for_case = movie_dir.clone();
+        let relative_for_case = relative.clone();
+        relative = tokio::task::spawn_blocking(move || {
+            reuse_folder_case(&movie_dir_for_case, &relative_for_case)
+        })
+        .await
+        .map_err(join_failed)?;
+        if crate::movies::movie_file_path(&movie_dir, &relative).is_none() {
+            return Err(ImportError::Invalid(format!(
+                "the target path {relative:?} is outside the movie folder"
+            )));
+        }
+    }
     let plan = ImportPlan {
         files: vec![PlannedFile {
             source: source.to_string_lossy().to_string(),
@@ -1646,7 +1694,10 @@ pub(crate) async fn import_with(
         .as_ref()
         .is_some_and(|client| client.model.kind == "sabnzbd");
     if let Some(old) = upgrade_old {
-        let target = movie_dir.join(&old.relative_path);
+        let target =
+            crate::movies::movie_file_path(&movie_dir, &old.relative_path).ok_or_else(|| {
+                ImportError::Invalid(format!("unsafe file path {:?}", old.relative_path))
+            })?;
         let outcome = import_movie_upgrade(
             context,
             MovieUpgrade {
@@ -1668,15 +1719,30 @@ pub(crate) async fn import_with(
     }
     let source_for_placement = source.clone();
     let movie_dir_for_placement = movie_dir.clone();
-    let name_for_placement = name.clone();
-    let target_for_placement = movie_dir.join(&name);
+    let target_for_placement = movie_dir.join(&relative);
+    let relative_for_placement = relative.clone();
     let use_hardlinks = context.use_hardlinks;
     let skip_free_space = context.skip_free_space;
     let placed = tokio::task::spawn_blocking(move || {
+        if crate::movies::movie_file_path(&movie_dir_for_placement, &relative_for_placement)
+            .is_none()
+        {
+            return Err(ImportError::Invalid(format!(
+                "the target path {relative_for_placement:?} is outside the movie folder"
+            )));
+        }
         let mut target = target_for_placement;
         let mut placement = None;
-        cleanup_stale_temp_files(&movie_dir_for_placement);
-        if let Some(found) = existing_target(&movie_dir_for_placement, &name_for_placement)? {
+        let target_dir = target
+            .parent()
+            .unwrap_or(&movie_dir_for_placement)
+            .to_path_buf();
+        let target_name = target
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        cleanup_import_temp_files(&movie_dir_for_placement, &target_dir);
+        if let Some(found) = existing_target(&target_dir, &target_name)? {
             if !same_placement(&source_for_placement, &found) {
                 return Err(ImportError::Invalid(format!(
                     "the target {} already exists",
@@ -1699,16 +1765,16 @@ pub(crate) async fn import_with(
             })?
             .len();
         if placement.is_none() {
-            std::fs::create_dir_all(&movie_dir_for_placement).map_err(|error| {
+            std::fs::create_dir_all(&target_dir).map_err(|error| {
                 ImportError::Io(io::Error::new(
                     error.kind(),
-                    format!("{}: {error}", movie_dir_for_placement.display()),
+                    format!("{}: {error}", target_dir.display()),
                 ))
             })?;
             placement = Some(place_checked(
                 &source_for_placement,
                 &target,
-                &movie_dir_for_placement,
+                &target_dir,
                 size,
                 use_hardlinks,
                 skip_free_space,
@@ -1749,7 +1815,7 @@ pub(crate) async fn import_with(
     let (placed_sidecars, skipped_sidecars) = sidecar_result;
     let relative = target
         .file_name()
-        .map(|name| name.to_string_lossy().to_string())
+        .map(|name| sibling_relative(&relative, name))
         .unwrap_or(relative);
 
     let mut languages = file_languages(&relative, &movie.model.folder_name);
@@ -1788,12 +1854,13 @@ pub(crate) async fn import_with(
                 })?
         }
     };
+    let (video_name, folder) = relative_parts(&relative);
     record_placed_sidecars(
         context.db,
         db::subtitles::Target::MovieFile(file_id),
-        &relative,
+        video_name,
         &placed_sidecars,
-        "",
+        folder,
     )
     .await;
     let old = files
@@ -3421,6 +3488,58 @@ fn sidecars(
     Ok(found)
 }
 
+/// Splits a stored relative path into its folder and file name parts.
+fn split_relative(relative: &str) -> Option<(&str, &str)> {
+    #[cfg(windows)]
+    {
+        relative.rsplit_once(['/', '\\'])
+    }
+    #[cfg(not(windows))]
+    {
+        relative.rsplit_once('/')
+    }
+}
+
+/// The file name and folder parts of a path relative to a video's folder.
+fn relative_parts(relative: &str) -> (&str, &str) {
+    split_relative(relative).map_or((relative, ""), |(folder, name)| (name, folder))
+}
+
+/// The parent folders of `relative` with the casing already on disk below
+/// `movie_dir`, so a template cannot create a second folder that differs only
+/// by case. New folders keep their rendered case.
+fn reuse_folder_case(movie_dir: &Path, relative: &str) -> String {
+    let (name, folder) = relative_parts(relative);
+    if folder.is_empty() {
+        return relative.to_owned();
+    }
+    let mut current = movie_dir.to_path_buf();
+    let mut parts = Vec::new();
+    #[cfg(windows)]
+    let path_parts = folder.split(['/', '\\']);
+    #[cfg(not(windows))]
+    let path_parts = folder.split('/');
+    for part in path_parts {
+        let existing = std::fs::read_dir(&current).ok().and_then(|entries| {
+            entries.flatten().find_map(|entry| {
+                let entry_name = entry.file_name();
+                let text = entry_name.to_str()?;
+                (same_name(text, part) && entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                    .then(|| text.to_owned())
+            })
+        });
+        let chosen = existing.unwrap_or_else(|| part.to_owned());
+        current.push(&chosen);
+        parts.push(chosen);
+    }
+    let folder = parts.join("/");
+    if name.is_empty() {
+        folder
+    } else {
+        format!("{folder}/{name}")
+    }
+}
+
 /// Records the subtitle rows of the sidecars an import just placed next to
 /// a video (docs/09-filesystem.md, "Sidecar subtitles"). Names are read
 /// with the same rule a scan uses, so a file without a language suffix is
@@ -3558,6 +3677,7 @@ async fn remove_replaced(
     if let Err(error) = subtitles.execute().await {
         tracing::warn!(path = %path.display(), %error, "could not remove the replaced file's subtitles");
     }
+    crate::movies::prune_empty_parents(&path, &dir);
     if let Err(error) = db::movies::delete_file(db, old.id).await {
         tracing::warn!(file = old.id, %error, "could not forget the replaced file");
     }
@@ -3603,9 +3723,9 @@ pub fn check_path(path: &Path) -> Result<(), ImportError> {
 }
 
 /// Refuses an import that cannot fit. The nearest existing ancestor of the
-/// movie folder is the filesystem the file lands on.
-pub fn check_free_space(movie_dir: &Path, size: u64) -> Result<(), ImportError> {
-    let mut probe = movie_dir;
+/// target folder is the filesystem the file lands on.
+pub fn check_free_space(target_dir: &Path, size: u64) -> Result<(), ImportError> {
+    let mut probe = target_dir;
     while !probe.exists() {
         match probe.parent() {
             Some(parent) => probe = parent,
@@ -4197,10 +4317,15 @@ fn clear_read_only(_path: &Path) -> io::Result<()> {
 }
 
 /// Removes `path`, clearing a read-only attribute first when the platform
-/// refuses to delete such a file.
+/// refuses to delete such a file. A symlink is never followed to clear its
+/// target's attributes.
 fn remove_file_clearing_readonly(path: &Path) -> io::Result<()> {
     match std::fs::remove_file(path) {
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+        Err(error)
+            if error.kind() == io::ErrorKind::PermissionDenied
+                && !std::fs::symlink_metadata(path)
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink()) =>
+        {
             clear_read_only(path)?;
             std::fs::remove_file(path)
         }
@@ -4249,6 +4374,15 @@ pub(crate) fn remove_stale_temp_file(path: &Path) {
         Err(error) => {
             tracing::warn!(path = %path.display(), %error, "could not remove a stale temporary file");
         }
+    }
+}
+
+/// Removes stale temporary files from the movie folder and the target
+/// folder, so a target in a sub-folder still cleans the folder root too.
+fn cleanup_import_temp_files(movie_dir: &Path, target_dir: &Path) {
+    cleanup_stale_temp_files(movie_dir);
+    if target_dir != movie_dir {
+        cleanup_stale_temp_files(target_dir);
     }
 }
 
@@ -4334,7 +4468,7 @@ fn take_force_cross_device(_target: &Path) -> bool {
 /// The relative path of a sidecar next to `relative`'s video.
 fn sibling_relative(relative: &str, name: &std::ffi::OsStr) -> String {
     let name = name.to_string_lossy();
-    match relative.rsplit_once('/') {
+    match split_relative(relative) {
         Some((folder, _)) => format!("{folder}/{name}"),
         None => name.into_owned(),
     }
@@ -4805,12 +4939,12 @@ pub fn place(source: &Path, target: &Path, use_hardlinks: bool) -> Result<Placem
     }
 }
 
-/// Places the file, checking free space only when a copy is written: a
-/// hardlink takes no space of its own, and so does a rename.
+/// Places the file, checking free space on the target folder only when a copy
+/// is written: a hardlink takes no space of its own, and so does a rename.
 fn place_checked(
     source: &Path,
     target: &Path,
-    movie_dir: &Path,
+    target_dir: &Path,
     size: u64,
     use_hardlinks: bool,
     skip_free_space: bool,
@@ -4821,7 +4955,7 @@ fn place_checked(
     }
     if !use_hardlinks {
         if !skip_free_space {
-            check_free_space(movie_dir, size)?;
+            check_free_space(target_dir, size)?;
         }
         return copy_into(source, target);
     }
@@ -4837,7 +4971,7 @@ fn place_checked(
                 "hardlink crosses filesystems; copying instead"
             );
             if !skip_free_space {
-                check_free_space(movie_dir, size)?;
+                check_free_space(target_dir, size)?;
             }
             copy_into(source, target)
         }
@@ -6441,6 +6575,343 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_sub_folder_movie_file_template_creates_the_folder_and_stores_the_full_path() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let first = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
+        let source = sidecar_fixture(downloads.path());
+        let download_id = add_download(&db, movie_id, profiles[0], 7, &source).await;
+        let mut context = context(&db).await;
+        context.naming.movie_file = "{Quality Full}/{Movie Title} ({Release Year})".into();
+
+        let placed = import_with(&context, download_id).await.unwrap();
+
+        let dir = library.path().join("The Matrix (1999)");
+        let folder = dir.join("Bluray-1080p");
+        let target = folder.join("The Matrix (1999).mkv");
+        assert_eq!(placed.target.as_deref(), Some(target.as_path()));
+        assert_eq!(fs::read(&target).unwrap(), b"movie");
+        assert_eq!(
+            names(&folder),
+            ["The Matrix (1999).en.srt", "The Matrix (1999).mkv"]
+        );
+        let files = db::movies::files_of(&db, movie_id).await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].relative_path, "Bluray-1080p/The Matrix (1999).mkv");
+        let recorded = db::subtitles::of_movie(&db, movie_id).await.unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].movie_file_id, Some(files[0].id));
+        assert_eq!(
+            recorded[0].relative_path,
+            "Bluray-1080p/The Matrix (1999).en.srt"
+        );
+
+        let again = import_with(&context, download_id).await.unwrap();
+        assert!(again.already);
+        assert_eq!(again.file_id, placed.file_id);
+        assert_eq!(names(&folder).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_sub_folder_template_reuses_the_existing_folder_case() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let first = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
+        let source = sidecar_fixture(downloads.path());
+        let download_id = add_download(&db, movie_id, profiles[0], 7, &source).await;
+        let dir = library.path().join("The Matrix (1999)");
+        fs::create_dir_all(dir.join("Bluray-1080p")).unwrap();
+        let mut context = context(&db).await;
+        context.naming.movie_file = "bluray-1080p/{Movie Title} ({Release Year})".into();
+
+        let placed = import_with(&context, download_id).await.unwrap();
+
+        let folder = dir.join("Bluray-1080p");
+        let target = folder.join("The Matrix (1999).mkv");
+        assert_eq!(placed.target.as_deref(), Some(target.as_path()));
+        assert_eq!(names(&dir), ["Bluray-1080p"]);
+        assert_eq!(
+            names(&folder),
+            ["The Matrix (1999).en.srt", "The Matrix (1999).mkv"]
+        );
+        let files = db::movies::files_of(&db, movie_id).await.unwrap();
+        assert_eq!(files[0].relative_path, "Bluray-1080p/The Matrix (1999).mkv");
+        let recorded = db::subtitles::of_movie(&db, movie_id).await.unwrap();
+        assert_eq!(
+            recorded[0].relative_path,
+            "Bluray-1080p/The Matrix (1999).en.srt"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sub_folder_import_cleans_stale_temporary_files_in_the_movie_and_target_folders() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let first = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
+        let source = downloads.path().join("The.Matrix.1999.1080p.BluRay.mkv");
+        fs::write(&source, b"movie").unwrap();
+        let download_id = add_download(&db, movie_id, profiles[0], 7, &source).await;
+        let dir = library.path().join("The Matrix (1999)");
+        let folder = dir.join("Bluray-1080p");
+        fs::create_dir_all(&folder).unwrap();
+        let root_stale = dir.join(".old.movie.unseenarr.tmp");
+        let sub_stale = folder.join(".old.file.unseenarr.tmp");
+        fs::write(&root_stale, b"partial").unwrap();
+        fs::write(&sub_stale, b"partial").unwrap();
+        let mut context = context(&db).await;
+        context.naming.movie_file = "{Quality Full}/{Movie Title} ({Release Year})".into();
+
+        import_with(&context, download_id).await.unwrap();
+
+        assert!(!root_stale.exists(), "the movie folder root is cleaned");
+        assert!(!sub_stale.exists(), "the target sub-folder is cleaned");
+        assert!(folder.join("The Matrix (1999).mkv").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlinked_sub_folder_outside_the_movie_folder_is_refused_before_writing() {
+        use std::os::unix::fs::symlink;
+
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let first = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
+        let source = sidecar_fixture(downloads.path());
+        let download_id = add_download(&db, movie_id, profiles[0], 7, &source).await;
+        let dir = library.path().join("The Matrix (1999)");
+        fs::create_dir_all(&dir).unwrap();
+        symlink(outside.path(), dir.join("Bluray-1080p")).unwrap();
+        let stale = outside.path().join(".victim.unseenarr.tmp");
+        fs::write(&stale, b"keep").unwrap();
+        let mut context = context(&db).await;
+        context.naming.movie_file = "{Quality Full}/{Movie Title} ({Release Year})".into();
+
+        let error = import_with(&context, download_id).await.unwrap_err();
+
+        assert!(
+            error.to_string().contains("outside the movie folder"),
+            "{error}"
+        );
+        assert!(
+            stale.exists(),
+            "nothing outside the movie folder is removed"
+        );
+        assert_eq!(names(outside.path()), [".victim.unseenarr.tmp"]);
+        assert!(source.exists(), "the source is untouched");
+        assert!(
+            db::movies::files_of(&db, movie_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stored_path_through_a_symlinked_sub_folder_is_refused_on_upgrade() {
+        use std::os::unix::fs::symlink;
+
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let first = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
+        let source = downloads.path().join("The.Matrix.1999.1080p.BluRay.mkv");
+        fs::write(&source, b"new movie").unwrap();
+        let download_id = add_download(&db, movie_id, profiles[0], 7, &source).await;
+        let dir = library.path().join("The Matrix (1999)");
+        fs::create_dir_all(&dir).unwrap();
+        symlink(outside.path(), dir.join("bluray-1080p")).unwrap();
+        let outside_target = outside.path().join("The Matrix (1999).mkv");
+        fs::write(&outside_target, b"old movie").unwrap();
+        let file = db::movies::adopt_files(
+            &db,
+            movie_id,
+            &[db::movies::NewFile {
+                relative_path: "bluray-1080p/The Matrix (1999).mkv".into(),
+                size: 9,
+                quality_id: 7,
+                languages: Vec::new(),
+                scene_name: None,
+                release_group: None,
+                edition: None,
+            }],
+        )
+        .await
+        .unwrap()[0];
+        db::movies::set_managed_file(&db, profiles[0], Some(file))
+            .await
+            .unwrap();
+        let mut context = context(&db).await;
+        context.naming.movie_file = "{Quality Full}/{Movie Title} ({Release Year})".into();
+
+        let error = import_with(&context, download_id).await.unwrap_err();
+
+        assert!(error.to_string().contains("unsafe file path"), "{error}");
+        assert_eq!(fs::read(&outside_target).unwrap(), b"old movie");
+        assert_eq!(names(outside.path()), ["The Matrix (1999).mkv"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_planned_movie_target_through_a_symlinked_sub_folder_is_refused() {
+        use std::os::unix::fs::symlink;
+
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let first = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
+        let missing_source = downloads.path().join("gone.mkv");
+        let download_id = add_download(&db, movie_id, profiles[0], 7, &missing_source).await;
+        let dir = library.path().join("The Matrix (1999)");
+        fs::create_dir_all(&dir).unwrap();
+        symlink(outside.path(), dir.join("Bluray-1080p")).unwrap();
+        let outside_target = outside.path().join("The Matrix (1999).mkv");
+        fs::write(&outside_target, b"outside").unwrap();
+        let plan = serde_json::json!({"files": [{
+            "source": missing_source.to_string_lossy(),
+            "relative_path": "Bluray-1080p/The Matrix (1999).mkv",
+        }]});
+        db::downloads::set_import_plan(&db, download_id, Some(plan))
+            .await
+            .unwrap();
+        let context = context(&db).await;
+
+        let error = import_with(&context, download_id).await.unwrap_err();
+
+        assert!(error.to_string().contains("unsafe file path"), "{error}");
+        assert_eq!(fs::read(&outside_target).unwrap(), b"outside");
+        assert!(
+            db::movies::files_of(&db, movie_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn relative_paths_split_on_backslashes_on_windows() {
+        assert_eq!(
+            relative_parts(r"Bluray-1080p\The Matrix (1999).mkv"),
+            ("The Matrix (1999).mkv", r"Bluray-1080p")
+        );
+        assert_eq!(
+            sibling_relative(
+                r"Bluray-1080p\The Matrix (1999).mkv",
+                std::ffi::OsStr::new("The Matrix (1999).en.srt")
+            ),
+            "Bluray-1080p/The Matrix (1999).en.srt"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sub_folder_movie_file_template_cannot_escape_the_movie_folder() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let first = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
+        let source = downloads.path().join("The.Matrix.1999.1080p.BluRay.mkv");
+        fs::write(&source, b"movie").unwrap();
+        let download_id = add_download(&db, movie_id, profiles[0], 7, &source).await;
+        let mut context = context(&db).await;
+        context.naming.movie_file = "../{Movie Title}/../../{Release Year}".into();
+
+        let placed = import_with(&context, download_id).await.unwrap();
+
+        let dir = library.path().join("The Matrix (1999)");
+        let target = dir.join("The Matrix/1999.mkv");
+        assert_eq!(placed.target.as_deref(), Some(target.as_path()));
+        assert!(target.exists());
+        assert!(!library.path().join("1999.mkv").exists());
+    }
+
+    #[tokio::test]
+    async fn a_moved_movie_import_retry_in_a_sub_folder_records_the_file_and_sidecar() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let first = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
+        let client = sab_client(&db).await;
+        let source = downloads.path().join("The.Matrix.1999.1080p.BluRay.mkv");
+        fs::write(&source, b"movie").unwrap();
+        let download = db::downloads::create(
+            &db,
+            db::downloads::NewDownload {
+                movie_id,
+                movie_profile_id: Some(profiles[0]),
+                indexer_id: None,
+                download_client_id: Some(client),
+                client_download_id: "SABnzbd_nzo_sub_folder_retry".into(),
+                release_title: "The.Matrix.1999.1080p.BluRay".into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 10_000_000_000,
+                state: "completed".into(),
+            },
+        )
+        .await
+        .unwrap();
+        db::downloads::set_content_path(&db, download.id, &source.to_string_lossy())
+            .await
+            .unwrap();
+        let mut context = context(&db).await;
+        context.naming.movie_file = "{Quality Full}/{Movie Title} ({Release Year})".into();
+        db.execute_unprepared(
+            "CREATE TRIGGER fail_movie_files BEFORE INSERT ON movie_files \
+             BEGIN SELECT RAISE(ABORT, 'write failed'); END",
+        )
+        .await
+        .unwrap();
+
+        let error = import_with(&context, download.id).await.unwrap_err();
+        assert!(error.to_string().contains("write failed"), "{error}");
+        assert!(!source.exists(), "the move took the source");
+        let dir = library.path().join("The Matrix (1999)");
+        let folder = dir.join("Bluray-1080p");
+        let target = folder.join("The Matrix (1999).mkv");
+        assert_eq!(fs::read(&target).unwrap(), b"movie");
+        fs::write(
+            downloads.path().join("The.Matrix.1999.1080p.BluRay.en.srt"),
+            b"english",
+        )
+        .unwrap();
+
+        db.execute_unprepared("DROP TRIGGER fail_movie_files")
+            .await
+            .unwrap();
+        let outcome = import_with(&context, download.id).await.unwrap();
+        assert_eq!(outcome.target.as_deref(), Some(target.as_path()));
+        assert_eq!(
+            fs::read(folder.join("The Matrix (1999).en.srt")).unwrap(),
+            b"english"
+        );
+        let files = db::movies::files_of(&db, movie_id).await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].relative_path, "Bluray-1080p/The Matrix (1999).mkv");
+        let recorded = db::subtitles::of_movie(&db, movie_id).await.unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].relative_path,
+            "Bluray-1080p/The Matrix (1999).en.srt"
+        );
+    }
+
+    #[tokio::test]
     async fn with_rename_off_the_imported_file_keeps_its_original_name() {
         let (db, _dir) = temp_db().await;
         let library = tempfile::tempdir().unwrap();
@@ -6492,6 +6963,139 @@ mod tests {
         import_with(&context, download_id).await.unwrap();
         let dir = library.path().join("The Matrix (1999)");
         assert_eq!(names(&dir), ["The Matrix (1999) Bluray-1080p.mkv"]);
+    }
+
+    #[tokio::test]
+    async fn a_same_name_movie_upgrade_in_a_sub_folder_replaces_the_file_and_sidecars() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let old_downloads = tempfile::tempdir().unwrap();
+        let new_downloads = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let first = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
+        let old_stem = "The.Matrix.1999.1080p.BluRay";
+        let old_source = old_downloads.path().join(format!("{old_stem}.mkv"));
+        fs::write(&old_source, b"old movie").unwrap();
+        fs::write(
+            old_downloads.path().join(format!("{old_stem}.en.srt")),
+            b"old en",
+        )
+        .unwrap();
+        fs::write(
+            old_downloads.path().join(format!("{old_stem}.fr.srt")),
+            b"old fr",
+        )
+        .unwrap();
+        let one = add_download(&db, movie_id, profiles[0], 7, &old_source).await;
+        let mut context = context(&db).await;
+        context.naming.movie_file = "{Quality Full}/{Movie Title} ({Release Year})".into();
+        context.recycle_bin = Some(bin.path().to_path_buf());
+        import_with(&context, one).await.unwrap();
+        let dir = library.path().join("The Matrix (1999)");
+        let folder = dir.join("Bluray-1080p");
+        let target = folder.join("The Matrix (1999).mkv");
+        assert_eq!(fs::read(&target).unwrap(), b"old movie");
+        let old_file = db::movies::files_of(&db, movie_id).await.unwrap()[0].clone();
+
+        let new_stem = "The.Matrix.1999.1080p.BluRay.REPACK";
+        let new_source = new_downloads.path().join(format!("{new_stem}.mkv"));
+        fs::write(&new_source, b"new movie").unwrap();
+        fs::write(
+            new_downloads.path().join(format!("{new_stem}.en.srt")),
+            b"new en",
+        )
+        .unwrap();
+        fs::write(
+            new_downloads.path().join(format!("{new_stem}.de.srt")),
+            b"new de",
+        )
+        .unwrap();
+        let two = add_download(&db, movie_id, profiles[0], 7, &new_source).await;
+        import_with(&context, two).await.unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"new movie");
+        assert_eq!(
+            names(&folder),
+            [
+                "The Matrix (1999).de.srt",
+                "The Matrix (1999).en.srt",
+                "The Matrix (1999).mkv"
+            ]
+        );
+        let files = db::movies::files_of(&db, movie_id).await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_ne!(files[0].id, old_file.id);
+        assert_eq!(files[0].relative_path, "Bluray-1080p/The Matrix (1999).mkv");
+        let rows = db::subtitles::of_movie(&db, movie_id).await.unwrap();
+        let mut paths: Vec<&str> = rows.iter().map(|row| row.relative_path.as_str()).collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                "Bluray-1080p/The Matrix (1999).de.srt",
+                "Bluray-1080p/The Matrix (1999).en.srt"
+            ]
+        );
+        assert!(
+            rows.iter()
+                .all(|row| row.movie_file_id == Some(files[0].id))
+        );
+        for old in [b"old movie".as_slice(), b"old en", b"old fr"] {
+            assert!(bin_has_bytes(bin.path(), old));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_higher_quality_movie_upgrade_in_a_sub_folder_removes_the_old_file() {
+        let (db, _dir) = temp_db().await;
+        let library = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let first = quality_profile(&db, "First HD").await;
+        let (movie_id, profiles) = seed(&db, library.path(), &[first]).await;
+        let old_stem = "The.Matrix.1999.1080p.BluRay";
+        let old_source = downloads.path().join(format!("{old_stem}.mkv"));
+        fs::write(&old_source, b"old movie").unwrap();
+        fs::write(
+            downloads.path().join(format!("{old_stem}.en.srt")),
+            b"old en",
+        )
+        .unwrap();
+        let one = add_download(&db, movie_id, profiles[0], 7, &old_source).await;
+        let new_stem = "The.Matrix.1999.2160p.BluRay";
+        let new_source = downloads.path().join(format!("{new_stem}.mkv"));
+        fs::write(&new_source, b"new movie").unwrap();
+        fs::write(
+            downloads.path().join(format!("{new_stem}.en.srt")),
+            b"new en",
+        )
+        .unwrap();
+        let two = add_download(&db, movie_id, profiles[0], 19, &new_source).await;
+        let mut context = context(&db).await;
+        context.naming.movie_file = "{Quality Full}/{Movie Title} ({Release Year})".into();
+
+        import_with(&context, one).await.unwrap();
+        import_with(&context, two).await.unwrap();
+
+        let dir = library.path().join("The Matrix (1999)");
+        assert!(!dir.join("Bluray-1080p/The Matrix (1999).mkv").exists());
+        assert!(!dir.join("Bluray-1080p/The Matrix (1999).en.srt").exists());
+        assert!(
+            !dir.join("Bluray-1080p").exists(),
+            "the empty old sub-folder is pruned"
+        );
+        let target = dir.join("Bluray-2160p/The Matrix (1999).mkv");
+        assert_eq!(fs::read(&target).unwrap(), b"new movie");
+        assert_eq!(
+            fs::read(dir.join("Bluray-2160p/The Matrix (1999).en.srt")).unwrap(),
+            b"new en"
+        );
+        let files = db::movies::files_of(&db, movie_id).await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].relative_path, "Bluray-2160p/The Matrix (1999).mkv");
+        let rows = db::subtitles::of_movie(&db, movie_id).await.unwrap();
+        let paths: Vec<&str> = rows.iter().map(|row| row.relative_path.as_str()).collect();
+        assert_eq!(paths, ["Bluray-2160p/The Matrix (1999).en.srt"]);
     }
 
     #[tokio::test]
