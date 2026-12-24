@@ -899,3 +899,73 @@ async fn every_wanted_episode_gets_its_own_turn_when_a_season_search_finds_nothi
         "a failed season search stamps only the episode whose turn it is"
     );
 }
+
+#[tokio::test]
+async fn an_active_episode_does_not_hold_the_front_of_a_fully_wanted_season() {
+    let _serial = SERIAL.lock().await;
+    let indexer = MockServer::start().await;
+    mount_empty_indexer(&indexer).await;
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_wanted_show_episodes(&app, &[1, 2, 3]).await;
+    let profile = db::shows::profiles_of(&app.state.db, show_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    db::downloads::create_for_show(
+        &app.state.db,
+        db::downloads::NewShowDownload {
+            show_id,
+            show_profile_id: Some(profile.id),
+            episode_ids: vec![episode_ids[0]],
+            indexer_id: None,
+            download_client_id: None,
+            client_download_id: "active-episode".into(),
+            release_title: "Example.Show.S01E01.1080p.WEB-DL.x264-GRP".into(),
+            quality_id: 3,
+            custom_format_score: 0,
+            size: 5_000_000_000,
+            state: "downloading".into(),
+        },
+    )
+    .await
+    .unwrap();
+    app.seed_movie(603, "tt0133093", "The Matrix", "matrix", Dates::released())
+        .await;
+    app.add_indexer(&indexer).await;
+    db::settings::set_i64(&app.state.db, api::missing_search::INDEXER_DELAY_KEY, 0)
+        .await
+        .unwrap();
+    db::settings::set_i64(
+        &app.state.db,
+        api::missing_search::MISSING_SEARCH_LIMIT_KEY,
+        1,
+    )
+    .await
+    .unwrap();
+
+    for run in 0..4 {
+        let summary = api::missing_search::run(&app.state).await.unwrap();
+        assert_eq!(summary.searched, 1, "run {run}");
+    }
+
+    let times = search_times(&app.state).await;
+    assert!(
+        times.contains_key(&format!("episode:{}", episode_ids[1])),
+        "episode 2 must get its turn: {times:?}"
+    );
+    assert!(
+        times.contains_key(&format!("episode:{}", episode_ids[2])),
+        "episode 3 must get its turn: {times:?}"
+    );
+    let movie_profile = movie_profiles::Entity::find()
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        times.contains_key(&format!("movie-profile:{}", movie_profile.id)),
+        "the wanted movie must get its turn: {times:?}"
+    );
+}

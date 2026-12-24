@@ -405,6 +405,10 @@ pub async fn run(state: &AppState) -> Result<SearchSummary, String> {
                         handled_episodes.extend(season_ids);
                         continue;
                     }
+                    let searched_at = db::now();
+                    db::shows::mark_episode_searched(&state.db, episode_id, &searched_at)
+                        .await
+                        .map_err(|error| error.to_string())?;
                 }
                 let show_context = &shows[show_index];
                 let Some(_guard) = InFlightGuard::claim(episode_search_key(
@@ -438,11 +442,11 @@ pub async fn run(state: &AppState) -> Result<SearchSummary, String> {
                 requests += 1;
                 if !counted {
                     summary.searched += 1;
+                    let searched_at = db::now();
+                    db::shows::mark_episode_searched(&state.db, episode_id, &searched_at)
+                        .await
+                        .map_err(|error| error.to_string())?;
                 }
-                let searched_at = db::now();
-                db::shows::mark_episode_searched(&state.db, episode_id, &searched_at)
-                    .await
-                    .map_err(|error| error.to_string())?;
                 let show = show_context.show.clone();
                 let episodes = show_context.episodes.clone();
                 match search_tv(

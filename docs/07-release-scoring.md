@@ -224,7 +224,7 @@ The order is one list across movie profiles and episodes. A run takes up to
 `search.missing_run_limit` items from the front. It writes the item's search
 time when its search is attempted, whether or not an indexer returns an
 acceptable release, so an item that finds nothing moves to the back for the
-next cycle instead of holding the front. An item skipped before a search
+next cycle instead of holding the front. An item skipped before any search
 (before minimum availability, no longer wanted, already downloading or in
 flight) keeps its previous time. Because the times are stored in the
 database, the order survives a restart.
@@ -232,11 +232,13 @@ database, the order survives a restart.
 When every episode of a season is wanted, the first wanted episode of that
 season in a run searches the season pack first. If a pack is grabbed, that
 search records the time on every wanted episode of the season, because the
-grab covers all of them. If no pack is grabbed, the season search records no
-episode time. The episode whose turn it is is then searched on its own in the
-same item turn and records its own time, and the other wanted episodes of
-the season keep their own turns. One item turn can make up to two indexer
-searches: the season search and the episode search.
+grab covers all of them. If no pack is grabbed, the season search records
+the time on the episode whose turn it is before that episode's in-flight and
+active checks, so the episode moves back even when its own search is then
+skipped. When those checks pass, the episode is then searched on its own in
+the same item turn, and the other wanted episodes of the season keep their
+own turns. One item turn can make up to two indexer searches: the season
+search and the episode search.
 
 ## Implementation notes
 
