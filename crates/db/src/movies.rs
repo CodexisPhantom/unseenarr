@@ -383,15 +383,14 @@ pub async fn mark_profile_searched(
     profile_id: i32,
     searched_at: &str,
 ) -> Result<(), DbErr> {
-    let Some(current) = movie_profiles::Entity::find_by_id(profile_id)
-        .one(db)
-        .await?
-    else {
-        return Ok(());
-    };
-    let mut profile: movie_profiles::ActiveModel = current.into();
-    profile.last_search_at = Set(Some(searched_at.to_owned()));
-    profile.update(db).await?;
+    movie_profiles::Entity::update_many()
+        .col_expr(
+            movie_profiles::Column::LastSearchAt,
+            Some(searched_at.to_owned()).into(),
+        )
+        .filter(movie_profiles::Column::Id.eq(profile_id))
+        .exec(db)
+        .await?;
     Ok(())
 }
 

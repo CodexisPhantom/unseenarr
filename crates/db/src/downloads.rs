@@ -4,8 +4,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr,
-    EntityTrait, QueryFilter, QueryOrder, Set, SqlErr, Statement, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection,
+    DatabaseTransaction, DbErr, EntityTrait, QueryFilter, QueryOrder, Set, SqlErr, Statement,
+    TransactionTrait,
     sea_query::{Expr, Query},
 };
 
@@ -218,7 +219,8 @@ pub async fn create_with_client_item_added(
 
 /// Whether a show profile already has a download outside the final states
 /// that covers one of `episode_ids`, which a new grab for that profile
-/// would duplicate (docs/06-state-machines.md, "TV").
+/// would duplicate (docs/06-state-machines.md, "TV"). A download with no
+/// show profile also overlaps, because a new pack would cover its episodes.
 pub async fn has_active_for_show_profile(
     db: &DatabaseConnection,
     show_profile_id: i32,
@@ -228,7 +230,11 @@ pub async fn has_active_for_show_profile(
         return Ok(false);
     }
     Ok(downloads::Entity::find()
-        .filter(downloads::Column::ShowProfileId.eq(show_profile_id))
+        .filter(
+            Condition::any()
+                .add(downloads::Column::ShowProfileId.eq(show_profile_id))
+                .add(downloads::Column::ShowProfileId.is_null()),
+        )
         .filter(downloads::Column::State.is_not_in(FINAL_STATES.iter().copied()))
         .filter(
             downloads::Column::Id.in_subquery(
@@ -1683,10 +1689,10 @@ mod tests {
             "the unlinked download is active for its episode"
         );
         assert!(
-            !has_active_for_show_profile(&db, first_link.id, &[third_episode])
+            has_active_for_show_profile(&db, first_link.id, &[third_episode])
                 .await
                 .unwrap(),
-            "a download with no show profile does not belong to the profile"
+            "a download with no show profile overlaps the profile search"
         );
     }
 
