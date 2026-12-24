@@ -35,13 +35,46 @@
 		}
 	});
 
-	const dirty = $derived(
-		settings.data
-			? draft.useHardlinks !== settings.data.useHardlinks ||
-					draft.skipFreeSpaceCheck !== settings.data.skipFreeSpaceCheck ||
-					draft.extraFileExtensions !== settings.data.extraFileExtensions
-			: false
-	);
+	type ImportPatch = {
+		useHardlinks?: boolean;
+		skipFreeSpaceCheck?: boolean;
+		extraFileExtensions?: string;
+	};
+
+	/** Only changed fields, never one an environment variable sets. */
+	function changes(
+		draft: { useHardlinks: boolean; skipFreeSpaceCheck: boolean; extraFileExtensions: string },
+		current: {
+			useHardlinks: boolean;
+			skipFreeSpaceCheck: boolean;
+			extraFileExtensions: string;
+			overridden: string[];
+		}
+	): ImportPatch {
+		const body: ImportPatch = {};
+		if (
+			draft.useHardlinks !== current.useHardlinks &&
+			!current.overridden.includes('useHardlinks')
+		) {
+			body.useHardlinks = draft.useHardlinks;
+		}
+		if (
+			draft.skipFreeSpaceCheck !== current.skipFreeSpaceCheck &&
+			!current.overridden.includes('skipFreeSpaceCheck')
+		) {
+			body.skipFreeSpaceCheck = draft.skipFreeSpaceCheck;
+		}
+		if (
+			draft.extraFileExtensions !== current.extraFileExtensions &&
+			!current.overridden.includes('extraFileExtensions')
+		) {
+			body.extraFileExtensions = draft.extraFileExtensions;
+		}
+		return body;
+	}
+
+	const body = $derived(settings.data ? changes(draft, settings.data) : {});
+	const dirty = $derived(Object.keys(body).length > 0);
 
 	const queryClient = useQueryClient();
 	const save = createMutation(() => ({
@@ -86,7 +119,7 @@
 			class="mt-4 grid max-w-xl gap-4"
 			onsubmit={(event) => {
 				event.preventDefault();
-				save.mutate(draft);
+				if (dirty) save.mutate(body);
 			}}
 		>
 			<div class="flex items-center gap-2">

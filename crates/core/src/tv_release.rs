@@ -600,15 +600,8 @@ fn first_media_tag(text: &str) -> Option<usize> {
 }
 
 fn title_matches_show(title: &str, show_title: &str) -> bool {
-    let key = |text: &str| {
-        crate::naming::remove_diacritics(text)
-            .chars()
-            .filter(|c| c.is_alphanumeric())
-            .flat_map(char::to_lowercase)
-            .collect::<String>()
-    };
-    let found = key(&parse(title).title);
-    let wanted = key(show_title);
+    let found = crate::naming::normalize_title(&parse(title).title);
+    let wanted = crate::naming::normalize_title(show_title);
     !found.is_empty() && found == wanted
 }
 
