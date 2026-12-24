@@ -11,6 +11,7 @@ use chrono::{DateTime, Utc};
 use crate::custom_format::{
     self, ScoredFormat, release_info_from_parsed, release_info_from_parsed_tv, release_language_ids,
 };
+use crate::naming::normalize_title;
 use crate::newznab::NzbRelease;
 use crate::profile::{Item, LANGUAGE_ANY, LANGUAGE_ORIGINAL, Profile};
 use crate::quality::{Quality, SizeCheck, SizeLimits};
@@ -549,16 +550,10 @@ pub fn normalize_release_title(title: &str) -> String {
     normalized
 }
 
-fn normalize(title: &str) -> String {
-    crate::naming::remove_diacritics(title)
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
 fn same_movie(movie: &Movie, parsed: &ParsedRelease) -> bool {
-    normalize(&parsed.title) == normalize(movie.title)
+    let parsed_title = normalize_title(&parsed.title);
+    !parsed_title.is_empty()
+        && parsed_title == normalize_title(movie.title)
         && match (movie.year, parsed.year) {
             (Some(expected), Some(found)) => expected == found,
             _ => true,
@@ -1199,14 +1194,16 @@ pub fn matched_episode_ids(parsed: &ParsedTvRelease, episodes: &[TvEpisode<'_>])
 }
 
 fn same_show(show: &TvShow<'_>, parsed: &ParsedTvRelease) -> bool {
-    let title_matches = normalize(&parsed.title) == normalize(show.title)
-        || show
-            .original_title
-            .is_some_and(|title| normalize(&parsed.title) == normalize(title))
-        || show
-            .aliases
-            .iter()
-            .any(|title| normalize(&parsed.title) == normalize(title));
+    let parsed_title = normalize_title(&parsed.title);
+    let title_matches = !parsed_title.is_empty()
+        && (parsed_title == normalize_title(show.title)
+            || show
+                .original_title
+                .is_some_and(|title| parsed_title == normalize_title(title))
+            || show
+                .aliases
+                .iter()
+                .any(|title| parsed_title == normalize_title(title)));
     let year_matches = match (show.year, parsed.year) {
         (Some(expected), Some(found)) => expected == found,
         _ => true,
