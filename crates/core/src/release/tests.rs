@@ -199,9 +199,33 @@ fn title_year_quality_and_group() {
 
 #[test]
 fn title_words_that_look_like_a_website_are_kept() {
-    let parsed = parse("How.to.Get.Away.with.Murder.2014.1080p.BluRay.x264-GRP");
-    assert_eq!(parsed.title, "How to Get Away with Murder");
-    assert_eq!(parsed.year, Some(2014));
+    let parsed = parse("Call.Me.By.Your.Name.2017.1080p.BluRay.x264-GRP");
+    assert_eq!(parsed.title, "Call Me By Your Name");
+    assert_eq!(parsed.year, Some(2017));
+}
+
+#[test]
+fn movie_website_prefixes_are_stripped() {
+    for name in [
+        "(www.example.com) Some.Movie.2019.1080p.BluRay.x264-GROUP",
+        "[example.com] Some.Movie.2019.1080p.BluRay.x264-GROUP",
+        "[www.example.com] - Some.Movie.2019.1080p.BluRay.x264-GROUP",
+        "(www.example.com).Some.Movie.2019.1080p.BluRay.x264-GROUP",
+        "www.sub.example.com.Some.Movie.2019.1080p.BluRay.x264-GROUP",
+        "www.sub.example.com - Some.Movie.2019.1080p.BluRay.x264-GROUP",
+        "example.com - Some.Movie.2019.1080p.BluRay.x264-GROUP",
+        "example.com.Some.Movie.2019.1080p.BluRay.x264-GROUP",
+    ] {
+        let parsed = parse(name);
+        assert_eq!(parsed.title, "Some Movie", "{name}");
+        assert_eq!(parsed.year, Some(2019), "{name}");
+    }
+}
+
+#[test]
+fn movie_parser_rejects_an_unmatched_website_bracket() {
+    let parsed = parse("[www.example.com Some.Movie.2019.1080p.BluRay.x264-GROUP");
+    assert!(parsed.title.starts_with("[www"), "{parsed:?}");
 }
 
 #[test]

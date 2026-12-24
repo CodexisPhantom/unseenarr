@@ -536,16 +536,216 @@ fn title_words_that_look_like_a_website_are_kept() {
 }
 
 #[test]
-fn website_prefixes_are_stripped() {
+fn title_words_ending_in_word_like_tlds_are_kept() {
+    for (name, title) in [
+        ("My.me.Show.S01E01.1080p.WEB-DL.x264-GRP", "My me Show"),
+        ("My.tv.Show.S01E01.1080p.WEB-DL.x264-GRP", "My tv Show"),
+        ("My.io.Show.S01E01.1080p.WEB-DL.x264-GRP", "My io Show"),
+        ("My.info.Show.S01E01.1080p.WEB-DL.x264-GRP", "My info Show"),
+        ("My.net.Show.S01E01.1080p.WEB-DL.x264-GRP", "My net Show"),
+        ("My.cc.Show.S01E01.1080p.WEB-DL.x264-GRP", "My cc Show"),
+    ] {
+        assert_eq!(parse(name).title, title, "{name}");
+    }
+}
+
+#[test]
+fn word_like_tlds_need_spaced_hyphens_after_a_bare_domain() {
+    for (name, title) in [
+        ("example.tv Show S01E01.mkv", "example tv Show"),
+        ("example.tv-Show S01E01.mkv", "example tv-Show"),
+        ("example.tv- Show S01E01.mkv", "example tv- Show"),
+        ("example.tv -Show S01E01.mkv", "example tv -Show"),
+        ("example.tv  Show S01E01.mkv", "example tv Show"),
+        ("example.me Show S01E01.mkv", "example me Show"),
+    ] {
+        assert_eq!(parse(name).title, title, "{name}");
+    }
+}
+
+#[test]
+fn word_like_tlds_are_stripped_with_spaced_hyphens() {
     for name in [
-        "www.example.com - Show.S01E01.1080p.WEB-DL.x264-GRP",
-        "[example.com] Show.S01E01.1080p.WEB-DL.x264-GRP",
-        "example.com - Show.S01E01.1080p.WEB-DL.x264-GRP",
+        "example.tv - Show S01E01.1080p.WEB-DL.x264-GRP",
+        "example.tv\t-\tShow S01E01.1080p.WEB-DL.x264-GRP",
+        "example.tv -- Show S01E01.1080p.WEB-DL.x264-GRP",
     ] {
         let parsed = parse(name);
         assert_eq!(parsed.title, "Show", "{name}");
         assert_eq!(parsed.seasons, [1], "{name}");
         assert_eq!(parsed.episodes, [1], "{name}");
+    }
+}
+
+#[test]
+fn stripping_a_website_prefix_never_leaves_an_empty_title() {
+    let parsed = parse("My.TV - S01E01.1080p.WEB-DL.x264-GRP");
+    assert_eq!(parsed.title, "My TV");
+    assert_eq!(parsed.seasons, [1]);
+    assert_eq!(parsed.episodes, [1]);
+}
+
+#[test]
+fn bare_unambiguous_website_prefixes_are_stripped() {
+    for (name, title, season, episode) in [
+        (
+            "Torrenting.com.The.Expanse.S03E04.720p.HDTV.x264-DIMENSION",
+            "The Expanse",
+            3,
+            4,
+        ),
+        (
+            "example.com Show S01E01.1080p.WEB-DL.x264-GRP",
+            "Show",
+            1,
+            1,
+        ),
+        (
+            "example.com-Show S01E01.1080p.WEB-DL.x264-GRP",
+            "Show",
+            1,
+            1,
+        ),
+        (
+            "example.com. - Show S01E01.1080p.WEB-DL.x264-GRP",
+            "Show",
+            1,
+            1,
+        ),
+        (
+            "example.com.-.Show S01E01.1080p.WEB-DL.x264-GRP",
+            "Show",
+            1,
+            1,
+        ),
+        (
+            "example.com\tShow S01E01.1080p.WEB-DL.x264-GRP",
+            "Show",
+            1,
+            1,
+        ),
+        (
+            "example.org Show S01E01.1080p.WEB-DL.x264-GRP",
+            "Show",
+            1,
+            1,
+        ),
+        ("example.pl Show S01E01.1080p.WEB-DL.x264-GRP", "Show", 1, 1),
+        (
+            "example.xyz Show S01E01.1080p.WEB-DL.x264-GRP",
+            "Show",
+            1,
+            1,
+        ),
+    ] {
+        let parsed = parse(name);
+        assert_eq!(parsed.title, title, "{name}");
+        assert_eq!(parsed.seasons, [season], "{name}");
+        assert_eq!(parsed.episodes, [episode], "{name}");
+    }
+}
+
+#[test]
+fn www_website_prefixes_are_stripped() {
+    for name in [
+        "www.example.com.Show.S01E01.1080p.WEB-DL.x264-GRP",
+        "www.example.com Show S01E01.1080p.WEB-DL.x264-GRP",
+        "www.example.com\tShow S01E01.1080p.WEB-DL.x264-GRP",
+        "www.example.com_Show.S01E01.1080p.WEB-DL.x264-GRP",
+        "www.sub.example.com.Show.S01E01.1080p.WEB-DL.x264-GRP",
+    ] {
+        let parsed = parse(name);
+        assert_eq!(parsed.title, "Show", "{name}");
+        assert_eq!(parsed.seasons, [1], "{name}");
+        assert_eq!(parsed.episodes, [1], "{name}");
+    }
+}
+
+#[test]
+fn bracketed_and_parenthesized_website_prefixes_are_stripped() {
+    for name in [
+        "(example.com).Show.S01E01.1080p.WEB-DL.x264-GRP",
+        "(example.com)-Show.S01E01.1080p.WEB-DL.x264-GRP",
+        "(example.com) Show S01E01.1080p.WEB-DL.x264-GRP",
+        "[example.com].Show.S01E01.1080p.WEB-DL.x264-GRP",
+        "[example.com]-Show.S01E01.1080p.WEB-DL.x264-GRP",
+        "[example.com]\tShow S01E01.1080p.WEB-DL.x264-GRP",
+        "[www.example.com] - Show S01E01.1080p.WEB-DL.x264-GRP",
+        "(www.example.com) Show S01E01.1080p.WEB-DL.x264-GRP",
+        "[www.sub.example.com] Show S01E01.1080p.WEB-DL.x264-GRP",
+    ] {
+        let parsed = parse(name);
+        assert_eq!(parsed.title, "Show", "{name}");
+        assert_eq!(parsed.seasons, [1], "{name}");
+        assert_eq!(parsed.episodes, [1], "{name}");
+    }
+}
+
+#[test]
+fn issue_example_bracketed_website_prefix_is_stripped() {
+    let parsed = parse("[example.com] Show S01E01");
+    assert_eq!(parsed.title, "Show");
+    assert_eq!(parsed.seasons, [1]);
+    assert_eq!(parsed.episodes, [1]);
+}
+
+#[test]
+fn one_sided_brackets_around_bare_domains_are_stripped() {
+    for name in [
+        "[example.com Show S01E01.1080p.WEB-DL.x264-GRP",
+        "example.com] Show S01E01.1080p.WEB-DL.x264-GRP",
+        "(example.com Show S01E01.1080p.WEB-DL.x264-GRP",
+        "example.com) Show S01E01.1080p.WEB-DL.x264-GRP",
+    ] {
+        let parsed = parse(name);
+        assert_eq!(parsed.title, "Show", "{name}");
+        assert_eq!(parsed.seasons, [1], "{name}");
+        assert_eq!(parsed.episodes, [1], "{name}");
+    }
+}
+
+#[test]
+fn mismatched_bracket_pairs_are_not_stripped() {
+    for name in [
+        "[example.com) Show S01E01.1080p.WEB-DL.x264-GRP",
+        "(example.com] Show S01E01.1080p.WEB-DL.x264-GRP",
+    ] {
+        assert_ne!(parse(name).title, "Show", "{name}");
+    }
+}
+
+#[test]
+fn subdomain_bracket_prefix_is_not_a_release_group() {
+    let parsed = parse("[sub.example.com] Show S01E01.1080p.WEB-DL.x264-GRP");
+    assert_eq!(parsed.title, "Show");
+    assert_eq!(parsed.seasons, [1]);
+    assert_eq!(parsed.episodes, [1]);
+    assert_eq!(parsed.release_group.as_deref(), Some("GRP"));
+}
+
+#[test]
+fn leading_episode_file_strips_a_bare_website_prefix() {
+    let parsed = parse_episode_file("example.com.03 - Title.mkv", Some(1), Some("Example Show"));
+    assert_eq!(parsed.episodes, [3]);
+    assert_eq!(parsed.release_type, TvReleaseType::Episode);
+}
+
+#[test]
+fn trailing_bracketed_title_words_are_kept() {
+    let parsed = parse("Show.Title.[How.To]");
+    assert_eq!(parsed.title, "Show Title [How To]");
+}
+
+#[test]
+fn trailing_bracketed_subdomain_website_is_stripped() {
+    for name in [
+        "Show.S01E01.1080p.[www.sub.example.com]",
+        "Show.S01E01.1080p.(www.sub.example.com)",
+        "Show.S01E01\t[example.com]",
+    ] {
+        let parsed = parse(name);
+        assert_eq!(parsed.title, "Show", "{name}");
+        assert_eq!(parsed.release_group, None, "{name}");
     }
 }
 
