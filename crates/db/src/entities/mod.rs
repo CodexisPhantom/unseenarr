@@ -14,6 +14,7 @@ pub mod download_episodes;
 pub mod downloads;
 pub mod episode_file_episodes;
 pub mod episode_files;
+pub mod episode_profile_searches;
 pub mod episodes;
 pub mod events;
 pub mod history;

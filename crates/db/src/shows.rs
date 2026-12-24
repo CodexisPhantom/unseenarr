@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use sea_orm::sea_query::{Expr, Query, SelectStatement};
+use sea_orm::sea_query::{Expr, OnConflict, Query, SelectStatement};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
     QueryFilter, QueryOrder, Set, SqlErr, TransactionTrait,
@@ -12,8 +12,8 @@ use unseenarr_core::naming;
 
 use crate::downloads::FINAL_STATES;
 use crate::entities::{
-    download_episodes, downloads, episode_file_episodes, episode_files, episodes, quality_profiles,
-    seasons, show_aliases, show_profiles, show_tags, shows,
+    download_episodes, downloads, episode_file_episodes, episode_files, episode_profile_searches,
+    episodes, quality_profiles, seasons, show_aliases, show_profiles, show_tags, shows,
 };
 
 /// Loads one show by id.
@@ -252,6 +252,56 @@ pub async fn mark_episodes_searched(
         .filter(episodes::Column::Id.is_in(ids.iter().copied()))
         .exec(db)
         .await?;
+    Ok(())
+}
+
+/// The missing-search time of each searched episode and show profile pair.
+pub async fn profile_episode_search_times(
+    db: &DatabaseConnection,
+    show_profile_ids: &[i32],
+) -> Result<HashMap<(i32, i32), String>, DbErr> {
+    if show_profile_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = episode_profile_searches::Entity::find()
+        .filter(
+            episode_profile_searches::Column::ShowProfileId.is_in(show_profile_ids.iter().copied()),
+        )
+        .all(db)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            row.last_search_at
+                .map(|at| ((row.show_profile_id, row.episode_id), at))
+        })
+        .collect())
+}
+
+/// Records the missing-search time for every episode of one show profile.
+pub async fn mark_profile_episodes_searched(
+    db: &DatabaseConnection,
+    show_profile_id: i32,
+    episode_ids: &[i32],
+    searched_at: &str,
+) -> Result<(), DbErr> {
+    for episode_id in episode_ids {
+        episode_profile_searches::Entity::insert(episode_profile_searches::ActiveModel {
+            show_profile_id: Set(show_profile_id),
+            episode_id: Set(*episode_id),
+            last_search_at: Set(Some(searched_at.to_owned())),
+        })
+        .on_conflict(
+            OnConflict::columns([
+                episode_profile_searches::Column::ShowProfileId,
+                episode_profile_searches::Column::EpisodeId,
+            ])
+            .update_column(episode_profile_searches::Column::LastSearchAt)
+            .to_owned(),
+        )
+        .exec_without_returning(db)
+        .await?;
+    }
     Ok(())
 }
 

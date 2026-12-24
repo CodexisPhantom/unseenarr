@@ -1448,7 +1448,12 @@ mod tests {
                 .unwrap();
         }
 
-        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        migration::Migrator::down(
+            &db,
+            Some(migration::Migrator::migrations().len() as u32 - 47),
+        )
+        .await
+        .unwrap();
         assert!(
             !table_columns(&db, "movie_profiles")
                 .await
