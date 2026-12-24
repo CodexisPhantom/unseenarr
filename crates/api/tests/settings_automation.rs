@@ -4,7 +4,7 @@ use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
-use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
+use better_auth::seaorm::sea_orm::{ActiveModelTrait, ConnectionTrait, Set, Statement};
 use db::entities::{role_permissions, roles, user_roles};
 use db::settings::Overrides;
 use serde_json::{Value, json};
@@ -626,4 +626,87 @@ async fn the_pause_survives_a_restart() {
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["paused"], true);
+}
+
+#[tokio::test]
+async fn oversized_environment_overrides_are_clamped_like_the_consumers() {
+    let app = App::with_overrides(Overrides::from_vars([
+        (
+            "UNSEENARR_SETTING_SEARCH_MINIMUM_SEEDERS".to_owned(),
+            i64::MAX.to_string(),
+        ),
+        (
+            "UNSEENARR_SETTING_DOWNLOADS_STALLED_TIMEOUT_MINUTES".to_owned(),
+            i64::MAX.to_string(),
+        ),
+        (
+            "UNSEENARR_SETTING_REQUESTS_EXPIRY_DAYS".to_owned(),
+            i64::MAX.to_string(),
+        ),
+    ]))
+    .await;
+
+    let (status, body) = app
+        .owner(Method::GET, "/api/v1/settings/search", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["minimumSeeders"], i64::from(u32::MAX));
+
+    let (status, body) = app
+        .owner(Method::GET, "/api/v1/settings/downloads", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["stalledTimeoutMinutes"], i64::MAX / 60);
+
+    let (status, body) = app
+        .owner(Method::GET, "/api/v1/settings/requests", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["expiryDays"],
+        db::requests::MAX_EXPIRY_DAYS_FOR_SECONDS
+    );
+}
+
+#[tokio::test]
+async fn settings_reads_fail_internal_when_the_settings_table_is_unreadable() {
+    let app = App::new().await;
+    app.state
+        .db
+        .execute_raw(Statement::from_string(
+            app.state.db.get_database_backend(),
+            "DROP TABLE settings".to_owned(),
+        ))
+        .await
+        .unwrap();
+
+    for path in [
+        "/api/v1/settings/search",
+        "/api/v1/settings/downloads",
+        "/api/v1/settings/tasks",
+        "/api/v1/settings/requests",
+        "/api/v1/settings/import",
+    ] {
+        let (status, body) = app.owner(Method::GET, path, None).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}: {body}");
+        assert_eq!(body["code"], "internal", "{path}: {body}");
+    }
+
+    for (path, body) in [
+        ("/api/v1/settings/search", json!({ "minimumSeeders": 2 })),
+        (
+            "/api/v1/settings/downloads",
+            json!({ "stalledTimeoutMinutes": 60 }),
+        ),
+        ("/api/v1/settings/tasks", json!({ "paused": true })),
+        ("/api/v1/settings/requests", json!({ "expiryDays": 3 })),
+        (
+            "/api/v1/settings/import",
+            json!({ "requestTimeoutSeconds": 60 }),
+        ),
+    ] {
+        let (status, reply) = app.owner(Method::PUT, path, Some(body)).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}: {reply}");
+        assert_eq!(reply["code"], "internal", "{path}: {reply}");
+    }
 }

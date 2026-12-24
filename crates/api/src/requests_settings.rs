@@ -51,37 +51,32 @@ fn internal(error: impl std::fmt::Display) -> Problem {
     Problem::internal()
 }
 
-fn overridden(key: &str) -> Problem {
-    let mut problem = Problem::conflict("setting_overridden", "The environment sets this setting");
-    problem.detail = Some(format!(
-        "Change {} in the environment instead.",
-        db::settings::Overrides::var_name(key)
-    ));
-    problem
-}
-
-async fn setting(state: &AppState, key: &str, default: i64) -> i64 {
+async fn setting(state: &AppState, key: &str, default: i64) -> Result<i64, Problem> {
     let from_env = state
         .settings_overrides
         .get(key)
         .and_then(|raw| raw.expose().trim().parse::<i64>().ok());
     let value = match from_env {
         Some(value) => Some(value),
-        None => db::settings::get_i64(&state.db, key).await.ok().flatten(),
+        None => db::settings::get_i64(&state.db, key)
+            .await
+            .map_err(internal)?,
     };
-    value.unwrap_or(default).max(0)
+    Ok(value.unwrap_or(default).max(0))
 }
 
-async fn current(state: &AppState) -> RequestSettings {
-    RequestSettings {
-        max_open_per_user: setting(state, MAX_OPEN_PER_USER_KEY, DEFAULT_MAX_OPEN_PER_USER).await,
-        expiry_days: setting(state, EXPIRY_DAYS_KEY, DEFAULT_EXPIRY_DAYS).await,
+async fn current(state: &AppState) -> Result<RequestSettings, Problem> {
+    Ok(RequestSettings {
+        max_open_per_user: setting(state, MAX_OPEN_PER_USER_KEY, DEFAULT_MAX_OPEN_PER_USER).await?,
+        expiry_days: setting(state, EXPIRY_DAYS_KEY, DEFAULT_EXPIRY_DAYS)
+            .await?
+            .min(db::requests::MAX_EXPIRY_DAYS_FOR_SECONDS),
         overridden: FIELDS
             .iter()
             .filter(|(_, key)| state.settings_overrides.contains(key))
             .map(|(field, _)| *field)
             .collect(),
-    }
+    })
 }
 
 /// The global request settings.
@@ -98,8 +93,8 @@ async fn current(state: &AppState) -> RequestSettings {
 pub async fn get_settings(
     _: Require<SettingsRead>,
     State(state): State<AppState>,
-) -> Json<RequestSettings> {
-    Json(current(&state).await)
+) -> Result<Json<RequestSettings>, Problem> {
+    current(&state).await.map(Json)
 }
 
 /// Changes the global request settings.
@@ -126,7 +121,7 @@ pub async fn update_settings(
     for (((field, key), value), (low, high)) in FIELDS.iter().zip(sent).zip(RANGES) {
         let Some(value) = value else { continue };
         if state.settings_overrides.contains(key) {
-            return Err(overridden(key));
+            return Err(Problem::setting_overridden(key));
         }
         if !(low..=high).contains(&value) {
             return Err(Problem::validation(
@@ -136,7 +131,7 @@ pub async fn update_settings(
         }
     }
 
-    let before = current(&state).await;
+    let before = current(&state).await?;
     if let Some(value) = body.max_open_per_user {
         set_i64(&state.db, MAX_OPEN_PER_USER_KEY, value)
             .await
@@ -147,7 +142,7 @@ pub async fn update_settings(
             .await
             .map_err(internal)?;
     }
-    let after = current(&state).await;
+    let after = current(&state).await?;
 
     let changes = Changes::new()
         .field(

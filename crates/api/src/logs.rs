@@ -513,15 +513,6 @@ fn failed(error: impl fmt::Display) -> Problem {
     Problem::internal()
 }
 
-fn overridden() -> Problem {
-    let mut problem = Problem::conflict("setting_overridden", "The environment sets this setting");
-    problem.detail = Some(format!(
-        "Change {} in the environment instead.",
-        db::settings::Overrides::var_name(RETENTION_DAYS_KEY)
-    ));
-    problem
-}
-
 async fn current(state: &AppState) -> Result<LogSettings, Problem> {
     Ok(LogSettings {
         retention_days: retention_days(state).await?,
@@ -574,7 +565,7 @@ pub async fn update_settings(
 ) -> Result<Json<LogSettings>, Problem> {
     if let Some(value) = body.retention_days {
         if state.settings_overrides.contains(RETENTION_DAYS_KEY) {
-            return Err(overridden());
+            return Err(Problem::setting_overridden(RETENTION_DAYS_KEY));
         }
         if !(1..=3650).contains(&value) {
             return Err(Problem::validation(

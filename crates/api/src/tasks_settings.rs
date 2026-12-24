@@ -108,25 +108,18 @@ fn internal(error: impl std::fmt::Display) -> Problem {
     Problem::internal()
 }
 
-fn overridden(key: &str) -> Problem {
-    let mut problem = Problem::conflict("setting_overridden", "The environment sets this setting");
-    problem.detail = Some(format!(
-        "Change {} in the environment instead.",
-        db::settings::Overrides::var_name(key)
-    ));
-    problem
-}
-
 /// The effective interval in units, matching `scheduler::Interval::resolve`:
 /// an environment override that parses wins, then the table, then the default,
 /// and the result is at least one.
-async fn interval_units(state: &AppState, key: &str, default: i64) -> i64 {
+async fn interval_units(state: &AppState, key: &str, default: i64) -> Result<i64, Problem> {
     let value = if let Some(raw) = state.settings_overrides.get(key) {
         raw.expose().trim().parse::<i64>().ok()
     } else {
-        db::settings::get_i64(&state.db, key).await.ok().flatten()
+        db::settings::get_i64(&state.db, key)
+            .await
+            .map_err(internal)?
     };
-    value.unwrap_or(default).max(1)
+    Ok(value.unwrap_or(default).max(1))
 }
 
 async fn current(state: &AppState) -> Result<TaskSettings, Problem> {
@@ -137,43 +130,43 @@ async fn current(state: &AppState) -> Result<TaskSettings, Problem> {
             crate::rss::RSS_SYNC_KEY,
             DEFAULT_RSS_SYNC_MINUTES,
         )
-        .await,
+        .await?,
         missing_search_interval_hours: interval_units(
             state,
             crate::missing_search::MISSING_SEARCH_KEY,
             DEFAULT_MISSING_SEARCH_HOURS,
         )
-        .await,
+        .await?,
         metadata_refresh_interval_hours: interval_units(
             state,
             crate::scheduler::METADATA_REFRESH_KEY,
             DEFAULT_METADATA_REFRESH_HOURS,
         )
-        .await,
+        .await?,
         subtitle_search_interval_hours: interval_units(
             state,
             crate::scheduler::SUBTITLE_SEARCH_KEY,
             DEFAULT_SUBTITLE_SEARCH_HOURS,
         )
-        .await,
+        .await?,
         disk_scan_interval_hours: interval_units(
             state,
             crate::library::DISK_SCAN_INTERVAL_KEY,
             DEFAULT_DISK_SCAN_HOURS,
         )
-        .await,
+        .await?,
         requests_expire_interval_hours: interval_units(
             state,
             crate::requests::EXPIRE_INTERVAL_KEY,
             DEFAULT_REQUESTS_EXPIRE_HOURS,
         )
-        .await,
+        .await?,
         trash_sync_interval_hours: interval_units(
             state,
             crate::trash_guides::SYNC_INTERVAL_KEY,
             DEFAULT_TRASH_SYNC_HOURS,
         )
-        .await,
+        .await?,
         overridden: FIELDS
             .iter()
             .filter(|(_, key)| state.settings_overrides.contains(key))
@@ -231,12 +224,12 @@ pub async fn update_settings(
         body.trash_sync_interval_hours,
     ];
     if body.paused.is_some() && state.settings_overrides.contains(PAUSED_KEY) {
-        return Err(overridden(PAUSED_KEY));
+        return Err(Problem::setting_overridden(PAUSED_KEY));
     }
     for (((field, key), value), (low, high)) in FIELDS[1..].iter().zip(sent).zip(RANGES) {
         let Some(value) = value else { continue };
         if state.settings_overrides.contains(key) {
-            return Err(overridden(key));
+            return Err(Problem::setting_overridden(key));
         }
         if !(low..=high).contains(&value) {
             return Err(Problem::validation(

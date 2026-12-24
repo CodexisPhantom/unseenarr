@@ -522,6 +522,47 @@ async fn search_on_add_needs_search_run_in_the_movie_library() {
 }
 
 #[tokio::test]
+async fn search_on_add_is_skipped_while_automation_is_paused() {
+    let tmdb = MockServer::start().await;
+    tmdb_movie(&tmdb).await;
+    let lib = library(&tmdb).await;
+    let indexer = MockServer::start().await;
+    mount_empty_indexer(&indexer).await;
+    lib.app.add_indexer(&indexer).await;
+    db::settings::set_bool(&lib.app.state.db, "automation.paused", true)
+        .await
+        .unwrap();
+
+    let (status, _, movie) = lib
+        .app
+        .send(
+            Method::POST,
+            MOVIES,
+            Some(&lib.app.owner),
+            Some(json!({
+                "tmdbId": 603,
+                "rootFolderId": lib.root,
+                "qualityProfileIds": [lib.hd],
+                "monitored": true,
+                "searchOnAdd": true,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{movie}");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        !search_reached_indexer(&indexer).await,
+        "search on add ran while automation is paused"
+    );
+    assert_eq!(
+        db::settings::get_bool(&lib.app.state.db, "automation.paused")
+            .await
+            .unwrap(),
+        Some(true)
+    );
+}
+
+#[tokio::test]
 async fn add_rejects_bad_input_without_calling_tmdb() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))

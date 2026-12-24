@@ -657,6 +657,73 @@ async fn a_failed_upgrade_for_a_below_cutoff_profile_is_searched_again() {
 }
 
 #[tokio::test]
+async fn a_failed_upgrade_does_not_search_again_while_automation_is_paused() {
+    let app = App::new().await;
+    let server = MockServer::start().await;
+    mount_qb_login(&server).await;
+    mount_qb_torrents(&server, qb_torrent(0.2, "error")).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/categories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            CATEGORY: { "name": CATEGORY, "savePath": "/downloads" },
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+
+    let (movie_id, _) = app.seed_movie().await;
+    let mut movie_row: db::entities::movies::ActiveModel =
+        db::entities::movies::Entity::find_by_id(movie_id)
+            .one(&app.state.db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+    movie_row.digital_release = Set(Some("2020-01-01".into()));
+    movie_row.update(&app.state.db).await.unwrap();
+    app.set_bluray_cutoff().await;
+    app.manage_file(3).await;
+    let client_id = app.qb_client(&server.uri(), true).await;
+    app.add_indexer(&server.uri()).await;
+    db::settings::set_bool(&app.state.db, "automation.paused", true)
+        .await
+        .unwrap();
+    let failed_id = app
+        .download(movie_id, Some(client_id), TORRENT_HASH, "queued")
+        .await;
+
+    let mut poller = Poller::new();
+    poller.poll(&app.state, 1000, 2).await.unwrap();
+
+    assert_eq!(app.state_of(failed_id).await.0, "failed");
+    let rows = db::entities::downloads::Entity::find()
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "no replacement search runs while paused");
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        !requests.iter().any(|request| {
+            request
+                .url
+                .query()
+                .is_some_and(|query| query.contains("t=movie"))
+        }),
+        "the failed-download retry reached the indexer while paused"
+    );
+    assert_eq!(
+        db::settings::get_bool(&app.state.db, "automation.paused")
+            .await
+            .unwrap(),
+        Some(true)
+    );
+}
+
+#[tokio::test]
 async fn disabled_client_is_not_polled() {
     let app = App::new().await;
     let server = MockServer::start().await;

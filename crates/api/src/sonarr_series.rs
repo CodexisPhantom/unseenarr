@@ -848,7 +848,7 @@ pub async fn create_series(
             let search_actor = crate::events::actor_of(&caller);
             tokio::spawn(async move {
                 if crate::automation::paused(&state).await {
-                    tracing::debug!(
+                    tracing::info!(
                         show_id = created.id,
                         "sonarr compat search on add skipped because automation is paused"
                     );

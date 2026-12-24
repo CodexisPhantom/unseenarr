@@ -138,15 +138,6 @@ async fn current(state: &AppState) -> Result<TvdbSettings, Problem> {
     })
 }
 
-fn overridden(key: &str) -> Problem {
-    let mut problem = Problem::conflict("setting_overridden", "The environment sets this setting");
-    problem.detail = Some(format!(
-        "{key} is set by {} and cannot be changed here. Remove the variable to edit it.",
-        db::settings::Overrides::var_name(key)
-    ));
-    problem
-}
-
 #[utoipa::path(
     get,
     path = "/api/v1/settings/tvdb",
@@ -195,10 +186,10 @@ pub async fn update_settings(
     }
 
     if api_key.is_some() && state.settings_overrides.contains(KEY) {
-        return Err(overridden(KEY));
+        return Err(Problem::setting_overridden(KEY));
     }
     if joined.is_some() && state.settings_overrides.contains(ORDER_KEY) {
-        return Err(overridden(ORDER_KEY));
+        return Err(Problem::setting_overridden(ORDER_KEY));
     }
 
     let before = current(&state).await?;

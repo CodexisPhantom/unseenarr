@@ -180,15 +180,6 @@ const FIELDS: [(&str, &str); 2] = [
     ("sessionDays", SESSION_DAYS_KEY),
 ];
 
-fn overridden(key: &str) -> Problem {
-    let mut problem = Problem::conflict("setting_overridden", "The environment sets this setting");
-    problem.detail = Some(format!(
-        "Change {} in the environment instead.",
-        db::settings::Overrides::var_name(key)
-    ));
-    problem
-}
-
 async fn effective_session_days(state: &AppState) -> Result<i64, Problem> {
     load_session_days(&state.db, &state.settings_overrides)
         .await
@@ -248,10 +239,10 @@ pub async fn update_auth(
     if body.require_two_factor.is_some()
         && state.settings_overrides.contains(REQUIRE_TWO_FACTOR_KEY)
     {
-        return Err(overridden(REQUIRE_TWO_FACTOR_KEY));
+        return Err(Problem::setting_overridden(REQUIRE_TWO_FACTOR_KEY));
     }
     if body.session_days.is_some() && state.settings_overrides.contains(SESSION_DAYS_KEY) {
-        return Err(overridden(SESSION_DAYS_KEY));
+        return Err(Problem::setting_overridden(SESSION_DAYS_KEY));
     }
     if let Some(value) = body.session_days
         && !valid_session_days(value)

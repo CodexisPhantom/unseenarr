@@ -536,6 +536,33 @@ pub(crate) async fn bounded_i64_setting(
     }
 }
 
+/// Like [`bounded_i64_setting`], but a database read error is returned
+/// instead of falling back to `default`.
+pub(crate) async fn bounded_i64_setting_checked(
+    state: &AppState,
+    key: &str,
+    min: i64,
+    max: i64,
+    default: i64,
+) -> Result<i64, Problem> {
+    let value = if let Some(raw) = state.settings_overrides.get(key) {
+        raw.expose().trim().parse::<i64>().unwrap_or(default)
+    } else {
+        db::settings::get_i64(&state.db, key)
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, key, "read setting");
+                Problem::internal()
+            })?
+            .unwrap_or(default)
+    };
+    Ok(if (min..=max).contains(&value) {
+        value
+    } else {
+        default
+    })
+}
+
 /// The library's extractors and router find the auth instance through this.
 impl FromRef<AppState> for auth::Auth {
     fn from_ref(state: &AppState) -> Self {

@@ -26,15 +26,6 @@ fn failed(error: impl std::fmt::Display) -> Problem {
     Problem::internal()
 }
 
-fn overridden(key: &str) -> Problem {
-    let mut problem = Problem::conflict("setting_overridden", "The environment sets this setting");
-    problem.detail = Some(format!(
-        "{key} is set by {} and cannot be changed here. Remove the variable to edit it.",
-        db::settings::Overrides::var_name(key)
-    ));
-    problem
-}
-
 /// The stored or environment URL: `None` when not set.
 async fn stored_url(state: &AppState) -> Result<Option<SecretSetting>, Problem> {
     if let Some(url) = state.settings_overrides.get(URL) {
@@ -187,10 +178,10 @@ pub async fn update_settings(
         return Err(Problem::validation("url", &error.to_string()));
     }
     if url.is_some() && state.settings_overrides.contains(URL) {
-        return Err(overridden(URL));
+        return Err(Problem::setting_overridden(URL));
     }
     if body.bypass_local.is_some() && state.settings_overrides.contains(BYPASS_LOCAL) {
-        return Err(overridden(BYPASS_LOCAL));
+        return Err(Problem::setting_overridden(BYPASS_LOCAL));
     }
 
     let before = current(&state).await?;

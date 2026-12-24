@@ -638,3 +638,16 @@ async fn a_file_on_a_profile_that_disallows_upgrades_is_not_searched() {
     assert_eq!(summary, api::missing_search::SearchSummary::default());
     assert!(downloads(&app).await.is_empty());
 }
+
+#[tokio::test]
+async fn a_setting_read_error_fails_closed_as_paused() {
+    let (db, _dir) = db::testing::temp_db().await;
+    let state = AppState::new(db, "test secret", None).await.unwrap();
+    state.db.clone().close().await.unwrap();
+
+    assert_eq!(
+        api::missing_search::run(&state).await.unwrap(),
+        api::missing_search::SearchSummary::default()
+    );
+    api::rss::run(&state).await.unwrap();
+}

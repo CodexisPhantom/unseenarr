@@ -70,28 +70,19 @@ fn failed(error: impl std::fmt::Display) -> Problem {
     Problem::internal()
 }
 
-fn overridden(key: &str) -> Problem {
-    let mut problem = Problem::conflict("setting_overridden", "The environment sets this setting");
-    problem.detail = Some(format!(
-        "Change {} in the environment instead.",
-        db::settings::Overrides::var_name(key)
-    ));
-    problem
-}
-
 async fn current(state: &AppState) -> Result<ImportSettings, Problem> {
     Ok(ImportSettings {
         use_hardlinks: setting(state, USE_HARDLINKS, true).await,
         skip_free_space_check: setting(state, SKIP_FREE_SPACE_CHECK, false).await,
         extra_file_extensions: extra_file_extensions(state).await.join(","),
-        request_timeout_seconds: crate::bounded_i64_setting(
+        request_timeout_seconds: crate::bounded_i64_setting_checked(
             state,
             IMPORT_TIMEOUT_KEY,
             MIN_IMPORT_TIMEOUT_SECONDS,
             MAX_IMPORT_TIMEOUT_SECONDS,
             DEFAULT_IMPORT_TIMEOUT_SECONDS,
         )
-        .await,
+        .await?,
         filesystem_warning: filesystem_warning(state).await,
         overridden: FIELDS
             .iter()
@@ -145,7 +136,7 @@ pub async fn update_import(
     ];
     for ((_, key), sent) in FIELDS.iter().zip(sent) {
         if sent && state.settings_overrides.contains(key) {
-            return Err(overridden(key));
+            return Err(Problem::setting_overridden(key));
         }
     }
     if let Some(value) = body.request_timeout_seconds

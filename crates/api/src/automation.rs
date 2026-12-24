@@ -15,18 +15,11 @@ fn parse_paused(raw: &str) -> bool {
 }
 
 /// Whether automatic searches and RSS are paused: the environment override
-/// wins over the settings table, which wins over the default `false`.
+/// wins over the settings table, which wins over the default `false`. A
+/// database read failure fails closed: automation stays paused and the error
+/// is logged.
 pub async fn paused(state: &AppState) -> bool {
-    if let Some(raw) = state.settings_overrides.get(PAUSED_KEY) {
-        return parse_paused(raw.expose());
-    }
-    db::settings::get_bool(&state.db, PAUSED_KEY)
-        .await
-        .unwrap_or_else(|error| {
-            tracing::warn!(%error, "automation.paused setting");
-            None
-        })
-        .unwrap_or(false)
+    paused_checked(state).await.unwrap_or(true)
 }
 
 /// The setting view reads through here so a database failure is an internal

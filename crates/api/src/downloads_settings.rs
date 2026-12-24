@@ -10,16 +10,13 @@ use utoipa::ToSchema;
 use crate::AppState;
 use crate::access::{Require, SettingsManage, SettingsRead};
 use crate::audit::{Actor, Changes, ClientIp, Event, record};
-use crate::downloads::COMPAT_REFRESH_INTERVAL_KEY;
+use crate::downloads::{
+    COMPAT_REFRESH_INTERVAL_KEY, DEFAULT_COMPAT_REFRESH_INTERVAL_SECONDS, DEFAULT_STALLED_MINUTES,
+    MAX_COMPAT_REFRESH_INTERVAL_SECONDS, MAX_STALLED_MINUTES, STALLED_KEY,
+};
 use crate::error::Problem;
 
-/// Database setting for the stall limit, in minutes.
-const STALLED_KEY: &str = "downloads.stalled_timeout_minutes";
-/// Default stall limit, in minutes (docs/06-state-machines.md).
-const DEFAULT_STALLED_MINUTES: i64 = 360;
-const MAX_STALLED_MINUTES: i64 = 525_600;
-const DEFAULT_COMPAT_REFRESH_SECONDS: i64 = 5;
-const MAX_COMPAT_REFRESH_SECONDS: i64 = 86_400;
+const MAX_CONFIGURED_STALLED_MINUTES: i64 = 525_600;
 
 /// The download settings.
 #[derive(Serialize, ToSchema)]
@@ -48,23 +45,17 @@ const FIELDS: [(&str, &str); 2] = [
     ("compatRefreshIntervalSeconds", COMPAT_REFRESH_INTERVAL_KEY),
 ];
 
-const RANGES: [(i64, i64); 2] = [(0, MAX_STALLED_MINUTES), (0, MAX_COMPAT_REFRESH_SECONDS)];
+const RANGES: [(i64, i64); 2] = [
+    (0, MAX_CONFIGURED_STALLED_MINUTES),
+    (0, MAX_COMPAT_REFRESH_INTERVAL_SECONDS),
+];
 
 fn internal(error: impl std::fmt::Display) -> Problem {
     tracing::error!(%error, "download settings");
     Problem::internal()
 }
 
-fn overridden(key: &str) -> Problem {
-    let mut problem = Problem::conflict("setting_overridden", "The environment sets this setting");
-    problem.detail = Some(format!(
-        "Change {} in the environment instead.",
-        db::settings::Overrides::var_name(key)
-    ));
-    problem
-}
-
-async fn stalled_minutes(state: &AppState) -> i64 {
+async fn stalled_minutes(state: &AppState) -> Result<i64, Problem> {
     let minutes = if let Some(raw) = state.settings_overrides.get(STALLED_KEY) {
         raw.expose()
             .trim()
@@ -73,30 +64,29 @@ async fn stalled_minutes(state: &AppState) -> i64 {
     } else {
         db::settings::get_i64(&state.db, STALLED_KEY)
             .await
-            .ok()
-            .flatten()
+            .map_err(internal)?
             .unwrap_or(DEFAULT_STALLED_MINUTES)
     };
-    minutes.max(0)
+    Ok(minutes.clamp(0, MAX_STALLED_MINUTES))
 }
 
-async fn current(state: &AppState) -> DownloadSettings {
-    DownloadSettings {
-        stalled_timeout_minutes: stalled_minutes(state).await,
-        compat_refresh_interval_seconds: crate::bounded_i64_setting(
+async fn current(state: &AppState) -> Result<DownloadSettings, Problem> {
+    Ok(DownloadSettings {
+        stalled_timeout_minutes: stalled_minutes(state).await?,
+        compat_refresh_interval_seconds: crate::bounded_i64_setting_checked(
             state,
             COMPAT_REFRESH_INTERVAL_KEY,
             0,
-            MAX_COMPAT_REFRESH_SECONDS,
-            DEFAULT_COMPAT_REFRESH_SECONDS,
+            MAX_COMPAT_REFRESH_INTERVAL_SECONDS,
+            DEFAULT_COMPAT_REFRESH_INTERVAL_SECONDS,
         )
-        .await,
+        .await?,
         overridden: FIELDS
             .iter()
             .filter(|(_, key)| state.settings_overrides.contains(key))
             .map(|(field, _)| *field)
             .collect(),
-    }
+    })
 }
 
 /// The download settings.
@@ -113,8 +103,8 @@ async fn current(state: &AppState) -> DownloadSettings {
 pub async fn get_settings(
     _: Require<SettingsRead>,
     State(state): State<AppState>,
-) -> Json<DownloadSettings> {
-    Json(current(&state).await)
+) -> Result<Json<DownloadSettings>, Problem> {
+    current(&state).await.map(Json)
 }
 
 /// Changes the download settings.
@@ -144,7 +134,7 @@ pub async fn update_settings(
     for (((field, key), value), (low, high)) in FIELDS.iter().zip(sent).zip(RANGES) {
         let Some(value) = value else { continue };
         if state.settings_overrides.contains(key) {
-            return Err(overridden(key));
+            return Err(Problem::setting_overridden(key));
         }
         if !(low..=high).contains(&value) {
             return Err(Problem::validation(
@@ -154,7 +144,7 @@ pub async fn update_settings(
         }
     }
 
-    let before = current(&state).await;
+    let before = current(&state).await?;
     if let Some(value) = body.stalled_timeout_minutes {
         set_i64(&state.db, STALLED_KEY, value)
             .await
@@ -165,7 +155,7 @@ pub async fn update_settings(
             .await
             .map_err(internal)?;
     }
-    let after = current(&state).await;
+    let after = current(&state).await?;
 
     let changes = Changes::new()
         .field(

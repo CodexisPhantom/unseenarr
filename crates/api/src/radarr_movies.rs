@@ -864,7 +864,7 @@ pub async fn create_movie(
             let search_actor = crate::events::actor_of(&caller);
             tokio::spawn(async move {
                 if crate::automation::paused(&state).await {
-                    tracing::debug!(
+                    tracing::info!(
                         movie_id = created.model.id,
                         "radarr compat search on add skipped because automation is paused"
                     );

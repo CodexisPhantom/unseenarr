@@ -1607,6 +1607,81 @@ async fn post_movie_search_side_effect_needs_search_run_and_still_adds() {
 }
 
 #[tokio::test]
+async fn compat_search_on_add_is_skipped_while_automation_is_paused() {
+    let (lib, _server) = write_lib(&["library:add", "search:run", "library:read"]).await;
+    let indexer = MockServer::start().await;
+    mount_empty_indexer(&indexer).await;
+    add_indexer(&lib.app, &indexer).await;
+    db::settings::set_bool(&lib.app.state.db, "automation.paused", true)
+        .await
+        .unwrap();
+
+    let created = lib
+        .app
+        .send(post_json(
+            "/radarr/api/v3/movie",
+            &lib.key,
+            seerr_add_body(&lib, true, true),
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        !search_reached_indexer(&indexer).await,
+        "compat search on add ran while automation is paused"
+    );
+    assert_eq!(
+        db::settings::get_bool(&lib.app.state.db, "automation.paused")
+            .await
+            .unwrap(),
+        Some(true)
+    );
+}
+
+#[tokio::test]
+async fn compat_movies_search_is_skipped_while_automation_is_paused() {
+    let (lib, _server) = write_lib(&["library:add", "search:run", "library:read"]).await;
+    let indexer = MockServer::start().await;
+    mount_empty_indexer(&indexer).await;
+    add_indexer(&lib.app, &indexer).await;
+    let created = lib
+        .app
+        .send(post_json(
+            "/radarr/api/v3/movie",
+            &lib.key,
+            seerr_add_body(&lib, true, false),
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.body["id"].as_i64().unwrap();
+    db::settings::set_bool(&lib.app.state.db, "automation.paused", true)
+        .await
+        .unwrap();
+
+    let command = lib
+        .app
+        .send(post_json(
+            "/radarr/api/v3/command",
+            &lib.key,
+            json!({ "name": "MoviesSearch", "movieIds": [id] }),
+        ))
+        .await;
+    assert_eq!(command.status, StatusCode::CREATED, "{}", command.body);
+    assert_eq!(command.body["name"], "MoviesSearch");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        !search_reached_indexer(&indexer).await,
+        "compat MoviesSearch ran while automation is paused"
+    );
+    assert_eq!(
+        db::settings::get_bool(&lib.app.state.db, "automation.paused")
+            .await
+            .unwrap(),
+        Some(true)
+    );
+}
+
+#[tokio::test]
 async fn post_movie_skips_search_when_search_run_is_scoped_to_another_library() {
     let (lib, _server) = write_lib(&["library:add"]).await;
     let indexer = MockServer::start().await;

@@ -87,7 +87,7 @@ pub struct SearchSummary {
 /// limit. A failing indexer or grab is logged and does not end the run.
 pub async fn run(state: &AppState) -> Result<SearchSummary, String> {
     if crate::automation::paused(state).await {
-        tracing::debug!("missing search skipped because automation is paused");
+        tracing::info!("missing search skipped because automation is paused");
         return Ok(SearchSummary::default());
     }
     let limit = run_limit(state).await;

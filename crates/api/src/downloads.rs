@@ -21,15 +21,17 @@ use crate::error::Problem;
 use crate::queue::{qb_post_processing, sab_post_processing, status_from_sab, status_from_torrent};
 
 /// Database setting for the stall limit, in minutes.
-const STALLED_KEY: &str = "downloads.stalled_timeout_minutes";
+pub(crate) const STALLED_KEY: &str = "downloads.stalled_timeout_minutes";
 /// Default stall limit, in minutes (docs/06-state-machines.md).
-const DEFAULT_STALLED_MINUTES: i64 = 360;
+pub(crate) const DEFAULT_STALLED_MINUTES: i64 = 360;
+/// Largest stall limit whose seconds fit in an `i64`.
+pub(crate) const MAX_STALLED_MINUTES: i64 = i64::MAX / 60;
 /// Setting for the compat refresh floor and live queue cache TTL, in seconds.
 pub const COMPAT_REFRESH_INTERVAL_KEY: &str = "compat.refresh_interval_seconds";
 /// Default floor/TTL for compat download client polls, in seconds.
-const DEFAULT_COMPAT_REFRESH_INTERVAL_SECONDS: i64 = 5;
+pub(crate) const DEFAULT_COMPAT_REFRESH_INTERVAL_SECONDS: i64 = 5;
 /// Largest accepted compat refresh interval, in seconds.
-const MAX_COMPAT_REFRESH_INTERVAL_SECONDS: i64 = 86_400;
+pub(crate) const MAX_COMPAT_REFRESH_INTERVAL_SECONDS: i64 = 86_400;
 
 /// The 409 detail for deleting a movie or show with downloads outside the
 /// final states. It names each release and its state.
@@ -386,7 +388,7 @@ impl Poller {
                         // The failed release is blocklisted, so look for another.
                         let automation_paused = crate::automation::paused(state).await;
                         if automation_paused {
-                            tracing::debug!(
+                            tracing::info!(
                                 download_id = row.download.id,
                                 "re-search after failed download skipped because automation is paused"
                             );
@@ -982,7 +984,7 @@ async fn stalled_timeout_seconds(state: &AppState) -> i64 {
             .flatten()
             .unwrap_or(DEFAULT_STALLED_MINUTES)
     };
-    minutes.max(0) * 60
+    minutes.clamp(0, MAX_STALLED_MINUTES).saturating_mul(60)
 }
 
 /// Reconciles active downloads with their clients once, before serving.
@@ -1136,6 +1138,20 @@ mod tests {
         assert_eq!(
             compat_refresh_interval(&overridden).await,
             Duration::from_secs(30)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_oversized_stall_minutes_override_does_not_overflow_seconds() {
+        let (db, _dir) = db::testing::temp_db().await;
+        let mut state = AppState::new(db, "test secret", None).await.unwrap();
+        state.settings_overrides = db::settings::Overrides::from_vars([(
+            db::settings::Overrides::var_name(STALLED_KEY),
+            i64::MAX.to_string(),
+        )]);
+        assert_eq!(
+            stalled_timeout_seconds(&state).await,
+            MAX_STALLED_MINUTES * 60
         );
     }
 }

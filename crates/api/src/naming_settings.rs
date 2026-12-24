@@ -36,15 +36,6 @@ fn failed(error: impl std::fmt::Display) -> Problem {
     Problem::internal()
 }
 
-fn overridden(key: &str) -> Problem {
-    let mut problem = Problem::conflict("setting_overridden", "The environment sets this setting");
-    problem.detail = Some(format!(
-        "{key} is set by {} and cannot be changed here. Remove the variable to edit it.",
-        db::settings::Overrides::var_name(key)
-    ));
-    problem
-}
-
 async fn text(state: &AppState, key: &str) -> Result<Option<String>, Problem> {
     if let Some(value) = state.settings_overrides.get(key) {
         return Ok(Some(value.expose().to_owned()));
@@ -391,7 +382,7 @@ pub async fn update_naming(
     ];
     for ((_, key), sent) in FIELDS.iter().zip(sent) {
         if sent && state.settings_overrides.contains(key) {
-            return Err(overridden(key));
+            return Err(Problem::setting_overridden(key));
         }
     }
 

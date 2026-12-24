@@ -57,49 +57,39 @@ const RANGES: [(i64, i64); 3] = [
     (0, MAX_DELAY_MS),
 ];
 
-fn overridden(key: &str) -> Problem {
-    let mut problem = Problem::conflict("setting_overridden", "The environment sets this setting");
-    problem.detail = Some(format!(
-        "Change {} in the environment instead.",
-        db::settings::Overrides::var_name(key)
-    ));
-    problem
-}
-
-async fn setting(state: &AppState, key: &str, default: i64) -> i64 {
+async fn setting(state: &AppState, key: &str, default: i64) -> Result<i64, Problem> {
     if let Some(raw) = state.settings_overrides.get(key)
         && let Ok(value) = raw.expose().trim().parse::<i64>()
     {
-        return value;
+        return Ok(value);
     }
     db::settings::get_i64(&state.db, key)
         .await
-        .ok()
-        .flatten()
-        .unwrap_or(default)
+        .map_err(internal)
+        .map(|stored| stored.unwrap_or(default))
 }
 
-async fn current(state: &AppState) -> SearchSettings {
-    SearchSettings {
+async fn current(state: &AppState) -> Result<SearchSettings, Problem> {
+    Ok(SearchSettings {
         minimum_seeders: setting(state, MINIMUM_SEEDERS_KEY, DEFAULT_MINIMUM_SEEDERS)
-            .await
-            .max(0),
+            .await?
+            .clamp(0, i64::from(u32::MAX)),
         missing_run_limit: setting(
             state,
             MISSING_SEARCH_LIMIT_KEY,
             DEFAULT_MISSING_SEARCH_LIMIT,
         )
-        .await
+        .await?
         .max(0),
         missing_search_delay_ms: setting(state, INDEXER_DELAY_KEY, DEFAULT_INDEXER_DELAY_MS)
-            .await
+            .await?
             .max(0),
         overridden: FIELDS
             .iter()
             .filter(|(_, key)| state.settings_overrides.contains(key))
             .map(|(field, _)| *field)
             .collect(),
-    }
+    })
 }
 
 /// The search settings.
@@ -116,8 +106,8 @@ async fn current(state: &AppState) -> SearchSettings {
 pub async fn get_settings(
     _: Require<SettingsRead>,
     State(state): State<AppState>,
-) -> Json<SearchSettings> {
-    Json(current(&state).await)
+) -> Result<Json<SearchSettings>, Problem> {
+    current(&state).await.map(Json)
 }
 
 /// Changes the search settings.
@@ -148,7 +138,7 @@ pub async fn update_settings(
     for (((field, key), value), (low, high)) in FIELDS.iter().zip(sent).zip(RANGES) {
         let Some(value) = value else { continue };
         if state.settings_overrides.contains(key) {
-            return Err(overridden(key));
+            return Err(Problem::setting_overridden(key));
         }
         if !(low..=high).contains(&value) {
             return Err(Problem::validation(
@@ -158,7 +148,7 @@ pub async fn update_settings(
         }
     }
 
-    let before = current(&state).await;
+    let before = current(&state).await?;
     if let Some(value) = body.minimum_seeders {
         set_i64(&state.db, MINIMUM_SEEDERS_KEY, value)
             .await
@@ -174,7 +164,7 @@ pub async fn update_settings(
             .await
             .map_err(internal)?;
     }
-    let after = current(&state).await;
+    let after = current(&state).await?;
 
     let changes = Changes::new()
         .field(

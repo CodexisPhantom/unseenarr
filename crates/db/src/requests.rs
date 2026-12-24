@@ -24,6 +24,8 @@ pub const DEFAULT_MAX_OPEN_PER_USER: i64 = 20;
 pub const EXPIRY_DAYS_KEY: &str = "requests.expiry_days";
 /// Default for [`EXPIRY_DAYS_KEY`].
 pub const DEFAULT_EXPIRY_DAYS: i64 = 7;
+/// Largest effective expiry window whose seconds fit in a `u64`.
+pub const MAX_EXPIRY_DAYS_FOR_SECONDS: i64 = (u64::MAX / 86_400) as i64;
 
 /// The per-library override row for `library_id`, if one exists. A `None`
 /// column in the row means the global setting applies.
@@ -114,9 +116,11 @@ pub async fn effective_expiry_days(
     if let Some(row) = limit_for_library(db, library_id).await?
         && let Some(value) = row.expiry_days
     {
-        return Ok(i64::from(value).max(0));
+        return Ok(i64::from(value).clamp(0, MAX_EXPIRY_DAYS_FOR_SECONDS));
     }
-    global_number(db, overrides, EXPIRY_DAYS_KEY, DEFAULT_EXPIRY_DAYS).await
+    global_number(db, overrides, EXPIRY_DAYS_KEY, DEFAULT_EXPIRY_DAYS)
+        .await
+        .map(|days| days.min(MAX_EXPIRY_DAYS_FOR_SECONDS))
 }
 
 /// How many open (`pending`, `approved`, `failed`) requests `user_id`
@@ -847,6 +851,15 @@ mod tests {
             set_limit(&db, kids.library.id, Some(-1), None)
                 .await
                 .is_err()
+        );
+
+        let huge = Overrides::from_vars([(
+            "UNSEENARR_SETTING_REQUESTS_EXPIRY_DAYS".to_owned(),
+            i64::MAX.to_string(),
+        )]);
+        assert_eq!(
+            effective_expiry_days(&db, &huge, library_id).await.unwrap(),
+            MAX_EXPIRY_DAYS_FOR_SECONDS
         );
     }
 
