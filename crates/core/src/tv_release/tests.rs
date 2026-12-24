@@ -623,6 +623,16 @@ fn a_leading_episode_file_uses_the_folder_season_without_title_metadata() {
 }
 
 #[test]
+fn leading_the_matches_an_episode_file_name_both_ways() {
+    let monkeys = parse_episode_file("12 - Monkeys 1080p.mkv", Some(1), Some("The Monkeys"));
+    assert!(monkeys.episodes.is_empty(), "{monkeys:?}");
+    let the_monkeys = parse_episode_file("12 - The Monkeys 1080p.mkv", Some(1), Some("Monkeys"));
+    assert!(the_monkeys.episodes.is_empty(), "{the_monkeys:?}");
+    let theodosia = parse_episode_file("12 - Theodosia 1080p.mkv", Some(1), Some("Odosia"));
+    assert_eq!(theodosia.episodes, [12], "{theodosia:?}");
+}
+
+#[test]
 fn odd_and_adversarial_inputs_never_panic() {
     let long = "Show.".repeat(10_000) + "S01E01.1080p.WEB-DL.x264-GROUP";
     let odd = [

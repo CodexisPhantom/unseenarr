@@ -11,6 +11,7 @@ use chrono::{DateTime, Utc};
 use db::entities::movies;
 use db::secret::decrypt;
 use unseenarr_core::availability::is_available;
+use unseenarr_core::naming::normalize_title;
 use unseenarr_core::newznab::{NewznabClient, NzbRelease};
 use unseenarr_core::release;
 use unseenarr_core::scoring::{
@@ -199,17 +200,11 @@ fn parse_timestamp(value: &str) -> Option<DateTime<Utc>> {
         .map(|value| value.with_timezone(&Utc))
 }
 
-fn normalize(title: &str) -> String {
-    unseenarr_core::naming::remove_diacritics(title)
-        .chars()
-        .filter(|character| character.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
 /// The title and year a parsed release name says, against the movie.
 fn matches_movie(movie: &movies::Model, parsed: &release::ParsedRelease) -> bool {
-    normalize(&parsed.title) == normalize(&movie.title)
+    let parsed_title = normalize_title(&parsed.title);
+    !parsed_title.is_empty()
+        && parsed_title == normalize_title(&movie.title)
         && parsed.year.is_none_or(|year| i32::from(year) == movie.year)
 }
 
@@ -563,14 +558,16 @@ fn matches_show(
     aliases: &[String],
     parsed: &unseenarr_core::tv_release::ParsedTvRelease,
 ) -> bool {
-    (normalize(&parsed.title) == normalize(&show.title)
-        || show
-            .original_title
-            .as_deref()
-            .is_some_and(|title| normalize(&parsed.title) == normalize(title))
-        || aliases
-            .iter()
-            .any(|title| normalize(&parsed.title) == normalize(title)))
+    let parsed_title = normalize_title(&parsed.title);
+    !parsed_title.is_empty()
+        && (parsed_title == normalize_title(&show.title)
+            || show
+                .original_title
+                .as_deref()
+                .is_some_and(|title| parsed_title == normalize_title(title))
+            || aliases
+                .iter()
+                .any(|title| parsed_title == normalize_title(title)))
         && parsed.year.is_none_or(|year| i32::from(year) == show.year)
 }
 
@@ -1004,6 +1001,35 @@ mod tests {
         }
     }
 
+    fn show_model(title: &str, year: i32) -> db::entities::shows::Model {
+        db::entities::shows::Model {
+            id: 1,
+            tvdb_id: Some(1),
+            tmdb_id: Some(1),
+            imdb_id: None,
+            metadata_provider: "tmdb".into(),
+            title: title.into(),
+            original_title: None,
+            sort_title: title.to_lowercase(),
+            year,
+            overview: None,
+            runtime: Some(30),
+            status: "continuing".into(),
+            series_type: "standard".into(),
+            network: None,
+            poster_path: None,
+            season_folder: true,
+            root_folder_id: 1,
+            folder_name: format!("{title} ({year})"),
+            monitored: true,
+            monitor_new_items: "all".into(),
+            refreshed_at: None,
+            language_profile_id: None,
+            added_at: "2020-01-01T00:00:00.000Z".into(),
+            updated_at: "2020-01-01T00:00:00.000Z".into(),
+        }
+    }
+
     fn payload(guid: &str, title: &str, pub_date: Option<&str>) -> Payload {
         let date = pub_date
             .map(|date| format!("<pubDate>{date}</pubDate>"))
@@ -1047,6 +1073,62 @@ mod tests {
             &movie,
             &release::parse("Amelie.Poulain.2001.1080p.BluRay.x264-GROUP")
         ));
+    }
+
+    #[test]
+    fn matches_movie_ignores_a_leading_the_in_both_directions() {
+        let mut movie = movie_model("released", Some("2020-01-01"), None, None);
+        movie.title = "The Example".into();
+        movie.year = 2020;
+        assert!(matches_movie(
+            &movie,
+            &release::parse("Example.2020.1080p.BluRay.x264-GROUP")
+        ));
+        movie.title = "Example".into();
+        assert!(matches_movie(
+            &movie,
+            &release::parse("The.Example.2020.1080p.BluRay.x264-GROUP")
+        ));
+    }
+
+    #[test]
+    fn matches_show_ignores_a_leading_the_in_both_directions() {
+        let mut show = show_model("The Example", 2020);
+        let parsed = unseenarr_core::tv_release::parse("Example.S01E01.1080p.WEBDL.x264-GRP");
+        assert!(matches_show(&show, &[], &parsed));
+        show.title = "Example".into();
+        let parsed = unseenarr_core::tv_release::parse("The.Example.S01E01.1080p.WEBDL.x264-GRP");
+        assert!(matches_show(&show, &[], &parsed));
+    }
+
+    #[test]
+    fn matches_show_checks_the_original_title() {
+        let mut show = show_model("Other Title", 2020);
+        show.original_title = Some("The Example".into());
+        let parsed = unseenarr_core::tv_release::parse("Example.S01E01.1080p.WEBDL.x264-GRP");
+        assert!(matches_show(&show, &[], &parsed));
+    }
+
+    #[test]
+    fn matches_show_checks_an_alias() {
+        let show = show_model("Other Title", 2020);
+        let aliases = vec!["The Example".to_owned()];
+        let parsed = unseenarr_core::tv_release::parse("Example.S01E01.1080p.WEBDL.x264-GRP");
+        assert!(matches_show(&show, &aliases, &parsed));
+    }
+
+    #[test]
+    fn matches_movie_rejects_punctuation_only_titles() {
+        let mut movie = movie_model("released", Some("2020-01-01"), None, None);
+        movie.title = "...".into();
+        assert!(!matches_movie(&movie, &release::parse("...")));
+    }
+
+    #[test]
+    fn matches_show_rejects_punctuation_only_titles() {
+        let show = show_model("...", 2020);
+        let parsed = unseenarr_core::tv_release::parse("...");
+        assert!(!matches_show(&show, &[], &parsed));
     }
 
     #[test]

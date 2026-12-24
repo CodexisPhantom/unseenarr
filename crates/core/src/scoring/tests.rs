@@ -217,12 +217,18 @@ fn normalize_release_title_unifies_case_and_separators_only() {
 
 #[test]
 fn title_matching_folds_diacritics() {
-    use super::normalize;
+    use crate::naming::normalize_title;
     // Scene names strip accents; the TMDB title keeps them.
-    assert_eq!(normalize("Amélie Poulain"), normalize("Amelie Poulain"));
-    assert_eq!(normalize("Beyoncé Movie"), normalize("Beyonce Movie"));
-    assert_eq!(normalize("Æsop Weiß"), normalize("Aesop Weiss"));
-    assert_ne!(normalize("Amélie"), normalize("Amelia"));
+    assert_eq!(
+        normalize_title("Amélie Poulain"),
+        normalize_title("Amelie Poulain")
+    );
+    assert_eq!(
+        normalize_title("Beyoncé Movie"),
+        normalize_title("Beyonce Movie")
+    );
+    assert_eq!(normalize_title("Æsop Weiß"), normalize_title("Aesop Weiss"));
+    assert_ne!(normalize_title("Amélie"), normalize_title("Amelia"));
 
     let fixture = Fixture::new();
     let mut ctx = fixture.ctx();
@@ -239,6 +245,34 @@ fn title_matching_folds_diacritics() {
 }
 
 #[test]
+fn movie_title_matching_ignores_a_leading_the_in_both_directions() {
+    let fixture = Fixture::new();
+    let example = release("Example.2020.1080p.BluRay.x264-GROUP", 5000, None);
+    let candidate = Candidate {
+        release: (&example).into(),
+        indexer_priority: 25,
+        indexer_tags: &[],
+        indexer_retention_days: None,
+    };
+    let mut ctx = fixture.ctx();
+    ctx.movie.title = "The Example";
+    ctx.movie.year = Some(2020);
+    assert_eq!(evaluate(&ctx, candidate).rejections, vec![]);
+
+    let the_example = release("The.Example.2020.1080p.BluRay.x264-GROUP", 5000, None);
+    let candidate = Candidate {
+        release: (&the_example).into(),
+        indexer_priority: 25,
+        indexer_tags: &[],
+        indexer_retention_days: None,
+    };
+    let mut ctx = fixture.ctx();
+    ctx.movie.title = "Example";
+    ctx.movie.year = Some(2020);
+    assert_eq!(evaluate(&ctx, candidate).rejections, vec![]);
+}
+
+#[test]
 fn tv_title_matching_folds_diacritics_too() {
     let show = TvShow {
         title: "Amélie Show",
@@ -250,6 +284,58 @@ fn tv_title_matching_folds_diacritics_too() {
     };
     let parsed = crate::tv_release::parse("Amelie.Show.S01E01.1080p.WEBDL.x264-GRP");
     assert!(super::same_show(&show, &parsed));
+}
+
+#[test]
+fn tv_title_matching_ignores_a_leading_the_in_both_directions() {
+    let show = TvShow {
+        title: "The Example",
+        original_title: None,
+        aliases: &[],
+        year: Some(2020),
+        runtime_minutes: None,
+    };
+    let parsed = crate::tv_release::parse("Example.S01E01.1080p.WEBDL.x264-GRP");
+    assert!(super::same_show(&show, &parsed));
+
+    let show = TvShow {
+        title: "Example",
+        ..show
+    };
+    let parsed = crate::tv_release::parse("The.Example.S01E01.1080p.WEBDL.x264-GRP");
+    assert!(super::same_show(&show, &parsed));
+}
+
+#[test]
+fn tv_title_matching_does_not_drop_the_inside_theodosia() {
+    let show = TvShow {
+        title: "Theodosia",
+        original_title: None,
+        aliases: &[],
+        year: Some(2020),
+        runtime_minutes: None,
+    };
+    let parsed = crate::tv_release::parse("Odosia.S01E01.1080p.WEBDL.x264-GRP");
+    assert!(!super::same_show(&show, &parsed));
+}
+
+#[test]
+fn punctuation_only_titles_do_not_match() {
+    let fixture = Fixture::new();
+    let mut ctx = fixture.ctx();
+    ctx.movie.title = "...";
+    assert!(!super::same_movie(
+        &ctx.movie,
+        &crate::release::parse("...")
+    ));
+    let show = TvShow {
+        title: "...",
+        original_title: None,
+        aliases: &[],
+        year: None,
+        runtime_minutes: None,
+    };
+    assert!(!super::same_show(&show, &crate::tv_release::parse("...")));
 }
 
 #[test]
