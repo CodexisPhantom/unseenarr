@@ -852,12 +852,9 @@ pub async fn delete_movie(
     let delete_files = params.delete_files.unwrap_or(false);
     if delete_files {
         let root = root_path(&state, &movie).await?;
-        crate::recycle_bin::ensure_root(&root).await?;
         let dir = movie_dir(&root, &movie.folder_name)
             .ok_or_else(|| failed(format!("unsafe folder name {:?}", movie.folder_name)))?;
-        crate::recycle_bin::discard(&state, dir, &movie.folder_name)
-            .await
-            .map_err(crate::recycle_bin::discard_failed)?;
+        crate::recycle_bin::discard_in_root(&state, &root, dir, &movie.folder_name).await?;
     }
     let txn = db::begin_immediate(&state.db).await.map_err(failed)?;
     let deleted: Result<(), Problem> = async {
@@ -1087,11 +1084,11 @@ pub async fn delete_file(
         .map_err(failed)?
         .ok_or_else(Problem::not_found)?;
     let root = root_path(&state, &movie).await?;
-    crate::recycle_bin::ensure_root(&root).await?;
     let dir = movie_dir(&root, &movie.folder_name)
         .ok_or_else(|| failed(format!("unsafe folder name {:?}", movie.folder_name)))?;
     let path = movie_file_path(&dir, &file.relative_path)
         .ok_or_else(|| failed(format!("unsafe file path {:?}", file.relative_path)))?;
+    crate::recycle_bin::ensure_root_for_source(&root, &path).await?;
     let subtitles = crate::subtitles::SubtitleDiscard::prepare(
         &state.db,
         &dir,
@@ -1112,9 +1109,7 @@ pub async fn delete_file(
         error => failed(error),
     })?;
     let prune_path = path.clone();
-    crate::recycle_bin::discard(&state, path, &file.relative_path)
-        .await
-        .map_err(crate::recycle_bin::discard_failed)?;
+    crate::recycle_bin::discard_in_root(&state, &root, path, &file.relative_path).await?;
     if let Err(error) = subtitles.execute().await {
         tracing::warn!(
             file = fid,

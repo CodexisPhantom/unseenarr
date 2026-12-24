@@ -1241,7 +1241,7 @@ pub async fn delete_movie(
     let add_import_exclusion = params.add_import_exclusion.unwrap_or(false);
     let delete_files = params.delete_files.unwrap_or(false);
     // Resolve the folder before any change, so a bad path changes nothing.
-    let dir = if delete_files {
+    let target = if delete_files {
         let root = db::root_folders::find(&state.db, movie.root_folder_id)
             .await
             .map_err(db_failed)?
@@ -1250,7 +1250,11 @@ pub async fn delete_movie(
                 CompatError::internal()
             })?
             .path;
-        crate::recycle_bin::check_root(&root)
+        let dir = crate::movies::movie_dir(&root, &movie.folder_name).ok_or_else(|| {
+            tracing::error!("radarr compat movie delete: unsafe folder name");
+            CompatError::internal()
+        })?;
+        crate::recycle_bin::check_root_for_source(&root, &dir)
             .await
             .map_err(|error| {
                 tracing::error!(
@@ -1258,14 +1262,9 @@ pub async fn delete_movie(
                     %error,
                     "radarr compat movie delete: root folder is not available"
                 );
-                CompatError::internal()
+                CompatError::internal_message(crate::recycle_bin::root_unavailable_detail(error))
             })?;
-        Some(
-            crate::movies::movie_dir(&root, &movie.folder_name).ok_or_else(|| {
-                tracing::error!("radarr compat movie delete: unsafe folder name");
-                CompatError::internal()
-            })?,
-        )
+        Some((root, dir))
     } else {
         None
     };
@@ -1310,13 +1309,16 @@ pub async fn delete_movie(
             .map_err(db_failed)?;
     }
     let mut discard_failed = false;
-    if let Some(dir) = dir {
+    if let Some((root, dir)) = target {
         let path = dir.display().to_string();
-        if let Err(error) = crate::recycle_bin::discard(&state, dir, &movie.folder_name).await {
+        if let Err(problem) =
+            crate::recycle_bin::discard_in_root(&state, &root, dir, &movie.folder_name).await
+        {
             tracing::error!(
                 movie_id = id,
                 path,
-                %error,
+                code = %problem.code,
+                detail = ?problem.detail,
                 "radarr compat movie delete: movie deleted, folder left behind"
             );
             discard_failed = true;
