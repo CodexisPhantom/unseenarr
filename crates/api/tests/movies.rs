@@ -845,6 +845,7 @@ async fn with_symlinked_file(
     movie: &Value,
     name: &str,
     target: &std::path::Path,
+    managed: bool,
 ) -> (i64, PathBuf) {
     use std::os::unix::fs::symlink;
 
@@ -853,13 +854,13 @@ async fn with_symlinked_file(
     std::fs::create_dir_all(link.parent().unwrap()).unwrap();
     symlink(target, &link).unwrap();
     let size = i64::try_from(std::fs::metadata(target).unwrap().len()).unwrap();
-    let profile = movie["profiles"][0]["id"].as_i64().unwrap() as i32;
+    let profile = managed.then(|| movie["profiles"][0]["id"].as_i64().unwrap() as i32);
     let file = movie_files::ActiveModel {
         movie_id: Set(movie["id"].as_i64().unwrap() as i32),
         relative_path: Set(name.into()),
         size: Set(size),
         quality_id: Set(7),
-        movie_profile_id: Set(Some(profile)),
+        movie_profile_id: Set(profile),
         added_at: Set(db::now()),
         ..Default::default()
     }
@@ -1276,7 +1277,7 @@ async fn a_symlinked_movie_file_is_deleted_without_touching_its_target() {
     let outside = tempfile::tempdir().unwrap();
     let target = outside.path().join("target.mkv");
     std::fs::write(&target, b"original movie").unwrap();
-    let (file_id, folder) = with_symlinked_file(&lib, &movie, "Matrix.mkv", &target).await;
+    let (file_id, folder) = with_symlinked_file(&lib, &movie, "Matrix.mkv", &target, true).await;
     let link = folder.join("Matrix.mkv");
     assert!(
         std::fs::symlink_metadata(&link)
@@ -1326,7 +1327,7 @@ async fn a_symlinked_movie_file_is_upgraded_without_touching_its_target() {
     let target = outside.path().join("target.mkv");
     std::fs::write(&target, b"old movie").unwrap();
     let relative = "The.Matrix.1999.1080p.BluRay.mkv";
-    let (_, folder) = with_symlinked_file(&lib, &movie, relative, &target).await;
+    let (_, folder) = with_symlinked_file(&lib, &movie, relative, &target, true).await;
     let link = folder.join(relative);
     let downloads = tempfile::tempdir().unwrap();
     let source = downloads.path().join(relative);
@@ -1374,8 +1375,8 @@ async fn a_symlinked_movie_file_survives_a_rescan() {
     let outside = tempfile::tempdir().unwrap();
     let target = outside.path().join("target.mkv");
     std::fs::write(&target, b"movie").unwrap();
-    let (_, folder) = with_symlinked_file(&lib, &movie, "Matrix.mkv", &target).await;
-    with_symlinked_file(&lib, &movie, "Extras/Extra.mkv", &target).await;
+    let (_, folder) = with_symlinked_file(&lib, &movie, "Matrix.mkv", &target, true).await;
+    with_symlinked_file(&lib, &movie, "Extras/Extra.mkv", &target, false).await;
 
     let (status, reply) = lib
         .app
