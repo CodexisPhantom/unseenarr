@@ -684,7 +684,10 @@ fn discord_content(event: &str, payload: &Value) -> String {
         .unwrap_or("a movie");
     match event {
         "grabbed" => format!("Grabbed {title}"),
-        "imported" => format!("Imported {title}"),
+        "imported" => match payload.get("message").and_then(Value::as_str) {
+            Some(message) if !message.is_empty() => format!("Imported {title}: {message}"),
+            _ => format!("Imported {title}"),
+        },
         "request_created" => format!("Requested {title}"),
         "request_approved" => format!("Approved request for {title}"),
         "request_denied" => format!("Denied request for {title}"),
@@ -1464,7 +1467,14 @@ mod tests {
         let payload =
             json!({ "movieTitle": "Heat", "releaseTitle": "Heat.1995", "message": "disk full" });
         assert_eq!(discord_content("grabbed", &payload), "Grabbed Heat");
-        assert_eq!(discord_content("imported", &payload), "Imported Heat");
+        assert_eq!(
+            discord_content("imported", &payload),
+            "Imported Heat: disk full"
+        );
+        assert_eq!(
+            discord_content("imported", &json!({ "movieTitle": "Heat" })),
+            "Imported Heat"
+        );
         assert_eq!(
             discord_content("failed", &payload),
             "Failed Heat: disk full"

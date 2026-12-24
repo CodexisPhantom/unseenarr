@@ -5255,6 +5255,126 @@ async fn an_episode_upgrade_discards_old_subtitles_and_leaves_other_episodes() {
     paths.sort();
     assert_eq!(paths, [new_sub, other_sub]);
 }
+
+#[tokio::test]
+async fn a_failed_episode_discard_keeps_the_old_file_and_reports_it_without_failing_the_import() {
+    let (state, _dir) = direct_state().await;
+    enable_episode_renaming(&state).await;
+    let library = tempfile::tempdir().unwrap();
+    let downloads_dir = tempfile::tempdir().unwrap();
+    let (show_id, episode_ids) = seed_show(&state, &library.path().to_string_lossy()).await;
+    let profile_id = attach_import_show_profile(&state, show_id).await;
+    let show_dir = library.path().join("Example Show");
+    let season_dir = show_dir.join("Season 1");
+    std::fs::create_dir_all(&season_dir).unwrap();
+    let old_relative = "Season 1/Example Show - S01E01 - Episode 1 WEBDL-720p.mkv";
+    std::fs::write(show_dir.join(old_relative), b"old episode").unwrap();
+    let old = db::shows::create_episode_file(
+        &state.db,
+        &db::shows::NewEpisodeFile {
+            show_id,
+            show_profile_id: Some(profile_id),
+            relative_path: old_relative.into(),
+            size: 11,
+            quality_id: 3,
+            release_group: None,
+            scene_name: None,
+            episode_ids: vec![episode_ids[0]],
+        },
+    )
+    .await
+    .unwrap();
+    let title = "Example.Show.S01E01.1080p.WEBDL.x264-GRP";
+    let source = downloads_dir.path().join(format!("{title}.mkv"));
+    std::fs::write(&source, b"new episode").unwrap();
+    let download = episode_download(
+        &state,
+        show_id,
+        profile_id,
+        vec![episode_ids[0]],
+        title,
+        "hash-failed-discard",
+    )
+    .await;
+    db::downloads::set_content_path(&state.db, download, &source.to_string_lossy())
+        .await
+        .unwrap();
+    db::settings::set_string(
+        &state.db,
+        "recycle_bin.path",
+        &library.path().to_string_lossy(),
+    )
+    .await
+    .unwrap();
+
+    let summary = api::importer::run_pending(&state).await;
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 1,
+            failed: 0
+        }
+    );
+    let new_relative = "Season 1/Example Show - S01E01 - Episode 1 WEBDL-1080p.mkv";
+    assert!(show_dir.join(old_relative).exists());
+    assert!(show_dir.join(new_relative).exists());
+    let files = db::shows::files_of(&state.db, show_id).await.unwrap();
+    assert_eq!(files.len(), 2);
+    let kept = files.iter().find(|file| file.id == old.id).unwrap();
+    assert_eq!(kept.show_profile_id, None);
+    let links = db::shows::episodes_of_file(&state.db, old.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        links.iter().map(|episode| episode.id).collect::<Vec<_>>(),
+        [episode_ids[0]]
+    );
+    let new = files
+        .iter()
+        .find(|file| file.relative_path == new_relative)
+        .expect("the new managed file");
+    assert_eq!(new.show_profile_id, Some(profile_id));
+    let stored = db::downloads::find(&state.db, download)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, "imported");
+
+    let rows = history::Entity::find().all(&state.db).await.unwrap();
+    let carrying: Vec<Value> = rows
+        .iter()
+        .filter(|row| row.event == "imported")
+        .filter(|row| row.data.contains("WEBDL-720p.mkv"))
+        .filter_map(|row| serde_json::from_str(&row.data).ok())
+        .collect();
+    assert_eq!(
+        carrying.len(),
+        1,
+        "the kept file warning must appear in one history row, got {carrying:?}"
+    );
+    let events = db::events::list(&state.db).await.unwrap();
+    let completed = events
+        .iter()
+        .find(|event| event.kind == "import.completed")
+        .expect("an import.completed event");
+    assert!(
+        completed.payload["deletedFiles"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    );
+    assert_eq!(completed.payload["isUpgrade"], true);
+    let skipped = completed.payload["skipped"]
+        .as_array()
+        .expect("the warning list");
+    assert!(
+        skipped.iter().any(|entry| entry
+            .as_str()
+            .unwrap_or_default()
+            .contains("WEBDL-720p.mkv")),
+        "{skipped:?}"
+    );
+}
+
 #[tokio::test]
 async fn an_episode_upgrade_with_the_same_stem_keeps_the_placed_sidecars() {
     let (state, _dir) = direct_state().await;
