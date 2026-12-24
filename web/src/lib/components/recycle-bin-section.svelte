@@ -7,6 +7,7 @@
 	import { Input } from '#lib/components/ui/input/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
 	import { applyError, problemError } from '#lib/problem-errors.js';
+	import { changedNumber } from '#lib/settings-forms.js';
 	import { session } from '#lib/session.svelte.js';
 
 	const manage = $derived(session.can('settings:manage'));
@@ -34,13 +35,45 @@
 		}
 	});
 
-	const dirty = $derived(
-		settings.data
-			? draft.path !== settings.data.path ||
-					draft.retentionDays !== settings.data.retentionDays ||
-					draft.cleanupIntervalHours !== settings.data.cleanupIntervalHours
-			: false
-	);
+	type RecycleBinPatch = {
+		path?: string;
+		retentionDays?: number;
+		cleanupIntervalHours?: number;
+	};
+
+	/** Only changed fields, never one an environment variable sets. */
+	function changes(
+		draft: { path: string; retentionDays: number; cleanupIntervalHours: number },
+		current: {
+			path: string;
+			retentionDays: number;
+			cleanupIntervalHours: number;
+			overridden: string[];
+		}
+	): RecycleBinPatch {
+		const body: RecycleBinPatch = {};
+		if (draft.path !== current.path && !current.overridden.includes('path')) {
+			body.path = draft.path;
+		}
+		const retentionDays = draft.retentionDays;
+		if (
+			changedNumber(retentionDays, current.retentionDays) &&
+			!current.overridden.includes('retentionDays')
+		) {
+			body.retentionDays = retentionDays;
+		}
+		const cleanupIntervalHours = draft.cleanupIntervalHours;
+		if (
+			changedNumber(cleanupIntervalHours, current.cleanupIntervalHours) &&
+			!current.overridden.includes('cleanupIntervalHours')
+		) {
+			body.cleanupIntervalHours = cleanupIntervalHours;
+		}
+		return body;
+	}
+
+	const body = $derived(settings.data ? changes(draft, settings.data) : {});
+	const dirty = $derived(Object.keys(body).length > 0);
 
 	const queryClient = useQueryClient();
 	const save = createMutation(() => ({
@@ -84,7 +117,7 @@
 			class="mt-4 grid max-w-xl gap-4"
 			onsubmit={(event) => {
 				event.preventDefault();
-				save.mutate(draft);
+				if (dirty) save.mutate(body);
 			}}
 		>
 			<div class="grid gap-2">

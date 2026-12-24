@@ -306,10 +306,45 @@ pub(crate) fn movie_dir(root: &str, folder_name: &str) -> Option<PathBuf> {
     path_inside(FsPath::new(root), folder_name)
 }
 
-/// A file below the movie's folder, or `None` for a path that is absolute or
-/// climbs out.
+/// A file below the movie's folder, or `None` for a path that is absolute,
+/// climbs out, or passes through a symlinked folder below `dir`. A symlink
+/// as the final file is allowed, because writes and deletes replace or
+/// remove the link itself.
 pub(crate) fn movie_file_path(dir: &FsPath, relative: &str) -> Option<PathBuf> {
-    path_inside(dir, relative)
+    let path = path_inside(dir, relative)?;
+    (!has_symlink_dir_below(dir, relative)).then_some(path)
+}
+
+/// Whether `relative` is a path of normal components only, without
+/// joining it to a folder on disk.
+pub(crate) fn relative_path_is_safe(relative: &str) -> bool {
+    path_inside(FsPath::new(""), relative).is_some()
+}
+
+/// True when an existing folder component of `relative` below `dir` is a
+/// symlink, or when the final symlink points at a folder. `dir` itself and
+/// its parents may be symlinks; only components below it are checked.
+fn has_symlink_dir_below(dir: &FsPath, relative: &str) -> bool {
+    let mut components = FsPath::new(relative).components();
+    let Some(Component::Normal(last)) = components.next_back() else {
+        return true;
+    };
+    let mut current = dir.to_path_buf();
+    for component in components {
+        let Component::Normal(part) = component else {
+            return true;
+        };
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => return true,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(_) => return true,
+        }
+    }
+    current.push(last);
+    std::fs::symlink_metadata(&current).is_ok_and(|metadata| metadata.file_type().is_symlink())
+        && std::fs::metadata(&current).is_ok_and(|metadata| metadata.is_dir())
 }
 
 /// `base` joined with `relative` when `relative` is a non-empty path of
@@ -323,6 +358,22 @@ fn path_inside(base: &FsPath, relative: &str) -> Option<PathBuf> {
             .into_iter()
             .all(|part| matches!(part, Component::Normal(_)));
     inside.then(|| base.join(relative))
+}
+
+/// Removes empty parent folders of `path` up to, never including, `movie_dir`.
+pub(crate) fn prune_empty_parents(path: &FsPath, movie_dir: &FsPath) {
+    let mut current = path.parent();
+    while let Some(dir) = current {
+        if dir == movie_dir || !dir.starts_with(movie_dir) {
+            break;
+        }
+        match std::fs::remove_dir(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => break,
+        }
+        current = dir.parent();
+    }
 }
 
 /// Every movie, by sort title.
@@ -1058,6 +1109,7 @@ pub async fn delete_file(
         }
         error => failed(error),
     })?;
+    let prune_path = path.clone();
     crate::recycle_bin::discard(&state, path, &file.relative_path)
         .await
         .map_err(crate::recycle_bin::discard_failed)?;
@@ -1069,6 +1121,7 @@ pub async fn delete_file(
             "could not discard the deleted file's subtitles"
         );
     }
+    prune_empty_parents(&prune_path, &dir);
     db::movies::delete_file(&state.db, fid)
         .await
         .map_err(failed)?;
@@ -1104,5 +1157,30 @@ mod tests {
         for bad in ["", "./x.mkv", "../x.mkv", "/etc/passwd", "a/../../b", ".."] {
             assert!(movie_file_path(dir, bad).is_none(), "{bad}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_below_the_movie_folder_is_refused() {
+        use std::os::unix::fs::symlink;
+
+        let base = tempfile::tempdir().unwrap();
+        let movie = base.path().join("movie");
+        let outside = base.path().join("outside");
+        std::fs::create_dir_all(&movie).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, movie.join("escape")).unwrap();
+        symlink(outside.join("video.mkv"), movie.join("linked.mkv")).unwrap();
+        // The movie folder itself may be a symlink.
+        symlink(&movie, base.path().join("movie-link")).unwrap();
+
+        assert!(movie_file_path(&movie, "sub/video.mkv").is_some());
+        assert!(movie_file_path(&movie, "escape/video.mkv").is_none());
+        assert!(movie_file_path(&movie, "escape").is_none());
+        assert!(movie_file_path(&movie, "linked.mkv").is_some());
+        let linked_movie = base.path().join("movie-link");
+        assert!(movie_file_path(&linked_movie, "sub/video.mkv").is_some());
+        assert!(movie_file_path(&linked_movie, "escape/video.mkv").is_none());
+        assert!(movie_file_path(&linked_movie, "linked.mkv").is_some());
     }
 }

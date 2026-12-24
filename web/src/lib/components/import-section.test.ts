@@ -23,6 +23,12 @@ const settings: ImportSettings = {
 	overridden: []
 };
 
+const overriddenSettings: ImportSettings = {
+	...settings,
+	extraFileExtensions: 'srt',
+	overridden: ['useHardlinks']
+};
+
 afterEach(() => {
 	cleanup();
 	session.me = null;
@@ -101,5 +107,60 @@ describe('ImportSection', () => {
 		await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(2));
 		await new Promise((resolve) => setTimeout(resolve, 50));
 		expect(input.value).toBe('45');
+	});
+
+	it('saves only changed fields when another field is overridden', async () => {
+		await renderWith(overriddenSettings);
+		put.mockResolvedValue({
+			data: { ...overriddenSettings, extraFileExtensions: 'srt,ass' },
+			error: undefined
+		} as never);
+
+		expect(screen.getByText('Set by an environment variable')).toBeTruthy();
+		await fireEvent.input(screen.getByLabelText('Subtitle extensions'), {
+			target: { value: 'srt,ass' }
+		});
+		await fireEvent.submit(formOf());
+
+		await vi.waitFor(() =>
+			expect(put).toHaveBeenCalledWith('/api/v1/settings/import', {
+				body: { extraFileExtensions: 'srt,ass' }
+			})
+		);
+	});
+
+	it('leaves Save disabled and sends no PUT when nothing changed', async () => {
+		await renderWith(overriddenSettings);
+
+		expect(
+			(screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled
+		).toBe(true);
+		await fireEvent.submit(formOf());
+		expect(put).not.toHaveBeenCalled();
+	});
+
+	it('shows the environment variable named by a refused save', async () => {
+		await renderWith({ ...overriddenSettings, overridden: [] });
+		put.mockResolvedValue({
+			data: undefined,
+			error: {
+				type: 'https://unseenarr.invalid/problems/setting_overridden',
+				title: 'Conflict',
+				status: 409,
+				code: 'setting_overridden',
+				detail: 'Change UNSEENARR_SETTING_IMPORT_EXTRA_FILE_EXTENSIONS in the environment instead.'
+			}
+		} as never);
+
+		await fireEvent.input(screen.getByLabelText('Subtitle extensions'), {
+			target: { value: 'srt,ass' }
+		});
+		await fireEvent.submit(formOf());
+
+		expect(
+			await screen.findByText(
+				'Change UNSEENARR_SETTING_IMPORT_EXTRA_FILE_EXTENSIONS in the environment instead.'
+			)
+		).toBeTruthy();
 	});
 });
