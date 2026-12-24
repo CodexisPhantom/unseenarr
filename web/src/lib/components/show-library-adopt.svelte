@@ -7,6 +7,7 @@
 		remainingShowRows,
 		selectedShowItems,
 		showAdoptable,
+		showQualityProfiles,
 		showReviewRows,
 		showStatusNames,
 		summarizeShows,
@@ -36,8 +37,17 @@
 			return data;
 		}
 	}));
+	const profiles = createQuery(() => ({
+		queryKey: ['quality-profiles'],
+		queryFn: async () => {
+			const { data, error } = await api.GET('/api/v1/quality-profiles');
+			if (!data) throw new Error(error?.detail ?? 'The profiles could not be loaded.');
+			return data;
+		}
+	}));
 
 	let rootFolderId = $state<number | null>(null);
+	let profileId = $state<number | null>(null);
 	let monitored = $state(true);
 	let monitorOption = $state('all');
 	let monitorNewItems = $state('all');
@@ -52,6 +62,14 @@
 	// Default to the first root folder once it loads.
 	$effect(() => {
 		if (rootFolderId === null && rootFolders.data?.length) rootFolderId = rootFolders.data[0].id;
+	});
+
+	const showProfiles = $derived(showQualityProfiles(profiles.data ?? []));
+	const profileName = $derived(
+		showProfiles.find((profile) => profile.id === profileId)?.name
+	);
+	$effect(() => {
+		if (profileId === null && showProfiles.length > 0) profileId = showProfiles[0].id;
 	});
 
 	const selected = $derived(selectedShowItems(rows));
@@ -82,9 +100,11 @@
 	const adopt = createMutation(() => ({
 		mutationFn: async () => {
 			if (scannedRoot === null) throw new Error('Choose a root folder.');
+			if (profileId === null) throw new Error('Choose a quality profile.');
 			const { data, error } = await api.POST('/api/v1/library/shows/adopt', {
 				body: {
 					rootFolderId: scannedRoot,
+					qualityProfileIds: [profileId],
 					monitored,
 					monitorOption,
 					monitorNewItems,
@@ -193,6 +213,23 @@
 		</p>
 	{:else}
 		<div class="mt-6 flex flex-wrap items-end gap-4">
+			<div class="grid gap-2">
+				<Label for="adopt-show-profile">Quality profile</Label>
+				<Select.Root
+					type="single"
+					value={profileId === null ? '' : String(profileId)}
+					onValueChange={(value) => (profileId = Number(value))}
+				>
+					<Select.Trigger id="adopt-show-profile" class="w-56">
+						{profileName ?? (profiles.isPending ? 'Loading…' : 'Choose a profile')}
+					</Select.Trigger>
+					<Select.Content>
+						{#each showProfiles as profile (profile.id)}
+							<Select.Item value={String(profile.id)} label={profile.name} />
+						{/each}
+					</Select.Content>
+				</Select.Root>
+			</div>
 			<Label class="gap-2 pb-2 font-normal">
 				<Switch bind:checked={monitored} />
 				Monitored
@@ -228,7 +265,7 @@
 					{selected.length} of {rows.length} selected
 				</span>
 				<Button
-					disabled={selected.length === 0 || adopt.isPending}
+					disabled={selected.length === 0 || profileId === null || adopt.isPending}
 					onclick={() => adopt.mutate()}
 				>
 					{adopt.isPending ? 'Adopting…' : `Adopt ${selected.length}`}

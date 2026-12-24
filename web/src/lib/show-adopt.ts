@@ -9,6 +9,13 @@ export type ShowScanFile = components["schemas"]["ShowScanFile"];
 export type ShowAdoptItem = components["schemas"]["ShowAdoptItem"];
 export type ShowAdoptResult = components["schemas"]["ShowAdoptResult"];
 
+/** The show-kind quality profiles the adoption picker can choose from. */
+export function showQualityProfiles<T extends { mediaKind: string }>(
+  profiles: readonly T[],
+): T[] {
+  return profiles.filter((profile) => profile.mediaKind === "show");
+}
+
 /** A scanned show folder as the user reviews it: the proposed match, which can change. */
 export interface ShowReviewRow {
   folder: ShowScanFolder;
