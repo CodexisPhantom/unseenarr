@@ -86,6 +86,10 @@ pub struct SearchSummary {
 /// The scheduler run: searches the wanted items, newest first, up to the run
 /// limit. A failing indexer or grab is logged and does not end the run.
 pub async fn run(state: &AppState) -> Result<SearchSummary, String> {
+    if crate::automation::paused(state).await {
+        tracing::debug!("missing search skipped because automation is paused");
+        return Ok(SearchSummary::default());
+    }
     let limit = run_limit(state).await;
     if limit == 0 {
         return Ok(SearchSummary::default());

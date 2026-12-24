@@ -435,6 +435,12 @@ async fn run_command(
             let state = state.clone();
             let caller = caller.clone();
             tokio::spawn(async move {
+                if crate::automation::paused(&state).await {
+                    tracing::warn!(
+                        "sonarr compat MissingEpisodeSearch: search skipped because automation is paused"
+                    );
+                    return;
+                }
                 let delay = crate::missing_search::indexer_delay_ms(&state).await;
                 let shows = match series_id {
                     Some(show_id) => match db::shows::find(&state.db, show_id).await {

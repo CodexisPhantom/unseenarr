@@ -47,13 +47,13 @@ use crate::error::Problem;
 use crate::tmdb;
 
 /// Setting for the total timeout of each request to an import source, in seconds.
-const IMPORT_TIMEOUT_KEY: &str = "import.request_timeout_seconds";
+pub(crate) const IMPORT_TIMEOUT_KEY: &str = "import.request_timeout_seconds";
 /// Smallest accepted import source request timeout, in seconds.
-const MIN_IMPORT_TIMEOUT_SECONDS: i64 = 1;
+pub(crate) const MIN_IMPORT_TIMEOUT_SECONDS: i64 = 1;
 /// Default import source request timeout, in seconds.
-const DEFAULT_IMPORT_TIMEOUT_SECONDS: i64 = 300;
+pub(crate) const DEFAULT_IMPORT_TIMEOUT_SECONDS: i64 = 300;
 /// Largest accepted import source request timeout, in seconds.
-const MAX_IMPORT_TIMEOUT_SECONDS: i64 = 86_400;
+pub(crate) const MAX_IMPORT_TIMEOUT_SECONDS: i64 = 86_400;
 
 async fn import_timeout(state: &AppState) -> Duration {
     let seconds = crate::bounded_i64_setting(

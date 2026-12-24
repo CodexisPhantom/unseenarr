@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use better_auth::seaorm::sea_orm::DbErr;
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::{Mutex, OwnedMutexGuard, watch};
 use tokio::task::JoinSet;
 
 use crate::AppState;
@@ -163,6 +163,10 @@ pub struct Scheduler {
     /// the first caller's drain instead of finding an empty set (the
     /// first caller took it) and returning while work is still running.
     drain_lock: Mutex<()>,
+    /// Bumped when a setting that controls a task interval changes, so a
+    /// sleeping loop resolves its interval again instead of waiting out the
+    /// old one.
+    reschedule: watch::Sender<u64>,
 }
 
 impl Scheduler {
@@ -564,6 +568,7 @@ impl Scheduler {
             shutdown,
             handles: std::sync::Mutex::new(JoinSet::new()),
             drain_lock: Mutex::new(()),
+            reschedule: watch::channel(0).0,
         }))
     }
 
@@ -586,6 +591,12 @@ impl Scheduler {
     #[must_use]
     pub fn shutdown_token(&self) -> ShutdownToken {
         self.shutdown.clone()
+    }
+
+    /// Wakes setting-driven task loops so a changed interval applies now.
+    pub fn reschedule(&self) {
+        self.reschedule
+            .send_modify(|version| *version = version.wrapping_add(1));
     }
 
     /// Begins shutdown and waits for the loops and any run-now execution to
@@ -754,6 +765,9 @@ impl Scheduler {
 }
 
 async fn task_loop(scheduler: Arc<Scheduler>, task: Task) {
+    let mut reschedule = scheduler.reschedule.subscribe();
+    reschedule.mark_unchanged();
+    let setting_driven = matches!(task.interval, Interval::Setting { .. });
     loop {
         if scheduler.shutdown.is_cancelled() {
             break;
@@ -771,7 +785,7 @@ async fn task_loop(scheduler: Arc<Scheduler>, task: Task) {
             break;
         }
         let adaptive = task.next_interval.swap(0, Ordering::SeqCst);
-        let interval = if adaptive > 0 {
+        let mut interval = if adaptive > 0 {
             adaptive
         } else {
             // Resolving a setting reads the database; race it against
@@ -790,11 +804,26 @@ async fn task_loop(scheduler: Arc<Scheduler>, task: Task) {
         {
             tracing::warn!(%error, task = %task.name, "store task interval failed");
         }
-        // Shutdown wakes the sleep instead of waiting out the interval.
-        tokio::select! {
-            biased;
-            _ = scheduler.shutdown.cancelled() => break,
-            _ = tokio::time::sleep(Duration::from_secs(interval.max(1))) => {}
+        // Shutdown wakes the sleep instead of waiting out the interval. A
+        // changed setting also wakes it so the new interval applies from now.
+        loop {
+            tokio::select! {
+                biased;
+                _ = scheduler.shutdown.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_secs(interval.max(1))) => break,
+                _ = reschedule.changed(), if setting_driven => {
+                    interval = tokio::select! {
+                        biased;
+                        _ = scheduler.shutdown.cancelled() => return,
+                        resolved = task.interval.resolve(&scheduler.state) => resolved,
+                    };
+                    if let Err(error) =
+                        db::tasks::set_interval(&scheduler.state.db, &task.name, interval).await
+                    {
+                        tracing::warn!(%error, task = %task.name, "store task interval failed");
+                    }
+                }
+            }
         }
     }
 }

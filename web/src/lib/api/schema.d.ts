@@ -2043,6 +2043,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/settings/downloads": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The download settings. */
+        get: operations["get_download_settings"];
+        /** Changes the download settings. */
+        put: operations["update_download_settings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/settings/import": {
         parameters: {
             query?: never;
@@ -2244,6 +2262,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/settings/requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The global request settings. */
+        get: operations["get_request_settings"];
+        /** Changes the global request settings. */
+        put: operations["update_request_settings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/settings/retention": {
         parameters: {
             query?: never;
@@ -2283,6 +2319,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/settings/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The search settings. */
+        get: operations["get_search_settings"];
+        /** Changes the search settings. */
+        put: operations["update_search_settings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/settings/subtitles": {
         parameters: {
             query?: never;
@@ -2297,6 +2351,27 @@ export interface paths {
          *     absent field keeps its stored value.
          */
         put: operations["update_settings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/settings/tasks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The automation and task settings. */
+        get: operations["get_task_settings"];
+        /**
+         * Changes the automation and task settings. A changed interval wakes the
+         *     running scheduler, so it applies from the next wait.
+         */
+        put: operations["update_task_settings"];
         post?: never;
         delete?: never;
         options?: never;
@@ -3352,6 +3427,32 @@ export interface components {
             url?: string | null;
             username?: string | null;
         };
+        /** @description The download settings. */
+        DownloadSettings: {
+            /**
+             * Format: int64
+             * @description Minimum seconds between compat-triggered download client polls and how
+             *     long compat queue reads reuse live status. Zero turns both bounds off.
+             */
+            compatRefreshIntervalSeconds: number;
+            /**
+             * @description Fields set by an environment variable (`UNSEENARR_SETTING_...`). They
+             *     are read-only: a change is refused with 409 `setting_overridden`.
+             */
+            overridden: string[];
+            /**
+             * Format: int64
+             * @description Minutes without progress before a download fails. Zero turns the check off.
+             */
+            stalledTimeoutMinutes: number;
+        };
+        /** @description A field that is absent keeps the stored value. */
+        DownloadSettingsPatch: {
+            /** Format: int64 */
+            compatRefreshIntervalSeconds?: number | null;
+            /** Format: int64 */
+            stalledTimeoutMinutes?: number | null;
+        };
         /**
          * @description What a manual download asks for: one candidate of a search, named by the
          *     language and kind the search showed for it.
@@ -3555,6 +3656,12 @@ export interface components {
              *     read-only: a change is refused with 409 `setting_overridden`.
              */
             overridden: string[];
+            /**
+             * Format: int64
+             * @description Total timeout for each request to an import source, in seconds (1 to
+             *     86400).
+             */
+            requestTimeoutSeconds: number;
             /** @description On: an import no longer refuses when the disk looks full. */
             skipFreeSpaceCheck: boolean;
             /**
@@ -3570,6 +3677,12 @@ export interface components {
              *     (`srt,ass`). Empty: no sidecar file is imported.
              */
             extraFileExtensions?: string | null;
+            /**
+             * Format: int64
+             * @description Total timeout for each request to an import source, in seconds (1 to
+             *     86400). Absent keeps the stored value.
+             */
+            requestTimeoutSeconds?: number | null;
             /** @description On: an import no longer refuses when the disk looks full. */
             skipFreeSpaceCheck?: boolean | null;
             /** @description Off: imported files are always copied. */
@@ -5002,6 +5115,31 @@ export interface components {
             mediaKind: string;
             path: string;
         };
+        /** @description The global request settings. */
+        RequestSettings: {
+            /**
+             * Format: int64
+             * @description Days a pending request stays open. Zero means it never expires.
+             */
+            expiryDays: number;
+            /**
+             * Format: int64
+             * @description Open requests one user may hold in one library. Zero is unlimited.
+             */
+            maxOpenPerUser: number;
+            /**
+             * @description Fields set by an environment variable (`UNSEENARR_SETTING_...`). They
+             *     are read-only: a change is refused with 409 `setting_overridden`.
+             */
+            overridden: string[];
+        };
+        /** @description A field that is absent keeps the stored value. */
+        RequestSettingsPatch: {
+            /** Format: int64 */
+            expiryDays?: number | null;
+            /** Format: int64 */
+            maxOpenPerUser?: number | null;
+        };
         /** @description What one disk rescan did. */
         RescanSummary: {
             /**
@@ -5211,6 +5349,38 @@ export interface components {
              * @description Configured Usenet retention limit in days. Zero sets no limit.
              */
             retentionDays: number;
+        };
+        /** @description The search settings. */
+        SearchSettings: {
+            /**
+             * Format: int64
+             * @description Minimum reported seeders of a torrent. Zero turns the check off.
+             */
+            minimumSeeders: number;
+            /**
+             * Format: int64
+             * @description Wanted items searched in one missing-search run.
+             */
+            missingRunLimit: number;
+            /**
+             * Format: int64
+             * @description Pause between two searches of a missing-search run, in milliseconds.
+             */
+            missingSearchDelayMs: number;
+            /**
+             * @description Fields set by an environment variable (`UNSEENARR_SETTING_...`). They
+             *     are read-only: a change is refused with 409 `setting_overridden`.
+             */
+            overridden: string[];
+        };
+        /** @description A field that is absent keeps the stored value. */
+        SearchSettingsPatch: {
+            /** Format: int64 */
+            minimumSeeders?: number | null;
+            /** Format: int64 */
+            missingRunLimit?: number | null;
+            /** Format: int64 */
+            missingSearchDelayMs?: number | null;
         };
         /** @description What one search did. */
         SearchSummary: {
@@ -5658,6 +5828,69 @@ export interface components {
              * @description Tasks whose last run is still going.
              */
             running: number;
+        };
+        /** @description The automation and task settings. */
+        TaskSettings: {
+            /**
+             * Format: int64
+             * @description Hours between disk scan runs.
+             */
+            diskScanIntervalHours: number;
+            /**
+             * Format: int64
+             * @description Hours between metadata refresh runs.
+             */
+            metadataRefreshIntervalHours: number;
+            /**
+             * Format: int64
+             * @description Hours between missing-search runs.
+             */
+            missingSearchIntervalHours: number;
+            /**
+             * @description Fields set by an environment variable (`UNSEENARR_SETTING_...`). They
+             *     are read-only: a change is refused with 409 `setting_overridden`.
+             */
+            overridden: string[];
+            /** @description When true, automatic searches and RSS are skipped. Manual search still runs. */
+            paused: boolean;
+            /**
+             * Format: int64
+             * @description Hours between request expiry runs.
+             */
+            requestsExpireIntervalHours: number;
+            /**
+             * Format: int64
+             * @description Minutes between RSS sync runs.
+             */
+            rssSyncIntervalMinutes: number;
+            /**
+             * Format: int64
+             * @description Hours between subtitle search runs.
+             */
+            subtitleSearchIntervalHours: number;
+            /**
+             * Format: int64
+             * @description Hours between TRaSH guide sync runs.
+             */
+            trashSyncIntervalHours: number;
+        };
+        /** @description A field that is absent keeps the stored value. */
+        TaskSettingsPatch: {
+            /** Format: int64 */
+            diskScanIntervalHours?: number | null;
+            /** Format: int64 */
+            metadataRefreshIntervalHours?: number | null;
+            /** Format: int64 */
+            missingSearchIntervalHours?: number | null;
+            paused?: boolean | null;
+            /** Format: int64 */
+            requestsExpireIntervalHours?: number | null;
+            /** Format: int64 */
+            rssSyncIntervalMinutes?: number | null;
+            /** Format: int64 */
+            subtitleSearchIntervalHours?: number | null;
+            /** Format: int64 */
+            trashSyncIntervalHours?: number | null;
         };
         TaskStatus: {
             /** Format: int64 */
@@ -12455,6 +12688,86 @@ export interface operations {
             };
         };
     };
+    get_download_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DownloadSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_download_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DownloadSettingsPatch"];
+            };
+        };
+        responses: {
+            /** @description The settings after the change */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DownloadSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The environment sets this setting */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A value is out of range */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     get_import: {
         parameters: {
             query?: never;
@@ -12517,6 +12830,15 @@ export interface operations {
             };
             /** @description The environment sets this setting */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -13249,6 +13571,86 @@ export interface operations {
             };
         };
     };
+    get_request_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RequestSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_request_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RequestSettingsPatch"];
+            };
+        };
+        responses: {
+            /** @description The settings after the change */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RequestSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The environment sets this setting */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A value is out of range */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     get_retention_settings: {
         parameters: {
             query?: never;
@@ -13409,6 +13811,86 @@ export interface operations {
             };
         };
     };
+    get_search_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SearchSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_search_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SearchSettingsPatch"];
+            };
+        };
+        responses: {
+            /** @description The settings after the change */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SearchSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The environment sets this setting */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A value is out of range */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     get_settings: {
         parameters: {
             query?: never;
@@ -13479,6 +13961,86 @@ export interface operations {
                 };
             };
             /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_task_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_task_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TaskSettingsPatch"];
+            };
+        };
+        responses: {
+            /** @description The settings after the change */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskSettings"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The environment sets this setting */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A value is out of range */
             422: {
                 headers: {
                     [name: string]: unknown;

@@ -407,6 +407,7 @@ pub async fn update_delivery_settings(
         db::settings::set_i64(&state.db, DELIVERY_INTERVAL_KEY, value)
             .await
             .map_err(failed)?;
+        state.reschedule_tasks();
     }
     if let Some(value) = body.max_attempts {
         db::settings::set_i64(&state.db, MAX_ATTEMPTS_KEY, value)

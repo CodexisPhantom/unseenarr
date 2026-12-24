@@ -384,7 +384,14 @@ impl Poller {
                         )
                         .await;
                         // The failed release is blocklisted, so look for another.
-                        if let Some(movie_id) = row.movie_id {
+                        let automation_paused = crate::automation::paused(state).await;
+                        if automation_paused {
+                            tracing::debug!(
+                                download_id = row.download.id,
+                                "re-search after failed download skipped because automation is paused"
+                            );
+                        }
+                        if !automation_paused && let Some(movie_id) = row.movie_id {
                             match db::movies::find(&state.db, movie_id).await {
                                 Ok(Some(movie)) => {
                                     if let Err(problem) = crate::missing_search::search_movie(
@@ -411,7 +418,8 @@ impl Poller {
                                     );
                                 }
                             }
-                        } else if row.show_id.is_some()
+                        } else if !automation_paused
+                            && row.show_id.is_some()
                             && let Err(error) = crate::missing_search::search_tv_episodes(
                                 state,
                                 &row.episode_ids,

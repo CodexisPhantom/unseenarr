@@ -847,6 +847,13 @@ pub async fn create_series(
             let created = created.clone();
             let search_actor = crate::events::actor_of(&caller);
             tokio::spawn(async move {
+                if crate::automation::paused(&state).await {
+                    tracing::debug!(
+                        show_id = created.id,
+                        "sonarr compat search on add skipped because automation is paused"
+                    );
+                    return;
+                }
                 crate::missing_search::search_show_missing(
                     &state,
                     &created,

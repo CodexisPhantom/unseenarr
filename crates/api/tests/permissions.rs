@@ -847,6 +847,46 @@ fn app_router_passes_route_coverage() {
             ),
             profiles(
                 Method::GET,
+                "/api/v1/settings/search",
+                Permission::SettingsRead
+            ),
+            profiles(
+                Method::PUT,
+                "/api/v1/settings/search",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::GET,
+                "/api/v1/settings/downloads",
+                Permission::SettingsRead
+            ),
+            profiles(
+                Method::PUT,
+                "/api/v1/settings/downloads",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::GET,
+                "/api/v1/settings/tasks",
+                Permission::SettingsRead
+            ),
+            profiles(
+                Method::PUT,
+                "/api/v1/settings/tasks",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::GET,
+                "/api/v1/settings/requests",
+                Permission::SettingsRead
+            ),
+            profiles(
+                Method::PUT,
+                "/api/v1/settings/requests",
+                Permission::SettingsManage
+            ),
+            profiles(
+                Method::GET,
                 "/api/v1/settings/recycle-bin",
                 Permission::SettingsRead
             ),

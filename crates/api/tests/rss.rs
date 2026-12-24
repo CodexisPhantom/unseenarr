@@ -364,6 +364,46 @@ async fn mount_qbittorrent(server: &MockServer, adds: u64) {
 }
 
 #[tokio::test]
+async fn paused_automation_skips_rss_until_it_is_turned_back_on() {
+    let torznab = MockServer::start().await;
+    mount_torznab(
+        &torznab,
+        feed(&[(
+            "The.Matrix.1999.1080p.BluRay.x264-GROUP",
+            "guid-matrix",
+            "Mon, 30 Nov 2026 10:00:00 +0000",
+        )]),
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+
+    let fixture = Fixture::new().await;
+    fixture
+        .seed_movie("The Matrix", 1999, true, Some("1999-03-31"))
+        .await;
+    fixture.add_indexer(&torznab).await;
+    fixture.add_client(&qbittorrent).await;
+    db::settings::set_bool(&fixture.state.db, "automation.paused", true)
+        .await
+        .unwrap();
+
+    api::rss::run(&fixture.state).await.unwrap();
+    assert_eq!(
+        fixture.download_count().await,
+        0,
+        "paused automation must not grab"
+    );
+
+    db::settings::set_bool(&fixture.state.db, "automation.paused", false)
+        .await
+        .unwrap();
+    api::rss::run(&fixture.state).await.unwrap();
+    assert_eq!(fixture.download_count().await, 1);
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
 async fn a_wanted_movie_is_grabbed_once_and_the_same_feed_grabs_nothing_next_time() {
     let torznab = MockServer::start().await;
     mount_torznab(

@@ -449,6 +449,47 @@ async fn search_now_searches_one_movie() {
 }
 
 #[tokio::test]
+async fn paused_automation_skips_the_scheduled_run_but_not_manual_search() {
+    let _serial = SERIAL.lock().await;
+    let indexer = MockServer::start().await;
+    mount_indexer(&indexer, 1).await;
+    let client = MockServer::start().await;
+    mount_qbittorrent(&client, 1).await;
+    let app = App::new().await;
+    app.seed_movie(603, "tt0133093", "The Matrix", "matrix", Dates::released())
+        .await;
+    app.add_indexer(&indexer).await;
+    app.add_client(&client).await;
+    db::settings::set_i64(&app.state.db, api::missing_search::INDEXER_DELAY_KEY, 0)
+        .await
+        .unwrap();
+    db::settings::set_bool(&app.state.db, "automation.paused", true)
+        .await
+        .unwrap();
+
+    let summary = api::missing_search::run(&app.state).await.unwrap();
+
+    assert_eq!(summary, api::missing_search::SearchSummary::default());
+    assert!(downloads(&app).await.is_empty());
+
+    let movie = db::movies::find_by_tmdb_id(&app.state.db, 603)
+        .await
+        .unwrap()
+        .unwrap();
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/movies/{}/search", movie.id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["searched"], 1);
+    assert_eq!(reply["grabbed"], 1);
+    assert_eq!(downloads(&app).await.len(), 1);
+}
+
+#[tokio::test]
 async fn a_file_below_the_cutoff_is_searched_for_an_upgrade() {
     let _serial = SERIAL.lock().await;
     let indexer = MockServer::start().await;

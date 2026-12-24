@@ -621,6 +621,7 @@ pub async fn update_recycle_bin(
         set_i64(db, CLEANUP_INTERVAL_KEY, value)
             .await
             .map_err(failed)?;
+        state.reschedule_tasks();
     }
     let after = current(&state).await?;
 

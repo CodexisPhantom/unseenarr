@@ -406,6 +406,65 @@ async fn the_built_in_tasks_are_registered() {
     assert!(interval_of("trash.sync") >= 3600);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_settings_change_wakes_the_running_scheduler() {
+    let (state, _dir) = temp_state().await;
+    let task = Task::new(
+        "test.rss_interval",
+        Interval::Setting {
+            key: api::rss::RSS_SYNC_KEY,
+            unit_seconds: 60,
+            default_seconds: 30,
+            max_seconds: None,
+        },
+        handler(|| async { Ok(None) }),
+    );
+    let scheduler = Scheduler::with_tasks(state.clone(), vec![task])
+        .await
+        .unwrap();
+    let state = state.with_scheduler(scheduler.clone());
+    let router = router(state.clone());
+    let cookie = owner_cookie(&router).await;
+    scheduler.spawn();
+
+    wait_for_status(&state, "test.rss_interval", "ok").await;
+    let row = db::tasks::find(&state.db, "test.rss_interval")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.interval_seconds, 1800);
+
+    let body = json!({ "rssSyncIntervalMinutes": 5 });
+    let (status, reply) = send(
+        &router,
+        Method::PUT,
+        "/api/v1/settings/tasks",
+        Some(&cookie),
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let row = db::tasks::find(&state.db, "test.rss_interval")
+            .await
+            .unwrap()
+            .unwrap();
+        if row.interval_seconds == 300 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the running scheduler did not apply the new interval: {row:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::timeout(Duration::from_secs(5), scheduler.shutdown())
+        .await
+        .expect("shutdown wakes the sleeping loop promptly");
+}
+
 #[tokio::test]
 async fn the_notification_delivery_interval_setting_applies() {
     let (state, _dir) = temp_state().await;

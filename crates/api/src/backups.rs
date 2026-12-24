@@ -1259,6 +1259,7 @@ pub async fn update_settings(
         db::settings::set_i64(&state.db, INTERVAL_KEY, value)
             .await
             .map_err(failed)?;
+        state.reschedule_tasks();
     }
     if let Some(value) = body.retention {
         db::settings::set_i64(&state.db, RETENTION_KEY, value)
