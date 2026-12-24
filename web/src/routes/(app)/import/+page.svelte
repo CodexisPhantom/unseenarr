@@ -31,22 +31,27 @@
 	import { session } from '#lib/session.svelte.js';
 
 	const allowed = $derived(session.can('import:run'));
+	const canReadProfiles = $derived(session.can('profiles:read'));
+
+	type MediaKind = 'movie' | 'show';
+	let kind = $state<MediaKind>(page.url.searchParams.get('type') === 'show' ? 'show' : 'movie');
 
 	const rootFolders = createQuery(() => ({
 		queryKey: ['root-folders'],
 		enabled: allowed,
 		queryFn: async () => {
 			const { data, error } = await api.GET('/api/v1/root-folders');
-			if (!data) throw new Error(error?.detail ?? 'The root folders could not be loaded.');
+			if (!data) throw new Error(error?.detail ?? error?.title ?? 'The root folders could not be loaded.');
 			return data;
 		}
 	}));
 	const profiles = createQuery(() => ({
 		queryKey: ['quality-profiles'],
-		enabled: allowed,
+		enabled: allowed && canReadProfiles && kind === 'movie',
+		retry: false,
 		queryFn: async () => {
 			const { data, error } = await api.GET('/api/v1/quality-profiles');
-			if (!data) throw new Error(error?.detail ?? 'The profiles could not be loaded.');
+			if (!data) throw new Error(error?.detail ?? error?.title ?? 'The profiles could not be loaded.');
 			return data;
 		}
 	}));
@@ -61,9 +66,6 @@
 	let failures = $state<AdoptFailure[]>([]);
 	let fixing = $state<number | null>(null);
 	let fixOpen = $state(false);
-
-	type MediaKind = 'movie' | 'show';
-	let kind = $state<MediaKind>(page.url.searchParams.get('type') === 'show' ? 'show' : 'movie');
 
 	function setKind(next: MediaKind) {
 		if (next === kind) return;
@@ -152,6 +154,12 @@
 	}
 
 	const profileName = $derived(profiles.data?.find((profile) => profile.id === profileId)?.name);
+	const profileLocked = $derived(
+		!canReadProfiles ||
+			profiles.isPending ||
+			profiles.isError ||
+			(profiles.data?.length ?? 0) === 0
+	);
 	const rootPath = $derived(rootFolders.data?.find((folder) => folder.id === rootFolderId)?.path);
 </script>
 
@@ -200,6 +208,28 @@
 		adopt them. Adopting never moves, renames or deletes a file. The quality of each file is
 		unknown until the parser fills it in.
 	</p>
+	{#if !canReadProfiles}
+		<p class="mt-2 text-sm text-muted-foreground">
+			Choosing a quality profile needs <code>profiles:read</code>. Ask an administrator to grant
+			it.
+		</p>
+	{:else if profiles.isError}
+		<div class="mt-2 space-y-2">
+			<p role="alert" class="text-sm text-destructive">{profiles.error.message}</p>
+			<Button
+				variant="outline"
+				size="sm"
+				disabled={profiles.isFetching}
+				onclick={() => void profiles.refetch()}
+			>
+				Retry
+			</Button>
+		</div>
+	{:else if profiles.isSuccess && (profiles.data?.length ?? 0) === 0}
+		<p class="mt-2 text-sm text-muted-foreground">
+			No movie quality profile exists. Add one under Settings, Profiles before adopting movies.
+		</p>
+	{/if}
 
 	<div class="mt-4 flex flex-wrap items-end gap-2">
 		<div class="grid gap-2">
@@ -207,7 +237,7 @@
 			<Select.Root
 				type="single"
 				value={rootFolderId === null ? '' : String(rootFolderId)}
-				onValueChange={(value) => (rootFolderId = Number(value))}
+				onValueChange={(value) => (rootFolderId = value === '' ? null : Number(value))}
 			>
 				<Select.Trigger id="adopt-root" class="w-72 max-w-full font-mono text-xs">
 					{rootPath ?? (rootFolders.isPending ? 'Loading…' : 'Choose a root folder')}
@@ -269,10 +299,20 @@
 					<Select.Root
 						type="single"
 						value={profileId === null ? '' : String(profileId)}
-						onValueChange={(value) => (profileId = Number(value))}
+						disabled={profileLocked}
+						onValueChange={(value) => (profileId = value === '' ? null : Number(value))}
 					>
-						<Select.Trigger id="adopt-profile" class="w-56">
-							{profileName ?? (profiles.isPending ? 'Loading…' : 'Choose a profile')}
+						<Select.Trigger id="adopt-profile" class="w-56" disabled={profileLocked}>
+							{!canReadProfiles
+								? 'Needs profiles:read'
+								: profileName ??
+									(profiles.isPending
+										? 'Loading…'
+										: profiles.isError
+											? 'Profiles unavailable'
+											: (profiles.data?.length ?? 0) === 0
+												? 'No movie profile'
+												: 'Choose a profile')}
 						</Select.Trigger>
 						<Select.Content>
 							{#each profiles.data ?? [] as profile (profile.id)}

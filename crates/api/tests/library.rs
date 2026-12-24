@@ -293,6 +293,7 @@ struct Library {
     app: App,
     root: i64,
     hd: i64,
+    show_profile: i64,
     dir: TempDir,
 }
 
@@ -326,9 +327,18 @@ async fn library(server: &MockServer) -> Library {
         .unwrap()["id"]
         .as_i64()
         .unwrap();
+    let show_profile = profiles
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["mediaKind"] == "show" && p["name"] == "Any")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
     Library {
         root: root["id"].as_i64().unwrap(),
         hd,
+        show_profile,
         app,
         dir,
     }
@@ -1214,7 +1224,49 @@ fn scanned_file<'a>(folder: &'a Value, relative: &str) -> &'a Value {
 }
 
 fn show_adopt_body(lib: &Library, shows: Value, monitor_option: &str) -> Value {
-    json!({ "rootFolderId": lib.root, "monitorOption": monitor_option, "shows": shows })
+    json!({
+        "rootFolderId": lib.root,
+        "qualityProfileIds": [lib.show_profile],
+        "monitorOption": monitor_option,
+        "shows": shows,
+    })
+}
+
+async fn create_show_profile(lib: &Library, name: &str) -> i64 {
+    let (status, profile) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/quality-profiles",
+            Some(json!({
+                "name": name,
+                "mediaKind": "show",
+                "cutoff": 7,
+                "items": [{ "type": "quality", "qualityId": 7, "allowed": true }],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{profile}");
+    profile["id"].as_i64().unwrap()
+}
+
+async fn show_profile_links(lib: &Library, show_id: i32) -> Vec<(i64, bool)> {
+    let (status, show) = lib
+        .app
+        .owner(Method::GET, &format!("/api/v1/shows/{show_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{show}");
+    show["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|profile| {
+            (
+                profile["qualityProfileId"].as_i64().unwrap(),
+                profile["isPrimary"].as_bool().unwrap(),
+            )
+        })
+        .collect()
 }
 
 #[tokio::test]
@@ -1296,21 +1348,34 @@ async fn adopting_a_sonarr_tree_stays_byte_identical_and_stores_the_episodes() {
     let lib = library(&server).await;
     show_tree(lib.dir.path());
     let before = snapshot(lib.dir.path());
-
-    let (status, adopted) = lib
+    let (status, profile) = lib
         .app
         .owner(
             Method::POST,
-            &format!("{LIBRARY}/shows/adopt"),
-            Some(show_adopt_body(
-                &lib,
-                json!([
-                    { "folderName": "Test Show", "tmdbId": 1001 },
-                    { "folderName": "Flat Show", "tmdbId": 1002 },
-                ]),
-                "all",
-            )),
+            "/api/v1/quality-profiles",
+            Some(json!({
+                "name": "Adopted Show Profile",
+                "mediaKind": "show",
+                "cutoff": 7,
+                "items": [{ "type": "quality", "qualityId": 7, "allowed": true }],
+            })),
         )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{profile}");
+    let chosen_profile = profile["id"].as_i64().unwrap();
+    let mut body = show_adopt_body(
+        &lib,
+        json!([
+            { "folderName": "Test Show", "tmdbId": 1001 },
+            { "folderName": "Flat Show", "tmdbId": 1002 },
+        ]),
+        "all",
+    );
+    body["qualityProfileIds"] = json!([chosen_profile]);
+
+    let (status, adopted) = lib
+        .app
+        .owner(Method::POST, &format!("{LIBRARY}/shows/adopt"), Some(body))
         .await;
     assert_eq!(status, StatusCode::OK, "{adopted}");
     assert_eq!(adopted["failed"], json!([]));
@@ -1359,6 +1424,17 @@ async fn adopting_a_sonarr_tree_stays_byte_identical_and_stores_the_episodes() {
         .unwrap()
         .unwrap();
     assert!(!flat.season_folder);
+    for show_id in [show_id, flat_id] {
+        let (status, show) = lib
+            .app
+            .owner(Method::GET, &format!("/api/v1/shows/{show_id}"), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{show}");
+        let profiles = show["profiles"].as_array().unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0]["qualityProfileId"], json!(chosen_profile));
+        assert_eq!(profiles[0]["isPrimary"], json!(true));
+    }
 
     // A second scan lists only the folder that was never adopted.
     let again = scan_shows(&lib).await;
@@ -1369,6 +1445,142 @@ async fn adopting_a_sonarr_tree_stays_byte_identical_and_stores_the_episodes() {
         .map(|f| f["folderName"].as_str().unwrap())
         .collect();
     assert_eq!(left, ["Empty Show (2000)"]);
+}
+
+#[tokio::test]
+async fn adopting_shows_without_quality_profiles_uses_the_default_show_profile() {
+    let server = MockServer::start().await;
+    tmdb_tv(&server).await;
+    let lib = library(&server).await;
+    show_tree(lib.dir.path());
+
+    let (status, adopted) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("{LIBRARY}/shows/adopt"),
+            Some(json!({
+                "rootFolderId": lib.root,
+                "shows": [{ "folderName": "Test Show", "tmdbId": 1001 }],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{adopted}");
+    assert_eq!(adopted["failed"], json!([]));
+    let show_id = adopted["adopted"][0]["showId"].as_i64().unwrap() as i32;
+    assert_eq!(
+        show_profile_links(&lib, show_id).await,
+        [(lib.show_profile, true)]
+    );
+}
+
+#[tokio::test]
+async fn adopting_shows_attaches_several_show_profiles_with_the_first_primary() {
+    let server = MockServer::start().await;
+    tmdb_tv(&server).await;
+    let lib = library(&server).await;
+    show_tree(lib.dir.path());
+    let chosen = create_show_profile(&lib, "Chosen Show Profile").await;
+
+    let mut body = show_adopt_body(
+        &lib,
+        json!([{ "folderName": "Test Show", "tmdbId": 1001 }]),
+        "all",
+    );
+    body["qualityProfileIds"] = json!([chosen, lib.show_profile]);
+    let (status, adopted) = lib
+        .app
+        .owner(Method::POST, &format!("{LIBRARY}/shows/adopt"), Some(body))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{adopted}");
+    let show_id = adopted["adopted"][0]["showId"].as_i64().unwrap() as i32;
+    let links = show_profile_links(&lib, show_id).await;
+    assert_eq!(links.len(), 2);
+    assert_eq!(links[0], (chosen, true));
+    assert!(links.contains(&(lib.show_profile, false)));
+}
+
+#[tokio::test]
+async fn adopting_shows_deduplicates_quality_profile_ids() {
+    let server = MockServer::start().await;
+    tmdb_tv(&server).await;
+    let lib = library(&server).await;
+    show_tree(lib.dir.path());
+    let chosen = create_show_profile(&lib, "Duplicate Show Profile").await;
+
+    let mut body = show_adopt_body(
+        &lib,
+        json!([{ "folderName": "Test Show", "tmdbId": 1001 }]),
+        "all",
+    );
+    body["qualityProfileIds"] = json!([chosen, chosen]);
+    let (status, adopted) = lib
+        .app
+        .owner(Method::POST, &format!("{LIBRARY}/shows/adopt"), Some(body))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{adopted}");
+    let show_id = adopted["adopted"][0]["showId"].as_i64().unwrap() as i32;
+    assert_eq!(show_profile_links(&lib, show_id).await, [(chosen, true)]);
+}
+
+#[tokio::test]
+async fn adopting_shows_rejects_bad_quality_profiles() {
+    let server = MockServer::start().await;
+    let lib = library(&server).await;
+    for (field, body) in [
+        (
+            "qualityProfileIds",
+            json!({ "rootFolderId": lib.root, "qualityProfileIds": [], "shows": [] }),
+        ),
+        (
+            "qualityProfileIds",
+            json!({ "rootFolderId": lib.root, "qualityProfileIds": [lib.hd], "shows": [] }),
+        ),
+        (
+            "qualityProfileIds",
+            json!({ "rootFolderId": lib.root,
+                    "qualityProfileIds": [lib.show_profile, lib.hd], "shows": [] }),
+        ),
+        (
+            "qualityProfileIds",
+            json!({ "rootFolderId": lib.root, "qualityProfileIds": [9999], "shows": [] }),
+        ),
+    ] {
+        let (status, reply) = lib
+            .app
+            .owner(Method::POST, &format!("{LIBRARY}/shows/adopt"), Some(body))
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{field}: {reply}");
+        assert_eq!(reply["errors"][0]["field"], field);
+    }
+    let shows = db::shows::list(&lib.app.state.db).await.unwrap();
+    assert!(shows.is_empty());
+}
+
+#[tokio::test]
+async fn adopting_shows_rejects_bad_monitor_option_and_root_folder() {
+    let server = MockServer::start().await;
+    let lib = library(&server).await;
+    for (field, body) in [
+        (
+            "monitorOption",
+            json!({ "rootFolderId": lib.root, "qualityProfileIds": [lib.show_profile],
+                    "monitorOption": "never", "shows": [] }),
+        ),
+        (
+            "rootFolderId",
+            json!({ "rootFolderId": 999, "qualityProfileIds": [lib.show_profile], "shows": [] }),
+        ),
+    ] {
+        let (status, reply) = lib
+            .app
+            .owner(Method::POST, &format!("{LIBRARY}/shows/adopt"), Some(body))
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{field}: {reply}");
+        assert_eq!(reply["errors"][0]["field"], field);
+    }
+    let shows = db::shows::list(&lib.app.state.db).await.unwrap();
+    assert!(shows.is_empty());
 }
 
 #[tokio::test]

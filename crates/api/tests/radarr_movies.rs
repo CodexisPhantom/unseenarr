@@ -2180,6 +2180,146 @@ async fn delete_movie_respects_delete_files_and_permissions() {
 }
 
 #[tokio::test]
+async fn delete_movie_refuses_an_empty_root_and_accepts_a_missing_title_folder_with_files() {
+    let (lib, _server) = write_lib(&["library:add", "library:delete", "library:read"]).await;
+    let created = lib
+        .app
+        .send(post_json(
+            "/radarr/api/v3/movie",
+            &lib.key,
+            seerr_add_body(&lib, true, false),
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.body["id"].as_i64().unwrap();
+    let path = created.body["path"].as_str().unwrap().to_owned();
+    let bin = tempfile::tempdir().unwrap();
+
+    for with_bin in [false, true] {
+        if with_bin {
+            db::settings::set_string(
+                &lib.app.state.db,
+                "recycle_bin.path",
+                &bin.path().to_string_lossy(),
+            )
+            .await
+            .unwrap();
+        }
+        let refused = lib
+            .app
+            .send(delete_req(
+                &format!("/radarr/api/v3/movie/{id}?deleteFiles=true"),
+                &lib.key,
+            ))
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{:?}",
+            refused.body
+        );
+        let message = refused.body["message"].as_str().unwrap_or_default();
+        assert!(message.contains("is empty"), "{message}");
+        assert!(message.contains(&lib.root_path), "{message}");
+        assert_eq!(
+            refused.body.as_object().unwrap().len(),
+            1,
+            "{:?}",
+            refused.body
+        );
+        let still = lib
+            .app
+            .send(req(&format!("/radarr/api/v3/movie/{id}"), &lib.key))
+            .await;
+        assert_eq!(still.status, StatusCode::OK, "{:?}", still.body);
+        if with_bin {
+            assert!(std::fs::read_dir(bin.path()).unwrap().next().is_none());
+        }
+    }
+
+    // A mounted root with other content counts the missing title folder as gone.
+    std::fs::write(
+        std::path::Path::new(&lib.root_path).join("neighbour.mkv"),
+        b"keep",
+    )
+    .unwrap();
+    let deleted = lib
+        .app
+        .send(delete_req(
+            &format!("/radarr/api/v3/movie/{id}?deleteFiles=true"),
+            &lib.key,
+        ))
+        .await;
+    assert_eq!(deleted.status, StatusCode::OK, "{:?}", deleted.body);
+    assert!(!std::path::Path::new(&path).exists());
+    assert!(std::fs::read_dir(bin.path()).unwrap().next().is_none());
+    let gone = lib
+        .app
+        .send(req(&format!("/radarr/api/v3/movie/{id}"), &lib.key))
+        .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND, "{:?}", gone.body);
+}
+
+#[tokio::test]
+async fn delete_movie_names_the_root_folder_when_it_is_unavailable() {
+    let (lib, _server) = write_lib(&["library:add", "library:delete", "library:read"]).await;
+    let created = lib
+        .app
+        .send(post_json(
+            "/radarr/api/v3/movie",
+            &lib.key,
+            seerr_add_body(&lib, true, false),
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.body["id"].as_i64().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    std::fs::remove_dir_all(&lib.root_path).unwrap();
+
+    for with_bin in [false, true] {
+        if with_bin {
+            db::settings::set_string(
+                &lib.app.state.db,
+                "recycle_bin.path",
+                &bin.path().to_string_lossy(),
+            )
+            .await
+            .unwrap();
+        }
+        let failed = lib
+            .app
+            .send(delete_req(
+                &format!("/radarr/api/v3/movie/{id}?deleteFiles=true"),
+                &lib.key,
+            ))
+            .await;
+        assert_eq!(
+            failed.status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{:?}",
+            failed.body
+        );
+        let message = failed.body["message"].as_str().unwrap_or_default();
+        assert!(message.contains("root folder"), "{message}");
+        assert!(message.contains(&lib.root_path), "{message}");
+        assert_eq!(
+            failed.body.as_object().unwrap().len(),
+            1,
+            "{:?}",
+            failed.body
+        );
+        let still = lib
+            .app
+            .send(req(&format!("/radarr/api/v3/movie/{id}"), &lib.key))
+            .await;
+        assert_eq!(still.status, StatusCode::OK, "{:?}", still.body);
+        if with_bin {
+            assert!(std::fs::read_dir(bin.path()).unwrap().next().is_none());
+        }
+    }
+}
+
+#[tokio::test]
 async fn delete_movie_removes_the_library_entry_before_discarding_files() {
     let (lib, _server) = write_lib(&["library:add", "library:delete", "library:read"]).await;
     let created = lib
