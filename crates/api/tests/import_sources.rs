@@ -1646,6 +1646,25 @@ async fn a_sonarr_run_repairs_a_movie_kind_root_folder_with_no_movies() {
 }
 
 #[tokio::test]
+async fn a_sonarr_preview_counts_the_series_of_a_repairable_root_folder() {
+    let (app, _tmdb) = app().await;
+    let existing = db::root_folders::create(&app.state.db, "/tv".into())
+        .await
+        .unwrap();
+    let sonarr = MockServer::start().await;
+    FakeSonarr::new().mount(&sonarr, 1).await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+
+    let report = import(&app, id, "preview").await;
+    assert_eq!(created(&report, "series"), 1, "{report}");
+    let stored = db::root_folders::find(&app.state.db, existing.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.media_kind, "movie");
+}
+
+#[tokio::test]
 async fn a_sonarr_preview_writes_nothing() {
     let (app, _tmdb) = app().await;
     let sonarr = MockServer::start().await;

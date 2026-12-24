@@ -1781,8 +1781,10 @@ impl SonarrRun<'_> {
             root_folders::set_kind(&self.state.db, id, profiles::SHOW)
                 .await
                 .map_err(failed)?;
-            self.roots[index].media_kind = profiles::SHOW.to_owned();
         }
+        // A preview records the repair in memory too, so its series resolve
+        // to this folder as they will in the run.
+        self.roots[index].media_kind = profiles::SHOW.to_owned();
         self.report.notes.push(format!(
             "Root folder {path} was a movie root folder and now holds shows."
         ));
