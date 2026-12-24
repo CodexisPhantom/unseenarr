@@ -97,4 +97,38 @@ describe('TasksSection', () => {
 			})
 		);
 	});
+
+	it('blocks Save and shows an error while a number input is empty', async () => {
+		await renderWith(settings);
+		await fireEvent.input(screen.getByLabelText('RSS sync interval, in minutes'), {
+			target: { value: '15' }
+		});
+		await fireEvent.input(screen.getByLabelText('Disk scan interval, in hours'), {
+			target: { value: '' }
+		});
+
+		expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(
+			true
+		);
+		expect(await screen.findByText('Enter a number.')).toBeTruthy();
+		const form = screen.getByRole('button', { name: 'Save' }).closest('form');
+		if (!form) throw new Error('The automation form did not render.');
+		await fireEvent.submit(form);
+		expect(put).not.toHaveBeenCalled();
+	});
+
+	it('keeps unsaved edits when the query refetches', async () => {
+		await renderWith(settings);
+		const input = screen.getByLabelText('RSS sync interval, in minutes') as HTMLInputElement;
+		await fireEvent.input(input, { target: { value: '15' } });
+
+		get.mockResolvedValue({
+			data: { ...settings, rssSyncIntervalMinutes: 45 },
+			error: undefined
+		} as never);
+		window.dispatchEvent(new Event('visibilitychange'));
+		await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect(input.value).toBe('15');
+	});
 });

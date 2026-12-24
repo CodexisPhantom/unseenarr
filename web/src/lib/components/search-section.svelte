@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
 	import FieldError from '#lib/components/field-error.svelte';
@@ -9,8 +10,11 @@
 	import { applyError, problemError } from '#lib/problem-errors.js';
 	import { session } from '#lib/session.svelte.js';
 	import {
+		SEARCH_NUMBER_FIELDS,
+		numberFieldErrors,
 		searchChanges,
 		searchDraftOf,
+		syncDraft,
 		type SearchDraft,
 		type SearchSettings
 	} from '#lib/settings-forms.js';
@@ -31,13 +35,19 @@
 		missingRunLimit: 10,
 		missingSearchDelayMs: 1000
 	});
+	let loaded: SearchSettings | null = null;
 	let failure = $state('');
 	let fieldErrors = $state<Record<string, string>>({});
 
 	$effect(() => {
-		if (settings.data) draft = searchDraftOf(settings.data);
+		const data = settings.data;
+		if (!data) return;
+		draft = untrack(() => syncDraft(draft, loaded, data, searchDraftOf, searchChanges));
+		loaded = data;
 	});
 
+	const missingFields = $derived(settings.data ? numberFieldErrors(draft, SEARCH_NUMBER_FIELDS) : {});
+	const hasEmptyNumber = $derived(Object.keys(missingFields).length > 0);
 	const body = $derived(settings.data ? searchChanges(draft, settings.data) : {});
 	const dirty = $derived(Object.keys(body).length > 0);
 
@@ -48,16 +58,21 @@
 			missingRunLimit?: number;
 			missingSearchDelayMs?: number;
 		}) => {
-			const { error } = await api.PUT('/api/v1/settings/search', { body: patch });
+			const { data, error } = await api.PUT('/api/v1/settings/search', { body: patch });
 			if (error) throw problemError(error);
+			return data;
 		},
-		onSuccess: () => {
+		onSuccess: (saved) => {
+			if (saved) {
+				draft = searchDraftOf(saved);
+				loaded = saved;
+			}
 			failure = '';
 			fieldErrors = {};
 		},
 		onError: (error) => {
 			const applied = applyError(error, {
-				fields: ['minimumSeeders', 'missingRunLimit', 'missingSearchDelayMs']
+				fields: SEARCH_NUMBER_FIELDS
 			});
 			fieldErrors = applied.fields;
 			failure = applied.formError;
@@ -83,6 +98,7 @@
 			class="mt-4 grid max-w-xl gap-4"
 			onsubmit={(event) => {
 				event.preventDefault();
+				if (!dirty || hasEmptyNumber || save.isPending) return;
 				save.mutate(body);
 			}}
 		>
@@ -98,7 +114,9 @@
 					disabled={!manage || current.overridden.includes('minimumSeeders')}
 					bind:value={draft.minimumSeeders}
 				/>
-				<FieldError message={fieldErrors.minimumSeeders} />
+				<FieldError
+					message={fieldErrors.minimumSeeders ?? missingFields.minimumSeeders}
+				/>
 				<p class="text-xs text-muted-foreground">Zero turns the check off.</p>
 				{#if current.overridden.includes('minimumSeeders')}
 					<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
@@ -116,7 +134,7 @@
 					disabled={!manage || current.overridden.includes('missingRunLimit')}
 					bind:value={draft.missingRunLimit}
 				/>
-				<FieldError message={fieldErrors.missingRunLimit} />
+				<FieldError message={fieldErrors.missingRunLimit ?? missingFields.missingRunLimit} />
 				<p class="text-xs text-muted-foreground">
 					Also bounds the compat search commands. Zero searches nothing.
 				</p>
@@ -136,7 +154,9 @@
 					disabled={!manage || current.overridden.includes('missingSearchDelayMs')}
 					bind:value={draft.missingSearchDelayMs}
 				/>
-				<FieldError message={fieldErrors.missingSearchDelayMs} />
+				<FieldError
+					message={fieldErrors.missingSearchDelayMs ?? missingFields.missingSearchDelayMs}
+				/>
 				<p class="text-xs text-muted-foreground">
 					Between two searches of a missing-search run and between compat searches.
 				</p>
@@ -148,7 +168,9 @@
 				<p role="alert" class="text-sm text-destructive">{failure}</p>
 			{/if}
 			{#if manage}
-				<Button type="submit" class="w-fit" disabled={!dirty || save.isPending}>Save</Button>
+				<Button type="submit" class="w-fit" disabled={!dirty || hasEmptyNumber || save.isPending}>
+					Save
+				</Button>
 			{/if}
 		</form>
 	{/if}

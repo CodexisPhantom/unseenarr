@@ -6,11 +6,53 @@ export type TaskSettings = components['schemas']['TaskSettings'];
 export type RequestSettings = components['schemas']['RequestSettings'];
 export type ImportSettings = components['schemas']['ImportSettings'];
 
-export interface SearchDraft {
-	minimumSeeders: number;
-	missingRunLimit: number;
-	missingSearchDelayMs: number;
+export type NumberInput = number | null;
+
+export const EMPTY_NUMBER_MESSAGE = 'Enter a number.';
+
+/** Errors for number inputs that are empty or not finite. */
+export function numberFieldErrors<K extends string>(
+	values: Record<K, number | null | undefined>,
+	fields: readonly K[]
+): Partial<Record<K, string>> {
+	const errors: Partial<Record<K, string>> = {};
+	for (const field of fields) {
+		const value = values[field];
+		if (typeof value !== 'number' || !Number.isFinite(value)) {
+			errors[field] = EMPTY_NUMBER_MESSAGE;
+		}
+	}
+	return errors;
 }
+
+/**
+ * Replaces the draft with the next settings snapshot unless the draft still
+ * has unsaved edits against the previous snapshot.
+ */
+export function syncDraft<TDraft, TSettings>(
+	draft: TDraft,
+	previous: TSettings | null,
+	next: TSettings,
+	draftOf: (settings: TSettings) => TDraft,
+	changes: (draft: TDraft, settings: TSettings) => object
+): TDraft {
+	if (previous && Object.keys(changes(draft, previous)).length > 0) {
+		return draft;
+	}
+	return draftOf(next);
+}
+
+export interface SearchDraft {
+	minimumSeeders: NumberInput;
+	missingRunLimit: NumberInput;
+	missingSearchDelayMs: NumberInput;
+}
+
+export const SEARCH_NUMBER_FIELDS = [
+	'minimumSeeders',
+	'missingRunLimit',
+	'missingSearchDelayMs'
+] as const;
 
 export function searchDraftOf(settings: SearchSettings): SearchDraft {
 	return {
@@ -49,9 +91,14 @@ export function searchChanges(draft: SearchDraft, settings: SearchSettings) {
 }
 
 export interface DownloadDraft {
-	stalledTimeoutMinutes: number;
-	compatRefreshIntervalSeconds: number;
+	stalledTimeoutMinutes: NumberInput;
+	compatRefreshIntervalSeconds: NumberInput;
 }
+
+export const DOWNLOAD_NUMBER_FIELDS = [
+	'stalledTimeoutMinutes',
+	'compatRefreshIntervalSeconds'
+] as const;
 
 export function downloadDraftOf(settings: DownloadSettings): DownloadDraft {
 	return {
@@ -83,13 +130,13 @@ export function downloadChanges(draft: DownloadDraft, settings: DownloadSettings
 
 export interface TaskDraft {
 	paused: boolean;
-	rssSyncIntervalMinutes: number;
-	missingSearchIntervalHours: number;
-	metadataRefreshIntervalHours: number;
-	subtitleSearchIntervalHours: number;
-	diskScanIntervalHours: number;
-	requestsExpireIntervalHours: number;
-	trashSyncIntervalHours: number;
+	rssSyncIntervalMinutes: NumberInput;
+	missingSearchIntervalHours: NumberInput;
+	metadataRefreshIntervalHours: NumberInput;
+	subtitleSearchIntervalHours: NumberInput;
+	diskScanIntervalHours: NumberInput;
+	requestsExpireIntervalHours: NumberInput;
+	trashSyncIntervalHours: NumberInput;
 }
 
 export function taskDraftOf(settings: TaskSettings): TaskDraft {
@@ -105,7 +152,7 @@ export function taskDraftOf(settings: TaskSettings): TaskDraft {
 	};
 }
 
-const TASK_NUMBER_FIELDS = [
+export const TASK_NUMBER_FIELDS = [
 	'rssSyncIntervalMinutes',
 	'missingSearchIntervalHours',
 	'metadataRefreshIntervalHours',
@@ -122,17 +169,20 @@ export function taskChanges(draft: TaskDraft, settings: TaskSettings) {
 		body.paused = draft.paused;
 	}
 	for (const field of TASK_NUMBER_FIELDS) {
-		if (changedNumber(draft[field], settings[field]) && !settings.overridden.includes(field)) {
-			body[field] = draft[field];
+		const value = draft[field];
+		if (changedNumber(value, settings[field]) && !settings.overridden.includes(field)) {
+			body[field] = value;
 		}
 	}
 	return body;
 }
 
 export interface RequestDraft {
-	maxOpenPerUser: number;
-	expiryDays: number;
+	maxOpenPerUser: NumberInput;
+	expiryDays: NumberInput;
 }
+
+export const REQUEST_NUMBER_FIELDS = ['maxOpenPerUser', 'expiryDays'] as const;
 
 export function requestDraftOf(settings: RequestSettings): RequestDraft {
 	return {
@@ -163,8 +213,10 @@ export interface ImportDraft {
 	useHardlinks: boolean;
 	skipFreeSpaceCheck: boolean;
 	extraFileExtensions: string;
-	requestTimeoutSeconds: number;
+	requestTimeoutSeconds: NumberInput;
 }
+
+export const IMPORT_NUMBER_FIELDS = ['requestTimeoutSeconds'] as const;
 
 export function importDraftOf(settings: ImportSettings): ImportDraft {
 	return {

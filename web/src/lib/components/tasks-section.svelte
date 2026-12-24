@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
 	import FieldError from '#lib/components/field-error.svelte';
@@ -10,6 +11,9 @@
 	import { applyError, problemError } from '#lib/problem-errors.js';
 	import { session } from '#lib/session.svelte.js';
 	import {
+		TASK_NUMBER_FIELDS,
+		numberFieldErrors,
+		syncDraft,
 		taskChanges,
 		taskDraftOf,
 		type TaskDraft,
@@ -37,6 +41,7 @@
 		requestsExpireIntervalHours: 24,
 		trashSyncIntervalHours: 24
 	});
+	let loaded: TaskSettings | null = null;
 	let failure = $state('');
 	let fieldErrors = $state<Record<string, string>>({});
 
@@ -86,34 +91,35 @@
 	] as const;
 
 	$effect(() => {
-		if (settings.data) draft = taskDraftOf(settings.data);
+		const data = settings.data;
+		if (!data) return;
+		draft = untrack(() => syncDraft(draft, loaded, data, taskDraftOf, taskChanges));
+		loaded = data;
 	});
 
+	const missingFields = $derived(settings.data ? numberFieldErrors(draft, TASK_NUMBER_FIELDS) : {});
+	const hasEmptyNumber = $derived(Object.keys(missingFields).length > 0);
 	const body = $derived(settings.data ? taskChanges(draft, settings.data) : {});
 	const dirty = $derived(Object.keys(body).length > 0);
 
 	const queryClient = useQueryClient();
 	const save = createMutation(() => ({
 		mutationFn: async (patch: Partial<TaskDraft>) => {
-			const { error } = await api.PUT('/api/v1/settings/tasks', { body: patch });
+			const { data, error } = await api.PUT('/api/v1/settings/tasks', { body: patch });
 			if (error) throw problemError(error);
+			return data;
 		},
-		onSuccess: () => {
+		onSuccess: (saved) => {
+			if (saved) {
+				draft = taskDraftOf(saved);
+				loaded = saved;
+			}
 			failure = '';
 			fieldErrors = {};
 		},
 		onError: (error) => {
 			const applied = applyError(error, {
-				fields: [
-					'paused',
-					'rssSyncIntervalMinutes',
-					'missingSearchIntervalHours',
-					'metadataRefreshIntervalHours',
-					'subtitleSearchIntervalHours',
-					'diskScanIntervalHours',
-					'requestsExpireIntervalHours',
-					'trashSyncIntervalHours'
-				]
+				fields: ['paused', ...TASK_NUMBER_FIELDS]
 			});
 			fieldErrors = applied.fields;
 			failure = applied.formError;
@@ -142,6 +148,7 @@
 			class="mt-4 grid max-w-2xl gap-4"
 			onsubmit={(event) => {
 				event.preventDefault();
+				if (!dirty || hasEmptyNumber || save.isPending) return;
 				save.mutate(body);
 			}}
 		>
@@ -179,7 +186,7 @@
 							disabled={!manage || current.overridden.includes(field.key)}
 							bind:value={draft[field.key]}
 						/>
-						<FieldError message={fieldErrors[field.key]} />
+						<FieldError message={fieldErrors[field.key] ?? missingFields[field.key]} />
 						<p class="text-xs text-muted-foreground">{field.hint}</p>
 						{#if current.overridden.includes(field.key)}
 							<Badge variant="secondary" class="w-fit">Set by an environment variable</Badge>
@@ -192,7 +199,9 @@
 				<p role="alert" class="text-sm text-destructive">{failure}</p>
 			{/if}
 			{#if manage}
-				<Button type="submit" class="w-fit" disabled={!dirty || save.isPending}>Save</Button>
+				<Button type="submit" class="w-fit" disabled={!dirty || hasEmptyNumber || save.isPending}>
+					Save
+				</Button>
 			{/if}
 		</form>
 	{/if}

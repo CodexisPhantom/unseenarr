@@ -38,6 +38,8 @@ export function taskStatusLabel(status: string | null | undefined): string {
 			return 'OK';
 		case 'failed':
 			return 'Failed';
+		case 'skipped':
+			return 'Skipped';
 		case null:
 		case undefined:
 		case '':
@@ -56,6 +58,8 @@ export function taskStatusBadgeVariant(status: string | null | undefined): TaskB
 			return 'default';
 		case 'failed':
 			return 'destructive';
+		case 'skipped':
+			return 'outline';
 		default:
 			return 'outline';
 	}

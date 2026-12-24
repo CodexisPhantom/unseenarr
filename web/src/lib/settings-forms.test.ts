@@ -1,14 +1,18 @@
 import { describe, expect, it } from 'vite-plus/test';
 import {
+	EMPTY_NUMBER_MESSAGE,
+	SEARCH_NUMBER_FIELDS,
 	changedNumber,
 	downloadChanges,
 	downloadDraftOf,
 	importChanges,
 	importDraftOf,
+	numberFieldErrors,
 	requestChanges,
 	requestDraftOf,
 	searchChanges,
 	searchDraftOf,
+	syncDraft,
 	taskChanges,
 	taskDraftOf,
 	type DownloadSettings,
@@ -146,5 +150,40 @@ describe('importChanges', () => {
 			skipFreeSpaceCheck: true,
 			extraFileExtensions: 'srt'
 		});
+	});
+});
+
+describe('numberFieldErrors', () => {
+	it('reports empty and non-finite number inputs', () => {
+		const draft = { minimumSeeders: 1, missingRunLimit: null, missingSearchDelayMs: Number.NaN };
+		expect(numberFieldErrors(draft, SEARCH_NUMBER_FIELDS)).toEqual({
+			missingRunLimit: EMPTY_NUMBER_MESSAGE,
+			missingSearchDelayMs: EMPTY_NUMBER_MESSAGE
+		});
+	});
+
+	it('accepts a complete number draft', () => {
+		expect(numberFieldErrors(searchDraftOf(search), SEARCH_NUMBER_FIELDS)).toEqual({});
+	});
+});
+
+describe('syncDraft', () => {
+	const next = { ...search, minimumSeeders: 5 };
+
+	it('keeps a dirty draft when the settings refetch', () => {
+		const draft = { ...searchDraftOf(search), missingRunLimit: 4 };
+		expect(syncDraft(draft, search, next, searchDraftOf, searchChanges)).toBe(draft);
+	});
+
+	it('adopts the new settings when the draft is unchanged', () => {
+		expect(
+			syncDraft(searchDraftOf(search), search, next, searchDraftOf, searchChanges)
+		).toEqual(searchDraftOf(next));
+	});
+
+	it('loads the first settings snapshot', () => {
+		expect(
+			syncDraft({ minimumSeeders: null, missingRunLimit: null, missingSearchDelayMs: null }, null, search, searchDraftOf, searchChanges)
+		).toEqual(searchDraftOf(search));
 	});
 });

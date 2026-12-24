@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { api } from '#lib/api/client.js';
 	import FieldError from '#lib/components/field-error.svelte';
@@ -9,8 +10,11 @@
 	import { applyError, problemError } from '#lib/problem-errors.js';
 	import { session } from '#lib/session.svelte.js';
 	import {
+		DOWNLOAD_NUMBER_FIELDS,
 		downloadChanges,
 		downloadDraftOf,
+		numberFieldErrors,
+		syncDraft,
 		type DownloadDraft,
 		type DownloadSettings
 	} from '#lib/settings-forms.js';
@@ -27,13 +31,21 @@
 	}));
 
 	let draft = $state<DownloadDraft>({ stalledTimeoutMinutes: 360, compatRefreshIntervalSeconds: 5 });
+	let loaded: DownloadSettings | null = null;
 	let failure = $state('');
 	let fieldErrors = $state<Record<string, string>>({});
 
 	$effect(() => {
-		if (settings.data) draft = downloadDraftOf(settings.data);
+		const data = settings.data;
+		if (!data) return;
+		draft = untrack(() => syncDraft(draft, loaded, data, downloadDraftOf, downloadChanges));
+		loaded = data;
 	});
 
+	const missingFields = $derived(
+		settings.data ? numberFieldErrors(draft, DOWNLOAD_NUMBER_FIELDS) : {}
+	);
+	const hasEmptyNumber = $derived(Object.keys(missingFields).length > 0);
 	const body = $derived(settings.data ? downloadChanges(draft, settings.data) : {});
 	const dirty = $derived(Object.keys(body).length > 0);
 
@@ -43,16 +55,21 @@
 			stalledTimeoutMinutes?: number;
 			compatRefreshIntervalSeconds?: number;
 		}) => {
-			const { error } = await api.PUT('/api/v1/settings/downloads', { body: patch });
+			const { data, error } = await api.PUT('/api/v1/settings/downloads', { body: patch });
 			if (error) throw problemError(error);
+			return data;
 		},
-		onSuccess: () => {
+		onSuccess: (saved) => {
+			if (saved) {
+				draft = downloadDraftOf(saved);
+				loaded = saved;
+			}
 			failure = '';
 			fieldErrors = {};
 		},
 		onError: (error) => {
 			const applied = applyError(error, {
-				fields: ['stalledTimeoutMinutes', 'compatRefreshIntervalSeconds']
+				fields: DOWNLOAD_NUMBER_FIELDS
 			});
 			fieldErrors = applied.fields;
 			failure = applied.formError;
@@ -78,6 +95,7 @@
 			class="mt-4 grid max-w-xl gap-4"
 			onsubmit={(event) => {
 				event.preventDefault();
+				if (!dirty || hasEmptyNumber || save.isPending) return;
 				save.mutate(body);
 			}}
 		>
@@ -93,7 +111,9 @@
 					disabled={!manage || current.overridden.includes('stalledTimeoutMinutes')}
 					bind:value={draft.stalledTimeoutMinutes}
 				/>
-				<FieldError message={fieldErrors.stalledTimeoutMinutes} />
+				<FieldError
+					message={fieldErrors.stalledTimeoutMinutes ?? missingFields.stalledTimeoutMinutes}
+				/>
 				<p class="text-xs text-muted-foreground">
 					A download with no progress for this long is marked failed. Zero turns the check off.
 				</p>
@@ -113,7 +133,10 @@
 					disabled={!manage || current.overridden.includes('compatRefreshIntervalSeconds')}
 					bind:value={draft.compatRefreshIntervalSeconds}
 				/>
-				<FieldError message={fieldErrors.compatRefreshIntervalSeconds} />
+				<FieldError
+					message={fieldErrors.compatRefreshIntervalSeconds ??
+						missingFields.compatRefreshIntervalSeconds}
+				/>
 				<p class="text-xs text-muted-foreground">
 					Minimum seconds between compatibility-triggered client polls and how long queue reads
 					reuse live status. Zero turns both bounds off.
@@ -126,7 +149,9 @@
 				<p role="alert" class="text-sm text-destructive">{failure}</p>
 			{/if}
 			{#if manage}
-				<Button type="submit" class="w-fit" disabled={!dirty || save.isPending}>Save</Button>
+				<Button type="submit" class="w-fit" disabled={!dirty || hasEmptyNumber || save.isPending}>
+					Save
+				</Button>
 			{/if}
 		</form>
 	{/if}

@@ -6,6 +6,7 @@
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Table from '#lib/components/ui/table/index.js';
 	import { session } from '#lib/session.svelte.js';
+	import { cn } from '#lib/utils.js';
 	import {
 		patchTaskStatus,
 		taskIntervalLabel,
@@ -73,13 +74,14 @@
 					<Table.Head>Interval</Table.Head>
 					<Table.Head>Last run</Table.Head>
 					<Table.Head>Status</Table.Head>
-					<Table.Head>Error</Table.Head>
+					<Table.Head>Detail</Table.Head>
 					<Table.Head>Actions</Table.Head>
 				</Table.Row>
 			</Table.Header>
 			<Table.Body>
 				{#each tasks.data as task (task.name)}
 					{@const running = task.lastStatus === 'running'}
+					{@const failed = task.lastStatus === 'failed'}
 					<Table.Row>
 						<Table.Cell class="font-medium">{task.name}</Table.Cell>
 						<Table.Cell>{taskIntervalLabel(task.intervalSeconds)}</Table.Cell>
@@ -89,7 +91,13 @@
 								{taskStatusLabel(task.lastStatus)}
 							</Badge>
 						</Table.Cell>
-						<Table.Cell class="max-w-xs truncate text-destructive" title={task.lastError ?? ''}>
+						<Table.Cell
+							class={cn(
+								'max-w-xs truncate',
+								failed ? 'text-destructive' : 'text-muted-foreground'
+							)}
+							title={task.lastError ?? ''}
+						>
 							{task.lastError ?? ''}
 						</Table.Cell>
 						<Table.Cell>

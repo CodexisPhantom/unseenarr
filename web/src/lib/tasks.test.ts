@@ -56,6 +56,7 @@ describe('task status helpers', () => {
 		expect(taskStatusLabel('running')).toBe('Running');
 		expect(taskStatusLabel('ok')).toBe('OK');
 		expect(taskStatusLabel('failed')).toBe('Failed');
+		expect(taskStatusLabel('skipped')).toBe('Skipped');
 		expect(taskStatusLabel('weird')).toBe('weird');
 	});
 
@@ -64,6 +65,7 @@ describe('task status helpers', () => {
 		expect(taskStatusBadgeVariant('running')).toBe('secondary');
 		expect(taskStatusBadgeVariant('ok')).toBe('default');
 		expect(taskStatusBadgeVariant('failed')).toBe('destructive');
+		expect(taskStatusBadgeVariant('skipped')).toBe('outline');
 		expect(taskStatusBadgeVariant('weird')).toBe('outline');
 	});
 });
