@@ -208,7 +208,7 @@ and one of these is true:
 
 ## Missing search order
 
-The scheduler records `last_search_at` on each wanted item: a
+The scheduler records `last_search_at` on each wanted item, a
 `movie_profiles` row or an `episodes` row (migration
 `m0048_missing_search_order`). The column is null until the first search.
 Each run orders every wanted item of a monitored movie or show by:
@@ -229,16 +229,20 @@ next cycle instead of holding the front. An item skipped before any search
 flight) keeps its previous time. Because the times are stored in the
 database, the order survives a restart.
 
-When every episode of a season is wanted, the first wanted episode of that
-season in a run searches the season pack first. If a pack is grabbed, that
-search records the time on every wanted episode of the season, because the
-grab covers all of them. If no pack is grabbed, the season search records
-the time on the episode whose turn it is before that episode's in-flight and
-active checks, so the episode moves back even when its own search is then
-skipped. When those checks pass, the episode is then searched on its own in
-the same item turn, and the other wanted episodes of the season keep their
-own turns. One item turn can make up to two indexer searches: the season
-search and the episode search.
+When every episode of a season is wanted, the season pack is searched only
+on the turn of the season's first wanted episode, and only when no wanted
+episode of that season has an active download. The first wanted episode's
+search time is written before the season search call. A grabbed pack marks
+only the wanted episodes its release covers with the new search time and
+skips them for the rest of the run. The other wanted episodes keep their own
+turns. If no pack is grabbed, or the grabbed release does not cover the
+current episode, that episode is searched on its own in the same item turn.
+
+One item turn can make up to two indexer searches, the season search and the
+episode search. Both count in `summary.searched`. When the season search
+reaches the run limit, the current episode's own search still runs, so the
+run can exceed the limit by at most one search. An episode is never stamped
+and then left unsearched because of the limit.
 
 ## Implementation notes
 
