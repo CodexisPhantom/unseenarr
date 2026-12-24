@@ -19,6 +19,8 @@ pub struct Model {
     pub monitored: bool,
     pub added_at: String,
     pub updated_at: String,
+    /// When the missing search last tried this episode (docs/07, "Missing search order").
+    pub last_search_at: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

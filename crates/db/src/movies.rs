@@ -138,6 +138,8 @@ pub struct ProfileLink {
     pub quality_profile_id: i32,
     pub is_primary: bool,
     pub file_id: Option<i32>,
+    /// When the missing search last tried this profile, or `None` before the first try.
+    pub last_search_at: Option<String>,
 }
 
 /// A movie with its tag ids (sorted) and profiles (primary first).
@@ -295,6 +297,7 @@ async fn load(db: &impl ConnectionTrait, scope: Scope<'_>) -> Result<Vec<Movie>,
                 quality_profile_id: profile.quality_profile_id,
                 is_primary: profile.is_primary,
                 file_id: files.get(&profile.id).copied(),
+                last_search_at: profile.last_search_at,
             });
     }
 
@@ -371,6 +374,25 @@ pub async fn wanted(db: &DatabaseConnection, limit: usize) -> Result<Vec<Wanted>
         }
     }
     Ok(wanted)
+}
+
+/// Records when the missing search tried one movie profile (docs/07,
+/// "Missing search order"). A profile id that no longer exists is ignored.
+pub async fn mark_profile_searched(
+    db: &DatabaseConnection,
+    profile_id: i32,
+    searched_at: &str,
+) -> Result<(), DbErr> {
+    let Some(current) = movie_profiles::Entity::find_by_id(profile_id)
+        .one(db)
+        .await?
+    else {
+        return Ok(());
+    };
+    let mut profile: movie_profiles::ActiveModel = current.into();
+    profile.last_search_at = Set(Some(searched_at.to_owned()));
+    profile.update(db).await?;
+    Ok(())
 }
 
 /// Loads one movie with its tags and profiles by TMDB id.
