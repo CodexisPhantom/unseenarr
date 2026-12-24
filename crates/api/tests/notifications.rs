@@ -1614,3 +1614,12 @@ async fn a_sonarr_webhook_target_gets_grab_and_download_payloads() {
         .unwrap();
     assert!(left.is_empty(), "sent deliveries leave the queue");
 }
+
+#[test]
+fn openapi_exposes_every_notification_event() {
+    let document = serde_json::to_value(api::openapi()).unwrap();
+    assert_eq!(
+        document["components"]["schemas"]["NotificationEvent"]["enum"],
+        json!(db::notifications::EVENTS)
+    );
+}

@@ -1,6 +1,8 @@
 //! Notification targets and their delivery (docs/04-database.md,
 //! "Notification tables"). The URL is write-only: it often carries a secret
 //! token, so no response and no audit entry shows it.
+use std::borrow::Cow;
+
 use arr_compat::radarr::dto::MediaInfoResource as RadarrMediaInfo;
 use arr_compat::radarr::map::{FileView, MovieView};
 use arr_compat::radarr::webhook as radarr_webhook;
@@ -16,7 +18,9 @@ use sea_orm::ConnectionTrait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use unseenarr_core::http::check_url_text;
-use utoipa::ToSchema;
+use utoipa::openapi::RefOr;
+use utoipa::openapi::schema::{ObjectBuilder, Schema, Type};
+use utoipa::{PartialSchema, ToSchema};
 
 use crate::AppState;
 use crate::access::{Require, SettingsManage, SettingsRead};
@@ -53,6 +57,26 @@ const MAX_RETRY_SECONDS: i64 = 86_400;
 const BATCH: u64 = 50;
 const MAX_ERROR_CHARS: usize = 500;
 
+/// The selectable notification events as a string enum in OpenAPI, so the
+/// generated TypeScript `NotificationEvent` type cannot drift from `db`.
+pub struct NotificationEventName;
+
+impl PartialSchema for NotificationEventName {
+    fn schema() -> RefOr<Schema> {
+        ObjectBuilder::new()
+            .schema_type(Type::String)
+            .description(Some("One event a notification target can select."))
+            .enum_values(Some(EVENTS.iter().copied()))
+            .into()
+    }
+}
+
+impl ToSchema for NotificationEventName {
+    fn name() -> Cow<'static, str> {
+        Cow::Borrowed("NotificationEvent")
+    }
+}
+
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct NotificationTarget {
@@ -68,6 +92,7 @@ pub struct NotificationTarget {
     /// `request_created`, `request_approved`, `request_denied` and
     /// `request_fulfilled`. The `radarr_webhook` and `sonarr_webhook`
     /// kinds only send `grabbed` and `imported`.
+    #[schema(value_type = Vec<NotificationEventName>)]
     events: Vec<String>,
     enabled: bool,
     created_at: String,
@@ -95,6 +120,7 @@ pub struct NewNotificationTarget {
     /// events in [`db::notifications::EVENTS`]. The `radarr_webhook` and
     /// `sonarr_webhook` kinds only send `grabbed` and `imported`, so the
     /// other events are rejected for them.
+    #[schema(value_type = Vec<NotificationEventName>)]
     events: Vec<String>,
     #[serde(default = "default_true")]
     enabled: bool,
@@ -106,6 +132,7 @@ pub struct NotificationTargetPatch {
     name: Option<String>,
     /// Absent keeps the stored URL.
     url: Option<String>,
+    #[schema(value_type = Option<Vec<NotificationEventName>>)]
     events: Option<Vec<String>>,
     enabled: Option<bool>,
 }

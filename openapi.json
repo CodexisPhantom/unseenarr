@@ -16462,7 +16462,7 @@
           "events": {
             "type": "array",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/NotificationEvent"
             },
             "description": "At least one of `grabbed`, `imported`, `failed` and the request\nevents in [`db::notifications::EVENTS`]. The `radarr_webhook` and\n`sonarr_webhook` kinds only send `grabbed` and `imported`, so the\nother events are rejected for them."
           },
@@ -16833,6 +16833,19 @@
           }
         }
       },
+      "NotificationEvent": {
+        "type": "string",
+        "description": "One event a notification target can select.",
+        "enum": [
+          "grabbed",
+          "imported",
+          "failed",
+          "request_created",
+          "request_approved",
+          "request_denied",
+          "request_fulfilled"
+        ]
+      },
       "NotificationTarget": {
         "type": "object",
         "required": [
@@ -16855,7 +16868,7 @@
           "events": {
             "type": "array",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/NotificationEvent"
             },
             "description": "`grabbed`, `imported`, `failed` and the request events\n`request_created`, `request_approved`, `request_denied` and\n`request_fulfilled`. The `radarr_webhook` and `sonarr_webhook`\nkinds only send `grabbed` and `imported`."
           },
@@ -16895,7 +16908,7 @@
               "null"
             ],
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/NotificationEvent"
             }
           },
           "name": {
