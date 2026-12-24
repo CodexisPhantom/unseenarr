@@ -307,8 +307,9 @@ profile. See [14-compatibility.md](14-compatibility.md), section C.
 1. Start Unseenarr with the same `/data` mount as Radarr.
 2. Import from Radarr, or adopt the folders from disk.
 3. Under Settings, Automation, turn on Pause automatic searches and RSS while
-   both apps run. Unseenarr then skips its missing searches and RSS sync, so
-   only Radarr grabs releases. Manual searches in Unseenarr still work.
+   both apps run. Unseenarr then skips the missing-search task, RSS sync, search
+   on add, failed-download retries and compat search commands, so only Radarr
+   grabs releases. Manual searches in Unseenarr still work.
 4. Give Unseenarr its own qBittorrent category, or reuse Radarr's category
    only after you stop Radarr.
 5. Compare the libraries. Then stop Radarr, turn the pause off under
@@ -364,8 +365,10 @@ the primary profile. See [14-compatibility.md](14-compatibility.md), section C.
 
 Keep Sonarr running until the imported or adopted library checks out. While
 both apps run, turn on Pause automatic searches and RSS under Settings,
-Automation. Stop Sonarr, then turn the pause off before you let Unseenarr
-automation grab episodes into the same folders.
+Automation. Unseenarr then skips the missing-search task, RSS sync, search on
+add, failed-download retries and compat search commands. Stop Sonarr, then turn
+the pause off before you let Unseenarr automation grab episodes into the same
+folders.
 
 ## Import indexers from Prowlarr
 
