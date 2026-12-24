@@ -8,12 +8,6 @@
 	import { Label } from '#lib/components/ui/label/index.js';
 	import { applyError, problemError } from '#lib/problem-errors.js';
 	import { session } from '#lib/session.svelte.js';
-	import {
-		recycleBinChanges,
-		recycleBinDraftOf,
-		type RecycleBinDraft,
-		type RecycleBinSettings
-	} from '#lib/settings-forms.js';
 
 	const manage = $derived(session.can('settings:manage'));
 
@@ -22,24 +16,31 @@
 		queryFn: async () => {
 			const { data, error } = await api.GET('/api/v1/settings/recycle-bin');
 			if (!data) throw new Error(error?.detail ?? 'The recycle bin settings could not be loaded.');
-			return data as RecycleBinSettings;
+			return data;
 		}
 	}));
 
-	let draft = $state<RecycleBinDraft>({
-		path: '',
-		retentionDays: 7,
-		cleanupIntervalHours: 24
-	});
+	let draft = $state({ path: '', retentionDays: 7, cleanupIntervalHours: 24 });
 	let failure = $state('');
 	let fieldErrors = $state<Record<string, string>>({});
 
 	$effect(() => {
-		if (settings.data) draft = recycleBinDraftOf(settings.data);
+		if (settings.data) {
+			draft = {
+				path: settings.data.path,
+				retentionDays: settings.data.retentionDays,
+				cleanupIntervalHours: settings.data.cleanupIntervalHours
+			};
+		}
 	});
 
-	const body = $derived(settings.data ? recycleBinChanges(draft, settings.data) : {});
-	const dirty = $derived(Object.keys(body).length > 0);
+	const dirty = $derived(
+		settings.data
+			? draft.path !== settings.data.path ||
+					draft.retentionDays !== settings.data.retentionDays ||
+					draft.cleanupIntervalHours !== settings.data.cleanupIntervalHours
+			: false
+	);
 
 	const queryClient = useQueryClient();
 	const save = createMutation(() => ({
@@ -83,7 +84,7 @@
 			class="mt-4 grid max-w-xl gap-4"
 			onsubmit={(event) => {
 				event.preventDefault();
-				save.mutate(body);
+				save.mutate(draft);
 			}}
 		>
 			<div class="grid gap-2">

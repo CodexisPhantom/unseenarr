@@ -110,8 +110,8 @@ Settings. A missing row means the default below.
 ADR 0014 plans `trakt.client_id` and `tasks.lists_sync_interval_hours`; neither
 setting exists yet.
 
-A change to a task interval applies to the running scheduler from the next
-wait, without a restart. `automation.paused` is stored in the table, so the
+A change to a task interval applies to the running scheduler without a
+restart. The current wait keeps its start time and takes the new length. `automation.paused` is stored in the table, so the
 pause survives a restart. `UNSEENARR_SETTING_AUTOMATION_PAUSED` overrides it
 like every other setting.
 

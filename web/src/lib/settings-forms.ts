@@ -5,7 +5,6 @@ export type DownloadSettings = components['schemas']['DownloadSettings'];
 export type TaskSettings = components['schemas']['TaskSettings'];
 export type RequestSettings = components['schemas']['RequestSettings'];
 export type ImportSettings = components['schemas']['ImportSettings'];
-export type RecycleBinSettings = components['schemas']['RecycleBinSettings'];
 
 export interface SearchDraft {
 	minimumSeeders: number;
@@ -207,41 +206,6 @@ export function importChanges(draft: ImportDraft, settings: ImportSettings) {
 		!settings.overridden.includes('requestTimeoutSeconds')
 	) {
 		body.requestTimeoutSeconds = draft.requestTimeoutSeconds;
-	}
-	return body;
-}
-
-export interface RecycleBinDraft {
-	path: string;
-	retentionDays: number;
-	cleanupIntervalHours: number;
-}
-
-export function recycleBinDraftOf(settings: RecycleBinSettings): RecycleBinDraft {
-	return {
-		path: settings.path,
-		retentionDays: settings.retentionDays,
-		cleanupIntervalHours: settings.cleanupIntervalHours
-	};
-}
-
-/** Only the changed fields, leaving out fields that the environment sets. */
-export function recycleBinChanges(draft: RecycleBinDraft, settings: RecycleBinSettings) {
-	const body: { path?: string; retentionDays?: number; cleanupIntervalHours?: number } = {};
-	if (draft.path !== settings.path && !settings.overridden.includes('path')) {
-		body.path = draft.path;
-	}
-	if (
-		changedNumber(draft.retentionDays, settings.retentionDays) &&
-		!settings.overridden.includes('retentionDays')
-	) {
-		body.retentionDays = draft.retentionDays;
-	}
-	if (
-		changedNumber(draft.cleanupIntervalHours, settings.cleanupIntervalHours) &&
-		!settings.overridden.includes('cleanupIntervalHours')
-	) {
-		body.cleanupIntervalHours = draft.cleanupIntervalHours;
 	}
 	return body;
 }

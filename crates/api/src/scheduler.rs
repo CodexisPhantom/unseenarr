@@ -805,12 +805,17 @@ async fn task_loop(scheduler: Arc<Scheduler>, task: Task) {
             tracing::warn!(%error, task = %task.name, "store task interval failed");
         }
         // Shutdown wakes the sleep instead of waiting out the interval. A
-        // changed setting also wakes it so the new interval applies from now.
+        // changed setting also wakes it to resolve the interval again. The
+        // wait still counts from here, so saving one setting does not
+        // postpone the other tasks.
+        let waiting_since = tokio::time::Instant::now();
         loop {
+            let remaining =
+                Duration::from_secs(interval.max(1)).saturating_sub(waiting_since.elapsed());
             tokio::select! {
                 biased;
                 _ = scheduler.shutdown.cancelled() => return,
-                _ = tokio::time::sleep(Duration::from_secs(interval.max(1))) => break,
+                _ = tokio::time::sleep(remaining) => break,
                 _ = reschedule.changed(), if setting_driven => {
                     interval = tokio::select! {
                         biased;

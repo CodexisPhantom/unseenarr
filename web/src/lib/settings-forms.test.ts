@@ -5,8 +5,6 @@ import {
 	downloadDraftOf,
 	importChanges,
 	importDraftOf,
-	recycleBinChanges,
-	recycleBinDraftOf,
 	requestChanges,
 	requestDraftOf,
 	searchChanges,
@@ -15,7 +13,6 @@ import {
 	taskDraftOf,
 	type DownloadSettings,
 	type ImportSettings,
-	type RecycleBinSettings,
 	type RequestSettings,
 	type SearchSettings,
 	type TaskSettings
@@ -58,13 +55,6 @@ const importSettings: ImportSettings = {
 	extraFileExtensions: 'srt,ass',
 	requestTimeoutSeconds: 300,
 	filesystemWarning: null,
-	overridden: []
-};
-
-const recycleBin: RecycleBinSettings = {
-	path: '',
-	retentionDays: 7,
-	cleanupIntervalHours: 24,
 	overridden: []
 };
 
@@ -156,15 +146,5 @@ describe('importChanges', () => {
 			skipFreeSpaceCheck: true,
 			extraFileExtensions: 'srt'
 		});
-	});
-});
-
-describe('recycleBinChanges', () => {
-	it('sends changed fields only and skips overridden fields', () => {
-		expect(recycleBinChanges(recycleBinDraftOf(recycleBin), recycleBin)).toEqual({});
-		const settings = { ...recycleBin, overridden: ['path'] };
-		expect(
-			recycleBinChanges({ path: '/data/bin', retentionDays: 14, cleanupIntervalHours: 6 }, settings)
-		).toEqual({ retentionDays: 14, cleanupIntervalHours: 6 });
 	});
 });

@@ -798,3 +798,41 @@ async fn repeated_run_now_triggers_keep_working() {
     }
     scheduler.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reschedule_does_not_postpone_an_unchanged_interval() {
+    let (state, _dir) = temp_state().await;
+    let runs = Arc::new(AtomicUsize::new(0));
+    let task = Task::new(
+        "test.unchanged_interval",
+        Interval::Setting {
+            key: "tasks.test_unchanged_interval",
+            unit_seconds: 1,
+            default_seconds: 2,
+            max_seconds: None,
+        },
+        handler({
+            let runs = runs.clone();
+            move || {
+                let runs = runs.clone();
+                async move {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    Ok(None)
+                }
+            }
+        }),
+    );
+    let scheduler = Scheduler::with_tasks(state.clone(), vec![task])
+        .await
+        .unwrap();
+    scheduler.spawn();
+
+    // Saves arrive more often than the interval, as they do when a person
+    // edits several settings in a row.
+    wait_until("a second run", || {
+        scheduler.reschedule();
+        runs.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    scheduler.shutdown().await;
+}
