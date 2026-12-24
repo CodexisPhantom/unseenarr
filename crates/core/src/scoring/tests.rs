@@ -795,6 +795,10 @@ fn rejection_codes_and_reasons_are_stable_and_distinct() {
         assert_eq!(rejection.to_string(), rejection.reason());
     }
     assert_eq!(codes.len(), all.len());
+    assert_eq!(
+        R::IndexerTags.reason(),
+        "Indexer tags do not match any tag on the movie or show"
+    );
 }
 
 #[test]
@@ -1950,23 +1954,77 @@ fn a_matching_episode_release_is_accepted() {
 }
 
 #[test]
-fn tv_indexer_tags_must_share_a_show_tag() {
+fn a_tagged_indexer_without_a_shared_show_tag_is_rejected() {
     let title = "Example.Show.S01E02.1080p.WEBDL.x264-GRP";
     let mut fixture = TvFixture::new();
     fixture.show_tags = vec![1];
     fixture.indexer_tags = vec![2];
     assert_eq!(fixture.decide(title, 3000).rejections, vec![R::IndexerTags]);
+}
 
+#[test]
+fn a_tagged_indexer_is_rejected_when_the_show_has_no_tags() {
+    let title = "Example.Show.S01E02.1080p.WEBDL.x264-GRP";
+    let mut fixture = TvFixture::new();
     fixture.show_tags = vec![];
     fixture.indexer_tags = vec![1];
     assert_eq!(fixture.decide(title, 3000).rejections, vec![R::IndexerTags]);
+}
 
+#[test]
+fn an_indexer_sharing_a_show_tag_is_accepted() {
+    let title = "Example.Show.S01E02.1080p.WEBDL.x264-GRP";
+    let mut fixture = TvFixture::new();
     fixture.show_tags = vec![1];
     fixture.indexer_tags = vec![2, 1];
     assert!(fixture.decide(title, 3000).accepted());
+}
 
+#[test]
+fn an_untagged_indexer_is_accepted() {
+    let title = "Example.Show.S01E02.1080p.WEBDL.x264-GRP";
+    let mut fixture = TvFixture::new();
+    fixture.show_tags = vec![1];
     fixture.indexer_tags = vec![];
     assert!(fixture.decide(title, 3000).accepted());
+}
+
+#[test]
+fn a_season_search_rejects_a_tagged_indexer_without_a_shared_show_tag() {
+    let mut fixture = TvFixture::new();
+    fixture.show_tags = vec![1];
+    fixture.indexer_tags = vec![2];
+    let decision = fixture.decide_target(
+        "Example.Show.S01.1080p.WEBDL.x264-GRP",
+        9000,
+        TvTarget::Season(1),
+    );
+    assert_eq!(decision.rejections, vec![R::IndexerTags]);
+}
+
+#[test]
+fn every_broken_tv_rule_is_listed_in_the_order_of_the_doc() {
+    let mut fixture = TvFixture::new();
+    fixture.manual_override = true;
+    fixture.existing.insert(
+        2,
+        TvExisting {
+            existing: Existing {
+                quality: Quality::WebDl1080p,
+                version: 1,
+                custom_format_score: 0,
+            },
+            covers: 1,
+        },
+    );
+    fixture.show_tags = vec![1];
+    fixture.indexer_tags = vec![2];
+    fixture.protocol_preference = ProtocolPreference::OnlyUsenet;
+    let decision = fixture.decide("Example.Show.S01E02.1080p.WEBDL.x264-GRP", 3000);
+    assert_eq!(
+        decision.rejections,
+        vec![R::NotAnUpgrade, R::IndexerTags, R::ProtocolNotAllowed]
+    );
 }
 
 #[test]
