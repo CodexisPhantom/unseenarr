@@ -611,25 +611,61 @@ async fn grab_show_season(
     let mut grabbed = 0usize;
     let mut retry_indexers = Vec::new();
     for profile_choice in profile_choices {
-        let input = tv_scoring_input(state, show.id, profile_choice)
-            .await
-            .map_err(|problem| problem.detail.unwrap_or(problem.title))?;
-        let existing =
-            existing_episode_files(state, show.id, input.show_profile_id, &input.scored_formats)
-                .await
-                .map_err(|problem| problem.detail.unwrap_or(problem.title))?;
-        let active: Vec<i32> = db::downloads::list_active(&state.db)
-            .await
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .filter(|row| {
-                row.show_id == Some(show.id)
-                    && input
-                        .show_profile_id
-                        .is_none_or(|link| row.download.show_profile_id == Some(link))
-            })
-            .flat_map(|row| row.episode_ids)
-            .collect();
+        let input = match tv_scoring_input(state, show.id, profile_choice).await {
+            Ok(input) => input,
+            Err(problem) => {
+                tracing::warn!(
+                    show_id = show.id,
+                    season,
+                    profile_id = ?profile_choice,
+                    detail = %problem.title,
+                    "RSS sync cannot score the show profile"
+                );
+                continue;
+            }
+        };
+        let existing = match existing_episode_files(
+            state,
+            show.id,
+            input.show_profile_id,
+            &input.scored_formats,
+        )
+        .await
+        {
+            Ok(existing) => existing,
+            Err(problem) => {
+                tracing::warn!(
+                    show_id = show.id,
+                    season,
+                    profile_id = ?profile_choice,
+                    detail = %problem.title,
+                    "RSS sync cannot read the show profile's episode files"
+                );
+                continue;
+            }
+        };
+        let active: Vec<i32> = match db::downloads::list_active(&state.db).await {
+            Ok(rows) => rows
+                .into_iter()
+                .filter(|row| {
+                    row.show_id == Some(show.id)
+                        && input
+                            .show_profile_id
+                            .is_none_or(|link| row.download.show_profile_id == Some(link))
+                })
+                .flat_map(|row| row.episode_ids)
+                .collect(),
+            Err(error) => {
+                tracing::warn!(
+                    show_id = show.id,
+                    season,
+                    profile_id = ?profile_choice,
+                    %error,
+                    "RSS sync cannot check active show downloads"
+                );
+                continue;
+            }
+        };
         let context = TvContext {
             show: TvShow {
                 title: &show.title,
@@ -683,13 +719,24 @@ async fn grab_show_season(
             decision.quality.id(),
             decision.custom_format_score(),
         );
-        if let Some(message) = active_download(state, &cached)
-            .await
-            .map_err(|problem| problem.detail.unwrap_or(problem.title))?
-        {
+        let active_message = match active_download(state, &cached).await {
+            Ok(message) => message,
+            Err(problem) => {
+                tracing::warn!(
+                    show_id = show.id,
+                    season,
+                    profile_id = ?profile_choice,
+                    detail = %problem.title,
+                    "RSS sync cannot check whether the show already has an active download"
+                );
+                continue;
+            }
+        };
+        if let Some(message) = active_message {
             tracing::warn!(
                 show_id = show.id,
                 season,
+                profile_id = ?profile_choice,
                 message,
                 "RSS sync skipped the grab because the show already has an active download"
             );

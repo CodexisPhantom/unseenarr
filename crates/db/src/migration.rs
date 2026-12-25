@@ -58,6 +58,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0046DownloadActiveHashUnique),
             Box::new(M0047DownloadClientItemAdded),
             Box::new(M0048MissingSearchOrder),
+            // 0049 through 0052 are reserved for parallel branches.
             Box::new(M0050ShowProfileSearchOrder),
         ]
     }
@@ -3436,6 +3437,16 @@ impl MigrationTrait for M0050ShowProfileSearchOrder {
             manager,
             "CREATE INDEX IF NOT EXISTS episode_profile_searches_episode_id_idx \
              ON episode_profile_searches (episode_id)",
+        )
+        .await?;
+        execute_sql(
+            manager,
+            "INSERT OR IGNORE INTO episode_profile_searches \
+             (show_profile_id, episode_id, last_search_at) \
+             SELECT show_profiles.id, episodes.id, episodes.last_search_at \
+             FROM show_profiles \
+             JOIN episodes ON episodes.show_id = show_profiles.show_id \
+             WHERE show_profiles.is_primary = 1 AND episodes.last_search_at IS NOT NULL",
         )
         .await
     }

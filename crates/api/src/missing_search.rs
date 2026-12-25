@@ -20,7 +20,7 @@ use chrono::Utc;
 use serde::Serialize;
 use unseenarr_core::availability::is_available;
 use unseenarr_core::permission::Permission;
-use unseenarr_core::scoring::{TvTarget, episode_is_wanted};
+use unseenarr_core::scoring::{TvExisting, TvTarget, episode_is_wanted};
 use utoipa::ToSchema;
 
 use crate::AppState;
@@ -91,12 +91,7 @@ async fn mark_show_episodes_searched(
     episode_ids: &[i32],
     searched_at: &str,
 ) -> Result<(), String> {
-    if let Some(link) = show_profile_id {
-        db::shows::mark_profile_episodes_searched(&state.db, link, episode_ids, searched_at)
-            .await
-            .map_err(|error| error.to_string())?;
-    }
-    db::shows::mark_episodes_searched(&state.db, episode_ids, searched_at)
+    db::shows::mark_show_episodes_searched(&state.db, show_profile_id, episode_ids, searched_at)
         .await
         .map_err(|error| error.to_string())
 }
@@ -110,24 +105,14 @@ struct WantedShow {
     wanted_ids: HashSet<i32>,
 }
 
-fn wanted_show_from(
-    show: db::entities::shows::Model,
-    is_primary: bool,
+fn wanted_episode_ids(
+    episodes: &[db::entities::episodes::Model],
+    existing: &HashMap<i32, TvExisting>,
     input: &TvScoringInput,
-    episodes: Vec<db::entities::episodes::Model>,
-    files: &[db::entities::episode_files::Model],
-    links_by_file: &HashMap<i32, Vec<i32>>,
     today: &str,
-) -> WantedShow {
-    let existing = existing_episode_files_from(
-        files,
-        links_by_file,
-        input.show_profile_id,
-        &input.scored_formats,
-    );
-    let refs = tv_episode_refs(&episodes);
-    let wanted_ids: HashSet<i32> = refs
-        .iter()
+) -> HashSet<i32> {
+    let refs = tv_episode_refs(episodes);
+    refs.iter()
         .zip(episodes.iter())
         .filter(|(episode, _)| {
             episode_is_wanted(
@@ -139,15 +124,54 @@ fn wanted_show_from(
             )
         })
         .map(|(episode, _)| episode.id)
-        .collect();
-    WantedShow {
-        show,
+        .collect()
+}
+
+fn whole_season_wanted(
+    episodes: &[db::entities::episodes::Model],
+    wanted_ids: &HashSet<i32>,
+    season: i32,
+) -> bool {
+    let mut any = false;
+    for episode in episodes
+        .iter()
+        .filter(|episode| episode.season_number == season)
+    {
+        any = true;
+        if !wanted_ids.contains(&episode.id) {
+            return false;
+        }
+    }
+    any
+}
+
+fn wanted_show_from(
+    show: &db::entities::shows::Model,
+    is_primary: bool,
+    input: &TvScoringInput,
+    episodes: &[db::entities::episodes::Model],
+    files: &[db::entities::episode_files::Model],
+    links_by_file: &HashMap<i32, Vec<i32>>,
+    today: &str,
+) -> Option<WantedShow> {
+    let existing = existing_episode_files_from(
+        files,
+        links_by_file,
+        input.show_profile_id,
+        &input.scored_formats,
+    );
+    let wanted_ids = wanted_episode_ids(episodes, &existing, input, today);
+    if wanted_ids.is_empty() {
+        return None;
+    }
+    Some(WantedShow {
+        show: show.clone(),
         show_profile_id: input.show_profile_id,
         quality_profile_id: input.quality_profile_id,
         is_primary,
-        episodes,
+        episodes: episodes.to_vec(),
         wanted_ids,
-    }
+    })
 }
 
 fn season_wanted_ids(show: &WantedShow, season: i32) -> Vec<i32> {
@@ -159,18 +183,7 @@ fn season_wanted_ids(show: &WantedShow, season: i32) -> Vec<i32> {
 }
 
 fn season_whole_wanted(show: &WantedShow, season: i32) -> bool {
-    let mut any = false;
-    for episode in show
-        .episodes
-        .iter()
-        .filter(|episode| episode.season_number == season)
-    {
-        any = true;
-        if !show.wanted_ids.contains(&episode.id) {
-            return false;
-        }
-    }
-    any
+    whole_season_wanted(&show.episodes, &show.wanted_ids, season)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -325,24 +338,24 @@ pub async fn run(state: &AppState) -> Result<SearchSummary, String> {
                     Err(problem) => {
                         tracing::warn!(
                             show_id,
+                            profile_id = ?profile_choice,
                             detail = %problem.title,
                             "missing search could not read the show's wanted episodes"
                         );
                         continue;
                     }
                 };
-                let context = wanted_show_from(
-                    show.clone(),
+                let Some(context) = wanted_show_from(
+                    &show,
                     is_primary,
                     &input,
-                    show_episodes.clone(),
+                    &show_episodes,
                     &show_files,
                     &links_by_file,
                     &today,
-                );
-                if context.wanted_ids.is_empty() {
+                ) else {
                     continue;
-                }
+                };
                 let show_index = shows.len();
                 shows.push(context);
                 let show_context = &shows[show_index];
@@ -351,16 +364,7 @@ pub async fn run(state: &AppState) -> Result<SearchSummary, String> {
                         continue;
                     }
                     let last_search_at = match show_context.show_profile_id {
-                        Some(link) => profile_search_times
-                            .get(&(link, episode.id))
-                            .cloned()
-                            .or_else(|| {
-                                if is_primary {
-                                    episode.last_search_at.clone()
-                                } else {
-                                    None
-                                }
-                            }),
+                        Some(link) => profile_search_times.get(&(link, episode.id)).cloned(),
                         None => episode.last_search_at.clone(),
                     };
                     queue.push(RunItem {
@@ -691,6 +695,7 @@ pub(crate) async fn search_show_missing(
             Err(problem) => {
                 tracing::warn!(
                     show_id = show.id,
+                    profile_id = ?profile_choice,
                     detail = %problem.title,
                     "missing episode search could not read the quality profile"
                 );
@@ -709,27 +714,14 @@ pub(crate) async fn search_show_missing(
             Err(problem) => {
                 tracing::warn!(
                     show_id = show.id,
+                    profile_id = ?profile_choice,
                     detail = %problem.title,
                     "missing episode search could not read episode files"
                 );
                 continue;
             }
         };
-        let refs = tv_episode_refs(&episodes);
-        let wanted_ids: HashSet<i32> = refs
-            .iter()
-            .zip(episodes.iter())
-            .filter(|(episode, _)| {
-                episode_is_wanted(
-                    episode,
-                    existing.get(&episode.id).map(|file| file.existing),
-                    &input.profile,
-                    input.upgrade_allowed,
-                    &today,
-                )
-            })
-            .map(|(episode, _)| episode.id)
-            .collect();
+        let wanted_ids = wanted_episode_ids(&episodes, &existing, &input, &today);
         let mut by_season: BTreeMap<i32, Vec<db::entities::episodes::Model>> = BTreeMap::new();
         for episode in episodes
             .iter()
@@ -744,14 +736,7 @@ pub(crate) async fn search_show_missing(
             if summary.searched as usize >= max_searches {
                 break;
             }
-            let season_episodes: Vec<_> = episodes
-                .iter()
-                .filter(|episode| episode.season_number == *season)
-                .collect();
-            let whole_season_wanted = !season_episodes.is_empty()
-                && season_episodes
-                    .iter()
-                    .all(|episode| wanted_ids.contains(&episode.id));
+            let whole_season_wanted = whole_season_wanted(&episodes, &wanted_ids, *season);
             let mut grabbed_episodes: HashSet<i32> = HashSet::new();
             if whole_season_wanted
                 && let Some(_season_guard) =
@@ -909,37 +894,12 @@ pub(crate) async fn search_tv_episodes(
                 {
                     Ok(existing) => {
                         let today = today();
-                        let refs = tv_episode_refs(&episodes);
-                        let wanted_ids: HashSet<i32> = refs
-                            .iter()
-                            .zip(episodes.iter())
-                            .filter(|(episode, _)| {
-                                episode_is_wanted(
-                                    episode,
-                                    existing.get(&episode.id).map(|file| file.existing),
-                                    &input.profile,
-                                    input.upgrade_allowed,
-                                    &today,
-                                )
-                            })
-                            .map(|(episode, _)| episode.id)
-                            .collect();
-                        let mut seasons: HashSet<i32> = episodes
+                        let wanted_ids = wanted_episode_ids(&episodes, &existing, &input, &today);
+                        episodes
                             .iter()
                             .map(|episode| episode.season_number)
-                            .collect();
-                        seasons.retain(|season| {
-                            let mut any = false;
-                            let whole = episodes
-                                .iter()
-                                .filter(|episode| episode.season_number == *season)
-                                .all(|episode| {
-                                    any = true;
-                                    wanted_ids.contains(&episode.id)
-                                });
-                            any && whole
-                        });
-                        seasons
+                            .filter(|season| whole_season_wanted(&episodes, &wanted_ids, *season))
+                            .collect()
                     }
                     Err(problem) => {
                         tracing::warn!(

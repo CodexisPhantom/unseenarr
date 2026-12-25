@@ -241,6 +241,14 @@ pub async fn mark_episodes_searched(
     ids: &[i32],
     searched_at: &str,
 ) -> Result<(), DbErr> {
+    mark_episodes_searched_in(db, ids, searched_at).await
+}
+
+async fn mark_episodes_searched_in(
+    conn: &impl ConnectionTrait,
+    ids: &[i32],
+    searched_at: &str,
+) -> Result<(), DbErr> {
     if ids.is_empty() {
         return Ok(());
     }
@@ -250,7 +258,7 @@ pub async fn mark_episodes_searched(
             Some(searched_at.to_owned()).into(),
         )
         .filter(episodes::Column::Id.is_in(ids.iter().copied()))
-        .exec(db)
+        .exec(conn)
         .await?;
     Ok(())
 }
@@ -278,19 +286,46 @@ pub async fn profile_episode_search_times(
         .collect())
 }
 
-/// Records the missing-search time for every episode of one show profile.
-pub async fn mark_profile_episodes_searched(
+/// Records the missing-search time on the episodes and, when the show has a
+/// profile link, on each episode and show profile pair, in one transaction.
+pub async fn mark_show_episodes_searched(
     db: &DatabaseConnection,
+    show_profile_id: Option<i32>,
+    episode_ids: &[i32],
+    searched_at: &str,
+) -> Result<(), DbErr> {
+    if episode_ids.is_empty() {
+        return Ok(());
+    }
+    let txn = db.begin().await?;
+    if let Some(show_profile_id) = show_profile_id {
+        mark_profile_episodes_searched_in(&txn, show_profile_id, episode_ids, searched_at).await?;
+    }
+    mark_episodes_searched_in(&txn, episode_ids, searched_at).await?;
+    txn.commit().await?;
+    Ok(())
+}
+
+async fn mark_profile_episodes_searched_in(
+    conn: &impl ConnectionTrait,
     show_profile_id: i32,
     episode_ids: &[i32],
     searched_at: &str,
 ) -> Result<(), DbErr> {
-    for episode_id in episode_ids {
-        episode_profile_searches::Entity::insert(episode_profile_searches::ActiveModel {
+    let mut seen = std::collections::HashSet::new();
+    let models: Vec<_> = episode_ids
+        .iter()
+        .filter(|episode_id| seen.insert(**episode_id))
+        .map(|episode_id| episode_profile_searches::ActiveModel {
             show_profile_id: Set(show_profile_id),
             episode_id: Set(*episode_id),
             last_search_at: Set(Some(searched_at.to_owned())),
         })
+        .collect();
+    if models.is_empty() {
+        return Ok(());
+    }
+    episode_profile_searches::Entity::insert_many(models)
         .on_conflict(
             OnConflict::columns([
                 episode_profile_searches::Column::ShowProfileId,
@@ -299,9 +334,8 @@ pub async fn mark_profile_episodes_searched(
             .update_column(episode_profile_searches::Column::LastSearchAt)
             .to_owned(),
         )
-        .exec_without_returning(db)
+        .exec_without_returning(conn)
         .await?;
-    }
     Ok(())
 }
 
@@ -3630,5 +3664,56 @@ mod tests {
         shows::Entity::delete_by_id(id).exec(&hold).await.unwrap();
         hold.commit().await.unwrap();
         assert!(matches!(added.await.unwrap(), Err(ShowError::NotFound)));
+    }
+
+    #[tokio::test]
+    async fn mark_show_episodes_searched_writes_both_rows_or_neither() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let id = show(&db, Some(1), None, "alpha", root).await;
+        let any = profile(&db, "Search Any").await;
+        attach_profile(&db, id, any, true).await;
+        season(&db, id, 1, true).await;
+        let first = episode(&db, id, 1, 1, true).await;
+        let link = profiles_of(&db, id).await.unwrap()[0].id;
+        let searched_at = "2026-01-02T00:00:00.000Z";
+
+        let failed =
+            mark_show_episodes_searched(&db, Some(link), &[first, i32::MAX], searched_at).await;
+        assert!(failed.is_err(), "the unknown episode fails the write");
+        assert!(
+            profile_episode_search_times(&db, &[link])
+                .await
+                .unwrap()
+                .is_empty(),
+            "the valid pair is rolled back with the failed one"
+        );
+        let episode = episodes::Entity::find_by_id(first)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            episode.last_search_at, None,
+            "the episode time is written in the same transaction"
+        );
+
+        mark_show_episodes_searched(&db, Some(link), &[first], searched_at)
+            .await
+            .unwrap();
+        assert_eq!(
+            profile_episode_search_times(&db, &[link])
+                .await
+                .unwrap()
+                .get(&(link, first))
+                .map(String::as_str),
+            Some(searched_at)
+        );
+        let episode = episodes::Entity::find_by_id(first)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(episode.last_search_at.as_deref(), Some(searched_at));
     }
 }

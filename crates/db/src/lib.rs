@@ -1488,6 +1488,136 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn m0050_searches_are_per_show_profile_and_follow_deletes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        migration::Migrator::up(&db, Some(48)).await.unwrap();
+        let backend = db.get_database_backend();
+        for sql in [
+            "INSERT INTO root_folders (id, path, created_at) VALUES (1, '/media', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO shows (id, tvdb_id, metadata_provider, title, sort_title, year, status, series_type, root_folder_id, folder_name, monitored, monitor_new_items, added_at, updated_at) \
+             VALUES (1, 78804, 'tvdb', 'Example Show', 'example show', 2026, 'continuing', 'standard', 1, 'Example Show', 1, 'all', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO seasons (show_id, season_number, monitored) VALUES (1, 1, 1)",
+            "INSERT INTO episodes (id, show_id, season_number, episode_number, title, monitored, added_at, updated_at, last_search_at) \
+             VALUES (1, 1, 1, 1, 'Episode 1', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z')",
+            "INSERT INTO episodes (id, show_id, season_number, episode_number, title, monitored, added_at, updated_at, last_search_at) \
+             VALUES (2, 1, 1, 2, 'Episode 2', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', NULL)",
+            "INSERT INTO quality_profiles (id, name, media_kind, upgrade_allowed, cutoff_quality_id, items, created_at, updated_at) \
+             VALUES (900, 'Second', 'show', 0, 7, '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO show_profiles (id, show_id, quality_profile_id, is_primary, created_at) \
+             SELECT 1, 1, id, 1, '2026-01-01T00:00:00.000Z' FROM quality_profiles WHERE media_kind = 'show' AND name = 'Any'",
+            "INSERT INTO show_profiles (id, show_id, quality_profile_id, is_primary, created_at) \
+             VALUES (2, 1, 900, 0, '2026-01-01T00:00:00.000Z')",
+        ] {
+            db.execute_raw(Statement::from_string(backend, sql.to_owned()))
+                .await
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        assert!(
+            table_columns(&db, "episode_profile_searches")
+                .await
+                .is_empty(),
+            "m0050 creates the table"
+        );
+
+        migration::Migrator::up(&db, None).await.unwrap();
+        let rows = db
+            .query_all_raw(Statement::from_string(
+                backend,
+                "SELECT show_profile_id, episode_id, last_search_at FROM episode_profile_searches \
+                 ORDER BY show_profile_id, episode_id"
+                    .to_owned(),
+            ))
+            .await
+            .unwrap();
+        let rows: Vec<(i32, i32, Option<String>)> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.try_get("", "show_profile_id").unwrap(),
+                    row.try_get("", "episode_id").unwrap(),
+                    row.try_get("", "last_search_at").unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![(1, 1, Some("2026-01-02T00:00:00.000Z".to_owned()))],
+            "only the primary profile's searched episodes are backfilled"
+        );
+
+        let duplicate = db
+            .execute_raw(Statement::from_string(
+                backend,
+                "INSERT INTO episode_profile_searches (show_profile_id, episode_id, last_search_at) \
+                 VALUES (1, 1, '2026-01-03T00:00:00.000Z')"
+                    .to_owned(),
+            ))
+            .await;
+        assert!(duplicate.is_err(), "the profile and episode are unique");
+
+        db.execute_raw(Statement::from_string(
+            backend,
+            "INSERT INTO episode_profile_searches (show_profile_id, episode_id, last_search_at) \
+             VALUES (2, 1, '2026-01-03T00:00:00.000Z')"
+                .to_owned(),
+        ))
+        .await
+        .unwrap();
+        db.execute_raw(Statement::from_string(
+            backend,
+            "DELETE FROM episodes WHERE id = 1".to_owned(),
+        ))
+        .await
+        .unwrap();
+        let count = db
+            .query_one_raw(Statement::from_string(
+                backend,
+                "SELECT COUNT(*) AS count FROM episode_profile_searches".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<i64>("", "count")
+            .unwrap();
+        assert_eq!(count, 0, "deleting an episode removes its search rows");
+
+        db.execute_raw(Statement::from_string(
+            backend,
+            "INSERT INTO episode_profile_searches (show_profile_id, episode_id, last_search_at) \
+             VALUES (1, 2, '2026-01-03T00:00:00.000Z')"
+                .to_owned(),
+        ))
+        .await
+        .unwrap();
+        db.execute_raw(Statement::from_string(
+            backend,
+            "DELETE FROM show_profiles WHERE id = 1".to_owned(),
+        ))
+        .await
+        .unwrap();
+        let count = db
+            .query_one_raw(Statement::from_string(
+                backend,
+                "SELECT COUNT(*) AS count FROM episode_profile_searches".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<i64>("", "count")
+            .unwrap();
+        assert_eq!(count, 0, "deleting a show profile removes its search rows");
+
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        assert!(
+            table_columns(&db, "episode_profile_searches")
+                .await
+                .is_empty(),
+            "m0050 rolls back"
+        );
+    }
+
+    #[tokio::test]
     async fn m0046_preserves_import_plan_through_up_and_down() {
         let dir = tempfile::tempdir().unwrap();
         let db = open(dir.path()).await.unwrap();
