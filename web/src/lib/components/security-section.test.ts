@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
+import { QueryClient } from '@tanstack/svelte-query';
 import { goto } from '$app/navigation';
 import { cleanup, fireEvent, render, screen, setup } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 import { api } from '#lib/api/client.js';
-import SecuritySection from '#lib/components/security-section.svelte';
+import SecuritySectionTestFixture from '#lib/components/security-section-test-fixture.svelte';
+import { events } from '#lib/events.svelte.js';
 import { session } from '#lib/session.svelte.js';
-import QueryWrapper from '#lib/test-utils/query-wrapper.svelte';
 
 vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
 vi.mock('$app/paths', () => ({
@@ -29,15 +30,55 @@ vi.mock('#lib/auth-client.js', () => ({
 	}
 }));
 
+type Listener = (event: MessageEvent<string>) => void;
+
+class MockEventSource {
+	static instances: MockEventSource[] = [];
+
+	readonly url: string;
+	onopen: ((event: Event) => void) | null = null;
+	onerror: ((event: Event) => void) | null = null;
+	closed = false;
+	private listeners = new Map<string, Set<Listener>>();
+
+	constructor(url: string) {
+		this.url = url;
+		MockEventSource.instances.push(this);
+	}
+
+	addEventListener(type: string, listener: Listener): void {
+		let bucket = this.listeners.get(type);
+		if (!bucket) {
+			bucket = new Set();
+			this.listeners.set(type, bucket);
+		}
+		bucket.add(listener);
+	}
+
+	close(): void {
+		this.closed = true;
+	}
+
+	emitOpen(): void {
+		this.onopen?.(new Event('open'));
+	}
+}
+
 const put = vi.mocked(api.PUT);
+const originalEventSource = globalThis.EventSource;
 
 afterEach(() => {
 	cleanup();
+	events.disconnect();
+	globalThis.EventSource = originalEventSource;
+	vi.mocked(goto).mockReset();
 	session.me = null;
 	vi.clearAllMocks();
 });
 beforeEach(async () => {
 	await setup();
+	MockEventSource.instances = [];
+	globalThis.EventSource = MockEventSource as unknown as typeof EventSource;
 	session.me = {
 		user: {
 			id: 'u1',
@@ -53,8 +94,13 @@ beforeEach(async () => {
 	};
 });
 
-async function fillPasswords(current: string, next: string, confirm: string) {
-	render(SecuritySection, {}, { wrapper: QueryWrapper });
+async function fillPasswords(
+	current: string,
+	next: string,
+	confirm: string,
+	client = new QueryClient()
+) {
+	render(SecuritySectionTestFixture, { props: { client } });
 	await fireEvent.input(screen.getByLabelText('Current password'), {
 		target: { value: current }
 	});
@@ -70,9 +116,23 @@ async function fillPasswords(current: string, next: string, confirm: string) {
 }
 
 describe('SecuritySection password change', () => {
-	it('sends the current and new password and signs out to the login page', async () => {
+	it('sends the password, clears seeded queries before goto and disconnects events', async () => {
 		put.mockResolvedValue({ data: undefined } as never);
-		await fillPasswords('correct horse', 'another long one', 'another long one');
+		const client = new QueryClient();
+		client.setQueryData(['movies'], [{ id: 1 }]);
+		events.connect(client);
+		const source = MockEventSource.instances[0]!;
+		source.emitOpen();
+		expect(events.connected).toBe(true);
+
+		let cachedAtGoto: unknown = 'goto not called';
+		let sourceClosedAtGoto: boolean | undefined;
+		vi.mocked(goto).mockImplementation(async () => {
+			cachedAtGoto = client.getQueryData(['movies']);
+			sourceClosedAtGoto = source.closed;
+		});
+
+		await fillPasswords('correct horse', 'another long one', 'another long one', client);
 
 		await vi.waitFor(() =>
 			expect(put).toHaveBeenCalledWith('/api/v1/me/password', {
@@ -82,6 +142,10 @@ describe('SecuritySection password change', () => {
 		await vi.waitFor(() =>
 			expect(goto).toHaveBeenCalledWith('/login?passwordChanged=1', { invalidateAll: true })
 		);
+		expect(cachedAtGoto).toBeUndefined();
+		expect(sourceClosedAtGoto).toBe(true);
+		expect(client.getQueryData(['movies'])).toBeUndefined();
+		expect(events.connected).toBe(false);
 		expect(session.me).toBeNull();
 	});
 
@@ -93,6 +157,11 @@ describe('SecuritySection password change', () => {
 	});
 
 	it('shows the current password refusal from the server and stays signed in', async () => {
+		const client = new QueryClient();
+		client.setQueryData(['movies'], [{ id: 1 }]);
+		events.connect(client);
+		const source = MockEventSource.instances[0]!;
+		source.emitOpen();
 		put.mockResolvedValue({
 			data: undefined,
 			error: {
@@ -105,7 +174,7 @@ describe('SecuritySection password change', () => {
 				]
 			}
 		} as never);
-		await fillPasswords('not the password', 'another long one', 'another long one');
+		await fillPasswords('not the password', 'another long one', 'another long one', client);
 
 		expect(await screen.findByText('The current password is wrong')).toBeTruthy();
 		const current = screen.getByLabelText('Current password');
@@ -113,10 +182,13 @@ describe('SecuritySection password change', () => {
 		expect(current.getAttribute('aria-describedby')).toBeTruthy();
 		expect(session.me).not.toBeNull();
 		expect(goto).not.toHaveBeenCalled();
+		expect(client.getQueryData(['movies'])).toEqual([{ id: 1 }]);
+		expect(events.connected).toBe(true);
+		expect(source.closed).toBe(false);
 	});
 
 	it('links the new password rule to its input', () => {
-		render(SecuritySection, {}, { wrapper: QueryWrapper });
+		render(SecuritySectionTestFixture, { props: { client: new QueryClient() } });
 		const input = screen.getByLabelText('New password');
 		const hint = screen.getByText('10 to 128 characters.');
 		expect(hint.id).toBe('new-password-hint');

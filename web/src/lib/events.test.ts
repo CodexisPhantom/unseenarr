@@ -1,4 +1,4 @@
-import type { QueryClient } from '@tanstack/svelte-query';
+import { QueryClient, QueryObserver } from '@tanstack/svelte-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 import {
 	INITIAL_BACKOFF_MS,
@@ -9,7 +9,21 @@ import {
 	requestUpdatedQueryKeys,
 	showUpdatedQueryKeys
 } from './events.svelte.js';
-import { session } from './session.svelte.js';
+import { session, type Me } from './session.svelte.js';
+
+const reloadedMe: Me = {
+	user: {
+		id: 'u1',
+		name: 'Member',
+		email: 'member@example.com',
+		twoFactorEnabled: false,
+		twoFactorRequired: false
+	},
+	roles: [],
+	isOwner: false,
+	permissions: [],
+	scopedPermissions: []
+};
 
 type Listener = (event: MessageEvent<string>) => void;
 
@@ -60,9 +74,11 @@ class MockEventSource {
 
 function makeQueryClient() {
 	const invalidateQueries = vi.fn().mockResolvedValue(undefined);
+	const resetQueries = vi.fn().mockResolvedValue(undefined);
 	return {
-		client: { invalidateQueries } as unknown as QueryClient,
-		invalidateQueries
+		client: { invalidateQueries, resetQueries } as unknown as QueryClient,
+		invalidateQueries,
+		resetQueries
 	};
 }
 
@@ -116,9 +132,9 @@ describe('events', () => {
 		expect(MockEventSource.instances[0]?.closed).toBe(true);
 	});
 
-	it('invalidates matching queries and reloads session on events', () => {
-		const { client, invalidateQueries } = makeQueryClient();
-		const loadSpy = vi.spyOn(session, 'load').mockResolvedValue(null);
+	it('invalidates matching queries and reloads session on events', async () => {
+		const { client, invalidateQueries, resetQueries } = makeQueryClient();
+		const loadSpy = vi.spyOn(session, 'load').mockResolvedValue(reloadedMe);
 
 		events.connect(client);
 		const source = MockEventSource.instances[0]!;
@@ -158,6 +174,129 @@ describe('events', () => {
 
 		source.emitEvent('permissions.changed', {});
 		expect(loadSpy).toHaveBeenCalledTimes(1);
+		await vi.waitFor(() => expect(resetQueries).toHaveBeenCalledTimes(1));
+	});
+
+	it('reloads the session before resetting queries on permissions.changed', async () => {
+		const { client, resetQueries } = makeQueryClient();
+		let resolveLoad: ((value: Me | null) => void) | undefined;
+		const loadSpy = vi.spyOn(session, 'load').mockImplementation(
+			() =>
+				new Promise((resolve) => {
+					resolveLoad = resolve;
+				})
+		);
+
+		events.connect(client);
+		const source = MockEventSource.instances[0]!;
+		source.emitOpen();
+		source.emitEvent('permissions.changed', {});
+
+		expect(loadSpy).toHaveBeenCalledTimes(1);
+		expect(resetQueries).not.toHaveBeenCalled();
+
+		resolveLoad?.(reloadedMe);
+		await vi.waitFor(() => expect(resetQueries).toHaveBeenCalledTimes(1));
+	});
+
+	it('does not reset queries when the session reload returns null', async () => {
+		const { client, resetQueries } = makeQueryClient();
+		const loadSpy = vi.spyOn(session, 'load').mockResolvedValue(null);
+
+		events.connect(client);
+		const source = MockEventSource.instances[0]!;
+		source.emitOpen();
+		source.emitEvent('permissions.changed', {});
+
+		await vi.waitFor(() => expect(loadSpy).toHaveBeenCalledTimes(1));
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(resetQueries).not.toHaveBeenCalled();
+	});
+
+	it('does not reset queries from a pending reload after the events source changes', async () => {
+		const userA = makeQueryClient();
+		const userB = makeQueryClient();
+		let resolveLoad: ((value: Me | null) => void) | undefined;
+		vi.spyOn(session, 'load').mockImplementation(
+			() =>
+				new Promise((resolve) => {
+					resolveLoad = resolve;
+				})
+		);
+
+		events.connect(userA.client);
+		const sourceA = MockEventSource.instances[0]!;
+		sourceA.emitOpen();
+		sourceA.emitEvent('permissions.changed', {});
+
+		events.disconnect();
+		events.connect(userB.client);
+
+		resolveLoad?.(reloadedMe);
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(userA.resetQueries).not.toHaveBeenCalled();
+		expect(userB.resetQueries).not.toHaveBeenCalled();
+	});
+
+	it('does not reset queries from a pending reload after disconnect', async () => {
+		const { client, resetQueries } = makeQueryClient();
+		let resolveLoad: ((value: Me | null) => void) | undefined;
+		vi.spyOn(session, 'load').mockImplementation(
+			() =>
+				new Promise((resolve) => {
+					resolveLoad = resolve;
+				})
+		);
+
+		events.connect(client);
+		const source = MockEventSource.instances[0]!;
+		source.emitOpen();
+		source.emitEvent('permissions.changed', {});
+
+		events.disconnect();
+		resolveLoad?.(reloadedMe);
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(resetQueries).not.toHaveBeenCalled();
+	});
+
+	it('clears cached data and refetches active queries on permissions.changed', async () => {
+		vi.useRealTimers();
+		vi.spyOn(session, 'load').mockResolvedValue(reloadedMe);
+		let resolveSecond: ((value: string) => void) | undefined;
+		const queryFn = vi
+			.fn()
+			.mockResolvedValueOnce('first')
+			.mockImplementationOnce(
+				() =>
+					new Promise<string>((resolve) => {
+						resolveSecond = resolve;
+					})
+			);
+		const client = new QueryClient({
+			defaultOptions: { queries: { retry: false, staleTime: Infinity } }
+		});
+		const observer = new QueryObserver(client, { queryKey: ['movies'], queryFn });
+		const unsubscribe = observer.subscribe(() => {});
+
+		await vi.waitFor(() => expect(observer.getCurrentResult().data).toBe('first'));
+		expect(queryFn).toHaveBeenCalledTimes(1);
+
+		events.connect(client);
+		const source = MockEventSource.instances[0]!;
+		source.emitOpen();
+		source.emitEvent('permissions.changed', {});
+
+		await vi.waitFor(() => expect(queryFn).toHaveBeenCalledTimes(2));
+		await vi.waitFor(() => expect(observer.getCurrentResult().data).toBeUndefined());
+		resolveSecond?.('second');
+		await vi.waitFor(() => expect(observer.getCurrentResult().data).toBe('second'));
+		expect(client.getQueryData(['movies'])).toBe('second');
+
+		unsubscribe();
+		client.clear();
 	});
 
 	it('maps a movie update to its movie query key', () => {

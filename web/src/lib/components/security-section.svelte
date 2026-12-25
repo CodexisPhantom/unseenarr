@@ -11,6 +11,7 @@
 	import { Input } from '#lib/components/ui/input/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
 	import * as Select from '#lib/components/ui/select/index.js';
+	import { events } from '#lib/events.svelte.js';
 	import { applyError, problemError } from '#lib/problem-errors.js';
 	import { session } from '#lib/session.svelte.js';
 
@@ -121,6 +122,8 @@
 			currentPassword = '';
 			newPassword = '';
 			confirmPassword = '';
+			events.disconnect();
+			queryClient.clear();
 			session.me = null;
 			await goto(resolve('/login?passwordChanged=1'), { invalidateAll: true });
 		},

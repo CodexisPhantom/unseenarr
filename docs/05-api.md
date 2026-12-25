@@ -509,7 +509,7 @@ caller's permissions at send time.
 | `movie.updated` | movie id | `library:read` |
 | `request.updated` | request id, new state | the requester, and holders of `requests:approve` in the request's library (ADR 0013) |
 | `task.status` | task name, status | `system:tasks` |
-| `permissions.changed` | user id; the client reloads `/me` | the affected user only |
+| `permissions.changed` | user id; the client reloads `/me` and resets cached queries | the affected user only |
 
 The stream has no replay buffer and ignores `Last-Event-ID`: a reconnect
 starts with new events only, and clients resync by refetching. A
