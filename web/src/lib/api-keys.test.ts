@@ -32,6 +32,12 @@ describe('apiKeyPresets', () => {
 		]);
 	});
 
+	it('describes the clients and settings reads in the read-only preset', () => {
+		expect(preset('Read-only').description).toBe(
+			'Browse the library and see downloads, indexers, clients, profiles and settings.'
+		);
+	});
+
 	it('matches the documented Seerr permission list', () => {
 		expect(preset('Seerr').permissions).toEqual([
 			'settings:read',

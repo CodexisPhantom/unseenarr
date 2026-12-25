@@ -21,7 +21,7 @@ export interface ApiKeyPreset {
 export const apiKeyPresets: readonly ApiKeyPreset[] = [
 	{
 		name: 'Read-only',
-		description: 'Browse the library and see downloads, indexers and profiles.',
+		description: 'Browse the library and see downloads, indexers, clients, profiles and settings.',
 		permissions: [
 			'library:read',
 			'queue:read',

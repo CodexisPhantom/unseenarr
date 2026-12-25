@@ -130,23 +130,25 @@
 				</div>
 				<div class="grid gap-2">
 					<span class="text-sm font-medium">Start from a preset</span>
-					<div class="flex flex-wrap gap-2">
+					<div class="grid gap-2">
 						{#each apiKeyPresets as preset (preset.name)}
-							<Button
-								type="button"
-								variant="outline"
-								size="sm"
-								title={preset.description}
-								onclick={() => {
-									if (!name.trim()) name = preset.name;
-									// Permissions you lack cannot be unticked, and saving them is refused.
-									selected = presetPermissions(preset, (permission) =>
-										session.can(permission)
-									);
-								}}
-							>
-								{preset.name}
-							</Button>
+							<div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+								<Button
+									type="button"
+									variant="outline"
+									size="sm"
+									onclick={() => {
+										if (!name.trim()) name = preset.name;
+										// Permissions you lack cannot be unticked, and saving them is refused.
+										selected = presetPermissions(preset, (permission) =>
+											session.can(permission)
+										);
+									}}
+								>
+									{preset.name}
+								</Button>
+								<p class="text-sm text-muted-foreground">{preset.description}</p>
+							</div>
 						{/each}
 					</div>
 				</div>

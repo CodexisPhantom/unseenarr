@@ -87,4 +87,38 @@ describe('api-key-form-dialog presets', () => {
 			})
 		);
 	});
+
+	it('keeps a name the user typed when a preset is clicked', async () => {
+		const catalog: Permission[] = [
+			'library:read',
+			'queue:read',
+			'indexers:read',
+			'clients:read',
+			'profiles:read',
+			'settings:read'
+		];
+		post.mockResolvedValue({ data: { key: 'secret', apiKey: {} } } as never);
+		const form = await renderDialog(catalog);
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'My key' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Read-only' }));
+		await fireEvent.submit(form);
+
+		await vi.waitFor(() =>
+			expect(post).toHaveBeenCalledWith('/api/v1/me/api-keys', {
+				body: { name: 'My key', permissions: catalog }
+			})
+		);
+	});
+
+	it('shows each preset description as visible text', async () => {
+		await renderDialog(['library:read', 'queue:read']);
+		expect(
+			screen.getByText(
+				'Browse the library and see downloads, indexers, clients, profiles and settings.'
+			)
+		).toBeTruthy();
+		expect(
+			screen.getByText('Connect Seerr to the Radarr and Sonarr compatibility API.')
+		).toBeTruthy();
+	});
 });
