@@ -1,6 +1,8 @@
 //! Versioned migrations. Never change the schema a released migration creates;
 //! add a new one.
 
+use std::collections::{HashMap, HashSet};
+
 use sea_orm::{DatabaseBackend, Statement};
 use sea_orm_migration::prelude::*;
 
@@ -62,6 +64,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0050ShowProfileSearchOrder),
             Box::new(M0051IndexerFlags),
             Box::new(M0052RootFolderKind),
+            Box::new(M0053EpisodeFileShowProfiles),
         ]
     }
 }
@@ -3540,6 +3543,122 @@ impl MigrationTrait for M0052RootFolderKind {
 
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         execute_sql(manager, M0052_UP).await
+    }
+
+    async fn down(&self, _manager: &SchemaManager) -> Result<(), DbErr> {
+        Ok(())
+    }
+}
+
+struct M0053EpisodeFileShowProfiles;
+
+impl MigrationName for M0053EpisodeFileShowProfiles {
+    fn name(&self) -> &str {
+        "m0053_episode_file_show_profiles"
+    }
+}
+
+/// Repairs files stored before imports and adoption assigned a show profile
+/// (issue #547, docs/09-filesystem.md, "Adopting a Sonarr library"). For each
+/// show, the largest unmanaged file of an episode without a file of the
+/// primary profile becomes that profile's managed file. An unmanaged file
+/// that covers any episode already managed, or already claimed by a larger
+/// file, stays unmanaged. Equal sizes keep the lower file id.
+#[async_trait::async_trait]
+impl MigrationTrait for M0053EpisodeFileShowProfiles {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let db = manager.get_connection();
+        let backend = DatabaseBackend::Sqlite;
+        let mut primary: HashMap<i32, i32> = HashMap::new();
+        for row in db
+            .query_all_raw(Statement::from_string(
+                backend,
+                "SELECT show_id, id FROM show_profiles WHERE is_primary = 1 ORDER BY show_id"
+                    .to_owned(),
+            ))
+            .await?
+        {
+            primary.insert(row.try_get_by_index(0)?, row.try_get_by_index(1)?);
+        }
+        if primary.is_empty() {
+            return Ok(());
+        }
+        let mut covered: HashMap<i32, HashSet<i32>> = HashMap::new();
+        for row in db
+            .query_all_raw(Statement::from_string(
+                backend,
+                "SELECT ef.show_id, efe.episode_id \
+                 FROM episode_files ef \
+                 JOIN episode_file_episodes efe ON efe.episode_file_id = ef.id \
+                 JOIN show_profiles sp ON sp.id = ef.show_profile_id \
+                 WHERE sp.is_primary = 1 AND sp.show_id = ef.show_id"
+                    .to_owned(),
+            ))
+            .await?
+        {
+            let show_id: i32 = row.try_get_by_index(0)?;
+            let episode_id: i32 = row.try_get_by_index(1)?;
+            covered.entry(show_id).or_default().insert(episode_id);
+        }
+        let mut links: HashMap<i32, Vec<i32>> = HashMap::new();
+        for row in db
+            .query_all_raw(Statement::from_string(
+                backend,
+                "SELECT efe.episode_file_id, efe.episode_id \
+                 FROM episode_file_episodes efe \
+                 JOIN episode_files ef ON ef.id = efe.episode_file_id \
+                 WHERE ef.show_profile_id IS NULL \
+                 ORDER BY efe.episode_file_id, efe.episode_id"
+                    .to_owned(),
+            ))
+            .await?
+        {
+            links
+                .entry(row.try_get_by_index(0)?)
+                .or_default()
+                .push(row.try_get_by_index(1)?);
+        }
+        let files = db
+            .query_all_raw(Statement::from_string(
+                backend,
+                "SELECT id, show_id FROM episode_files \
+                 WHERE show_profile_id IS NULL \
+                 ORDER BY show_id, size DESC, id ASC"
+                    .to_owned(),
+            ))
+            .await?;
+        for row in files {
+            let file_id: i32 = row.try_get_by_index(0)?;
+            let show_id: i32 = row.try_get_by_index(1)?;
+            let Some(&profile_id) = primary.get(&show_id) else {
+                continue;
+            };
+            let Some(episodes) = links.get(&file_id) else {
+                continue;
+            };
+            if episodes.is_empty() {
+                continue;
+            }
+            let show_covered = covered.entry(show_id).or_default();
+            if episodes
+                .iter()
+                .any(|episode| show_covered.contains(episode))
+            {
+                continue;
+            }
+            db.execute_raw(Statement::from_sql_and_values(
+                backend,
+                "UPDATE episode_files SET show_profile_id = ? WHERE id = ?",
+                [profile_id.into(), file_id.into()],
+            ))
+            .await?;
+            show_covered.extend(episodes.iter().copied());
+        }
+        Ok(())
     }
 
     async fn down(&self, _manager: &SchemaManager) -> Result<(), DbErr> {

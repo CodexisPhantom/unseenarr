@@ -2453,14 +2453,22 @@ impl SonarrRun<'_> {
         let db = &self.state.db;
         let id = model.id;
         let links = shows::profiles_of(db, id).await.map_err(failed)?;
-        if !links
+        let show_profile_id = match links
             .iter()
-            .any(|link| link.quality_profile_id == profile_id)
+            .find(|link| link.quality_profile_id == profile_id)
         {
-            shows::add_profile(db, id, profile_id)
-                .await
-                .map_err(failed)?;
-        }
+            Some(link) => link.id,
+            None => {
+                shows::add_profile(db, id, profile_id)
+                    .await
+                    .map_err(failed)?;
+                shows::profile_link(db, id, profile_id)
+                    .await
+                    .map_err(failed)?
+                    .ok_or_else(|| failed("the attached show profile was not found"))?
+                    .id
+            }
+        };
         let root = self
             .roots
             .iter()
@@ -2472,7 +2480,7 @@ impl SonarrRun<'_> {
         let stored_files: Vec<shows::AdoptedEpisodeFile> =
             files.iter().map(|(_, file)| file.clone()).collect();
         if !stored_files.is_empty() {
-            shows::adopt_episode_files(db, id, &stored_files)
+            shows::adopt_episode_files(db, id, show_profile_id, &stored_files)
                 .await
                 .map_err(failed)?;
             self.remember_episode_files(id, &files).await?;

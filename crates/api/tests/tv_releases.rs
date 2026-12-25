@@ -931,6 +931,7 @@ async fn a_grab_for_an_episode_at_its_cutoff_is_refused() {
 
     let app = App::new().await;
     let (show_id, episode_ids) = seed_show(&app.state, "/shows-cutoff").await;
+    let profile_id = attach_import_show_profile(&app.state, show_id).await;
     add_indexer(&app.state, &torznab).await;
     add_client(&app.state, &qbittorrent).await;
     let episode_id = episode_ids[1];
@@ -951,6 +952,7 @@ async fn a_grab_for_an_episode_at_its_cutoff_is_refused() {
     db::shows::adopt_episode_files(
         &app.state.db,
         show_id,
+        profile_id,
         &[db::shows::AdoptedEpisodeFile {
             relative_path: "Season 1/Example.Show.S01E02.1080p.Bluray.x264-GRP.mkv".into(),
             size: 5_000_000_000,
@@ -1011,6 +1013,7 @@ async fn a_pack_grab_is_accepted_while_one_covered_episode_is_wanted() {
 
     let app = App::new().await;
     let (show_id, episode_ids) = seed_show(&app.state, "/shows-pack-partial").await;
+    let profile_id = attach_import_show_profile(&app.state, show_id).await;
     add_indexer(&app.state, &torznab).await;
     add_client(&app.state, &qbittorrent).await;
 
@@ -1030,6 +1033,7 @@ async fn a_pack_grab_is_accepted_while_one_covered_episode_is_wanted() {
     db::shows::adopt_episode_files(
         &app.state.db,
         show_id,
+        profile_id,
         &[
             db::shows::AdoptedEpisodeFile {
                 relative_path: "Season 1/Example.Show.S01E01.1080p.Bluray.x264-GRP.mkv".into(),
@@ -1094,6 +1098,7 @@ async fn a_pack_grab_is_refused_when_no_covered_episode_is_wanted() {
 
     let app = App::new().await;
     let (show_id, _episode_ids) = seed_show(&app.state, "/shows-pack-cutoff").await;
+    let profile_id = attach_import_show_profile(&app.state, show_id).await;
     add_indexer(&app.state, &torznab).await;
     add_client(&app.state, &qbittorrent).await;
 
@@ -1123,7 +1128,7 @@ async fn a_pack_grab_is_refused_when_no_covered_episode_is_wanted() {
             indexer_flags: None,
         })
         .collect();
-    db::shows::adopt_episode_files(&app.state.db, show_id, &files)
+    db::shows::adopt_episode_files(&app.state.db, show_id, profile_id, &files)
         .await
         .unwrap();
 
@@ -1157,6 +1162,7 @@ async fn a_grab_that_is_still_a_valid_upgrade_is_accepted() {
 
     let app = App::new().await;
     let (show_id, episode_ids) = seed_show(&app.state, "/shows-upgrade").await;
+    let profile_id = attach_import_show_profile(&app.state, show_id).await;
     add_indexer(&app.state, &torznab).await;
     add_client(&app.state, &qbittorrent).await;
     let episode_id = episode_ids[1];
@@ -1176,6 +1182,7 @@ async fn a_grab_that_is_still_a_valid_upgrade_is_accepted() {
     db::shows::adopt_episode_files(
         &app.state.db,
         show_id,
+        profile_id,
         &[db::shows::AdoptedEpisodeFile {
             relative_path: "Season 1/Example.Show.S01E02.1080p.WEBDL.x264-GRP.mkv".into(),
             size: 4_000_000_000,
@@ -4825,9 +4832,11 @@ async fn an_episode_upgrade_never_removes_a_file_outside_the_show_folder() {
     let other = outside.path().join("other.mkv");
     std::fs::write(&other, "not ours").unwrap();
     let (show_id, episode_ids) = seed_show(&state, &library.path().to_string_lossy()).await;
+    let profile_id = attach_import_show_profile(&state, show_id).await;
     db::shows::adopt_episode_files(
         &state.db,
         show_id,
+        profile_id,
         &[db::shows::AdoptedEpisodeFile {
             relative_path: other.to_string_lossy().replace('\\', "/"),
             size: 8,
@@ -4842,7 +4851,6 @@ async fn an_episode_upgrade_never_removes_a_file_outside_the_show_folder() {
     .await
     .unwrap();
     let title = "Example.Show.S01E01.1080p.WEBDL.x264-GRP";
-    let profile_id = attach_import_show_profile(&state, show_id).await;
     let source = outside.path().join(format!("{title}.mkv"));
     std::fs::write(&source, "new").unwrap();
     let download = db::downloads::create_for_show(

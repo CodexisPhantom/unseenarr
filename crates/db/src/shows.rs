@@ -1,6 +1,6 @@
 //! Basic show, season, episode and episode file queries (docs/04-database.md, "TV tables (M7)").
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use sea_orm::sea_query::{Expr, OnConflict, Query, SelectStatement};
 use sea_orm::{
@@ -658,14 +658,19 @@ pub async fn create_episode_file(
     Ok(file)
 }
 
-/// Stores `files` of an existing show as unmanaged files with their
-/// episode links and returns the ids it inserted. A file whose path the show
-/// already has keeps its row; null indexer flags are filled from `files` and
-/// stored flags are kept. A file that covers an unknown episode is skipped,
-/// so a second call with the same files adds nothing (instance import merge).
+/// Stores `files` of an existing show under the show profile `show_profile_id`
+/// with their episode links and returns the ids it inserted. For each episode
+/// the largest file covering it becomes the managed file of that profile; the
+/// others stay unmanaged. An existing managed file of the profile counts, so
+/// a larger new file replaces it and an equal or smaller one stays unmanaged.
+/// A file whose path the show already has keeps its row; null indexer flags
+/// are filled from `files` and stored flags are kept. A file that covers an
+/// unknown episode is skipped, so a second call with the same files adds
+/// nothing (instance import merge).
 pub async fn adopt_episode_files(
     db: &DatabaseConnection,
     show_id: i32,
+    show_profile_id: i32,
     files: &[AdoptedEpisodeFile],
 ) -> Result<Vec<i32>, ShowError> {
     let txn = crate::begin_immediate(db).await?;
@@ -675,6 +680,13 @@ pub async fn adopt_episode_files(
         .is_none()
     {
         return Err(ShowError::NotFound);
+    }
+    let link = show_profiles::Entity::find_by_id(show_profile_id)
+        .one(&txn)
+        .await?
+        .ok_or(ShowError::NotFound)?;
+    if link.show_id != show_id {
+        return Err(ShowError::UnknownReference);
     }
     let episode_ids: HashMap<(i32, i32), i32> = episodes::Entity::find()
         .filter(episodes::Column::ShowId.eq(show_id))
@@ -688,12 +700,16 @@ pub async fn adopt_episode_files(
         .all(&txn)
         .await?;
     let mut inserted = Vec::new();
+    let mut candidates = Vec::new();
     for file in files {
         if let Some(index) = known
             .iter()
             .position(|row| row.relative_path == file.relative_path)
         {
             let existing = known[index].clone();
+            if existing.show_profile_id.is_none() {
+                candidates.push(existing.id);
+            }
             if existing.indexer_flags.is_none() && file.indexer_flags.is_some() {
                 let mut update: episode_files::ActiveModel = existing.into();
                 update.indexer_flags = Set(file
@@ -744,11 +760,74 @@ pub async fn adopt_episode_files(
             .insert(&txn)
             .await?;
         }
-        known.push(stored.clone());
         inserted.push(stored.id);
+        candidates.push(stored.id);
+        known.push(stored);
     }
+    assign_profile_files(&txn, show_id, show_profile_id, &candidates).await?;
     txn.commit().await?;
     Ok(inserted)
+}
+
+/// Makes the largest of the candidate files and the profile's current files
+/// the managed file of `show_profile_id`, leaving other candidates unmanaged.
+/// A file counts for every episode it covers; sizes compare first, then the
+/// lower file id wins a tie, so an existing file beats an equal new one.
+async fn assign_profile_files(
+    db: &impl ConnectionTrait,
+    show_id: i32,
+    show_profile_id: i32,
+    candidate_ids: &[i32],
+) -> Result<(), DbErr> {
+    let mut rows = episode_files::Entity::find()
+        .filter(episode_files::Column::ShowId.eq(show_id))
+        .all(db)
+        .await?;
+    let candidates: Vec<i32> = rows
+        .iter()
+        .filter(|row| {
+            row.show_profile_id == Some(show_profile_id) || candidate_ids.contains(&row.id)
+        })
+        .map(|row| row.id)
+        .collect();
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let mut episodes_by_file: HashMap<i32, Vec<i32>> = HashMap::new();
+    for link in episode_file_episodes::Entity::find()
+        .filter(episode_file_episodes::Column::EpisodeFileId.is_in(candidates.iter().copied()))
+        .all(db)
+        .await?
+    {
+        episodes_by_file
+            .entry(link.episode_file_id)
+            .or_default()
+            .push(link.episode_id);
+    }
+    rows.retain(|row| candidates.contains(&row.id));
+    rows.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.id.cmp(&b.id)));
+    let mut covered = HashSet::new();
+    let mut selected = HashSet::new();
+    for row in &rows {
+        let Some(episode_ids) = episodes_by_file.get(&row.id) else {
+            continue;
+        };
+        if episode_ids.is_empty() || episode_ids.iter().any(|id| covered.contains(id)) {
+            continue;
+        }
+        selected.insert(row.id);
+        covered.extend(episode_ids.iter().copied());
+    }
+    for row in rows {
+        let target = selected.contains(&row.id).then_some(show_profile_id);
+        if row.show_profile_id == target {
+            continue;
+        }
+        let mut update: episode_files::ActiveModel = row.into();
+        update.show_profile_id = Set(target);
+        update.update(db).await?;
+    }
+    Ok(())
 }
 
 /// Makes `file_id` the managed file of the show profile `profile_id` and
@@ -1454,7 +1533,7 @@ pub async fn create_with_season_flags(
 ) -> Result<shows::Model, ShowError> {
     let txn = crate::begin_immediate(db).await?;
     check_can_create(&txn, &new).await?;
-    let (show, _) = insert_show(&txn, new, season_flags).await?;
+    let (show, _, _) = insert_show(&txn, new, season_flags).await?;
     txn.commit().await?;
     Ok(show)
 }
@@ -1462,6 +1541,8 @@ pub async fn create_with_season_flags(
 /// Adds a show with its existing episode files in one transaction, as
 /// library adoption does: the show row, its seasons and episodes, the
 /// files and their episode links are stored together or not at all.
+/// The largest file of each episode becomes the managed file of the primary
+/// profile; the others stay unmanaged (docs/09-filesystem.md).
 /// `new.season_folder` is the value read from disk (docs/09-filesystem.md).
 /// A file that covers an episode the metadata does not list fails the
 /// whole create. With `monitor_option` `missing`, the episodes a file
@@ -1479,6 +1560,9 @@ pub async fn create_with_episode_files(
 /// given seasons, as an instance import carries them from the source: a
 /// listed season and all its episodes start out with that flag, overriding
 /// the `monitor_option` rule for that season.
+///
+/// The largest file of each episode becomes the managed file of the primary
+/// profile; the others stay unmanaged (docs/09-filesystem.md).
 pub async fn create_with_episode_files_and_flags(
     db: &DatabaseConnection,
     new: NewShow,
@@ -1488,7 +1572,8 @@ pub async fn create_with_episode_files_and_flags(
     let unmonitor_covered = new.monitor_option == "missing";
     let txn = crate::begin_immediate(db).await?;
     check_can_create(&txn, &new).await?;
-    let (show, episode_ids) = insert_show(&txn, new, season_flags).await?;
+    let (show, episode_ids, primary_profile_id) = insert_show(&txn, new, season_flags).await?;
+    let mut file_ids = Vec::new();
     for file in files {
         let languages = (!file.languages.is_empty()).then(|| serde_json::json!(file.languages));
         let indexer_flags = file
@@ -1504,15 +1589,13 @@ pub async fn create_with_episode_files_and_flags(
             scene_name: Set(file.scene_name.clone()),
             languages: Set(languages),
             indexer_flags: Set(indexer_flags),
-            // Adopted files belong to no profile yet: unmanaged, as on
-            // disk (docs/03, "Several profiles per show").
             show_profile_id: Set(None),
             added_at: Set(crate::now()),
             ..Default::default()
         }
         .insert(&txn)
         .await?;
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         for key in &file.episodes {
             if !seen.insert(*key) {
                 continue;
@@ -1530,7 +1613,9 @@ pub async fn create_with_episode_files_and_flags(
             .insert(&txn)
             .await?;
         }
+        file_ids.push(stored.id);
     }
+    assign_profile_files(&txn, show.id, primary_profile_id, &file_ids).await?;
     if unmonitor_covered {
         let covered: Vec<i32> = files
             .iter()
@@ -1594,12 +1679,13 @@ async fn check_can_create(db: &impl ConnectionTrait, new: &NewShow) -> Result<()
 }
 
 /// Inserts the show, its seasons and its episodes on `db`, and returns
-/// the show with the id of every inserted episode by `(season, episode)`.
+/// the show with the id of every inserted episode by `(season, episode)`
+/// and the primary `show_profiles` id.
 async fn insert_show<C: ConnectionTrait>(
     db: &C,
     new: NewShow,
     season_flags: &[(i32, bool)],
-) -> Result<(shows::Model, HashMap<(i32, i32), i32>), ShowError> {
+) -> Result<(shows::Model, HashMap<(i32, i32), i32>, i32), ShowError> {
     let flag_overrides: HashMap<i32, bool> = season_flags.iter().copied().collect();
     let now = crate::now();
     let quality_profile_ids = new.quality_profile_ids.clone();
@@ -1655,8 +1741,14 @@ async fn insert_show<C: ConnectionTrait>(
     if wanted.is_empty() {
         wanted.push(default_show_profile_id(db).await?);
     }
-    for (index, profile_id) in wanted.into_iter().enumerate() {
-        insert_profile(db, show.id, profile_id, index == 0).await?;
+    let (first, rest) = wanted.split_first().ok_or_else(|| {
+        ShowError::Db(DbErr::Custom(
+            "a new show needs at least one show profile".into(),
+        ))
+    })?;
+    let primary = insert_profile(db, show.id, *first, true).await?;
+    for profile_id in rest {
+        insert_profile(db, show.id, *profile_id, false).await?;
     }
     set_tags(db, show.id, &tag_ids).await?;
     for season in &seasons {
@@ -1687,7 +1779,7 @@ async fn insert_show<C: ConnectionTrait>(
             episode_ids.insert((season.season_number, episode.episode_number), inserted.id);
         }
     }
-    Ok((show, episode_ids))
+    Ok((show, episode_ids, primary.id))
 }
 
 fn unique(ids: &[i32]) -> Vec<i32> {

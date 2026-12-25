@@ -532,7 +532,11 @@ renames or deletes library files; it removes stale temporary files.
    skips the episodes that have a file.
 
 A library that follows Sonarr's default naming is matched completely and its
-library files stay byte-identical, which is the test of #92.
+library files stay byte-identical, which is the test of #92. Migration
+`m0053_episode_file_show_profiles` repairs libraries imported or adopted
+before these rules: the largest unmanaged file of each episode without a
+primary profile file becomes that profile's file, and the others stay
+unmanaged.
 
 ### TV decisions (2026-11-25)
 
