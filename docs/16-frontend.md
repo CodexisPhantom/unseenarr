@@ -129,7 +129,7 @@ session.can('library:add')
   `true` only then (`effectiveSearchOnAdd` in `src/lib/add.ts`). The
   server enforces `search:run` per library regardless.
 - A route the user may not see shows a "no access" page.
-- On `permissions.changed` (SSE) the session reloads `/me`, then all cached queries reset.
+- On `permissions.changed` (SSE) the session reloads `/me`, and after a successful reload the client resets all cached queries.
 - This is presentation only. The server enforces.
 
 ## Components

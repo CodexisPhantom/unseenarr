@@ -179,12 +179,14 @@ class Events {
 		});
 
 		source.addEventListener('permissions.changed', () => {
-			void this.reloadPermissions();
+			void this.reloadPermissions(source);
 		});
 	}
 
-	private async reloadPermissions(): Promise<void> {
-		await session.load();
+	private async reloadPermissions(source: EventSource): Promise<void> {
+		const me = await session.load();
+		if (!me) return;
+		if (this.source !== source || !this.active) return;
 		await this.queryClient?.resetQueries();
 	}
 

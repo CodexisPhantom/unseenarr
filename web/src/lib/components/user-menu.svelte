@@ -8,13 +8,20 @@
 	import { authClient } from '#lib/auth-client.js';
 	import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js';
 	import * as Sidebar from '#lib/components/ui/sidebar/index.js';
+	import { events } from '#lib/events.svelte.js';
 	import { session } from '#lib/session.svelte.js';
 
 	const sidebar = Sidebar.useSidebar();
 	const queryClient = useQueryClient();
 
 	async function signOut() {
-		await authClient.signOut();
+		try {
+			const { error } = await authClient.signOut();
+			if (error) return;
+		} catch {
+			return;
+		}
+		events.disconnect();
 		queryClient.clear();
 		session.me = null;
 		await goto(resolve('login'), { invalidateAll: true });
