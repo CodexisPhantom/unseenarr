@@ -6,6 +6,9 @@ export type AiThread = components['schemas']['ThreadSummary'];
 export type AiThreadDetail = components['schemas']['ThreadDetail'];
 export type AiThreadMessage = components['schemas']['ThreadMessage'];
 export type AiMessagePart = components['schemas']['MessagePart'];
+export type AiApproval = Omit<components['schemas']['Approval'], 'arguments'> & {
+	arguments: unknown;
+};
 export type ProviderKind = 'openai_compatible' | 'ollama';
 
 export const PROVIDER_KINDS: readonly { value: ProviderKind; label: string; hint: string }[] = [
@@ -197,6 +200,22 @@ export function applyPart(
 export function isGenerating(messages: readonly AiThreadMessage[]): boolean {
 	const last = messages.at(-1);
 	return last?.role === 'assistant' && last.state === 'streaming';
+}
+
+/** The exact tool arguments pretty-printed for review before approval. */
+export function approvalArguments(args: unknown): string {
+	try {
+		return JSON.stringify(args, null, 2) ?? '';
+	} catch {
+		return '';
+	}
+}
+
+/** A UTC expiry label for a pending approval. */
+export function approvalExpiry(iso: string): string {
+	const date = new Date(iso);
+	if (Number.isNaN(date.getTime())) return '';
+	return `Expires ${date.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 }
 
 /** A short local timestamp for a thread row. */

@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen, setup } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 import { api } from '#lib/api/client.js';
-import type { AiThread, AiThreadDetail } from '#lib/ai.js';
+import type { AiApproval, AiThread, AiThreadDetail } from '#lib/ai.js';
 import { session } from '#lib/session.svelte.js';
 import QueryWrapper from '#lib/test-utils/query-wrapper.svelte';
 import AssistantPage from './+page.svelte';
@@ -70,9 +70,27 @@ const emptyDetail: AiThreadDetail = {
 	inProgress: false,
 	messages: []
 };
+const pendingApproval: AiApproval = {
+	id: 5,
+	threadId: 1,
+	userId: 'u1',
+	tool: 'set_monitored',
+	arguments: { target: 'movie', id: 42, monitored: false },
+	status: 'pending',
+	createdAt: iso,
+	expiresAt: '2026-12-21T12:00:00.000Z',
+	decidedAt: null,
+	decidedBy: null,
+	error: null
+};
 
-function mockApi(detail: AiThreadDetail = emptyDetail, probeStatus = 200) {
+function mockApi(
+	detail: AiThreadDetail = emptyDetail,
+	probeStatus = 200,
+	approvals: AiApproval[] | (() => AiApproval[]) = []
+) {
 	let detailCalls = 0;
+	const approvalsList = typeof approvals === 'function' ? approvals : () => approvals;
 	get.mockImplementation((async (path: string) => {
 		if (path === '/api/v1/ai/threads') {
 			return { data: [thread], error: undefined, response: { status: 200 } };
@@ -87,6 +105,9 @@ function mockApi(detail: AiThreadDetail = emptyDetail, probeStatus = 200) {
 				error: probeStatus === 200 ? undefined : { title: 'Problem' },
 				response: { status: probeStatus }
 			};
+		}
+		if (path === '/api/v1/ai/threads/{id}/approvals') {
+			return { data: approvalsList(), error: undefined, response: { status: 200 } };
 		}
 		throw new Error(`Unexpected GET ${path}`);
 	}) as never);
@@ -264,4 +285,87 @@ describe('assistant page', () => {
 		await vi.advanceTimersByTimeAsync(1_000);
 		expect(MockEventSource.instances).toHaveLength(2);
 	});
+
+	it('lists a pending approval with exact arguments and approves it', async () => {
+		let approvals: AiApproval[] = [pendingApproval];
+		mockApi(emptyDetail, 200, () => approvals);
+		post.mockImplementation((async (path: string) => {
+			if (path === '/api/v1/ai/approvals/{id}/approve') {
+				approvals = [
+					{
+						...pendingApproval,
+						status: 'approved',
+						decidedAt: iso,
+						decidedBy: 'u1'
+					}
+				];
+				return { data: approvals[0], error: undefined, response: { status: 200 } };
+			}
+			throw new Error(`Unexpected POST ${path}`);
+		}) as never);
+		await openThread();
+
+		expect(await screen.findByText('Approval needed')).toBeTruthy();
+		expect(screen.getByText('set_monitored')).toBeTruthy();
+		expect(screen.getByText(/"monitored": false/)).toBeTruthy();
+		expect(screen.getByText('Expires 2026-12-21 12:00 UTC')).toBeTruthy();
+		await fireEvent.click(screen.getByRole('button', { name: 'Approve set_monitored' }));
+		await vi.waitFor(() =>
+			expect(post).toHaveBeenCalledWith('/api/v1/ai/approvals/{id}/approve', {
+				params: { path: { id: 5 } }
+			})
+		);
+		expect(await screen.findByText('set_monitored was approved and run.')).toBeTruthy();
+		await vi.waitFor(() => expect(screen.queryByText('Approval needed')).toBeNull());
+	});
+
+	it('denies a pending approval and shows refusal errors', async () => {
+		let approvals: AiApproval[] = [pendingApproval];
+		mockApi(emptyDetail, 200, () => approvals);
+		post.mockResolvedValueOnce({
+			data: undefined,
+			error: { title: 'Permission denied', detail: 'missing permission `library:edit`' },
+			response: { status: 403 }
+		} as never);
+		await openThread();
+
+		await screen.findByText('Approval needed');
+		await fireEvent.click(screen.getByRole('button', { name: 'Approve set_monitored' }));
+		expect(await screen.findByText('missing permission `library:edit`')).toBeTruthy();
+		expect(screen.getByRole('button', { name: 'Approve set_monitored' })).toBeTruthy();
+
+		post.mockImplementationOnce((async (path: string) => {
+			if (path === '/api/v1/ai/approvals/{id}/deny') {
+				approvals = [{ ...pendingApproval, status: 'denied', decidedAt: iso, decidedBy: 'u1' }];
+				return { data: approvals[0], error: undefined, response: { status: 200 } };
+			}
+			throw new Error(`Unexpected POST ${path}`);
+		}) as never);
+		await fireEvent.click(screen.getByRole('button', { name: 'Deny set_monitored' }));
+		await vi.waitFor(() =>
+			expect(post).toHaveBeenCalledWith('/api/v1/ai/approvals/{id}/deny', {
+				params: { path: { id: 5 } }
+			})
+		);
+		expect(await screen.findByText('set_monitored was denied.')).toBeTruthy();
+		await vi.waitFor(() => expect(screen.queryByText('Approval needed')).toBeNull());
+	});
+
+	it('refreshes pending approvals when a turn finishes', async () => {
+		let approvals: AiApproval[] = [];
+		mockApi(emptyDetail, 200, () => approvals);
+		const source = await openThread();
+		expect(screen.queryByText('Approval needed')).toBeNull();
+
+		approvals = [pendingApproval];
+		source.emitPart({
+			seq: 1,
+			role: 'assistant',
+			kind: 'done',
+			content: '',
+			createdAt: iso
+		});
+		expect(await screen.findByText('Approval needed')).toBeTruthy();
+	});
+
 });

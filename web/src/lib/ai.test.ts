@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 import {
 	applyPart,
+	approvalArguments,
+	approvalExpiry,
 	isGenerating,
 	isProviderKind,
 	parsePart,
@@ -200,5 +202,22 @@ describe('chat helpers', () => {
 	it('formats a thread timestamp and tolerates an invalid one', () => {
 		expect(threadTime('not a date')).toBe('');
 		expect(threadTime('2026-12-20T12:00:00.000Z')).not.toBe('');
+	});
+});
+
+describe('approval helpers', () => {
+	it('pretty-prints exact arguments and tolerates missing ones', () => {
+		expect(approvalArguments({ target: 'movie', id: 7, monitored: false })).toBe(
+			'{\n  "target": "movie",\n  "id": 7,\n  "monitored": false\n}'
+		);
+		expect(approvalArguments(undefined)).toBe('');
+		const cyclic: Record<string, unknown> = {};
+		cyclic.self = cyclic;
+		expect(approvalArguments(cyclic)).toBe('');
+	});
+
+	it('labels a UTC expiry and tolerates an invalid timestamp', () => {
+		expect(approvalExpiry('2026-12-21T12:34:00.000Z')).toBe('Expires 2026-12-21 12:34 UTC');
+		expect(approvalExpiry('not a date')).toBe('');
 	});
 });
