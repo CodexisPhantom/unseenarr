@@ -190,8 +190,15 @@ the second Sonarr instance for 4K.
   most one managed file.
 - The first show profile is the primary profile. The Sonarr-compatible API
   shows the primary profile and its files.
-- Files on disk that belong to no profile are unmanaged: listed, never
-  upgraded or deleted automatically.
+- A file stored with no profile is unmanaged: listed, never upgraded or
+  deleted automatically. Adoption and instance import give each episode a
+  managed file of the profile it belongs to, and the others stay unmanaged
+  ([09-filesystem.md](09-filesystem.md#adopting-a-sonarr-library),
+  [14-compatibility.md](14-compatibility.md)).
+- The managed files of one show profile are a non-overlapping selection that
+  covers every episode a non-overlapping selection can cover. When two
+  selections cover as many episodes, the one with the larger files wins. A
+  multi-episode file counts for every episode it covers.
 - A download targets one show profile. A season pack feeds the wanted items of
   that profile only.
 
@@ -222,11 +229,18 @@ Rules:
 - The show has one **numbering provider**, `shows.metadata_provider`. Its
   seasons, episode numbers, absolute numbers and air dates are the ones
   Unseenarr stores, and the ones a release name is matched against.
-- The numbering provider is chosen when the show is added: the first provider
-  in the provider order (a setting, see #134) that knows the show. The default
-  order is TMDB, then TVDB (`metadata.provider_order`); set `tvdb,tmdb` to
-  number a new show by TVDB when TVDB knows it. A provider with no key
-  configured is skipped.
+- For a normal add, not a Sonarr import, the numbering provider is chosen
+  when the show is added: the first provider in the provider order (a
+  setting, see #134) that knows the show. The default order is TMDB, then
+  TVDB (`metadata.provider_order`); set `tvdb,tmdb` to number a new show by
+  TVDB when TVDB knows it. A provider with no key configured is skipped.
+- A show imported from Sonarr is numbered by TVDB when Sonarr reports a TVDB
+  id, even when Sonarr also reports a TMDB id, because Sonarr's seasons and
+  episodes are TVDB's. A show with no TVDB id is numbered by TMDB. With no
+  usable TVDB key configured the import still stores TVDB for a TVDB-numbered
+  show, and the report notes this when the import creates at least one such
+  show. A refresh needs the TVDB key. Without it the refresh leaves the show
+  unchanged and reports a failure. It never renumbers the show from TMDB.
 - Lookups fall back to the next provider when one fails. A refresh does not:
   it asks the numbering provider only. Another provider could number the same
   show differently, and renumbering episodes would detach their files.

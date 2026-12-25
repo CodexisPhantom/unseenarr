@@ -2518,4 +2518,196 @@ mod tests {
             ]
         );
     }
+
+    #[tokio::test]
+    async fn m0053_assigns_the_largest_unmanaged_file_of_each_episode_to_the_primary_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        let before = migration::Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == "m0053_episode_file_show_profiles")
+            .expect("the episode file profile migration") as u32;
+        migration::Migrator::up(&db, Some(before)).await.unwrap();
+        let backend = db.get_database_backend();
+        for sql in [
+            "INSERT INTO root_folders (id, path, media_kind, library_id, created_at) \
+             VALUES (1, '/tv', 'show', 1, '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO quality_profiles (id, name, media_kind, upgrade_allowed, cutoff_quality_id, items, created_at, updated_at) \
+             VALUES (900, 'Second', 'show', 1, 7, '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO shows (id, tvdb_id, metadata_provider, title, sort_title, year, status, series_type, root_folder_id, folder_name, monitored, monitor_new_items, added_at, updated_at) \
+             VALUES (1, 78804, 'tvdb', 'Imported Show', 'imported show', 2026, 'continuing', 'standard', 1, 'Imported Show', 1, 'all', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO show_profiles (id, show_id, quality_profile_id, is_primary, created_at) \
+             SELECT 1, 1, id, 1, '2026-01-01T00:00:00.000Z' FROM quality_profiles WHERE media_kind = 'show' AND name = 'Any'",
+            "INSERT INTO show_profiles (id, show_id, quality_profile_id, is_primary, created_at) \
+             VALUES (2, 1, 900, 0, '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO seasons (show_id, season_number, monitored) VALUES (1, 1, 1)",
+            "INSERT INTO episodes (id, show_id, season_number, episode_number, title, monitored, added_at, updated_at) VALUES \
+             (1, 1, 1, 1, 'E1', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'), \
+             (2, 1, 1, 2, 'E2', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'), \
+             (3, 1, 1, 3, 'E3', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO episode_files (id, show_id, relative_path, size, quality_id, show_profile_id, added_at) VALUES \
+             (1, 1, 'a.mkv', 1000, 7, NULL, '2026-01-01T00:00:00.000Z'), \
+             (2, 1, 'b.mkv', 2000, 7, NULL, '2026-01-01T00:00:00.000Z'), \
+             (3, 1, 'multi.mkv', 1500, 7, NULL, '2026-01-01T00:00:00.000Z'), \
+             (4, 1, 'c.mkv', 500, 7, NULL, '2026-01-01T00:00:00.000Z'), \
+             (5, 1, 'managed.mkv', 100, 7, 1, '2026-01-01T00:00:00.000Z'), \
+             (6, 1, 'bigger-unmanaged.mkv', 9999, 7, NULL, '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO episode_file_episodes (episode_file_id, episode_id) VALUES \
+             (1, 1), (2, 1), (3, 1), (3, 2), (4, 2), (5, 3), (6, 3)",
+        ] {
+            db.execute_raw(Statement::from_string(backend, sql.to_owned()))
+                .await
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+
+        migration::Migrator::up(&db, None).await.unwrap();
+        let rows = db
+            .query_all_raw(Statement::from_string(
+                backend,
+                "SELECT id, show_profile_id FROM episode_files ORDER BY id".to_owned(),
+            ))
+            .await
+            .unwrap();
+        let profiles: Vec<(i32, Option<i32>)> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.try_get("", "id").unwrap(),
+                    row.try_get("", "show_profile_id").unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            profiles,
+            [
+                (1, None),
+                (2, Some(1)),
+                (3, None),
+                (4, Some(1)),
+                (5, None),
+                (6, Some(1)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn m0053_assigns_imported_files_to_each_sources_show_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        let before = migration::Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == "m0053_episode_file_show_profiles")
+            .expect("the episode file profile migration") as u32;
+        migration::Migrator::up(&db, Some(before)).await.unwrap();
+        let backend = db.get_database_backend();
+        for sql in [
+            "INSERT INTO root_folders (id, path, media_kind, library_id, created_at) \
+             VALUES (1, '/tv', 'show', 1, '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO quality_profiles (id, name, media_kind, upgrade_allowed, cutoff_quality_id, items, created_at, updated_at) \
+             VALUES (900, 'UHD', 'show', 1, 19, '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO shows (id, tvdb_id, metadata_provider, title, sort_title, year, status, series_type, root_folder_id, folder_name, monitored, monitor_new_items, added_at, updated_at) \
+             VALUES (1, 78804, 'tvdb', 'Merged Show', 'merged show', 2026, 'continuing', 'standard', 1, 'Merged Show', 1, 'all', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO show_profiles (id, show_id, quality_profile_id, is_primary, created_at) \
+             SELECT 1, 1, id, 1, '2026-01-01T00:00:00.000Z' FROM quality_profiles WHERE media_kind = 'show' AND name = 'Any'",
+            "INSERT INTO show_profiles (id, show_id, quality_profile_id, is_primary, created_at) \
+             VALUES (2, 1, 900, 0, '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO seasons (show_id, season_number, monitored) VALUES (1, 1, 1)",
+            "INSERT INTO episodes (id, show_id, season_number, episode_number, title, monitored, added_at, updated_at) VALUES \
+             (1, 1, 1, 1, 'E1', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO episode_files (id, show_id, relative_path, size, quality_id, show_profile_id, added_at) VALUES \
+             (1, 1, '1080.mkv', 1000, 7, NULL, '2026-01-01T00:00:00.000Z'), \
+             (2, 1, 'uhd.mkv', 4000, 19, NULL, '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO episode_file_episodes (episode_file_id, episode_id) VALUES (1, 1), (2, 1)",
+            "INSERT INTO import_sources (id, kind, name, url, api_key, target_quality_profile_id, position, created_at, updated_at) VALUES \
+             (1, 'sonarr', 'HD', 'http://sonarr-hd', 'k', NULL, 0, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'), \
+             (2, 'sonarr', 'UHD', 'http://sonarr-uhd', 'k', 900, 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO import_map (source_id, resource, source_resource_id, local_id) \
+             SELECT 1, 'quality_profile', 1, id FROM quality_profiles WHERE media_kind = 'show' AND name = 'Any'",
+            "INSERT INTO import_map (source_id, resource, source_resource_id, local_id) VALUES \
+             (1, 'episode_file', 201, 1), \
+             (2, 'episode_file', 201, 2)",
+        ] {
+            db.execute_raw(Statement::from_string(backend, sql.to_owned()))
+                .await
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+
+        migration::Migrator::up(&db, None).await.unwrap();
+        let rows = db
+            .query_all_raw(Statement::from_string(
+                backend,
+                "SELECT id, show_profile_id FROM episode_files ORDER BY id".to_owned(),
+            ))
+            .await
+            .unwrap();
+        let profiles: Vec<(i32, Option<i32>)> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.try_get("", "id").unwrap(),
+                    row.try_get("", "show_profile_id").unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(profiles, [(1, Some(1)), (2, Some(2))]);
+    }
+
+    #[tokio::test]
+    async fn m0053_keeps_a_multi_episode_file_that_covers_an_episode_only_it_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        let before = migration::Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == "m0053_episode_file_show_profiles")
+            .expect("the episode file profile migration") as u32;
+        migration::Migrator::up(&db, Some(before)).await.unwrap();
+        let backend = db.get_database_backend();
+        for sql in [
+            "INSERT INTO root_folders (id, path, media_kind, library_id, created_at) \
+             VALUES (1, '/tv', 'show', 1, '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO shows (id, tvdb_id, metadata_provider, title, sort_title, year, status, series_type, root_folder_id, folder_name, monitored, monitor_new_items, added_at, updated_at) \
+             VALUES (1, 78804, 'tvdb', 'Multi Show', 'multi show', 2026, 'continuing', 'standard', 1, 'Multi Show', 1, 'all', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO show_profiles (id, show_id, quality_profile_id, is_primary, created_at) \
+             SELECT 1, 1, id, 1, '2026-01-01T00:00:00.000Z' FROM quality_profiles WHERE media_kind = 'show' AND name = 'Any'",
+            "INSERT INTO seasons (show_id, season_number, monitored) VALUES (1, 1, 1)",
+            "INSERT INTO episodes (id, show_id, season_number, episode_number, title, monitored, added_at, updated_at) VALUES \
+             (1, 1, 1, 1, 'E1', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'), \
+             (2, 1, 1, 2, 'E2', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'), \
+             (3, 1, 1, 3, 'E3', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'), \
+             (4, 1, 1, 4, 'E4', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO episode_files (id, show_id, relative_path, size, quality_id, show_profile_id, added_at) VALUES \
+             (1, 1, 'single-12.mkv', 1000, 7, NULL, '2026-01-01T00:00:00.000Z'), \
+             (2, 1, 'multi-12.mkv', 500, 7, NULL, '2026-01-01T00:00:00.000Z'), \
+             (3, 1, 'single-34.mkv', 1000, 7, 1, '2026-01-01T00:00:00.000Z'), \
+             (4, 1, 'multi-34.mkv', 500, 7, NULL, '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO episode_file_episodes (episode_file_id, episode_id) VALUES \
+             (1, 1), (2, 1), (2, 2), (3, 3), (4, 3), (4, 4)",
+        ] {
+            db.execute_raw(Statement::from_string(backend, sql.to_owned()))
+                .await
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+
+        migration::Migrator::up(&db, None).await.unwrap();
+        let rows = db
+            .query_all_raw(Statement::from_string(
+                backend,
+                "SELECT id, show_profile_id FROM episode_files ORDER BY id".to_owned(),
+            ))
+            .await
+            .unwrap();
+        let profiles: Vec<(i32, Option<i32>)> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.try_get("", "id").unwrap(),
+                    row.try_get("", "show_profile_id").unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            profiles,
+            [(1, None), (2, Some(1)), (3, None), (4, Some(1)),]
+        );
+    }
 }

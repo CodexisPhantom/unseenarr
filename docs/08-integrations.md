@@ -26,7 +26,7 @@ fallback to the next provider. The rest of the code depends on the trait only.
 | Endpoints | `GET /3/search/movie`, `GET /3/search/tv`, `GET /3/movie/{id}?append_to_response=external_ids,release_dates`, `GET /3/tv/{id}?append_to_response=external_ids`, `GET /3/tv/{id}/season/{season_number}`, `GET /3/find/{external_id}` (`external_source=imdb_id` or `tvdb_id`), `GET /3/collection/{id}` |
 | Auth | The Owner's own key (`tmdb.api_key`, stored encrypted, or the `UNSEENARR_SETTING_TMDB_API_KEY` override). A value starting `eyJ` is a v4 read access token and is sent as a Bearer token; any other value is a v3 key and is sent as the `api_key` query parameter |
 | Rate limits | About 40 requests per second per IP; back off on 429 with `Retry-After` (3 retries, waits capped at 10 s) |
-| Failure | Add fails with 502. Refresh keeps the stored metadata. |
+| Failure | Add fails with 502. A refresh asks the numbering provider only; on a provider error it keeps the stored metadata. Without a key for it the refresh leaves the show unchanged and reports a failure |
 | Mock | JSON fixtures per endpoint (`fixtures/tmdb/`) |
 
 `GET /3/configuration` is not called: poster URLs use the fixed image host
@@ -44,7 +44,7 @@ key, and lookups answer 409 `tmdb_not_configured` until one is set.
 | Auth | The Owner's TVDB API key (`tvdb.api_key`, stored encrypted, or the `UNSEENARR_SETTING_TVDB_API_KEY` override) is sent once to `POST /login` as `{"apikey": ...}`; the token it returns is sent as a Bearer token on every later call. Only the API key is entered and sent: no subscriber PIN |
 | Token cache | The client is cached in `AppState`, keyed by the configured key and base URL, so repeated lookups, adds and refreshes reuse the token. Clones of the client share the token. Changing the key in settings builds a fresh client on the next call. A 401 on a call logs in again once and repeats the call; a second 401 is `Unauthorized` |
 | Rate limits | Back off on 429 with `Retry-After` (3 retries, waits capped at 10 s, as for TMDB) |
-| Failure | In a lookup the next provider in `metadata.provider_order` is tried; the last provider's error is the answer (502). A refresh asks the numbering provider only |
+| Failure | In a lookup the next provider in `metadata.provider_order` is tried; the last provider's error is the answer (502). A refresh asks the numbering provider only. Without a key for it the refresh leaves the show unchanged and reports a failure |
 | Mock | JSON fixtures (`fixtures/tvdb/`): login, search, series extended, episodes default, remote id |
 
 Season episodes follow `links.next` page by page, at most 21 pages.
