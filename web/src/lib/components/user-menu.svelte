@@ -13,12 +13,18 @@
 
 	const sidebar = Sidebar.useSidebar();
 	const queryClient = useQueryClient();
+	let failure = $state('');
 
 	async function signOut() {
+		failure = '';
 		try {
 			const { error } = await authClient.signOut();
-			if (error) return;
+			if (error) {
+				failure = error.message || 'Sign out failed. Try again.';
+				return;
+			}
 		} catch {
+			failure = 'Sign out failed. Check your connection and try again.';
 			return;
 		}
 		events.disconnect();
@@ -29,6 +35,9 @@
 </script>
 
 {#if session.me}
+	{#if failure}
+		<p role="alert" class="px-2 pb-1 text-sm text-destructive">{failure}</p>
+	{/if}
 	<Sidebar.Menu>
 		<Sidebar.MenuItem>
 			<DropdownMenu.Root>

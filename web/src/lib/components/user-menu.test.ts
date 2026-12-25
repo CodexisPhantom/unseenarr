@@ -116,9 +116,10 @@ describe('UserMenu', () => {
 		expect(client.getQueryCache().getAll()).toHaveLength(0);
 		expect(events.connected).toBe(false);
 		expect(session.me).toBeNull();
+		expect(screen.queryByRole('alert')).toBeNull();
 	});
 
-	it('keeps events connected and cached queries when sign-out returns an error', async () => {
+	it('shows an alert and keeps events connected when sign-out returns an error', async () => {
 		const client = new QueryClient();
 		client.setQueryData(['movies'], [{ id: 1 }]);
 		events.connect(client);
@@ -126,14 +127,15 @@ describe('UserMenu', () => {
 		source.emitOpen();
 		signOut.mockResolvedValue({
 			data: null,
-			error: { message: 'Sign out failed.', status: 500 }
+			error: { message: 'The server is unavailable.', status: 500 }
 		} as never);
 
 		render(UserMenuTestFixture, { props: { client } });
 		await openMenuAndClickSignOut();
 
 		await vi.waitFor(() => expect(signOut).toHaveBeenCalledTimes(1));
-		await new Promise((resolve) => setTimeout(resolve, 0));
+		const alert = await screen.findByRole('alert');
+		expect(alert.textContent).toContain('The server is unavailable.');
 		expect(source.closed).toBe(false);
 		expect(events.connected).toBe(true);
 		expect(client.getQueryData(['movies'])).toEqual([{ id: 1 }]);
@@ -141,7 +143,7 @@ describe('UserMenu', () => {
 		expect(goto).not.toHaveBeenCalled();
 	});
 
-	it('keeps events connected and cached queries when sign-out rejects', async () => {
+	it('shows an alert and keeps events connected when sign-out rejects', async () => {
 		const client = new QueryClient();
 		client.setQueryData(['movies'], [{ id: 1 }]);
 		events.connect(client);
@@ -153,7 +155,8 @@ describe('UserMenu', () => {
 		await openMenuAndClickSignOut();
 
 		await vi.waitFor(() => expect(signOut).toHaveBeenCalledTimes(1));
-		await new Promise((resolve) => setTimeout(resolve, 0));
+		const alert = await screen.findByRole('alert');
+		expect(alert.textContent).toBe('Sign out failed. Check your connection and try again.');
 		expect(source.closed).toBe(false);
 		expect(events.connected).toBe(true);
 		expect(client.getQueryData(['movies'])).toEqual([{ id: 1 }]);
