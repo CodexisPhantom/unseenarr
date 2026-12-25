@@ -595,6 +595,9 @@ pub struct NewEpisodeFile {
     pub quality_id: i32,
     pub release_group: Option<String>,
     pub scene_name: Option<String>,
+    /// Radarr indexer flags of the release the file came from. `None` when
+    /// unknown.
+    pub indexer_flags: Option<Vec<i32>>,
     pub episode_ids: Vec<i32>,
 }
 
@@ -608,6 +611,9 @@ pub struct AdoptedEpisodeFile {
     pub quality_id: i32,
     pub release_group: Option<String>,
     pub scene_name: Option<String>,
+    /// Radarr indexer flags of the release the file came from. `None` when
+    /// unknown.
+    pub indexer_flags: Option<Vec<i32>>,
     pub languages: Vec<String>,
     pub episodes: Vec<(i32, i32)>,
 }
@@ -619,6 +625,10 @@ pub async fn create_episode_file(
     new: &NewEpisodeFile,
 ) -> Result<episode_files::Model, DbErr> {
     let txn = db.begin().await?;
+    let indexer_flags = new
+        .indexer_flags
+        .as_ref()
+        .map(|flags| serde_json::json!(flags));
     let file = episode_files::ActiveModel {
         show_id: Set(new.show_id),
         relative_path: Set(new.relative_path.clone()),
@@ -626,6 +636,7 @@ pub async fn create_episode_file(
         quality_id: Set(new.quality_id),
         release_group: Set(new.release_group.clone()),
         scene_name: Set(new.scene_name.clone()),
+        indexer_flags: Set(indexer_flags),
         show_profile_id: Set(new.show_profile_id),
         added_at: Set(crate::now()),
         ..Default::default()
@@ -648,9 +659,10 @@ pub async fn create_episode_file(
 }
 
 /// Stores `files` of an existing show as unmanaged files with their
-/// episode links and returns the ids it inserted. A file whose path the
-/// show already has, or that covers an unknown episode, is skipped, so a
-/// second call with the same files adds nothing (instance import merge).
+/// episode links and returns the ids it inserted. A file whose path the show
+/// already has keeps its row; null indexer flags are filled from `files` and
+/// stored flags are kept. A file that covers an unknown episode is skipped,
+/// so a second call with the same files adds nothing (instance import merge).
 pub async fn adopt_episode_files(
     db: &DatabaseConnection,
     show_id: i32,
@@ -671,16 +683,25 @@ pub async fn adopt_episode_files(
         .into_iter()
         .map(|episode| ((episode.season_number, episode.episode_number), episode.id))
         .collect();
-    let mut known: Vec<String> = episode_files::Entity::find()
+    let mut known: Vec<episode_files::Model> = episode_files::Entity::find()
         .filter(episode_files::Column::ShowId.eq(show_id))
         .all(&txn)
-        .await?
-        .into_iter()
-        .map(|file| file.relative_path)
-        .collect();
+        .await?;
     let mut inserted = Vec::new();
     for file in files {
-        if known.iter().any(|path| path == &file.relative_path) {
+        if let Some(index) = known
+            .iter()
+            .position(|row| row.relative_path == file.relative_path)
+        {
+            let existing = known[index].clone();
+            if existing.indexer_flags.is_none() && file.indexer_flags.is_some() {
+                let mut update: episode_files::ActiveModel = existing.into();
+                update.indexer_flags = Set(file
+                    .indexer_flags
+                    .as_ref()
+                    .map(|flags| serde_json::json!(flags)));
+                known[index] = update.update(&txn).await?;
+            }
             continue;
         }
         let mut links: Vec<i32> = Vec::new();
@@ -696,6 +717,10 @@ pub async fn adopt_episode_files(
             continue;
         }
         let languages = (!file.languages.is_empty()).then(|| serde_json::json!(file.languages));
+        let indexer_flags = file
+            .indexer_flags
+            .as_ref()
+            .map(|flags| serde_json::json!(flags));
         let stored = episode_files::ActiveModel {
             show_id: Set(show_id),
             relative_path: Set(file.relative_path.clone()),
@@ -704,6 +729,7 @@ pub async fn adopt_episode_files(
             release_group: Set(file.release_group.clone()),
             scene_name: Set(file.scene_name.clone()),
             languages: Set(languages),
+            indexer_flags: Set(indexer_flags),
             show_profile_id: Set(None),
             added_at: Set(crate::now()),
             ..Default::default()
@@ -718,7 +744,7 @@ pub async fn adopt_episode_files(
             .insert(&txn)
             .await?;
         }
-        known.push(file.relative_path.clone());
+        known.push(stored.clone());
         inserted.push(stored.id);
     }
     txn.commit().await?;
@@ -839,6 +865,10 @@ pub async fn replace_episode_file(
     episode_files::Entity::delete_by_id(old.id)
         .exec(&txn)
         .await?;
+    let indexer_flags = new
+        .indexer_flags
+        .as_ref()
+        .map(|flags| serde_json::json!(flags));
     let file = episode_files::ActiveModel {
         show_id: Set(new.show_id),
         relative_path: Set(new.relative_path.clone()),
@@ -846,6 +876,7 @@ pub async fn replace_episode_file(
         quality_id: Set(new.quality_id),
         release_group: Set(new.release_group.clone()),
         scene_name: Set(new.scene_name.clone()),
+        indexer_flags: Set(indexer_flags),
         show_profile_id: Set(new.show_profile_id),
         added_at: Set(crate::now()),
         ..Default::default()
@@ -867,6 +898,20 @@ pub async fn replace_episode_file(
     Ok(file)
 }
 
+/// The values of claiming an unmanaged episode file for a show profile.
+#[derive(Debug, Clone, Copy)]
+pub struct ClaimEpisodeFile<'a> {
+    pub file_id: i32,
+    pub show_profile_id: i32,
+    pub size: i64,
+    pub quality_id: i32,
+    pub release_group: Option<&'a str>,
+    pub scene_name: Option<&'a str>,
+    /// Radarr indexer flags of the claiming release. They replace the stored
+    /// flags, as the other release fields do. `None` when unknown.
+    pub indexer_flags: Option<&'a [i32]>,
+}
+
 /// Makes an unmanaged episode file the managed file of `show_profile_id`
 /// and stores the import metadata with it. The file keeps its id and
 /// episode links, and the profile's other episode files stay managed.
@@ -879,12 +924,32 @@ pub async fn claim_episode_file(
     release_group: Option<&str>,
     scene_name: Option<&str>,
 ) -> Result<episode_files::Model, ShowError> {
+    claim_episode_file_with_flags(
+        db,
+        ClaimEpisodeFile {
+            file_id,
+            show_profile_id,
+            size,
+            quality_id,
+            release_group,
+            scene_name,
+            indexer_flags: None,
+        },
+    )
+    .await
+}
+
+/// [`claim_episode_file`] with the indexer flags of the release.
+pub async fn claim_episode_file_with_flags(
+    db: &DatabaseConnection,
+    claim: ClaimEpisodeFile<'_>,
+) -> Result<episode_files::Model, ShowError> {
     let txn = crate::begin_immediate(db).await?;
-    let link = show_profiles::Entity::find_by_id(show_profile_id)
+    let link = show_profiles::Entity::find_by_id(claim.show_profile_id)
         .one(&txn)
         .await?
         .ok_or(ShowError::NotFound)?;
-    let file = episode_files::Entity::find_by_id(file_id)
+    let file = episode_files::Entity::find_by_id(claim.file_id)
         .one(&txn)
         .await?
         .ok_or(ShowError::NotFound)?;
@@ -894,12 +959,14 @@ pub async fn claim_episode_file(
     if file.show_profile_id.is_some() {
         return Err(ShowError::ProfileTaken);
     }
+    let indexer_flags = claim.indexer_flags.map(|flags| serde_json::json!(flags));
     let mut target: episode_files::ActiveModel = file.into();
-    target.show_profile_id = Set(Some(show_profile_id));
-    target.size = Set(size);
-    target.quality_id = Set(quality_id);
-    target.release_group = Set(release_group.map(str::to_owned));
-    target.scene_name = Set(scene_name.map(str::to_owned));
+    target.show_profile_id = Set(Some(claim.show_profile_id));
+    target.size = Set(claim.size);
+    target.quality_id = Set(claim.quality_id);
+    target.release_group = Set(claim.release_group.map(str::to_owned));
+    target.scene_name = Set(claim.scene_name.map(str::to_owned));
+    target.indexer_flags = Set(indexer_flags);
     let target = target.update(&txn).await?;
     txn.commit().await?;
     Ok(target)
@@ -1424,6 +1491,10 @@ pub async fn create_with_episode_files_and_flags(
     let (show, episode_ids) = insert_show(&txn, new, season_flags).await?;
     for file in files {
         let languages = (!file.languages.is_empty()).then(|| serde_json::json!(file.languages));
+        let indexer_flags = file
+            .indexer_flags
+            .as_ref()
+            .map(|flags| serde_json::json!(flags));
         let stored = episode_files::ActiveModel {
             show_id: Set(show.id),
             relative_path: Set(file.relative_path.clone()),
@@ -1432,6 +1503,7 @@ pub async fn create_with_episode_files_and_flags(
             release_group: Set(file.release_group.clone()),
             scene_name: Set(file.scene_name.clone()),
             languages: Set(languages),
+            indexer_flags: Set(indexer_flags),
             // Adopted files belong to no profile yet: unmanaged, as on
             // disk (docs/03, "Several profiles per show").
             show_profile_id: Set(None),

@@ -1942,6 +1942,7 @@ async fn deleting_a_movie_file_ignores_older_history_for_a_reused_path() {
             scene_name: None,
             release_group: None,
             edition: None,
+            indexer_flags: None,
         }],
     )
     .await

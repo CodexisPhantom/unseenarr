@@ -442,6 +442,9 @@ pub struct NewFile {
     pub release_group: Option<String>,
     /// The edition parsed from the release name or reported by the source.
     pub edition: Option<String>,
+    /// Radarr indexer flags of the release the file came from. `None` when
+    /// unknown.
+    pub indexer_flags: Option<Vec<i32>>,
 }
 
 /// Adds a movie with its profiles (the first is primary) and tags in one
@@ -534,6 +537,10 @@ pub async fn create_with_files(
     }
     for (index, file) in files.iter().enumerate() {
         let languages = (!file.languages.is_empty()).then(|| serde_json::json!(file.languages));
+        let indexer_flags = file
+            .indexer_flags
+            .as_ref()
+            .map(|flags| serde_json::json!(flags));
         movie_files::ActiveModel {
             movie_id: Set(movie.id),
             relative_path: Set(file.relative_path.clone()),
@@ -543,6 +550,7 @@ pub async fn create_with_files(
             edition: Set(file.edition.clone()),
             scene_name: Set(file.scene_name.clone()),
             languages: Set(languages),
+            indexer_flags: Set(indexer_flags),
             movie_profile_id: Set(primary_profile.filter(|_| index == 0)),
             added_at: Set(crate::now()),
             ..Default::default()
@@ -557,8 +565,9 @@ pub async fn create_with_files(
 
 /// Stores `files` of an existing movie as unmanaged files and returns the ids
 /// it inserted. A file whose path the movie has already stays, with its
-/// missing scene name, release group and edition filled from `files`; stored
-/// values are kept. A second call with the same files adds nothing.
+/// missing scene name, release group, edition and indexer flags filled from
+/// `files`; stored values are kept. A second call with the same files adds
+/// nothing.
 pub async fn adopt_files(
     db: &DatabaseConnection,
     movie_id: i32,
@@ -597,12 +606,23 @@ pub async fn adopt_files(
                 update.edition = Set(file.edition.clone());
                 changed = true;
             }
+            if existing.indexer_flags.is_none() && file.indexer_flags.is_some() {
+                update.indexer_flags = Set(file
+                    .indexer_flags
+                    .as_ref()
+                    .map(|flags| serde_json::json!(flags)));
+                changed = true;
+            }
             if changed {
                 known[index] = update.update(&txn).await?;
             }
             continue;
         }
         let languages = (!file.languages.is_empty()).then(|| serde_json::json!(file.languages));
+        let indexer_flags = file
+            .indexer_flags
+            .as_ref()
+            .map(|flags| serde_json::json!(flags));
         let row = movie_files::ActiveModel {
             movie_id: Set(movie_id),
             relative_path: Set(file.relative_path.clone()),
@@ -612,6 +632,7 @@ pub async fn adopt_files(
             edition: Set(file.edition.clone()),
             scene_name: Set(file.scene_name.clone()),
             languages: Set(languages),
+            indexer_flags: Set(indexer_flags),
             movie_profile_id: Set(None),
             added_at: Set(crate::now()),
             ..Default::default()
@@ -624,6 +645,61 @@ pub async fn adopt_files(
     }
     txn.commit().await?;
     Ok(inserted)
+}
+
+/// Fills the missing scene name, release group and edition of an unmanaged
+/// movie file from `file`, replaces its indexer flags with those of the
+/// claiming release, and makes it the managed file of `profile_id`. Stored
+/// flags are replaced even when `file` has none, because the file now belongs
+/// to that release.
+pub async fn claim_file(
+    db: &DatabaseConnection,
+    file_id: i32,
+    profile_id: i32,
+    file: &NewFile,
+) -> Result<movie_files::Model, MovieError> {
+    let txn = crate::begin_immediate(db).await?;
+    let link = movie_profiles::Entity::find_by_id(profile_id)
+        .one(&txn)
+        .await?
+        .ok_or(MovieError::NotFound)?;
+    let existing = movie_files::Entity::find_by_id(file_id)
+        .one(&txn)
+        .await?
+        .ok_or(MovieError::NotFound)?;
+    if existing.movie_id != link.movie_id {
+        return Err(MovieError::UnknownReference);
+    }
+    if existing.movie_profile_id.is_some() {
+        return Err(MovieError::ProfileTaken);
+    }
+    for old in movie_files::Entity::find()
+        .filter(movie_files::Column::MovieProfileId.eq(profile_id))
+        .all(&txn)
+        .await?
+    {
+        let mut old: movie_files::ActiveModel = old.into();
+        old.movie_profile_id = Set(None);
+        old.update(&txn).await?;
+    }
+    let mut target: movie_files::ActiveModel = existing.clone().into();
+    if existing.scene_name.is_none() && file.scene_name.is_some() {
+        target.scene_name = Set(file.scene_name.clone());
+    }
+    if existing.release_group.is_none() && file.release_group.is_some() {
+        target.release_group = Set(file.release_group.clone());
+    }
+    if existing.edition.is_none() && file.edition.is_some() {
+        target.edition = Set(file.edition.clone());
+    }
+    target.indexer_flags = Set(file
+        .indexer_flags
+        .as_ref()
+        .map(|flags| serde_json::json!(flags)));
+    target.movie_profile_id = Set(Some(profile_id));
+    let updated = target.update(&txn).await?;
+    txn.commit().await?;
+    Ok(updated)
 }
 
 /// Replaces the movie file row `old_id` with a new managed row for
@@ -661,6 +737,10 @@ pub async fn replace_file(
     }
     movie_files::Entity::delete_by_id(old.id).exec(&txn).await?;
     let languages = (!file.languages.is_empty()).then(|| serde_json::json!(file.languages));
+    let indexer_flags = file
+        .indexer_flags
+        .as_ref()
+        .map(|flags| serde_json::json!(flags));
     let row = movie_files::ActiveModel {
         movie_id: Set(old.movie_id),
         relative_path: Set(file.relative_path.clone()),
@@ -670,6 +750,7 @@ pub async fn replace_file(
         edition: Set(file.edition.clone()),
         scene_name: Set(file.scene_name.clone()),
         languages: Set(languages),
+        indexer_flags: Set(indexer_flags),
         movie_profile_id: Set(Some(profile_id)),
         added_at: Set(crate::now()),
         ..Default::default()
@@ -1270,6 +1351,7 @@ mod tests {
             scene_name: None,
             release_group: None,
             edition: None,
+            indexer_flags: None,
         }
     }
 
@@ -1308,6 +1390,7 @@ mod tests {
             scene_name: Some("The.Matrix.1999.Directors.Cut.1080p.BluRay.x264-SPARKS".into()),
             release_group: Some("SPARKS".into()),
             edition: Some("Directors Cut".into()),
+            indexer_flags: None,
         };
         adopt_files(&db, id, &[file]).await.unwrap();
         let stored = files_of(&db, id).await.unwrap();
@@ -1334,6 +1417,7 @@ mod tests {
                 scene_name: scene.map(str::to_owned),
                 release_group: group.map(str::to_owned),
                 edition: edition.map(str::to_owned),
+                indexer_flags: None,
             };
         adopt_files(
             &db,
@@ -1404,6 +1488,101 @@ mod tests {
         );
         assert_eq!(a.release_group.as_deref(), Some("SPARKS"));
         assert_eq!(a.edition.as_deref(), Some("Directors Cut"));
+    }
+
+    #[tokio::test]
+    async fn adopting_an_existing_file_fills_only_missing_indexer_flags() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let id = movie(&db, 603, root).await.unwrap();
+        let release = |path: &str, flags: Option<Vec<i32>>| NewFile {
+            relative_path: path.into(),
+            size: 5,
+            quality_id: 7,
+            languages: Vec::new(),
+            scene_name: None,
+            release_group: None,
+            edition: None,
+            indexer_flags: flags,
+        };
+        adopt_files(
+            &db,
+            id,
+            &[release("a.mkv", Some(vec![1])), release("b.mkv", None)],
+        )
+        .await
+        .unwrap();
+        let inserted = adopt_files(
+            &db,
+            id,
+            &[
+                release("a.mkv", Some(vec![2])),
+                release("b.mkv", Some(vec![32])),
+            ],
+        )
+        .await
+        .unwrap();
+        assert!(inserted.is_empty());
+        let stored = files_of(&db, id).await.unwrap();
+        let a = stored
+            .iter()
+            .find(|file| file.relative_path == "a.mkv")
+            .unwrap();
+        assert_eq!(a.indexer_flags, Some(serde_json::json!([1])));
+        let b = stored
+            .iter()
+            .find(|file| file.relative_path == "b.mkv")
+            .unwrap();
+        assert_eq!(b.indexer_flags, Some(serde_json::json!([32])));
+    }
+
+    #[tokio::test]
+    async fn claiming_a_movie_file_replaces_the_flags_of_the_earlier_release() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let id = movie(&db, 603, root).await.unwrap();
+        let link = attach(&db, id, profile(&db, "HD").await, true)
+            .await
+            .unwrap();
+        let file_id = adopt_files(
+            &db,
+            id,
+            &[NewFile {
+                relative_path: "a.mkv".into(),
+                size: 5,
+                quality_id: 7,
+                languages: Vec::new(),
+                scene_name: Some("Old.Scene".into()),
+                release_group: Some("OLD".into()),
+                edition: Some("Old Edition".into()),
+                indexer_flags: Some(vec![32]),
+            }],
+        )
+        .await
+        .unwrap()[0];
+        let claim = |flags: Option<Vec<i32>>| NewFile {
+            relative_path: "a.mkv".into(),
+            size: 5,
+            quality_id: 7,
+            languages: Vec::new(),
+            scene_name: Some("New.Scene".into()),
+            release_group: Some("NEW".into()),
+            edition: Some("New Edition".into()),
+            indexer_flags: flags,
+        };
+        let claimed = claim_file(&db, file_id, link, &claim(Some(vec![1])))
+            .await
+            .unwrap();
+        assert_eq!(claimed.indexer_flags, Some(serde_json::json!([1])));
+        assert_eq!(claimed.movie_profile_id, Some(link));
+        assert_eq!(claimed.scene_name.as_deref(), Some("Old.Scene"));
+        assert_eq!(claimed.release_group.as_deref(), Some("OLD"));
+        assert_eq!(claimed.edition.as_deref(), Some("Old Edition"));
+
+        set_managed_file(&db, link, None).await.unwrap();
+        let claimed = claim_file(&db, file_id, link, &claim(None)).await.unwrap();
+        assert_eq!(claimed.indexer_flags, None);
+        assert_eq!(claimed.movie_profile_id, Some(link));
     }
 
     #[tokio::test]

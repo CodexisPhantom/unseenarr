@@ -2997,6 +2997,133 @@ async fn episode_files_report_custom_formats_cutoff_and_release_type() {
 }
 
 #[tokio::test]
+async fn episode_files_score_stored_indexer_flags_and_ignore_unknown_flags() {
+    let app = App::new().await;
+    let key = app.create_key(&app.owner, &["library:read"]).await;
+
+    let tv_dir = tempfile::tempdir().unwrap();
+    let root =
+        db::root_folders::create(&app.state.db, tv_dir.path().to_string_lossy().into_owned())
+            .await
+            .unwrap();
+    let show_id = add_show(&app, root.id, 81189, "Breaking Bad").await;
+    let format = db::custom_formats::create(
+        &app.state.db,
+        db::custom_formats::Values {
+            name: "FreeLeech".to_owned(),
+            media_kind: "show".to_owned(),
+            include_when_renaming: false,
+            specifications: json!([{
+                "name": "FreeLeech",
+                "implementation": "IndexerFlagSpecification",
+                "negate": false,
+                "required": true,
+                "fields": [{ "name": "value", "value": 1 }]
+            }]),
+            trash_id: None,
+            trash_synced: false,
+        },
+    )
+    .await
+    .unwrap();
+    let profile = db::profiles::create(
+        &app.state.db,
+        db::profiles::Values {
+            name: "Flagged TV".to_owned(),
+            media_kind: "show".to_owned(),
+            upgrade_allowed: true,
+            cutoff_quality_id: CoreQuality::WebDl1080p.id(),
+            items: json!([
+                { "type": "quality", "qualityId": CoreQuality::WebDl1080p.id(), "allowed": true }
+            ]),
+            language: "any".to_owned(),
+            min_format_score: 0,
+            cutoff_format_score: 200,
+            min_upgrade_format_score: 1,
+            protocol_preference: None,
+            format_scores: vec![db::profiles::FormatScore {
+                custom_format_id: format.id,
+                score: 100,
+            }],
+        },
+    )
+    .await
+    .unwrap();
+    show_profiles::ActiveModel {
+        show_id: Set(show_id),
+        quality_profile_id: Set(profile.id),
+        is_primary: Set(true),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    add_season(&app, show_id, 1).await;
+    let flags = [Some(json!([1])), None, Some(json!([]))];
+    let mut episode_ids = Vec::new();
+    for (index, flags) in flags.into_iter().enumerate() {
+        let number = i32::try_from(index).unwrap() + 1;
+        let episode_id = add_episode(&app, show_id, 1, number, "2008-01-20T02:00:00Z").await;
+        episode_ids.push(episode_id);
+        let file = episode_files::ActiveModel {
+            show_id: Set(show_id),
+            relative_path: Set(format!("Season 01/Episode {number:02}.mkv")),
+            size: Set(2_000),
+            quality_id: Set(CoreQuality::WebDl1080p.id()),
+            scene_name: Set(Some(format!(
+                "Breaking.Bad.S01E{number:02}.1080p.WEB-DL-GROUP"
+            ))),
+            release_group: Set(Some("GROUP".into())),
+            indexer_flags: Set(flags),
+            added_at: Set(db::now()),
+            ..Default::default()
+        }
+        .insert(&app.state.db)
+        .await
+        .unwrap();
+        episode_file_episodes::ActiveModel {
+            episode_file_id: Set(file.id),
+            episode_id: Set(episode_id),
+        }
+        .insert(&app.state.db)
+        .await
+        .unwrap();
+    }
+
+    let reply = app
+        .send(
+            req(
+                Method::GET,
+                &format!("/sonarr/api/v3/episode?seriesId={show_id}&includeEpisodeFile=true"),
+            )
+            .header("X-Api-Key", &key)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let episodes: Vec<EpisodeResource> = serde_json::from_value(reply.body).unwrap();
+    let file_for = |episode_id: i32| {
+        episodes
+            .iter()
+            .find(|episode| episode.id == episode_id)
+            .and_then(|episode| episode.episode_file.as_ref())
+            .expect("episode file embedded")
+    };
+    let known = file_for(episode_ids[0]);
+    assert_eq!(known.custom_format_score, 100);
+    assert_eq!(known.custom_formats.len(), 1);
+    assert_eq!(known.custom_formats[0].name, "FreeLeech");
+    let unknown = file_for(episode_ids[1]);
+    assert_eq!(unknown.custom_format_score, 0);
+    assert!(unknown.custom_formats.is_empty());
+    let empty = file_for(episode_ids[2]);
+    assert_eq!(empty.custom_format_score, 0);
+    assert!(empty.custom_formats.is_empty());
+}
+
+#[tokio::test]
 async fn episode_monitor_updates_dedupes_and_rejects_unknown_ids() {
     let app = App::new().await;
     let key = app.create_key(&app.owner, &["library:edit"]).await;

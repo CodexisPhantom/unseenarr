@@ -178,9 +178,22 @@ pub struct NewDownload {
     pub state: String,
 }
 
-/// Inserts a new download row and returns it.
+fn flags_json(indexer_flags: &[i32]) -> serde_json::Value {
+    serde_json::json!(indexer_flags)
+}
+
+/// Inserts a new download row and returns it. Its indexer flags are unknown.
 pub async fn create(db: &DatabaseConnection, new: NewDownload) -> Result<downloads::Model, DbErr> {
-    create_with_client_item_added(db, new, false).await
+    create_with_flags(db, new, false, None).await
+}
+
+/// Inserts a new download row with the indexer flags of its release.
+pub async fn create_with_indexer_flags(
+    db: &DatabaseConnection,
+    new: NewDownload,
+    indexer_flags: &[i32],
+) -> Result<downloads::Model, DbErr> {
+    create_with_flags(db, new, false, Some(indexer_flags)).await
 }
 
 /// Inserts a new download row that records whether its grab added the client
@@ -189,6 +202,25 @@ pub async fn create_with_client_item_added(
     db: &DatabaseConnection,
     new: NewDownload,
     client_item_added: bool,
+) -> Result<downloads::Model, DbErr> {
+    create_with_flags(db, new, client_item_added, None).await
+}
+
+/// [`create_with_client_item_added`] with the indexer flags of the release.
+pub async fn create_with_client_item_added_and_flags(
+    db: &DatabaseConnection,
+    new: NewDownload,
+    client_item_added: bool,
+    indexer_flags: &[i32],
+) -> Result<downloads::Model, DbErr> {
+    create_with_flags(db, new, client_item_added, Some(indexer_flags)).await
+}
+
+async fn create_with_flags(
+    db: &DatabaseConnection,
+    new: NewDownload,
+    client_item_added: bool,
+    indexer_flags: Option<&[i32]>,
 ) -> Result<downloads::Model, DbErr> {
     let client_download_id =
         normalize_new_client_item(db, new.download_client_id, new.client_download_id).await?;
@@ -201,6 +233,7 @@ pub async fn create_with_client_item_added(
         download_client_id: Set(new.download_client_id),
         client_download_id: Set(client_download_id),
         release_title: Set(new.release_title),
+        indexer_flags: Set(indexer_flags.map(flags_json)),
         quality_id: Set(new.quality_id),
         custom_format_score: Set(new.custom_format_score),
         size: Set(new.size),
@@ -271,12 +304,22 @@ pub struct NewShowDownload {
 }
 
 /// Inserts a show download and its `download_episodes` links in one
-/// transaction, so a pack never lands half-linked.
+/// transaction, so a pack never lands half-linked. Its indexer flags are
+/// unknown.
 pub async fn create_for_show(
     db: &DatabaseConnection,
     new: NewShowDownload,
 ) -> Result<downloads::Model, DbErr> {
-    create_for_show_with_client_item_added(db, new, false).await
+    create_for_show_with_flags(db, new, false, None).await
+}
+
+/// Inserts a show download with the indexer flags of its release.
+pub async fn create_for_show_with_indexer_flags(
+    db: &DatabaseConnection,
+    new: NewShowDownload,
+    indexer_flags: &[i32],
+) -> Result<downloads::Model, DbErr> {
+    create_for_show_with_flags(db, new, false, Some(indexer_flags)).await
 }
 
 /// Inserts a show download and its episode links, recording whether its grab
@@ -285,6 +328,26 @@ pub async fn create_for_show_with_client_item_added(
     db: &DatabaseConnection,
     new: NewShowDownload,
     client_item_added: bool,
+) -> Result<downloads::Model, DbErr> {
+    create_for_show_with_flags(db, new, client_item_added, None).await
+}
+
+/// [`create_for_show_with_client_item_added`] with the indexer flags of the
+/// release.
+pub async fn create_for_show_with_client_item_added_and_flags(
+    db: &DatabaseConnection,
+    new: NewShowDownload,
+    client_item_added: bool,
+    indexer_flags: &[i32],
+) -> Result<downloads::Model, DbErr> {
+    create_for_show_with_flags(db, new, client_item_added, Some(indexer_flags)).await
+}
+
+async fn create_for_show_with_flags(
+    db: &DatabaseConnection,
+    new: NewShowDownload,
+    client_item_added: bool,
+    indexer_flags: Option<&[i32]>,
 ) -> Result<downloads::Model, DbErr> {
     let client_download_id =
         normalize_new_client_item(db, new.download_client_id, new.client_download_id).await?;
@@ -298,6 +361,7 @@ pub async fn create_for_show_with_client_item_added(
         download_client_id: Set(new.download_client_id),
         client_download_id: Set(client_download_id),
         release_title: Set(new.release_title),
+        indexer_flags: Set(indexer_flags.map(flags_json)),
         quality_id: Set(new.quality_id),
         custom_format_score: Set(new.custom_format_score),
         size: Set(new.size),

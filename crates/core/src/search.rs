@@ -40,6 +40,8 @@ pub struct CachedRelease {
     pub indexer_name: String,
     pub guid: String,
     pub title: String,
+    /// Radarr indexer flags the indexer reported for the release.
+    pub indexer_flags: Vec<i32>,
     pub download_url: Option<String>,
     pub magnet_url: Option<String>,
     pub info_hash: Option<String>,
@@ -232,6 +234,7 @@ mod tests {
             indexer_name: "Alpha".to_owned(),
             guid: format!("guid:{title}"),
             title: title.to_owned(),
+            indexer_flags: Vec::new(),
             download_url: Some(format!("https://tracker.example/dl/{title}")),
             magnet_url: None,
             info_hash: Some("aabbccddeeff00112233445566778899aabbccdd".to_owned()),

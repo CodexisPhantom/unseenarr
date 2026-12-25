@@ -620,6 +620,7 @@ pub async fn adopt(
                 scene_name: None,
                 release_group: None,
                 edition: None,
+                indexer_flags: None,
             })
             .collect();
         let created = db::movies::create_with_files(
@@ -1335,6 +1336,7 @@ pub async fn adopt_shows(
                 quality_id: quality.id(),
                 release_group: parsed.release_group.clone(),
                 scene_name: None,
+                indexer_flags: None,
                 languages,
                 episodes,
             });
@@ -1566,6 +1568,7 @@ async fn reconcile_movie(
                 scene_name: None,
                 release_group: None,
                 edition: None,
+                indexer_flags: None,
             })
             .collect();
         let inserted = db::movies::adopt_files(&state.db, movie.id, &add)
