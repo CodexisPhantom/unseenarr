@@ -91,8 +91,8 @@ Rules that come with them:
   or loses a permission the rule's tools need.
 - Approving a pending call re-checks the approver's permissions at that moment.
 - MCP has no permission of its own: the API key's permission subset decides
-  what the key may do over MCP. An allowed call is recorded as
-  `mcp.tool_called` and a refused call as `mcp.tool_denied`, both with the key
+  what the key may do over MCP. An allowed call or resource read is recorded as
+  `mcp.tool_called` and a refused one as `mcp.tool_denied`, both with the key
   id.
 
 ## Import lists (design, ADR 0014)
