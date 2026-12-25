@@ -33,14 +33,20 @@ pub fn overlap<'a>(
     })
 }
 
+/// A folder name normalized for comparison: back slashes are read as
+/// forward slashes and case is folded.
+pub fn folder_key(name: &str) -> String {
+    name.replace('\\', "/").to_lowercase()
+}
+
 /// The folders on disk that no movie uses, sorted. `known` holds the folder
 /// names of the movies in the root folder. Names compare without regard to
 /// case, so a library can move between filesystems.
 pub fn unmapped(on_disk: impl IntoIterator<Item = String>, known: &[String]) -> Vec<String> {
-    let known: Vec<String> = known.iter().map(|name| name.to_lowercase()).collect();
+    let known: Vec<String> = known.iter().map(|name| folder_key(name)).collect();
     let mut folders: Vec<String> = on_disk
         .into_iter()
-        .filter(|name| !known.contains(&name.to_lowercase()))
+        .filter(|name| !known.contains(&folder_key(name)))
         .collect();
     folders.sort();
     folders

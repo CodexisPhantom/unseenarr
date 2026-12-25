@@ -1609,6 +1609,7 @@ struct SonarrRun<'a> {
     roots: Vec<(i32, String)>,
     tag_ids: HashMap<i32, i32>,
     profile_ids: HashMap<i32, i32>,
+    taken_show_folders: HashSet<(i32, String)>,
 }
 
 impl SonarrRun<'_> {
@@ -1706,6 +1707,24 @@ impl SonarrRun<'_> {
             self.roots.push((id, key));
             self.report.root_folders.created += 1;
             self.remember(store::ROOT_FOLDER, folder.id, id).await?;
+        }
+        // Seed the folder names in the library once, so each series checks
+        // an in-memory set; the create transaction still checks the database
+        // for concurrent adds.
+        let root_ids: Vec<i32> = self
+            .roots
+            .iter()
+            .map(|(id, _)| *id)
+            .filter(|id| *id > 0)
+            .collect();
+        for root_id in root_ids {
+            for name in root_folders::show_folder_names(&self.state.db, root_id)
+                .await
+                .map_err(failed)?
+            {
+                self.taken_show_folders
+                    .insert((root_id, root_folder::folder_key(&name)));
+            }
         }
         Ok(())
     }
@@ -2221,7 +2240,13 @@ impl SonarrRun<'_> {
             self.skip_series(series, "it has no year");
             return Ok(());
         };
+        let folder_key = (root_id, root_folder::folder_key(&folder_name));
+        if self.taken_show_folders.contains(&folder_key) {
+            self.skip_series(series, "its folder name is already used in the root folder");
+            return Ok(());
+        }
         if !self.apply {
+            self.taken_show_folders.insert(folder_key);
             self.report.series.created += 1;
             return Ok(());
         }
@@ -2285,15 +2310,23 @@ impl SonarrRun<'_> {
             quality_profile_ids: vec![profile_id],
             tag_ids: tag_ids.to_vec(),
         };
-        match shows::create_with_episode_files_and_flags(
-            &self.state.db,
-            new_show,
-            &flags,
-            &stored_files,
-        )
-        .await
-        {
+        let created = {
+            let _folder_guard = self
+                .state
+                .grabs
+                .acquire(&crate::grab::show_folder_lock_key(root_id, &folder_name))
+                .await;
+            shows::create_with_episode_files_and_flags(
+                &self.state.db,
+                new_show,
+                &flags,
+                &stored_files,
+            )
+            .await
+        };
+        match created {
             Ok(show) => {
+                self.taken_show_folders.insert(folder_key);
                 self.report.series.created += 1;
                 self.remember(store::SHOW, series.id, show.id).await?;
                 self.remember_episode_files(show.id, &files).await?;
@@ -2304,6 +2337,9 @@ impl SonarrRun<'_> {
             }
             Err(shows::ShowError::TmdbTaken | shows::ShowError::TvdbTaken) => {
                 self.skip_series(series, "it is already in the library");
+            }
+            Err(shows::ShowError::FolderTaken) => {
+                self.skip_series(series, "its folder name is already used in the root folder");
             }
             Err(error) => return Err(failed(error)),
         }
@@ -2710,6 +2746,7 @@ async fn import_sonarr(
         roots: Vec::new(),
         tag_ids: HashMap::new(),
         profile_ids: HashMap::new(),
+        taken_show_folders: HashSet::new(),
     };
     if run.wants("rootFolders") {
         let remote = client.root_folders().await.map_err(sonarr_failed)?;

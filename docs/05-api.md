@@ -142,7 +142,11 @@ still succeeds and removes the record, without creating a timestamp folder in
 the recycle bin. Before the delete changes the library it checks the root
 folder. The delete returns 500 `library_root_unavailable` and changes nothing
 when the root folder is missing, is not a directory, cannot be read, or is
-empty while the item to delete is missing.
+empty while the item to delete is missing. Deleting a show with
+`deleteFiles=true` keeps the folder on disk when another show still
+references it in the same root folder. A new show whose folder name another
+show in the same root folder uses, ignoring case, is refused with 409
+`folder_taken`.
 
 ## History
 

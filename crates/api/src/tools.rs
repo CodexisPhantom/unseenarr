@@ -7,7 +7,11 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tools::{
-    GetHealthInput, GetMovieInput, ListMoviesInput, ToolDef, ToolError, ToolExecutor, catalog,
+    GetCustomFormatInput, GetHealthInput, GetIndexerInput, GetMovieInput, GetQualityProfileInput,
+    GetShowInput, ListCustomFormatsInput, ListHistoryInput, ListIndexersInput,
+    ListLanguageProfilesInput, ListMovieSubtitlesInput, ListMoviesInput, ListMyRequestsInput,
+    ListQualityDefinitionsInput, ListQualityProfilesInput, ListQueueInput, ListRequestsInput,
+    ListShowSubtitlesInput, ListShowsInput, ToolDef, ToolError, ToolExecutor, catalog,
 };
 use tower::ServiceExt;
 use unseenarr_core::http::MAX_RESPONSE_BYTES;
@@ -22,6 +26,22 @@ pub fn backing_route(tool: &str) -> Option<(Method, &'static str)> {
     match tool {
         "list_movies" => Some((Method::GET, "/api/v1/movies")),
         "get_movie" => Some((Method::GET, "/api/v1/movies/{id}")),
+        "list_shows" => Some((Method::GET, "/api/v1/shows")),
+        "get_show" => Some((Method::GET, "/api/v1/shows/{id}")),
+        "list_queue" => Some((Method::GET, "/api/v1/queue")),
+        "list_history" => Some((Method::GET, "/api/v1/history")),
+        "list_indexers" => Some((Method::GET, "/api/v1/indexers")),
+        "get_indexer" => Some((Method::GET, "/api/v1/indexers/{id}")),
+        "list_requests" => Some((Method::GET, "/api/v1/requests")),
+        "list_my_requests" => Some((Method::GET, "/api/v1/me/requests")),
+        "list_language_profiles" => Some((Method::GET, "/api/v1/language-profiles")),
+        "list_movie_subtitles" => Some((Method::GET, "/api/v1/movies/{id}/subtitles")),
+        "list_show_subtitles" => Some((Method::GET, "/api/v1/shows/{id}/subtitles")),
+        "list_quality_profiles" => Some((Method::GET, "/api/v1/quality-profiles")),
+        "get_quality_profile" => Some((Method::GET, "/api/v1/quality-profiles/{id}")),
+        "list_custom_formats" => Some((Method::GET, "/api/v1/custom-formats")),
+        "get_custom_format" => Some((Method::GET, "/api/v1/custom-formats/{id}")),
+        "list_quality_definitions" => Some((Method::GET, "/api/v1/quality-definitions")),
         "get_health" => Some((Method::GET, "/api/v1/health")),
         _ => None,
     }
@@ -95,6 +115,93 @@ impl ToolExecutor for ApiToolExecutor {
                 let input: GetMovieInput = parse_args(args)?;
                 (template.replace("{id}", &input.id.to_string()), false)
             }
+            "list_shows" => {
+                let _: ListShowsInput = parse_args(args)?;
+                (template.to_owned(), false)
+            }
+            "get_show" => {
+                let input: GetShowInput = parse_args(args)?;
+                (template.replace("{id}", &input.id.to_string()), false)
+            }
+            "list_queue" => {
+                let _: ListQueueInput = parse_args(args)?;
+                (template.to_owned(), false)
+            }
+            "list_history" => {
+                let input: ListHistoryInput = parse_args(args)?;
+                let mut params = Vec::new();
+                if let Some(movie_id) = input.movie_id {
+                    params.push(("movieId", movie_id.to_string()));
+                }
+                if let Some(show_id) = input.show_id {
+                    params.push(("showId", show_id.to_string()));
+                }
+                if let Some(episode_id) = input.episode_id {
+                    params.push(("episodeId", episode_id.to_string()));
+                }
+                if let Some(event) = input.event {
+                    params.push(("event", event));
+                }
+                if let Some(page) = input.page {
+                    params.push(("page", page.to_string()));
+                }
+                if let Some(page_size) = input.page_size {
+                    params.push(("pageSize", page_size.to_string()));
+                }
+                (format!("{template}{}", query(params)), false)
+            }
+            "list_indexers" => {
+                let _: ListIndexersInput = parse_args(args)?;
+                (template.to_owned(), false)
+            }
+            "get_indexer" => {
+                let input: GetIndexerInput = parse_args(args)?;
+                (template.replace("{id}", &input.id.to_string()), false)
+            }
+            "list_requests" => {
+                let _: ListRequestsInput = parse_args(args)?;
+                (template.to_owned(), false)
+            }
+            "list_my_requests" => {
+                let _: ListMyRequestsInput = parse_args(args)?;
+                (template.to_owned(), false)
+            }
+            "list_language_profiles" => {
+                let _: ListLanguageProfilesInput = parse_args(args)?;
+                (template.to_owned(), false)
+            }
+            "list_movie_subtitles" => {
+                let input: ListMovieSubtitlesInput = parse_args(args)?;
+                (template.replace("{id}", &input.id.to_string()), false)
+            }
+            "list_show_subtitles" => {
+                let input: ListShowSubtitlesInput = parse_args(args)?;
+                (template.replace("{id}", &input.id.to_string()), false)
+            }
+            "list_quality_profiles" => {
+                let _: ListQualityProfilesInput = parse_args(args)?;
+                (template.to_owned(), false)
+            }
+            "get_quality_profile" => {
+                let input: GetQualityProfileInput = parse_args(args)?;
+                (template.replace("{id}", &input.id.to_string()), false)
+            }
+            "list_custom_formats" => {
+                let _: ListCustomFormatsInput = parse_args(args)?;
+                (template.to_owned(), false)
+            }
+            "get_custom_format" => {
+                let input: GetCustomFormatInput = parse_args(args)?;
+                (template.replace("{id}", &input.id.to_string()), false)
+            }
+            "list_quality_definitions" => {
+                let input: ListQualityDefinitionsInput = parse_args(args)?;
+                let params = input
+                    .media_kind
+                    .map(|media_kind| vec![("mediaKind", media_kind)])
+                    .unwrap_or_default();
+                (format!("{template}{}", query(params)), false)
+            }
             "get_health" => {
                 let _: GetHealthInput = parse_args(args)?;
                 (template.to_owned(), true)
@@ -113,6 +220,17 @@ pub fn catalog_for(caller: &Caller) -> Vec<ToolDef> {
 
 fn parse_args<T: DeserializeOwned>(args: Value) -> Result<T, ToolError> {
     serde_json::from_value(args).map_err(|error| ToolError::InvalidArguments(error.to_string()))
+}
+
+fn query(params: Vec<(&str, String)>) -> String {
+    if params.is_empty() {
+        return String::new();
+    }
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    for (key, value) in params {
+        serializer.append_pair(key, &value);
+    }
+    format!("?{}", serializer.finish())
 }
 
 async fn read_body(body: Body, limit: usize) -> Result<Bytes, ToolError> {

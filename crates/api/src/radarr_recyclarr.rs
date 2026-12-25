@@ -218,6 +218,7 @@ async fn get_quality_profile(
     let model = db::profiles::find(&state.db, id)
         .await
         .map_err(failed)?
+        .filter(|profile| profile.media_kind == db::profiles::MOVIE)
         .ok_or_else(CompatError::not_found)?;
     Ok(Json(profile_response(&state, model).await?))
 }
@@ -436,6 +437,7 @@ async fn update_quality_profile(
     let existing = db::profiles::find(&state.db, id)
         .await
         .map_err(failed)?
+        .filter(|profile| profile.media_kind == db::profiles::MOVIE)
         .ok_or_else(CompatError::not_found)?;
     let before = profile_response(&state, existing).await?;
     let values = profile_values(&body)?;

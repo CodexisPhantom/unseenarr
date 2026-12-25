@@ -1375,6 +1375,84 @@ async fn approval_fulfils_a_show_request_with_both_provider_ids() {
 }
 
 #[tokio::test]
+async fn approval_fails_when_another_show_uses_the_folder() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let mut tv_1002: Value = serde_json::from_str(TV).unwrap();
+    tv_1002["id"] = json!(1002);
+    tv_1002["name"] = json!("Test Show");
+    tv_1002["original_name"] = json!("Test Show");
+    tv_1002["external_ids"]["tvdb_id"] = json!(2002);
+    Mock::given(method("GET"))
+        .and(path("/3/tv/1002"))
+        .respond_with(json_body(&tv_1002.to_string(), 200))
+        .mount(&server)
+        .await;
+    for (season, body) in [
+        ("/3/tv/1002/season/1", TV_S1),
+        ("/3/tv/1002/season/2", TV_S2),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(season))
+            .respond_with(json_body(body, 200))
+            .mount(&server)
+            .await;
+    }
+    let lib = library(&server).await;
+    let (status, first) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/shows",
+            Some(json!({ "tmdbId": 1001, "rootFolderId": lib.root })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    assert_eq!(first["folderName"], "Test Show");
+    let (_, requester) = lib
+        .app
+        .member("fan@example.com", &["requests:create"])
+        .await;
+    let (_, approver) = lib
+        .app
+        .member("boss@example.com", &["requests:approve", "library:add"])
+        .await;
+    let (status, created) = lib
+        .app
+        .as_user(
+            &requester,
+            Method::POST,
+            REQUESTS,
+            Some(json!({
+                "targetKind": "show",
+                "tmdbId": 1002,
+                "rootFolderId": lib.root,
+                "qualityProfileId": lib.show_any,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["title"], "Test Show");
+    let (status, failed) = lib
+        .app
+        .as_user(
+            &approver,
+            Method::POST,
+            &format!("{REQUESTS}/{}/approve", created["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{failed}");
+    assert_eq!(failed["state"], "failed");
+    let reason = failed["failureReason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("another show in this root folder has the same folder name"),
+        "{reason}"
+    );
+    assert_eq!(db::shows::list(&lib.app.state.db).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn a_show_request_by_tvdb_id_snapshots_both_ids_and_a_mismatched_pair_is_refused() {
     let server = MockServer::start().await;
     tmdb_show(&server).await;

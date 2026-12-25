@@ -505,8 +505,9 @@ answer 404, so a scoped account cannot probe other libraries. See
 
 Every user manages their own API keys from the user menu. No permission
 is needed for your own keys. Create a key with a name and a subset of
-your own permissions. The key shows once. Store it in the tool that uses
-it. Revoke it when the tool no longer needs it.
+your own permissions. The dialog offers Read-only and Seerr presets that
+tick the matching permissions you hold. The key shows once. Store it in
+the tool that uses it. Revoke it when the tool no longer needs it.
 
 A key's effective permissions are the chosen subset intersected with
 your current permissions. Removing a role from you narrows your keys at
@@ -780,6 +781,7 @@ tasks and runs one now. Intervals live in settings. See the tasks rows in
 | Container exits or stays unhealthy at startup | Read `docker compose logs unseenarr`. Startup stops on an invalid `UNSEENARR_BASE_URL`, a weak `UNSEENARR_SECRET`, an invalid `UNSEENARR_TRUSTED_PROXIES` entry, or a failed migration. The health check probes the address in `UNSEENARR_BIND`, so map the published port to it when you change the bind |
 | Movie search fails, or Seerr lookups fail with 500 | No TMDB key is set, or the key is wrong. Set your own key under Settings, TMDB, or pass `UNSEENARR_SETTING_TMDB_API_KEY`. Lookups answer 409 `tmdb_not_configured` until a key exists |
 | Root folder rejected with 422, or the same folder gives 409 | The path must exist, be a directory, and be writable by the `PUID` and `PGID` user. Create it on the host first and fix ownership. A root folder cannot sit inside another root folder, or contain one |
+| Adding a show answers 409 `folder_taken` | Another show in the same root folder already uses that folder name, ignoring case. Change the show folder template to include the year, for example `{Series TitleYear}`, then add the show again |
 | Search finds no releases | Test the indexer under Settings, Indexers. Check the quality profile allows a quality the indexer carries, and the minimum seeders setting in Settings. Torrents below the minimum are rejected |
 | Nothing downloads after a grab | Test the download client under Settings. Check the category in Unseenarr matches the client. Unseenarr tracks downloads by category only, so a release in another category is invisible to it |
 | Download completes but never imports | Check the category, then the remote path mapping. Leave both mapping fields empty only when Unseenarr and the client see the download folder at the same path. Look at the error under Activity and in System, Logs |

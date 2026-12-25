@@ -5,9 +5,11 @@
 //!
 //! Writes mirror the native `shows` handlers and the Radarr compat movie
 //! writes. The resource shows the show's primary quality profile, tags
-//! and aliases. On a request, `qualityProfileId` is honoured when it
-//! names a show quality profile, `tags` replace the stored tag set, and
-//! `seriesType` and `seasonFolder` are stored on the show. The
+//! and aliases. On `POST /series` and `PUT /series/editor`,
+//! `qualityProfileId` must name an existing show quality profile. A single
+//! `PUT /series` accepts and ignores `qualityProfileId` and `tags`. `tags`
+//! replace the stored tag set on add and editor writes, and `seriesType` and
+//! `seasonFolder` are stored on the show. The
 //! episode search behind `addOptions.searchForMissingEpisodes` awaits the
 //! compat command work (#79): the add still succeeds and the search is
 //! skipped with a `warn` log line.
@@ -40,6 +42,17 @@ use crate::radarr_movies::{allowed_folders_for_read, query_param};
 fn db_failed(error: impl std::fmt::Display) -> CompatError {
     tracing::error!(%error, "sonarr compat series");
     CompatError::internal()
+}
+
+async fn check_profile_compat(state: &AppState, id: i32) -> Result<(), CompatError> {
+    let found = db::profiles::find(&state.db, id).await.map_err(db_failed)?;
+    if !found.is_some_and(|profile| profile.media_kind == db::profiles::SHOW) {
+        return Err(CompatError::validation(
+            "qualityProfileId",
+            "must be the id of an existing show quality profile",
+        ));
+    }
+    Ok(())
 }
 
 /// The first 19 characters of a timestamp (`2026-11-24T10:00:00`), enough to
@@ -659,10 +672,10 @@ pub async fn lookup_series(
 ///
 /// Seerr sends the TVDB id (no TMDB id), a quality profile id, a root folder
 /// path, the season list and `addOptions`. The series type and season
-/// folder flag are stored on the new show; the profile id counts only when
-/// it names a show quality profile (see the module note). Unless
-/// `addOptions.monitor` is sent, the season list decides which seasons and
-/// episodes start out monitored.
+/// folder flag are stored on the new show. `qualityProfileId` must name an
+/// existing show quality profile; any other id returns a validation error.
+/// Unless `addOptions.monitor` is sent, the season list decides which
+/// seasons and episodes start out monitored.
 pub async fn create_series(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
@@ -678,6 +691,7 @@ pub async fn create_series(
         Permission::LibraryAdd,
     )
     .await?;
+    check_profile_compat(&state, add.quality_profile_id).await?;
     if db::shows::find_by_tvdb_id(&state.db, add.tvdb_id)
         .await
         .map_err(db_failed)?
@@ -785,54 +799,51 @@ pub async fn create_series(
     } else {
         Vec::new()
     };
-    // A request profile id counts only when it names one of this server's
-    // show quality profiles (the compat list serves those ids). Anything
-    // else keeps the accepted-and-ignored behaviour tools rely on.
-    let quality_profile_ids = if add.quality_profile_id > 0
-        && db::profiles::find(&state.db, add.quality_profile_id)
-            .await
-            .map_err(db_failed)?
-            .is_some_and(|profile| profile.media_kind == db::profiles::SHOW)
-    {
-        vec![add.quality_profile_id]
-    } else {
-        Vec::new()
-    };
     // The fetch by TVDB id can be answered by TMDB when no TVDB key is
     // set; record the provider the fetched episodes came from, as a
     // refresh asks the numbering provider only.
     let metadata_provider = metadata.numbering_provider("tvdb").to_owned();
-    let created = db::shows::create_with_season_flags(
-        &state.db,
-        db::shows::NewShow {
-            metadata,
-            metadata_provider,
-            root_folder_id: folder.id,
-            folder_name,
-            season_folder: add.season_folder,
-            series_type: add.series_type.wire().to_owned(),
-            monitored: add.monitored,
-            monitor_new_items: add.monitor_new_items.wire().to_owned(),
-            monitor_option,
-            quality_profile_ids,
-            tag_ids: add.tags.clone(),
-        },
-        &season_flags,
-    )
-    .await
-    .map_err(|error| match error {
-        db::shows::ShowError::TvdbTaken => duplicate_tvdb(fetched_tvdb_id),
-        db::shows::ShowError::TmdbTaken => duplicate_tmdb(fetched_tmdb_id),
-        db::shows::ShowError::Excluded => excluded_tvdb(fetched_tvdb_id),
-        db::shows::ShowError::UnknownReference => {
-            CompatError::validation("tags", "must be ids of existing tags")
-        }
-        db::shows::ShowError::Db(error) => db_failed(error),
-        other => {
-            tracing::error!(?other, "sonarr compat series add: unexpected create error");
-            CompatError::internal()
-        }
-    })?;
+    let created = {
+        let _folder_guard = state
+            .grabs
+            .acquire(&crate::grab::show_folder_lock_key(folder.id, &folder_name))
+            .await;
+        db::shows::create_with_season_flags(
+            &state.db,
+            db::shows::NewShow {
+                metadata,
+                metadata_provider,
+                root_folder_id: folder.id,
+                folder_name,
+                season_folder: add.season_folder,
+                series_type: add.series_type.wire().to_owned(),
+                monitored: add.monitored,
+                monitor_new_items: add.monitor_new_items.wire().to_owned(),
+                monitor_option,
+                quality_profile_ids: vec![add.quality_profile_id],
+                tag_ids: add.tags.clone(),
+            },
+            &season_flags,
+        )
+        .await
+        .map_err(|error| match error {
+            db::shows::ShowError::TvdbTaken => duplicate_tvdb(fetched_tvdb_id),
+            db::shows::ShowError::TmdbTaken => duplicate_tmdb(fetched_tmdb_id),
+            db::shows::ShowError::Excluded => excluded_tvdb(fetched_tvdb_id),
+            db::shows::ShowError::FolderTaken => CompatError::validation(
+                "folderName",
+                "Another show in this root folder has the same folder name",
+            ),
+            db::shows::ShowError::UnknownReference => {
+                CompatError::validation("tags", "must be ids of existing tags")
+            }
+            db::shows::ShowError::Db(error) => db_failed(error),
+            other => {
+                tracing::error!(?other, "sonarr compat series add: unexpected create error");
+                CompatError::internal()
+            }
+        })?
+    };
 
     let event = Event::new("show.created").target("show", created.id).data(
         json!({ "title": created.title, "tmdbId": created.tmdb_id, "tvdbId": created.tvdb_id }),
@@ -1029,15 +1040,7 @@ pub async fn bulk_update_series(
         }
     }
     if let Some(profile_id) = update.quality_profile_id {
-        let found = db::profiles::find(&state.db, profile_id)
-            .await
-            .map_err(db_failed)?;
-        if !found.is_some_and(|profile| profile.media_kind == db::profiles::SHOW) {
-            return Err(CompatError::validation(
-                "qualityProfileId",
-                "must be the id of an existing show quality profile",
-            ));
-        }
+        check_profile_compat(&state, profile_id).await?;
     }
     let mut shows: Vec<StoredShow> = Vec::with_capacity(ids.len());
     for &id in &ids {
@@ -1289,6 +1292,57 @@ pub(crate) struct DeleteSeriesQuery {
     add_import_exclusion: Option<bool>,
 }
 
+/// Discards a deleted series' folder unless another show in the same root
+/// folder references it. The folder lock is shared with show adds, and the
+/// folder is checked again under that lock after the library row is gone,
+/// so an add that lands in between keeps the folder.
+async fn discard_series_folder(
+    state: &AppState,
+    series_id: i32,
+    root_folder_id: i32,
+    folder_name: &str,
+    root: &str,
+    dir: std::path::PathBuf,
+) {
+    let _folder_guard = state
+        .grabs
+        .acquire(&crate::grab::show_folder_lock_key(
+            root_folder_id,
+            folder_name,
+        ))
+        .await;
+    let path = dir.display().to_string();
+    let still_shared =
+        match db::shows::folder_taken(&state.db, root_folder_id, folder_name, None).await {
+            Ok(shared) => shared,
+            Err(error) => {
+                tracing::error!(
+                    series_id,
+                    %error,
+                    "sonarr compat series delete: folder shared check failed; keeping folder"
+                );
+                true
+            }
+        };
+    if still_shared {
+        tracing::info!(
+            series_id,
+            folder = folder_name,
+            "sonarr compat series delete: folder is shared with another show; keeping it"
+        );
+    } else if let Err(problem) =
+        crate::recycle_bin::discard_in_root(state, root, dir, folder_name).await
+    {
+        tracing::error!(
+            series_id,
+            path,
+            code = %problem.code,
+            detail = ?problem.detail,
+            "sonarr compat series delete: series deleted, folder left behind"
+        );
+    }
+}
+
 /// `DELETE /sonarr/api/v3/series/{id}` (`library:delete`).
 /// With `addImportExclusion=true` the show joins the import exclusion list
 /// once its library record is gone, so no add path re-adds it. With
@@ -1296,8 +1350,10 @@ pub(crate) struct DeleteSeriesQuery {
 /// the folder is discarded after it (mirroring the Radarr compat delete):
 /// a failed discard leaves an orphan folder on disk, logged with its path,
 /// and the removal still reports success — an orphan folder is recoverable,
-/// a library entry pointing at deleted files is not. Only this compat
-/// handler does it in that order; the native shows delete is unchanged.
+/// a library entry pointing at deleted files is not. A folder that another
+/// show in the same root folder still references is kept on disk. Only this
+/// compat handler discards in that order; the native shows delete is
+/// unchanged.
 pub async fn delete_series(
     caller: ApiKeyCaller,
     State(state): State<AppState>,
@@ -1336,8 +1392,15 @@ pub async fn delete_series(
     }
     let add_import_exclusion = params.add_import_exclusion.unwrap_or(false);
     let delete_files = params.delete_files.unwrap_or(false);
+    let shared = if delete_files {
+        db::shows::folder_taken(&state.db, show.root_folder_id, &show.folder_name, Some(id))
+            .await
+            .map_err(db_failed)?
+    } else {
+        false
+    };
     // Resolve the folder before any change, so a bad path changes nothing.
-    let target = if delete_files {
+    let target = if delete_files && !shared {
         let root = db::root_folders::find(&state.db, show.root_folder_id)
             .await
             .map_err(db_failed)?
@@ -1407,18 +1470,15 @@ pub async fn delete_series(
             .map_err(db_failed)?;
     }
     if let Some((root, dir)) = target {
-        let path = dir.display().to_string();
-        if let Err(problem) =
-            crate::recycle_bin::discard_in_root(&state, &root, dir, &show.folder_name).await
-        {
-            tracing::error!(
-                series_id = id,
-                path,
-                code = %problem.code,
-                detail = ?problem.detail,
-                "sonarr compat series delete: series deleted, folder left behind"
-            );
-        }
+        discard_series_folder(
+            &state,
+            id,
+            show.root_folder_id,
+            &show.folder_name,
+            &root,
+            dir,
+        )
+        .await;
     }
     let event = Event::new("show.deleted")
         .target("show", id)
@@ -1426,4 +1486,68 @@ pub async fn delete_series(
     record(&state, &Actor::of(&state, &caller).await, &ip, event).await;
     state.publish_show_changed_in_library(id, library_id);
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use db::entities::shows;
+    use sea_orm::{ActiveModelTrait, Set};
+
+    use super::*;
+
+    fn show_row(root_folder_id: i32, folder_name: &str, title: &str) -> shows::ActiveModel {
+        shows::ActiveModel {
+            tvdb_id: Set(Some(9001)),
+            tmdb_id: Set(Some(9001)),
+            metadata_provider: Set("tmdb".into()),
+            title: Set(title.into()),
+            sort_title: Set(title.to_lowercase()),
+            year: Set(2020),
+            status: Set("continuing".into()),
+            series_type: Set("standard".into()),
+            folder_name: Set(folder_name.into()),
+            root_folder_id: Set(root_folder_id),
+            monitored: Set(true),
+            added_at: Set(db::now()),
+            updated_at: Set(db::now()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn discard_series_folder_keeps_a_folder_added_while_waiting_for_the_lock() {
+        let (db, temp) = db::testing::temp_db().await;
+        let root_dir = temp.path().join("tv");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let root_path = root_dir.to_string_lossy().into_owned();
+        let root = db::root_folders::create(&db, root_path.clone())
+            .await
+            .unwrap();
+        let folder = root_dir.join("Shared Show");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("ep.mkv"), b"video").unwrap();
+        let state = AppState::new(db, "test secret", None).await.unwrap();
+
+        let held = state
+            .grabs
+            .acquire(&crate::grab::show_folder_lock_key(root.id, "Shared Show"))
+            .await;
+        let task_state = state.clone();
+        let task_root = root_path.clone();
+        let task_dir = folder.clone();
+        let task = tokio::spawn(async move {
+            discard_series_folder(&task_state, 1, root.id, "Shared Show", &task_root, task_dir)
+                .await;
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        show_row(root.id, "SHARED SHOW", "Shared Show Remake")
+            .insert(&state.db)
+            .await
+            .unwrap();
+        drop(held);
+        task.await.unwrap();
+        assert!(folder.join("ep.mkv").exists(), "the shared folder stays");
+    }
 }

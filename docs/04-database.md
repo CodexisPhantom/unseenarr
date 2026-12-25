@@ -410,6 +410,7 @@ in [03-domain-model.md](03-domain-model.md#tv-m7).
 | `show_tags` | `show_id` FK cascade, `tag_id` FK cascade | PK(`show_id`, `tag_id`); index(`tag_id`) |
 | `seasons` | `show_id` int FK cascade, `season_number` int (0 is the specials), `monitored` bool | PK(`show_id`, `season_number`) |
 | `episodes` | `id` int PK, `show_id` int, `season_number` int, `episode_number` int, `absolute_number` int null, `title`, `overview` null, `air_date` text null (date), `air_date_utc` null, `runtime` int null, `tvdb_id` int null, `tmdb_id` int null, `monitored` bool, `added_at`, `updated_at`, `last_search_at` text null | unique(`show_id`, `season_number`, `episode_number`); FK(`show_id`, `season_number`) to `seasons` cascade; unique(`tvdb_id`); unique(`tmdb_id`); index(`air_date`); index(`show_id`, `absolute_number`) |
+| `episode_profile_searches` | `show_profile_id` int FK cascade, `episode_id` int FK cascade, `last_search_at` text null | PK(`show_profile_id`, `episode_id`); index(`episode_id`); created by `m0050_show_profile_search_order` |
 | `episode_files` | `id` int PK, `show_id` int FK cascade, `relative_path` text (from the show folder, for example `Season 1/Show - S01E01 - Title WEBDL-1080p.mkv`), `size` int, `quality_id` int, `release_group` null, `scene_name` null, `media_info` json null, `languages` json null, `indexer_flags` json null, `show_profile_id` int null FK set null, `added_at` | unique(`show_id`, `relative_path`); index(`show_profile_id`) |
 | `episode_file_episodes` | `episode_file_id` int FK cascade, `episode_id` int FK cascade | PK(`episode_file_id`, `episode_id`); index(`episode_id`) |
 | `download_episodes` | `download_id` int FK cascade, `episode_id` int FK cascade | PK(`download_id`, `episode_id`); index(`episode_id`) |
@@ -428,6 +429,8 @@ erDiagram
   show_profiles ||--o{ episode_files : ""
   episode_files ||--|{ episode_file_episodes : ""
   episodes ||--o{ episode_file_episodes : ""
+  show_profiles ||--o{ episode_profile_searches : ""
+  episodes ||--o{ episode_profile_searches : ""
   downloads ||--|{ download_episodes : ""
   episodes ||--o{ download_episodes : ""
   show_profiles ||--o{ downloads : ""
