@@ -2405,7 +2405,7 @@
         "tags": [
           "download-clients"
         ],
-        "summary": "Deletes a download client.",
+        "summary": "Deletes a download client. Refused while one of its downloads is active.",
         "operationId": "delete_client",
         "parameters": [
           {
@@ -2435,6 +2435,16 @@
           },
           "404": {
             "description": "No such download client",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The download client has active downloads (`active_downloads`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -6018,7 +6028,7 @@
         "tags": [
           "movies"
         ],
-        "summary": "Detaches a quality profile. Its file stays as an unmanaged file. The\nprimary profile cannot be removed while another exists.",
+        "summary": "Detaches a quality profile. Its file stays as an unmanaged file. The\nprimary profile cannot be removed while another exists. Refused with 409\n`active_downloads` while a download outside the final states references\nthe profile; finished download rows keep their history.",
         "operationId": "remove_profile",
         "parameters": [
           {
@@ -6067,7 +6077,7 @@
             }
           },
           "409": {
-            "description": "The profile is primary (`primary_profile`) or the last one (`last_profile`)",
+            "description": "The profile is primary (`primary_profile`), the last one (`last_profile`), or has active downloads (`active_downloads`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -11335,7 +11345,7 @@
         "tags": [
           "shows"
         ],
-        "summary": "Detaches a show quality profile. Its episode files stay as unmanaged\nfiles. The primary profile cannot be removed while another exists,\nand the last profile never can.",
+        "summary": "Detaches a show quality profile. Its episode files stay as unmanaged\nfiles. The primary profile cannot be removed while another exists,\nand the last profile never can. Refused with 409 `active_downloads`\nwhile a download outside the final states references the profile;\nfinished download rows keep their history.",
         "operationId": "remove_show_profile",
         "parameters": [
           {
@@ -11384,7 +11394,7 @@
             }
           },
           "409": {
-            "description": "The profile is primary (`primary_profile`) or the last one (`last_profile`)",
+            "description": "The profile is primary (`primary_profile`), the last one (`last_profile`), or has active downloads (`active_downloads`)",
             "content": {
               "application/json": {
                 "schema": {

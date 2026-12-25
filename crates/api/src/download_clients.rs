@@ -153,6 +153,9 @@ fn client_error(error: ClientError) -> Problem {
             Problem::conflict("name_taken", "A download client has this name")
         }
         ClientError::UnknownTag => Problem::validation("tags", "must be ids of existing tags"),
+        ClientError::ActiveDownloads(active) => {
+            crate::downloads::active_downloads_problem("download client", &active)
+        }
         ClientError::Db(error) => failed(error),
     }
 }
@@ -437,7 +440,7 @@ pub async fn update_client(
     Ok(Json(after))
 }
 
-/// Deletes a download client.
+/// Deletes a download client. Refused while one of its downloads is active.
 #[utoipa::path(
     delete,
     path = "/api/v1/download-clients/{id}",
@@ -447,6 +450,7 @@ pub async fn update_client(
         (status = 204, description = "Deleted"),
         (status = 403, description = "Permission denied", body = Problem),
         (status = 404, description = "No such download client", body = Problem),
+        (status = 409, description = "The download client has active downloads (`active_downloads`)", body = Problem),
     )
 )]
 pub async fn delete_client(

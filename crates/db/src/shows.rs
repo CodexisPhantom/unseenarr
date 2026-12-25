@@ -1,6 +1,7 @@
 //! Basic show, season, episode and episode file queries (docs/04-database.md, "TV tables (M7)").
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use sea_orm::sea_query::{Expr, OnConflict, Query, SelectStatement};
 use sea_orm::{
@@ -658,14 +659,19 @@ pub async fn create_episode_file(
     Ok(file)
 }
 
-/// Stores `files` of an existing show as unmanaged files with their
-/// episode links and returns the ids it inserted. A file whose path the show
-/// already has keeps its row; null indexer flags are filled from `files` and
-/// stored flags are kept. A file that covers an unknown episode is skipped,
-/// so a second call with the same files adds nothing (instance import merge).
+/// Stores `files` of an existing show under the show profile `show_profile_id`
+/// with their episode links and returns the ids it inserted. For each episode
+/// the largest file covering it becomes the managed file of that profile; the
+/// others stay unmanaged. An existing managed file of the profile counts, so
+/// a larger new file replaces it and an equal or smaller one stays unmanaged.
+/// A file whose path the show already has keeps its row; null indexer flags
+/// are filled from `files` and stored flags are kept. A file that covers an
+/// unknown episode is skipped, so a second call with the same files adds
+/// nothing (instance import merge).
 pub async fn adopt_episode_files(
     db: &DatabaseConnection,
     show_id: i32,
+    show_profile_id: i32,
     files: &[AdoptedEpisodeFile],
 ) -> Result<Vec<i32>, ShowError> {
     let txn = crate::begin_immediate(db).await?;
@@ -675,6 +681,13 @@ pub async fn adopt_episode_files(
         .is_none()
     {
         return Err(ShowError::NotFound);
+    }
+    let link = show_profiles::Entity::find_by_id(show_profile_id)
+        .one(&txn)
+        .await?
+        .ok_or(ShowError::NotFound)?;
+    if link.show_id != show_id {
+        return Err(ShowError::UnknownReference);
     }
     let episode_ids: HashMap<(i32, i32), i32> = episodes::Entity::find()
         .filter(episodes::Column::ShowId.eq(show_id))
@@ -688,12 +701,16 @@ pub async fn adopt_episode_files(
         .all(&txn)
         .await?;
     let mut inserted = Vec::new();
+    let mut candidates = Vec::new();
     for file in files {
         if let Some(index) = known
             .iter()
             .position(|row| row.relative_path == file.relative_path)
         {
             let existing = known[index].clone();
+            if existing.show_profile_id.is_none() {
+                candidates.push(existing.id);
+            }
             if existing.indexer_flags.is_none() && file.indexer_flags.is_some() {
                 let mut update: episode_files::ActiveModel = existing.into();
                 update.indexer_flags = Set(file
@@ -744,11 +761,197 @@ pub async fn adopt_episode_files(
             .insert(&txn)
             .await?;
         }
-        known.push(stored.clone());
         inserted.push(stored.id);
+        candidates.push(stored.id);
+        known.push(stored);
     }
+    assign_profile_files(&txn, show_id, show_profile_id, &candidates).await?;
     txn.commit().await?;
     Ok(inserted)
+}
+
+/// Makes the selection of the candidate files and the profile's current
+/// files the managed files of `show_profile_id`, leaving other candidates
+/// unmanaged.
+async fn assign_profile_files(
+    db: &impl ConnectionTrait,
+    show_id: i32,
+    show_profile_id: i32,
+    candidate_ids: &[i32],
+) -> Result<(), DbErr> {
+    let candidate_ids: HashSet<i32> = candidate_ids.iter().copied().collect();
+    let rows = episode_files::Entity::find()
+        .filter(episode_files::Column::ShowId.eq(show_id))
+        .all(db)
+        .await?;
+    let candidates: HashSet<i32> = rows
+        .iter()
+        .filter(|row| {
+            row.show_profile_id == Some(show_profile_id) || candidate_ids.contains(&row.id)
+        })
+        .map(|row| row.id)
+        .collect();
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let mut episodes_by_file: HashMap<i32, Vec<i32>> = HashMap::new();
+    for link in episode_file_episodes::Entity::find()
+        .filter(episode_file_episodes::Column::EpisodeFileId.is_in(candidates.iter().copied()))
+        .all(db)
+        .await?
+    {
+        episodes_by_file
+            .entry(link.episode_file_id)
+            .or_default()
+            .push(link.episode_id);
+    }
+    let episode_order: HashMap<i32, usize> = episodes::Entity::find()
+        .filter(episodes::Column::ShowId.eq(show_id))
+        .order_by_asc(episodes::Column::SeasonNumber)
+        .order_by_asc(episodes::Column::EpisodeNumber)
+        .order_by_asc(episodes::Column::Id)
+        .all(db)
+        .await?
+        .into_iter()
+        .enumerate()
+        .map(|(index, episode)| (episode.id, index))
+        .collect();
+    let files: Vec<(i32, i64, Vec<i32>)> = rows
+        .iter()
+        .filter(|row| candidates.contains(&row.id))
+        .map(|row| {
+            (
+                row.id,
+                row.size,
+                episodes_by_file.remove(&row.id).unwrap_or_default(),
+            )
+        })
+        .collect();
+    let selected: HashSet<i32> = select_profile_files(&episode_order, &files)
+        .into_iter()
+        .collect();
+    for row in rows.into_iter().filter(|row| candidates.contains(&row.id)) {
+        let target = selected.contains(&row.id).then_some(show_profile_id);
+        if row.show_profile_id == target {
+            continue;
+        }
+        let mut update: episode_files::ActiveModel = row.into();
+        update.show_profile_id = Set(target);
+        update.update(db).await?;
+    }
+    Ok(())
+}
+
+struct FileChoice {
+    covered: usize,
+    file: Option<(i64, i32)>,
+    prev: Option<Rc<FileChoice>>,
+}
+
+impl FileChoice {
+    fn files(&self) -> Vec<(i64, i32)> {
+        let mut files = Vec::new();
+        let mut node = Some(self);
+        while let Some(choice) = node {
+            if let Some(file) = choice.file {
+                files.push(file);
+            }
+            node = choice.prev.as_deref();
+        }
+        files
+    }
+}
+
+fn file_order(a: &(i64, i32), b: &(i64, i32)) -> std::cmp::Ordering {
+    b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+}
+
+fn prefer_choice(a: &Rc<FileChoice>, b: &Rc<FileChoice>) -> bool {
+    if a.covered != b.covered {
+        return a.covered > b.covered;
+    }
+    let mut a_files = a.files();
+    let mut b_files = b.files();
+    a_files.sort_by(file_order);
+    b_files.sort_by(file_order);
+    for (left, right) in a_files.iter().zip(&b_files) {
+        if left.0 != right.0 {
+            return left.0 > right.0;
+        }
+        if left.1 != right.1 {
+            return left.1 < right.1;
+        }
+    }
+    a_files.len() > b_files.len()
+}
+
+/// Picks the managed files of one show profile among `files`, each holding
+/// `(file id, size, episode ids)`. The selection never gives one episode two
+/// files. It covers every episode a non-overlapping selection can cover, then
+/// prefers the larger file at the first size where two selections differ and
+/// the lower file id for an equal size. A file covers consecutive episodes
+/// of a season (docs/03-domain-model.md), so each file is an interval.
+pub(crate) fn select_profile_files(
+    episode_order: &HashMap<i32, usize>,
+    files: &[(i32, i64, Vec<i32>)],
+) -> Vec<i32> {
+    let episode_count = episode_order
+        .values()
+        .copied()
+        .max()
+        .map_or(0, |last| last + 1);
+    if episode_count == 0 {
+        return Vec::new();
+    }
+    let mut intervals = Vec::new();
+    for (id, size, episode_ids) in files {
+        let mut indices: Vec<usize> = episode_ids
+            .iter()
+            .filter_map(|episode_id| episode_order.get(episode_id).copied())
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        let (Some(&start), Some(&end)) = (indices.first(), indices.last()) else {
+            continue;
+        };
+        intervals.push((*id, *size, start, end, indices.len()));
+    }
+    let mut ending: Vec<Vec<usize>> = vec![Vec::new(); episode_count];
+    for (index, (_, _, _, end, _)) in intervals.iter().enumerate() {
+        ending[*end].push(index);
+    }
+    let mut dp: Vec<Rc<FileChoice>> = Vec::with_capacity(episode_count + 1);
+    dp.push(Rc::new(FileChoice {
+        covered: 0,
+        file: None,
+        prev: None,
+    }));
+    for end in 0..episode_count {
+        let mut best = dp[end].clone();
+        for &index in &ending[end] {
+            let (id, size, start, _, covered) = intervals[index];
+            let prev = dp[start].clone();
+            let candidate = Rc::new(FileChoice {
+                covered: prev.covered + covered,
+                file: Some((size, id)),
+                prev: Some(prev),
+            });
+            if prefer_choice(&candidate, &best) {
+                best = candidate;
+            }
+        }
+        dp.push(best);
+    }
+    let mut selected = Vec::new();
+    let mut current = Some(dp[episode_count].clone());
+    while let Some(choice) = current {
+        if let Some((_, id)) = choice.file {
+            selected.push(id);
+        }
+        current = choice.prev.clone();
+    }
+    selected.sort_unstable();
+    selected
 }
 
 /// Makes `file_id` the managed file of the show profile `profile_id` and
@@ -1162,6 +1365,8 @@ pub enum ShowError {
     PrimaryProfile,
     /// A show keeps at least one profile.
     LastProfile,
+    /// A download outside the final states references the show profile.
+    ActiveDownloads(Vec<crate::entities::downloads::Model>),
     Provider(MetadataError),
     Db(DbErr),
 }
@@ -1454,7 +1659,7 @@ pub async fn create_with_season_flags(
 ) -> Result<shows::Model, ShowError> {
     let txn = crate::begin_immediate(db).await?;
     check_can_create(&txn, &new).await?;
-    let (show, _) = insert_show(&txn, new, season_flags).await?;
+    let (show, _, _) = insert_show(&txn, new, season_flags).await?;
     txn.commit().await?;
     Ok(show)
 }
@@ -1462,6 +1667,8 @@ pub async fn create_with_season_flags(
 /// Adds a show with its existing episode files in one transaction, as
 /// library adoption does: the show row, its seasons and episodes, the
 /// files and their episode links are stored together or not at all.
+/// The largest file of each episode becomes the managed file of the primary
+/// profile; the others stay unmanaged (docs/09-filesystem.md).
 /// `new.season_folder` is the value read from disk (docs/09-filesystem.md).
 /// A file that covers an episode the metadata does not list fails the
 /// whole create. With `monitor_option` `missing`, the episodes a file
@@ -1479,6 +1686,9 @@ pub async fn create_with_episode_files(
 /// given seasons, as an instance import carries them from the source: a
 /// listed season and all its episodes start out with that flag, overriding
 /// the `monitor_option` rule for that season.
+///
+/// The largest file of each episode becomes the managed file of the primary
+/// profile; the others stay unmanaged (docs/09-filesystem.md).
 pub async fn create_with_episode_files_and_flags(
     db: &DatabaseConnection,
     new: NewShow,
@@ -1488,7 +1698,8 @@ pub async fn create_with_episode_files_and_flags(
     let unmonitor_covered = new.monitor_option == "missing";
     let txn = crate::begin_immediate(db).await?;
     check_can_create(&txn, &new).await?;
-    let (show, episode_ids) = insert_show(&txn, new, season_flags).await?;
+    let (show, episode_ids, primary_profile_id) = insert_show(&txn, new, season_flags).await?;
+    let mut file_ids = Vec::new();
     for file in files {
         let languages = (!file.languages.is_empty()).then(|| serde_json::json!(file.languages));
         let indexer_flags = file
@@ -1504,15 +1715,13 @@ pub async fn create_with_episode_files_and_flags(
             scene_name: Set(file.scene_name.clone()),
             languages: Set(languages),
             indexer_flags: Set(indexer_flags),
-            // Adopted files belong to no profile yet: unmanaged, as on
-            // disk (docs/03, "Several profiles per show").
             show_profile_id: Set(None),
             added_at: Set(crate::now()),
             ..Default::default()
         }
         .insert(&txn)
         .await?;
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         for key in &file.episodes {
             if !seen.insert(*key) {
                 continue;
@@ -1530,7 +1739,9 @@ pub async fn create_with_episode_files_and_flags(
             .insert(&txn)
             .await?;
         }
+        file_ids.push(stored.id);
     }
+    assign_profile_files(&txn, show.id, primary_profile_id, &file_ids).await?;
     if unmonitor_covered {
         let covered: Vec<i32> = files
             .iter()
@@ -1594,12 +1805,13 @@ async fn check_can_create(db: &impl ConnectionTrait, new: &NewShow) -> Result<()
 }
 
 /// Inserts the show, its seasons and its episodes on `db`, and returns
-/// the show with the id of every inserted episode by `(season, episode)`.
+/// the show with the id of every inserted episode by `(season, episode)`
+/// and the primary `show_profiles` id.
 async fn insert_show<C: ConnectionTrait>(
     db: &C,
     new: NewShow,
     season_flags: &[(i32, bool)],
-) -> Result<(shows::Model, HashMap<(i32, i32), i32>), ShowError> {
+) -> Result<(shows::Model, HashMap<(i32, i32), i32>, i32), ShowError> {
     let flag_overrides: HashMap<i32, bool> = season_flags.iter().copied().collect();
     let now = crate::now();
     let quality_profile_ids = new.quality_profile_ids.clone();
@@ -1655,8 +1867,14 @@ async fn insert_show<C: ConnectionTrait>(
     if wanted.is_empty() {
         wanted.push(default_show_profile_id(db).await?);
     }
-    for (index, profile_id) in wanted.into_iter().enumerate() {
-        insert_profile(db, show.id, profile_id, index == 0).await?;
+    let (first, rest) = wanted.split_first().ok_or_else(|| {
+        ShowError::Db(DbErr::Custom(
+            "a new show needs at least one show profile".into(),
+        ))
+    })?;
+    let primary = insert_profile(db, show.id, *first, true).await?;
+    for profile_id in rest {
+        insert_profile(db, show.id, *profile_id, false).await?;
     }
     set_tags(db, show.id, &tag_ids).await?;
     for season in &seasons {
@@ -1687,7 +1905,7 @@ async fn insert_show<C: ConnectionTrait>(
             episode_ids.insert((season.season_number, episode.episode_number), inserted.id);
         }
     }
-    Ok((show, episode_ids))
+    Ok((show, episode_ids, primary.id))
 }
 
 fn unique(ids: &[i32]) -> Vec<i32> {
@@ -1768,6 +1986,30 @@ async fn default_show_profile_id(db: &impl ConnectionTrait) -> Result<i32, ShowE
         })
 }
 
+async fn add_profile_in(
+    db: &impl ConnectionTrait,
+    show_id: i32,
+    quality_profile_id: i32,
+) -> Result<show_profiles::Model, ShowError> {
+    if shows::Entity::find_by_id(show_id).one(db).await?.is_none() {
+        return Err(ShowError::NotFound);
+    }
+    insert_profile(db, show_id, quality_profile_id, false).await
+}
+
+/// Attaches a quality profile to a show as a non-primary profile and returns
+/// its `show_profiles` row.
+pub async fn add_profile_link(
+    db: &DatabaseConnection,
+    show_id: i32,
+    quality_profile_id: i32,
+) -> Result<show_profiles::Model, ShowError> {
+    let txn = crate::begin_immediate(db).await?;
+    let link = add_profile_in(&txn, show_id, quality_profile_id).await?;
+    txn.commit().await?;
+    Ok(link)
+}
+
 /// Attaches a quality profile to a show as a non-primary profile.
 pub async fn add_profile(
     db: &DatabaseConnection,
@@ -1775,23 +2017,17 @@ pub async fn add_profile(
     quality_profile_id: i32,
 ) -> Result<shows::Model, ShowError> {
     let txn = crate::begin_immediate(db).await?;
-    if shows::Entity::find_by_id(show_id)
-        .one(&txn)
-        .await?
-        .is_none()
-    {
-        return Err(ShowError::NotFound);
-    }
-    insert_profile(&txn, show_id, quality_profile_id, false).await?;
+    add_profile_in(&txn, show_id, quality_profile_id).await?;
     let show = find(&txn, show_id).await?.ok_or(ShowError::NotFound)?;
     txn.commit().await?;
     Ok(show)
 }
 
 /// Detaches a profile. Its episode files stay as unmanaged files and its
-/// downloads keep their rows with `show_profile_id` null (the schema's
-/// `ON DELETE SET NULL`). The primary profile cannot go while another
-/// exists, and the last one never.
+/// finished downloads keep their rows with `show_profile_id` null (the
+/// schema's `ON DELETE SET NULL`). The primary profile cannot go while
+/// another exists, and the last one never. Refused while a download outside
+/// the final states references the profile.
 pub async fn remove_profile(
     db: &DatabaseConnection,
     show_id: i32,
@@ -1811,6 +2047,10 @@ pub async fn remove_profile(
     }
     if target.is_primary {
         return Err(ShowError::PrimaryProfile);
+    }
+    let active = crate::downloads::list_active_for_show_profile(&txn, show_profile_id).await?;
+    if !active.is_empty() {
+        return Err(ShowError::ActiveDownloads(active));
     }
     show_profiles::Entity::delete_by_id(show_profile_id)
         .exec(&txn)
@@ -3738,6 +3978,164 @@ mod tests {
             refresh(&db, &provider, id).await,
             Err(ShowError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn remove_profile_refuses_active_downloads_and_allows_finished_ones() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let id = show(&db, Some(1), None, "alpha", root).await;
+        let (any, imported, failed, removed, active) = (
+            profile(&db, "AnyProfile").await,
+            profile(&db, "Imported").await,
+            profile(&db, "Failed").await,
+            profile(&db, "Removed").await,
+            profile(&db, "Active").await,
+        );
+        attach_profile(&db, id, any, true).await;
+        for quality_profile_id in [imported, failed, removed, active] {
+            attach_profile(&db, id, quality_profile_id, false).await;
+        }
+        let links = profiles_of(&db, id).await.unwrap();
+        let link = |quality_profile_id: i32| {
+            links
+                .iter()
+                .find(|profile| profile.quality_profile_id == quality_profile_id)
+                .expect("attached profile")
+                .id
+        };
+        let (imported_link, failed_link, removed_link, active_link) =
+            (link(imported), link(failed), link(removed), link(active));
+        season(&db, id, 1, true).await;
+        let episode_id = episode(&db, id, 1, 1, true).await;
+        let mut finished = Vec::new();
+        for (key, show_profile_id, state) in [
+            ("done-imported", imported_link, "imported"),
+            ("done-failed", failed_link, "failed"),
+            ("done-removed", removed_link, "removed"),
+        ] {
+            let row = crate::downloads::create_for_show(
+                &db,
+                crate::downloads::NewShowDownload {
+                    show_id: id,
+                    show_profile_id: Some(show_profile_id),
+                    episode_ids: vec![episode_id],
+                    indexer_id: None,
+                    download_client_id: None,
+                    client_download_id: key.into(),
+                    release_title: format!("Example.Show.S01E01.{state}"),
+                    quality_id: 7,
+                    custom_format_score: 0,
+                    size: 5,
+                    state: state.into(),
+                },
+            )
+            .await
+            .unwrap();
+            finished.push((show_profile_id, row.id));
+        }
+        let active_row = crate::downloads::create_for_show(
+            &db,
+            crate::downloads::NewShowDownload {
+                show_id: id,
+                show_profile_id: Some(active_link),
+                episode_ids: vec![episode_id],
+                indexer_id: None,
+                download_client_id: None,
+                client_download_id: "active-hash".into(),
+                release_title: "Example.Show.S01E01.1080p.WEB-DL".into(),
+                quality_id: 7,
+                custom_format_score: 0,
+                size: 5,
+                state: "downloading".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let error = remove_profile(&db, id, active_link).await.unwrap_err();
+        match error {
+            ShowError::ActiveDownloads(downloads) => {
+                assert_eq!(downloads.len(), 1);
+                assert_eq!(downloads[0].id, active_row.id);
+                assert_eq!(
+                    downloads[0].release_title,
+                    "Example.Show.S01E01.1080p.WEB-DL"
+                );
+                assert_eq!(downloads[0].state, "downloading");
+            }
+            other => panic!("expected active downloads, got {other:?}"),
+        }
+        assert_eq!(profiles_of(&db, id).await.unwrap().len(), 5);
+        assert_eq!(
+            crate::downloads::find(&db, active_row.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .show_profile_id,
+            Some(active_link)
+        );
+
+        for (index, (show_profile_id, row_id)) in finished.into_iter().enumerate() {
+            remove_profile(&db, id, show_profile_id).await.unwrap();
+            assert_eq!(profiles_of(&db, id).await.unwrap().len(), 4 - index);
+            let stored_row = crate::downloads::find(&db, row_id).await.unwrap().unwrap();
+            assert_eq!(stored_row.show_profile_id, None);
+        }
+        assert_eq!(
+            crate::downloads::find(&db, active_row.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .show_profile_id,
+            Some(active_link)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_remove_profile_sees_an_active_download_committed_first() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let id = show(&db, Some(1), None, "alpha", root).await;
+        let (any, hd) = (profile(&db, "AnyProfile").await, profile(&db, "HD").await);
+        attach_profile(&db, id, any, true).await;
+        attach_profile(&db, id, hd, false).await;
+        let extra = profiles_of(&db, id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.quality_profile_id == hd)
+            .unwrap()
+            .id;
+        let hold = crate::begin_immediate(&db).await.unwrap();
+        downloads::ActiveModel {
+            show_id: Set(Some(id)),
+            show_profile_id: Set(Some(extra)),
+            client_download_id: Set("active-hash".into()),
+            release_title: Set("Example.Show.S01E01.1080p.WEB-DL".into()),
+            quality_id: Set(7),
+            size: Set(5),
+            state: Set("downloading".into()),
+            grabbed_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(&hold)
+        .await
+        .unwrap();
+        let ready = std::sync::Arc::new(tokio::sync::Notify::new());
+        let task_ready = ready.clone();
+        let task_db = db.clone();
+        let removed = tokio::spawn(async move {
+            task_ready.notify_one();
+            remove_profile(&task_db, id, extra).await
+        });
+        ready.notified().await;
+        hold.commit().await.unwrap();
+        assert!(matches!(
+            removed.await.unwrap(),
+            Err(ShowError::ActiveDownloads(_))
+        ));
+        assert_eq!(profiles_of(&db, id).await.unwrap().len(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

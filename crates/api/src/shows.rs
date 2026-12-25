@@ -326,6 +326,9 @@ fn show_error(error: ShowError) -> Problem {
         ShowError::LastProfile => {
             Problem::conflict("last_profile", "A show keeps at least one profile")
         }
+        ShowError::ActiveDownloads(active) => {
+            crate::downloads::active_downloads_problem("show profile", &active)
+        }
         ShowError::NoYear => Problem::validation("tmdbId", "has no first air date yet, so no year"),
         ShowError::NoNumberingId => failed("show without an id for its numbering provider"),
         ShowError::Provider(error) => tv_provider_error(error),
@@ -1197,7 +1200,9 @@ pub async fn add_show_profile(
 
 /// Detaches a show quality profile. Its episode files stay as unmanaged
 /// files. The primary profile cannot be removed while another exists,
-/// and the last profile never can.
+/// and the last profile never can. Refused with 409 `active_downloads`
+/// while a download outside the final states references the profile;
+/// finished download rows keep their history.
 #[utoipa::path(
     delete,
     path = "/api/v1/shows/{id}/profiles/{pid}",
@@ -1210,7 +1215,7 @@ pub async fn add_show_profile(
         (status = 204, description = "Removed"),
         (status = 403, description = "Permission denied", body = Problem),
         (status = 404, description = "No such show or profile", body = Problem),
-        (status = 409, description = "The profile is primary (`primary_profile`) or the last one (`last_profile`)", body = Problem),
+        (status = 409, description = "The profile is primary (`primary_profile`), the last one (`last_profile`), or has active downloads (`active_downloads`)", body = Problem),
     )
 )]
 pub async fn remove_show_profile(

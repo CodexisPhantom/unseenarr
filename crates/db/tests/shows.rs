@@ -61,6 +61,16 @@ async fn root_folder(db: &DatabaseConnection) -> i32 {
     .id
 }
 
+async fn file_profile(db: &DatabaseConnection, show_id: i32, path: &str) -> Option<i32> {
+    db::shows::files_of(db, show_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.relative_path == path)
+        .unwrap_or_else(|| panic!("{path} was stored"))
+        .show_profile_id
+}
+
 async fn create_show(db: &DatabaseConnection, client: &TmdbClient) -> shows::Model {
     let metadata = Metadata::fetch(client, 1001).await.unwrap();
     let root_folder_id = root_folder(db).await;
@@ -486,6 +496,125 @@ async fn create_with_episode_files_stores_the_show_and_its_files_together() {
             .collect::<Vec<_>>(),
         [(1, 1), (1, 2)]
     );
+}
+
+#[tokio::test]
+async fn create_with_episode_files_gives_the_primary_profile_the_largest_file_per_episode() {
+    let (db, _dir) = temp_db().await;
+    let root = root_folder(&db).await;
+    let mut metadata = metadata(2401, "Largest Show");
+    metadata.seasons[0]
+        .episodes
+        .push(db::shows::EpisodeMetadata {
+            tmdb_id: 240102,
+            tvdb_id: None,
+            episode_number: 2,
+            absolute_number: None,
+            title: "Second".into(),
+            overview: None,
+            air_date: Some("2020-01-08".into()),
+            air_date_utc: None,
+            runtime: Some(45),
+        });
+    let file =
+        |relative: &str, size: i64, episodes: Vec<(i32, i32)>| db::shows::AdoptedEpisodeFile {
+            relative_path: relative.to_owned(),
+            size,
+            quality_id: 3,
+            release_group: None,
+            scene_name: None,
+            languages: Vec::new(),
+            episodes,
+            indexer_flags: None,
+        };
+    let show = db::shows::create_with_episode_files(
+        &db,
+        new_show(metadata, root),
+        &[
+            file("small.mkv", 100, vec![(1, 1)]),
+            file("large.mkv", 300, vec![(1, 1)]),
+            file("both.mkv", 200, vec![(1, 1), (1, 2)]),
+            file("second.mkv", 250, vec![(1, 2)]),
+        ],
+    )
+    .await
+    .unwrap();
+    let primary = db::shows::primary_profile(&db, show.id)
+        .await
+        .unwrap()
+        .expect("primary show profile");
+    let files = db::shows::files_of(&db, show.id).await.unwrap();
+    let profile_of = |path: &str| {
+        files
+            .iter()
+            .find(|row| row.relative_path == path)
+            .unwrap_or_else(|| panic!("{path} was stored"))
+            .show_profile_id
+    };
+    assert_eq!(profile_of("large.mkv"), Some(primary.id));
+    assert_eq!(profile_of("second.mkv"), Some(primary.id));
+    assert_eq!(profile_of("both.mkv"), None);
+    assert_eq!(profile_of("small.mkv"), None);
+}
+
+#[tokio::test]
+async fn create_with_episode_files_covers_every_episode_over_the_largest_single() {
+    let (db, _dir) = temp_db().await;
+    let root = root_folder(&db).await;
+    let mut metadata = metadata(2403, "Coverage Show");
+    metadata.seasons[0]
+        .episodes
+        .push(db::shows::EpisodeMetadata {
+            tmdb_id: 240302,
+            tvdb_id: None,
+            episode_number: 2,
+            absolute_number: None,
+            title: "Second".into(),
+            overview: None,
+            air_date: Some("2020-01-08".into()),
+            air_date_utc: None,
+            runtime: Some(45),
+        });
+    let file =
+        |relative: &str, size: i64, episodes: Vec<(i32, i32)>| db::shows::AdoptedEpisodeFile {
+            relative_path: relative.to_owned(),
+            size,
+            quality_id: 3,
+            release_group: None,
+            scene_name: None,
+            languages: Vec::new(),
+            episodes,
+            indexer_flags: None,
+        };
+    let show = db::shows::create_with_episode_files(
+        &db,
+        new_show(metadata, root),
+        &[
+            file("single.mkv", 1000, vec![(1, 1)]),
+            file("multi.mkv", 500, vec![(1, 1), (1, 2)]),
+        ],
+    )
+    .await
+    .unwrap();
+    let primary = db::shows::primary_profile(&db, show.id)
+        .await
+        .unwrap()
+        .expect("primary show profile");
+    assert_eq!(
+        file_profile(&db, show.id, "multi.mkv").await,
+        Some(primary.id)
+    );
+    assert_eq!(file_profile(&db, show.id, "single.mkv").await, None);
+    for episode in db::shows::episodes_of(&db, show.id).await.unwrap() {
+        let files = db::shows::files_of_episode(&db, episode.id).await.unwrap();
+        assert!(
+            files
+                .iter()
+                .any(|row| row.show_profile_id == Some(primary.id)),
+            "episode {} has a managed file",
+            episode.id
+        );
+    }
 }
 
 #[tokio::test]
@@ -1156,9 +1285,15 @@ async fn adopting_existing_episode_files_fills_only_missing_indexer_flags() {
             indexer_flags: Some(flags),
         }
     };
+    let profile_id = db::shows::primary_profile(&db, show.id)
+        .await
+        .unwrap()
+        .expect("primary show profile")
+        .id;
     let inserted = db::shows::adopt_episode_files(
         &db,
         show.id,
+        profile_id,
         &[
             file("Season 1/Test Show - S01E01.mkv", vec![(1, 1)], vec![2]),
             file("Season 1/Test Show - S01E02.mkv", vec![(1, 2)], vec![32]),
@@ -1172,4 +1307,197 @@ async fn adopting_existing_episode_files_fills_only_missing_indexer_flags() {
     assert_eq!(kept.indexer_flags, Some(serde_json::json!([1])));
     let filled = files.iter().find(|row| row.id == filled.id).unwrap();
     assert_eq!(filled.indexer_flags, Some(serde_json::json!([32])));
+}
+
+#[tokio::test]
+async fn adopt_episode_files_assigns_largest_files_to_the_given_profile_only() {
+    let (db, _dir) = temp_db().await;
+    let root = root_folder(&db).await;
+    let show = db::shows::create(&db, new_show(metadata(2402, "Adopt Show"), root))
+        .await
+        .unwrap();
+    let episodes = db::shows::episodes_of(&db, show.id).await.unwrap();
+    let primary = db::shows::primary_profile(&db, show.id)
+        .await
+        .unwrap()
+        .expect("primary show profile");
+    let second = db::profiles::create(
+        &db,
+        db::profiles::Values {
+            name: "Second".into(),
+            media_kind: "show".into(),
+            upgrade_allowed: true,
+            cutoff_quality_id: 7,
+            items: serde_json::json!([
+                { "type": "quality", "qualityId": 7, "allowed": true }
+            ]),
+            language: "any".into(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_format_score: 1,
+            protocol_preference: None,
+            format_scores: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    db::shows::add_profile(&db, show.id, second.id)
+        .await
+        .unwrap();
+    let second_link = db::shows::profile_link(&db, show.id, second.id)
+        .await
+        .unwrap()
+        .expect("second show profile link");
+    db::shows::create_episode_file(
+        &db,
+        &db::shows::NewEpisodeFile {
+            show_id: show.id,
+            show_profile_id: Some(primary.id),
+            relative_path: "Season 1/old.mkv".into(),
+            size: 1000,
+            quality_id: 3,
+            release_group: None,
+            scene_name: None,
+            episode_ids: vec![episodes[0].id],
+            indexer_flags: None,
+        },
+    )
+    .await
+    .unwrap();
+    let file = |relative: &str, size: i64| db::shows::AdoptedEpisodeFile {
+        relative_path: relative.into(),
+        size,
+        quality_id: 3,
+        release_group: None,
+        scene_name: None,
+        languages: Vec::new(),
+        episodes: vec![(1, 1)],
+        indexer_flags: None,
+    };
+    let inserted = db::shows::adopt_episode_files(
+        &db,
+        show.id,
+        second_link.id,
+        &[
+            file("Season 1/second-small.mkv", 50),
+            file("Season 1/second-large.mkv", 300),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(inserted.len(), 2);
+    assert_eq!(
+        file_profile(&db, show.id, "Season 1/old.mkv").await,
+        Some(primary.id)
+    );
+    assert_eq!(
+        file_profile(&db, show.id, "Season 1/second-large.mkv").await,
+        Some(second_link.id)
+    );
+    assert_eq!(
+        file_profile(&db, show.id, "Season 1/second-small.mkv").await,
+        None
+    );
+
+    // Equal size keeps the file already managed; larger replaces it.
+    db::shows::adopt_episode_files(
+        &db,
+        show.id,
+        second_link.id,
+        &[file("Season 1/tie.mkv", 300)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        file_profile(&db, show.id, "Season 1/second-large.mkv").await,
+        Some(second_link.id)
+    );
+    assert_eq!(file_profile(&db, show.id, "Season 1/tie.mkv").await, None);
+    db::shows::adopt_episode_files(
+        &db,
+        show.id,
+        second_link.id,
+        &[file("Season 1/bigger.mkv", 400)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        file_profile(&db, show.id, "Season 1/bigger.mkv").await,
+        Some(second_link.id)
+    );
+    assert_eq!(
+        file_profile(&db, show.id, "Season 1/second-large.mkv").await,
+        None
+    );
+    assert_eq!(
+        file_profile(&db, show.id, "Season 1/old.mkv").await,
+        Some(primary.id)
+    );
+}
+
+#[tokio::test]
+async fn adopting_again_keeps_a_managed_multi_episode_file_over_a_larger_single() {
+    let (db, _dir) = temp_db().await;
+    let root = root_folder(&db).await;
+    let mut metadata = metadata(2404, "Re-adopt Show");
+    metadata.seasons[0]
+        .episodes
+        .push(db::shows::EpisodeMetadata {
+            tmdb_id: 240402,
+            tvdb_id: None,
+            episode_number: 2,
+            absolute_number: None,
+            title: "Second".into(),
+            overview: None,
+            air_date: Some("2020-01-08".into()),
+            air_date_utc: None,
+            runtime: Some(45),
+        });
+    let show = db::shows::create(&db, new_show(metadata, root))
+        .await
+        .unwrap();
+    let primary = db::shows::primary_profile(&db, show.id)
+        .await
+        .unwrap()
+        .expect("primary show profile");
+    let file =
+        |relative: &str, size: i64, episodes: Vec<(i32, i32)>| db::shows::AdoptedEpisodeFile {
+            relative_path: relative.into(),
+            size,
+            quality_id: 3,
+            release_group: None,
+            scene_name: None,
+            languages: Vec::new(),
+            episodes,
+            indexer_flags: None,
+        };
+    db::shows::adopt_episode_files(
+        &db,
+        show.id,
+        primary.id,
+        &[file("multi.mkv", 500, vec![(1, 1), (1, 2)])],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        file_profile(&db, show.id, "multi.mkv").await,
+        Some(primary.id)
+    );
+
+    db::shows::adopt_episode_files(
+        &db,
+        show.id,
+        primary.id,
+        &[
+            file("multi.mkv", 500, vec![(1, 1), (1, 2)]),
+            file("single.mkv", 1000, vec![(1, 1)]),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        file_profile(&db, show.id, "multi.mkv").await,
+        Some(primary.id)
+    );
+    assert_eq!(file_profile(&db, show.id, "single.mkv").await, None);
 }

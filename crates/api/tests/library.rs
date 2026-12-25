@@ -1448,16 +1448,40 @@ async fn adopting_a_sonarr_tree_stays_byte_identical_and_stores_the_episodes() {
         .await
         .unwrap();
     assert_eq!(files.len(), 5);
+    let primary = db::shows::primary_profile(&lib.app.state.db, show_id)
+        .await
+        .unwrap()
+        .expect("primary show profile");
+    assert_eq!(
+        i64::from(primary.quality_profile_id),
+        chosen_profile,
+        "the requested profile is the primary one"
+    );
     let pilot = files
         .iter()
         .find(|f| f.relative_path == "Season 1/Test Show - S01E01 - Pilot WEBDL-1080p.mkv")
         .unwrap();
     // WEBDL-1080p is quality 3; the multi-episode file links both episodes.
     assert_eq!(pilot.quality_id, 3);
+    let second = files
+        .iter()
+        .find(|f| f.relative_path == "Season 1/Test Show - S01E02 - Second WEBDL-1080p.mkv")
+        .unwrap();
     let both = files
         .iter()
         .find(|f| f.relative_path == "Season 1/Test Show - S01E01-E02 - Both WEBDL-720p.mkv")
         .unwrap();
+    let special = files
+        .iter()
+        .find(|f| f.relative_path == "Specials/Test Show - S00E01 - Special WEBDL-1080p.mkv")
+        .unwrap();
+    assert_eq!(pilot.show_profile_id, Some(primary.id));
+    assert_eq!(second.show_profile_id, Some(primary.id));
+    assert_eq!(special.show_profile_id, Some(primary.id));
+    assert_eq!(
+        both.show_profile_id, None,
+        "the smaller multi-episode file stays unmanaged"
+    );
     let covered = db::shows::episodes_of_file(&lib.app.state.db, both.id)
         .await
         .unwrap();
@@ -1474,6 +1498,15 @@ async fn adopting_a_sonarr_tree_stays_byte_identical_and_stores_the_episodes() {
         .unwrap()
         .unwrap();
     assert!(!flat.season_folder);
+    let flat_primary = db::shows::primary_profile(&lib.app.state.db, flat_id)
+        .await
+        .unwrap()
+        .expect("primary show profile");
+    let flat_files = db::shows::files_of(&lib.app.state.db, flat_id)
+        .await
+        .unwrap();
+    assert_eq!(flat_files.len(), 1);
+    assert_eq!(flat_files[0].show_profile_id, Some(flat_primary.id));
     for show_id in [show_id, flat_id] {
         let (status, show) = lib
             .app

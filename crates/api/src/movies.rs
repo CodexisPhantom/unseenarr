@@ -243,6 +243,9 @@ fn movie_error(error: MovieError) -> Problem {
         MovieError::LastProfile => {
             Problem::conflict("last_profile", "A movie keeps at least one profile")
         }
+        MovieError::ActiveDownloads(active) => {
+            crate::downloads::active_downloads_problem("movie profile", &active)
+        }
         MovieError::Db(error) => failed(error),
     }
 }
@@ -981,7 +984,9 @@ pub async fn make_primary_profile(
 }
 
 /// Detaches a quality profile. Its file stays as an unmanaged file. The
-/// primary profile cannot be removed while another exists.
+/// primary profile cannot be removed while another exists. Refused with 409
+/// `active_downloads` while a download outside the final states references
+/// the profile; finished download rows keep their history.
 #[utoipa::path(
     delete,
     path = "/api/v1/movies/{id}/profiles/{pid}",
@@ -994,7 +999,7 @@ pub async fn make_primary_profile(
         (status = 204, description = "Removed"),
         (status = 403, description = "Permission denied", body = Problem),
         (status = 404, description = "No such movie or profile", body = Problem),
-        (status = 409, description = "The profile is primary (`primary_profile`) or the last one (`last_profile`)", body = Problem),
+        (status = 409, description = "The profile is primary (`primary_profile`), the last one (`last_profile`), or has active downloads (`active_downloads`)", body = Problem),
     )
 )]
 pub async fn remove_profile(

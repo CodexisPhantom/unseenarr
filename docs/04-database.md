@@ -165,7 +165,10 @@ the delete while any row is active (see [05-api.md](05-api.md#deleting-movies-an
 Rows in the final states `imported`, `failed` and `removed` go with the
 title. Deleting a download client keeps
 its download rows as history, with `download_client_id` null; the API refuses
-the delete while one of its downloads is still active.
+the delete while one of its downloads is still active. Detaching a movie or
+show profile also keeps its download rows, with `movie_profile_id` or
+`show_profile_id` null, and the API refuses the detach while one of its
+downloads is still active.
 
 `history.media_kind`, added by `m0044_history_media_kind` (issue #582), is
 written with the row and stays unchanged when deleting the movie or show
@@ -192,6 +195,14 @@ the import copies them to the file row. Null means the flags are unknown:
 rows written before the migration, files adopted from disk, and files from a
 source that reported no usable flags. An empty array is known to have no
 flags.
+
+Migration `m0053_episode_file_show_profiles` (issue #547) repairs files
+stored without a show profile before imports and adoption assigned one. An
+unmanaged file mapped by a Sonarr import source gets that source's show
+profile from `import_map`. An adopted or unmapped file gets the primary
+profile. Each show profile then keeps its non-overlapping selection that
+covers the most episodes and prefers larger files; the other files stay
+unmanaged.
 
 `download_clients.unreachable_polls` counts consecutive polls that could not
 reach the client; at three or more the client is unhealthy, and a reachable
@@ -492,8 +503,9 @@ Notes:
   The compat API shows the primary one.
 - Deleting a show deletes its seasons, episodes, episode file rows, link rows
   and download rows after the active-download check. It never deletes files
-  on disk. Deleting a show profile
-  sets `episode_files.show_profile_id` to null: the files become unmanaged.
+  on disk. Deleting a show profile is refused while one of its downloads is
+  active; otherwise its finished download rows keep `show_profile_id` null and
+  `episode_files.show_profile_id` is set to null: the files become unmanaged.
 - Subtitles: the subtitle migration (#105) runs after this one. It creates
   `subtitles` with both `movie_file_id` and `episode_file_id` (each int null,
   FK cascade, exactly one set) and adds `shows.language_profile_id`

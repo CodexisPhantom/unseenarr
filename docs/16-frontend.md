@@ -88,7 +88,9 @@ src/routes/
 - A 401 response sends the user to `/login`. The API client middleware does
   this for every request, including mid-session, with the current page as
   `redirectTo`; the login and setup pages are exempt so the `/me` probe on
-  the login page cannot loop.
+  the login page cannot loop. The `(app)` layout's `/me` probe opts out and
+  redirects with the URL being navigated to, which differs from
+  `window.location.href` during client-side navigation.
 
 - Server data is read and cached with TanStack Query
   (`@tanstack/svelte-query` 6, which uses runes: `createQuery(() => ({ ... }))`
@@ -101,7 +103,15 @@ The official `better-auth` Svelte client, pinned to `1.7.29` in
 `web/package.json`, with the `twoFactorClient` and `@better-auth/passkey`
 plugins. It uses `/api/auth` with the base path applied and handles sign-in,
 sign-out, the two-factor challenge and enrolment, and passkey registration and
-sign-in.
+sign-in. Signing out and changing the password clear the query cache.
+
+The login page reads `redirectTo` as a base-less app path and adds the base
+once before navigating. An old bookmark that still carries the base is
+stripped once when the target continues after the base. A target equal to
+the base stays as is, because the base can also be an app route name.
+`redirectTo` with a control character, or one that resolves to another
+origin, falls back to the app root. Trailing slashes do not hide `/login`
+or `/setup`.
 
 ## State with runes
 
@@ -129,7 +139,7 @@ session.can('library:add')
   `true` only then (`effectiveSearchOnAdd` in `src/lib/add.ts`). The
   server enforces `search:run` per library regardless.
 - A route the user may not see shows a "no access" page.
-- On `permissions.changed` (SSE) the session reloads `/me`.
+- On `permissions.changed` (SSE) the session reloads `/me`, and after a successful reload the client resets all cached queries.
 - This is presentation only. The server enforces.
 
 ## Components

@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use api::scheduler::Scheduler;
 use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -1807,6 +1808,405 @@ async fn a_sonarr_run_imports_an_instance_and_a_second_run_creates_nothing() {
 }
 
 #[tokio::test]
+async fn a_sonarr_import_stores_tvdb_numbering_and_notes_a_missing_tvdb_key() {
+    let (app, _tmdb) = app().await;
+    let sonarr = MockServer::start().await;
+    FakeSonarr::new().mount(&sonarr, 2).await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+
+    let preview = import(&app, id, "preview").await;
+    assert_eq!(created(&preview, "series"), 1, "{preview}");
+    assert!(
+        preview["notes"].as_array().unwrap().iter().any(|note| note
+            .as_str()
+            .unwrap()
+            .contains("No usable TVDB API key is configured")),
+        "{preview}"
+    );
+    assert!(db::shows::list(&app.state.db).await.unwrap().is_empty());
+
+    let run = import(&app, id, "run").await;
+    assert_eq!(created(&run, "series"), 1, "{run}");
+    assert!(
+        run["notes"].as_array().unwrap().iter().any(|note| {
+            let note = note.as_str().unwrap();
+            note.contains("UNSEENARR_SETTING_TVDB_API_KEY")
+                && note.contains("reports a failure")
+                && note.contains("does not renumber them from TMDB")
+        }),
+        "{run}"
+    );
+    let shows = db::shows::list(&app.state.db).await.unwrap();
+    assert_eq!(shows.len(), 1);
+    assert_eq!(shows[0].tvdb_id, Some(280619));
+    assert_eq!(shows[0].tmdb_id, Some(63639));
+    assert_eq!(shows[0].metadata_provider, "tvdb");
+}
+
+#[tokio::test]
+async fn a_sonarr_import_with_a_tvdb_key_notes_no_missing_key() {
+    let (app, _tmdb) = app().await;
+    db::settings::set_secret(
+        &app.state.db,
+        &app.state.secrets,
+        "tvdb.api_key",
+        &db::secret::Secret::new(KEY),
+    )
+    .await
+    .unwrap();
+    let sonarr = MockServer::start().await;
+    FakeSonarr::new().mount(&sonarr, 1).await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+
+    let report = import(&app, id, "run").await;
+    assert_eq!(created(&report, "series"), 1, "{report}");
+    assert!(
+        !report["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note.as_str().unwrap().contains("TVDB API key")),
+        "{report}"
+    );
+    let shows = db::shows::list(&app.state.db).await.unwrap();
+    assert_eq!(shows[0].metadata_provider, "tvdb");
+}
+
+#[tokio::test]
+async fn a_sonarr_import_with_a_tvdb_key_from_the_environment_notes_no_missing_key() {
+    let (mut app, _tmdb) = app().await;
+    app.state.settings_overrides = db::settings::Overrides::from_vars([(
+        "UNSEENARR_SETTING_TVDB_API_KEY".to_owned(),
+        KEY.to_owned(),
+    )]);
+    app.router = router(app.state.clone());
+    let sonarr = MockServer::start().await;
+    FakeSonarr::new().mount(&sonarr, 1).await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+
+    let report = import(&app, id, "run").await;
+    assert_eq!(created(&report, "series"), 1, "{report}");
+    assert!(
+        !report["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note.as_str().unwrap().contains("TVDB API key")),
+        "{report}"
+    );
+    let shows = db::shows::list(&app.state.db).await.unwrap();
+    assert_eq!(shows[0].metadata_provider, "tvdb");
+}
+
+#[tokio::test]
+async fn a_sonarr_import_notes_a_missing_key_when_the_stored_tvdb_key_needs_reentering() {
+    let (app, _tmdb) = app().await;
+    db::settings::set_secret(
+        &app.state.db,
+        &db::secret::SecretKey::derive("a lost secret"),
+        "tvdb.api_key",
+        &db::secret::Secret::new(KEY),
+    )
+    .await
+    .unwrap();
+    let sonarr = MockServer::start().await;
+    FakeSonarr::new().mount(&sonarr, 1).await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+
+    let report = import(&app, id, "run").await;
+    assert_eq!(created(&report, "series"), 1, "{report}");
+    assert!(
+        report["notes"].as_array().unwrap().iter().any(|note| note
+            .as_str()
+            .unwrap()
+            .contains("No usable TVDB API key is configured")),
+        "{report}"
+    );
+    let shows = db::shows::list(&app.state.db).await.unwrap();
+    assert_eq!(shows[0].metadata_provider, "tvdb");
+}
+
+#[tokio::test]
+async fn a_sonarr_import_without_a_tvdb_id_stores_tmdb_numbering_and_no_missing_key_note() {
+    let (app, _tmdb) = app().await;
+    let sonarr = MockServer::start().await;
+    let mut series: Value = serde_json::from_str(SONARR_SERIES).unwrap();
+    series[0]["tvdbId"] = json!(0);
+    FakeSonarr::new()
+        .with("series", series)
+        .mount(&sonarr, 1)
+        .await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+
+    let report = import(&app, id, "run").await;
+    assert_eq!(created(&report, "series"), 1, "{report}");
+    assert!(
+        !report["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note.as_str().unwrap().contains("TVDB API key")),
+        "{report}"
+    );
+    let shows = db::shows::list(&app.state.db).await.unwrap();
+    assert_eq!(shows.len(), 1);
+    assert_eq!(shows[0].metadata_provider, "tmdb");
+    assert_eq!(shows[0].tmdb_id, Some(63639));
+    assert_eq!(shows[0].tvdb_id, None);
+}
+
+#[tokio::test]
+async fn a_sonarr_rerun_that_creates_no_show_notes_no_missing_tvdb_key() {
+    let (app, _tmdb) = app().await;
+    let sonarr = MockServer::start().await;
+    FakeSonarr::new().mount(&sonarr, 2).await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+
+    let first = import(&app, id, "run").await;
+    assert_eq!(created(&first, "series"), 1, "{first}");
+    assert!(
+        first["notes"].as_array().unwrap().iter().any(|note| note
+            .as_str()
+            .unwrap()
+            .contains("No usable TVDB API key is configured")),
+        "{first}"
+    );
+
+    let second = import(&app, id, "run").await;
+    assert_eq!(created(&second, "series"), 0, "{second}");
+    assert!(
+        !second["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note.as_str().unwrap().contains("TVDB API key")),
+        "{second}"
+    );
+}
+
+#[tokio::test]
+async fn a_mixed_refresh_without_a_tvdb_key_keeps_sonarr_numbering_and_refreshes_the_tmdb_show() {
+    let (app, tmdb) = app().await;
+    Mock::given(method("GET"))
+        .and(path("/3/tv/63639"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&tmdb)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/3/tv/63639/season/1"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&tmdb)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/3/tv/1001"))
+        .and(query_param("append_to_response", "external_ids"))
+        .respond_with(json_body(
+            &json!({
+                "id": 1001,
+                "name": "Prior TMDB Show Refreshed",
+                "original_name": "Prior TMDB Show",
+                "overview": "",
+                "first_air_date": "2020-01-01",
+                "poster_path": null,
+                "status": "Returning Series",
+                "episode_run_time": [45],
+                "networks": [],
+                "genres": [],
+                "external_ids": { "imdb_id": "tt1001001", "tvdb_id": 2001 },
+                "seasons": []
+            })
+            .to_string(),
+            200,
+        ))
+        .expect(1)
+        .mount(&tmdb)
+        .await;
+    let sonarr = MockServer::start().await;
+    let mut series: Value = serde_json::from_str(SONARR_SERIES).unwrap();
+    series[0]["status"] = json!("continuing");
+    FakeSonarr::new()
+        .with("series", series)
+        .mount(&sonarr, 1)
+        .await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+    let report = import(&app, id, "run").await;
+    assert_eq!(created(&report, "series"), 1, "{report}");
+
+    let shows = db::shows::list(&app.state.db).await.unwrap();
+    assert_eq!(shows.len(), 1);
+    let show_id = shows[0].id;
+    let root_folder_id = shows[0].root_folder_id;
+    assert_eq!(shows[0].metadata_provider, "tvdb");
+    let before = db::shows::episodes_of(&app.state.db, show_id)
+        .await
+        .unwrap();
+    assert_eq!(before.len(), 1);
+    let before_show = db::shows::find(&app.state.db, show_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(before_show.refreshed_at, None);
+    let tmdb_show = db::entities::shows::ActiveModel {
+        tmdb_id: Set(Some(1001)),
+        tvdb_id: Set(Some(2001)),
+        metadata_provider: Set("tmdb".into()),
+        title: Set("Prior TMDB Show".into()),
+        sort_title: Set("prior tmdb show".into()),
+        year: Set(2020),
+        status: Set("continuing".into()),
+        series_type: Set("standard".into()),
+        root_folder_id: Set(root_folder_id),
+        folder_name: Set("Prior TMDB Show".into()),
+        monitored: Set(true),
+        monitor_new_items: Set("all".into()),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+
+    let scheduler = Scheduler::new(app.state.clone()).await.unwrap();
+    scheduler.trigger("metadata.refresh").await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let row = loop {
+        let row = db::tasks::find(&app.state.db, "metadata.refresh")
+            .await
+            .unwrap()
+            .unwrap();
+        if row.last_status.as_deref() == Some("failed") {
+            break row;
+        }
+        assert_ne!(
+            row.last_status.as_deref(),
+            Some("ok"),
+            "the refresh should need the TVDB key"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for metadata.refresh"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(
+        row.last_error.as_deref().is_some_and(|error| {
+            error.contains("1 item(s) failed to refresh")
+                && error.contains("TVDB is not configured")
+        }),
+        "{row:?}"
+    );
+
+    let after = db::shows::episodes_of(&app.state.db, show_id)
+        .await
+        .unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].id, before[0].id);
+    assert_eq!(after[0].season_number, before[0].season_number);
+    assert_eq!(after[0].episode_number, before[0].episode_number);
+    assert_eq!(after[0].title, before[0].title);
+    assert_eq!(after[0].tvdb_id, before[0].tvdb_id);
+    assert_eq!(after[0].absolute_number, before[0].absolute_number);
+    assert_eq!(after[0].air_date, before[0].air_date);
+    assert_eq!(after[0].air_date_utc, before[0].air_date_utc);
+    let after_show = db::shows::find(&app.state.db, show_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_show.metadata_provider, "tvdb");
+    assert_eq!(after_show.refreshed_at, before_show.refreshed_at);
+    let tmdb_after = db::shows::find(&app.state.db, tmdb_show.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tmdb_after.title, "Prior TMDB Show Refreshed");
+    assert!(tmdb_after.refreshed_at.is_some());
+}
+
+#[tokio::test]
+async fn a_sonarr_import_assigns_the_episode_file_to_its_show_profile() {
+    let (app, _tmdb) = app().await;
+    let sonarr = MockServer::start().await;
+    FakeSonarr::new().mount(&sonarr, 1).await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+
+    let report = import(&app, id, "run").await;
+    assert_eq!(created(&report, "series"), 1, "{report}");
+    let shows = db::shows::list(&app.state.db).await.unwrap();
+    let link = db::shows::primary_profile(&app.state.db, shows[0].id)
+        .await
+        .unwrap()
+        .expect("primary show profile");
+    let files = db::shows::files_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].show_profile_id, Some(link.id));
+    let profile = db::profiles::find(&app.state.db, link.quality_profile_id)
+        .await
+        .unwrap()
+        .expect("imported show quality profile");
+    let mut update: db::entities::quality_profiles::ActiveModel = profile.into();
+    update.cutoff_format_score = Set(0);
+    update.update(&app.state.db).await.unwrap();
+    let summary = api::missing_search::run(&app.state).await.unwrap();
+    assert_eq!(
+        summary.searched, 0,
+        "a file meeting the cutoff is not a wanted episode"
+    );
+}
+
+#[tokio::test]
+async fn a_sonarr_imported_file_below_cutoff_is_wanted_only_when_upgrades_are_allowed() {
+    let (app, _tmdb) = app().await;
+    let sonarr = MockServer::start().await;
+    let mut episodes: Vec<Value> = serde_json::from_str(SONARR_EPISODES).unwrap();
+    episodes[0]["episodeFile"]["quality"]["quality"]["id"] = json!(3);
+    episodes[0]["episodeFile"]["quality"]["quality"]["name"] = json!("WEBDL-1080p");
+    episodes[0]["episodeFile"]["relativePath"] =
+        json!("Season 1/The Expanse - S01E01 - Dulcinea WEBDL-1080p.mkv");
+    episodes[0]["episodeFile"]["path"] =
+        json!("/tv/The Expanse/Season 1/The Expanse - S01E01 - Dulcinea WEBDL-1080p.mkv");
+    FakeSonarr::new()
+        .with_episodes(json!(episodes))
+        .mount(&sonarr, 1)
+        .await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+    let report = import(&app, id, "run").await;
+    assert_eq!(created(&report, "series"), 1, "{report}");
+    let shows = db::shows::list(&app.state.db).await.unwrap();
+    let link = db::shows::primary_profile(&app.state.db, shows[0].id)
+        .await
+        .unwrap()
+        .expect("primary show profile");
+    let files = db::shows::files_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(files[0].show_profile_id, Some(link.id));
+    assert_eq!(files[0].quality_id, 3);
+
+    let wanted = api::missing_search::run(&app.state).await.unwrap();
+    assert!(
+        wanted.searched > 0,
+        "a file below the cutoff with upgrades allowed is wanted"
+    );
+    let profile = db::profiles::find(&app.state.db, link.quality_profile_id)
+        .await
+        .unwrap()
+        .expect("imported show quality profile");
+    let mut update: db::entities::quality_profiles::ActiveModel = profile.into();
+    update.upgrade_allowed = Set(false);
+    update.update(&app.state.db).await.unwrap();
+    let refused = api::missing_search::run(&app.state).await.unwrap();
+    assert_eq!(
+        refused.searched, 0,
+        "a file below the cutoff without upgrades allowed is not wanted"
+    );
+}
+
+#[tokio::test]
 async fn a_sonarr_run_repairs_a_movie_kind_root_folder_holding_shows() {
     let (app, _tmdb) = app().await;
     let existing = db::root_folders::create(&app.state.db, "/tv".into())
@@ -1995,6 +2395,35 @@ async fn a_sonarr_reimport_backfills_null_episode_flags() {
 }
 
 #[tokio::test]
+async fn a_sonarr_reimport_repairs_an_unmanaged_file_of_a_mapped_show() {
+    let (app, _tmdb) = app().await;
+    let sonarr = MockServer::start().await;
+    FakeSonarr::new().mount(&sonarr, 2).await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+
+    import(&app, id, "run").await;
+    let shows = db::shows::list(&app.state.db).await.unwrap();
+    let link = db::shows::primary_profile(&app.state.db, shows[0].id)
+        .await
+        .unwrap()
+        .expect("primary show profile");
+    let files = db::shows::files_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(files[0].show_profile_id, Some(link.id));
+    let mut row: db::entities::episode_files::ActiveModel = files[0].clone().into();
+    row.show_profile_id = Set(None);
+    row.update(&app.state.db).await.unwrap();
+
+    let again = import(&app, id, "run").await;
+    assert_eq!(again["series"]["matched"], 1, "{again}");
+    let repaired = db::shows::files_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(repaired[0].show_profile_id, Some(link.id));
+}
+
+#[tokio::test]
 async fn a_sonarr_preview_writes_nothing() {
     let (app, _tmdb) = app().await;
     let sonarr = MockServer::start().await;
@@ -2129,6 +2558,16 @@ async fn two_sonarr_sources_merge_into_one_show_with_two_profiles_and_files() {
         .await
         .unwrap();
     assert_eq!(files.len(), 2);
+    let first_file = files
+        .iter()
+        .find(|file| file.relative_path.contains("Dulcinea"))
+        .expect("the first source's file");
+    let second_file = files
+        .iter()
+        .find(|file| file.relative_path == "Season 1/uhd.mkv")
+        .expect("the second source's file");
+    assert_eq!(first_file.show_profile_id, Some(links[0].id));
+    assert_eq!(second_file.show_profile_id, Some(links[1].id));
 
     let again = import(&app, source_b, "run").await;
     for (kind, count) in all_created(&again) {
@@ -2141,6 +2580,80 @@ async fn two_sonarr_sources_merge_into_one_show_with_two_profiles_and_files() {
             .len(),
         2
     );
+}
+
+#[tokio::test]
+async fn sonarr_sources_with_the_same_show_profile_keep_the_larger_file() {
+    let (app, _tmdb) = app().await;
+    let (a, b) = (MockServer::start().await, MockServer::start().await);
+    FakeSonarr::new().mount(&a, 1).await;
+    let mut episodes_b: Vec<Value> = serde_json::from_str(SONARR_EPISODES).unwrap();
+    episodes_b[0]["episodeFile"]["relativePath"] = json!("Season 1/larger.mkv");
+    episodes_b[0]["episodeFile"]["path"] = json!("/tv/The Expanse/Season 1/larger.mkv");
+    episodes_b[0]["episodeFile"]["size"] = json!(9_000_000_000i64);
+    FakeSonarr::new()
+        .with_episodes(json!(episodes_b))
+        .mount(&b, 1)
+        .await;
+    let source_a = add_sonarr_source(&app, "A", &a, None).await;
+    let source_b = add_sonarr_source(&app, "B", &b, None).await;
+
+    import(&app, source_a, "run").await;
+    let report = import(&app, source_b, "run").await;
+    assert_eq!(report["series"]["matched"], 1, "{report}");
+    let shows = db::shows::list(&app.state.db).await.unwrap();
+    let links = db::shows::profiles_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(links.len(), 1, "one profile for the shared quality profile");
+    let files = db::shows::files_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 2);
+    let earlier = files
+        .iter()
+        .find(|file| file.relative_path.contains("Dulcinea"))
+        .expect("the earlier source's file");
+    let larger = files
+        .iter()
+        .find(|file| file.relative_path == "Season 1/larger.mkv")
+        .expect("the larger file");
+    assert_eq!(larger.show_profile_id, Some(links[0].id));
+    assert_eq!(earlier.show_profile_id, None);
+}
+
+#[tokio::test]
+async fn two_sonarr_sources_with_one_relative_path_report_the_second_profile_limit() {
+    let (app, _tmdb) = app().await;
+    let (a, b) = (MockServer::start().await, MockServer::start().await);
+    FakeSonarr::new().mount(&a, 1).await;
+    FakeSonarr::new()
+        .with("qualityprofile", sonarr_profile())
+        .mount(&b, 1)
+        .await;
+    let source_a = add_sonarr_source(&app, "A", &a, None).await;
+    let source_b = add_sonarr_source(&app, "B", &b, None).await;
+
+    import(&app, source_a, "run").await;
+    let report = import(&app, source_b, "run").await;
+    assert_eq!(report["series"]["matched"], 1, "{report}");
+    assert!(
+        report["notes"].as_array().unwrap().iter().any(|note| note
+            .as_str()
+            .unwrap()
+            .contains("already belongs to another show profile")),
+        "the report names the shared path limit: {report}"
+    );
+    let shows = db::shows::list(&app.state.db).await.unwrap();
+    let links = db::shows::profiles_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(links.len(), 2);
+    let files = db::shows::files_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1, "one row for the shared relative path");
+    assert_eq!(files[0].show_profile_id, Some(links[0].id));
 }
 
 #[tokio::test]

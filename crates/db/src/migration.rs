@@ -1,6 +1,8 @@
 //! Versioned migrations. Never change the schema a released migration creates;
 //! add a new one.
 
+use std::collections::{HashMap, HashSet};
+
 use sea_orm::{DatabaseBackend, Statement};
 use sea_orm_migration::prelude::*;
 
@@ -62,6 +64,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0050ShowProfileSearchOrder),
             Box::new(M0051IndexerFlags),
             Box::new(M0052RootFolderKind),
+            Box::new(M0053EpisodeFileShowProfiles),
             Box::new(M0054AiApprovals),
         ]
     }
@@ -3541,6 +3544,288 @@ impl MigrationTrait for M0052RootFolderKind {
 
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         execute_sql(manager, M0052_UP).await
+    }
+
+    async fn down(&self, _manager: &SchemaManager) -> Result<(), DbErr> {
+        Ok(())
+    }
+}
+
+struct M0053EpisodeFileShowProfiles;
+
+impl MigrationName for M0053EpisodeFileShowProfiles {
+    fn name(&self) -> &str {
+        "m0053_episode_file_show_profiles"
+    }
+}
+
+async fn m0053_set_profile(
+    db: &impl sea_orm::ConnectionTrait,
+    profile_id: Option<i32>,
+    mut ids: Vec<i32>,
+) -> Result<(), DbErr> {
+    ids.sort_unstable();
+    ids.dedup();
+    for chunk in ids.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let (sql, values): (String, Vec<sea_orm::Value>) = match profile_id {
+            Some(profile_id) => {
+                let sql = format!(
+                    "UPDATE episode_files SET show_profile_id = ? WHERE id IN ({placeholders})"
+                );
+                let mut values: Vec<sea_orm::Value> = Vec::with_capacity(chunk.len() + 1);
+                values.push(profile_id.into());
+                values.extend(chunk.iter().map(|id| sea_orm::Value::from(*id)));
+                (sql, values)
+            }
+            None => {
+                let sql = format!(
+                    "UPDATE episode_files SET show_profile_id = NULL WHERE id IN ({placeholders})"
+                );
+                let values: Vec<sea_orm::Value> =
+                    chunk.iter().map(|id| sea_orm::Value::from(*id)).collect();
+                (sql, values)
+            }
+        };
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            sql,
+            values,
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
+/// Repairs files stored before imports and adoption assigned a show profile
+/// (issue #547, docs/09-filesystem.md, "Adopting a Sonarr library"). An
+/// unmanaged file mapped by a Sonarr import source gets that source's show
+/// profile through `import_map`; an adopted or unmapped file gets the primary
+/// profile. Each show profile then keeps the selection that covers the most
+/// episodes, preferring the larger files. Files of another show profile are
+/// not candidates.
+#[async_trait::async_trait]
+impl MigrationTrait for M0053EpisodeFileShowProfiles {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let db = manager.get_connection();
+        let backend = DatabaseBackend::Sqlite;
+        let mut profile_by_qp: HashMap<(i32, i32), i32> = HashMap::new();
+        let mut primary_by_show: HashMap<i32, i32> = HashMap::new();
+        for row in db
+            .query_all_raw(Statement::from_string(
+                backend,
+                "SELECT id, show_id, quality_profile_id, is_primary \
+                 FROM show_profiles ORDER BY show_id, is_primary DESC, id"
+                    .to_owned(),
+            ))
+            .await?
+        {
+            let id: i32 = row.try_get_by_index(0)?;
+            let show_id: i32 = row.try_get_by_index(1)?;
+            let quality_profile_id: i32 = row.try_get_by_index(2)?;
+            let is_primary: bool = row.try_get_by_index(3)?;
+            profile_by_qp.insert((show_id, quality_profile_id), id);
+            if is_primary {
+                primary_by_show.entry(show_id).or_insert(id);
+            }
+        }
+        if profile_by_qp.is_empty() {
+            return Ok(());
+        }
+        let mut sources: HashMap<i32, (i32, Option<i32>)> = HashMap::new();
+        for row in db
+            .query_all_raw(Statement::from_string(
+                backend,
+                "SELECT id, position, target_quality_profile_id FROM import_sources \
+                 ORDER BY position, id"
+                    .to_owned(),
+            ))
+            .await?
+        {
+            let id: i32 = row.try_get_by_index(0)?;
+            let position: i32 = row.try_get_by_index(1)?;
+            let target: Option<i32> = row.try_get_by_index(2)?;
+            sources.insert(id, (position, target));
+        }
+        let mut file_sources: HashMap<i32, Vec<i32>> = HashMap::new();
+        let mut source_profiles: HashMap<i32, HashSet<i32>> = HashMap::new();
+        for row in db
+            .query_all_raw(Statement::from_string(
+                backend,
+                "SELECT source_id, resource, local_id FROM import_map \
+                 WHERE resource IN ('episode_file', 'quality_profile') \
+                 ORDER BY source_id, resource, source_resource_id"
+                    .to_owned(),
+            ))
+            .await?
+        {
+            let source_id: i32 = row.try_get_by_index(0)?;
+            let resource: String = row.try_get_by_index(1)?;
+            let local_id: i32 = row.try_get_by_index(2)?;
+            if resource == "episode_file" {
+                file_sources.entry(local_id).or_default().push(source_id);
+            } else {
+                source_profiles
+                    .entry(source_id)
+                    .or_default()
+                    .insert(local_id);
+            }
+        }
+        for mapped in file_sources.values_mut() {
+            mapped.sort_unstable();
+            mapped.dedup();
+        }
+        let mut episodes_by_show: HashMap<i32, HashMap<i32, usize>> = HashMap::new();
+        for row in db
+            .query_all_raw(Statement::from_string(
+                backend,
+                "SELECT id, show_id FROM episodes \
+                 ORDER BY show_id, season_number, episode_number, id"
+                    .to_owned(),
+            ))
+            .await?
+        {
+            let id: i32 = row.try_get_by_index(0)?;
+            let show_id: i32 = row.try_get_by_index(1)?;
+            let order = episodes_by_show.entry(show_id).or_default();
+            let next = order.len();
+            order.insert(id, next);
+        }
+        let mut links: HashMap<i32, Vec<i32>> = HashMap::new();
+        for row in db
+            .query_all_raw(Statement::from_string(
+                backend,
+                "SELECT episode_file_id, episode_id FROM episode_file_episodes \
+                 ORDER BY episode_file_id, episode_id"
+                    .to_owned(),
+            ))
+            .await?
+        {
+            let file_id: i32 = row.try_get_by_index(0)?;
+            let episode_id: i32 = row.try_get_by_index(1)?;
+            links.entry(file_id).or_default().push(episode_id);
+        }
+        let mut files = Vec::new();
+        for row in db
+            .query_all_raw(Statement::from_string(
+                backend,
+                "SELECT id, show_id, size, show_profile_id FROM episode_files \
+                 ORDER BY show_id, id"
+                    .to_owned(),
+            ))
+            .await?
+        {
+            let id: i32 = row.try_get_by_index(0)?;
+            let show_id: i32 = row.try_get_by_index(1)?;
+            let size: i64 = row.try_get_by_index(2)?;
+            let show_profile_id: Option<i32> = row.try_get_by_index(3)?;
+            files.push((id, show_id, size, show_profile_id));
+        }
+        let mut groups: HashMap<(i32, i32), Vec<(i32, i64, Vec<i32>)>> = HashMap::new();
+        let mut current: HashMap<i32, Option<i32>> = HashMap::new();
+        for (file_id, show_id, size, current_profile) in &files {
+            current.insert(*file_id, *current_profile);
+            let target = match current_profile {
+                Some(profile_id) => Some(*profile_id),
+                None => {
+                    if let Some(source_ids) = file_sources.get(file_id) {
+                        let mut ordered = source_ids.clone();
+                        ordered.sort_by_key(|source_id| {
+                            sources
+                                .get(source_id)
+                                .map_or((i32::MAX, *source_id), |source| (source.0, *source_id))
+                        });
+                        let mut resolved: Vec<i32> = Vec::new();
+                        for source_id in ordered {
+                            let Some(&(_, target_profile)) = sources.get(&source_id) else {
+                                continue;
+                            };
+                            if let Some(quality_profile_id) = target_profile {
+                                if let Some(&profile_id) =
+                                    profile_by_qp.get(&(*show_id, quality_profile_id))
+                                    && !resolved.contains(&profile_id)
+                                {
+                                    resolved.push(profile_id);
+                                }
+                                continue;
+                            }
+                            let Some(mapped) = source_profiles.get(&source_id) else {
+                                continue;
+                            };
+                            let mut matches = Vec::new();
+                            for quality_profile_id in mapped {
+                                if let Some(&profile_id) =
+                                    profile_by_qp.get(&(*show_id, *quality_profile_id))
+                                    && !matches.contains(&profile_id)
+                                {
+                                    matches.push(profile_id);
+                                }
+                            }
+                            if matches.len() == 1 && !resolved.contains(&matches[0]) {
+                                resolved.push(matches[0]);
+                            }
+                        }
+                        match resolved.as_slice() {
+                            [] => None,
+                            [only] => Some(*only),
+                            _ => Some(
+                                primary_by_show
+                                    .get(show_id)
+                                    .copied()
+                                    .filter(|primary| resolved.contains(primary))
+                                    .unwrap_or(resolved[0]),
+                            ),
+                        }
+                    } else {
+                        primary_by_show.get(show_id).copied()
+                    }
+                }
+            };
+            let Some(profile_id) = target else {
+                continue;
+            };
+            let episode_ids = links.remove(file_id).unwrap_or_default();
+            if episode_ids.is_empty() && current_profile.is_none() {
+                continue;
+            }
+            groups
+                .entry((*show_id, profile_id))
+                .or_default()
+                .push((*file_id, *size, episode_ids));
+        }
+        let mut desired: HashMap<i32, Option<i32>> = HashMap::new();
+        for ((show_id, profile_id), candidates) in groups {
+            let selected: HashSet<i32> = match episodes_by_show.get(&show_id) {
+                Some(order) => crate::shows::select_profile_files(order, &candidates)
+                    .into_iter()
+                    .collect(),
+                None => HashSet::new(),
+            };
+            for (file_id, _, _) in candidates {
+                desired.insert(file_id, selected.contains(&file_id).then_some(profile_id));
+            }
+        }
+        let mut to_profile: HashMap<i32, Vec<i32>> = HashMap::new();
+        let mut to_none = Vec::new();
+        for (file_id, target) in desired {
+            let before = current.get(&file_id).copied().flatten();
+            if before == target {
+                continue;
+            }
+            match target {
+                Some(profile_id) => to_profile.entry(profile_id).or_default().push(file_id),
+                None => to_none.push(file_id),
+            }
+        }
+        for (profile_id, ids) in to_profile {
+            m0053_set_profile(db, Some(profile_id), ids).await?;
+        }
+        m0053_set_profile(db, None, to_none).await?;
+        Ok(())
     }
 
     async fn down(&self, _manager: &SchemaManager) -> Result<(), DbErr> {
