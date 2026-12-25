@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use api::access::{Access, Caller};
-use api::tools::{ApiToolExecutor, backing_route, catalog_for};
+use api::tools::{ApiToolExecutor, backing_routes, catalog_for};
 use api::{AppState, routes};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
 use db::entities::{
@@ -194,26 +194,32 @@ fn every_tool_matches_its_backing_route_and_permission() {
     let api_routes = routes();
     let entries = api_routes.entries();
     for tool in tools::catalog().tools() {
-        let (method, path) = backing_route(tool.name)
-            .unwrap_or_else(|| panic!("tool `{}` has no backing route", tool.name));
-        let entry = entries
-            .iter()
-            .find(|entry| entry.method == method && entry.path == path)
-            .unwrap_or_else(|| panic!("no route {method} {path} for tool {}", tool.name));
-        let route_permission = match entry.access {
-            Some(Access::Permission(permission)) => Some(permission),
-            Some(Access::Public) => None,
-            Some(Access::Authenticated) => panic!(
-                "route {method} {path} is authenticated without a permission, so tool {} cannot declare None",
-                tool.name
-            ),
-            None => panic!("route {method} {path} has no access declaration"),
-        };
-        assert_eq!(
-            tool.permission, route_permission,
-            "tool {} and route {method} {path} disagree",
+        let routes = backing_routes(tool.name);
+        assert!(
+            !routes.is_empty(),
+            "tool `{}` has no backing route",
             tool.name
         );
+        for (method, path) in routes {
+            let entry = entries
+                .iter()
+                .find(|entry| entry.method == method && entry.path == path)
+                .unwrap_or_else(|| panic!("no route {method} {path} for tool {}", tool.name));
+            let route_permission = match entry.access {
+                Some(Access::Permission(permission)) => Some(permission),
+                Some(Access::Public) => None,
+                Some(Access::Authenticated) => panic!(
+                    "route {method} {path} is authenticated without a permission, so tool {} cannot declare None",
+                    tool.name
+                ),
+                None => panic!("route {method} {path} has no access declaration"),
+            };
+            assert_eq!(
+                tool.permission, route_permission,
+                "tool {} and route {method} {path} disagree",
+                tool.name
+            );
+        }
     }
 }
 
@@ -613,4 +619,60 @@ async fn remaining_read_tools_return_data_and_respect_permissions() {
             "{name}"
         );
     }
+}
+#[tokio::test]
+async fn mutating_tools_run_through_their_backing_routes() {
+    let (state, _dir) = state().await;
+    let movie_id = seed_movie(&state).await;
+    let executor = ApiToolExecutor::new(state);
+    let editor = caller(&["library:edit"]);
+
+    let updated = executor
+        .execute(
+            "set_monitored",
+            json!({ "target": "movie", "id": movie_id, "monitored": false }),
+            &editor,
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated["id"], movie_id);
+    assert_eq!(updated["monitored"], false);
+    assert!(matches!(
+        executor
+            .execute(
+                "set_monitored",
+                json!({ "target": "movie", "id": movie_id }),
+                &editor
+            )
+            .await,
+        Err(ToolError::InvalidArguments(_))
+    ));
+
+    let grabber = caller(&["release:grab"]);
+    assert_eq!(
+        executor
+            .execute("grab_release", json!({ "id": "missing" }), &grabber)
+            .await,
+        Err(ToolError::NotFound)
+    );
+    let manager = caller(&["queue:manage"]);
+    for (name, args) in [
+        ("remove_queue_item", json!({ "id": 999 })),
+        ("retry_queue_item", json!({ "id": 999 })),
+        (
+            "match_queue_item",
+            json!({ "id": 999, "movieId": movie_id }),
+        ),
+    ] {
+        assert_eq!(
+            executor.execute(name, args, &manager).await,
+            Err(ToolError::NotFound),
+            "{name}"
+        );
+    }
+    let adder = caller(&["library:add"]);
+    assert!(matches!(
+        executor.execute("add_movie", json!({}), &adder).await,
+        Err(ToolError::InvalidArguments(_))
+    ));
 }

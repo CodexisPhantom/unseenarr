@@ -17,6 +17,23 @@ pub enum Risk {
     Destructive,
 }
 
+impl Risk {
+    /// Whether a call of this risk needs a person to approve it before it
+    /// runs.
+    #[must_use]
+    pub const fn requires_approval(self) -> bool {
+        matches!(self, Self::Mutate | Self::Destructive)
+    }
+
+    /// Whether a rule may run a tool of this risk without a person approving
+    /// it. Only `mutate` tools may be auto-approved; `destructive` tools
+    /// never are.
+    #[must_use]
+    pub const fn may_auto_approve(self) -> bool {
+        matches!(self, Self::Mutate)
+    }
+}
+
 /// One tool the server can run.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolDef {
@@ -26,6 +43,15 @@ pub struct ToolDef {
     pub permission: Option<Permission>,
     pub risk: Risk,
     pub input_schema: Value,
+}
+
+impl ToolDef {
+    /// Whether a rule may auto-approve this tool. Destructive tools always
+    /// wait for a person.
+    #[must_use]
+    pub const fn may_auto_approve(&self) -> bool {
+        self.risk.may_auto_approve()
+    }
 }
 
 /// Input of `list_movies`.
@@ -146,6 +172,92 @@ pub struct ListQualityDefinitionsInput {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GetHealthInput {}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_availability() -> String {
+    "released".to_owned()
+}
+
+/// Input of `add_movie`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AddMovieInput {
+    pub tmdb_id: i32,
+    pub root_folder_id: i32,
+    /// One or more quality profiles. The first is the primary profile.
+    pub quality_profile_ids: Vec<i32>,
+    #[serde(default = "default_true")]
+    pub monitored: bool,
+    #[serde(default = "default_availability")]
+    pub minimum_availability: String,
+    #[serde(default)]
+    pub tags: Vec<i32>,
+    /// Search for the movie at once after adding it.
+    #[serde(default)]
+    pub search_on_add: bool,
+}
+
+/// Which record `set_monitored` changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitoredTarget {
+    Movie,
+    Show,
+}
+
+/// Input of `set_monitored`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetMonitoredInput {
+    /// The kind of record to change.
+    pub target: MonitoredTarget,
+    /// The movie or show id, depending on `target`.
+    pub id: i32,
+    pub monitored: bool,
+}
+
+/// Input of `grab_release`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GrabReleaseInput {
+    /// Release id from a manual search.
+    pub id: String,
+}
+
+/// Input of `remove_queue_item`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RemoveQueueItemInput {
+    /// Download id.
+    pub id: i32,
+    /// Also delete the item and its files from the download client.
+    #[serde(default = "default_true")]
+    pub remove_from_client: bool,
+    /// Add the release to the blocklist so it is not grabbed again.
+    #[serde(default)]
+    pub blocklist: bool,
+}
+
+/// Input of `retry_queue_item`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RetryQueueItemInput {
+    /// Download id.
+    pub id: i32,
+}
+
+/// Input of `match_queue_item`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MatchQueueItemInput {
+    /// Download id.
+    pub id: i32,
+    /// Movie the download's files belong to.
+    pub movie_id: i32,
+}
 
 /// Why a tool call failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -327,6 +439,48 @@ impl Catalog {
                     risk: Risk::Read,
                     input_schema: schema_of::<GetHealthInput>(),
                 },
+                ToolDef {
+                    name: "add_movie",
+                    description: "Add a movie to the library by its TMDB id. Needs approval before it runs.",
+                    permission: Some(Permission::LibraryAdd),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<AddMovieInput>(),
+                },
+                ToolDef {
+                    name: "set_monitored",
+                    description: "Change whether a movie or show is monitored. Needs approval before it runs.",
+                    permission: Some(Permission::LibraryEdit),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<SetMonitoredInput>(),
+                },
+                ToolDef {
+                    name: "grab_release",
+                    description: "Send a searched release to its download client. Needs approval before it runs.",
+                    permission: Some(Permission::ReleaseGrab),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<GrabReleaseInput>(),
+                },
+                ToolDef {
+                    name: "remove_queue_item",
+                    description: "Remove an active download from the queue and optionally its client item or blocklist its release. Needs approval before it runs.",
+                    permission: Some(Permission::QueueManage),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<RemoveQueueItemInput>(),
+                },
+                ToolDef {
+                    name: "retry_queue_item",
+                    description: "Retry the import of a download whose import failed. Needs approval before it runs.",
+                    permission: Some(Permission::QueueManage),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<RetryQueueItemInput>(),
+                },
+                ToolDef {
+                    name: "match_queue_item",
+                    description: "Point a failed import at another movie and retry it. Needs approval before it runs.",
+                    permission: Some(Permission::QueueManage),
+                    risk: Risk::Mutate,
+                    input_schema: schema_of::<MatchQueueItemInput>(),
+                },
             ],
         }
     }
@@ -466,5 +620,37 @@ mod tests {
         ] {
             assert!(properties.contains_key(name), "missing {name}: {schema}");
         }
+    }
+
+    #[test]
+    fn mutating_tools_require_their_permission_and_approval() {
+        let expected = [
+            ("add_movie", Permission::LibraryAdd),
+            ("set_monitored", Permission::LibraryEdit),
+            ("grab_release", Permission::ReleaseGrab),
+            ("remove_queue_item", Permission::QueueManage),
+            ("retry_queue_item", Permission::QueueManage),
+            ("match_queue_item", Permission::QueueManage),
+        ];
+        for (name, permission) in expected {
+            let tool = catalog()
+                .get(name)
+                .unwrap_or_else(|| panic!("{name} is listed"));
+            assert_eq!(tool.permission, Some(permission), "{name}");
+            assert_eq!(tool.risk, Risk::Mutate, "{name}");
+            assert!(tool.risk.requires_approval(), "{name}");
+            assert!(tool.may_auto_approve(), "{name}");
+        }
+    }
+
+    #[test]
+    fn destructive_tools_never_auto_approve() {
+        assert!(!Risk::Destructive.may_auto_approve());
+        assert!(Risk::Destructive.requires_approval());
+        assert!(!Risk::Read.requires_approval());
+        assert!(!Risk::Read.may_auto_approve());
+        let mut tool = catalog().get("set_monitored").unwrap().clone();
+        tool.risk = Risk::Destructive;
+        assert!(!tool.may_auto_approve());
     }
 }

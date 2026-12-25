@@ -7,11 +7,13 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tools::{
-    GetCustomFormatInput, GetHealthInput, GetIndexerInput, GetMovieInput, GetQualityProfileInput,
-    GetShowInput, ListCustomFormatsInput, ListHistoryInput, ListIndexersInput,
-    ListLanguageProfilesInput, ListMovieSubtitlesInput, ListMoviesInput, ListMyRequestsInput,
-    ListQualityDefinitionsInput, ListQualityProfilesInput, ListQueueInput, ListRequestsInput,
-    ListShowSubtitlesInput, ListShowsInput, ToolDef, ToolError, ToolExecutor, catalog,
+    AddMovieInput, GetCustomFormatInput, GetHealthInput, GetIndexerInput, GetMovieInput,
+    GetQualityProfileInput, GetShowInput, GrabReleaseInput, ListCustomFormatsInput,
+    ListHistoryInput, ListIndexersInput, ListLanguageProfilesInput, ListMovieSubtitlesInput,
+    ListMoviesInput, ListMyRequestsInput, ListQualityDefinitionsInput, ListQualityProfilesInput,
+    ListQueueInput, ListRequestsInput, ListShowSubtitlesInput, ListShowsInput, MatchQueueItemInput,
+    MonitoredTarget, RemoveQueueItemInput, RetryQueueItemInput, SetMonitoredInput, ToolDef,
+    ToolError, ToolExecutor, catalog,
 };
 use tower::ServiceExt;
 use unseenarr_core::http::MAX_RESPONSE_BYTES;
@@ -19,32 +21,49 @@ use unseenarr_core::http::MAX_RESPONSE_BYTES;
 use crate::AppState;
 use crate::access::Caller;
 
-/// The `/api/v1` route that backs `tool`, with `{id}` where the executor
-/// fills in an argument.
+/// Every `/api/v1` route that backs `tool`, with `{id}` where the executor
+/// fills in an argument. A tool with a target kind has one route per kind;
+/// every route needs the same permission the tool declares.
+#[must_use]
+pub fn backing_routes(tool: &str) -> Vec<(Method, &'static str)> {
+    match tool {
+        "list_movies" => vec![(Method::GET, "/api/v1/movies")],
+        "get_movie" => vec![(Method::GET, "/api/v1/movies/{id}")],
+        "list_shows" => vec![(Method::GET, "/api/v1/shows")],
+        "get_show" => vec![(Method::GET, "/api/v1/shows/{id}")],
+        "list_queue" => vec![(Method::GET, "/api/v1/queue")],
+        "list_history" => vec![(Method::GET, "/api/v1/history")],
+        "list_indexers" => vec![(Method::GET, "/api/v1/indexers")],
+        "get_indexer" => vec![(Method::GET, "/api/v1/indexers/{id}")],
+        "list_requests" => vec![(Method::GET, "/api/v1/requests")],
+        "list_my_requests" => vec![(Method::GET, "/api/v1/me/requests")],
+        "list_language_profiles" => vec![(Method::GET, "/api/v1/language-profiles")],
+        "list_movie_subtitles" => vec![(Method::GET, "/api/v1/movies/{id}/subtitles")],
+        "list_show_subtitles" => vec![(Method::GET, "/api/v1/shows/{id}/subtitles")],
+        "list_quality_profiles" => vec![(Method::GET, "/api/v1/quality-profiles")],
+        "get_quality_profile" => vec![(Method::GET, "/api/v1/quality-profiles/{id}")],
+        "list_custom_formats" => vec![(Method::GET, "/api/v1/custom-formats")],
+        "get_custom_format" => vec![(Method::GET, "/api/v1/custom-formats/{id}")],
+        "list_quality_definitions" => vec![(Method::GET, "/api/v1/quality-definitions")],
+        "get_health" => vec![(Method::GET, "/api/v1/health")],
+        "add_movie" => vec![(Method::POST, "/api/v1/movies")],
+        "set_monitored" => vec![
+            (Method::PATCH, "/api/v1/movies/{id}"),
+            (Method::PATCH, "/api/v1/shows/{id}"),
+        ],
+        "grab_release" => vec![(Method::POST, "/api/v1/releases/grab")],
+        "remove_queue_item" => vec![(Method::DELETE, "/api/v1/queue/{id}")],
+        "retry_queue_item" => vec![(Method::POST, "/api/v1/queue/{id}/retry")],
+        "match_queue_item" => vec![(Method::POST, "/api/v1/queue/{id}/match")],
+        _ => Vec::new(),
+    }
+}
+
+/// The first `/api/v1` route that backs `tool`, with `{id}` where the
+/// executor fills in an argument.
 #[must_use]
 pub fn backing_route(tool: &str) -> Option<(Method, &'static str)> {
-    match tool {
-        "list_movies" => Some((Method::GET, "/api/v1/movies")),
-        "get_movie" => Some((Method::GET, "/api/v1/movies/{id}")),
-        "list_shows" => Some((Method::GET, "/api/v1/shows")),
-        "get_show" => Some((Method::GET, "/api/v1/shows/{id}")),
-        "list_queue" => Some((Method::GET, "/api/v1/queue")),
-        "list_history" => Some((Method::GET, "/api/v1/history")),
-        "list_indexers" => Some((Method::GET, "/api/v1/indexers")),
-        "get_indexer" => Some((Method::GET, "/api/v1/indexers/{id}")),
-        "list_requests" => Some((Method::GET, "/api/v1/requests")),
-        "list_my_requests" => Some((Method::GET, "/api/v1/me/requests")),
-        "list_language_profiles" => Some((Method::GET, "/api/v1/language-profiles")),
-        "list_movie_subtitles" => Some((Method::GET, "/api/v1/movies/{id}/subtitles")),
-        "list_show_subtitles" => Some((Method::GET, "/api/v1/shows/{id}/subtitles")),
-        "list_quality_profiles" => Some((Method::GET, "/api/v1/quality-profiles")),
-        "get_quality_profile" => Some((Method::GET, "/api/v1/quality-profiles/{id}")),
-        "list_custom_formats" => Some((Method::GET, "/api/v1/custom-formats")),
-        "get_custom_format" => Some((Method::GET, "/api/v1/custom-formats/{id}")),
-        "list_quality_definitions" => Some((Method::GET, "/api/v1/quality-definitions")),
-        "get_health" => Some((Method::GET, "/api/v1/health")),
-        _ => None,
-    }
+    backing_routes(tool).into_iter().next()
 }
 
 /// Runs tools on the API router with the caller attached.
@@ -66,12 +85,24 @@ impl ApiToolExecutor {
         path: &str,
         caller: &Caller,
         accept_degraded: bool,
+        body: Option<Value>,
     ) -> Result<Value, ToolError> {
-        let mut request = Request::builder()
+        let mut builder = Request::builder()
             .method(method)
             .uri(path)
-            .header(header::HOST, "unseenarr.internal")
-            .body(Body::empty())
+            .header(header::HOST, "unseenarr.internal");
+        let body = match body {
+            Some(value) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Body::from(
+                    serde_json::to_vec(&value)
+                        .map_err(|error| ToolError::Failed(error.to_string()))?,
+                )
+            }
+            None => Body::empty(),
+        };
+        let mut request = builder
+            .body(body)
             .map_err(|error| ToolError::Failed(error.to_string()))?;
         request.extensions_mut().insert(caller.clone());
         let response = self
@@ -106,26 +137,26 @@ impl ToolExecutor for ApiToolExecutor {
         }
         let (method, template) =
             backing_route(name).ok_or_else(|| ToolError::UnknownTool(name.to_owned()))?;
-        let (path, accept_degraded) = match name {
+        let (path, accept_degraded, body) = match name {
             "list_movies" => {
                 let _: ListMoviesInput = parse_args(args)?;
-                (template.to_owned(), false)
+                (template.to_owned(), false, None)
             }
             "get_movie" => {
                 let input: GetMovieInput = parse_args(args)?;
-                (template.replace("{id}", &input.id.to_string()), false)
+                (template.replace("{id}", &input.id.to_string()), false, None)
             }
             "list_shows" => {
                 let _: ListShowsInput = parse_args(args)?;
-                (template.to_owned(), false)
+                (template.to_owned(), false, None)
             }
             "get_show" => {
                 let input: GetShowInput = parse_args(args)?;
-                (template.replace("{id}", &input.id.to_string()), false)
+                (template.replace("{id}", &input.id.to_string()), false, None)
             }
             "list_queue" => {
                 let _: ListQueueInput = parse_args(args)?;
-                (template.to_owned(), false)
+                (template.to_owned(), false, None)
             }
             "list_history" => {
                 let input: ListHistoryInput = parse_args(args)?;
@@ -148,51 +179,51 @@ impl ToolExecutor for ApiToolExecutor {
                 if let Some(page_size) = input.page_size {
                     params.push(("pageSize", page_size.to_string()));
                 }
-                (format!("{template}{}", query(params)), false)
+                (format!("{template}{}", query(params)), false, None)
             }
             "list_indexers" => {
                 let _: ListIndexersInput = parse_args(args)?;
-                (template.to_owned(), false)
+                (template.to_owned(), false, None)
             }
             "get_indexer" => {
                 let input: GetIndexerInput = parse_args(args)?;
-                (template.replace("{id}", &input.id.to_string()), false)
+                (template.replace("{id}", &input.id.to_string()), false, None)
             }
             "list_requests" => {
                 let _: ListRequestsInput = parse_args(args)?;
-                (template.to_owned(), false)
+                (template.to_owned(), false, None)
             }
             "list_my_requests" => {
                 let _: ListMyRequestsInput = parse_args(args)?;
-                (template.to_owned(), false)
+                (template.to_owned(), false, None)
             }
             "list_language_profiles" => {
                 let _: ListLanguageProfilesInput = parse_args(args)?;
-                (template.to_owned(), false)
+                (template.to_owned(), false, None)
             }
             "list_movie_subtitles" => {
                 let input: ListMovieSubtitlesInput = parse_args(args)?;
-                (template.replace("{id}", &input.id.to_string()), false)
+                (template.replace("{id}", &input.id.to_string()), false, None)
             }
             "list_show_subtitles" => {
                 let input: ListShowSubtitlesInput = parse_args(args)?;
-                (template.replace("{id}", &input.id.to_string()), false)
+                (template.replace("{id}", &input.id.to_string()), false, None)
             }
             "list_quality_profiles" => {
                 let _: ListQualityProfilesInput = parse_args(args)?;
-                (template.to_owned(), false)
+                (template.to_owned(), false, None)
             }
             "get_quality_profile" => {
                 let input: GetQualityProfileInput = parse_args(args)?;
-                (template.replace("{id}", &input.id.to_string()), false)
+                (template.replace("{id}", &input.id.to_string()), false, None)
             }
             "list_custom_formats" => {
                 let _: ListCustomFormatsInput = parse_args(args)?;
-                (template.to_owned(), false)
+                (template.to_owned(), false, None)
             }
             "get_custom_format" => {
                 let input: GetCustomFormatInput = parse_args(args)?;
-                (template.replace("{id}", &input.id.to_string()), false)
+                (template.replace("{id}", &input.id.to_string()), false, None)
             }
             "list_quality_definitions" => {
                 let input: ListQualityDefinitionsInput = parse_args(args)?;
@@ -200,15 +231,70 @@ impl ToolExecutor for ApiToolExecutor {
                     .media_kind
                     .map(|media_kind| vec![("mediaKind", media_kind)])
                     .unwrap_or_default();
-                (format!("{template}{}", query(params)), false)
+                (format!("{template}{}", query(params)), false, None)
             }
             "get_health" => {
                 let _: GetHealthInput = parse_args(args)?;
-                (template.to_owned(), true)
+                (template.to_owned(), true, None)
+            }
+            "add_movie" => {
+                let input: AddMovieInput = parse_args(args)?;
+                let body = serde_json::json!({
+                    "tmdbId": input.tmdb_id,
+                    "rootFolderId": input.root_folder_id,
+                    "qualityProfileIds": input.quality_profile_ids,
+                    "monitored": input.monitored,
+                    "minimumAvailability": input.minimum_availability,
+                    "tags": input.tags,
+                    "searchOnAdd": input.search_on_add,
+                });
+                (template.to_owned(), false, Some(body))
+            }
+            "set_monitored" => {
+                let input: SetMonitoredInput = parse_args(args)?;
+                let template = match input.target {
+                    MonitoredTarget::Movie => "/api/v1/movies/{id}",
+                    MonitoredTarget::Show => "/api/v1/shows/{id}",
+                };
+                let path = template.replace("{id}", &input.id.to_string());
+                let body = serde_json::json!({ "monitored": input.monitored });
+                (path, false, Some(body))
+            }
+            "grab_release" => {
+                let input: GrabReleaseInput = parse_args(args)?;
+                let body = serde_json::json!({ "id": input.id });
+                (template.to_owned(), false, Some(body))
+            }
+            "remove_queue_item" => {
+                let input: RemoveQueueItemInput = parse_args(args)?;
+                let params = vec![
+                    ("removeFromClient", input.remove_from_client.to_string()),
+                    ("blocklist", input.blocklist.to_string()),
+                ];
+                let path = format!(
+                    "{}{}",
+                    template.replace("{id}", &input.id.to_string()),
+                    query(params)
+                );
+                (path, false, None)
+            }
+            "retry_queue_item" => {
+                let input: RetryQueueItemInput = parse_args(args)?;
+                (template.replace("{id}", &input.id.to_string()), false, None)
+            }
+            "match_queue_item" => {
+                let input: MatchQueueItemInput = parse_args(args)?;
+                let body = serde_json::json!({ "movieId": input.movie_id });
+                (
+                    template.replace("{id}", &input.id.to_string()),
+                    false,
+                    Some(body),
+                )
             }
             _ => return Err(ToolError::UnknownTool(name.to_owned())),
         };
-        self.request(method, &path, caller, accept_degraded).await
+        self.request(method, &path, caller, accept_degraded, body)
+            .await
     }
 }
 
@@ -216,6 +302,26 @@ impl ToolExecutor for ApiToolExecutor {
 #[must_use]
 pub fn catalog_for(caller: &Caller) -> Vec<ToolDef> {
     catalog().visible_to(caller.permissions())
+}
+
+/// Checks the typed arguments of a mutating tool before an approval is
+/// stored, so a malformed call fails at once instead of waiting for a person.
+pub fn validate_arguments(name: &str, args: &Value) -> Result<(), ToolError> {
+    match name {
+        "add_movie" => parse_stored::<AddMovieInput>(args),
+        "set_monitored" => parse_stored::<SetMonitoredInput>(args),
+        "grab_release" => parse_stored::<GrabReleaseInput>(args),
+        "remove_queue_item" => parse_stored::<RemoveQueueItemInput>(args),
+        "retry_queue_item" => parse_stored::<RetryQueueItemInput>(args),
+        "match_queue_item" => parse_stored::<MatchQueueItemInput>(args),
+        _ => Ok(()),
+    }
+}
+
+fn parse_stored<T: DeserializeOwned>(args: &Value) -> Result<(), ToolError> {
+    serde_json::from_value::<T>(args.clone())
+        .map(|_| ())
+        .map_err(|error| ToolError::InvalidArguments(error.to_string()))
 }
 
 fn parse_args<T: DeserializeOwned>(args: Value) -> Result<T, ToolError> {
@@ -253,6 +359,9 @@ fn interpret_response(
     accept_degraded: bool,
 ) -> Result<Value, ToolError> {
     if status.is_success() {
+        if bytes.is_empty() {
+            return Ok(Value::Null);
+        }
         return serde_json::from_slice(bytes).map_err(|error| ToolError::Failed(error.to_string()));
     }
     if accept_degraded && status == StatusCode::SERVICE_UNAVAILABLE {
@@ -350,6 +459,14 @@ mod tests {
             }
             other => panic!("expected Failed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_empty_success_body_is_null() {
+        assert_eq!(
+            interpret_response(StatusCode::NO_CONTENT, b"", false),
+            Ok(Value::Null)
+        );
     }
 
     #[test]

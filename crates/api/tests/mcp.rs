@@ -398,6 +398,72 @@ async fn user_with_key(
 }
 
 #[tokio::test]
+async fn write_permitting_keys_still_only_see_and_call_read_tools() {
+    let app = App::new(None).await;
+    let movie_id = seed_movie(&app.state).await;
+    let (key, _) = app
+        .key(&[
+            "library:read",
+            "library:add",
+            "library:edit",
+            "release:grab",
+            "queue:manage",
+        ])
+        .await;
+    app.initialize(&key).await;
+    let listed = app
+        .call(
+            &key,
+            &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+        )
+        .await;
+    let tools = listed["result"]["tools"].as_array().expect("tools array");
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        let definition = tools::catalog().get(name).expect("catalog tool");
+        assert_eq!(
+            definition.risk,
+            tools::Risk::Read,
+            "MCP listed non-read tool `{name}`"
+        );
+    }
+    let denied = app
+        .call(
+            &key,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "set_monitored",
+                    "arguments": { "target": "movie", "id": movie_id, "monitored": false }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    assert_eq!(denied["result"]["content"][0]["text"], "permission denied");
+    let rows: i64 = db::audit::list(
+        &app.state.db,
+        &db::audit::Filter {
+            action: Some("mcp.tool_denied".into()),
+            ..Default::default()
+        },
+        1,
+        10,
+    )
+    .await
+    .unwrap()
+    .1 as i64;
+    assert_eq!(rows, 1);
+    let movie = db::movies::find(&app.state.db, movie_id)
+        .await
+        .unwrap()
+        .expect("movie");
+    assert!(movie.model.monitored);
+}
+
+#[tokio::test]
 async fn mcp_requires_a_bearer_api_key() {
     let app = App::new(None).await;
     let (key, _) = app.key(&["library:read"]).await;

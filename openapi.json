@@ -9,6 +9,179 @@
     "version": "0.1.0"
   },
   "paths": {
+    "/api/v1/ai/approvals": {
+      "get": {
+        "tags": [
+          "ai"
+        ],
+        "summary": "Pending approvals across all users for an AI manager.",
+        "operationId": "list_pending_approvals",
+        "responses": {
+          "200": {
+            "description": "Every pending approval, newest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Approval"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "ai:manage"
+      }
+    },
+    "/api/v1/ai/approvals/{id}/approve": {
+      "post": {
+        "tags": [
+          "ai"
+        ],
+        "summary": "Approves a pending call after reloading the approver's live permissions,\nthen runs the tool through the API router. A denied or expired call never\nruns.",
+        "operationId": "approve_approval",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Approval id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The approved call",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Approval"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied, or the approver lost the tool's permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such approval for this caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The approval was already decided, expired, or the tool failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The stored arguments are invalid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "ai:chat"
+      }
+    },
+    "/api/v1/ai/approvals/{id}/deny": {
+      "post": {
+        "tags": [
+          "ai"
+        ],
+        "summary": "Denies a pending call. A denied call never runs.",
+        "operationId": "deny_approval",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Approval id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The denied call",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Approval"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such approval for this caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The approval was already decided or expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "ai:chat"
+      }
+    },
     "/api/v1/ai/providers": {
       "get": {
         "tags": [
@@ -603,6 +776,63 @@
           },
           "422": {
             "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-permission": "ai:chat"
+      }
+    },
+    "/api/v1/ai/threads/{id}/approvals": {
+      "get": {
+        "tags": [
+          "ai"
+        ],
+        "summary": "Pending and decided approvals of one owned thread.",
+        "operationId": "list_thread_approvals",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "AI chat thread id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The thread's approvals, newest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Approval"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such thread for this caller",
             "content": {
               "application/json": {
                 "schema": {
@@ -6269,8 +6499,8 @@
             }
           }
         },
-        "x-permission": "authenticated",
-        "x-owner-only": true
+        "x-owner-only": true,
+        "x-permission": "authenticated"
       }
     },
     "/api/v1/permissions": {
@@ -12813,6 +13043,70 @@
           },
           "dryRun": {
             "type": "boolean"
+          }
+        }
+      },
+      "Approval": {
+        "type": "object",
+        "description": "One approval as the API returns it.",
+        "required": [
+          "id",
+          "threadId",
+          "userId",
+          "tool",
+          "arguments",
+          "status",
+          "createdAt",
+          "expiresAt"
+        ],
+        "properties": {
+          "arguments": {
+            "type": "object",
+            "description": "The exact arguments the model sent."
+          },
+          "createdAt": {
+            "type": "string"
+          },
+          "decidedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decidedBy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A safe message when an approved call failed or was refused."
+          },
+          "expiresAt": {
+            "type": "string"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "status": {
+            "type": "string",
+            "description": "`pending`, `approved`, `denied` or `expired`."
+          },
+          "threadId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "tool": {
+            "type": "string"
+          },
+          "userId": {
+            "type": "string",
+            "description": "The owner of the thread the call belongs to."
           }
         }
       },

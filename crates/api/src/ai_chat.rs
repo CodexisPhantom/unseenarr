@@ -947,13 +947,6 @@ fn spawn_turn(
     });
 }
 
-fn read_tools_for(caller: &Caller) -> Vec<::tools::ToolDef> {
-    crate::tools::catalog_for(caller)
-        .into_iter()
-        .filter(|tool| tool.risk == ::tools::Risk::Read)
-        .collect()
-}
-
 struct ChatToolExecutor {
     state: AppState,
     inner: crate::tools::ApiToolExecutor,
@@ -992,13 +985,24 @@ impl TurnSession for ChatToolExecutor {
 
     async fn refresh(&self, caller: &Caller) -> Option<(Caller, Vec<::tools::ToolDef>)> {
         let fresh = refreshed_caller(&self.state, caller).await?;
-        let tools = read_tools_for(&fresh);
+        let tools = crate::tools::catalog_for(&fresh);
         Some((fresh, tools))
+    }
+
+    async fn request_approval(
+        &self,
+        caller: &Caller,
+        call: &::ai::ToolCall,
+    ) -> Result<serde_json::Value, ::tools::ToolError> {
+        let fresh = refreshed_caller(&self.state, caller)
+            .await
+            .ok_or(::tools::ToolError::Forbidden)?;
+        crate::ai_approvals::request_approval(&self.state, self.thread_id, &fresh, call).await
     }
 
     async fn audit(&self, caller: &Caller, call: &::ai::ToolCall, outcome: ToolOutcome) {
         let action = match outcome {
-            ToolOutcome::Ok | ToolOutcome::Failed => "ai.tool_called",
+            ToolOutcome::Ok | ToolOutcome::Failed | ToolOutcome::Pending => "ai.tool_called",
             ToolOutcome::Denied | ToolOutcome::Unknown => "ai.tool_denied",
         };
         let event = AuditEvent::new(action)
@@ -1013,7 +1017,7 @@ impl TurnSession for ChatToolExecutor {
 }
 
 /// Reloads live grants, session and API key subset before a tool executes.
-async fn refreshed_caller(state: &AppState, caller: &Caller) -> Option<Caller> {
+pub(crate) async fn refreshed_caller(state: &AppState, caller: &Caller) -> Option<Caller> {
     let grants = db::access::grants_of_user(&state.db, caller.user_id())
         .await
         .ok()?;

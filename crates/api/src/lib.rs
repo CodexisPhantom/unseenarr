@@ -1,6 +1,7 @@
 //! HTTP API: routes, the OpenAPI document and the Axum router.
 
 pub mod access;
+mod ai_approvals;
 pub mod ai_chat;
 mod ai_providers;
 mod api_keys;
@@ -1075,6 +1076,16 @@ pub fn routes() -> ApiRouter {
         .require(Permission::AiChat, routes!(ai_chat::delete_thread))
         .require(Permission::AiChat, routes!(ai_chat::post_message))
         .require(Permission::AiChat, routes!(ai_chat::stream_thread))
+        .require(
+            Permission::AiChat,
+            routes!(ai_approvals::list_thread_approvals),
+        )
+        .require(Permission::AiChat, routes!(ai_approvals::approve_approval))
+        .require(Permission::AiChat, routes!(ai_approvals::deny_approval))
+        .require(
+            Permission::AiManage,
+            routes!(ai_approvals::list_pending_approvals),
+        )
 }
 
 /// Every Radarr v3 compatibility route, registered once with its permission.

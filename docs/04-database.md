@@ -309,6 +309,19 @@ within a thread; the stream replay uses it as the cursor, so a reconnecting
 client receives only the parts after its last `seq`. Deleting a thread or its
 user cascades to its parts.
 
+## AI approvals
+
+Created by migration `m0053_ai_approvals` (#524, ADR 0015).
+
+| Table | Columns | Keys and constraints |
+|---|---|---|
+| `ai_approvals` | `id` int PK, `thread_id` int FK `ai_threads` cascade, `tool` text, `arguments` json, `status` text (`pending`, `approved`, `denied`, `expired`), `created_at`, `expires_at`, `decided_at` text null, `decided_by` text null FK `user` set null, `error` text null | index(`thread_id`, `status`, `id`); index(`status`, `expires_at`) |
+
+`arguments` stores the exact JSON the model sent for a mutating tool call.
+A pending call expires after 24 hours and is never run after that. Approving
+or denying claims the row in one write, so one decision wins and a denied or
+expired call cannot run later. Deleting the thread deletes its approvals.
+
 ## Events
 
 Created by migration `m0042_domain_events` (ADR 0015).

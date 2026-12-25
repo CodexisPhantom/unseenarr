@@ -28,7 +28,7 @@ use rmcp::transport::streamable_http_server::{
 };
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 use serde_json::{Value, json};
-use tools::{ToolDef, ToolError, ToolExecutor, catalog};
+use tools::{Risk, ToolDef, ToolError, ToolExecutor, catalog};
 
 use crate::AppState;
 use crate::access::{ApiKeyRejection, Caller, caller_from_api_key};
@@ -287,6 +287,7 @@ impl ServerHandler for McpServer {
         let tools = catalog()
             .visible_to(caller.permissions())
             .into_iter()
+            .filter(|tool| tool.risk == Risk::Read)
             .map(mcp_tool)
             .collect();
         Ok(ListToolsResult::with_all_items(tools))
@@ -440,6 +441,10 @@ impl ServerHandler for McpServer {
             audit(&self.state, &caller, &ip, "mcp.tool_denied", &name).await;
             return Err(unknown_tool(&name));
         };
+        if tool.risk != Risk::Read {
+            audit(&self.state, &caller, &ip, "mcp.tool_denied", &name).await;
+            return Ok(tool_error("permission denied".to_owned()));
+        }
         if let Some(permission) = tool.permission
             && !caller.has(permission)
         {
