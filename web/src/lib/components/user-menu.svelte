@@ -2,23 +2,42 @@
 	import KeyIcon from '@lucide/svelte/icons/key-round';
 	import ChevronsUpDownIcon from '@lucide/svelte/icons/chevrons-up-down';
 	import LogOutIcon from '@lucide/svelte/icons/log-out';
+	import { useQueryClient } from '@tanstack/svelte-query';
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { authClient } from '#lib/auth-client.js';
 	import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js';
 	import * as Sidebar from '#lib/components/ui/sidebar/index.js';
+	import { events } from '#lib/events.svelte.js';
 	import { session } from '#lib/session.svelte.js';
 
 	const sidebar = Sidebar.useSidebar();
+	const queryClient = useQueryClient();
+	let failure = $state('');
 
 	async function signOut() {
-		await authClient.signOut();
+		failure = '';
+		try {
+			const { error } = await authClient.signOut();
+			if (error) {
+				failure = error.message || 'Sign out failed. Try again.';
+				return;
+			}
+		} catch {
+			failure = 'Sign out failed. Check your connection and try again.';
+			return;
+		}
+		events.disconnect();
+		queryClient.clear();
 		session.me = null;
 		await goto(resolve('login'), { invalidateAll: true });
 	}
 </script>
 
 {#if session.me}
+	{#if failure}
+		<p role="alert" class="px-2 pb-1 text-sm text-destructive">{failure}</p>
+	{/if}
 	<Sidebar.Menu>
 		<Sidebar.MenuItem>
 			<DropdownMenu.Root>
