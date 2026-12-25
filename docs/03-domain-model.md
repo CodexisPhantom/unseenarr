@@ -227,6 +227,12 @@ Rules:
   order is TMDB, then TVDB (`metadata.provider_order`); set `tvdb,tmdb` to
   number a new show by TVDB when TVDB knows it. A provider with no key
   configured is skipped.
+- A show imported from Sonarr is numbered by TVDB, even when Sonarr reports a
+  TMDB id, because Sonarr's seasons and episodes are TVDB's. Even with no
+  TVDB key configured the import stores TVDB as the numbering provider, and
+  its report says so. A refresh needs the TVDB key. Without it the refresh
+  leaves the show unchanged and reports a failure. It never renumbers the
+  show from TMDB.
 - Lookups fall back to the next provider when one fails. A refresh does not:
   it asks the numbering provider only. Another provider could number the same
   show differently, and renumbering episodes would detach their files.

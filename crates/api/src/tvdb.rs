@@ -77,6 +77,15 @@ pub(crate) struct CachedTvdbClient {
     client: unseenarr_core::tvdb::TvdbClient,
 }
 
+/// Whether a usable TVDB key is configured, from the environment override or
+/// the stored secret.
+pub(crate) async fn is_configured(state: &AppState) -> Result<bool, Problem> {
+    Ok(matches!(
+        stored_key(state).await?,
+        Some(SecretSetting::Set(_))
+    ))
+}
+
 pub async fn tvdb_client(state: &AppState) -> Result<unseenarr_core::tvdb::TvdbClient, Problem> {
     let key = match stored_key(state).await? {
         Some(SecretSetting::Set(key)) => key,

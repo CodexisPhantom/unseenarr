@@ -2389,7 +2389,9 @@ impl SonarrRun<'_> {
                 poster_path: series_poster(series),
                 seasons: Self::season_metadata(series, episodes),
             },
-            metadata_provider: if series.tmdb_id != 0 { "tmdb" } else { "tvdb" }.to_owned(),
+            // Sonarr numbers seasons and episodes by TVDB, even when it also
+            // reports a TMDB id.
+            metadata_provider: "tvdb".to_owned(),
             root_folder_id: root_id,
             folder_name: folder_name.clone(),
             season_folder: series.season_folder,
@@ -2857,6 +2859,12 @@ async fn import_sonarr(
     if run.wants("series") {
         let mut stream = client.series_stream().await.map_err(sonarr_failed)?;
         run.series(&client, &mut stream).await?;
+        if run.report.series.created > 0 && !crate::tvdb::is_configured(state).await? {
+            run.report.notes.push(
+                "Shows imported from Sonarr use TVDB numbering. No usable TVDB API key is configured. A metadata refresh leaves them unchanged until you add a key in Settings. It does not renumber them from TMDB."
+                    .to_owned(),
+            );
+        }
     }
     if run.wants("indexers") {
         let remote = client.indexers().await.map_err(sonarr_failed)?;

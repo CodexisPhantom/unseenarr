@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use api::scheduler::Scheduler;
 use api::{AppState, router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -1804,6 +1805,139 @@ async fn a_sonarr_run_imports_an_instance_and_a_second_run_creates_nothing() {
             .len(),
         1
     );
+}
+
+#[tokio::test]
+async fn a_sonarr_import_stores_tvdb_numbering_and_notes_a_missing_tvdb_key() {
+    let (app, _tmdb) = app().await;
+    let sonarr = MockServer::start().await;
+    FakeSonarr::new().mount(&sonarr, 2).await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+
+    let preview = import(&app, id, "preview").await;
+    assert_eq!(created(&preview, "series"), 1, "{preview}");
+    assert!(
+        preview["notes"].as_array().unwrap().iter().any(|note| note
+            .as_str()
+            .unwrap()
+            .contains("No usable TVDB API key is configured")),
+        "{preview}"
+    );
+    assert!(db::shows::list(&app.state.db).await.unwrap().is_empty());
+
+    let run = import(&app, id, "run").await;
+    assert_eq!(created(&run, "series"), 1, "{run}");
+    assert!(
+        run["notes"].as_array().unwrap().iter().any(|note| note
+            .as_str()
+            .unwrap()
+            .contains("does not renumber them from TMDB")),
+        "{run}"
+    );
+    let shows = db::shows::list(&app.state.db).await.unwrap();
+    assert_eq!(shows.len(), 1);
+    assert_eq!(shows[0].tvdb_id, Some(280619));
+    assert_eq!(shows[0].tmdb_id, Some(63639));
+    assert_eq!(shows[0].metadata_provider, "tvdb");
+}
+
+#[tokio::test]
+async fn a_sonarr_import_with_a_tvdb_key_notes_no_missing_key() {
+    let (app, _tmdb) = app().await;
+    db::settings::set_secret(
+        &app.state.db,
+        &app.state.secrets,
+        "tvdb.api_key",
+        &db::secret::Secret::new(KEY),
+    )
+    .await
+    .unwrap();
+    let sonarr = MockServer::start().await;
+    FakeSonarr::new().mount(&sonarr, 1).await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+
+    let report = import(&app, id, "run").await;
+    assert_eq!(created(&report, "series"), 1, "{report}");
+    assert!(
+        !report["notes"].to_string().contains("TVDB API key"),
+        "{report}"
+    );
+    let shows = db::shows::list(&app.state.db).await.unwrap();
+    assert_eq!(shows[0].metadata_provider, "tvdb");
+}
+
+#[tokio::test]
+async fn a_refresh_without_a_tvdb_key_keeps_sonarr_numbering_and_never_asks_tmdb() {
+    let (app, tmdb) = app().await;
+    Mock::given(method("GET"))
+        .and(path("/3/tv/63639"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&tmdb)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/3/tv/63639/season/1"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&tmdb)
+        .await;
+    let sonarr = MockServer::start().await;
+    let mut series: Value = serde_json::from_str(SONARR_SERIES).unwrap();
+    series[0]["status"] = json!("continuing");
+    FakeSonarr::new()
+        .with("series", series)
+        .mount(&sonarr, 1)
+        .await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+    let report = import(&app, id, "run").await;
+    assert_eq!(created(&report, "series"), 1, "{report}");
+
+    let shows = db::shows::list(&app.state.db).await.unwrap();
+    let show = &shows[0];
+    assert_eq!(show.metadata_provider, "tvdb");
+    let before = db::shows::episodes_of(&app.state.db, show.id)
+        .await
+        .unwrap();
+    assert_eq!(before.len(), 1);
+
+    let scheduler = Scheduler::new(app.state.clone()).await.unwrap();
+    scheduler.trigger("metadata.refresh").await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let row = loop {
+        let row = db::tasks::find(&app.state.db, "metadata.refresh")
+            .await
+            .unwrap()
+            .unwrap();
+        if row.last_status.as_deref() == Some("failed") {
+            break row;
+        }
+        assert_ne!(
+            row.last_status.as_deref(),
+            Some("ok"),
+            "the refresh should need the TVDB key"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for metadata.refresh"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(
+        row.last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("TVDB is not configured")),
+        "{row:?}"
+    );
+
+    let after = db::shows::episodes_of(&app.state.db, show.id)
+        .await
+        .unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].id, before[0].id);
+    assert_eq!(after[0].season_number, before[0].season_number);
+    assert_eq!(after[0].episode_number, before[0].episode_number);
+    assert_eq!(after[0].title, before[0].title);
+    assert_eq!(after[0].tvdb_id, before[0].tvdb_id);
 }
 
 #[tokio::test]

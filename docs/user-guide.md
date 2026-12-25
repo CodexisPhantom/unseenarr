@@ -366,6 +366,9 @@ disabled, and imported download clients are qBittorrent only with their
 password entered again. A show in two Sonarr instances merges into one show
 with one profile per instance; the first source in the page order provides
 the primary profile. See [14-compatibility.md](14-compatibility.md), section C.
+Shows imported from Sonarr keep TVDB numbering. Without a TVDB key in
+Settings, the report says that metadata refresh leaves them unchanged instead
+of renumbering them from TMDB.
 
 Keep Sonarr running until the imported or adopted library checks out. While
 both apps run, turn on Pause automatic searches and RSS under Settings,
