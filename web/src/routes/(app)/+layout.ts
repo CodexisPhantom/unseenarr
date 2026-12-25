@@ -1,7 +1,9 @@
 import { error, redirect } from '@sveltejs/kit';
 import { resolve } from '$app/paths';
 import { api } from '#lib/api/client.js';
+import { loginRedirectFor } from '#lib/auth.js';
 import { needsTwoFactorSetup } from '#lib/auth-security.js';
+import { basePath } from '#lib/base-path.js';
 import { session } from '#lib/session.svelte.js';
 import type { LayoutLoad } from './$types';
 
@@ -13,8 +15,8 @@ export const load: LayoutLoad = async ({ url }) => {
 
 	const { data: me, response } = await api.GET('/api/v1/me');
 	if (response.status === 401) {
-		const back = encodeURIComponent(url.pathname + url.search);
-		redirect(307, `${resolve('login')}?redirectTo=${back}`);
+		const target = loginRedirectFor(response.status, url.href, basePath());
+		if (target) redirect(307, target);
 	}
 	if (!me) error(response.status, 'The current user could not be loaded.');
 	session.me = me;

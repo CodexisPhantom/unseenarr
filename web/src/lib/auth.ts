@@ -22,8 +22,9 @@ export function signInMessage(error: { code?: string; status: number }): string 
  * Where a 401 sends the user (docs/16-frontend.md, "API client").
  * `currentUrl` may be absolute (`window.location.href`) or a path; `base` is
  * the sub-path prefix stripped before the path becomes `redirectTo`.
- * Returns null for other statuses, and on the login and setup pages, so the
- * `/me` probe on the login page cannot loop.
+ * `redirectTo` never carries `base`; the login page adds it once before
+ * navigating. Returns null for other statuses, and on the login and setup
+ * pages, so the `/me` probe on the login page cannot loop.
  */
 export function loginRedirectFor(status: number, currentUrl: string, base = ''): string | null {
 	if (status !== 401) return null;
