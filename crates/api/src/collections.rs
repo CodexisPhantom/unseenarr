@@ -289,6 +289,12 @@ pub(crate) async fn add_missing(
     else {
         return Ok(());
     };
+    let root = db::root_folders::find(&state.db, root_folder_id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(|| Problem::validation("rootFolderId", "must be the id of a root folder"))?;
+    crate::root_folders::check_kind(&root, db::profiles::MOVIE, "rootFolderId")?;
+    check_profile(state, profile_id, "qualityProfileId").await?;
     let mut taken: HashSet<i32> = db::movies::tmdb_ids(&state.db)
         .await
         .map_err(failed)?
@@ -335,11 +341,6 @@ pub(crate) async fn add_missing(
                         "collectionId": row.id,
                     }));
                 record(state, actor, ip, event).await;
-                let library_id = db::root_folders::find(&state.db, root_folder_id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|folder| folder.library_id);
                 crate::events::emit(
                     state,
                     "movie.added",
@@ -350,7 +351,7 @@ pub(crate) async fn add_missing(
                         "year": movie.model.year,
                         "rootFolderId": root_folder_id,
                         "collectionId": row.id,
-                        "libraryId": library_id,
+                        "libraryId": root.library_id,
                     }),
                     &actor.event_actor(),
                     Some(&format!("movie:{}", movie.model.id)),
@@ -484,28 +485,38 @@ pub async fn update_collection(
         if !caller.allows_in_library(Permission::LibraryEdit, root.library_id) {
             return Err(Problem::not_found());
         }
+        crate::root_folders::check_kind(&root, db::profiles::MOVIE, "rootFolderId")?;
     }
     if let Some(profile_id) = body.quality_profile_id {
         check_profile(&state, profile_id, "qualityProfileId").await?;
     }
     let monitoring = body.monitored == Some(true);
     if monitoring {
-        let Some(effective_root) = body.root_folder_id.or(before.root_folder_id) else {
-            return Err(Problem::validation(
-                "rootFolderId",
-                "must be set to monitor a collection",
-            ));
-        };
-        ensure_root_folder_access(&state, &caller, Permission::LibraryEdit, effective_root).await?;
-        if body
-            .quality_profile_id
-            .or(before.quality_profile_id)
-            .is_none()
-        {
-            return Err(Problem::validation(
-                "qualityProfileId",
-                "must be set to monitor a collection",
-            ));
+        if body.root_folder_id.is_none() {
+            let Some(effective_root) = before.root_folder_id else {
+                return Err(Problem::validation(
+                    "rootFolderId",
+                    "must be set to monitor a collection",
+                ));
+            };
+            ensure_root_folder_access(&state, &caller, Permission::LibraryEdit, effective_root)
+                .await?;
+            let root = db::root_folders::find(&state.db, effective_root)
+                .await
+                .map_err(failed)?
+                .ok_or_else(|| {
+                    Problem::validation("rootFolderId", "must be the id of a root folder")
+                })?;
+            crate::root_folders::check_kind(&root, db::profiles::MOVIE, "rootFolderId")?;
+        }
+        if body.quality_profile_id.is_none() {
+            let Some(profile_id) = before.quality_profile_id else {
+                return Err(Problem::validation(
+                    "qualityProfileId",
+                    "must be set to monitor a collection",
+                ));
+            };
+            check_profile(&state, profile_id, "qualityProfileId").await?;
         }
     }
 

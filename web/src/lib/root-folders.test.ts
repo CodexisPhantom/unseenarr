@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vite-plus/test';
-import { formatBytes, mediaKindLabel } from './root-folders.js';
+import {
+  formatBytes,
+  mediaKindLabel,
+  qualityProfilesForKind,
+  rootFoldersForKind
+} from './root-folders.js';
 
 describe('formatBytes', () => {
   it('uses binary steps and a short fraction', () => {
@@ -27,5 +32,27 @@ describe('mediaKindLabel', () => {
     expect(mediaKindLabel('movie')).toBe('Movies');
     expect(mediaKindLabel('show')).toBe('TV shows');
     expect(mediaKindLabel('other')).toBe('other');
+  });
+});
+
+describe('kind pickers', () => {
+  const folders = [
+    { id: 1, path: '/movies', mediaKind: 'movie' },
+    { id: 2, path: '/tv', mediaKind: 'show' },
+    { id: 3, path: '/more-movies', mediaKind: 'movie' }
+  ];
+  const profiles = [
+    { id: 10, name: 'HD-1080p', mediaKind: 'movie' },
+    { id: 11, name: 'Any', mediaKind: 'show' }
+  ];
+
+  it('offers only root folders of the picker kind', () => {
+    expect(rootFoldersForKind(folders, 'movie').map((folder) => folder.id)).toEqual([1, 3]);
+    expect(rootFoldersForKind(folders, 'show').map((folder) => folder.id)).toEqual([2]);
+  });
+
+  it('offers only quality profiles of the picker kind', () => {
+    expect(qualityProfilesForKind(profiles, 'movie').map((profile) => profile.id)).toEqual([10]);
+    expect(qualityProfilesForKind(profiles, 'show').map((profile) => profile.id)).toEqual([11]);
   });
 });

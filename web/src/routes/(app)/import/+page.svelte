@@ -27,7 +27,7 @@
 	import * as Select from '#lib/components/ui/select/index.js';
 	import { Switch } from '#lib/components/ui/switch/index.js';
 	import * as Table from '#lib/components/ui/table/index.js';
-	import { formatBytes } from '#lib/root-folders.js';
+	import { formatBytes, qualityProfilesForKind, rootFoldersForKind } from '#lib/root-folders.js';
 	import { session } from '#lib/session.svelte.js';
 
 	const allowed = $derived(session.can('import:run'));
@@ -77,12 +77,15 @@
 		fixing = null;
 	}
 
+	const movieRootFolders = $derived(rootFoldersForKind(rootFolders.data ?? [], 'movie'));
+	const movieProfiles = $derived(qualityProfilesForKind(profiles.data ?? [], 'movie'));
+
 	// Default to the first root folder and the first profile once they load.
 	$effect(() => {
-		if (rootFolderId === null && rootFolders.data?.length) rootFolderId = rootFolders.data[0].id;
+		if (rootFolderId === null && movieRootFolders.length) rootFolderId = movieRootFolders[0].id;
 	});
 	$effect(() => {
-		if (profileId === null && profiles.data?.length) profileId = profiles.data[0].id;
+		if (profileId === null && movieProfiles.length) profileId = movieProfiles[0].id;
 	});
 
 	const selected = $derived(selectedItems(rows));
@@ -153,14 +156,11 @@
 		return row.folder.status === 'matched' ? ('secondary' as const) : ('outline' as const);
 	}
 
-	const profileName = $derived(profiles.data?.find((profile) => profile.id === profileId)?.name);
+	const profileName = $derived(movieProfiles.find((profile) => profile.id === profileId)?.name);
 	const profileLocked = $derived(
-		!canReadProfiles ||
-			profiles.isPending ||
-			profiles.isError ||
-			(profiles.data?.length ?? 0) === 0
+		!canReadProfiles || profiles.isPending || profiles.isError || movieProfiles.length === 0
 	);
-	const rootPath = $derived(rootFolders.data?.find((folder) => folder.id === rootFolderId)?.path);
+	const rootPath = $derived(movieRootFolders.find((folder) => folder.id === rootFolderId)?.path);
 </script>
 
 <svelte:head>
@@ -225,7 +225,7 @@
 				Retry
 			</Button>
 		</div>
-	{:else if profiles.isSuccess && (profiles.data?.length ?? 0) === 0}
+	{:else if profiles.isSuccess && movieProfiles.length === 0}
 		<p class="mt-2 text-sm text-muted-foreground">
 			No movie quality profile exists. Add one under Settings, Profiles before adopting movies.
 		</p>
@@ -243,7 +243,7 @@
 					{rootPath ?? (rootFolders.isPending ? 'Loading…' : 'Choose a root folder')}
 				</Select.Trigger>
 				<Select.Content>
-					{#each rootFolders.data ?? [] as folder (folder.id)}
+					{#each movieRootFolders as folder (folder.id)}
 						<Select.Item value={String(folder.id)} label={folder.path} />
 					{/each}
 				</Select.Content>
@@ -258,8 +258,8 @@
 	</div>
 	{#if rootFolders.isError}
 		<p role="alert" class="mt-2 text-sm text-destructive">{rootFolders.error.message}</p>
-	{:else if rootFolders.data?.length === 0}
-		<p class="mt-2 text-sm text-muted-foreground">Add a root folder in the settings first.</p>
+	{:else if rootFolders.isSuccess && movieRootFolders.length === 0}
+		<p class="mt-2 text-sm text-muted-foreground">Add a movie root folder in the settings first.</p>
 	{/if}
 
 	{#if failure}
@@ -310,12 +310,12 @@
 										? 'Loading…'
 										: profiles.isError
 											? 'Profiles unavailable'
-											: (profiles.data?.length ?? 0) === 0
+											: movieProfiles.length === 0
 												? 'No movie profile'
 												: 'Choose a profile')}
 						</Select.Trigger>
 						<Select.Content>
-							{#each profiles.data ?? [] as profile (profile.id)}
+							{#each movieProfiles as profile (profile.id)}
 								<Select.Item value={String(profile.id)} label={profile.name} />
 							{/each}
 						</Select.Content>

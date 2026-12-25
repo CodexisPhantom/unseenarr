@@ -731,6 +731,146 @@ async fn refresh_uses_the_movie_folder_template_for_new_movies() {
 }
 
 #[tokio::test]
+async fn collection_defaults_refuse_a_show_root_folder_and_profile() {
+    let server = MockServer::start().await;
+    tmdb_collection(&server).await;
+    let lib = library(&server).await;
+    let movie = add_movie(&lib, 603).await;
+    let url = format!("{COLLECTIONS}/{}", movie["collectionId"]);
+
+    let show_dir = tempfile::tempdir().unwrap();
+    let (status, show_root) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({
+                "path": show_dir.path().to_str().unwrap(),
+                "mediaKind": "show",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{show_root}");
+    let (_, profiles) = lib
+        .app
+        .owner(Method::GET, "/api/v1/quality-profiles", None)
+        .await;
+    let show_profile = profiles
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|profile| profile["mediaKind"] == "show")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    for (field, body) in [
+        (
+            "rootFolderId",
+            json!({ "rootFolderId": show_root["id"], "qualityProfileId": lib.hd }),
+        ),
+        (
+            "qualityProfileId",
+            json!({ "rootFolderId": lib.root, "qualityProfileId": show_profile }),
+        ),
+    ] {
+        let (status, reply) = lib.app.owner(Method::PATCH, &url, Some(body)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+        assert_eq!(reply["errors"][0]["field"], field);
+    }
+    let (_, detail) = lib.app.owner(Method::GET, &url, None).await;
+    assert_eq!(detail["rootFolderId"], Value::Null);
+    assert_eq!(detail["qualityProfileId"], Value::Null);
+}
+
+#[tokio::test]
+async fn refresh_refuses_collection_defaults_of_the_other_kind() {
+    let server = MockServer::start().await;
+    tmdb_collection(&server).await;
+    let lib = library(&server).await;
+    let movie = add_movie(&lib, 603).await;
+    let collection_id = movie["collectionId"].as_i64().unwrap() as i32;
+
+    let show_dir = tempfile::tempdir().unwrap();
+    let (status, show_root) = lib
+        .app
+        .owner(
+            Method::POST,
+            "/api/v1/root-folders",
+            Some(json!({
+                "path": show_dir.path().to_str().unwrap(),
+                "mediaKind": "show",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{show_root}");
+    let show_root_id = show_root["id"].as_i64().unwrap() as i32;
+    let (_, profiles) = lib
+        .app
+        .owner(Method::GET, "/api/v1/quality-profiles", None)
+        .await;
+    let show_profile_id = profiles
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|profile| profile["mediaKind"] == "show")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap() as i32;
+
+    let scheduler = Scheduler::new(lib.app.state.clone()).await.unwrap();
+    for (root_folder_id, quality_profile_id, expected) in [
+        (
+            show_root_id,
+            lib.hd as i32,
+            "rootFolderId must be the id of a movie root folder",
+        ),
+        (
+            lib.root as i32,
+            show_profile_id,
+            "qualityProfileId must be ids of existing quality profiles for this kind of media",
+        ),
+    ] {
+        collections::ActiveModel {
+            id: Set(collection_id),
+            root_folder_id: Set(Some(root_folder_id)),
+            quality_profile_id: Set(Some(quality_profile_id)),
+            monitored: Set(true),
+            ..Default::default()
+        }
+        .update(&lib.app.state.db)
+        .await
+        .unwrap();
+        scheduler.trigger("metadata.refresh").await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let row = loop {
+            let row = db::tasks::find(&lib.app.state.db, "metadata.refresh")
+                .await
+                .unwrap()
+                .unwrap();
+            if row
+                .last_status
+                .as_deref()
+                .is_some_and(|status| status != "running")
+            {
+                break row;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for the refresh"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(row.last_status.as_deref(), Some("failed"), "{row:?}");
+        let error = row.last_error.unwrap_or_default();
+        assert!(error.contains(expected), "{error}");
+    }
+
+    let (_, movies) = lib.app.owner(Method::GET, MOVIES, None).await;
+    assert_eq!(movies.as_array().unwrap().len(), 1, "{movies}");
+}
+
+#[tokio::test]
 async fn monitoring_needs_a_root_folder_and_a_profile_and_valid_values() {
     let server = MockServer::start().await;
     tmdb_collection(&server).await;

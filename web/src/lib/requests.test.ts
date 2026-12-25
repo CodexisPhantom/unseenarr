@@ -4,7 +4,6 @@ import {
 	formatRequestDate,
 	matchingOpenRequest,
 	newRequestPayload,
-	profilesForKind,
 	requestConflictMessage,
 	requestCreateFailure,
 	requestKindLabel,
@@ -12,10 +11,8 @@ import {
 	requestReason,
 	requestStateBadgeVariant,
 	requestStateLabel,
-	rootFoldersForKind,
 	type MediaRequest,
-	type RequestLookupItem,
-	type RequestOptions
+	type RequestLookupItem
 } from './requests.js';
 
 function problem(code: string, detail = 'Conflict'): Problem {
@@ -53,17 +50,6 @@ function lookup(overrides: Partial<RequestLookupItem> = {}): RequestLookupItem {
 		...overrides
 	};
 }
-
-const options: RequestOptions = {
-	rootFolders: [
-		{ id: 1, path: '/movies', mediaKind: 'movie', libraryId: 2, accessible: true },
-		{ id: 2, path: '/shows', mediaKind: 'show', libraryId: 3, accessible: false }
-	],
-	qualityProfiles: [
-		{ id: 10, name: 'HD-1080p', mediaKind: 'movie' },
-		{ id: 11, name: 'Any', mediaKind: 'show' }
-	]
-};
 
 describe('request state helpers', () => {
 	it('labels and styles every state', () => {
@@ -178,13 +164,6 @@ describe('request conflicts', () => {
 });
 
 describe('request form options', () => {
-	it('filters root folders and profiles by media kind', () => {
-		expect(rootFoldersForKind(options, 'movie').map((folder) => folder.id)).toEqual([1]);
-		expect(rootFoldersForKind(options, 'show').map((folder) => folder.id)).toEqual([2]);
-		expect(profilesForKind(options, 'movie').map((profile) => profile.id)).toEqual([10]);
-		expect(profilesForKind(options, 'show').map((profile) => profile.id)).toEqual([11]);
-	});
-
 	it('builds the create body with only the choices given', () => {
 		expect(newRequestPayload(lookup(), 4, null, '  ')).toEqual({
 			targetKind: 'movie',

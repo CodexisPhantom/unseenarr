@@ -25,6 +25,7 @@
 		type ResourceGroup
 	} from '#lib/radarr-import.js';
 	import { applyError, problemError } from '#lib/problem-errors.js';
+	import { qualityProfilesForKind } from '#lib/root-folders.js';
 	import type { ImportSource } from '#lib/import-sources.js';
 	import { session } from '#lib/session.svelte.js';
 
@@ -72,9 +73,11 @@
 	let editing = $state<ImportSource | null>(null);
 	let editOpen = $state(false);
 
+	const movieProfiles = $derived(qualityProfilesForKind(profiles.data ?? [], 'movie'));
+
 	// The first profile is the target once the switch turns on.
 	$effect(() => {
-		if (useTarget && target === null && profiles.data?.length) target = profiles.data[0].id;
+		if (useTarget && target === null && movieProfiles.length) target = movieProfiles[0].id;
 	});
 
 	const rows = $derived(report ? reportRows(report) : []);
@@ -411,11 +414,11 @@
 						onValueChange={(value) => (target = Number(value))}
 					>
 						<Select.Trigger class="w-full">
-							{profiles.data?.find((profile) => profile.id === target)?.name ??
+							{movieProfiles.find((profile) => profile.id === target)?.name ??
 								(profiles.isPending ? 'Loading…' : 'Choose a profile')}
 						</Select.Trigger>
 						<Select.Content>
-							{#each profiles.data ?? [] as profile (profile.id)}
+							{#each movieProfiles as profile (profile.id)}
 								<Select.Item value={String(profile.id)} label={profile.name} />
 							{/each}
 						</Select.Content>

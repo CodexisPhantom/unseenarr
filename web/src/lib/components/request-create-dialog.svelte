@@ -10,15 +10,14 @@
 	import { problemError } from '#lib/problem-errors.js';
 	import {
 		newRequestPayload,
-		profilesForKind,
 		requestCreateFailure,
 		requestKindLabel,
 		requestLookupYear,
-		rootFoldersForKind,
 		type MediaRequest,
 		type RequestLookupItem,
 		type RequestOptions
 	} from '#lib/requests.js';
+	import { qualityProfilesForKind, rootFoldersForKind } from '#lib/root-folders.js';
 
 	let {
 		open = $bindable(false),
@@ -40,8 +39,8 @@
 	let failure = $state('');
 	let fieldErrors = $state<Record<string, string>>({});
 
-	const rootFolders = $derived(rootFoldersForKind(options, result.targetKind));
-	const profiles = $derived(profilesForKind(options, result.targetKind));
+	const rootFolders = $derived(rootFoldersForKind(options.rootFolders, result.targetKind));
+	const profiles = $derived(qualityProfilesForKind(options.qualityProfiles, result.targetKind));
 	const year = $derived(requestLookupYear(result));
 
 	// Start from the first offered folder each time the dialog opens.

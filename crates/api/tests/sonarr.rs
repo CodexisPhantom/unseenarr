@@ -1101,14 +1101,17 @@ async fn root_folders_report_accessibility_space_and_unmapped_subfolders() {
     std::fs::create_dir(tv_dir.path().join("Stray Show")).unwrap();
     let missing_path = tv_dir.path().join("does-not-exist");
 
-    let live_folder =
-        db::root_folders::create(&app.state.db, tv_dir.path().to_string_lossy().into_owned())
-            .await
-            .unwrap();
+    let live_folder = create_show_root(&app.state.db, tv_dir.path().to_string_lossy().into_owned())
+        .await
+        .unwrap();
     let missing_folder =
-        db::root_folders::create(&app.state.db, missing_path.to_string_lossy().into_owned())
+        create_show_root(&app.state.db, missing_path.to_string_lossy().into_owned())
             .await
             .unwrap();
+    // A movie root folder is not offered by the Sonarr mount.
+    db::root_folders::create(&app.state.db, "/movies".into())
+        .await
+        .unwrap();
     shows::ActiveModel {
         tvdb_id: Set(Some(9001)),
         metadata_provider: Set("tvdb".into()),
@@ -1307,7 +1310,7 @@ async fn tags_support_list_create_update_and_sonarr_errors() {
 async fn seerr_sonarr_connection_test_sequence_passes() {
     let app = App::new().await;
     let tv_dir = tempfile::tempdir().unwrap();
-    db::root_folders::create(&app.state.db, tv_dir.path().to_string_lossy().into_owned())
+    create_show_root(&app.state.db, tv_dir.path().to_string_lossy().into_owned())
         .await
         .unwrap();
     db::tags::create(&app.state.db, "seerr".to_owned())
@@ -1413,7 +1416,7 @@ async fn seerr_sonarr_request_sequence_lookup_add_sync_update_delete() {
     app.configure_tmdb_key().await;
     let tv_dir = tempfile::tempdir().unwrap();
     let root_path = tv_dir.path().to_string_lossy().into_owned();
-    db::root_folders::create(&app.state.db, root_path.clone())
+    create_show_root(&app.state.db, root_path.clone())
         .await
         .unwrap();
     let profile = db::profiles::list_for_kind(&app.state.db, "show")
@@ -1749,7 +1752,7 @@ async fn series_add_with_search_for_missing_episodes_searches_and_grabs() {
     app.configure_tmdb_key().await;
     let tv_dir = tempfile::tempdir().unwrap();
     let root_path = tv_dir.path().to_string_lossy().into_owned();
-    db::root_folders::create(&app.state.db, root_path.clone())
+    create_show_root(&app.state.db, root_path.clone())
         .await
         .unwrap();
     let profile = db::profiles::list_for_kind(&app.state.db, "show")
@@ -1809,7 +1812,7 @@ async fn missing_episode_search_command_searches_the_series() {
     app.configure_tmdb_key().await;
     let tv_dir = tempfile::tempdir().unwrap();
     let root_path = tv_dir.path().to_string_lossy().into_owned();
-    db::root_folders::create(&app.state.db, root_path.clone())
+    create_show_root(&app.state.db, root_path.clone())
         .await
         .unwrap();
     let profile = db::profiles::list_for_kind(&app.state.db, "show")
@@ -1885,7 +1888,7 @@ async fn compat_search_on_add_is_skipped_while_automation_is_paused() {
     app.configure_tmdb_key().await;
     let tv_dir = tempfile::tempdir().unwrap();
     let root_path = tv_dir.path().to_string_lossy().into_owned();
-    db::root_folders::create(&app.state.db, root_path.clone())
+    create_show_root(&app.state.db, root_path.clone())
         .await
         .unwrap();
     let profile = db::profiles::list_for_kind(&app.state.db, "show")
@@ -1954,7 +1957,7 @@ async fn compat_missing_episode_search_is_skipped_while_automation_is_paused() {
     app.configure_tmdb_key().await;
     let tv_dir = tempfile::tempdir().unwrap();
     let root_path = tv_dir.path().to_string_lossy().into_owned();
-    db::root_folders::create(&app.state.db, root_path.clone())
+    create_show_root(&app.state.db, root_path.clone())
         .await
         .unwrap();
     let profile = db::profiles::list_for_kind(&app.state.db, "show")
@@ -2030,9 +2033,7 @@ async fn missing_episode_search_without_series_id_respects_the_run_limit() {
     let app = App::new().await;
     let tv_dir = tempfile::tempdir().unwrap();
     let root_path = tv_dir.path().to_string_lossy().into_owned();
-    let folder = db::root_folders::create(&app.state.db, root_path)
-        .await
-        .unwrap();
+    let folder = create_show_root(&app.state.db, root_path).await.unwrap();
     let profile = db::profiles::list_for_kind(&app.state.db, "show")
         .await
         .unwrap()
@@ -2214,9 +2215,7 @@ async fn seed_show_download(
     client_download_id: &str,
     state: &str,
 ) -> i32 {
-    let folder = db::root_folders::create(&app.state.db, "/tv".into())
-        .await
-        .unwrap();
+    let folder = create_show_root(&app.state.db, "/tv".into()).await.unwrap();
     let show = add_show(app, folder.id, 9700, "Queue Show").await;
     add_season(app, show, 1).await;
     let episode = add_episode(app, show, 1, 1, "2025-01-01T00:00:00Z").await;
@@ -2291,6 +2290,21 @@ fn torrent_json(progress: f64, state: &str, eta: i64) -> Value {
         "dlspeed": 1_000_000,
         "eta": eta,
     }])
+}
+
+async fn create_show_root(
+    db: &db::DatabaseConnection,
+    path: String,
+) -> Result<db::entities::root_folders::Model, db::root_folders::RootFolderError> {
+    db::root_folders::create_for_kind(db, path, db::profiles::SHOW).await
+}
+
+async fn create_show_root_in_library(
+    db: &db::DatabaseConnection,
+    path: String,
+    library_id: i32,
+) -> Result<db::entities::root_folders::Model, db::root_folders::RootFolderError> {
+    db::root_folders::create_with_kind(db, path, library_id, db::profiles::SHOW).await
 }
 
 async fn add_show(app: &App, root_folder_id: i32, tvdb_id: i32, title: &str) -> i32 {
@@ -2373,10 +2387,9 @@ async fn series_list_maps_shows_with_season_statistics() {
     let key = app.create_key(&app.owner, &["library:read"]).await;
 
     let tv_dir = tempfile::tempdir().unwrap();
-    let root =
-        db::root_folders::create(&app.state.db, tv_dir.path().to_string_lossy().into_owned())
-            .await
-            .unwrap();
+    let root = create_show_root(&app.state.db, tv_dir.path().to_string_lossy().into_owned())
+        .await
+        .unwrap();
 
     let show_id = add_show(&app, root.id, 81189, "Breaking Bad").await;
     add_season(&app, show_id, 0).await;
@@ -2444,10 +2457,9 @@ async fn series_filter_by_tvdb_id_and_lookup_returns_library_series() {
     let key = app.create_key(&app.owner, &["library:read"]).await;
 
     let tv_dir = tempfile::tempdir().unwrap();
-    let root =
-        db::root_folders::create(&app.state.db, tv_dir.path().to_string_lossy().into_owned())
-            .await
-            .unwrap();
+    let root = create_show_root(&app.state.db, tv_dir.path().to_string_lossy().into_owned())
+        .await
+        .unwrap();
     let wanted = add_show(&app, root.id, 81189, "Breaking Bad").await;
     add_show(&app, root.id, 121361, "Game of Thrones").await;
 
@@ -2497,10 +2509,9 @@ async fn series_get_returns_one_show_and_404s_for_unknown_ids() {
     let key = app.create_key(&app.owner, &["library:read"]).await;
 
     let tv_dir = tempfile::tempdir().unwrap();
-    let root =
-        db::root_folders::create(&app.state.db, tv_dir.path().to_string_lossy().into_owned())
-            .await
-            .unwrap();
+    let root = create_show_root(&app.state.db, tv_dir.path().to_string_lossy().into_owned())
+        .await
+        .unwrap();
     let show_id = add_show(&app, root.id, 81189, "Breaking Bad").await;
 
     let reply = app
@@ -2560,10 +2571,9 @@ async fn episode_list_maps_episodes_with_sonarr_defaults() {
     let key = app.create_key(&app.owner, &["library:read"]).await;
 
     let tv_dir = tempfile::tempdir().unwrap();
-    let root =
-        db::root_folders::create(&app.state.db, tv_dir.path().to_string_lossy().into_owned())
-            .await
-            .unwrap();
+    let root = create_show_root(&app.state.db, tv_dir.path().to_string_lossy().into_owned())
+        .await
+        .unwrap();
     let show_id = add_show(&app, root.id, 81189, "Breaking Bad").await;
     add_season(&app, show_id, 1).await;
     let first = add_episode(&app, show_id, 1, 1, "2008-01-20T02:00:00Z").await;
@@ -2633,10 +2643,9 @@ async fn episode_list_filters_by_season_and_validates_series_id() {
     let key = app.create_key(&app.owner, &["library:read"]).await;
 
     let tv_dir = tempfile::tempdir().unwrap();
-    let root =
-        db::root_folders::create(&app.state.db, tv_dir.path().to_string_lossy().into_owned())
-            .await
-            .unwrap();
+    let root = create_show_root(&app.state.db, tv_dir.path().to_string_lossy().into_owned())
+        .await
+        .unwrap();
     let show_id = add_show(&app, root.id, 81189, "Breaking Bad").await;
     for season in 0..=2 {
         add_season(&app, show_id, season).await;
@@ -2779,10 +2788,9 @@ async fn episode_get_returns_one_episode_with_its_file() {
     let key = app.create_key(&app.owner, &["library:read"]).await;
 
     let tv_dir = tempfile::tempdir().unwrap();
-    let root =
-        db::root_folders::create(&app.state.db, tv_dir.path().to_string_lossy().into_owned())
-            .await
-            .unwrap();
+    let root = create_show_root(&app.state.db, tv_dir.path().to_string_lossy().into_owned())
+        .await
+        .unwrap();
     let show_id = add_show(&app, root.id, 81189, "Breaking Bad").await;
     add_season(&app, show_id, 1).await;
     let episode_id = add_episode(&app, show_id, 1, 1, "2008-01-20T02:00:00Z").await;
@@ -2840,10 +2848,9 @@ async fn episode_files_report_custom_formats_cutoff_and_release_type() {
     let key = app.create_key(&app.owner, &["library:read"]).await;
 
     let tv_dir = tempfile::tempdir().unwrap();
-    let root =
-        db::root_folders::create(&app.state.db, tv_dir.path().to_string_lossy().into_owned())
-            .await
-            .unwrap();
+    let root = create_show_root(&app.state.db, tv_dir.path().to_string_lossy().into_owned())
+        .await
+        .unwrap();
     let show_id = add_show(&app, root.id, 81189, "Breaking Bad").await;
     let format = db::custom_formats::create(
         &app.state.db,
@@ -3129,10 +3136,9 @@ async fn episode_monitor_updates_dedupes_and_rejects_unknown_ids() {
     let key = app.create_key(&app.owner, &["library:edit"]).await;
 
     let tv_dir = tempfile::tempdir().unwrap();
-    let root =
-        db::root_folders::create(&app.state.db, tv_dir.path().to_string_lossy().into_owned())
-            .await
-            .unwrap();
+    let root = create_show_root(&app.state.db, tv_dir.path().to_string_lossy().into_owned())
+        .await
+        .unwrap();
     let show_id = add_show(&app, root.id, 81189, "Breaking Bad").await;
     add_season(&app, show_id, 1).await;
     let first = add_episode(&app, show_id, 1, 1, "2008-01-20T02:00:00Z").await;
@@ -3216,7 +3222,7 @@ async fn episode_endpoints_honour_library_scope() {
     let app = App::new().await;
 
     let allowed_dir = tempfile::tempdir().unwrap();
-    let allowed_root = db::root_folders::create(
+    let allowed_root = create_show_root(
         &app.state.db,
         allowed_dir.path().to_string_lossy().into_owned(),
     )
@@ -3232,7 +3238,7 @@ async fn episode_endpoints_honour_library_scope() {
         .library
         .id;
     let other_dir = tempfile::tempdir().unwrap();
-    let other_root = db::root_folders::create_in_library(
+    let other_root = create_show_root_in_library(
         &app.state.db,
         other_dir.path().to_string_lossy().into_owned(),
         other_library,
@@ -3472,10 +3478,9 @@ async fn series_lookup_by_tvdb_and_title_uses_provider_and_library() {
     // Title search maps provider summaries; a library show with the same
     // TMDB id is returned as the library resource in its place.
     let tv_dir = tempfile::tempdir().unwrap();
-    let root =
-        db::root_folders::create(&app.state.db, tv_dir.path().to_string_lossy().into_owned())
-            .await
-            .unwrap();
+    let root = create_show_root(&app.state.db, tv_dir.path().to_string_lossy().into_owned())
+        .await
+        .unwrap();
     let library_id = shows::ActiveModel {
         tvdb_id: Set(Some(2001)),
         tmdb_id: Set(Some(1001)),
@@ -3557,7 +3562,7 @@ async fn post_series_adds_show_from_tvdb_and_rejects_duplicate_and_bad_input() {
     app.configure_tmdb_key().await;
     let tv_dir = tempfile::tempdir().unwrap();
     let root_path = tv_dir.path().to_string_lossy().into_owned();
-    db::root_folders::create(&app.state.db, root_path.clone())
+    create_show_root(&app.state.db, root_path.clone())
         .await
         .unwrap();
     let profile = db::profiles::list_for_kind(&app.state.db, "show")
@@ -3697,6 +3702,35 @@ async fn post_series_adds_show_from_tvdb_and_rejects_duplicate_and_bad_input() {
     assert_eq!(bad.body[0]["propertyName"], "rootFolderPath");
     assert_eq!(bad.body[0]["errorCode"], "RootFolderValidator");
 
+    // A movie root folder is refused on the Sonarr add route.
+    let movie_dir = tempfile::tempdir().unwrap();
+    let movie_path = movie_dir.path().to_string_lossy().into_owned();
+    db::root_folders::create(&app.state.db, movie_path.clone())
+        .await
+        .unwrap();
+    let mut wrong_kind = seerr_body(json!([]), false);
+    wrong_kind["rootFolderPath"] = json!(movie_path);
+    let wrong = app
+        .send(json_req(
+            Method::POST,
+            "/sonarr/api/v3/series",
+            &key,
+            wrong_kind,
+        ))
+        .await;
+    assert_eq!(wrong.status, StatusCode::BAD_REQUEST, "{}", wrong.body);
+    assert_eq!(wrong.body[0]["propertyName"], "rootFolderPath");
+    assert_eq!(wrong.body[0]["errorCode"], "RootFolderValidator");
+    assert!(
+        wrong.body[0]["errorMessage"]
+            .as_str()
+            .unwrap()
+            .contains("show root folder"),
+        "{}",
+        wrong.body
+    );
+    assert_eq!(db::shows::list(&app.state.db).await.unwrap().len(), 1);
+
     for (body, field) in [
         (json!({}), "tvdbId"),
         (json!({ "tvdbId": 2001 }), "qualityProfileId"),
@@ -3774,7 +3808,7 @@ async fn series_write_lib(permissions: &[&str]) -> (SeriesWriteLib, MockServer) 
     app.configure_tmdb_key().await;
     let tv_dir = tempfile::tempdir().unwrap();
     let root_path = tv_dir.path().to_string_lossy().into_owned();
-    db::root_folders::create(&app.state.db, root_path.clone())
+    create_show_root(&app.state.db, root_path.clone())
         .await
         .unwrap();
     let profile = db::profiles::list_for_kind(&app.state.db, "show")
@@ -4066,10 +4100,9 @@ async fn put_series_applies_monitored_seasons_series_type_and_season_folder() {
         .create_key(&app.owner, &["library:edit", "library:read"])
         .await;
     let tv_dir = tempfile::tempdir().unwrap();
-    let root =
-        db::root_folders::create(&app.state.db, tv_dir.path().to_string_lossy().into_owned())
-            .await
-            .unwrap();
+    let root = create_show_root(&app.state.db, tv_dir.path().to_string_lossy().into_owned())
+        .await
+        .unwrap();
     let show_id = add_show(&app, root.id, 81189, "Breaking Bad").await;
     add_season(&app, show_id, 1).await;
     add_season(&app, show_id, 2).await;
@@ -4198,9 +4231,7 @@ async fn delete_series_with_active_download_is_a_409_and_lists_it() {
         .await;
     let tv_dir = tempfile::tempdir().unwrap();
     let root_path = tv_dir.path().to_string_lossy().into_owned();
-    let root = db::root_folders::create(&app.state.db, root_path)
-        .await
-        .unwrap();
+    let root = create_show_root(&app.state.db, root_path).await.unwrap();
     let show_id = add_show(&app, root.id, 81189, "Breaking Bad").await;
     add_season(&app, show_id, 1).await;
     let episode_id = add_episode(&app, show_id, 1, 1, "2008-01-20T02:00:00Z").await;
@@ -4305,7 +4336,7 @@ async fn delete_series_refuses_an_empty_root_and_accepts_a_missing_title_folder_
         .await;
     let tv_dir = tempfile::tempdir().unwrap();
     let root_path = tv_dir.path().to_string_lossy().into_owned();
-    let root = db::root_folders::create(&app.state.db, root_path.clone())
+    let root = create_show_root(&app.state.db, root_path.clone())
         .await
         .unwrap();
     let show_id = add_show(&app, root.id, 81189, "Breaking Bad").await;
@@ -4397,7 +4428,7 @@ async fn delete_series_names_the_root_folder_when_it_is_unavailable() {
         .await;
     let tv_dir = tempfile::tempdir().unwrap();
     let root_path = tv_dir.path().to_string_lossy().into_owned();
-    let root = db::root_folders::create(&app.state.db, root_path.clone())
+    let root = create_show_root(&app.state.db, root_path.clone())
         .await
         .unwrap();
     let show_id = add_show(&app, root.id, 81189, "Breaking Bad").await;
@@ -4502,7 +4533,7 @@ async fn delete_series_removes_record_and_folder_only_when_asked() {
         .await;
     let tv_dir = tempfile::tempdir().unwrap();
     let root_path = tv_dir.path().to_string_lossy().into_owned();
-    let root = db::root_folders::create(&app.state.db, root_path.clone())
+    let root = create_show_root(&app.state.db, root_path.clone())
         .await
         .unwrap();
     let first = add_show(&app, root.id, 81189, "Breaking Bad").await;
@@ -4575,7 +4606,7 @@ async fn delete_with_import_exclusion_blocks_readding_until_removed() {
     app.configure_tmdb_key().await;
     let tv_dir = tempfile::tempdir().unwrap();
     let root_path = tv_dir.path().to_string_lossy().into_owned();
-    let root = db::root_folders::create(&app.state.db, root_path.clone())
+    let root = create_show_root(&app.state.db, root_path.clone())
         .await
         .unwrap();
     let profile = db::profiles::list_for_kind(&app.state.db, "show")
@@ -4711,7 +4742,7 @@ async fn delete_with_import_exclusion_blocks_readding_until_removed() {
 async fn series_writes_honour_library_scope() {
     let app = App::new().await;
     let allowed_dir = tempfile::tempdir().unwrap();
-    let allowed_root = db::root_folders::create(
+    let allowed_root = create_show_root(
         &app.state.db,
         allowed_dir.path().to_string_lossy().into_owned(),
     )
@@ -4727,7 +4758,7 @@ async fn series_writes_honour_library_scope() {
     let other_dir = tempfile::tempdir().unwrap();
     let other_root_path = other_dir.path().to_string_lossy().into_owned();
     let other_root =
-        db::root_folders::create_in_library(&app.state.db, other_root_path.clone(), other_library)
+        create_show_root_in_library(&app.state.db, other_root_path.clone(), other_library)
             .await
             .unwrap();
     let other_show = add_show(&app, other_root.id, 121361, "Game of Thrones").await;
@@ -4826,7 +4857,7 @@ async fn delete_series_with_files_succeeds_when_folder_discard_fails() {
     let key = app.create_key(&app.owner, &["library:delete"]).await;
     let tv_dir = tempfile::tempdir().unwrap();
     let root_path = tv_dir.path().to_string_lossy().into_owned();
-    let root = db::root_folders::create(&app.state.db, root_path.clone())
+    let root = create_show_root(&app.state.db, root_path.clone())
         .await
         .unwrap();
     let show_id = add_show(&app, root.id, 81189, "Breaking Bad").await;

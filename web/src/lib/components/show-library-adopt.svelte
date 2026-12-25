@@ -28,7 +28,7 @@
 	import * as Select from '#lib/components/ui/select/index.js';
 	import { Switch } from '#lib/components/ui/switch/index.js';
 	import * as Table from '#lib/components/ui/table/index.js';
-	import { formatBytes } from '#lib/root-folders.js';
+	import { formatBytes, rootFoldersForKind } from '#lib/root-folders.js';
 	import { session } from '#lib/session.svelte.js';
 
 	const canReadProfiles = $derived(session.can('profiles:read'));
@@ -67,9 +67,11 @@
 	let fixing = $state<number | null>(null);
 	let fixOpen = $state(false);
 
+	const showRootFolders = $derived(rootFoldersForKind(rootFolders.data ?? [], 'show'));
+
 	// Default to the first root folder once it loads.
 	$effect(() => {
-		if (rootFolderId === null && rootFolders.data?.length) rootFolderId = rootFolders.data[0].id;
+		if (rootFolderId === null && showRootFolders.length) rootFolderId = showRootFolders[0].id;
 	});
 
 	const showProfiles = $derived(showQualityProfiles(profiles.data ?? []));
@@ -162,7 +164,7 @@
 		return row.folder.status === 'matched' ? ('secondary' as const) : ('outline' as const);
 	}
 
-	const rootPath = $derived(rootFolders.data?.find((folder) => folder.id === rootFolderId)?.path);
+	const rootPath = $derived(showRootFolders.find((folder) => folder.id === rootFolderId)?.path);
 </script>
 
 <div class="mt-4 flex flex-wrap items-end gap-2">
@@ -177,7 +179,7 @@
 				{rootPath ?? (rootFolders.isPending ? 'Loading…' : 'Choose a root folder')}
 			</Select.Trigger>
 			<Select.Content>
-				{#each rootFolders.data ?? [] as folder (folder.id)}
+				{#each showRootFolders as folder (folder.id)}
 					<Select.Item value={String(folder.id)} label={folder.path} />
 				{/each}
 			</Select.Content>
@@ -192,8 +194,8 @@
 </div>
 {#if rootFolders.isError}
 	<p role="alert" class="mt-2 text-sm text-destructive">{rootFolders.error.message}</p>
-{:else if rootFolders.data?.length === 0}
-	<p class="mt-2 text-sm text-muted-foreground">Add a root folder in the settings first.</p>
+{:else if rootFolders.isSuccess && showRootFolders.length === 0}
+	<p class="mt-2 text-sm text-muted-foreground">Add a show root folder in the settings first.</p>
 {/if}
 
 {#if failure}

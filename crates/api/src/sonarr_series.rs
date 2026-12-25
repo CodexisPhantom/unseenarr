@@ -420,6 +420,7 @@ async fn resolve_root_folder(
     caller: &ApiKeyCaller,
     path: &str,
     permission: Permission,
+    media_kind: &str,
 ) -> Result<(db::entities::root_folders::Model, i32), CompatError> {
     let folders = db::root_folders::list(&state.db).await.map_err(db_failed)?;
     let folder = folders
@@ -433,6 +434,16 @@ async fn resolve_root_folder(
             ])
         })?;
     let library_id = library_of_folder(state, caller, permission, folder.id).await?;
+    if folder.media_kind != media_kind {
+        return Err(CompatError::validation_errors(vec![
+            ValidationFailure::new(
+                "rootFolderPath",
+                format!("Path is not a {media_kind} root folder"),
+            )
+            .attempted_value(path.to_owned())
+            .error_code("RootFolderValidator"),
+        ]));
+    }
     Ok((folder, library_id))
 }
 
@@ -689,6 +700,7 @@ pub async fn create_series(
         &caller,
         &add.root_folder_path,
         Permission::LibraryAdd,
+        db::profiles::SHOW,
     )
     .await?;
     check_profile_compat(&state, add.quality_profile_id).await?;

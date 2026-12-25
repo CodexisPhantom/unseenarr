@@ -362,7 +362,12 @@ subtitles are the same for episode files.
   the folder is added (`root_folders.media_kind`, default `movie` for the
   folders of V1) and cannot change while the folder is in use. The rules for
   a new root folder (absolute, exists, writable, no nesting) are the same, and
-  the nesting check covers folders of both kinds.
+  the nesting check covers folders of both kinds. Adding a movie or show,
+  adopting a folder and setting a collection's defaults refuse a root folder
+  of the other kind with 422. The Sonarr import creates show root folders.
+  Migration `m0052_root_folder_kind` repairs a root folder whose stored kind
+  disagrees with the only kind of item it holds; a folder holding both kinds
+  is left as stored.
 - The season folder is named by the season folder template, and season 0 by
   the specials folder template. A show can turn season folders off
   (`shows.season_folder`): its files then sit in the show folder.

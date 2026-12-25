@@ -83,7 +83,10 @@ async fn health(
     let folders = root_folders::load_all_for_caller(&state, &caller, Permission::SettingsRead)
         .await
         .map_err(failed)?;
-    for folder in folders {
+    for folder in folders
+        .into_iter()
+        .filter(|folder| folder.media_kind == db::profiles::MOVIE)
+    {
         if !folder.accessible {
             views.push(HealthView {
                 id: 0,
@@ -111,6 +114,7 @@ async fn diskspace(
         .map_err(failed)?;
     let inputs: Vec<(i32, String, Option<u64>, bool)> = folders
         .into_iter()
+        .filter(|folder| folder.media_kind == db::profiles::MOVIE)
         .map(|folder| (folder.id, folder.path, folder.free_space, folder.accessible))
         .collect();
     let described = tokio::task::spawn_blocking(move || {

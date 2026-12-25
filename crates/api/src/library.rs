@@ -258,6 +258,7 @@ async fn root_folder(
     state: &AppState,
     caller: &Caller,
     id: i32,
+    media_kind: &str,
 ) -> Result<db::entities::root_folders::Model, Problem> {
     let root = db::root_folders::find(&state.db, id)
         .await
@@ -266,11 +267,19 @@ async fn root_folder(
     if !caller.allows_in_library(Permission::ImportRun, root.library_id) {
         return Err(Problem::not_found());
     }
+    crate::root_folders::check_kind(&root, media_kind, "rootFolderId")?;
     Ok(root)
 }
 
-async fn root_path(state: &AppState, caller: &Caller, id: i32) -> Result<PathBuf, Problem> {
-    Ok(PathBuf::from(root_folder(state, caller, id).await?.path))
+async fn root_path(
+    state: &AppState,
+    caller: &Caller,
+    id: i32,
+    media_kind: &str,
+) -> Result<PathBuf, Problem> {
+    Ok(PathBuf::from(
+        root_folder(state, caller, id, media_kind).await?.path,
+    ))
 }
 
 /// Lists the folders of a root folder that no movie uses, with a proposed
@@ -295,7 +304,7 @@ pub async fn scan(
     State(state): State<AppState>,
     Json(body): Json<ScanRequest>,
 ) -> Result<Json<ScanResult>, Problem> {
-    let root = root_path(&state, &caller, body.root_folder_id).await?;
+    let root = root_path(&state, &caller, body.root_folder_id, db::profiles::MOVIE).await?;
     let known = db::root_folders::movie_folder_names(&state.db, body.root_folder_id)
         .await
         .map_err(failed)?;
@@ -498,12 +507,9 @@ pub async fn adopt(
             "must be `announced`, `inCinemas` or `released`",
         ));
     }
-    let root = root_path(&state, &caller, body.root_folder_id).await?;
-    let library_id = db::root_folders::find(&state.db, body.root_folder_id)
-        .await
-        .map_err(failed)?
-        .ok_or_else(|| Problem::validation("rootFolderId", "must be the id of a root folder"))?
-        .library_id;
+    let root_row = root_folder(&state, &caller, body.root_folder_id, db::profiles::MOVIE).await?;
+    let library_id = root_row.library_id;
+    let root = PathBuf::from(root_row.path);
     for id in &body.quality_profile_ids {
         crate::movies::check_profile(&state, *id, "qualityProfileIds").await?;
     }
@@ -903,7 +909,7 @@ pub async fn scan_shows(
     State(state): State<AppState>,
     Json(body): Json<ScanRequest>,
 ) -> Result<Json<ShowScanResult>, Problem> {
-    let root = root_path(&state, &caller, body.root_folder_id).await?;
+    let root = root_path(&state, &caller, body.root_folder_id, db::profiles::SHOW).await?;
     let known = db::root_folders::show_folder_names(&state.db, body.root_folder_id)
         .await
         .map_err(failed)?;
@@ -1158,7 +1164,7 @@ pub async fn adopt_shows(
     ip: ClientIp,
     Json(body): Json<ShowAdoptRequest>,
 ) -> Result<Json<ShowAdoptResult>, Problem> {
-    let root = root_folder(&state, &caller, body.root_folder_id).await?;
+    let root = root_folder(&state, &caller, body.root_folder_id, db::profiles::SHOW).await?;
     crate::shows::check_monitor_option(&body.monitor_option)?;
     crate::shows::check_monitor_new_items(&body.monitor_new_items)?;
     let quality_profile_ids = match &body.quality_profile_ids {
@@ -1662,7 +1668,7 @@ pub async fn rescan(
     ip: ClientIp,
     Json(body): Json<ScanRequest>,
 ) -> Result<Json<RescanSummary>, Problem> {
-    root_path(&state, &caller, body.root_folder_id).await?;
+    root_path(&state, &caller, body.root_folder_id, db::profiles::MOVIE).await?;
     let summary = run(&state, Some(body.root_folder_id))
         .await
         .map_err(failed)?;

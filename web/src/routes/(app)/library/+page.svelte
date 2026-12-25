@@ -219,19 +219,19 @@
 				{/each}
 			</Select.Content>
 		</Select.Root>
-		{#if profiles.data && profiles.data.length > 0}
+		{#if movieProfiles.length > 0}
 			<Select.Root
 				type="single"
 				value={filters.profileId === null ? '' : String(filters.profileId)}
 				onValueChange={(value) => (filters.profileId = value === '' ? null : Number(value))}
 			>
 				<Select.Trigger class="w-44" aria-label="Quality profile">
-					{profiles.data.find((profile) => profile.id === filters.profileId)?.name ??
+					{movieProfiles.find((profile) => profile.id === filters.profileId)?.name ??
 						'Any profile'}
 				</Select.Trigger>
 				<Select.Content>
 					<Select.Item value="" label="Any profile" />
-					{#each profiles.data as profile (profile.id)}
+					{#each movieProfiles as profile (profile.id)}
 						<Select.Item value={String(profile.id)} label={profile.name} />
 					{/each}
 				</Select.Content>

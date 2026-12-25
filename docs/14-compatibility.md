@@ -710,8 +710,9 @@ edits use only movie profiles. A show profile id on an add or edit returns a
 
 ### Root folder resources
 
-`GET /rootfolder` on both mounts reads the `root_folders` rows in the
-caller's `settings:read` scope:
+`GET /rootfolder` on both mounts reads the `root_folders` rows of the
+mount's kind (movie for Radarr, show for Sonarr) in the caller's
+`settings:read` scope:
 
 | Field | Source |
 |---|---|

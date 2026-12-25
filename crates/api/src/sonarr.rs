@@ -315,7 +315,9 @@ pub(crate) async fn load_show_root_folders(
         .map_err(|err| failed("root_folders", err))?;
     let mut folders = Vec::with_capacity(models.len());
     for model in models {
-        if !caller.allows_in_library(Permission::SettingsRead, model.library_id) {
+        if model.media_kind != db::profiles::SHOW
+            || !caller.allows_in_library(Permission::SettingsRead, model.library_id)
+        {
             continue;
         }
         let known = db::root_folders::show_folder_names(&state.db, model.id)

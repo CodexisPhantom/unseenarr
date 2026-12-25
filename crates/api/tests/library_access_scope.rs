@@ -825,6 +825,15 @@ async fn scoped_user_cannot_see_or_mutate_items_of_another_library() {
     assert_eq!(radarr_rfs.as_array().unwrap().len(), 1);
     assert_eq!(radarr_rfs[0]["id"], kids_rf_id);
 
+    let kids_show_rf = db::root_folders::create_with_kind(
+        &app.state.db,
+        "/kids-tv".into(),
+        kids_lib_id,
+        db::profiles::SHOW,
+    )
+    .await
+    .unwrap()
+    .id;
     let (status, _, sonarr_rfs) = app
         .send(
             Method::GET,
@@ -836,7 +845,7 @@ async fn scoped_user_cannot_see_or_mutate_items_of_another_library() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(sonarr_rfs.as_array().unwrap().len(), 1);
-    assert_eq!(sonarr_rfs[0]["id"], kids_rf_id);
+    assert_eq!(sonarr_rfs[0]["id"], kids_show_rf);
 }
 
 #[tokio::test]

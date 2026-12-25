@@ -465,6 +465,7 @@ pub async fn create_movie(
     if !caller.allows_in_library(Permission::LibraryAdd, root.library_id) {
         return Err(Problem::not_found());
     }
+    crate::root_folders::check_kind(&root, db::profiles::MOVIE, "rootFolderId")?;
     for id in &body.quality_profile_ids {
         check_profile(&state, *id, "qualityProfileIds").await?;
     }
