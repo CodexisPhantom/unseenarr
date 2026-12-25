@@ -115,6 +115,9 @@ fn root_folder_error(error: RootFolderError) -> Problem {
             "root_folder_in_use",
             "A movie or show lives in this root folder; remove them first",
         ),
+        RootFolderError::InvalidKind => {
+            Problem::validation("mediaKind", "must be `movie` or `show`")
+        }
         RootFolderError::Db(error) => failed(error),
     }
 }

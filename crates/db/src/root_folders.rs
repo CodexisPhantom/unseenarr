@@ -1,8 +1,8 @@
 //! Root folders (docs/04-database.md, "Library tables").
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, SqlErr,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, SqlErr,
 };
 
 use crate::entities::{movies, root_folders, shows};
@@ -13,6 +13,8 @@ pub enum RootFolderError {
     PathTaken,
     /// A movie or show lives in the root folder.
     InUse,
+    /// A media kind other than `movie` or `show`.
+    InvalidKind,
     Db(DbErr),
 }
 
@@ -107,18 +109,56 @@ pub async fn list_for_kind(
         .await
 }
 
+fn validate_kind(media_kind: &str) -> Result<(), RootFolderError> {
+    if matches!(media_kind, "movie" | "show") {
+        Ok(())
+    } else {
+        Err(RootFolderError::InvalidKind)
+    }
+}
+
+async fn holds_only_kind(
+    db: &impl ConnectionTrait,
+    id: i32,
+    media_kind: &str,
+) -> Result<bool, DbErr> {
+    let movies = movies::Entity::find()
+        .filter(movies::Column::RootFolderId.eq(id))
+        .count(db)
+        .await?;
+    let shows = shows::Entity::find()
+        .filter(shows::Column::RootFolderId.eq(id))
+        .count(db)
+        .await?;
+    Ok(match media_kind {
+        "movie" => movies > 0 && shows == 0,
+        "show" => shows > 0 && movies == 0,
+        _ => false,
+    })
+}
+
 /// Changes the media kind of a root folder. Used to repair folders imported
-/// before the kind was enforced.
+/// before the kind was enforced. The folder must hold at least one item of
+/// the target kind and none of the other, so an empty or mixed folder is
+/// refused as `InUse`. The check and the update run in one write transaction.
 pub async fn set_kind(
     db: &DatabaseConnection,
     id: i32,
     media_kind: &str,
 ) -> Result<root_folders::Model, RootFolderError> {
+    validate_kind(media_kind)?;
     let txn = crate::begin_immediate(db).await?;
     let current = root_folders::Entity::find_by_id(id)
         .one(&txn)
         .await?
         .ok_or(RootFolderError::NotFound)?;
+    if current.media_kind == media_kind {
+        txn.commit().await?;
+        return Ok(current);
+    }
+    if !holds_only_kind(&txn, id, media_kind).await? {
+        return Err(RootFolderError::InUse);
+    }
     let mut active: root_folders::ActiveModel = current.into();
     active.media_kind = Set(media_kind.to_owned());
     let folder = active.update(&txn).await?;
@@ -126,22 +166,21 @@ pub async fn set_kind(
     Ok(folder)
 }
 
-/// Whether a movie uses the root folder.
-pub async fn has_movies(db: &DatabaseConnection, id: i32) -> Result<bool, DbErr> {
-    Ok(movies::Entity::find()
-        .filter(movies::Column::RootFolderId.eq(id))
-        .count(db)
+/// Whether [`set_kind`] would change the root folder to `media_kind`.
+pub async fn can_set_kind(
+    db: &DatabaseConnection,
+    id: i32,
+    media_kind: &str,
+) -> Result<bool, RootFolderError> {
+    validate_kind(media_kind)?;
+    let current = root_folders::Entity::find_by_id(id)
+        .one(db)
         .await?
-        > 0)
-}
-
-/// Whether a show uses the root folder.
-pub async fn has_shows(db: &DatabaseConnection, id: i32) -> Result<bool, DbErr> {
-    Ok(shows::Entity::find()
-        .filter(shows::Column::RootFolderId.eq(id))
-        .count(db)
-        .await?
-        > 0)
+        .ok_or(RootFolderError::NotFound)?;
+    if current.media_kind == media_kind {
+        return Ok(true);
+    }
+    Ok(holds_only_kind(db, id, media_kind).await?)
 }
 
 /// Moves a root folder to another library.
@@ -270,5 +309,50 @@ mod tests {
             Err(RootFolderError::NotFound)
         ));
         assert!(find(&db, b.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn set_kind_requires_the_only_media_kind_in_the_folder() {
+        let (db, _dir) = temp_db().await;
+        let folder = create(&db, "/tv".into()).await.unwrap();
+        assert!(matches!(
+            set_kind(&db, folder.id, "show").await,
+            Err(RootFolderError::InUse)
+        ));
+        assert!(matches!(
+            set_kind(&db, folder.id, "other").await,
+            Err(RootFolderError::InvalidKind)
+        ));
+
+        shows::ActiveModel {
+            tvdb_id: Set(Some(1)),
+            metadata_provider: Set("tvdb".into()),
+            title: Set("Show".into()),
+            sort_title: Set("show".into()),
+            year: Set(2020),
+            status: Set("continuing".into()),
+            series_type: Set("standard".into()),
+            root_folder_id: Set(folder.id),
+            folder_name: Set("Show".into()),
+            monitored: Set(true),
+            monitor_new_items: Set("all".into()),
+            added_at: Set(crate::now()),
+            updated_at: Set(crate::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        assert!(can_set_kind(&db, folder.id, "show").await.unwrap());
+        let changed = set_kind(&db, folder.id, "show").await.unwrap();
+        assert_eq!(changed.media_kind, "show");
+        assert_eq!(
+            find(&db, folder.id).await.unwrap().unwrap().media_kind,
+            "show"
+        );
+        assert!(matches!(
+            set_kind(&db, folder.id, "movie").await,
+            Err(RootFolderError::InUse)
+        ));
     }
 }

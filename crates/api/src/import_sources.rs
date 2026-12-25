@@ -1758,36 +1758,47 @@ impl SonarrRun<'_> {
     }
 
     /// Whether the root folder at `index` can hold imported shows. A folder
-    /// stored as a movie root folder is repaired to `show` when no movie uses
-    /// it, so a library imported before the kind was enforced recovers on a
-    /// run; a folder holding movies is refused and reported.
+    /// stored as a movie root folder is repaired to `show` only when it holds
+    /// shows and no movies, matching the repair migration; a folder holding
+    /// movies or no shows is refused and reported.
     async fn root_usable(&mut self, index: usize, path: &str) -> Result<bool, Problem> {
         let kind = self.roots[index].media_kind.clone();
         if kind == profiles::SHOW {
             return Ok(true);
         }
-        let id = self.roots[index].id;
-        if kind != profiles::MOVIE
-            || root_folders::has_movies(&self.state.db, id)
-                .await
-                .map_err(failed)?
-        {
+        if kind != profiles::MOVIE {
             self.report.notes.push(format!(
                 "Root folder {path} skipped: it is a {kind} root folder."
             ));
             return Ok(false);
         }
-        if self.apply {
-            root_folders::set_kind(&self.state.db, id, profiles::SHOW)
+        let id = self.roots[index].id;
+        let repairable = if self.apply {
+            match root_folders::set_kind(&self.state.db, id, profiles::SHOW).await {
+                Ok(_) => true,
+                Err(root_folders::RootFolderError::InUse) => false,
+                Err(error) => return Err(failed(error)),
+            }
+        } else {
+            root_folders::can_set_kind(&self.state.db, id, profiles::SHOW)
                 .await
-                .map_err(failed)?;
+                .map_err(failed)?
+        };
+        if !repairable {
+            self.report.notes.push(format!(
+                "Root folder {path} skipped: it is a {kind} root folder."
+            ));
+            return Ok(false);
         }
         // A preview records the repair in memory too, so its series resolve
         // to this folder as they will in the run.
         self.roots[index].media_kind = profiles::SHOW.to_owned();
-        self.report.notes.push(format!(
-            "Root folder {path} was a movie root folder and now holds shows."
-        ));
+        let note = if self.apply {
+            format!("Root folder {path} was a movie root folder and now holds shows.")
+        } else {
+            format!("Root folder {path} is a movie root folder and would be changed to show.")
+        };
+        self.report.notes.push(note);
         Ok(true)
     }
 

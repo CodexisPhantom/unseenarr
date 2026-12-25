@@ -457,6 +457,88 @@ async fn a_preview_writes_nothing() {
 }
 
 #[tokio::test]
+async fn a_radarr_run_and_preview_skip_a_show_root_folder_by_path_and_its_movies() {
+    let (app, _tmdb) = app().await;
+    let show_root =
+        db::root_folders::create_for_kind(&app.state.db, "/movies".into(), db::profiles::SHOW)
+            .await
+            .unwrap();
+    let radarr = MockServer::start().await;
+    let profile = fixture_profile(0);
+    single(&profile, "/movies", "hd.mkv", 1_000)
+        .mount(&radarr, 2)
+        .await;
+    let id = add_source(&app, "Main", &radarr, None).await;
+
+    let preview = import(&app, id, "preview").await;
+    assert_eq!(created(&preview, "rootFolders"), 0, "{preview}");
+    assert_eq!(preview["rootFolders"]["skipped"], 1, "{preview}");
+    assert_eq!(created(&preview, "movies"), 0, "{preview}");
+    assert_eq!(preview["movies"]["skipped"], 1, "{preview}");
+    assert!(
+        preview["notes"]
+            .to_string()
+            .contains("Root folder /movies skipped: it is a show root folder."),
+        "{preview}"
+    );
+
+    let run = import(&app, id, "run").await;
+    assert_eq!(created(&run, "rootFolders"), 0, "{run}");
+    assert_eq!(run["rootFolders"]["skipped"], 1, "{run}");
+    assert_eq!(created(&run, "movies"), 0, "{run}");
+    assert_eq!(run["movies"]["skipped"], 1, "{run}");
+    let roots = db::root_folders::list(&app.state.db).await.unwrap();
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0].id, show_root.id);
+    assert_eq!(roots[0].media_kind, "show");
+    assert!(db::movies::list(&app.state.db).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_radarr_run_and_preview_skip_a_mapped_show_root_folder_and_its_movies() {
+    let (app, _tmdb) = app().await;
+    let show_root =
+        db::root_folders::create_for_kind(&app.state.db, "/shows".into(), db::profiles::SHOW)
+            .await
+            .unwrap();
+    let radarr = MockServer::start().await;
+    let profile = fixture_profile(0);
+    let fake = single(&profile, "/shows", "hd.mkv", 1_000).with(
+        "rootfolder",
+        json!([{ "path": "/remote-tv", "accessible": true, "freeSpace": 1,
+                 "unmappedFolders": [], "id": 1 }]),
+    );
+    let id = add_source(&app, "Main", &radarr, None).await;
+    store::map_put(&app.state.db, id, store::ROOT_FOLDER, 1, show_root.id)
+        .await
+        .unwrap();
+    fake.mount(&radarr, 2).await;
+
+    let preview = import(&app, id, "preview").await;
+    assert_eq!(created(&preview, "rootFolders"), 0, "{preview}");
+    assert_eq!(preview["rootFolders"]["skipped"], 1, "{preview}");
+    assert_eq!(created(&preview, "movies"), 0, "{preview}");
+    assert_eq!(preview["movies"]["skipped"], 1, "{preview}");
+    assert!(
+        preview["notes"]
+            .to_string()
+            .contains("Root folder /remote-tv skipped: it is a show root folder."),
+        "{preview}"
+    );
+
+    let run = import(&app, id, "run").await;
+    assert_eq!(created(&run, "rootFolders"), 0, "{run}");
+    assert_eq!(run["rootFolders"]["skipped"], 1, "{run}");
+    assert_eq!(created(&run, "movies"), 0, "{run}");
+    assert_eq!(run["movies"]["skipped"], 1, "{run}");
+    let roots = db::root_folders::list(&app.state.db).await.unwrap();
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0].id, show_root.id);
+    assert_eq!(roots[0].media_kind, "show");
+    assert!(db::movies::list(&app.state.db).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_run_skips_a_custom_format_with_an_unknown_specification() {
     let (app, _tmdb) = app().await;
     let radarr = MockServer::start().await;
@@ -1534,6 +1616,48 @@ async fn add_sonarr_source(app: &App, name: &str, sonarr: &MockServer, target: O
     i32::try_from(source["id"].as_i64().unwrap()).unwrap()
 }
 
+async fn add_prior_show(app: &App, root_folder_id: i32) {
+    db::entities::shows::ActiveModel {
+        tvdb_id: Set(Some(1)),
+        metadata_provider: Set("tvdb".into()),
+        title: Set("Prior Show".into()),
+        sort_title: Set("prior show".into()),
+        year: Set(2020),
+        status: Set("continuing".into()),
+        series_type: Set("standard".into()),
+        root_folder_id: Set(root_folder_id),
+        folder_name: Set("Prior Show".into()),
+        monitored: Set(true),
+        monitor_new_items: Set("all".into()),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+}
+
+async fn add_prior_movie(app: &App, root_folder_id: i32) {
+    db::entities::movies::ActiveModel {
+        tmdb_id: Set(1),
+        title: Set("Prior Movie".into()),
+        sort_title: Set("prior movie".into()),
+        year: Set(2020),
+        status: Set("released".into()),
+        root_folder_id: Set(root_folder_id),
+        folder_name: Set("Prior Movie (2020)".into()),
+        monitored: Set(true),
+        minimum_availability: Set("released".into()),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn a_sonarr_run_imports_an_instance_and_a_second_run_creates_nothing() {
     let (app, _tmdb) = app().await;
@@ -1618,12 +1742,13 @@ async fn a_sonarr_run_imports_an_instance_and_a_second_run_creates_nothing() {
 }
 
 #[tokio::test]
-async fn a_sonarr_run_repairs_a_movie_kind_root_folder_with_no_movies() {
+async fn a_sonarr_run_repairs_a_movie_kind_root_folder_holding_shows() {
     let (app, _tmdb) = app().await;
     let existing = db::root_folders::create(&app.state.db, "/tv".into())
         .await
         .unwrap();
     assert_eq!(existing.media_kind, "movie");
+    add_prior_show(&app, existing.id).await;
     let sonarr = MockServer::start().await;
     FakeSonarr::new().mount(&sonarr, 1).await;
     let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
@@ -1646,7 +1771,37 @@ async fn a_sonarr_run_repairs_a_movie_kind_root_folder_with_no_movies() {
 }
 
 #[tokio::test]
-async fn a_sonarr_preview_counts_the_series_of_a_repairable_root_folder() {
+async fn a_sonarr_run_skips_a_movie_kind_root_folder_holding_a_movie() {
+    let (app, _tmdb) = app().await;
+    let existing = db::root_folders::create(&app.state.db, "/tv".into())
+        .await
+        .unwrap();
+    add_prior_movie(&app, existing.id).await;
+    let sonarr = MockServer::start().await;
+    FakeSonarr::new().mount(&sonarr, 1).await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+
+    let report = import(&app, id, "run").await;
+    assert_eq!(created(&report, "series"), 0, "{report}");
+    assert_eq!(report["series"]["skipped"], 1, "{report}");
+    assert_eq!(created(&report, "rootFolders"), 0, "{report}");
+    assert_eq!(report["rootFolders"]["matched"], 0, "{report}");
+    assert_eq!(report["rootFolders"]["skipped"], 1, "{report}");
+    let stored = db::root_folders::find(&app.state.db, existing.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.media_kind, "movie");
+    assert!(
+        report["notes"]
+            .to_string()
+            .contains("Root folder /tv skipped: it is a movie root folder."),
+        "{report}"
+    );
+}
+
+#[tokio::test]
+async fn a_sonarr_run_skips_an_empty_movie_kind_root_folder() {
     let (app, _tmdb) = app().await;
     let existing = db::root_folders::create(&app.state.db, "/tv".into())
         .await
@@ -1655,8 +1810,40 @@ async fn a_sonarr_preview_counts_the_series_of_a_repairable_root_folder() {
     FakeSonarr::new().mount(&sonarr, 1).await;
     let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
 
+    let report = import(&app, id, "run").await;
+    assert_eq!(created(&report, "series"), 0, "{report}");
+    assert_eq!(report["rootFolders"]["skipped"], 1, "{report}");
+    let stored = db::root_folders::find(&app.state.db, existing.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.media_kind, "movie");
+}
+
+#[tokio::test]
+async fn a_sonarr_preview_counts_the_series_of_a_repairable_root_folder() {
+    let (app, _tmdb) = app().await;
+    let existing = db::root_folders::create(&app.state.db, "/tv".into())
+        .await
+        .unwrap();
+    add_prior_show(&app, existing.id).await;
+    let sonarr = MockServer::start().await;
+    FakeSonarr::new().mount(&sonarr, 1).await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+
     let report = import(&app, id, "preview").await;
     assert_eq!(created(&report, "series"), 1, "{report}");
+    assert_eq!(report["rootFolders"]["matched"], 1, "{report}");
+    assert!(
+        report["notes"]
+            .to_string()
+            .contains("is a movie root folder and would be changed to show"),
+        "{report}"
+    );
+    assert!(
+        !report["notes"].to_string().contains("now holds shows"),
+        "{report}"
+    );
     let stored = db::root_folders::find(&app.state.db, existing.id)
         .await
         .unwrap()
