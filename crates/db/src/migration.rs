@@ -58,6 +58,8 @@ impl MigratorTrait for Migrator {
             Box::new(M0046DownloadActiveHashUnique),
             Box::new(M0047DownloadClientItemAdded),
             Box::new(M0048MissingSearchOrder),
+            // 0049 through 0052 are reserved for parallel branches.
+            Box::new(M0050ShowProfileSearchOrder),
         ]
     }
 }
@@ -3399,5 +3401,57 @@ impl MigrationTrait for M0048MissingSearchOrder {
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         drop_column_if_exists(manager, "episodes", "last_search_at").await?;
         drop_column_if_exists(manager, "movie_profiles", "last_search_at").await
+    }
+}
+
+struct M0050ShowProfileSearchOrder;
+
+impl MigrationName for M0050ShowProfileSearchOrder {
+    fn name(&self) -> &str {
+        "m0050_show_profile_search_order"
+    }
+}
+
+/// Records when the missing search last tried one episode for one show
+/// profile (issue #545, docs/07-release-scoring.md, "Missing search order").
+/// A null timestamp is an episode and profile pair that has never been
+/// searched, so it comes first.
+#[async_trait::async_trait]
+impl MigrationTrait for M0050ShowProfileSearchOrder {
+    fn use_transaction(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(
+            manager,
+            "CREATE TABLE IF NOT EXISTS episode_profile_searches (\n\
+             show_profile_id integer NOT NULL REFERENCES show_profiles (id) ON DELETE CASCADE,\n\
+             episode_id integer NOT NULL REFERENCES episodes (id) ON DELETE CASCADE,\n\
+             last_search_at text,\n\
+             PRIMARY KEY (show_profile_id, episode_id)\n\
+             )",
+        )
+        .await?;
+        execute_sql(
+            manager,
+            "CREATE INDEX IF NOT EXISTS episode_profile_searches_episode_id_idx \
+             ON episode_profile_searches (episode_id)",
+        )
+        .await?;
+        execute_sql(
+            manager,
+            "INSERT OR IGNORE INTO episode_profile_searches \
+             (show_profile_id, episode_id, last_search_at) \
+             SELECT show_profiles.id, episodes.id, episodes.last_search_at \
+             FROM show_profiles \
+             JOIN episodes ON episodes.show_id = show_profiles.show_id \
+             WHERE show_profiles.is_primary = 1 AND episodes.last_search_at IS NOT NULL",
+        )
+        .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        execute_sql(manager, "DROP TABLE IF EXISTS episode_profile_searches").await
     }
 }

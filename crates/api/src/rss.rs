@@ -2,8 +2,8 @@
 //!
 //! Fetches the latest items of every enabled indexer, keeps only the items
 //! newer than the last one seen for that indexer, matches them to monitored
-//! movies by title and year, scores them against each wanted movie profile
-//! of the movie, and grabs the best accepted release per wanted profile.
+//! movies by title and year, scores them against each wanted profile of the
+//! movie or show, and grabs the best accepted release per wanted profile.
 
 use std::collections::{HashMap, HashSet};
 
@@ -571,9 +571,11 @@ fn matches_show(
         && parsed.year.is_none_or(|year| i32::from(year) == show.year)
 }
 
-/// Scores the candidates of one show season and grabs the best accepted
-/// release. Automatic rules apply, so a pack only wins when every episode
-/// it covers is wanted or upgradeable.
+/// Scores the candidates of one show season against each show profile and
+/// grabs the best accepted release per profile. Automatic rules apply, so a
+/// pack only wins when every episode it covers is wanted or upgradeable.
+/// Returns how many profiles grabbed and the indexers whose grab failed for a
+/// client reason, so the caller keeps those feeds' markers for the next run.
 async fn grab_show_season(
     state: &AppState,
     show: &db::entities::shows::Model,
@@ -582,26 +584,18 @@ async fn grab_show_season(
     candidates: &[Candidate],
     now: DateTime<Utc>,
     clients: &mut RunClients,
-) -> Result<(bool, Option<i32>), String> {
-    let input = tv_scoring_input(state, show.id, None)
+) -> Result<(usize, Vec<i32>), String> {
+    let links = db::shows::profiles_of(&state.db, show.id)
         .await
-        .map_err(|problem| problem.detail.unwrap_or(problem.title))?;
-    let existing =
-        existing_episode_files(state, show.id, input.show_profile_id, &input.scored_formats)
-            .await
-            .map_err(|problem| problem.detail.unwrap_or(problem.title))?;
-    let active: Vec<i32> = db::downloads::list_active(&state.db)
-        .await
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .filter(|row| {
-            row.show_id == Some(show.id)
-                && input
-                    .show_profile_id
-                    .is_none_or(|link| row.download.show_profile_id == Some(link))
-        })
-        .flat_map(|row| row.episode_ids)
-        .collect();
+        .map_err(|error| error.to_string())?;
+    let profile_choices: Vec<Option<i32>> = if links.is_empty() {
+        vec![None]
+    } else {
+        links
+            .iter()
+            .map(|profile| Some(profile.quality_profile_id))
+            .collect()
+    };
     let aliases = db::shows::aliases_of(&state.db, show.id)
         .await
         .map_err(|error| error.to_string())?;
@@ -614,111 +608,184 @@ async fn grab_show_season(
     let blocklisted = db::downloads::blocklisted_titles_for_show(&state.db, show.id)
         .await
         .map_err(|error| error.to_string())?;
-    let context = TvContext {
-        show: TvShow {
-            title: &show.title,
-            original_title: show.original_title.as_deref(),
-            aliases: &alias_refs,
-            year: u16::try_from(show.year).ok(),
-            runtime_minutes: show.runtime.and_then(|minutes| u32::try_from(minutes).ok()),
-            tags: &show_tags,
-        },
-        episodes: &refs,
-        target: TvTarget::Season(season),
-        profile: &input.profile,
-        custom_formats: &input.scored_formats,
-        upgrade_allowed: input.upgrade_allowed,
-        size_limits: &input.size_limits,
-        existing: &existing,
-        active_episode_ids: &active,
-        blocklisted: &blocklisted,
-        manual_override: false,
-        minimum_seeders: input.minimum_seeders,
-        today: &today,
-        protocol_preference: input.protocol_preference,
-        retention_days: input.retention_days,
-        now: Some(now),
-    };
-    let ranked = scoring::rank_tv_entries(
-        &context,
-        candidates.iter().map(|candidate| {
-            let entry = ScoringCandidate {
-                release: candidate.payload.release_ref(),
-                indexer_priority: candidate.indexer_priority,
-                indexer_tags: &candidate.indexer_tags,
-                indexer_retention_days: candidate.indexer_retention_days,
-            };
-            (candidate, entry)
-        }),
-    );
-    let Some((best, decision)) = ranked.into_iter().find(|(_, decision)| decision.accepted())
-    else {
-        return Ok((false, None));
-    };
-    let cached = best.payload.cached_tv(
-        CachedTarget::Tv {
-            show_id: show.id,
-            episode_ids: decision.covered_episode_ids.clone(),
-            quality_profile_id: input.quality_profile_id,
-            show_profile_id: input.show_profile_id,
-        },
-        best.indexer_id,
-        &best.indexer_name,
-        decision.quality.id(),
-        decision.custom_format_score(),
-    );
-    if let Some(message) = active_download(state, &cached)
+    let mut grabbed = 0usize;
+    let mut retry_indexers = Vec::new();
+    for profile_choice in profile_choices {
+        let input = match tv_scoring_input(state, show.id, profile_choice).await {
+            Ok(input) => input,
+            Err(problem) => {
+                tracing::warn!(
+                    show_id = show.id,
+                    season,
+                    profile_id = ?profile_choice,
+                    detail = %problem.title,
+                    "RSS sync cannot score the show profile"
+                );
+                continue;
+            }
+        };
+        let existing = match existing_episode_files(
+            state,
+            show.id,
+            input.show_profile_id,
+            &input.scored_formats,
+        )
         .await
-        .map_err(|problem| problem.detail.unwrap_or(problem.title))?
-    {
-        tracing::warn!(
-            show_id = show.id,
-            season,
-            message,
-            "RSS sync skipped the grab because the show already has an active download"
+        {
+            Ok(existing) => existing,
+            Err(problem) => {
+                tracing::warn!(
+                    show_id = show.id,
+                    season,
+                    profile_id = ?profile_choice,
+                    detail = %problem.title,
+                    "RSS sync cannot read the show profile's episode files"
+                );
+                continue;
+            }
+        };
+        let active: Vec<i32> = match db::downloads::list_active(&state.db).await {
+            Ok(rows) => rows
+                .into_iter()
+                .filter(|row| {
+                    row.show_id == Some(show.id)
+                        && input
+                            .show_profile_id
+                            .is_none_or(|link| row.download.show_profile_id == Some(link))
+                })
+                .flat_map(|row| row.episode_ids)
+                .collect(),
+            Err(error) => {
+                tracing::warn!(
+                    show_id = show.id,
+                    season,
+                    profile_id = ?profile_choice,
+                    %error,
+                    "RSS sync cannot check active show downloads"
+                );
+                continue;
+            }
+        };
+        let context = TvContext {
+            show: TvShow {
+                title: &show.title,
+                original_title: show.original_title.as_deref(),
+                aliases: &alias_refs,
+                year: u16::try_from(show.year).ok(),
+                runtime_minutes: show.runtime.and_then(|minutes| u32::try_from(minutes).ok()),
+                tags: &show_tags,
+            },
+            episodes: &refs,
+            target: TvTarget::Season(season),
+            profile: &input.profile,
+            custom_formats: &input.scored_formats,
+            upgrade_allowed: input.upgrade_allowed,
+            size_limits: &input.size_limits,
+            existing: &existing,
+            active_episode_ids: &active,
+            blocklisted: &blocklisted,
+            manual_override: false,
+            minimum_seeders: input.minimum_seeders,
+            today: &today,
+            protocol_preference: input.protocol_preference,
+            retention_days: input.retention_days,
+            now: Some(now),
+        };
+        let ranked = scoring::rank_tv_entries(
+            &context,
+            candidates.iter().map(|candidate| {
+                let entry = ScoringCandidate {
+                    release: candidate.payload.release_ref(),
+                    indexer_priority: candidate.indexer_priority,
+                    indexer_tags: &candidate.indexer_tags,
+                    indexer_retention_days: candidate.indexer_retention_days,
+                };
+                (candidate, entry)
+            }),
         );
-        return Ok((false, None));
-    }
-    if download_link(&cached).is_none() {
-        tracing::warn!(
-            show_id = show.id,
-            season,
-            "RSS sync skipped the grab because the release has no download link"
+        let Some((best, decision)) = ranked.into_iter().find(|(_, decision)| decision.accepted())
+        else {
+            continue;
+        };
+        let cached = best.payload.cached_tv(
+            CachedTarget::Tv {
+                show_id: show.id,
+                episode_ids: decision.covered_episode_ids.clone(),
+                quality_profile_id: input.quality_profile_id,
+                show_profile_id: input.show_profile_id,
+            },
+            best.indexer_id,
+            &best.indexer_name,
+            decision.quality.id(),
+            decision.custom_format_score(),
         );
-        return Ok((false, None));
-    }
-    let Some(client_id) = clients.chosen(cached.protocol == "usenet", &show_tags) else {
-        tracing::warn!(
-            show_id = show.id,
-            season,
-            "RSS sync skipped the grab because no usable download client serves the release"
-        );
-        return Ok((false, Some(best.indexer_id)));
-    };
-    match send_to_client(state, &cached, crate::events::SYSTEM_ACTOR).await {
-        Ok(download) => {
-            tracing::info!(
-                show_id = show.id,
-                season,
-                download_id = download.download_id,
-                "RSS sync grabbed a TV release"
-            );
-            Ok((true, None))
-        }
-        Err(problem) => {
+        let active_message = match active_download(state, &cached).await {
+            Ok(message) => message,
+            Err(problem) => {
+                tracing::warn!(
+                    show_id = show.id,
+                    season,
+                    profile_id = ?profile_choice,
+                    detail = %problem.title,
+                    "RSS sync cannot check whether the show already has an active download"
+                );
+                continue;
+            }
+        };
+        if let Some(message) = active_message {
             tracing::warn!(
                 show_id = show.id,
                 season,
-                error = %problem.title,
-                "RSS sync could not grab the TV release"
+                profile_id = ?profile_choice,
+                message,
+                "RSS sync skipped the grab because the show already has an active download"
             );
-            let retry = client_failure(&problem);
-            if retry && disables_client(&problem) {
-                clients.mark_unusable(client_id);
+            continue;
+        }
+        if download_link(&cached).is_none() {
+            tracing::warn!(
+                show_id = show.id,
+                season,
+                "RSS sync skipped the grab because the release has no download link"
+            );
+            continue;
+        }
+        let Some(client_id) = clients.chosen(cached.protocol == "usenet", &show_tags) else {
+            tracing::warn!(
+                show_id = show.id,
+                season,
+                "RSS sync skipped the grab because no usable download client serves the release"
+            );
+            retry_indexers.push(best.indexer_id);
+            continue;
+        };
+        match send_to_client(state, &cached, crate::events::SYSTEM_ACTOR).await {
+            Ok(download) => {
+                tracing::info!(
+                    show_id = show.id,
+                    season,
+                    download_id = download.download_id,
+                    "RSS sync grabbed a TV release"
+                );
+                grabbed += 1;
             }
-            Ok((false, retry.then_some(best.indexer_id)))
+            Err(problem) => {
+                tracing::warn!(
+                    show_id = show.id,
+                    season,
+                    error = %problem.title,
+                    "RSS sync could not grab the TV release"
+                );
+                if client_failure(&problem) {
+                    retry_indexers.push(best.indexer_id);
+                    if disables_client(&problem) {
+                        clients.mark_unusable(client_id);
+                    }
+                }
+            }
         }
     }
+    Ok((grabbed, retry_indexers))
 }
 
 /// One RSS sync run: every enabled indexer against every wanted movie and
@@ -927,11 +994,10 @@ pub async fn run(state: &AppState) -> Result<(), String> {
             )
             .await
             {
-                Ok((true, _)) => grabbed += 1,
-                Ok((false, Some(indexer_id))) => {
-                    retry_indexers.insert(indexer_id);
+                Ok((count, retry)) => {
+                    grabbed += count;
+                    retry_indexers.extend(retry);
                 }
-                Ok((false, None)) => {}
                 Err(message) => {
                     tracing::warn!(show_id, season, %message, "RSS sync cannot score the show");
                 }
