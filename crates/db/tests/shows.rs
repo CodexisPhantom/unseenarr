@@ -848,17 +848,114 @@ async fn create_stores_the_series_type_and_season_folder_it_is_given() {
     let mut daily = new_show(metadata(2001, "Daily Show"), root);
     daily.series_type = "daily".into();
     daily.season_folder = false;
+    daily.folder_name = "Daily Show".into();
     let daily = db::shows::create(&db, daily).await.unwrap();
     assert_eq!(daily.series_type, "daily");
     assert!(!daily.season_folder);
 
     let mut anime = new_show(metadata(2002, "Anime Show"), root);
     anime.series_type = "anime".into();
+    anime.folder_name = "Anime Show".into();
     let anime = db::shows::create(&db, anime).await.unwrap();
     assert_eq!(anime.series_type, "anime");
     assert!(anime.season_folder);
     let stored = db::shows::find(&db, anime.id).await.unwrap().unwrap();
     assert_eq!(stored.series_type, "anime");
+}
+
+#[tokio::test]
+async fn create_refuses_a_folder_name_taken_in_the_same_root_ignoring_case() {
+    let (db, _dir) = temp_db().await;
+    let root = root_folder(&db).await;
+    let other_root = root_folders::ActiveModel {
+        path: Set("/other".into()),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap()
+    .id;
+
+    let mut first = new_show(metadata(2101, "First Show"), root);
+    first.folder_name = "Shared Show".into();
+    let first = db::shows::create(&db, first).await.unwrap();
+
+    let mut clash = new_show(metadata(2102, "Second Show"), root);
+    clash.folder_name = "SHARED SHOW".into();
+    assert!(matches!(
+        db::shows::create(&db, clash).await,
+        Err(db::shows::ShowError::FolderTaken)
+    ));
+    assert_eq!(db::shows::list(&db).await.unwrap().len(), 1);
+
+    // Another root folder may use the name, and the helper ignores the show
+    // itself when asked to.
+    let mut other = new_show(metadata(2103, "Other Show"), other_root);
+    other.folder_name = "Shared Show".into();
+    db::shows::create(&db, other).await.unwrap();
+    assert!(
+        db::shows::folder_taken(&db, root, "shared show", None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db::shows::folder_taken(&db, root, "shared show", Some(first.id))
+            .await
+            .unwrap()
+    );
+    assert!(
+        db::shows::folder_taken(&db, other_root, "shared show", None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db::shows::folder_taken(&db, root, "another show", None)
+            .await
+            .unwrap()
+    );
+
+    // A changed folder name frees the old name and takes the new one,
+    // ignoring case.
+    let mut row: shows::ActiveModel = first.into();
+    row.folder_name = Set("Renamed Show".into());
+    row.update(&db).await.unwrap();
+    let mut old_name = new_show(metadata(2104, "Old Name Show"), root);
+    old_name.folder_name = "Shared Show".into();
+    db::shows::create(&db, old_name).await.unwrap();
+    let mut renamed_clash = new_show(metadata(2105, "Renamed Clash Show"), root);
+    renamed_clash.folder_name = "renamed show".into();
+    assert!(matches!(
+        db::shows::create(&db, renamed_clash).await,
+        Err(db::shows::ShowError::FolderTaken)
+    ));
+}
+
+#[tokio::test]
+async fn create_refuses_a_folder_name_that_differs_only_by_separator() {
+    let (db, _dir) = temp_db().await;
+    let root = root_folder(&db).await;
+    let mut first = new_show(metadata(2151, "First Show"), root);
+    first.folder_name = r"Show\Sub".into();
+    let first = db::shows::create(&db, first).await.unwrap();
+
+    assert!(
+        db::shows::folder_taken(&db, root, "show/sub", None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db::shows::folder_taken(&db, root, "show/sub", Some(first.id))
+            .await
+            .unwrap()
+    );
+
+    let mut clash = new_show(metadata(2152, "Second Show"), root);
+    clash.folder_name = "Show/Sub".into();
+    assert!(matches!(
+        db::shows::create(&db, clash).await,
+        Err(db::shows::ShowError::FolderTaken)
+    ));
 }
 
 #[tokio::test]

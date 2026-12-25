@@ -2519,7 +2519,8 @@ export interface paths {
         post?: never;
         /**
          * Removes a show from the library. With `deleteFiles=true` the show's
-         *     folder is deleted from disk too; by default the folder stays untouched.
+         *     folder is deleted from disk too, unless another show in the same root
+         *     folder references it; by default the folder stays untouched.
          *     With `addImportExclusion=true` the show joins the import exclusion
          *     list, so no add path re-adds it until the entry is removed.
          */
@@ -14328,7 +14329,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The show is already added (`show_exists`), on the import exclusion list (`show_excluded`) or no metadata provider key is set (`provider_not_configured`) */
+            /** @description The show is already added (`show_exists`), on the import exclusion list (`show_excluded`), its folder name is taken (`folder_taken`) or no metadata provider key is set (`provider_not_configured`) */
             409: {
                 headers: {
                     [name: string]: unknown;

@@ -3599,6 +3599,36 @@ async fn post_series_adds_show_from_tvdb_and_rejects_duplicate_and_bad_input() {
     assert_eq!(reply.body[0]["propertyName"], "tvdbId");
 }
 
+#[tokio::test]
+async fn post_series_refuses_a_folder_name_used_in_the_root_folder() {
+    let (lib, _server) = series_write_lib(&["library:add", "library:read"]).await;
+    let root = db::root_folders::list(&lib.app.state.db)
+        .await
+        .unwrap()
+        .remove(0)
+        .id;
+    add_show(&lib.app, root, 81189, "test show").await;
+
+    let reply = lib
+        .app
+        .send(json_req(
+            Method::POST,
+            "/sonarr/api/v3/series",
+            &lib.key,
+            seerr_series_add_body(&lib),
+        ))
+        .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    let errors = reply.body.as_array().unwrap();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0]["propertyName"], "folderName");
+    assert_eq!(
+        errors[0]["errorMessage"],
+        "Another show in this root folder has the same folder name"
+    );
+    assert_eq!(db::shows::list(&lib.app.state.db).await.unwrap().len(), 1);
+}
+
 /// A seeded library for the compat series add tests: TMDB mock, root
 /// folder on a temp dir, one show profile, and a key with the given
 /// permissions.
@@ -4291,6 +4321,50 @@ async fn delete_series_names_the_root_folder_when_it_is_unavailable() {
             assert!(std::fs::read_dir(bin.path()).unwrap().next().is_none());
         }
     }
+}
+
+#[tokio::test]
+async fn delete_series_keeps_a_folder_another_show_still_uses() {
+    let app = App::new().await;
+    let key = app
+        .create_key(&app.owner, &["library:delete", "library:read"])
+        .await;
+    let tv_dir = tempfile::tempdir().unwrap();
+    let root_path = tv_dir.path().to_string_lossy().into_owned();
+    let root = db::root_folders::create(&app.state.db, root_path)
+        .await
+        .unwrap();
+    let first = add_show(&app, root.id, 81189, "Battlestar Galactica").await;
+    let second = add_show(&app, root.id, 121361, "battlestar galactica").await;
+    let folder = tv_dir.path().join("Battlestar Galactica");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("ep.mkv"), b"video").unwrap();
+
+    let deleted = app
+        .send(
+            req(
+                Method::DELETE,
+                &format!("/sonarr/api/v3/series/{first}?deleteFiles=true"),
+            )
+            .header("X-Api-Key", &key)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    assert!(folder.join("ep.mkv").exists(), "the shared folder stays");
+    assert!(
+        db::shows::find(&app.state.db, first)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db::shows::find(&app.state.db, second)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[tokio::test]

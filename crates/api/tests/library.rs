@@ -3,7 +3,7 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
-use db::entities::{role_permissions, roles, user_roles};
+use db::entities::{role_permissions, roles, shows, user_roles};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -1445,6 +1445,59 @@ async fn adopting_a_sonarr_tree_stays_byte_identical_and_stores_the_episodes() {
         .map(|f| f["folderName"].as_str().unwrap())
         .collect();
     assert_eq!(left, ["Empty Show (2000)"]);
+}
+
+#[tokio::test]
+async fn adopting_a_show_folder_ignores_case_when_another_show_uses_it() {
+    let server = MockServer::start().await;
+    tmdb_tv(&server).await;
+    let lib = library(&server).await;
+    show_tree(lib.dir.path());
+    let existing = shows::ActiveModel {
+        tvdb_id: Set(Some(9999)),
+        tmdb_id: Set(Some(9999)),
+        metadata_provider: Set("tmdb".into()),
+        title: Set("Legacy Show".into()),
+        sort_title: Set("legacy show".into()),
+        year: Set(2020),
+        status: Set("continuing".into()),
+        series_type: Set("standard".into()),
+        folder_name: Set("test show".into()),
+        root_folder_id: Set(lib.root as i32),
+        monitored: Set(true),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&lib.app.state.db)
+    .await
+    .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            &format!("{LIBRARY}/shows/adopt"),
+            Some(show_adopt_body(
+                &lib,
+                json!([{ "folderName": "Test Show", "tmdbId": 1001 }]),
+                "all",
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(reply["adopted"].as_array().unwrap().is_empty());
+    let failed = reply["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["folderName"], "Test Show");
+    assert_eq!(failed[0]["code"], "folder_taken");
+    assert_eq!(
+        failed[0]["message"],
+        "Another show in this root folder has the same folder name"
+    );
+    let stored = db::shows::list(&lib.app.state.db).await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].id, existing.id);
 }
 
 #[tokio::test]
