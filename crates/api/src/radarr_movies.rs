@@ -1411,4 +1411,38 @@ mod tests {
         assert!(matched.is_empty());
         assert_eq!(score, Some(0));
     }
+
+    #[test]
+    fn stored_indexer_flags_score_and_null_flags_ignore_flag_conditions() {
+        let specifications: Vec<Specification> = serde_json::from_value(serde_json::json!([{
+            "name": "FreeLeech",
+            "implementation": "IndexerFlagSpecification",
+            "negate": false,
+            "required": true,
+            "fields": [{ "name": "value", "value": 1 }]
+        }]))
+        .unwrap();
+        let formats = [ScoredFormat {
+            format: CustomFormat {
+                include_custom_format_when_renaming: false,
+                name: "FreeLeech".to_owned(),
+                kind: MediaKind::Movie,
+                specifications,
+            },
+            score: 100,
+        }];
+        let resources = HashMap::from([("FreeLeech".to_owned(), resource(1, "FreeLeech"))]);
+
+        let mut known = file();
+        known.indexer_flags = Some(serde_json::json!([1]));
+        let (matched, score) = file_custom_formats(&known, 2020, None, &resources, &formats);
+        assert_eq!(matched, vec![resource(1, "FreeLeech")]);
+        assert_eq!(score, Some(100));
+
+        let mut unknown = file();
+        unknown.indexer_flags = None;
+        let (matched, score) = file_custom_formats(&unknown, 2020, None, &resources, &formats);
+        assert!(matched.is_empty());
+        assert_eq!(score, Some(0));
+    }
 }

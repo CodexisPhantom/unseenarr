@@ -1007,3 +1007,72 @@ async fn claiming_an_episode_file_replaces_the_flags_of_the_earlier_release() {
     .unwrap();
     assert_eq!(claimed.indexer_flags, Some(serde_json::json!([32])));
 }
+
+#[tokio::test]
+async fn adopting_existing_episode_files_fills_only_missing_indexer_flags() {
+    let server = MockServer::start().await;
+    mount_show(&server).await;
+    let (db, _dir) = temp_db().await;
+    let show = create_show(&db, &tmdb(&server)).await;
+    let episodes = db::shows::episodes_of(&db, show.id).await.unwrap();
+    let kept = db::shows::create_episode_file(
+        &db,
+        &db::shows::NewEpisodeFile {
+            show_id: show.id,
+            show_profile_id: None,
+            relative_path: "Season 1/Test Show - S01E01.mkv".into(),
+            size: 10,
+            quality_id: 3,
+            release_group: None,
+            scene_name: None,
+            episode_ids: vec![episodes[0].id],
+            indexer_flags: Some(vec![1]),
+        },
+    )
+    .await
+    .unwrap();
+    let filled = db::shows::create_episode_file(
+        &db,
+        &db::shows::NewEpisodeFile {
+            show_id: show.id,
+            show_profile_id: None,
+            relative_path: "Season 1/Test Show - S01E02.mkv".into(),
+            size: 10,
+            quality_id: 3,
+            release_group: None,
+            scene_name: None,
+            episode_ids: vec![episodes[1].id],
+            indexer_flags: None,
+        },
+    )
+    .await
+    .unwrap();
+    let file = |relative: &str, episodes: Vec<(i32, i32)>, flags: Vec<i32>| {
+        db::shows::AdoptedEpisodeFile {
+            relative_path: relative.into(),
+            size: 10,
+            quality_id: 3,
+            release_group: None,
+            scene_name: None,
+            languages: Vec::new(),
+            episodes,
+            indexer_flags: Some(flags),
+        }
+    };
+    let inserted = db::shows::adopt_episode_files(
+        &db,
+        show.id,
+        &[
+            file("Season 1/Test Show - S01E01.mkv", vec![(1, 1)], vec![2]),
+            file("Season 1/Test Show - S01E02.mkv", vec![(1, 2)], vec![32]),
+        ],
+    )
+    .await
+    .unwrap();
+    assert!(inserted.is_empty());
+    let files = db::shows::files_of(&db, show.id).await.unwrap();
+    let kept = files.iter().find(|row| row.id == kept.id).unwrap();
+    assert_eq!(kept.indexer_flags, Some(serde_json::json!([1])));
+    let filled = files.iter().find(|row| row.id == filled.id).unwrap();
+    assert_eq!(filled.indexer_flags, Some(serde_json::json!([32])));
+}

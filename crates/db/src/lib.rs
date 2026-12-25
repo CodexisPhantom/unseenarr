@@ -1484,6 +1484,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn m0051_indexer_flags_adds_null_columns_and_keeps_rows_through_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await.unwrap();
+        migration::Migrator::up(&db, Some(48)).await.unwrap();
+        let backend = db.get_database_backend();
+        for sql in [
+            "INSERT INTO root_folders (id, path, created_at) VALUES (1, '/media', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO movies (id, tmdb_id, title, sort_title, year, status, root_folder_id, folder_name, monitored, minimum_availability, added_at, updated_at) \
+             VALUES (1, 603, 'The Matrix', 'matrix', 1999, 'released', 1, 'The Matrix (1999)', 1, 'released', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO movie_files (id, movie_id, relative_path, size, quality_id, added_at) \
+             VALUES (1, 1, 'The.Matrix.1999.1080p.BluRay.mkv', 1000, 7, '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO shows (id, tvdb_id, metadata_provider, title, sort_title, year, status, series_type, root_folder_id, folder_name, monitored, monitor_new_items, added_at, updated_at) \
+             VALUES (1, 78804, 'tvdb', 'Example Show', 'example show', 2026, 'continuing', 'standard', 1, 'Example Show', 1, 'all', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO episode_files (id, show_id, relative_path, size, quality_id, added_at) \
+             VALUES (1, 1, 'Season 1/Example Show - S01E01.mkv', 1000, 7, '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO downloads (id, movie_id, client_download_id, release_title, quality_id, size, state, grabbed_at) \
+             VALUES (1, 1, 'hash-m0051', 'The.Matrix.1999.1080p.BluRay', 7, 1000, 'imported', '2026-01-01T00:00:00.000Z')",
+        ] {
+            db.execute_raw(Statement::from_string(backend, sql.to_owned()))
+                .await
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        for table in ["downloads", "movie_files", "episode_files"] {
+            assert!(
+                !table_columns(&db, table)
+                    .await
+                    .contains(&"indexer_flags".to_owned()),
+                "{table} has no indexer_flags before m0051"
+            );
+        }
+
+        migration::Migrator::up(&db, Some(1)).await.unwrap();
+        for table in ["downloads", "movie_files", "episode_files"] {
+            assert!(
+                table_columns(&db, table)
+                    .await
+                    .contains(&"indexer_flags".to_owned()),
+                "{table} has indexer_flags after m0051"
+            );
+        }
+        for (table, sql) in [
+            (
+                "downloads",
+                "SELECT indexer_flags FROM downloads WHERE id = 1",
+            ),
+            (
+                "movie_files",
+                "SELECT indexer_flags FROM movie_files WHERE id = 1",
+            ),
+            (
+                "episode_files",
+                "SELECT indexer_flags FROM episode_files WHERE id = 1",
+            ),
+        ] {
+            let row = db
+                .query_one_raw(Statement::from_string(backend, sql.to_owned()))
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("{table} keeps its row"));
+            assert!(
+                row.try_get::<Option<serde_json::Value>>("", "indexer_flags")
+                    .unwrap()
+                    .is_none(),
+                "{table} keeps unknown flags for an existing row"
+            );
+        }
+
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        for table in ["downloads", "movie_files", "episode_files"] {
+            assert!(
+                !table_columns(&db, table)
+                    .await
+                    .contains(&"indexer_flags".to_owned()),
+                "{table} drops indexer_flags on down"
+            );
+        }
+        for (table, sql) in [
+            (
+                "downloads",
+                "SELECT COUNT(*) AS count FROM downloads WHERE id = 1",
+            ),
+            (
+                "movie_files",
+                "SELECT COUNT(*) AS count FROM movie_files WHERE id = 1",
+            ),
+            (
+                "episode_files",
+                "SELECT COUNT(*) AS count FROM episode_files WHERE id = 1",
+            ),
+        ] {
+            let row = db
+                .query_one_raw(Statement::from_string(backend, sql.to_owned()))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                row.try_get::<i64>("", "count").unwrap(),
+                1,
+                "{table} keeps its existing row through down"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn m0046_preserves_import_plan_through_up_and_down() {
         let dir = tempfile::tempdir().unwrap();
         let db = open(dir.path()).await.unwrap();

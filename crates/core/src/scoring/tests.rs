@@ -2743,6 +2743,96 @@ fn unknown_episode_file_flags_ignore_indexer_flag_conditions_on_both_sides() {
 }
 
 #[test]
+fn a_mixed_pack_does_not_count_a_flagged_release_as_an_upgrade_for_a_known_file() {
+    let mut fixture = TvFixture::new();
+    fixture.manual_override = true;
+    fixture.cutoff_format_score = 200;
+    fixture.min_upgrade_format_score = 1;
+    fixture.custom_formats = vec![flag_format("Nuked", MediaKind::Show, 2048, -100)];
+    fixture.existing.insert(
+        1,
+        TvExisting {
+            existing: Existing {
+                quality: Quality::WebDl1080p,
+                version: 1,
+                custom_format_score: -50,
+                indexer_flags_known: false,
+            },
+            covers: 1,
+        },
+    );
+    fixture.existing.insert(
+        2,
+        TvExisting {
+            existing: Existing {
+                quality: Quality::WebDl1080p,
+                version: 1,
+                custom_format_score: -100,
+                indexer_flags_known: true,
+            },
+            covers: 1,
+        },
+    );
+    let title = "Example.Show.S01E01E02.1080p.WEBDL.x264-GRP";
+    let mut flagged = release(title, 6000, Some(10));
+    flagged.indexer_flags = vec![2048];
+    let d = fixture.decide_release(
+        ReleaseRef::Torrent(Box::leak(Box::new(flagged))),
+        TvTarget::Episode(2),
+    );
+    assert!(!d.accepted(), "the known file is not upgraded");
+    assert_eq!(d.rejections, vec![R::NotAnUpgrade]);
+}
+
+#[test]
+fn a_mixed_pack_keeps_a_flagged_upgrade_for_a_known_file() {
+    let mut fixture = TvFixture::new();
+    fixture.cutoff_format_score = 200;
+    fixture.min_upgrade_format_score = 1;
+    fixture.custom_formats = vec![
+        flag_format("Internal", MediaKind::Show, 32, 100),
+        show_format(
+            "GRP",
+            "ReleaseTitleSpecification",
+            serde_json::Value::from("GRP"),
+            50,
+        ),
+    ];
+    fixture.existing.insert(
+        1,
+        TvExisting {
+            existing: Existing {
+                quality: Quality::WebDl1080p,
+                version: 1,
+                custom_format_score: 0,
+                indexer_flags_known: false,
+            },
+            covers: 1,
+        },
+    );
+    fixture.existing.insert(
+        2,
+        TvExisting {
+            existing: Existing {
+                quality: Quality::WebDl1080p,
+                version: 1,
+                custom_format_score: 100,
+                indexer_flags_known: true,
+            },
+            covers: 1,
+        },
+    );
+    let title = "Example.Show.S01E01E02.1080p.WEBDL.x264-GRP";
+    let mut flagged = release(title, 6000, Some(10));
+    flagged.indexer_flags = vec![32];
+    let d = fixture.decide_release(
+        ReleaseRef::Torrent(Box::leak(Box::new(flagged))),
+        TvTarget::Episode(2),
+    );
+    assert!(d.accepted(), "{:?}", d.rejections);
+}
+
+#[test]
 fn a_movie_custom_format_never_scores_a_tv_release() {
     let mut fixture = TvFixture::new();
     fixture.custom_formats = vec![ScoredFormat {
