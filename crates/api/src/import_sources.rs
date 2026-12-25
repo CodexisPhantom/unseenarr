@@ -1641,6 +1641,7 @@ struct SonarrRun<'a> {
     roots: Vec<RootEntry>,
     tag_ids: HashMap<i32, i32>,
     profile_ids: HashMap<i32, i32>,
+    taken_show_folders: HashSet<(i32, String)>,
 }
 
 impl SonarrRun<'_> {
@@ -1753,6 +1754,24 @@ impl SonarrRun<'_> {
             });
             self.report.root_folders.created += 1;
             self.remember(store::ROOT_FOLDER, folder.id, id).await?;
+        }
+        // Seed the folder names in the library once, so each series checks
+        // an in-memory set; the create transaction still checks the database
+        // for concurrent adds.
+        let root_ids: Vec<i32> = self
+            .roots
+            .iter()
+            .map(|root| root.id)
+            .filter(|id| *id > 0)
+            .collect();
+        for root_id in root_ids {
+            for name in root_folders::show_folder_names(&self.state.db, root_id)
+                .await
+                .map_err(failed)?
+            {
+                self.taken_show_folders
+                    .insert((root_id, root_folder::folder_key(&name)));
+            }
         }
         Ok(())
     }
@@ -2078,6 +2097,7 @@ impl SonarrRun<'_> {
             quality_id: sonarr_map::episode_quality_id(file),
             release_group: non_empty(&file.release_group),
             scene_name: non_empty(&file.scene_name),
+            indexer_flags: sonarr_indexer_flags(file.indexer_flags),
             languages: file
                 .languages
                 .iter()
@@ -2314,7 +2334,13 @@ impl SonarrRun<'_> {
             self.skip_series(series, "it has no year");
             return Ok(());
         };
+        let folder_key = (root_id, root_folder::folder_key(&folder_name));
+        if self.taken_show_folders.contains(&folder_key) {
+            self.skip_series(series, "its folder name is already used in the root folder");
+            return Ok(());
+        }
         if !self.apply {
+            self.taken_show_folders.insert(folder_key);
             self.report.series.created += 1;
             return Ok(());
         }
@@ -2378,15 +2404,23 @@ impl SonarrRun<'_> {
             quality_profile_ids: vec![profile_id],
             tag_ids: tag_ids.to_vec(),
         };
-        match shows::create_with_episode_files_and_flags(
-            &self.state.db,
-            new_show,
-            &flags,
-            &stored_files,
-        )
-        .await
-        {
+        let created = {
+            let _folder_guard = self
+                .state
+                .grabs
+                .acquire(&crate::grab::show_folder_lock_key(root_id, &folder_name))
+                .await;
+            shows::create_with_episode_files_and_flags(
+                &self.state.db,
+                new_show,
+                &flags,
+                &stored_files,
+            )
+            .await
+        };
+        match created {
             Ok(show) => {
+                self.taken_show_folders.insert(folder_key);
                 self.report.series.created += 1;
                 self.remember(store::SHOW, series.id, show.id).await?;
                 self.remember_episode_files(show.id, &files).await?;
@@ -2397,6 +2431,9 @@ impl SonarrRun<'_> {
             }
             Err(shows::ShowError::TmdbTaken | shows::ShowError::TvdbTaken) => {
                 self.skip_series(series, "it is already in the library");
+            }
+            Err(shows::ShowError::FolderTaken) => {
+                self.skip_series(series, "its folder name is already used in the root folder");
             }
             Err(error) => return Err(failed(error)),
         }
@@ -2652,7 +2689,42 @@ fn new_file(file: &MovieFileResource) -> NewFile {
         scene_name: non_empty(&file.scene_name),
         release_group: non_empty(&file.release_group),
         edition: non_empty(&file.edition),
+        indexer_flags: indexer_flags(file.indexer_flags),
     }
+}
+
+/// Decodes Radarr's `indexerFlags` bit mask into the individual flag values
+/// custom format conditions use. `Some(0)` is known empty;
+/// `None` or an unreadable mask is unknown.
+fn indexer_flags(mask: Option<i32>) -> Option<Vec<i32>> {
+    let bits = u32::try_from(mask?).ok()?;
+    Some(
+        (0..31)
+            .filter(|bit| bits & (1u32 << bit) != 0)
+            .map(|bit| 1i32 << bit)
+            .collect(),
+    )
+}
+
+/// [`indexer_flags`] for Sonarr, whose `IndexerFlags` enum numbers the same
+/// flags differently. Sonarr's `Subtitles` flag has no Radarr value and is
+/// dropped.
+fn sonarr_indexer_flags(mask: Option<i32>) -> Option<Vec<i32>> {
+    let flags = indexer_flags(mask)?;
+    Some(
+        flags
+            .into_iter()
+            .filter_map(|flag| match flag {
+                1 | 2 | 4 => Some(flag),
+                8 => Some(32),     // Internal
+                16 => Some(128),   // Scene
+                32 => Some(256),   // Freeleech75
+                64 => Some(512),   // Freeleech25
+                128 => Some(2048), // Nuked
+                _ => None,
+            })
+            .collect(),
+    )
 }
 
 fn metadata(movie: &MovieResource) -> Metadata {
@@ -2768,6 +2840,7 @@ async fn import_sonarr(
         roots: Vec::new(),
         tag_ids: HashMap::new(),
         profile_ids: HashMap::new(),
+        taken_show_folders: HashSet::new(),
     };
     if run.wants("rootFolders") {
         let remote = client.root_folders().await.map_err(sonarr_failed)?;

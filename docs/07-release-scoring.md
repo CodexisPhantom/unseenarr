@@ -125,6 +125,33 @@ guide map form (`{"value": 1080}`), and serialize in the list form.
 - A test endpoint takes a release name and returns the matching formats and
   the score per profile.
 
+### Indexer flags on existing files
+
+The indexer flags of a grabbed release are stored on the `downloads` row and
+copied to the `movie_files` or `episode_files` row the import records
+(migration `m0051_indexer_flags`, [04-database.md](04-database.md)). Scoring
+an existing file uses those stored flags, so an imported file scores the same
+as the release it came from. An empty stored list means the release had no
+flags.
+
+Re-importing an existing file fills its null flags and keeps stored flags; a
+release claim or promotion replaces the stored flags with those of the
+claiming release.
+
+A file with a null `indexer_flags` column has unknown flags: rows created
+before the migration, files adopted from disk, and files from a Radarr or
+Sonarr import whose `indexerFlags` was absent or unreadable. When the
+comparison reaches a file with unknown flags, `IndexerFlagSpecification`
+conditions are ignored on both sides of that comparison: the condition
+neither matches nor blocks, a format made only of flag conditions does not
+match, and a format with other conditions is judged on those conditions
+alone. A TV release covering several episodes is compared against each
+covered file with the release score that matches whether that file's flags
+are known. The release's reported score ignores flag conditions when any
+covered existing file has unknown flags. The same unknown rule applies when
+the release is scored for the compat API and when a grab rechecks a cached
+release.
+
 ## TRaSH guides
 
 Unseenarr reads the JSON that the TRaSH guides publish in their repository
@@ -208,21 +235,26 @@ and one of these is true:
 
 ## Missing search order
 
-The scheduler records `last_search_at` on each wanted item, a
-`movie_profiles` row or an `episodes` row (migration
-`m0048_missing_search_order`). The column is null until the first search.
-Each run orders every wanted item of a monitored movie or show by:
+The scheduler records `last_search_at` on each wanted item: a movie
+profile on its `movie_profiles` row, and a show profile on an
+`episode_profile_searches` row for each episode and show profile pair
+(migration `m0050_show_profile_search_order`). The episode's
+`episodes.last_search_at` mirrors the latest search, and a show with no
+linked show profile reads it directly. The column is null until the first
+search. Each run orders every wanted item of a monitored movie or show by:
 
 1. Never-searched items first (`last_search_at` null).
 2. Oldest `last_search_at` first.
 3. Episode items before movie profiles. Within episodes the tie breaks by
-   show sort title, season number, episode number and episode id. Within
-   movie profiles it breaks by movie sort title, primary profile first,
-   profile id and movie id.
+   show sort title, season number, episode number, primary profile first,
+   show profile id and episode id. Within movie profiles it breaks by movie
+   sort title, primary profile first, profile id and movie id.
 
-The order is one list across movie profiles and episodes. A run takes up to
-`search.missing_run_limit` items from the front. It writes the item's search
-time when its search is attempted, whether or not an indexer returns an
+The order is one list across movie profiles and the episode items of every
+show profile. A run takes up to `search.missing_run_limit` items from the
+front. Each episode and show profile pair is its own item, so a show with two
+profiles uses two turns and the run limit counts searches, not shows. It writes
+the item's search time when its search is attempted, whether or not an indexer returns an
 acceptable release, so an item that finds nothing moves to the back for the
 next cycle instead of holding the front. An item skipped before any search
 (before minimum availability, no longer wanted, already downloading or in
@@ -535,6 +567,11 @@ in an episode search the release that covers fewer wins. The protocol
 preference step follows the coverage step, as the movie order puts it after
 the revision. Verify against Sonarr's decision comparer. A revision
 (`proper`, `repack`, anime `v2`) counts as for movies.
+
+The search after a failed show download uses the show profile of the failed
+download. When every episode of the season is wanted for that profile, it
+searches the season pack first and falls back to each failed episode, as
+the missing search does.
 
 ### Upgrade rules for TV
 

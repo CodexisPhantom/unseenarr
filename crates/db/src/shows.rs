@@ -2,18 +2,19 @@
 
 use std::collections::HashMap;
 
-use sea_orm::sea_query::{Expr, Query, SelectStatement};
+use sea_orm::sea_query::{Expr, OnConflict, Query, SelectStatement};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
-    QueryFilter, QueryOrder, Set, SqlErr, TransactionTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, SqlErr, TransactionTrait,
 };
 use unseenarr_core::metadata::{MetadataError, TvMetadataProvider};
 use unseenarr_core::naming;
+use unseenarr_core::root_folder;
 
 use crate::downloads::FINAL_STATES;
 use crate::entities::{
-    download_episodes, downloads, episode_file_episodes, episode_files, episodes, quality_profiles,
-    seasons, show_aliases, show_profiles, show_tags, shows,
+    download_episodes, downloads, episode_file_episodes, episode_files, episode_profile_searches,
+    episodes, quality_profiles, seasons, show_aliases, show_profiles, show_tags, shows,
 };
 
 /// Loads one show by id.
@@ -241,6 +242,14 @@ pub async fn mark_episodes_searched(
     ids: &[i32],
     searched_at: &str,
 ) -> Result<(), DbErr> {
+    mark_episodes_searched_in(db, ids, searched_at).await
+}
+
+async fn mark_episodes_searched_in(
+    conn: &impl ConnectionTrait,
+    ids: &[i32],
+    searched_at: &str,
+) -> Result<(), DbErr> {
     if ids.is_empty() {
         return Ok(());
     }
@@ -250,7 +259,83 @@ pub async fn mark_episodes_searched(
             Some(searched_at.to_owned()).into(),
         )
         .filter(episodes::Column::Id.is_in(ids.iter().copied()))
-        .exec(db)
+        .exec(conn)
+        .await?;
+    Ok(())
+}
+
+/// The missing-search time of each searched episode and show profile pair.
+pub async fn profile_episode_search_times(
+    db: &DatabaseConnection,
+    show_profile_ids: &[i32],
+) -> Result<HashMap<(i32, i32), String>, DbErr> {
+    if show_profile_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = episode_profile_searches::Entity::find()
+        .filter(
+            episode_profile_searches::Column::ShowProfileId.is_in(show_profile_ids.iter().copied()),
+        )
+        .all(db)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            row.last_search_at
+                .map(|at| ((row.show_profile_id, row.episode_id), at))
+        })
+        .collect())
+}
+
+/// Records the missing-search time on the episodes and, when the show has a
+/// profile link, on each episode and show profile pair, in one transaction.
+pub async fn mark_show_episodes_searched(
+    db: &DatabaseConnection,
+    show_profile_id: Option<i32>,
+    episode_ids: &[i32],
+    searched_at: &str,
+) -> Result<(), DbErr> {
+    if episode_ids.is_empty() {
+        return Ok(());
+    }
+    let txn = db.begin().await?;
+    if let Some(show_profile_id) = show_profile_id {
+        mark_profile_episodes_searched_in(&txn, show_profile_id, episode_ids, searched_at).await?;
+    }
+    mark_episodes_searched_in(&txn, episode_ids, searched_at).await?;
+    txn.commit().await?;
+    Ok(())
+}
+
+async fn mark_profile_episodes_searched_in(
+    conn: &impl ConnectionTrait,
+    show_profile_id: i32,
+    episode_ids: &[i32],
+    searched_at: &str,
+) -> Result<(), DbErr> {
+    let mut seen = std::collections::HashSet::new();
+    let models: Vec<_> = episode_ids
+        .iter()
+        .filter(|episode_id| seen.insert(**episode_id))
+        .map(|episode_id| episode_profile_searches::ActiveModel {
+            show_profile_id: Set(show_profile_id),
+            episode_id: Set(*episode_id),
+            last_search_at: Set(Some(searched_at.to_owned())),
+        })
+        .collect();
+    if models.is_empty() {
+        return Ok(());
+    }
+    episode_profile_searches::Entity::insert_many(models)
+        .on_conflict(
+            OnConflict::columns([
+                episode_profile_searches::Column::ShowProfileId,
+                episode_profile_searches::Column::EpisodeId,
+            ])
+            .update_column(episode_profile_searches::Column::LastSearchAt)
+            .to_owned(),
+        )
+        .exec_without_returning(conn)
         .await?;
     Ok(())
 }
@@ -510,6 +595,9 @@ pub struct NewEpisodeFile {
     pub quality_id: i32,
     pub release_group: Option<String>,
     pub scene_name: Option<String>,
+    /// Radarr indexer flags of the release the file came from. `None` when
+    /// unknown.
+    pub indexer_flags: Option<Vec<i32>>,
     pub episode_ids: Vec<i32>,
 }
 
@@ -523,6 +611,9 @@ pub struct AdoptedEpisodeFile {
     pub quality_id: i32,
     pub release_group: Option<String>,
     pub scene_name: Option<String>,
+    /// Radarr indexer flags of the release the file came from. `None` when
+    /// unknown.
+    pub indexer_flags: Option<Vec<i32>>,
     pub languages: Vec<String>,
     pub episodes: Vec<(i32, i32)>,
 }
@@ -534,6 +625,10 @@ pub async fn create_episode_file(
     new: &NewEpisodeFile,
 ) -> Result<episode_files::Model, DbErr> {
     let txn = db.begin().await?;
+    let indexer_flags = new
+        .indexer_flags
+        .as_ref()
+        .map(|flags| serde_json::json!(flags));
     let file = episode_files::ActiveModel {
         show_id: Set(new.show_id),
         relative_path: Set(new.relative_path.clone()),
@@ -541,6 +636,7 @@ pub async fn create_episode_file(
         quality_id: Set(new.quality_id),
         release_group: Set(new.release_group.clone()),
         scene_name: Set(new.scene_name.clone()),
+        indexer_flags: Set(indexer_flags),
         show_profile_id: Set(new.show_profile_id),
         added_at: Set(crate::now()),
         ..Default::default()
@@ -563,9 +659,10 @@ pub async fn create_episode_file(
 }
 
 /// Stores `files` of an existing show as unmanaged files with their
-/// episode links and returns the ids it inserted. A file whose path the
-/// show already has, or that covers an unknown episode, is skipped, so a
-/// second call with the same files adds nothing (instance import merge).
+/// episode links and returns the ids it inserted. A file whose path the show
+/// already has keeps its row; null indexer flags are filled from `files` and
+/// stored flags are kept. A file that covers an unknown episode is skipped,
+/// so a second call with the same files adds nothing (instance import merge).
 pub async fn adopt_episode_files(
     db: &DatabaseConnection,
     show_id: i32,
@@ -586,16 +683,25 @@ pub async fn adopt_episode_files(
         .into_iter()
         .map(|episode| ((episode.season_number, episode.episode_number), episode.id))
         .collect();
-    let mut known: Vec<String> = episode_files::Entity::find()
+    let mut known: Vec<episode_files::Model> = episode_files::Entity::find()
         .filter(episode_files::Column::ShowId.eq(show_id))
         .all(&txn)
-        .await?
-        .into_iter()
-        .map(|file| file.relative_path)
-        .collect();
+        .await?;
     let mut inserted = Vec::new();
     for file in files {
-        if known.iter().any(|path| path == &file.relative_path) {
+        if let Some(index) = known
+            .iter()
+            .position(|row| row.relative_path == file.relative_path)
+        {
+            let existing = known[index].clone();
+            if existing.indexer_flags.is_none() && file.indexer_flags.is_some() {
+                let mut update: episode_files::ActiveModel = existing.into();
+                update.indexer_flags = Set(file
+                    .indexer_flags
+                    .as_ref()
+                    .map(|flags| serde_json::json!(flags)));
+                known[index] = update.update(&txn).await?;
+            }
             continue;
         }
         let mut links: Vec<i32> = Vec::new();
@@ -611,6 +717,10 @@ pub async fn adopt_episode_files(
             continue;
         }
         let languages = (!file.languages.is_empty()).then(|| serde_json::json!(file.languages));
+        let indexer_flags = file
+            .indexer_flags
+            .as_ref()
+            .map(|flags| serde_json::json!(flags));
         let stored = episode_files::ActiveModel {
             show_id: Set(show_id),
             relative_path: Set(file.relative_path.clone()),
@@ -619,6 +729,7 @@ pub async fn adopt_episode_files(
             release_group: Set(file.release_group.clone()),
             scene_name: Set(file.scene_name.clone()),
             languages: Set(languages),
+            indexer_flags: Set(indexer_flags),
             show_profile_id: Set(None),
             added_at: Set(crate::now()),
             ..Default::default()
@@ -633,7 +744,7 @@ pub async fn adopt_episode_files(
             .insert(&txn)
             .await?;
         }
-        known.push(file.relative_path.clone());
+        known.push(stored.clone());
         inserted.push(stored.id);
     }
     txn.commit().await?;
@@ -754,6 +865,10 @@ pub async fn replace_episode_file(
     episode_files::Entity::delete_by_id(old.id)
         .exec(&txn)
         .await?;
+    let indexer_flags = new
+        .indexer_flags
+        .as_ref()
+        .map(|flags| serde_json::json!(flags));
     let file = episode_files::ActiveModel {
         show_id: Set(new.show_id),
         relative_path: Set(new.relative_path.clone()),
@@ -761,6 +876,7 @@ pub async fn replace_episode_file(
         quality_id: Set(new.quality_id),
         release_group: Set(new.release_group.clone()),
         scene_name: Set(new.scene_name.clone()),
+        indexer_flags: Set(indexer_flags),
         show_profile_id: Set(new.show_profile_id),
         added_at: Set(crate::now()),
         ..Default::default()
@@ -782,6 +898,20 @@ pub async fn replace_episode_file(
     Ok(file)
 }
 
+/// The values of claiming an unmanaged episode file for a show profile.
+#[derive(Debug, Clone, Copy)]
+pub struct ClaimEpisodeFile<'a> {
+    pub file_id: i32,
+    pub show_profile_id: i32,
+    pub size: i64,
+    pub quality_id: i32,
+    pub release_group: Option<&'a str>,
+    pub scene_name: Option<&'a str>,
+    /// Radarr indexer flags of the claiming release. They replace the stored
+    /// flags, as the other release fields do. `None` when unknown.
+    pub indexer_flags: Option<&'a [i32]>,
+}
+
 /// Makes an unmanaged episode file the managed file of `show_profile_id`
 /// and stores the import metadata with it. The file keeps its id and
 /// episode links, and the profile's other episode files stay managed.
@@ -794,12 +924,32 @@ pub async fn claim_episode_file(
     release_group: Option<&str>,
     scene_name: Option<&str>,
 ) -> Result<episode_files::Model, ShowError> {
+    claim_episode_file_with_flags(
+        db,
+        ClaimEpisodeFile {
+            file_id,
+            show_profile_id,
+            size,
+            quality_id,
+            release_group,
+            scene_name,
+            indexer_flags: None,
+        },
+    )
+    .await
+}
+
+/// [`claim_episode_file`] with the indexer flags of the release.
+pub async fn claim_episode_file_with_flags(
+    db: &DatabaseConnection,
+    claim: ClaimEpisodeFile<'_>,
+) -> Result<episode_files::Model, ShowError> {
     let txn = crate::begin_immediate(db).await?;
-    let link = show_profiles::Entity::find_by_id(show_profile_id)
+    let link = show_profiles::Entity::find_by_id(claim.show_profile_id)
         .one(&txn)
         .await?
         .ok_or(ShowError::NotFound)?;
-    let file = episode_files::Entity::find_by_id(file_id)
+    let file = episode_files::Entity::find_by_id(claim.file_id)
         .one(&txn)
         .await?
         .ok_or(ShowError::NotFound)?;
@@ -809,12 +959,14 @@ pub async fn claim_episode_file(
     if file.show_profile_id.is_some() {
         return Err(ShowError::ProfileTaken);
     }
+    let indexer_flags = claim.indexer_flags.map(|flags| serde_json::json!(flags));
     let mut target: episode_files::ActiveModel = file.into();
-    target.show_profile_id = Set(Some(show_profile_id));
-    target.size = Set(size);
-    target.quality_id = Set(quality_id);
-    target.release_group = Set(release_group.map(str::to_owned));
-    target.scene_name = Set(scene_name.map(str::to_owned));
+    target.show_profile_id = Set(Some(claim.show_profile_id));
+    target.size = Set(claim.size);
+    target.quality_id = Set(claim.quality_id);
+    target.release_group = Set(claim.release_group.map(str::to_owned));
+    target.scene_name = Set(claim.scene_name.map(str::to_owned));
+    target.indexer_flags = Set(indexer_flags);
     let target = target.update(&txn).await?;
     txn.commit().await?;
     Ok(target)
@@ -999,6 +1151,8 @@ pub enum ShowError {
     TvdbTaken,
     /// The show is on the import exclusion list, by TMDB or TVDB id.
     Excluded,
+    /// Another show of the root folder has this folder name, ignoring case.
+    FolderTaken,
     /// A root folder, quality profile or tag id does not exist.
     UnknownReference,
     /// The quality profile is attached to the show already.
@@ -1299,7 +1453,7 @@ pub async fn create_with_season_flags(
     season_flags: &[(i32, bool)],
 ) -> Result<shows::Model, ShowError> {
     let txn = crate::begin_immediate(db).await?;
-    check_can_create(&txn, &new.metadata).await?;
+    check_can_create(&txn, &new).await?;
     let (show, _) = insert_show(&txn, new, season_flags).await?;
     txn.commit().await?;
     Ok(show)
@@ -1333,10 +1487,14 @@ pub async fn create_with_episode_files_and_flags(
 ) -> Result<shows::Model, ShowError> {
     let unmonitor_covered = new.monitor_option == "missing";
     let txn = crate::begin_immediate(db).await?;
-    check_can_create(&txn, &new.metadata).await?;
+    check_can_create(&txn, &new).await?;
     let (show, episode_ids) = insert_show(&txn, new, season_flags).await?;
     for file in files {
         let languages = (!file.languages.is_empty()).then(|| serde_json::json!(file.languages));
+        let indexer_flags = file
+            .indexer_flags
+            .as_ref()
+            .map(|flags| serde_json::json!(flags));
         let stored = episode_files::ActiveModel {
             show_id: Set(show.id),
             relative_path: Set(file.relative_path.clone()),
@@ -1345,6 +1503,7 @@ pub async fn create_with_episode_files_and_flags(
             release_group: Set(file.release_group.clone()),
             scene_name: Set(file.scene_name.clone()),
             languages: Set(languages),
+            indexer_flags: Set(indexer_flags),
             // Adopted files belong to no profile yet: unmanaged, as on
             // disk (docs/03, "Several profiles per show").
             show_profile_id: Set(None),
@@ -1385,9 +1544,32 @@ pub async fn create_with_episode_files_and_flags(
     Ok(show)
 }
 
-/// The taken and excluded checks every add path goes through (see
+/// Whether a show other than `except_show_id` uses `folder_name` in
+/// `root_folder_id`, ignoring case and path separator.
+pub async fn folder_taken(
+    db: &impl ConnectionTrait,
+    root_folder_id: i32,
+    folder_name: &str,
+    except_show_id: Option<i32>,
+) -> Result<bool, DbErr> {
+    let wanted = root_folder::folder_key(folder_name);
+    let rows = shows::Entity::find()
+        .select_only()
+        .column(shows::Column::Id)
+        .column(shows::Column::FolderName)
+        .filter(shows::Column::RootFolderId.eq(root_folder_id))
+        .into_tuple::<(i32, String)>()
+        .all(db)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .any(|(id, name)| Some(id) != except_show_id && root_folder::folder_key(&name) == wanted))
+}
+
+/// The taken, excluded and folder checks every add path goes through (see
 /// `movies::create_with_files`). A metadata TMDB id of 0 means absent.
-async fn check_can_create(db: &impl ConnectionTrait, metadata: &Metadata) -> Result<(), ShowError> {
+async fn check_can_create(db: &impl ConnectionTrait, new: &NewShow) -> Result<(), ShowError> {
+    let metadata = &new.metadata;
     if metadata.tmdb_id != 0 && find_by_tmdb_id(db, metadata.tmdb_id).await?.is_some() {
         return Err(ShowError::TmdbTaken);
     }
@@ -1404,6 +1586,9 @@ async fn check_can_create(db: &impl ConnectionTrait, metadata: &Metadata) -> Res
     .await?
     {
         return Err(ShowError::Excluded);
+    }
+    if folder_taken(db, new.root_folder_id, &new.folder_name, None).await? {
+        return Err(ShowError::FolderTaken);
     }
     Ok(())
 }
@@ -3465,6 +3650,38 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_adds_with_the_same_folder_report_folder_taken() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let hold = crate::begin_immediate(&db).await.unwrap();
+        let first_db = db.clone();
+        let second_db = db.clone();
+        let mut first_show = new_show(111, Some(511), root);
+        first_show.folder_name = "Shared Show".into();
+        let mut second_show = new_show(112, Some(512), root);
+        second_show.folder_name = "SHARED SHOW".into();
+        let first =
+            tokio::spawn(async move { create_with_season_flags(&first_db, first_show, &[]).await });
+        let second =
+            tokio::spawn(
+                async move { create_with_season_flags(&second_db, second_show, &[]).await },
+            );
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        hold.rollback().await.unwrap();
+        let (first, second) = (first.await.unwrap(), second.await.unwrap());
+        let mut created = 0;
+        let mut taken = 0;
+        for result in [first, second] {
+            match result {
+                Ok(_) => created += 1,
+                Err(ShowError::FolderTaken) => taken += 1,
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert_eq!((created, taken), (1, 1));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn add_waits_for_a_concurrent_exclusion() {
         let (db, _dir) = temp_db().await;
         let root = root_folder(&db).await;
@@ -3580,5 +3797,56 @@ mod tests {
         shows::Entity::delete_by_id(id).exec(&hold).await.unwrap();
         hold.commit().await.unwrap();
         assert!(matches!(added.await.unwrap(), Err(ShowError::NotFound)));
+    }
+
+    #[tokio::test]
+    async fn mark_show_episodes_searched_writes_both_rows_or_neither() {
+        let (db, _dir) = temp_db().await;
+        let root = root_folder(&db).await;
+        let id = show(&db, Some(1), None, "alpha", root).await;
+        let any = profile(&db, "Search Any").await;
+        attach_profile(&db, id, any, true).await;
+        season(&db, id, 1, true).await;
+        let first = episode(&db, id, 1, 1, true).await;
+        let link = profiles_of(&db, id).await.unwrap()[0].id;
+        let searched_at = "2026-01-02T00:00:00.000Z";
+
+        let failed =
+            mark_show_episodes_searched(&db, Some(link), &[first, i32::MAX], searched_at).await;
+        assert!(failed.is_err(), "the unknown episode fails the write");
+        assert!(
+            profile_episode_search_times(&db, &[link])
+                .await
+                .unwrap()
+                .is_empty(),
+            "the valid pair is rolled back with the failed one"
+        );
+        let episode = episodes::Entity::find_by_id(first)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            episode.last_search_at, None,
+            "the episode time is written in the same transaction"
+        );
+
+        mark_show_episodes_searched(&db, Some(link), &[first], searched_at)
+            .await
+            .unwrap();
+        assert_eq!(
+            profile_episode_search_times(&db, &[link])
+                .await
+                .unwrap()
+                .get(&(link, first))
+                .map(String::as_str),
+            Some(searched_at)
+        );
+        let episode = episodes::Entity::find_by_id(first)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(episode.last_search_at.as_deref(), Some(searched_at));
     }
 }

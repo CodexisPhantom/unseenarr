@@ -4,12 +4,13 @@
 	import { api } from '#lib/api/client.js';
 	import FieldError from '#lib/components/field-error.svelte';
 	import PermissionPicker from '#lib/components/permission-picker.svelte';
+	import { apiKeyPresets, presetPermissions } from '#lib/api-keys.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Dialog from '#lib/components/ui/dialog/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
 	import { applyError, fieldErrorsFromIssues, problemError } from '#lib/problem-errors.js';
-	import type { Permission } from '#lib/session.svelte.js';
+	import { session, type Permission } from '#lib/session.svelte.js';
 
 	let {
 		open = $bindable(false),
@@ -126,6 +127,30 @@
 						bind:value={name}
 					/>
 					<FieldError message={fieldErrors.name} />
+				</div>
+				<div class="grid gap-2">
+					<span class="text-sm font-medium">Start from a preset</span>
+					<div class="grid gap-2">
+						{#each apiKeyPresets as preset (preset.name)}
+							<div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+								<Button
+									type="button"
+									variant="outline"
+									size="sm"
+									onclick={() => {
+										if (!name.trim()) name = preset.name;
+										// Permissions you lack cannot be unticked, and saving them is refused.
+										selected = presetPermissions(preset, (permission) =>
+											session.can(permission)
+										);
+									}}
+								>
+									{preset.name}
+								</Button>
+								<p class="text-sm text-muted-foreground">{preset.description}</p>
+							</div>
+						{/each}
+					</div>
 				</div>
 				<fieldset class="grid gap-3">
 					<legend class="mb-1 text-sm font-medium">Permissions</legend>

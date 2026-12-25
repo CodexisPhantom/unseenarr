@@ -723,6 +723,7 @@ async fn a_radarr_import_keeps_the_movie_file_scene_name_release_group_and_editi
         json!("The.Matrix.1999.Directors.Cut.1080p.BluRay.x264-SPARKS");
     movie["movieFile"]["releaseGroup"] = json!("SPARKS");
     movie["movieFile"]["edition"] = json!("Directors Cut");
+    movie["movieFile"]["indexerFlags"] = json!(33);
     single(&profile, "/movies", "first.mkv", 1_000)
         .with("movie", json!([movie]))
         .mount(&first, 1)
@@ -731,6 +732,7 @@ async fn a_radarr_import_keeps_the_movie_file_scene_name_release_group_and_editi
     merged["movieFile"]["sceneName"] = json!("The.Matrix.1999.IMAX.1080p.BluRay.x264-SECOND");
     merged["movieFile"]["releaseGroup"] = json!("SECOND");
     merged["movieFile"]["edition"] = json!("IMAX");
+    merged["movieFile"]["indexerFlags"] = json!(4);
     single(&profile, "/movies", "second.mkv", 2_000)
         .with("movie", json!([merged]))
         .mount(&second, 1)
@@ -758,6 +760,7 @@ async fn a_radarr_import_keeps_the_movie_file_scene_name_release_group_and_editi
     );
     assert_eq!(first_file.release_group.as_deref(), Some("SPARKS"));
     assert_eq!(first_file.edition.as_deref(), Some("Directors Cut"));
+    assert_eq!(first_file.indexer_flags, Some(json!([1, 32])));
     let second_file = files
         .iter()
         .find(|f| f.relative_path == "second.mkv")
@@ -768,6 +771,7 @@ async fn a_radarr_import_keeps_the_movie_file_scene_name_release_group_and_editi
     );
     assert_eq!(second_file.release_group.as_deref(), Some("SECOND"));
     assert_eq!(second_file.edition.as_deref(), Some("IMAX"));
+    assert_eq!(second_file.indexer_flags, Some(json!([4])));
 }
 
 #[tokio::test]
@@ -819,6 +823,46 @@ async fn a_radarr_import_stores_blank_release_values_as_null_and_fills_missing_v
     );
     assert_eq!(files[0].release_group.as_deref(), Some("SPARKS"));
     assert_eq!(files[0].edition.as_deref(), Some("Directors Cut"));
+}
+
+#[tokio::test]
+async fn a_radarr_import_maps_zero_flags_as_known_empty_and_null_as_unknown() {
+    let (app, _tmdb) = app().await;
+    let profile = fixture_profile(0);
+    let (zero_server, null_server) = (MockServer::start().await, MockServer::start().await);
+    let mut zero = matrix(&profile, "/movies", "zero.mkv", 1_000);
+    zero["movieFile"]["indexerFlags"] = json!(0);
+    single(&profile, "/movies", "zero.mkv", 1_000)
+        .with("movie", json!([zero]))
+        .mount(&zero_server, 1)
+        .await;
+    let mut missing = matrix(&profile, "/movies", "missing.mkv", 2_000);
+    missing["movieFile"]["indexerFlags"] = Value::Null;
+    single(&profile, "/movies", "missing.mkv", 2_000)
+        .with("movie", json!([missing]))
+        .mount(&null_server, 1)
+        .await;
+    let zero_source = add_source(&app, "Zero", &zero_server, None).await;
+    let null_source = add_source(&app, "Null", &null_server, None).await;
+
+    import(&app, zero_source, "run").await;
+    let report = import(&app, null_source, "run").await;
+    assert_eq!(report["movies"]["matched"], 1, "{report}");
+    let movies = db::movies::list(&app.state.db).await.unwrap();
+    let files = db::movies::files_of(&app.state.db, movies[0].model.id)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 2);
+    let zero_file = files
+        .iter()
+        .find(|file| file.relative_path == "zero.mkv")
+        .unwrap();
+    assert_eq!(zero_file.indexer_flags, Some(json!([])));
+    let null_file = files
+        .iter()
+        .find(|file| file.relative_path == "missing.mkv")
+        .unwrap();
+    assert_eq!(null_file.indexer_flags, None);
 }
 
 #[tokio::test]
@@ -1578,6 +1622,18 @@ impl FakeSonarr {
     /// request that is not a GET fails the test: the import never writes to
     /// Sonarr.
     async fn mount(self, server: &MockServer, runs: u64) {
+        let series_ids: Vec<i64> = self
+            .0
+            .iter()
+            .find(|(endpoint, _)| *endpoint == "series")
+            .and_then(|(_, body)| serde_json::from_str::<Vec<Value>>(body).ok())
+            .map(|series| {
+                series
+                    .iter()
+                    .filter_map(|series| series["id"].as_i64())
+                    .collect()
+            })
+            .unwrap_or_default();
         for (endpoint, body) in &self.0 {
             Mock::given(method("GET"))
                 .and(path(format!("/api/v3/{endpoint}")))
@@ -1586,14 +1642,16 @@ impl FakeSonarr {
                 .mount(server)
                 .await;
         }
-        Mock::given(method("GET"))
-            .and(path("/api/v3/episode"))
-            .and(query_param("seriesId", "7"))
-            .and(query_param("includeEpisodeFile", "true"))
-            .respond_with(json_body(&self.1, 200))
-            .expect(runs)
-            .mount(server)
-            .await;
+        for series_id in series_ids {
+            Mock::given(method("GET"))
+                .and(path("/api/v3/episode"))
+                .and(query_param("seriesId", series_id.to_string()))
+                .and(query_param("includeEpisodeFile", "true"))
+                .respond_with(json_body(&self.1, 200))
+                .expect(runs)
+                .mount(server)
+                .await;
+        }
         for verb in ["POST", "PUT", "PATCH", "DELETE"] {
             Mock::given(method(verb))
                 .respond_with(ResponseTemplate::new(500))
@@ -1666,8 +1724,11 @@ async fn a_sonarr_run_imports_an_instance_and_a_second_run_creates_nothing() {
     // series type proves the source value is carried over.
     let mut series_body: Value = serde_json::from_str(SONARR_SERIES).unwrap();
     series_body[0]["seriesType"] = json!("anime");
+    let mut episodes: Vec<Value> = serde_json::from_str(SONARR_EPISODES).unwrap();
+    episodes[0]["episodeFile"]["indexerFlags"] = json!(1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256);
     FakeSonarr::new()
         .with("series", series_body)
+        .with_episodes(json!(episodes))
         .mount(&sonarr, 2)
         .await;
     let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
@@ -1721,6 +1782,10 @@ async fn a_sonarr_run_imports_an_instance_and_a_second_run_creates_nothing() {
     // Sonarr quality 20 (Bluray-1080p Remux) is Unseenarr quality 30.
     assert_eq!(files[0].quality_id, 30);
     assert_eq!(files[0].languages, Some(json!(["en"])));
+    assert_eq!(
+        files[0].indexer_flags,
+        Some(json!([1, 2, 4, 32, 128, 256, 512, 2048]))
+    );
     let links = db::shows::episodes_of_file(&app.state.db, files[0].id)
         .await
         .unwrap();
@@ -1849,6 +1914,84 @@ async fn a_sonarr_preview_counts_the_series_of_a_repairable_root_folder() {
         .unwrap()
         .unwrap();
     assert_eq!(stored.media_kind, "movie");
+}
+
+#[tokio::test]
+async fn a_sonarr_import_maps_zero_flags_as_known_empty_and_null_as_unknown() {
+    let (app, _tmdb) = app().await;
+    let sonarr = MockServer::start().await;
+    let mut episodes: Vec<Value> = serde_json::from_str(SONARR_EPISODES).unwrap();
+    episodes[0]["episodeFile"]["indexerFlags"] = json!(0);
+    let mut second = episodes[0].clone();
+    second["id"] = json!(102);
+    second["episodeNumber"] = json!(2);
+    second["tvdbId"] = json!(5000002);
+    second["episodeFileId"] = json!(202);
+    second["episodeFile"]["id"] = json!(202);
+    second["episodeFile"]["relativePath"] =
+        json!("Season 1/The Expanse - S01E02 - Second Bluray-1080p.mkv");
+    second["episodeFile"]["path"] =
+        json!("/tv/The Expanse/Season 1/The Expanse - S01E02 - Second Bluray-1080p.mkv");
+    second["episodeFile"]["indexerFlags"] = Value::Null;
+    episodes.push(second);
+    FakeSonarr::new()
+        .with_episodes(json!(episodes))
+        .mount(&sonarr, 1)
+        .await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+
+    let report = import(&app, id, "run").await;
+    assert_eq!(created(&report, "series"), 1, "{report}");
+    let shows = db::shows::list(&app.state.db).await.unwrap();
+    let files = db::shows::files_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 2);
+    let zero = files
+        .iter()
+        .find(|file| file.relative_path.contains("S01E01"))
+        .unwrap();
+    assert_eq!(zero.indexer_flags, Some(json!([])));
+    let null = files
+        .iter()
+        .find(|file| file.relative_path.contains("S01E02"))
+        .unwrap();
+    assert_eq!(null.indexer_flags, None);
+}
+
+#[tokio::test]
+async fn a_sonarr_reimport_backfills_null_episode_flags() {
+    let (app, _tmdb) = app().await;
+    let (first, second) = (MockServer::start().await, MockServer::start().await);
+    let mut episodes: Vec<Value> = serde_json::from_str(SONARR_EPISODES).unwrap();
+    episodes[0]["episodeFile"]["indexerFlags"] = Value::Null;
+    FakeSonarr::new()
+        .with_episodes(json!(episodes))
+        .mount(&first, 1)
+        .await;
+    episodes[0]["episodeFile"]["indexerFlags"] = json!(4);
+    FakeSonarr::new()
+        .with_episodes(json!(episodes))
+        .mount(&second, 1)
+        .await;
+    let first_source = add_sonarr_source(&app, "First", &first, None).await;
+    let second_source = add_sonarr_source(&app, "Second", &second, None).await;
+
+    import(&app, first_source, "run").await;
+    let shows = db::shows::list(&app.state.db).await.unwrap();
+    let files = db::shows::files_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].indexer_flags, None);
+
+    let report = import(&app, second_source, "run").await;
+    assert_eq!(report["series"]["matched"], 1, "{report}");
+    let files = db::shows::files_of(&app.state.db, shows[0].id)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].indexer_flags, Some(json!([4])));
 }
 
 #[tokio::test]
@@ -2026,6 +2169,101 @@ async fn an_excluded_show_is_skipped_by_sonarr_import_and_preview() {
         "{run}"
     );
     assert!(db::shows::list(&app.state.db).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_sonarr_import_skips_a_series_whose_folder_is_taken() {
+    let (app, _tmdb) = app().await;
+    let library_id = db::libraries::default_id(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let root = db::root_folders::create_with_kind(&app.state.db, "/tv".into(), library_id, "show")
+        .await
+        .unwrap();
+    db::entities::shows::ActiveModel {
+        tvdb_id: Set(Some(999999)),
+        tmdb_id: Set(Some(999999)),
+        metadata_provider: Set("tmdb".into()),
+        title: Set("Legacy Expanse".into()),
+        sort_title: Set("legacy expanse".into()),
+        year: Set(2020),
+        status: Set("continuing".into()),
+        series_type: Set("standard".into()),
+        folder_name: Set("the expanse".into()),
+        root_folder_id: Set(root.id),
+        monitored: Set(true),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    let sonarr = MockServer::start().await;
+    FakeSonarr::new().mount(&sonarr, 2).await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+
+    let preview = import(&app, id, "preview").await;
+    assert_eq!(created(&preview, "series"), 0, "{preview}");
+    assert_eq!(preview["series"]["skipped"], 1, "{preview}");
+    assert!(
+        preview["notes"].as_array().unwrap().iter().any(|note| note
+            .as_str()
+            .unwrap()
+            .contains("folder name is already used")),
+        "{preview}"
+    );
+    let run = import(&app, id, "run").await;
+    assert_eq!(created(&run, "series"), 0, "{run}");
+    assert_eq!(run["series"]["skipped"], 1, "{run}");
+    let stored = db::shows::list(&app.state.db).await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].folder_name, "the expanse");
+}
+
+#[tokio::test]
+async fn a_sonarr_import_skips_a_second_series_with_the_same_folder_name() {
+    let (app, _tmdb) = app().await;
+    let mut series: Vec<Value> = serde_json::from_str(SONARR_SERIES).unwrap();
+    let mut second = series[0].clone();
+    second["id"] = json!(8);
+    second["tvdbId"] = json!(280620);
+    second["tmdbId"] = json!(63640);
+    second["title"] = json!("The Expanse Remake");
+    second["sortTitle"] = json!("expanse remake");
+    second["folder"] = json!("THE EXPANSE");
+    second["path"] = json!("/tv/THE EXPANSE");
+    second["folders"] = json!([{
+        "language": { "id": 1, "name": "English" },
+        "folder": "THE EXPANSE"
+    }]);
+    series.push(second);
+    let sonarr = MockServer::start().await;
+    FakeSonarr::new()
+        .with("series", json!(series))
+        .mount(&sonarr, 2)
+        .await;
+    let id = add_sonarr_source(&app, "Main", &sonarr, None).await;
+
+    let preview = import(&app, id, "preview").await;
+    assert_eq!(created(&preview, "series"), 1, "{preview}");
+    assert_eq!(preview["series"]["skipped"], 1, "{preview}");
+    assert!(
+        preview["notes"].as_array().unwrap().iter().any(|note| note
+            .as_str()
+            .unwrap()
+            .contains("folder name is already used")),
+        "{preview}"
+    );
+    assert!(db::shows::list(&app.state.db).await.unwrap().is_empty());
+
+    let run = import(&app, id, "run").await;
+    assert_eq!(created(&run, "series"), 1, "{run}");
+    assert_eq!(run["series"]["skipped"], 1, "{run}");
+    let stored = db::shows::list(&app.state.db).await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].folder_name, "The Expanse");
 }
 
 /// An exclusion stops a show from being added. One already in the library

@@ -374,6 +374,11 @@ subtitles are the same for episode files.
 - Several show profiles share the show folder and the season folder. The
   target name must be unique in the folder, as for movies; the default
   templates contain `{Quality Full}`.
+- Two shows in one root folder cannot share a folder name, compared without
+  regard to case. The native add, Sonarr add, Sonarr import, adoption and
+  request fulfilment all refuse or skip the second show. Deleting a show with
+  `deleteFiles=true` keeps the folder on disk while another show still
+  references it.
 
 ### Naming templates for TV
 

@@ -14,6 +14,9 @@ pub struct Model {
     pub scene_name: Option<String>,
     pub media_info: Option<Json>,
     pub languages: Option<Json>,
+    /// Radarr indexer flags of the release the file came from. Null means
+    /// the flags are unknown.
+    pub indexer_flags: Option<Json>,
     pub movie_profile_id: Option<i32>,
     pub added_at: String,
 }

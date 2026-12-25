@@ -451,6 +451,7 @@ async fn create_with_episode_files_stores_the_show_and_its_files_together() {
         scene_name: None,
         languages: Vec::new(),
         episodes,
+        indexer_flags: None,
     };
     let show = db::shows::create_with_episode_files(
         &db,
@@ -516,6 +517,7 @@ async fn create_with_episode_files_rolls_back_for_an_unknown_episode() {
             scene_name: None,
             languages: Vec::new(),
             episodes: vec![(9, 9)],
+            indexer_flags: None,
         }],
     )
     .await;
@@ -562,6 +564,7 @@ async fn create_with_episode_files_rolls_back_when_unmonitoring_covered_episodes
             scene_name: None,
             languages: Vec::new(),
             episodes: vec![(1, 1)],
+            indexer_flags: None,
         }],
     )
     .await;
@@ -848,17 +851,114 @@ async fn create_stores_the_series_type_and_season_folder_it_is_given() {
     let mut daily = new_show(metadata(2001, "Daily Show"), root);
     daily.series_type = "daily".into();
     daily.season_folder = false;
+    daily.folder_name = "Daily Show".into();
     let daily = db::shows::create(&db, daily).await.unwrap();
     assert_eq!(daily.series_type, "daily");
     assert!(!daily.season_folder);
 
     let mut anime = new_show(metadata(2002, "Anime Show"), root);
     anime.series_type = "anime".into();
+    anime.folder_name = "Anime Show".into();
     let anime = db::shows::create(&db, anime).await.unwrap();
     assert_eq!(anime.series_type, "anime");
     assert!(anime.season_folder);
     let stored = db::shows::find(&db, anime.id).await.unwrap().unwrap();
     assert_eq!(stored.series_type, "anime");
+}
+
+#[tokio::test]
+async fn create_refuses_a_folder_name_taken_in_the_same_root_ignoring_case() {
+    let (db, _dir) = temp_db().await;
+    let root = root_folder(&db).await;
+    let other_root = root_folders::ActiveModel {
+        path: Set("/other".into()),
+        created_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap()
+    .id;
+
+    let mut first = new_show(metadata(2101, "First Show"), root);
+    first.folder_name = "Shared Show".into();
+    let first = db::shows::create(&db, first).await.unwrap();
+
+    let mut clash = new_show(metadata(2102, "Second Show"), root);
+    clash.folder_name = "SHARED SHOW".into();
+    assert!(matches!(
+        db::shows::create(&db, clash).await,
+        Err(db::shows::ShowError::FolderTaken)
+    ));
+    assert_eq!(db::shows::list(&db).await.unwrap().len(), 1);
+
+    // Another root folder may use the name, and the helper ignores the show
+    // itself when asked to.
+    let mut other = new_show(metadata(2103, "Other Show"), other_root);
+    other.folder_name = "Shared Show".into();
+    db::shows::create(&db, other).await.unwrap();
+    assert!(
+        db::shows::folder_taken(&db, root, "shared show", None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db::shows::folder_taken(&db, root, "shared show", Some(first.id))
+            .await
+            .unwrap()
+    );
+    assert!(
+        db::shows::folder_taken(&db, other_root, "shared show", None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db::shows::folder_taken(&db, root, "another show", None)
+            .await
+            .unwrap()
+    );
+
+    // A changed folder name frees the old name and takes the new one,
+    // ignoring case.
+    let mut row: shows::ActiveModel = first.into();
+    row.folder_name = Set("Renamed Show".into());
+    row.update(&db).await.unwrap();
+    let mut old_name = new_show(metadata(2104, "Old Name Show"), root);
+    old_name.folder_name = "Shared Show".into();
+    db::shows::create(&db, old_name).await.unwrap();
+    let mut renamed_clash = new_show(metadata(2105, "Renamed Clash Show"), root);
+    renamed_clash.folder_name = "renamed show".into();
+    assert!(matches!(
+        db::shows::create(&db, renamed_clash).await,
+        Err(db::shows::ShowError::FolderTaken)
+    ));
+}
+
+#[tokio::test]
+async fn create_refuses_a_folder_name_that_differs_only_by_separator() {
+    let (db, _dir) = temp_db().await;
+    let root = root_folder(&db).await;
+    let mut first = new_show(metadata(2151, "First Show"), root);
+    first.folder_name = r"Show\Sub".into();
+    let first = db::shows::create(&db, first).await.unwrap();
+
+    assert!(
+        db::shows::folder_taken(&db, root, "show/sub", None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db::shows::folder_taken(&db, root, "show/sub", Some(first.id))
+            .await
+            .unwrap()
+    );
+
+    let mut clash = new_show(metadata(2152, "Second Show"), root);
+    clash.folder_name = "Show/Sub".into();
+    assert!(matches!(
+        db::shows::create(&db, clash).await,
+        Err(db::shows::ShowError::FolderTaken)
+    ));
 }
 
 #[tokio::test]
@@ -929,6 +1029,7 @@ async fn claiming_an_episode_file_that_already_has_a_profile_is_refused() {
             release_group: None,
             scene_name: None,
             episode_ids: vec![episodes[0].id],
+            indexer_flags: None,
         },
     )
     .await
@@ -961,4 +1062,114 @@ async fn claiming_an_episode_file_that_already_has_a_profile_is_refused() {
     assert_eq!(stored[0].size, 10);
     assert_eq!(stored[0].quality_id, 3);
     assert_eq!(stored[0].scene_name.as_deref(), Some("Test.Show.S01E01"));
+}
+
+#[tokio::test]
+async fn claiming_an_episode_file_replaces_the_flags_of_the_earlier_release() {
+    let server = MockServer::start().await;
+    mount_show(&server).await;
+    let (db, _dir) = temp_db().await;
+    let show = create_show(&db, &tmdb(&server)).await;
+    let episodes = db::shows::episodes_of(&db, show.id).await.unwrap();
+    let file = db::shows::create_episode_file(
+        &db,
+        &db::shows::NewEpisodeFile {
+            show_id: show.id,
+            show_profile_id: None,
+            relative_path: "Season 1/Test Show - S01E01.mkv".into(),
+            size: 10,
+            quality_id: 3,
+            release_group: None,
+            scene_name: None,
+            episode_ids: vec![episodes[0].id],
+            indexer_flags: Some(vec![1]),
+        },
+    )
+    .await
+    .unwrap();
+    let profile_id = db::shows::profiles_of(&db, show.id).await.unwrap()[0].id;
+    let claimed = db::shows::claim_episode_file_with_flags(
+        &db,
+        db::shows::ClaimEpisodeFile {
+            file_id: file.id,
+            show_profile_id: profile_id,
+            size: 10,
+            quality_id: 3,
+            release_group: None,
+            scene_name: Some("Test.Show.S01E01"),
+            indexer_flags: Some(&[32]),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(claimed.indexer_flags, Some(serde_json::json!([32])));
+}
+
+#[tokio::test]
+async fn adopting_existing_episode_files_fills_only_missing_indexer_flags() {
+    let server = MockServer::start().await;
+    mount_show(&server).await;
+    let (db, _dir) = temp_db().await;
+    let show = create_show(&db, &tmdb(&server)).await;
+    let episodes = db::shows::episodes_of(&db, show.id).await.unwrap();
+    let kept = db::shows::create_episode_file(
+        &db,
+        &db::shows::NewEpisodeFile {
+            show_id: show.id,
+            show_profile_id: None,
+            relative_path: "Season 1/Test Show - S01E01.mkv".into(),
+            size: 10,
+            quality_id: 3,
+            release_group: None,
+            scene_name: None,
+            episode_ids: vec![episodes[0].id],
+            indexer_flags: Some(vec![1]),
+        },
+    )
+    .await
+    .unwrap();
+    let filled = db::shows::create_episode_file(
+        &db,
+        &db::shows::NewEpisodeFile {
+            show_id: show.id,
+            show_profile_id: None,
+            relative_path: "Season 1/Test Show - S01E02.mkv".into(),
+            size: 10,
+            quality_id: 3,
+            release_group: None,
+            scene_name: None,
+            episode_ids: vec![episodes[1].id],
+            indexer_flags: None,
+        },
+    )
+    .await
+    .unwrap();
+    let file = |relative: &str, episodes: Vec<(i32, i32)>, flags: Vec<i32>| {
+        db::shows::AdoptedEpisodeFile {
+            relative_path: relative.into(),
+            size: 10,
+            quality_id: 3,
+            release_group: None,
+            scene_name: None,
+            languages: Vec::new(),
+            episodes,
+            indexer_flags: Some(flags),
+        }
+    };
+    let inserted = db::shows::adopt_episode_files(
+        &db,
+        show.id,
+        &[
+            file("Season 1/Test Show - S01E01.mkv", vec![(1, 1)], vec![2]),
+            file("Season 1/Test Show - S01E02.mkv", vec![(1, 2)], vec![32]),
+        ],
+    )
+    .await
+    .unwrap();
+    assert!(inserted.is_empty());
+    let files = db::shows::files_of(&db, show.id).await.unwrap();
+    let kept = files.iter().find(|row| row.id == kept.id).unwrap();
+    assert_eq!(kept.indexer_flags, Some(serde_json::json!([1])));
+    let filled = files.iter().find(|row| row.id == filled.id).unwrap();
+    assert_eq!(filled.indexer_flags, Some(serde_json::json!([32])));
 }

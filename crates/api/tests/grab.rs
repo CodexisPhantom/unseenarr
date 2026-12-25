@@ -5,7 +5,10 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, EntityTrait, Set};
-use db::entities::{history, movie_tags, quality_profiles, root_folders, tags};
+use db::entities::{
+    custom_formats, history, movie_files, movie_profiles, movie_tags,
+    quality_profile_custom_formats, quality_profiles, root_folders, tags,
+};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -247,6 +250,7 @@ fn cached_release(movie_id: i32, movie_profile_id: i32, accepted: bool) -> Cache
         indexer_name: "Alpha".to_owned(),
         guid: "guid:matrix".to_owned(),
         title: "The.Matrix.1999.1080p.BluRay".to_owned(),
+        indexer_flags: Vec::new(),
         download_url: None,
         magnet_url: Some(format!(
             "magnet:?xt=urn:btih:{HASH}&dn=The.Matrix.1999.1080p.BluRay"
@@ -267,10 +271,9 @@ async fn grab_sends_the_release_with_the_client_category_and_records_it() {
     let app = App::new(SearchCache::new()).await;
     let (movie_id, movie_profile_id) = app.seed_movie().await;
     let client_id = app.add_client(&server).await;
-    app.state.search_cache.insert(
-        "rel1".into(),
-        cached_release(movie_id, movie_profile_id, true),
-    );
+    let mut release = cached_release(movie_id, movie_profile_id, true);
+    release.indexer_flags = vec![1, 32];
+    app.state.search_cache.insert("rel1".into(), release);
     let (status, reply) = app
         .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
         .await;
@@ -285,6 +288,7 @@ async fn grab_sends_the_release_with_the_client_category_and_records_it() {
     assert_eq!(download.client_download_id, HASH);
     assert_eq!(download.movie_profile_id, Some(movie_profile_id));
     assert_eq!(download.release_title, "The.Matrix.1999.1080p.BluRay");
+    assert_eq!(download.indexer_flags, Some(json!([1, 32])));
     let entries = history::Entity::find().all(&app.state.db).await.unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].event, "grabbed");
@@ -560,6 +564,7 @@ async fn a_grab_once_the_cutoff_is_met_is_refused() {
             release_group: None,
             edition: None,
             languages: Vec::new(),
+            indexer_flags: None,
         }],
     )
     .await
@@ -635,6 +640,7 @@ async fn a_refused_recheck_leaves_a_shared_client_item_and_sends_nothing() {
             release_group: None,
             edition: None,
             languages: Vec::new(),
+            indexer_flags: None,
         }],
     )
     .await
@@ -683,6 +689,110 @@ async fn a_refused_recheck_leaves_a_shared_client_item_and_sends_nothing() {
     server.verify().await;
 }
 
+/// A cached movie release whose flags scored it at search time is rechecked
+/// with its flags ignored when the existing file's flags are unknown.
+#[tokio::test]
+async fn a_grab_recheck_ignores_flags_when_the_movie_file_flags_are_unknown() {
+    let server = MockServer::start().await;
+    mount_qbittorrent(&server, 200, 0).await;
+    let app = App::new(SearchCache::new()).await;
+    let (movie_id, movie_profile_id) = app.seed_movie().await;
+    app.add_client(&server).await;
+    let format = custom_formats::ActiveModel {
+        name: Set("FreeLeech".into()),
+        media_kind: Set("movie".into()),
+        include_when_renaming: Set(false),
+        specifications: Set(json!([{
+            "name": "FreeLeech",
+            "implementation": "IndexerFlagSpecification",
+            "negate": false,
+            "required": true,
+            "fields": [{ "name": "value", "value": 1 }]
+        }])),
+        trash_id: Set(None),
+        trash_synced: Set(false),
+        created_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    let link = movie_profiles::Entity::find_by_id(movie_profile_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let profile_model = quality_profiles::Entity::find_by_id(link.quality_profile_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut profile: quality_profiles::ActiveModel = profile_model.into();
+    profile.upgrade_allowed = Set(true);
+    profile.cutoff_quality_id = Set(7);
+    profile.min_format_score = Set(0);
+    profile.cutoff_format_score = Set(200);
+    profile.min_upgrade_format_score = Set(1);
+    profile.items = Set(json!([
+        { "type": "quality", "qualityId": 3, "allowed": true },
+        { "type": "quality", "qualityId": 7, "allowed": true }
+    ]));
+    profile.update(&app.state.db).await.unwrap();
+    quality_profile_custom_formats::ActiveModel {
+        quality_profile_id: Set(link.quality_profile_id),
+        custom_format_id: Set(format.id),
+        score: Set(100),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    let file_ids = db::movies::adopt_files(
+        &app.state.db,
+        movie_id,
+        &[db::movies::NewFile {
+            relative_path: "The.Matrix.1999.1080p.BluRay.mkv".into(),
+            size: 5_000_000_000,
+            quality_id: 7,
+            scene_name: Some("The.Matrix.1999.1080p.BluRay".into()),
+            release_group: None,
+            edition: None,
+            languages: Vec::new(),
+            indexer_flags: None,
+        }],
+    )
+    .await
+    .unwrap();
+    db::movies::set_managed_file(&app.state.db, movie_profile_id, Some(file_ids[0]))
+        .await
+        .unwrap();
+    let mut release = cached_release(movie_id, movie_profile_id, true);
+    release.indexer_flags = vec![1];
+    release.custom_format_score = 100;
+    app.state.search_cache.insert("rel1".into(), release);
+
+    let (status, reply) = app
+        .owner(Method::POST, GRAB, Some(json!({ "id": "rel1" })))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert!(
+        reply["detail"]
+            .as_str()
+            .unwrap()
+            .contains("does not upgrade"),
+        "{reply}"
+    );
+    assert!(
+        movie_files::Entity::find()
+            .all(&app.state.db)
+            .await
+            .unwrap()
+            .len()
+            == 1
+    );
+    server.verify().await;
+}
+
 /// A PROPER of the same quality and format score replaces a file at the
 /// cutoff, so its grab passes the recheck.
 #[tokio::test]
@@ -703,6 +813,7 @@ async fn a_proper_grab_upgrades_a_movie_file_at_cutoff() {
             release_group: None,
             edition: None,
             languages: Vec::new(),
+            indexer_flags: None,
         }],
     )
     .await

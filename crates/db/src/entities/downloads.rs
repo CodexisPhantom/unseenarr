@@ -13,6 +13,9 @@ pub struct Model {
     pub download_client_id: Option<i32>,
     pub client_download_id: String,
     pub release_title: String,
+    /// Radarr indexer flags of the grabbed release. Null on rows created
+    /// before flags were stored, which means the flags are unknown.
+    pub indexer_flags: Option<Json>,
     pub quality_id: i32,
     pub custom_format_score: i32,
     pub size: i64,

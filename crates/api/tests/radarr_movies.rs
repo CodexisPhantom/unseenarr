@@ -1768,6 +1768,129 @@ async fn post_movie_skips_search_when_search_run_is_scoped_to_another_library() 
 }
 
 #[tokio::test]
+async fn radarr_quality_profile_list_and_movie_writes_only_use_movie_profiles() {
+    let (lib, _server) = write_lib(&[
+        "library:add",
+        "library:edit",
+        "library:read",
+        "profiles:read",
+    ])
+    .await;
+    let show_profile = db::profiles::list_for_kind(&lib.app.state.db, db::profiles::SHOW)
+        .await
+        .unwrap()
+        .first()
+        .expect("seeded show profile")
+        .id;
+
+    // The Radarr list holds only movie profiles.
+    let listed = lib
+        .app
+        .send(req("/radarr/api/v3/qualityprofile", &lib.key))
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let profiles = listed.body.as_array().unwrap();
+    assert!(
+        profiles.iter().any(|profile| profile["id"] == lib.profile),
+        "{}",
+        listed.body
+    );
+    assert!(
+        profiles.iter().all(|profile| profile["id"] != show_profile),
+        "{}",
+        listed.body
+    );
+
+    // Adding a movie with a show profile is a validation error and stores
+    // nothing.
+    let mut add = seerr_add_body(&lib, true, false);
+    add["qualityProfileId"] = json!(show_profile);
+    add["profileId"] = json!(show_profile);
+    let rejected = lib
+        .app
+        .send(post_json("/radarr/api/v3/movie", &lib.key, add))
+        .await;
+    assert_eq!(rejected.status, StatusCode::BAD_REQUEST, "{rejected:?}");
+    let errors = rejected.body.as_array().expect("validation array");
+    assert_eq!(errors.len(), 1, "{}", rejected.body);
+    assert_eq!(errors[0]["propertyName"], "qualityProfileId");
+    assert_eq!(errors[0]["severity"], "error");
+    assert!(
+        errors[0]["errorMessage"]
+            .as_str()
+            .is_some_and(|message| message.contains("movie quality profile")),
+        "{}",
+        rejected.body
+    );
+    assert!(
+        db::movies::find_movie_by_tmdb_id(&lib.app.state.db, 603)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let created = lib
+        .app
+        .send(post_json(
+            "/radarr/api/v3/movie",
+            &lib.key,
+            seerr_add_body(&lib, true, false),
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.body["id"].as_i64().unwrap();
+
+    // Both single edit forms reject a show profile.
+    let via_body = lib
+        .app
+        .send(put_json(
+            "/radarr/api/v3/movie",
+            &lib.key,
+            json!({ "id": id, "qualityProfileId": show_profile, "monitored": false }),
+        ))
+        .await;
+    assert_eq!(via_body.status, StatusCode::BAD_REQUEST, "{via_body:?}");
+    assert_eq!(via_body.body[0]["propertyName"], "qualityProfileId");
+
+    let via_path = lib
+        .app
+        .send(put_json(
+            &format!("/radarr/api/v3/movie/{id}"),
+            &lib.key,
+            json!({ "qualityProfileId": show_profile, "monitored": false }),
+        ))
+        .await;
+    assert_eq!(via_path.status, StatusCode::BAD_REQUEST, "{via_path:?}");
+    assert_eq!(via_path.body[0]["propertyName"], "qualityProfileId");
+
+    let bulk = lib
+        .app
+        .send(put_json(
+            "/radarr/api/v3/movie/editor",
+            &lib.key,
+            json!({ "movieIds": [id], "qualityProfileId": show_profile }),
+        ))
+        .await;
+    assert_eq!(bulk.status, StatusCode::BAD_REQUEST, "{bulk:?}");
+    assert_eq!(bulk.body[0]["propertyName"], "qualityProfileId");
+
+    // The rejected edits changed nothing and attached no show profile.
+    let unchanged = lib
+        .app
+        .send(req(&format!("/radarr/api/v3/movie/{id}"), &lib.key))
+        .await;
+    assert_eq!(unchanged.status, StatusCode::OK, "{}", unchanged.body);
+    assert_eq!(unchanged.body["monitored"], true);
+    assert_eq!(unchanged.body["qualityProfileId"], lib.profile);
+    let native = lib
+        .app
+        .send(native_get(format!("/api/v1/movies/{id}"), &lib.app.owner))
+        .await;
+    assert_eq!(native.status, StatusCode::OK, "{native:?}");
+    assert_eq!(native.body["profiles"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn put_movie_updates_monitored_tags_and_second_profile() {
     let (lib, _server) = write_lib(&["library:add", "library:edit", "library:read"]).await;
 

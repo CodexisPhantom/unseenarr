@@ -69,6 +69,7 @@ fn file_custom_formats(
     } else {
         code_language_ids(&stored_languages, original_language)
     };
+    let stored_flags = crate::releases::stored_indexer_flags(file.indexer_flags.as_ref());
     let mut info = release_info_from_parsed(
         name,
         &parsed,
@@ -77,6 +78,7 @@ fn file_custom_formats(
         &[],
         Some(movie_year),
     );
+    info.indexer_flags = stored_flags.as_deref();
     if let Some(group) = file.release_group.as_deref() {
         info.release_group = Some(group);
     }
@@ -729,14 +731,11 @@ async fn check_tags_compat(state: &AppState, ids: &[i32]) -> Result<(), CompatEr
 }
 
 async fn check_profile_compat(state: &AppState, id: i32) -> Result<(), CompatError> {
-    if db::profiles::find(&state.db, id)
-        .await
-        .map_err(db_failed)?
-        .is_none()
-    {
+    let found = db::profiles::find(&state.db, id).await.map_err(db_failed)?;
+    if !found.is_some_and(|profile| profile.media_kind == db::profiles::MOVIE) {
         return Err(CompatError::validation(
             "qualityProfileId",
-            "must be the id of an existing quality profile",
+            "must be the id of an existing movie quality profile",
         ));
     }
     Ok(())
@@ -1082,15 +1081,7 @@ pub async fn bulk_update_movies(
     tag_ids.extend(update.remove_tags.iter().copied());
     check_tags_compat(&state, &tag_ids).await?;
     if let Some(profile_id) = update.quality_profile_id {
-        let found = db::profiles::find(&state.db, profile_id)
-            .await
-            .map_err(db_failed)?;
-        if !found.is_some_and(|profile| profile.media_kind == db::profiles::MOVIE) {
-            return Err(CompatError::validation(
-                "qualityProfileId",
-                "must be the id of an existing movie quality profile",
-            ));
-        }
+        check_profile_compat(&state, profile_id).await?;
     }
     let stored = db::movies::find_by_ids(&state.db, &ids)
         .await
@@ -1394,6 +1385,7 @@ mod tests {
             media_info: None,
             languages: None,
             movie_profile_id: None,
+            indexer_flags: None,
             added_at: String::new(),
         }
     }
@@ -1417,6 +1409,40 @@ mod tests {
     fn no_matching_format_scores_zero() {
         let formats = [scored("x265", "x265", 5)];
         let (matched, score) = file_custom_formats(&file(), 2020, None, &resources(), &formats);
+        assert!(matched.is_empty());
+        assert_eq!(score, Some(0));
+    }
+
+    #[test]
+    fn stored_indexer_flags_score_and_null_flags_ignore_flag_conditions() {
+        let specifications: Vec<Specification> = serde_json::from_value(serde_json::json!([{
+            "name": "FreeLeech",
+            "implementation": "IndexerFlagSpecification",
+            "negate": false,
+            "required": true,
+            "fields": [{ "name": "value", "value": 1 }]
+        }]))
+        .unwrap();
+        let formats = [ScoredFormat {
+            format: CustomFormat {
+                include_custom_format_when_renaming: false,
+                name: "FreeLeech".to_owned(),
+                kind: MediaKind::Movie,
+                specifications,
+            },
+            score: 100,
+        }];
+        let resources = HashMap::from([("FreeLeech".to_owned(), resource(1, "FreeLeech"))]);
+
+        let mut known = file();
+        known.indexer_flags = Some(serde_json::json!([1]));
+        let (matched, score) = file_custom_formats(&known, 2020, None, &resources, &formats);
+        assert_eq!(matched, vec![resource(1, "FreeLeech")]);
+        assert_eq!(score, Some(100));
+
+        let mut unknown = file();
+        unknown.indexer_flags = None;
+        let (matched, score) = file_custom_formats(&unknown, 2020, None, &resources, &formats);
         assert!(matched.is_empty());
         assert_eq!(score, Some(0));
     }

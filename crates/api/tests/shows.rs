@@ -3,7 +3,7 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use better_auth::seaorm::sea_orm::{ActiveModelTrait, Set};
-use db::entities::{role_permissions, roles, user_roles};
+use db::entities::{role_permissions, roles, shows, user_roles};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -208,11 +208,11 @@ fn episode(id: i64, number: i64, name: &str, air_date: Value) -> Value {
     json!({ "id": id, "episode_number": number, "name": name, "overview": "", "air_date": air_date, "runtime": 45 })
 }
 
-fn show_details_for(id: i64) -> Value {
+fn show_details_named(id: i64, title: &str) -> Value {
     json!({
         "id": id,
-        "name": format!("Test Show {id}"),
-        "original_name": format!("Test Show {id} (Original)"),
+        "name": title,
+        "original_name": format!("{title} (Original)"),
         "overview": "A show for tests.",
         "first_air_date": "2020-01-01",
         "poster_path": format!("/show{id}.jpg"),
@@ -229,15 +229,23 @@ fn show_details_for(id: i64) -> Value {
     })
 }
 
+fn show_details_for(id: i64) -> Value {
+    show_details_named(id, &format!("Test Show {id}"))
+}
+
 fn show_details() -> Value {
     show_details_for(1001)
 }
 
 async fn tmdb_show_for(server: &MockServer, id: i64) {
+    tmdb_show_named(server, id, &format!("Test Show {id}")).await;
+}
+
+async fn tmdb_show_named(server: &MockServer, id: i64, title: &str) {
     Mock::given(method("GET"))
         .and(path(format!("/3/tv/{id}")))
         .and(query_param("append_to_response", "external_ids"))
-        .respond_with(json_body(&show_details_for(id).to_string(), 200))
+        .respond_with(json_body(&show_details_named(id, title).to_string(), 200))
         .mount(server)
         .await;
     // Episode TMDB ids are globally unique, so each show gets its own range.
@@ -1574,6 +1582,90 @@ async fn a_show_can_be_added_without_season_folders_and_patched_back() {
         .await;
     assert_eq!(status, StatusCode::OK, "{patched}");
     assert_eq!(patched["seasonFolder"], true);
+}
+
+#[tokio::test]
+async fn adding_a_second_show_with_the_same_folder_is_a_409() {
+    let server = MockServer::start().await;
+    tmdb_show_named(&server, 1001, "Battlestar Galactica").await;
+    tmdb_show_named(&server, 1002, "BATTLESTAR GALACTICA").await;
+    let lib = library(&server).await;
+
+    let first = add_in(&lib, 1001, lib.root, "all").await;
+    assert_eq!(first["folderName"], "Battlestar Galactica");
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::POST,
+            SHOWS,
+            Some(json!({ "tmdbId": 1002, "rootFolderId": lib.root })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "folder_taken");
+    assert_eq!(
+        reply["title"],
+        "Another show in this root folder has the same folder name"
+    );
+    assert_eq!(db::shows::list(&lib.app.state.db).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn deleting_a_show_keeps_a_folder_another_show_still_uses() {
+    let server = MockServer::start().await;
+    tmdb_show(&server).await;
+    let lib = library(&server).await;
+    let first = add(&lib, "all").await;
+    let first_id = first["id"].as_i64().unwrap() as i32;
+    let folder = lib.dir.path().join(first["folderName"].as_str().unwrap());
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("ep.mkv"), b"video").unwrap();
+
+    // A library created before the clash check could share one folder
+    // between two shows, including names that differ only by case.
+    let second = shows::ActiveModel {
+        tvdb_id: Set(Some(9002)),
+        tmdb_id: Set(Some(9002)),
+        metadata_provider: Set("tmdb".into()),
+        title: Set("Test Show 1001 Remake".into()),
+        sort_title: Set("test show 1001 remake".into()),
+        year: Set(2020),
+        status: Set("continuing".into()),
+        series_type: Set("standard".into()),
+        folder_name: Set("TEST SHOW 1001".into()),
+        root_folder_id: Set(lib.root as i32),
+        monitored: Set(true),
+        added_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&lib.app.state.db)
+    .await
+    .unwrap();
+
+    let (status, reply) = lib
+        .app
+        .owner(
+            Method::DELETE,
+            &format!("{SHOWS}/{first_id}?deleteFiles=true"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    assert!(folder.join("ep.mkv").exists(), "the shared folder stays");
+    assert!(
+        db::shows::find(&lib.app.state.db, first_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db::shows::find(&lib.app.state.db, second.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[tokio::test]

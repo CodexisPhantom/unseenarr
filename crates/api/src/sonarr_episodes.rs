@@ -297,8 +297,10 @@ pub(crate) async fn load_file_details(
             } else {
                 code_language_ids(&stored_languages, None)
             };
+            let stored_flags = crate::releases::stored_indexer_flags(file.indexer_flags.as_ref());
             let mut info =
                 release_info_from_parsed_tv(name, &parsed, &language_ids, file.size, &[]);
+            info.indexer_flags = stored_flags.as_deref();
             if let Some(group) = file.release_group.as_deref() {
                 info.release_group = Some(group);
             }
@@ -314,6 +316,7 @@ pub(crate) async fn load_file_details(
                         quality: Quality::from_id(file.quality_id).unwrap_or(Quality::Unknown),
                         version: parsed.version,
                         custom_format_score: entry.custom_format_score,
+                        indexer_flags_known: stored_flags.is_some(),
                     },
                 );
             }

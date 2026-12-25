@@ -13,7 +13,7 @@ use db::entities::{
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
-use wiremock::matchers::{body_string_contains, method, path, query_param};
+use wiremock::matchers::{body_string_contains, method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const HOST: &str = "unseenarr.test";
@@ -437,6 +437,7 @@ async fn add_show_file(
             release_group: None,
             scene_name: Some(scene_name.into()),
             episode_ids,
+            indexer_flags: None,
         },
     )
     .await
@@ -568,6 +569,32 @@ async fn mount_qbittorrent(server: &MockServer, adds: u64) {
         .and(path("/api/v2/torrents/add"))
         .and(body_string_contains(CATEGORY))
         .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .expect(adds)
+        .mount(server)
+        .await;
+}
+
+async fn mount_qbittorrent_add_failure(server: &MockServer, adds: u64) {
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "SID=abc; path=/")
+                .set_body_string("Ok."),
+        )
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/categories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            CATEGORY: { "name": CATEGORY, "savePath": "/downloads" },
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .and(body_string_contains(CATEGORY))
+        .respond_with(ResponseTemplate::new(500))
         .expect(adds)
         .mount(server)
         .await;
@@ -932,6 +959,7 @@ async fn a_grab_for_an_episode_at_its_cutoff_is_refused() {
             scene_name: Some("Example.Show.S01E02.1080p.Bluray.x264-GRP".into()),
             languages: Vec::new(),
             episodes: vec![(1, 2)],
+            indexer_flags: None,
         }],
     )
     .await
@@ -1011,6 +1039,7 @@ async fn a_pack_grab_is_accepted_while_one_covered_episode_is_wanted() {
                 scene_name: Some("Example.Show.S01E01.1080p.Bluray.x264-GRP".into()),
                 languages: Vec::new(),
                 episodes: vec![(1, 1)],
+                indexer_flags: None,
             },
             db::shows::AdoptedEpisodeFile {
                 relative_path: "Season 1/Example.Show.S01E02.1080p.Bluray.x264-GRP.mkv".into(),
@@ -1020,6 +1049,7 @@ async fn a_pack_grab_is_accepted_while_one_covered_episode_is_wanted() {
                 scene_name: Some("Example.Show.S01E02.1080p.Bluray.x264-GRP".into()),
                 languages: Vec::new(),
                 episodes: vec![(1, 2)],
+                indexer_flags: None,
             },
         ],
     )
@@ -1090,6 +1120,7 @@ async fn a_pack_grab_is_refused_when_no_covered_episode_is_wanted() {
             )),
             languages: Vec::new(),
             episodes: vec![(1, number)],
+            indexer_flags: None,
         })
         .collect();
     db::shows::adopt_episode_files(&app.state.db, show_id, &files)
@@ -1153,6 +1184,7 @@ async fn a_grab_that_is_still_a_valid_upgrade_is_accepted() {
             scene_name: Some("Example.Show.S01E02.1080p.WEBDL.x264-GRP".into()),
             languages: Vec::new(),
             episodes: vec![(1, 2)],
+            indexer_flags: None,
         }],
     )
     .await
@@ -1917,6 +1949,192 @@ async fn a_season_search_scores_a_pack_with_a_show_custom_format() {
 }
 
 #[tokio::test]
+async fn a_missing_search_grabs_once_per_show_profile_and_counts_each_search() {
+    let torznab = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &torznab,
+        feed_many(&[
+            (
+                "Example.Show.S01E01.1080p.BluRay.x264-GRP",
+                "guid-profile-primary",
+                5_000_000_000,
+                HASH,
+            ),
+            (
+                "Example.Show.S01E01.1080p.WEBDL.x264-GRP",
+                "guid-profile-second",
+                5_000_000_000,
+                HASH2,
+            ),
+        ]),
+        2,
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 2).await;
+
+    let app = App::new().await;
+    let (show_id, _episode_ids) = seed_show(&app.state, "/shows-missing-profiles").await;
+    add_indexer(&app.state, &torznab).await;
+    add_client(&app.state, &qbittorrent).await;
+    let (primary, primary_quality) = attach_show_profile(&app, show_id, None).await;
+    let (second, second_quality) = attach_show_profile(&app, show_id, Some("Second")).await;
+    set_show_profile_quality(&app.state, primary_quality, 7).await;
+    set_show_profile_quality(&app.state, second_quality, 3).await;
+    db::settings::set_i64(&app.state.db, api::missing_search::INDEXER_DELAY_KEY, 0)
+        .await
+        .unwrap();
+    db::settings::set_i64(
+        &app.state.db,
+        api::missing_search::MISSING_SEARCH_LIMIT_KEY,
+        1,
+    )
+    .await
+    .unwrap();
+
+    let first = api::missing_search::run(&app.state).await.unwrap();
+    assert_eq!(
+        first.searched, 1,
+        "one profile search counts against the limit"
+    );
+    assert_eq!(first.grabbed, 1);
+    let rows = downloads::Entity::find().all(&app.state.db).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].show_profile_id, Some(primary));
+    assert_eq!(
+        rows[0].release_title,
+        "Example.Show.S01E01.1080p.BluRay.x264-GRP"
+    );
+
+    let second_run = api::missing_search::run(&app.state).await.unwrap();
+    assert_eq!(second_run.searched, 1);
+    assert_eq!(second_run.grabbed, 1);
+    let rows = downloads::Entity::find().all(&app.state.db).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    let second_row = rows
+        .iter()
+        .find(|row| row.show_profile_id == Some(second))
+        .expect("the second profile grab is recorded");
+    assert_eq!(
+        second_row.release_title,
+        "Example.Show.S01E01.1080p.WEBDL.x264-GRP"
+    );
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn a_show_profile_search_does_not_use_another_profiles_episode_time() {
+    let torznab = MockServer::start().await;
+    mount_torznab_tvsearch(&torznab, feed_many(&[]), 2).await;
+
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_show(&app.state, "/shows-missing-order").await;
+    add_indexer(&app.state, &torznab).await;
+    let (primary, primary_quality) = attach_show_profile(&app, show_id, None).await;
+    let (second, second_quality) = attach_show_profile(&app, show_id, Some("Second")).await;
+    set_show_profile_quality(&app.state, primary_quality, 7).await;
+    set_show_profile_quality(&app.state, second_quality, 3).await;
+    db::settings::set_i64(&app.state.db, api::missing_search::INDEXER_DELAY_KEY, 0)
+        .await
+        .unwrap();
+    db::settings::set_i64(
+        &app.state.db,
+        api::missing_search::MISSING_SEARCH_LIMIT_KEY,
+        1,
+    )
+    .await
+    .unwrap();
+    db::shows::mark_show_episodes_searched(
+        &app.state.db,
+        Some(second),
+        &[episode_ids[0]],
+        "2026-01-02T00:00:00.000Z",
+    )
+    .await
+    .unwrap();
+
+    let summary = api::missing_search::run(&app.state).await.unwrap();
+    assert!(summary.searched >= 1, "{summary:?}");
+    let primary_times = db::shows::profile_episode_search_times(&app.state.db, &[primary])
+        .await
+        .unwrap();
+    assert!(
+        primary_times.contains_key(&(primary, episode_ids[0])),
+        "the primary profile starts at the first episode: {primary_times:?}"
+    );
+    assert!(
+        !primary_times.contains_key(&(primary, episode_ids[1])),
+        "the secondary profile's episode time does not move the primary profile"
+    );
+}
+
+#[tokio::test]
+async fn a_manual_show_search_grabs_for_each_show_profile() {
+    let torznab = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &torznab,
+        feed_many(&[
+            (
+                "Example.Show.S01E01.1080p.BluRay.x264-GRP",
+                "guid-manual-profile-primary",
+                5_000_000_000,
+                HASH,
+            ),
+            (
+                "Example.Show.S01E01.1080p.WEBDL.x264-GRP",
+                "guid-manual-profile-second",
+                5_000_000_000,
+                HASH2,
+            ),
+        ]),
+        2,
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 2).await;
+
+    let app = App::new().await;
+    let (show_id, _episode_ids) =
+        seed_show_titled(&app.state, "/shows-manual-profiles", "Example Show", &[1]).await;
+    add_indexer(&app.state, &torznab).await;
+    add_client(&app.state, &qbittorrent).await;
+    let (primary, primary_quality) = attach_show_profile(&app, show_id, None).await;
+    let (second, second_quality) = attach_show_profile(&app, show_id, Some("Second")).await;
+    set_show_profile_quality(&app.state, primary_quality, 7).await;
+    set_show_profile_quality(&app.state, second_quality, 3).await;
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            &format!("/api/v1/shows/{show_id}/search"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["searched"], 2, "{reply}");
+    assert_eq!(reply["grabbed"], 2, "{reply}");
+    let rows = downloads::Entity::find().all(&app.state.db).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    let primary_row = rows
+        .iter()
+        .find(|row| row.show_profile_id == Some(primary))
+        .expect("the primary profile grab is recorded");
+    assert_eq!(
+        primary_row.release_title,
+        "Example.Show.S01E01.1080p.BluRay.x264-GRP"
+    );
+    let second_row = rows
+        .iter()
+        .find(|row| row.show_profile_id == Some(second))
+        .expect("the second profile grab is recorded");
+    assert_eq!(
+        second_row.release_title,
+        "Example.Show.S01E01.1080p.WEBDL.x264-GRP"
+    );
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
 async fn a_missing_aired_episode_is_searched_automatically() {
     let torznab = MockServer::start().await;
     mount_torznab_tvsearch(
@@ -1995,6 +2213,192 @@ async fn missing_tv_search_rejects_a_tagged_indexer_without_a_shared_show_tag() 
         rows[0].release_title,
         "Example.Show.S01E02.1080p.WEBDL.x264-OPEN"
     );
+}
+
+#[tokio::test]
+async fn rss_sync_grabs_a_release_for_each_show_profile() {
+    let torznab = MockServer::start().await;
+    mount_rss_torznab(
+        &torznab,
+        feed_many(&[
+            (
+                "Example.Show.S01E01.1080p.BluRay.x264-GRP",
+                "guid-rss-profile-primary",
+                5_000_000_000,
+                HASH,
+            ),
+            (
+                "Example.Show.S01E01.1080p.WEBDL.x264-GRP",
+                "guid-rss-profile-second",
+                5_000_000_000,
+                HASH2,
+            ),
+        ]),
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 2).await;
+
+    let app = App::new().await;
+    let (show_id, _episode_ids) = seed_show(&app.state, "/shows-rss-profiles").await;
+    add_indexer(&app.state, &torznab).await;
+    add_client(&app.state, &qbittorrent).await;
+    let (primary, primary_quality) = attach_show_profile(&app, show_id, None).await;
+    let (second, second_quality) = attach_show_profile(&app, show_id, Some("Second")).await;
+    set_show_profile_quality(&app.state, primary_quality, 7).await;
+    set_show_profile_quality(&app.state, second_quality, 3).await;
+
+    api::rss::run(&app.state).await.unwrap();
+
+    let rows = downloads::Entity::find().all(&app.state.db).await.unwrap();
+    assert_eq!(rows.len(), 2, "RSS sync grabs once for each show profile");
+    let primary_row = rows
+        .iter()
+        .find(|row| row.show_profile_id == Some(primary))
+        .expect("the primary profile grab is recorded");
+    assert_eq!(
+        primary_row.release_title,
+        "Example.Show.S01E01.1080p.BluRay.x264-GRP"
+    );
+    let second_row = rows
+        .iter()
+        .find(|row| row.show_profile_id == Some(second))
+        .expect("the second profile grab is recorded");
+    assert_eq!(
+        second_row.release_title,
+        "Example.Show.S01E01.1080p.WEBDL.x264-GRP"
+    );
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn rss_sync_scores_another_show_profile_when_one_profile_fails() {
+    let torznab = MockServer::start().await;
+    mount_rss_torznab(
+        &torznab,
+        feed(
+            "Example.Show.S01E01.1080p.BluRay.x264-GRP",
+            "guid-rss-profile-score-fail",
+            5_000_000_000,
+        ),
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+
+    let app = App::new().await;
+    let (show_id, _episode_ids) = seed_show(&app.state, "/shows-rss-profile-fail").await;
+    add_indexer(&app.state, &torznab).await;
+    add_client(&app.state, &qbittorrent).await;
+    let (_primary, primary_quality) = attach_show_profile(&app, show_id, None).await;
+    let (second, second_quality) = attach_show_profile(&app, show_id, Some("Second")).await;
+    set_show_profile_quality(&app.state, second_quality, 7).await;
+    let mut primary_profile: quality_profiles::ActiveModel =
+        quality_profiles::Entity::find_by_id(primary_quality)
+            .one(&app.state.db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+    primary_profile.items = Set(json!({ "not": "a list" }));
+    primary_profile.update(&app.state.db).await.unwrap();
+
+    api::rss::run(&app.state).await.unwrap();
+
+    let rows = downloads::Entity::find().all(&app.state.db).await.unwrap();
+    assert_eq!(rows.len(), 1, "the valid profile still grabs");
+    assert_eq!(rows[0].show_profile_id, Some(second));
+    assert_eq!(
+        rows[0].release_title,
+        "Example.Show.S01E01.1080p.BluRay.x264-GRP"
+    );
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn rss_sync_keeps_a_retry_indexer_when_another_profile_fails() {
+    let torznab = MockServer::start().await;
+    mount_rss_torznab(
+        &torznab,
+        feed(
+            "Example.Show.S01E01.1080p.BluRay.x264-GRP",
+            "guid-rss-profile-retry",
+            5_000_000_000,
+        ),
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent_add_failure(&qbittorrent, 1).await;
+
+    let app = App::new().await;
+    let (show_id, _episode_ids) = seed_show(&app.state, "/shows-rss-profile-retry").await;
+    add_indexer(&app.state, &torznab).await;
+    add_client(&app.state, &qbittorrent).await;
+    let (_primary, _) = attach_show_profile(&app, show_id, None).await;
+    let (_second, second_quality) = attach_show_profile(&app, show_id, Some("Second")).await;
+    let mut second_profile: quality_profiles::ActiveModel =
+        quality_profiles::Entity::find_by_id(second_quality)
+            .one(&app.state.db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+    second_profile.items = Set(json!({ "not": "a list" }));
+    second_profile.update(&app.state.db).await.unwrap();
+
+    api::rss::run(&app.state).await.unwrap();
+
+    assert!(
+        downloads::Entity::find()
+            .all(&app.state.db)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the client failure does not leave a download row"
+    );
+    let indexer = db::indexers::list(&app.state.db).await.unwrap().remove(0);
+    assert_eq!(
+        indexer.model.rss_last_seen_guid, None,
+        "the failing profile's retry keeps the feed marker for the next run"
+    );
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn rss_sync_does_not_hold_the_marker_when_two_profiles_accept_one_infohash() {
+    let torznab = MockServer::start().await;
+    mount_rss_torznab(
+        &torznab,
+        feed(
+            "Example.Show.S01E01.1080p.BluRay.x264-GRP",
+            "guid-rss-same-hash",
+            5_000_000_000,
+        ),
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+
+    let app = App::new().await;
+    let (show_id, _episode_ids) = seed_show(&app.state, "/shows-rss-same-hash").await;
+    add_indexer(&app.state, &torznab).await;
+    add_client(&app.state, &qbittorrent).await;
+    let (primary, primary_quality) = attach_show_profile(&app, show_id, None).await;
+    let (_second, second_quality) = attach_show_profile(&app, show_id, Some("Second")).await;
+    set_show_profile_quality(&app.state, primary_quality, 7).await;
+    set_show_profile_quality(&app.state, second_quality, 7).await;
+
+    api::rss::run(&app.state).await.unwrap();
+
+    let rows = downloads::Entity::find().all(&app.state.db).await.unwrap();
+    assert_eq!(rows.len(), 1, "the duplicate infohash is grabbed once");
+    assert_eq!(rows[0].show_profile_id, Some(primary));
+    let indexer = db::indexers::list(&app.state.db).await.unwrap().remove(0);
+    assert!(
+        indexer.model.rss_last_seen_guid.is_some(),
+        "download_exists does not hold the feed marker"
+    );
+    qbittorrent.verify().await;
 }
 
 #[tokio::test]
@@ -3436,6 +3840,7 @@ async fn a_colliding_episode_target_is_removed_from_the_plan_and_not_claimed() {
             release_group: None,
             scene_name: Some("Example.Show.S01E01.720p.WEBDL.x264-GRP".into()),
             episode_ids: vec![episode_ids[0]],
+            indexer_flags: None,
         },
     )
     .await
@@ -3538,6 +3943,7 @@ async fn a_recovered_episode_row_finishes_replacing_the_old_file() {
             release_group: None,
             scene_name: Some("Example.Show.S01E01.720p.WEBDL.x264-GRP".into()),
             episode_ids: vec![episode_ids[0]],
+            indexer_flags: None,
         },
     )
     .await
@@ -3556,6 +3962,7 @@ async fn a_recovered_episode_row_finishes_replacing_the_old_file() {
             release_group: None,
             scene_name: Some("Example.Show.S01E01.1080p.WEBDL.x264-GRP".into()),
             episode_ids: vec![episode_ids[0]],
+            indexer_flags: None,
         },
     )
     .await
@@ -3710,6 +4117,7 @@ async fn a_retry_after_scan_adoption_claims_the_unmanaged_episode_file() {
             release_group: None,
             scene_name: None,
             episode_ids: vec![episode_ids[0]],
+            indexer_flags: None,
         },
     )
     .await
@@ -3788,6 +4196,7 @@ async fn a_moved_file_adopted_as_unmanaged_is_claimed_on_retry() {
             release_group: None,
             scene_name: None,
             episode_ids: vec![episode_ids[0]],
+            indexer_flags: None,
         },
     )
     .await
@@ -3855,6 +4264,7 @@ async fn an_existing_unmanaged_episode_target_is_not_claimed() {
             release_group: None,
             scene_name: Some("Example.Show.S01E01.1080p.WEBDL.x264-GRP".into()),
             episode_ids: vec![episode_ids[0]],
+            indexer_flags: None,
         },
     )
     .await
@@ -4426,6 +4836,7 @@ async fn an_episode_upgrade_never_removes_a_file_outside_the_show_folder() {
             scene_name: None,
             languages: Vec::new(),
             episodes: vec![(1, 1)],
+            indexer_flags: None,
         }],
     )
     .await
@@ -4464,6 +4875,23 @@ async fn an_episode_upgrade_never_removes_a_file_outside_the_show_folder() {
         "the unmanaged file stays recorded and its file stays on disk"
     );
     assert!(other.exists());
+}
+
+/// Limits one show quality profile to a single allowed quality.
+async fn set_show_profile_quality(state: &AppState, quality_profile_id: i32, quality_id: i32) {
+    let mut profile: quality_profiles::ActiveModel =
+        quality_profiles::Entity::find_by_id(quality_profile_id)
+            .one(&state.db)
+            .await
+            .unwrap()
+            .expect("the show quality profile")
+            .into();
+    profile.cutoff_quality_id = Set(quality_id);
+    profile.upgrade_allowed = Set(true);
+    profile.items = Set(json!([
+        { "type": "quality", "qualityId": quality_id, "allowed": true }
+    ]));
+    profile.update(&state.db).await.unwrap();
 }
 
 /// Attaches a show profile to a show and returns its `show_profiles` id and
@@ -4519,6 +4947,7 @@ fn cached_tv_release(
         indexer_name: "Alpha".to_owned(),
         guid: format!("guid-{hash}"),
         title: title.to_owned(),
+        indexer_flags: Vec::new(),
         download_url: None,
         magnet_url: Some(format!("magnet:?xt=urn:btih:{hash}&dn={title}")),
         info_hash: Some(hash.to_owned()),
@@ -4970,6 +5399,192 @@ async fn a_failed_download_searches_its_own_show_profile_past_another_profiles_a
 }
 
 #[tokio::test]
+async fn a_failed_download_searches_its_own_profile_and_prefers_a_season_pack() {
+    let torznab = MockServer::start().await;
+    mount_torznab_tvsearch(
+        &torznab,
+        feed_many(&[
+            (
+                "Example.Show.S01E02.1080p.WEBDL.x264-GRP",
+                "guid-retry-primary",
+                5_000_000_000,
+                HASH,
+            ),
+            (
+                "Example.Show.S01E02.2160p.WEBDL.x265-GRP",
+                "guid-retry-single",
+                5_000_000_000,
+                HASH_TWO,
+            ),
+            (
+                "Example.Show.S01.2160p.WEBDL.x265-GRP",
+                "guid-retry-pack",
+                15_000_000_000,
+                HASH2,
+            ),
+        ]),
+        1,
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+    mount_error_torrent(&qbittorrent, HASH_ONE).await;
+
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_show(&app.state, "/shows-retry-profiles").await;
+    add_indexer(&app.state, &torznab).await;
+    let client_id = add_client(&app.state, &qbittorrent).await;
+    let (_primary, primary_quality) = attach_show_profile(&app, show_id, None).await;
+    let (second, second_quality) = attach_show_profile(&app, show_id, Some("Second")).await;
+    set_show_profile_quality(&app.state, primary_quality, 3).await;
+    set_show_profile_quality(&app.state, second_quality, 18).await;
+    let failed = db::downloads::create_for_show(
+        &app.state.db,
+        db::downloads::NewShowDownload {
+            show_id,
+            show_profile_id: Some(second),
+            episode_ids: vec![episode_ids[1]],
+            indexer_id: None,
+            download_client_id: Some(client_id),
+            client_download_id: HASH_ONE.into(),
+            release_title: "Example.Show.S01E02.2160p.WEBRip.x265-OLD".into(),
+            quality_id: 18,
+            custom_format_score: 0,
+            size: 5_000_000_000,
+            state: "queued".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut poller = api::downloads::Poller::new();
+    poller.poll(&app.state, 1000, 2).await.unwrap();
+
+    let failed = db::downloads::find(&app.state.db, failed.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.state, "failed");
+    let rows = downloads::Entity::find().all(&app.state.db).await.unwrap();
+    assert_eq!(rows.len(), 2, "the replacement pack is recorded");
+    let replacement = rows.iter().find(|row| row.id != failed.id).unwrap();
+    assert_eq!(replacement.state, "queued");
+    assert_eq!(replacement.show_profile_id, Some(second));
+    assert_eq!(replacement.quality_id, 18);
+    assert_eq!(
+        replacement.release_title,
+        "Example.Show.S01.2160p.WEBDL.x265-GRP"
+    );
+    let covered = db::shows::episodes_of_download(&app.state.db, replacement.id)
+        .await
+        .unwrap();
+    let mut covered_ids: Vec<i32> = covered.iter().map(|episode| episode.id).collect();
+    covered_ids.sort_unstable();
+    assert_eq!(covered_ids, episode_ids);
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn a_failed_download_searches_one_episode_when_the_season_is_partially_wanted() {
+    let torznab = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "caps"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(JACKETT_CAPS))
+        .mount(&torznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "tvsearch"))
+        .and(query_param("ep", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed_many(&[(
+            "Example.Show.S01E02.2160p.WEBDL.x265-GRP",
+            "guid-retry-partial-single",
+            5_000_000_000,
+            HASH_TWO,
+        )])))
+        .expect(1)
+        .mount(&torznab)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "tvsearch"))
+        .and(query_param_is_missing("ep"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed_many(&[(
+            "Example.Show.S01.2160p.WEBDL.x265-GRP",
+            "guid-retry-partial-pack",
+            15_000_000_000,
+            HASH2,
+        )])))
+        .expect(0)
+        .mount(&torznab)
+        .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+    mount_error_torrent(&qbittorrent, HASH_ONE).await;
+
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_show(&app.state, "/shows-retry-partial").await;
+    add_indexer(&app.state, &torznab).await;
+    let client_id = add_client(&app.state, &qbittorrent).await;
+    let (_primary, _) = attach_show_profile(&app, show_id, None).await;
+    let (second, second_quality) = attach_show_profile(&app, show_id, Some("Second")).await;
+    set_show_profile_quality(&app.state, second_quality, 18).await;
+    add_show_file(
+        &app.state,
+        show_id,
+        Some(second),
+        vec![episode_ids[0]],
+        18,
+        "Example.Show.S01E01.2160p.WEBDL.x265-GRP",
+    )
+    .await;
+    let failed = db::downloads::create_for_show(
+        &app.state.db,
+        db::downloads::NewShowDownload {
+            show_id,
+            show_profile_id: Some(second),
+            episode_ids: vec![episode_ids[1]],
+            indexer_id: None,
+            download_client_id: Some(client_id),
+            client_download_id: HASH_ONE.into(),
+            release_title: "Example.Show.S01E02.2160p.WEBRip.x265-OLD".into(),
+            quality_id: 18,
+            custom_format_score: 0,
+            size: 5_000_000_000,
+            state: "queued".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut poller = api::downloads::Poller::new();
+    poller.poll(&app.state, 1000, 2).await.unwrap();
+
+    let failed = db::downloads::find(&app.state.db, failed.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.state, "failed");
+    let rows = downloads::Entity::find().all(&app.state.db).await.unwrap();
+    assert_eq!(rows.len(), 2, "the replacement episode is recorded");
+    let replacement = rows.iter().find(|row| row.id != failed.id).unwrap();
+    assert_eq!(replacement.show_profile_id, Some(second));
+    assert_eq!(
+        replacement.release_title,
+        "Example.Show.S01E02.2160p.WEBDL.x265-GRP"
+    );
+    let covered = db::shows::episodes_of_download(&app.state.db, replacement.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        covered.iter().map(|episode| episode.id).collect::<Vec<_>>(),
+        [episode_ids[1]]
+    );
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
 async fn a_failed_download_is_not_replaced_while_its_own_profile_has_an_active_download() {
     let torznab = MockServer::start().await;
     mount_torznab_tvsearch(
@@ -5095,6 +5710,7 @@ async fn an_episode_upgrade_discards_old_subtitles_and_leaves_other_episodes() {
             release_group: None,
             scene_name: None,
             episode_ids: vec![episode_ids[0]],
+            indexer_flags: None,
         },
     )
     .await
@@ -5159,6 +5775,7 @@ async fn an_episode_upgrade_discards_old_subtitles_and_leaves_other_episodes() {
             release_group: None,
             scene_name: None,
             episode_ids: vec![episode_ids[1]],
+            indexer_flags: None,
         },
     )
     .await
@@ -5280,6 +5897,7 @@ async fn a_failed_episode_discard_keeps_the_old_file_and_reports_it_without_fail
             release_group: None,
             scene_name: None,
             episode_ids: vec![episode_ids[0]],
+            indexer_flags: None,
         },
     )
     .await
@@ -5400,6 +6018,7 @@ async fn an_episode_upgrade_with_the_same_stem_keeps_the_placed_sidecars() {
             release_group: None,
             scene_name: None,
             episode_ids: vec![episode_ids[0]],
+            indexer_flags: None,
         },
     )
     .await
@@ -5484,6 +6103,7 @@ async fn an_episode_upgrade_keeps_a_multi_episode_file_for_unreplaced_episodes()
             release_group: None,
             scene_name: None,
             episode_ids: vec![episode_ids[0], episode_ids[1]],
+            indexer_flags: None,
         },
     )
     .await
@@ -5569,4 +6189,398 @@ async fn an_episode_upgrade_keeps_a_multi_episode_file_for_unreplaced_episodes()
         rows.iter().any(|row| row.relative_path == old_sub),
         "the old subtitle row stays with its file"
     );
+}
+
+fn flagged_tv_feed(title: &str, guid: &str, size: u64) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+<channel>
+<item>
+<title>{title}</title>
+<guid>{guid}</guid>
+<description>test release</description>
+<size>{size}</size>
+<torznab:attr name="seeders" value="10"/>
+<torznab:attr name="peers" value="12"/>
+<torznab:attr name="infohash" value="{HASH}"/>
+<torznab:attr name="magneturl" value="magnet:?xt=urn:btih:{HASH}&amp;dn=x"/>
+<torznab:attr name="downloadvolumefactor" value="0"/>
+</item>
+</channel>
+</rss>"#
+    )
+}
+
+async fn add_freeleech_show_format(state: &AppState, profile_id: i32) {
+    let format = custom_formats::ActiveModel {
+        name: Set("FreeLeech".into()),
+        media_kind: Set("show".into()),
+        include_when_renaming: Set(false),
+        specifications: Set(json!([{
+            "name": "FreeLeech",
+            "implementation": "IndexerFlagSpecification",
+            "negate": false,
+            "required": true,
+            "fields": [{ "name": "value", "value": 1 }]
+        }])),
+        trash_id: Set(None),
+        trash_synced: Set(false),
+        created_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    quality_profile_custom_formats::ActiveModel {
+        quality_profile_id: Set(profile_id),
+        custom_format_id: Set(format.id),
+        score: Set(100),
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_imported_episode_file_keeps_its_flags_and_the_same_flagged_release_is_not_an_upgrade() {
+    let torznab = MockServer::start().await;
+    let release_title = "Example.Show.S01E02.1080p.WEBDL.x264-GRP";
+    mount_torznab_tvsearch(
+        &torznab,
+        flagged_tv_feed(release_title, "guid-ep2-free", 5_000_000_000),
+        2,
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+
+    let app = App::new().await;
+    let library = tempfile::tempdir().unwrap();
+    let downloads_dir = tempfile::tempdir().unwrap();
+    let (show_id, episode_ids) = seed_show(&app.state, library.path().to_str().unwrap()).await;
+    add_indexer(&app.state, &torznab).await;
+    add_client(&app.state, &qbittorrent).await;
+    let profile_id = create_show_profile(&app.state, "Flagged TV", true, 200).await;
+    add_freeleech_show_format(&app.state, profile_id).await;
+    db::shows::add_profile(&app.state.db, show_id, profile_id)
+        .await
+        .unwrap();
+    let episode_id = episode_ids[1];
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/episodes/{episode_id}/releases?profileId={profile_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let release = &reply["releases"][0];
+    assert_eq!(release["accepted"], true, "{reply}");
+    assert_eq!(release["score"]["customFormatScore"], 100, "{reply}");
+    let release_id = release["id"].as_str().unwrap().to_owned();
+
+    let (status, grabbed) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": release_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{grabbed}");
+    let download_id = grabbed["downloadId"].as_i64().unwrap() as i32;
+    let stored = db::downloads::find(&app.state.db, download_id)
+        .await
+        .unwrap()
+        .expect("the download row exists");
+    assert_eq!(stored.indexer_flags, Some(json!([1])));
+
+    let source = downloads_dir.path().join(format!("{release_title}.mkv"));
+    std::fs::write(&source, b"episode").unwrap();
+    let mut active: downloads::ActiveModel = stored.into();
+    active.state = Set("completed".into());
+    active.update(&app.state.db).await.unwrap();
+    db::downloads::set_content_path(&app.state.db, download_id, &source.to_string_lossy())
+        .await
+        .unwrap();
+    let summary = api::importer::run_pending(&app.state).await;
+    assert_eq!(
+        summary,
+        api::importer::Summary {
+            imported: 1,
+            failed: 0
+        }
+    );
+    let files = db::shows::files_of(&app.state.db, show_id).await.unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].indexer_flags, Some(json!([1])));
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/episodes/{episode_id}/releases?profileId={profile_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let release = &reply["releases"][0];
+    assert_eq!(release["score"]["customFormatScore"], 100, "{reply}");
+    assert_eq!(release["accepted"], false, "{reply}");
+    assert_eq!(release["rejections"][0]["code"], "not_an_upgrade");
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn an_episode_file_without_stored_flags_ignores_indexer_flag_conditions() {
+    let torznab = MockServer::start().await;
+    let release_title = "Example.Show.S01E02.1080p.WEBDL.x264-GRP";
+    mount_torznab_tvsearch(
+        &torznab,
+        flagged_tv_feed(release_title, "guid-ep2-unknown", 5_000_000_000),
+        1,
+    )
+    .await;
+
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_show(&app.state, "/shows-unknown-flags").await;
+    add_indexer(&app.state, &torznab).await;
+    let profile_id = create_show_profile(&app.state, "Unknown Flags TV", true, 200).await;
+    add_freeleech_show_format(&app.state, profile_id).await;
+    db::shows::add_profile(&app.state.db, show_id, profile_id)
+        .await
+        .unwrap();
+    let link_id = db::shows::profiles_of(&app.state.db, show_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|link| link.quality_profile_id == profile_id)
+        .unwrap()
+        .id;
+    let episode_id = episode_ids[1];
+    db::shows::create_episode_file(
+        &app.state.db,
+        &db::shows::NewEpisodeFile {
+            show_id,
+            show_profile_id: Some(link_id),
+            relative_path: format!("Season 1/{release_title}.mkv"),
+            size: 5_000_000_000,
+            quality_id: 3,
+            release_group: Some("GRP".into()),
+            scene_name: Some(release_title.into()),
+            indexer_flags: None,
+            episode_ids: vec![episode_id],
+        },
+    )
+    .await
+    .unwrap();
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/episodes/{episode_id}/releases?profileId={profile_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let release = &reply["releases"][0];
+    assert_eq!(release["score"]["customFormatScore"], 0, "{reply}");
+    assert_eq!(release["accepted"], false, "{reply}");
+    assert_eq!(release["rejections"][0]["code"], "not_an_upgrade");
+}
+
+#[tokio::test]
+async fn a_grab_recheck_ignores_flags_when_the_episode_file_flags_are_unknown() {
+    let torznab = MockServer::start().await;
+    let release_title = "Example.Show.S01E02.1080p.WEBDL.x264-GRP";
+    mount_torznab_tvsearch(
+        &torznab,
+        flagged_tv_feed(release_title, "guid-ep2-unknown-recheck", 5_000_000_000),
+        1,
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 0).await;
+
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_show(&app.state, "/shows-unknown-recheck").await;
+    add_indexer(&app.state, &torznab).await;
+    add_client(&app.state, &qbittorrent).await;
+    let profile_id = create_show_profile(&app.state, "Unknown Flags Recheck", true, 200).await;
+    add_freeleech_show_format(&app.state, profile_id).await;
+    db::shows::add_profile(&app.state.db, show_id, profile_id)
+        .await
+        .unwrap();
+    let link_id = db::shows::profiles_of(&app.state.db, show_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|link| link.quality_profile_id == profile_id)
+        .unwrap()
+        .id;
+    let episode_id = episode_ids[1];
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/episodes/{episode_id}/releases?profileId={profile_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let release = &reply["releases"][0];
+    assert_eq!(release["accepted"], true, "{reply}");
+    assert_eq!(release["score"]["customFormatScore"], 100, "{reply}");
+    let release_id = release["id"].as_str().unwrap().to_owned();
+
+    db::shows::create_episode_file(
+        &app.state.db,
+        &db::shows::NewEpisodeFile {
+            show_id,
+            show_profile_id: Some(link_id),
+            relative_path: format!("Season 1/{release_title}.mkv"),
+            size: 5_000_000_000,
+            quality_id: 3,
+            release_group: Some("GRP".into()),
+            scene_name: Some(release_title.into()),
+            indexer_flags: None,
+            episode_ids: vec![episode_id],
+        },
+    )
+    .await
+    .unwrap();
+
+    let (status, reply) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": release_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert!(
+        reply["detail"]
+            .as_str()
+            .unwrap()
+            .contains("does not upgrade"),
+        "{reply}"
+    );
+    qbittorrent.verify().await;
+}
+
+#[tokio::test]
+async fn a_pack_grab_recheck_uses_the_score_that_matches_each_existing_file() {
+    let torznab = MockServer::start().await;
+    let release_title = "Example.Show.S01E01E02.1080p.WEBDL.x264-GRP";
+    mount_torznab_tvsearch(
+        &torznab,
+        flagged_tv_feed(release_title, "guid-pack-mixed-recheck", 10_000_000_000),
+        1,
+    )
+    .await;
+    let qbittorrent = MockServer::start().await;
+    mount_qbittorrent(&qbittorrent, 1).await;
+
+    let app = App::new().await;
+    let (show_id, episode_ids) = seed_show(&app.state, "/shows-mixed-recheck").await;
+    add_indexer(&app.state, &torznab).await;
+    add_client(&app.state, &qbittorrent).await;
+    let profile_id = create_show_profile(&app.state, "Mixed Flags Recheck", true, 200).await;
+    add_freeleech_show_format(&app.state, profile_id).await;
+    let title_format = custom_formats::ActiveModel {
+        name: Set("GRP".into()),
+        media_kind: Set("show".into()),
+        include_when_renaming: Set(false),
+        specifications: Set(json!([{
+            "name": "GRP",
+            "implementation": "ReleaseTitleSpecification",
+            "negate": false,
+            "required": true,
+            "fields": [{ "name": "value", "value": "GRP" }]
+        }])),
+        trash_id: Set(None),
+        trash_synced: Set(false),
+        created_at: Set(db::now()),
+        updated_at: Set(db::now()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    quality_profile_custom_formats::ActiveModel {
+        quality_profile_id: Set(profile_id),
+        custom_format_id: Set(title_format.id),
+        score: Set(50),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    db::shows::add_profile(&app.state.db, show_id, profile_id)
+        .await
+        .unwrap();
+    let link_id = db::shows::profiles_of(&app.state.db, show_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|link| link.quality_profile_id == profile_id)
+        .unwrap()
+        .id;
+    let episode_id = episode_ids[1];
+
+    let (status, reply) = app
+        .owner(
+            Method::GET,
+            &format!("/api/v1/episodes/{episode_id}/releases?profileId={profile_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let release = &reply["releases"][0];
+    assert_eq!(release["accepted"], true, "{reply}");
+    assert_eq!(release["score"]["customFormatScore"], 150, "{reply}");
+    let release_id = release["id"].as_str().unwrap().to_owned();
+
+    db::shows::create_episode_file(
+        &app.state.db,
+        &db::shows::NewEpisodeFile {
+            show_id,
+            show_profile_id: Some(link_id),
+            relative_path: "Season 1/Example.Show.S01E01.1080p.WEBDL.x264-GRP.mkv".into(),
+            size: 5_000_000_000,
+            quality_id: 3,
+            release_group: Some("GRP".into()),
+            scene_name: Some("Example.Show.S01E01.1080p.WEBDL.x264-GRP".into()),
+            indexer_flags: None,
+            episode_ids: vec![episode_ids[0]],
+        },
+    )
+    .await
+    .unwrap();
+    db::shows::create_episode_file(
+        &app.state.db,
+        &db::shows::NewEpisodeFile {
+            show_id,
+            show_profile_id: Some(link_id),
+            relative_path: "Season 1/Example.Show.S01E02.1080p.WEBDL.x264-OLD.mkv".into(),
+            size: 5_000_000_000,
+            quality_id: 3,
+            release_group: Some("OLD".into()),
+            scene_name: Some("Example.Show.S01E02.1080p.WEBDL.x264-OLD".into()),
+            indexer_flags: Some(vec![1]),
+            episode_ids: vec![episode_ids[1]],
+        },
+    )
+    .await
+    .unwrap();
+
+    let (status, grabbed) = app
+        .owner(
+            Method::POST,
+            "/api/v1/releases/grab",
+            Some(json!({ "id": release_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{grabbed}");
+    qbittorrent.verify().await;
 }

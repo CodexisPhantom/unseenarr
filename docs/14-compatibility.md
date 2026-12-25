@@ -141,7 +141,9 @@ The paths a source reports are not trusted:
 A movie on the import exclusion list that is not already in the library is
 skipped instead of imported, in a preview and a run alike, and the report
 names it. Merging a movie that is already in the library is not an add and
-is unaffected.
+is unaffected. A show whose folder name another show in the same root folder
+uses, ignoring case, is skipped in a preview and a run alike and named in the
+report.
 
 A preview writes no library row, no `import_map` row, no `lastImportAt` value
 and no audit row, and it does not call TMDB for a new collection. A preview
@@ -420,9 +422,11 @@ Notes:
   `/languageprofile` is an empty stub. `originalLanguage` stays
   `{ id: 0, name: "Unknown" }` because show metadata stores no original
   language, and `alternateTitles` stays empty until an alias is stored.
-  `POST /series` stores `qualityProfileId` when it names a show quality
-  profile (the store still attaches a show's profiles and tags; see
-  [05-api.md](05-api.md)).
+  `GET /qualityprofile` lists only show quality profiles. `POST /series`
+  requires `qualityProfileId` to name an existing show quality profile; an
+  unknown or movie profile id returns a `400` validation error on
+  `qualityProfileId` and stores nothing. The store still attaches a show's
+  profiles and tags (see [05-api.md](05-api.md)).
 - `GET /episode` needs a positive `seriesId` (`400` otherwise).
   `seasonNumber`, a comma-separated `episodeIds` list and `episodeFileId`
   narrow the list; `includeEpisodeFile` and `includeSeries` default to
@@ -452,13 +456,16 @@ Notes:
   decides which seasons and episodes start out monitored (an explicit
   `addOptions.monitor` wins over the list); those overrides are stored in
   the same transaction as the show itself. A duplicate TVDB id returns a
-  `400` validation array (`SeriesExistsValidator`).
+  `400` validation array (`SeriesExistsValidator`). A folder name another
+  show in the same root folder uses, ignoring case, returns a `400`
+  validation array on `folderName`.
 - `DELETE /series/{id}` with `addImportExclusion=true` puts the show on the
   import exclusion list (see Known differences); with `deleteFiles=true` the
   library record is removed first and the show folder discarded after it
   (compat handler only; the native shows delete discards first and is
-  unchanged), so a failed discard leaves an orphan folder on disk, logged as
-  an `error` with its path, and the removal still succeeds. Both compat
+  unchanged), unless another show still references that folder. A failed
+  discard leaves an orphan folder on disk, logged as an `error` with its
+  path, and the removal still succeeds. Both compat
   deletes check the root folder before changing the library. When the root
   folder is unavailable they return 500 with a `message` naming the root
   folder and change nothing.
@@ -696,7 +703,10 @@ Rules the contract test (`crates/arr-compat/tests/schema.rs`) checks:
 
 `qualityProfileId`, `hasFile` and `movieFile` describe the primary movie
 profile. Other profiles and unmanaged files are not visible through the
-compat API in V1.
+compat API in V1. The Radarr quality profile endpoints, movie add and movie
+edits use only movie profiles. A show profile id on an add or edit returns a
+`400` validation error on `qualityProfileId`; `GET /qualityprofile/{id}` and
+`PUT /qualityprofile/{id}` return `404` for a show profile.
 
 ### Root folder resources
 

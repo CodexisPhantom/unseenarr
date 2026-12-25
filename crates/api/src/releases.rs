@@ -245,6 +245,16 @@ fn failed(error: impl std::fmt::Display) -> Problem {
     Problem::internal()
 }
 
+/// Decodes the indexer flags stored on a download or file row. `None` means
+/// the flags are unknown: a missing or unreadable column value.
+pub(crate) fn stored_indexer_flags(value: Option<&serde_json::Value>) -> Option<Vec<i32>> {
+    value?
+        .as_array()?
+        .iter()
+        .map(|flag| flag.as_i64().and_then(|value| i32::try_from(value).ok()))
+        .collect()
+}
+
 fn existing_file_name(file: &movie_files::Model) -> &str {
     file.scene_name.as_deref().unwrap_or_else(|| {
         file.relative_path
@@ -272,6 +282,7 @@ fn existing_file_decision_info(
     } else {
         code_language_ids(&stored_languages, original_language)
     };
+    let stored_flags = stored_indexer_flags(file.indexer_flags.as_ref());
     let mut info = release_info_from_parsed(
         name,
         &parsed,
@@ -280,6 +291,7 @@ fn existing_file_decision_info(
         &[],
         Some(movie_year),
     );
+    info.indexer_flags = stored_flags.as_deref();
     if let Some(group) = file.release_group.as_deref() {
         info.release_group = Some(group);
     }
@@ -291,6 +303,7 @@ fn existing_file_decision_info(
         quality: Quality::from_id(file.quality_id).unwrap_or(Quality::Unknown),
         version: parsed.version,
         custom_format_score,
+        indexer_flags_known: stored_flags.is_some(),
     }
 }
 
@@ -859,6 +872,7 @@ pub(crate) async fn search_movie_profile(
                 indexer_name: fetched_item.indexer_name.clone(),
                 guid: raw.guid().to_owned(),
                 title: raw.title().to_owned(),
+                indexer_flags: raw.indexer_flags().to_vec(),
                 download_url,
                 magnet_url,
                 info_hash,
