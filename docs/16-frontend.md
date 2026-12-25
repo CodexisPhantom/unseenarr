@@ -103,7 +103,7 @@ The official `better-auth` Svelte client, pinned to `1.7.29` in
 `web/package.json`, with the `twoFactorClient` and `@better-auth/passkey`
 plugins. It uses `/api/auth` with the base path applied and handles sign-in,
 sign-out, the two-factor challenge and enrolment, and passkey registration and
-sign-in.
+sign-in. Signing out and changing the password clear the query cache.
 
 The login page reads `redirectTo` as a base-less app path and adds the base
 once before navigating. An old bookmark that still carries the base is
@@ -139,7 +139,7 @@ session.can('library:add')
   `true` only then (`effectiveSearchOnAdd` in `src/lib/add.ts`). The
   server enforces `search:run` per library regardless.
 - A route the user may not see shows a "no access" page.
-- On `permissions.changed` (SSE) the session reloads `/me`.
+- On `permissions.changed` (SSE) the session reloads `/me`, and after a successful reload the client resets all cached queries.
 - This is presentation only. The server enforces.
 
 ## Components
