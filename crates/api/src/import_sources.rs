@@ -1642,6 +1642,8 @@ struct SonarrRun<'a> {
     tag_ids: HashMap<i32, i32>,
     profile_ids: HashMap<i32, i32>,
     taken_show_folders: HashSet<(i32, String)>,
+    /// Shows this run creates that are numbered by TVDB.
+    tvdb_numbered_created: u32,
 }
 
 impl SonarrRun<'_> {
@@ -2339,9 +2341,15 @@ impl SonarrRun<'_> {
             self.skip_series(series, "its folder name is already used in the root folder");
             return Ok(());
         }
+        // Sonarr numbers seasons and episodes by TVDB. A show with no TVDB id
+        // cannot refresh from TVDB, so it uses the TMDB id Sonarr gave.
+        let metadata_provider = if series.tvdb_id != 0 { "tvdb" } else { "tmdb" };
         if !self.apply {
             self.taken_show_folders.insert(folder_key);
             self.report.series.created += 1;
+            if metadata_provider == "tvdb" {
+                self.tvdb_numbered_created += 1;
+            }
             return Ok(());
         }
         let root_stored = self
@@ -2389,9 +2397,7 @@ impl SonarrRun<'_> {
                 poster_path: series_poster(series),
                 seasons: Self::season_metadata(series, episodes),
             },
-            // Sonarr numbers seasons and episodes by TVDB, even when it also
-            // reports a TMDB id.
-            metadata_provider: "tvdb".to_owned(),
+            metadata_provider: metadata_provider.to_owned(),
             root_folder_id: root_id,
             folder_name: folder_name.clone(),
             season_folder: series.season_folder,
@@ -2424,6 +2430,9 @@ impl SonarrRun<'_> {
             Ok(show) => {
                 self.taken_show_folders.insert(folder_key);
                 self.report.series.created += 1;
+                if metadata_provider == "tvdb" {
+                    self.tvdb_numbered_created += 1;
+                }
                 self.remember(store::SHOW, series.id, show.id).await?;
                 self.remember_episode_files(show.id, &files).await?;
                 self.fix_episode_monitored(show.id, episodes).await?;
@@ -2843,6 +2852,14 @@ async fn import_sonarr(
         tag_ids: HashMap::new(),
         profile_ids: HashMap::new(),
         taken_show_folders: HashSet::new(),
+        tvdb_numbered_created: 0,
+    };
+    // Read the TVDB key before any group writes, so a settings read error
+    // cannot abort the run with rows already written.
+    let tvdb_configured = if run.wants("series") {
+        crate::tvdb::is_configured(state).await?
+    } else {
+        true
     };
     if run.wants("rootFolders") {
         let remote = client.root_folders().await.map_err(sonarr_failed)?;
@@ -2859,9 +2876,9 @@ async fn import_sonarr(
     if run.wants("series") {
         let mut stream = client.series_stream().await.map_err(sonarr_failed)?;
         run.series(&client, &mut stream).await?;
-        if run.report.series.created > 0 && !crate::tvdb::is_configured(state).await? {
+        if run.tvdb_numbered_created > 0 && !tvdb_configured {
             run.report.notes.push(
-                "Shows imported from Sonarr use TVDB numbering. No usable TVDB API key is configured. A metadata refresh leaves them unchanged until you add a key in Settings. It does not renumber them from TMDB."
+                "Shows imported from Sonarr with a TVDB id use TVDB numbering. No usable TVDB API key is configured. Set tvdb.api_key in Settings or UNSEENARR_SETTING_TVDB_API_KEY. A metadata refresh reports a failure and leaves those shows unchanged until a key is set. It does not renumber them from TMDB."
                     .to_owned(),
             );
         }

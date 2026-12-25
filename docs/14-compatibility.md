@@ -93,12 +93,13 @@ imported, in a preview and a run alike, and the report names it. Merging a
 show that is already in the library is not an add and is unaffected.
 Custom formats and quality definitions are not imported from Sonarr.
 
-Every show created from Sonarr stores TVDB as its numbering provider, even
-when Sonarr reports a TMDB id, because the imported seasons and episodes use
-TVDB numbering. With no TVDB key configured the import still stores TVDB and
-the report says so. A metadata refresh needs the TVDB key. Without it the
-refresh leaves the imported shows unchanged and does not renumber them from
-TMDB.
+A show created from Sonarr stores TVDB as its numbering provider when Sonarr
+reports a TVDB id, even when it also reports a TMDB id, because the imported
+seasons and episodes use TVDB numbering. A show with no TVDB id stores TMDB.
+When an import creates at least one TVDB-numbered show and no usable TVDB key
+is configured, the report includes a note. A metadata refresh needs the TVDB
+key. Without it the refresh reports a failure and leaves the TVDB-numbered
+shows unchanged. It does not renumber them from TMDB.
 
 Import lists are not imported from a running Radarr or Sonarr: a migrating
 user recreates each list in Unseenarr (the items themselves already came

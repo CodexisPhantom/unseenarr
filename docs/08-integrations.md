@@ -26,7 +26,7 @@ fallback to the next provider. The rest of the code depends on the trait only.
 | Endpoints | `GET /3/search/movie`, `GET /3/search/tv`, `GET /3/movie/{id}?append_to_response=external_ids,release_dates`, `GET /3/tv/{id}?append_to_response=external_ids`, `GET /3/tv/{id}/season/{season_number}`, `GET /3/find/{external_id}` (`external_source=imdb_id` or `tvdb_id`), `GET /3/collection/{id}` |
 | Auth | The Owner's own key (`tmdb.api_key`, stored encrypted, or the `UNSEENARR_SETTING_TMDB_API_KEY` override). A value starting `eyJ` is a v4 read access token and is sent as a Bearer token; any other value is a v3 key and is sent as the `api_key` query parameter |
 | Rate limits | About 40 requests per second per IP; back off on 429 with `Retry-After` (3 retries, waits capped at 10 s) |
-| Failure | Add fails with 502. Refresh keeps the stored metadata. |
+| Failure | Add fails with 502. A refresh asks the numbering provider only; on a provider error it keeps the stored metadata. Without a key for it the refresh leaves the show unchanged and reports a failure |
 | Mock | JSON fixtures per endpoint (`fixtures/tmdb/`) |
 
 `GET /3/configuration` is not called: poster URLs use the fixed image host
